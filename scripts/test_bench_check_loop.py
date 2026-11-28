@@ -1441,6 +1441,18 @@ class RobustStats(unittest.TestCase):
         self.assertIsNone(none["median_ms"])
         self.assertIsNone(none["mad_ms"])
 
+    def test_zero_median_never_divides_by_zero(self):
+        mod = self.mod
+        for xs in ([0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 5.0]):
+            ns = mod.noise_stats(xs)
+            self.assertEqual(ns["median_ms"], 0.0, xs)
+            self.assertIsNone(ns["rel_mad"], xs)
+            self.assertIsNone(ns["rel_iqr"], xs)
+            self.assertIsNone(ns["noise_band_pct"], xs)
+        mr = mod.mode_result([0.0], [], [])
+        self.assertEqual(mr["median_ms"], 0.0)
+        self.assertIsNone(mr["noise_band_pct"])
+
 
 class NoiseCell(unittest.TestCase):
     def setUp(self):
@@ -1452,6 +1464,24 @@ class NoiseCell(unittest.TestCase):
         self.assertEqual(c["delta_pct"], 0.0)
         self.assertIs(c["exceeds_noise_floor"], False)
         self.assertIs(c["iqr_overlap"], True)
+
+    def test_zero_median_cell_is_insufficient_not_a_crash(self):
+        mod = self.mod
+        for b, r in (([0.0] * 5, BASE_RUNS), (BASE_RUNS, [0.0] * 5), ([0.0] * 5, [0.0] * 5)):
+            c = mod.noise_cell(b, r)
+            self.assertEqual(c["verdict"], "insufficient_samples")
+            self.assertEqual(c["insufficient_reason"], "non_positive_median")
+            self.assertIsNone(c["delta_pct"])
+        few = mod.noise_cell([1000.0], BASE_RUNS)
+        self.assertEqual(few["insufficient_reason"], "too_few_samples")
+
+    def test_generator_inputs_match_list_inputs(self):
+        mod = self.mod
+        slow = [x * 1.05 for x in BASE_RUNS]
+        from_lists = mod.noise_cell(BASE_RUNS, slow)
+        from_gens = mod.noise_cell((x for x in BASE_RUNS), (x for x in slow))
+        self.assertEqual(from_gens, from_lists)
+        self.assertEqual(from_gens["verdict"], "significant_regression")
 
     def test_tight_regression_and_speedup_are_significant(self):
         mod = self.mod
@@ -1560,6 +1590,23 @@ class PairedCompare(unittest.TestCase):
         out = self.mod.paired_compare(base, new)
         self.assertEqual(out["verdict"], "stale_expectation")
 
+    def test_workload_health_precedes_comparability_refusals(self):
+        # Mirrors compare_run: blocked failure > stale expectation > refusals.
+        mod = self.mod
+        for status, verdict, code in (
+                ("blocked_unexpected_failure", "blocked_workload_unexpected_failure", 4),
+                ("unexpectedly_passing", "stale_expectation", 3)):
+            base, new = noise_pair(mod, lambda _c: BASE_RUNS)
+            new["workloads"]["pfr_more_ruzsa_dist"]["status"] = status
+            new["host"] = dict(new["host"], hostname="elsewhere")  # would skip (exit 0)
+            new["toolchain"] = {"lean_toolchain": "x", "lean_version": "y"}
+            out = mod.paired_compare(base, new)
+            self.assertEqual(out["verdict"], verdict, status)
+            self.assertEqual(out["cells"], {}, status)
+            self.assertEqual(mod.VERDICT_EXIT[verdict], code)
+            # Same verdict compare_run reaches on the same candidate.
+            self.assertEqual(mod.compare_run(base, new)["verdict"], verdict, status)
+
     def test_input_schema_validation(self):
         mod = self.mod
         base, _ = noise_pair(mod, lambda _c: BASE_RUNS)
@@ -1656,6 +1703,11 @@ class NoiseCli(unittest.TestCase):
             self.assertEqual(r.returncode, 4)
 
     def test_bad_noise_flags_are_usage_errors(self):
+        r = subprocess.run([sys.executable, str(SCRIPT), "--noise-report", "x.json",
+                            "--compare-json", "a.json", "b.json"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("mutually exclusive", r.stderr)
         for flag, val in (("--noise-floor-pct", "0"), ("--noise-mad-k", "-1"),
                           ("--noise-floor-pct", "nan")):
             r = subprocess.run([sys.executable, str(SCRIPT), flag, val,

@@ -248,25 +248,33 @@ def noise_stats(xs, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
                 "iqr_ms": None, "rel_mad": None, "rel_iqr": None, "noise_band_pct": None}
     med, m = median(xs), mad(xs)
     q1, q3 = quartiles(xs)
-    rel_m, rel_i = m / med, (q3 - q1) / med
-    return {"n": len(xs), "median_ms": round(med, 2), "mad_ms": round(m, 2),
-            "q1_ms": round(q1, 2), "q3_ms": round(q3, 2), "iqr_ms": round(q3 - q1, 2),
-            "rel_mad": round(rel_m, 5), "rel_iqr": round(rel_i, 5),
-            "noise_band_pct": round(100.0 * noise_floor_rel([rel_m], min_floor, k), 3)}
+    out = {"n": len(xs), "median_ms": round(med, 2), "mad_ms": round(m, 2),
+           "q1_ms": round(q1, 2), "q3_ms": round(q3, 2), "iqr_ms": round(q3 - q1, 2),
+           "rel_mad": None, "rel_iqr": None, "noise_band_pct": None}
+    if med > 0:  # relative stats are undefined for a non-positive median
+        rel_m, rel_i = m / med, (q3 - q1) / med
+        out.update(rel_mad=round(rel_m, 5), rel_iqr=round(rel_i, 5),
+                   noise_band_pct=round(100.0 * noise_floor_rel([rel_m], min_floor, k), 3))
+    return out
 
 
 def noise_cell(base_runs, new_runs, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
     """Paired before/after verdict for one cell from both sides' raw runs."""
+    base_runs, new_runs = list(base_runs), list(new_runs)  # generators: consume once
     b, r = noise_stats(base_runs, min_floor, k), noise_stats(new_runs, min_floor, k)
     cell = {"baseline": b, "candidate": r}
-    if min(b["n"], r["n"]) < NOISE_MIN_SAMPLES:
-        cell.update(verdict="insufficient_samples", delta_pct=None, noise_floor_pct=None,
+    reason = ("too_few_samples" if min(b["n"], r["n"]) < NOISE_MIN_SAMPLES else
+              "non_positive_median" if b["noise_band_pct"] is None
+              or r["noise_band_pct"] is None else None)
+    if reason:
+        # No relative noise floor can be measured: never certifiable.
+        cell.update(verdict="insufficient_samples", insufficient_reason=reason,
+                    delta_pct=None, noise_floor_pct=None,
                     exceeds_noise_floor=None, iqr_overlap=None)
         return cell
-    b_med, r_med = median(list(base_runs)), median(list(new_runs))
+    b_med, r_med = median(base_runs), median(new_runs)
     delta_rel = (r_med - b_med) / b_med
-    floor = noise_floor_rel([mad(list(base_runs)) / b_med, mad(list(new_runs)) / r_med],
-                            min_floor, k)
+    floor = noise_floor_rel([mad(base_runs) / b_med, mad(new_runs) / r_med], min_floor, k)
     exceeds = abs(delta_rel) > floor
     cell.update(
         verdict=("within_noise" if not exceeds else
@@ -712,7 +720,8 @@ def noise_report(entry, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
     by_mode = {}
     for mode in MODES:
         bands = [c["noise_band_pct"] for name, c in cells.items()
-                 if name.endswith("/" + mode) and c["n"] >= NOISE_MIN_SAMPLES]
+                 if name.endswith("/" + mode) and c["n"] >= NOISE_MIN_SAMPLES
+                 and c["noise_band_pct"] is not None]
         by_mode[mode] = ({"cells": len(bands), "noise_band_pct_max": max(bands),
                           "noise_band_pct_median": round(median(bands), 3)}
                          if bands else {"cells": 0})
@@ -732,6 +741,26 @@ def paired_compare(base, new, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
            "candidate": provenance(new), "noise_policy": noise_policy(min_floor, k),
            "verdict": None, "skipped_reason": None, "cells": {},
            **{lst: [] for lst in NOISE_CELL_LISTS.values()}, "unexpected_successes": []}
+    # Same precedence as `compare_run`: workload health and stale expectations
+    # are reported even when the comparison itself would be refused/skipped.
+    new_workloads = new.get("workloads") or {}
+    bad_blocked = sorted(
+        wid for wid, w in new_workloads.items()
+        if w.get("expected_status") == "blocked"
+        and w.get("status") == "blocked_unexpected_failure")
+    if bad_blocked:
+        out["verdict"] = "blocked_workload_unexpected_failure"
+        out["skipped_reason"] = (f"blocked workload(s) failed with an unexpected error "
+                                 f"class in the candidate: {bad_blocked}")
+        return out
+    out["unexpected_successes"] = sorted(
+        wid for wid, w in new_workloads.items()
+        if w.get("expected_status") == "blocked" and w.get("status") == "unexpectedly_passing")
+    if out["unexpected_successes"]:
+        out["verdict"] = "stale_expectation"
+        out["skipped_reason"] = (f"blocked workload(s) unexpectedly passing: "
+                                 f"{out['unexpected_successes']}")
+        return out
     refusals = (
         (workload_revs_match, "comparison_refused_workload_rev_mismatch", "workload_revs"),
         (toolchain_matches, "comparison_refused_toolchain_mismatch", "Lean toolchain"),
@@ -741,9 +770,6 @@ def paired_compare(base, new, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
         if not ok(base, new):
             out["verdict"], out["skipped_reason"] = name, f"{what} differ between the two files"
             return out
-    out["unexpected_successes"] = sorted(
-        wid for wid, w in (new.get("workloads") or {}).items()
-        if w.get("expected_status") == "blocked" and w.get("status") == "unexpectedly_passing")
     new_modes = dict(active_cells(new))
     for cell, bm in active_cells(base):
         nc = noise_cell(bm.get("runs_ms") or [], new_modes[cell].get("runs_ms") or [],
@@ -751,8 +777,7 @@ def paired_compare(base, new, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
         out["cells"][cell] = nc
         out[NOISE_CELL_LISTS[nc["verdict"]]].append(cell)
     # A cell without a measured noise floor cannot be certified: never a pass.
-    out["verdict"] = ("stale_expectation" if out["unexpected_successes"] else
-                      "regression" if out["significant_regressions"] else
+    out["verdict"] = ("regression" if out["significant_regressions"] else
                       "insufficient_samples" if out["insufficient_samples"] else "pass")
     out["summary"] = (
         f"bench_check_loop noise: {out['verdict']} | {len(out['cells'])} cells: "
@@ -1508,8 +1533,11 @@ def noise_main(args):
             out = paired_compare(base, new, floor, k)
             for cell, c in sorted(out["cells"].items()):
                 if c["verdict"] == "insufficient_samples":
+                    why = (f"need {NOISE_MIN_SAMPLES}"
+                           if c["insufficient_reason"] == "too_few_samples"
+                           else "non-positive median")
                     print(f"  {cell}: insufficient_samples (n={c['baseline']['n']}/"
-                          f"{c['candidate']['n']}, need {NOISE_MIN_SAMPLES})")
+                          f"{c['candidate']['n']}, {why})")
                     continue
                 print(f"  {cell}: {c['baseline']['median_ms']} -> "
                       f"{c['candidate']['median_ms']} ms ({c['delta_pct']:+.3f}%) "
@@ -1577,6 +1605,8 @@ def main(argv=None):
                       ("--noise-mad-k", args.noise_mad_k)):
         if not math.isfinite(val) or val <= 0:
             ap.error(f"{flag} must be a positive finite number, got {val}")
+    if args.noise_report and args.compare_json:
+        ap.error("--noise-report and --compare-json are mutually exclusive")
     if args.noise_report or args.compare_json:
         return noise_main(args)
 
