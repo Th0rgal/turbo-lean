@@ -27,6 +27,17 @@ checkout arguments it needs:
 skipped comparison exits 0 while saying so; with it the after-run fails unless
 the two runs were actually compared.
 
+M1b noise narrowing works offline on recorded JSONs (no toolchain needed):
+
+    python3 scripts/bench_check_loop.py --noise-report /tmp/m1_main.json
+    python3 scripts/bench_check_loop.py --compare-json /tmp/m1_main.json \\
+        /tmp/m1_branch.json [--noise-floor-pct 1.0] [--noise-mad-k 2.0] [--out cmp.json]
+
+Each cell reports median, MAD, IQR and `noise_band_pct`; `--compare-json`
+calls a delta significant only when |delta| / baseline median exceeds
+max(1.0%, 2 * MAD/median of either side), with >= 3 runs on both sides.
+Exit codes follow the table below (`insufficient_samples` exits 1).
+
 Exit codes:
     0  measurements healthy; comparison passed, or was explicitly skipped and
        flagged (`comparison_skipped_*`), or was not requested (`not_compared`).
@@ -132,6 +143,7 @@ VERDICT_EXIT = {
     "comparison_refused_toolchain_mismatch": 4,
     "blocked_workload_unexpected_failure": 4,
     "regression": 1, "measurement_failed": 1, "stale_expectation": 3,
+    "insufficient_samples": 1,  # M1b --compare-json: a cell had < 3 runs
 }
 
 
@@ -169,6 +181,100 @@ def tolerance_ms(baseline_median: float, baseline_rel_spread: float, mode: str) 
     factor = 1.0 + max(MIN_REL_TOLERANCE.get(mode, 0.20),
                        SPREAD_SAFETY * baseline_rel_spread)
     return baseline_median * factor + NOISE_FLOOR_MS
+
+
+# M1b robust noise statistics. Median/MAD/IQR resist the single outlier that
+# inflates (max - min); the paired verdict calls a delta significant only when
+# |delta| / baseline median exceeds max(NOISE_MIN_FLOOR_REL, NOISE_MAD_K *
+# max(rel MAD of either side)). Fewer than NOISE_MIN_SAMPLES runs on a side is
+# no measurement of noise at all, so such a cell is never called significant.
+# MAD is *within-run* noise: between runs a cold cell has drifted ~13% (see
+# MIN_REL_TOLERANCE), so this verdict is reported next to, never instead of,
+# the M1 gate in compare_run, which stays authoritative for exit codes.
+NOISE_MIN_FLOOR_REL = 0.01
+NOISE_MAD_K = 2.0
+NOISE_MIN_SAMPLES = 3
+# Per-cell verdict -> the list it is collected in on a `noise_comparison`.
+NOISE_CELL_LISTS = {"significant_regression": "significant_regressions",
+                    "significant_improvement": "significant_improvements",
+                    "within_noise": "within_noise",
+                    "insufficient_samples": "insufficient_samples"}
+
+
+def sample_errors(xs):
+    """Why `xs` is not a list of positive finite timings ([] when it is)."""
+    if not isinstance(xs, list):
+        return [f"runs_ms must be a list, got {type(xs).__name__}"]
+    return [f"runs_ms[{i}]={x!r} is not a positive finite number"
+            for i, x in enumerate(xs)
+            if not isinstance(x, (int, float)) or isinstance(x, bool)
+            or not math.isfinite(x) or x <= 0]
+
+
+def mad(xs) -> float:
+    """Median absolute deviation (unscaled); nan for no samples."""
+    if not xs:
+        return float("nan")
+    med = median(xs)
+    return median([abs(x - med) for x in xs])
+
+
+def quartiles(xs):
+    """(Q1, Q3) by linear interpolation between order statistics (the
+    `inclusive` method: exact data points for n = 5, 9, ...)."""
+    if not xs:
+        return float("nan"), float("nan")
+    if len(xs) == 1:
+        return float(xs[0]), float(xs[0])
+    q1, _q2, q3 = statistics.quantiles(xs, n=4, method="inclusive")
+    return q1, q3
+
+
+def iqr(xs) -> float:
+    q1, q3 = quartiles(xs)
+    return q3 - q1
+
+
+def noise_floor_rel(rel_mads, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K) -> float:
+    return max([min_floor] + [k * r for r in rel_mads])
+
+
+def noise_stats(xs, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
+    """Robust summary of one cell's runs; `noise_band_pct` is the floor a
+    delta against this cell must exceed to be called significant."""
+    xs = list(xs)
+    if not xs:
+        return {"n": 0, "median_ms": None, "mad_ms": None, "q1_ms": None, "q3_ms": None,
+                "iqr_ms": None, "rel_mad": None, "rel_iqr": None, "noise_band_pct": None}
+    med, m = median(xs), mad(xs)
+    q1, q3 = quartiles(xs)
+    rel_m, rel_i = m / med, (q3 - q1) / med
+    return {"n": len(xs), "median_ms": round(med, 2), "mad_ms": round(m, 2),
+            "q1_ms": round(q1, 2), "q3_ms": round(q3, 2), "iqr_ms": round(q3 - q1, 2),
+            "rel_mad": round(rel_m, 5), "rel_iqr": round(rel_i, 5),
+            "noise_band_pct": round(100.0 * noise_floor_rel([rel_m], min_floor, k), 3)}
+
+
+def noise_cell(base_runs, new_runs, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
+    """Paired before/after verdict for one cell from both sides' raw runs."""
+    b, r = noise_stats(base_runs, min_floor, k), noise_stats(new_runs, min_floor, k)
+    cell = {"baseline": b, "candidate": r}
+    if min(b["n"], r["n"]) < NOISE_MIN_SAMPLES:
+        cell.update(verdict="insufficient_samples", delta_pct=None, noise_floor_pct=None,
+                    exceeds_noise_floor=None, iqr_overlap=None)
+        return cell
+    b_med, r_med = median(list(base_runs)), median(list(new_runs))
+    delta_rel = (r_med - b_med) / b_med
+    floor = noise_floor_rel([mad(list(base_runs)) / b_med, mad(list(new_runs)) / r_med],
+                            min_floor, k)
+    exceeds = abs(delta_rel) > floor
+    cell.update(
+        verdict=("within_noise" if not exceeds else
+                 "significant_regression" if delta_rel > 0 else "significant_improvement"),
+        delta_ms=round(r_med - b_med, 2), delta_pct=round(100.0 * delta_rel, 3),
+        noise_floor_pct=round(100.0 * floor, 3), exceeds_noise_floor=exceeds,
+        iqr_overlap=not (r["q1_ms"] > b["q3_ms"] or r["q3_ms"] < b["q1_ms"]))
+    return cell
 
 
 # ------------------------------------------------------------ result shapes
@@ -218,6 +324,9 @@ def mode_result(runs_ms, coverage_ratios, statuses, extra=None, phase_dicts=None
         "coverage_ratio_external_min": round(min(coverage_ratios), 4) if coverage_ratios else None,
         "statuses_observed": sorted(set(statuses)),
     }
+    ns = noise_stats(xs)  # M1b: additive robust fields, never gate inputs
+    for key in ("mad_ms", "iqr_ms", "rel_mad", "noise_band_pct"):
+        out[key] = ns[key]
     if phase_dicts:
         names = sorted({k for pd in phase_dicts for k in pd})
         out["phases_ms_median"] = {
@@ -524,6 +633,12 @@ def compare_run(baseline, res):
                     "new_median_ms": new, "delta_ms": round(delta, 1),
                     "delta_pct": round(100.0 * delta / b["median_ms"], 2),
                     "noise_band_ms": round(band, 1), "verdict": cls}
+            b_runs, r_runs = b.get("runs_ms"), r.get("runs_ms")
+            if not sample_errors(b_runs) and not sample_errors(r_runs):
+                # M1b: informational robust verdict; the gate above decides.
+                nc = noise_cell(b_runs, r_runs)
+                gate["noise"] = {k: nc[k] for k in ("verdict", "noise_floor_pct",
+                                                    "exceeds_noise_floor")}
             if cls == "regressed":
                 gate["over_by_ms"] = round(new - tol, 1)
                 verdict["regressions"].append(f"{wid}/{mode}")
@@ -545,6 +660,107 @@ def compare_run(baseline, res):
                      f"({worst['delta_pct']:+.2f}%)")
         verdict["summary"] = line
     return verdict
+
+
+# --------------------------------------------------- M1b offline noise tools
+
+def provenance(entry):
+    return {**{k: entry.get(k) for k in ("kind", "created_utc", "turbo_lean_commit")},
+        "turbo_lean_binary_sha256": (entry.get("turbo_lean_binary") or {}).get("sha256"),
+        "hostname": (entry.get("host") or {}).get("hostname"),
+        "machine_label": (entry.get("host") or {}).get("machine_label"),
+        "trials": entry.get("trials")}
+
+
+def active_cells(entry):
+    """Yield (cell, mode dict) for every measured active workload mode."""
+    for w in WORKLOADS:
+        if w["expected_status"] == "blocked":
+            continue
+        modes = ((entry.get("workloads") or {}).get(w["id"]) or {}).get("modes") or {}
+        for mode in MODES:
+            yield f"{w['id']}/{mode}", modes.get(mode) or {}
+
+
+def noise_input_errors(entry, label):
+    """Schema errors for an M1b input: the M1 schema plus raw runs per cell."""
+    errs = [f"{label}: {e}" for e in validate_baseline(entry)]
+    if errs:
+        return errs
+    for cell, m in active_cells(entry):
+        runs = m.get("runs_ms")
+        if runs is None:
+            continue  # legacy file: the cell is reported insufficient_samples
+        errs += [f"{label}: {cell} {e}" for e in sample_errors(runs)]
+        if not sample_errors(runs) and runs and abs(median(runs) - m["median_ms"]) > 0.1:
+            errs.append(f"{label}: {cell} median_ms={m['median_ms']} disagrees with "
+                        f"median(runs_ms)={median(runs)}")
+    return errs
+
+
+def noise_policy(min_floor, k):
+    return {"rule": "significant iff |delta| / baseline_median > "
+                    "max(min_floor_pct, mad_k * max(rel_mad_baseline, rel_mad_candidate))",
+            "min_floor_pct": round(100.0 * min_floor, 3), "mad_k": k,
+            "min_samples": NOISE_MIN_SAMPLES}
+
+
+def noise_report(entry, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
+    """Per-cell robust noise bands of one baseline/results file."""
+    cells = {cell: noise_stats(m.get("runs_ms") or [], min_floor, k)
+             for cell, m in active_cells(entry)}
+    by_mode = {}
+    for mode in MODES:
+        bands = [c["noise_band_pct"] for name, c in cells.items()
+                 if name.endswith("/" + mode) and c["n"] >= NOISE_MIN_SAMPLES]
+        by_mode[mode] = ({"cells": len(bands), "noise_band_pct_max": max(bands),
+                          "noise_band_pct_median": round(median(bands), 3)}
+                         if bands else {"cells": 0})
+    return {"schema_version": SCHEMA_VERSION, "kind": "noise_band_report",
+            "created_utc": utc_now_iso(), "source": provenance(entry),
+            "noise_policy": noise_policy(min_floor, k), "by_mode": by_mode, "cells": cells}
+
+
+def paired_compare(base, new, min_floor=NOISE_MIN_FLOOR_REL, k=NOISE_MAD_K):
+    """M1b before/after verdict from two recorded JSONs, without re-measuring.
+
+    The same comparability refusals as `compare_run` apply; a cell is
+    significant only when its delta clears the measured noise floor.
+    """
+    out = {"schema_version": SCHEMA_VERSION, "kind": "noise_comparison",
+           "created_utc": utc_now_iso(), "baseline": provenance(base),
+           "candidate": provenance(new), "noise_policy": noise_policy(min_floor, k),
+           "verdict": None, "skipped_reason": None, "cells": {},
+           **{lst: [] for lst in NOISE_CELL_LISTS.values()}, "unexpected_successes": []}
+    refusals = (
+        (workload_revs_match, "comparison_refused_workload_rev_mismatch", "workload_revs"),
+        (toolchain_matches, "comparison_refused_toolchain_mismatch", "Lean toolchain"),
+        (host_matches, "comparison_skipped_host_mismatch", "host"),
+        (settings_match, "comparison_skipped_settings_mismatch", "TURBO_LEAN_* settings"))
+    for ok, name, what in refusals:
+        if not ok(base, new):
+            out["verdict"], out["skipped_reason"] = name, f"{what} differ between the two files"
+            return out
+    out["unexpected_successes"] = sorted(
+        wid for wid, w in (new.get("workloads") or {}).items()
+        if w.get("expected_status") == "blocked" and w.get("status") == "unexpectedly_passing")
+    new_modes = dict(active_cells(new))
+    for cell, bm in active_cells(base):
+        nc = noise_cell(bm.get("runs_ms") or [], new_modes[cell].get("runs_ms") or [],
+                        min_floor, k)
+        out["cells"][cell] = nc
+        out[NOISE_CELL_LISTS[nc["verdict"]]].append(cell)
+    # A cell without a measured noise floor cannot be certified: never a pass.
+    out["verdict"] = ("stale_expectation" if out["unexpected_successes"] else
+                      "regression" if out["significant_regressions"] else
+                      "insufficient_samples" if out["insufficient_samples"] else "pass")
+    out["summary"] = (
+        f"bench_check_loop noise: {out['verdict']} | {len(out['cells'])} cells: "
+        f"{len(out['significant_regressions'])} significant regressions, "
+        f"{len(out['significant_improvements'])} significant improvements, "
+        f"{len(out['within_noise'])} within noise, "
+        f"{len(out['insufficient_samples'])} insufficient samples")
+    return out
 
 
 # ------------------------------------------------------- proof-body editing
@@ -1263,6 +1479,57 @@ def load_baseline_or_none(args):
     return baseline
 
 
+def load_noise_input(path, label):
+    try:
+        data = json.loads(Path(path).read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        raise BenchEnvError(f"cannot load {label} {path}: {e}") from e
+    errs = noise_input_errors(data, label)
+    if errs:
+        raise BenchEnvError(f"{label} {path} failed validation: " + "; ".join(errs))
+    return data
+
+
+def noise_main(args):
+    """`--noise-report` / `--compare-json`: offline M1b tools, no measurement."""
+    floor, k = args.noise_floor_pct / 100.0, args.noise_mad_k
+    try:
+        if args.noise_report:
+            out = noise_report(load_noise_input(args.noise_report, "input"), floor, k)
+            code = 0
+            for cell, c in sorted(out["cells"].items()):
+                print(f"  {cell}: n={c['n']} median={c['median_ms']} MAD={c['mad_ms']} "
+                      f"IQR={c['iqr_ms']} ms band ±{c['noise_band_pct']}%")
+            for mode, agg in out["by_mode"].items():
+                print(f"NOISE BAND {mode}: {agg}")
+        else:
+            base = load_noise_input(args.compare_json[0], "baseline")
+            new = load_noise_input(args.compare_json[1], "candidate")
+            out = paired_compare(base, new, floor, k)
+            for cell, c in sorted(out["cells"].items()):
+                if c["verdict"] == "insufficient_samples":
+                    print(f"  {cell}: insufficient_samples (n={c['baseline']['n']}/"
+                          f"{c['candidate']['n']}, need {NOISE_MIN_SAMPLES})")
+                    continue
+                print(f"  {cell}: {c['baseline']['median_ms']} -> "
+                      f"{c['candidate']['median_ms']} ms ({c['delta_pct']:+.3f}%) "
+                      f"floor ±{c['noise_floor_pct']}%: {c['verdict']}")
+            if out.get("summary"):
+                print(f"SUMMARY: {out['summary']}")
+            print(f"VERDICT: {out['verdict']}"
+                  + (f" ({out['skipped_reason']})" if out["skipped_reason"] else ""))
+            code = VERDICT_EXIT[out["verdict"]]
+            if code == 0 and args.strict_comparison and out["verdict"] != "pass":
+                code = 1
+        if args.out:
+            Path(args.out).write_text(json.dumps(out, indent=2) + "\n")
+            print(f"results written to {args.out}")
+        return code
+    except BenchEnvError as e:
+        print(f"ENVIRONMENT ERROR (exit 4): {e}", file=sys.stderr)
+        return 4
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1290,12 +1557,28 @@ def main(argv=None):
                     help="exit 1 when a comparison was skipped instead of passed")
     ap.add_argument("--validate-only", metavar="JSON",
                     help="validate a baseline/results file and exit")
+    ap.add_argument("--noise-report", metavar="JSON",
+                    help="M1b: print per-cell median/MAD/IQR noise bands of a recorded "
+                         "baseline/results file and exit (written to --out when given)")
+    ap.add_argument("--compare-json", nargs=2, metavar=("BASELINE", "CANDIDATE"),
+                    help="M1b: paired before/after verdict of two recorded JSONs without "
+                         "re-measuring; a delta is significant only above the noise floor")
+    ap.add_argument("--noise-floor-pct", type=float, default=100.0 * NOISE_MIN_FLOOR_REL,
+                    help="M1b: minimum relative noise floor in percent (default 1.0)")
+    ap.add_argument("--noise-mad-k", type=float, default=NOISE_MAD_K,
+                    help="M1b: MAD multiplier of the noise floor (default 2.0)")
     args = ap.parse_args(argv)
 
     if args.trials <= 0:
         ap.error(f"--trials must be >= 1, got {args.trials}")
     if args.warmup < 0:
         ap.error(f"--warmup must be >= 0, got {args.warmup}")
+    for flag, val in (("--noise-floor-pct", args.noise_floor_pct),
+                      ("--noise-mad-k", args.noise_mad_k)):
+        if not math.isfinite(val) or val <= 0:
+            ap.error(f"{flag} must be a positive finite number, got {val}")
+    if args.noise_report or args.compare_json:
+        return noise_main(args)
 
     if args.validate_only:
         try:
