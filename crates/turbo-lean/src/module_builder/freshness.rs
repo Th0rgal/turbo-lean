@@ -4055,6 +4055,21 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
                 }
             }
         }
+        // Cross-process memo: a verified-private shm entry is reused only when all six stat
+        // signatures (absence included) and the build epoch match exactly; anything else falls
+        // through to a full rehash. Gated by the same subsecond-timestamp trust as the in-process
+        // memo, so coarse-timestamp filesystems never answer from shm.
+        if let Some(hit) = read_shm_olean_artifact_set_digest(olean_path, &cur_stats) {
+            if let Ok(mut g) = memo.lock() {
+                if current_memo_window() == window {
+                    if g.len() >= 65536 {
+                        g.clear();
+                    }
+                    g.insert(olean_path.to_path_buf(), (window, cur_stats, hit.clone()));
+                }
+            }
+            return Ok(hit);
+        }
     }
     let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
     let _guard = lock
@@ -4091,9 +4106,70 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
                     g.insert(olean_path.to_path_buf(), (window, fd_stats, res.clone()));
                 }
             }
+            write_shm_olean_artifact_set_digest(olean_path, &fd_stats, &res);
         }
     }
     Ok(res)
+}
+
+/// Cross-process shm namespace for [`compute_olean_artifact_set_digest_with_policy`].
+pub(crate) const SHM_OLEAN_ARTSET_NAMESPACE: &str = "olean_artset_v1";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ShmOleanArtifactSetEntry {
+    pub(super) stats: [Option<crate::zygote::OleanFileStatSig>; 6],
+    pub(super) digest: String,
+    #[serde(default)]
+    pub(super) epoch: String,
+}
+
+pub(crate) fn shm_olean_artifact_set_cache_file_name(olean_path: &Path) -> String {
+    let key = blake3::hash(olean_path.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    format!("oa_{}.json", &key[..28])
+}
+
+/// Fail-closed shm lookup: returns a digest only for a verified-private entry whose six stat
+/// signatures are trusted for reuse and equal `cur_stats`, and whose epoch is this build's.
+fn read_shm_olean_artifact_set_digest(
+    olean_path: &Path,
+    cur_stats: &[Option<crate::zygote::OleanFileStatSig>; 6],
+) -> Option<String> {
+    if !olean_stat_bundle6_trusted_for_reuse(cur_stats) {
+        return None;
+    }
+    let bytes = crate::shm_cache::read_verified_private_shm_file(
+        SHM_OLEAN_ARTSET_NAMESPACE,
+        &shm_olean_artifact_set_cache_file_name(olean_path),
+    )?;
+    let entry = serde_json::from_slice::<ShmOleanArtifactSetEntry>(&bytes).ok()?;
+    (entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+        && entry.stats == *cur_stats
+        && olean_stat_bundle6_trusted_for_reuse(&entry.stats)
+        && entry.digest.len() == 64
+        && entry.digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then_some(entry.digest)
+}
+
+/// Best-effort shm store; callers only pass fd-bound stats already trusted to store.
+fn write_shm_olean_artifact_set_digest(
+    olean_path: &Path,
+    stats: &[Option<crate::zygote::OleanFileStatSig>; 6],
+    digest: &str,
+) {
+    let entry = ShmOleanArtifactSetEntry {
+        stats: *stats,
+        digest: digest.to_string(),
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = crate::shm_cache::write_verified_private_shm_file(
+            SHM_OLEAN_ARTSET_NAMESPACE,
+            &shm_olean_artifact_set_cache_file_name(olean_path),
+            &bytes,
+        );
+    }
 }
 
 pub(crate) fn olean_artifact_paths(olean_path: &Path) -> [(&'static str, PathBuf); 6] {

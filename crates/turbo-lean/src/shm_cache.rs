@@ -2921,6 +2921,8 @@ mod tests {
                 );
                 let real_meta_dig =
                     crate::module_builder::compute_replayed_olean_ilean_digest(&olean_path)?;
+                let real_artset_dig =
+                    crate::module_builder::compute_olean_artifact_set_digest(&olean_path)?;
                 let (real_imps, real_is_mod) =
                     crate::module_builder::read_olean_binary_imports_cached(&olean_path)?;
                 assert_eq!(real_imps.len(), 1);
@@ -2953,6 +2955,16 @@ mod tests {
                 let oi_path = staging
                     .join("olean_iface_v2")
                     .join(format!("oi_{om_key}.json"));
+                let oa_path = staging
+                    .join(crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE)
+                    .join(
+                        crate::module_builder::shm_olean_artifact_set_cache_file_name(&olean_path),
+                    );
+                assert_eq!(
+                    oa_path.file_name().unwrap().to_string_lossy(),
+                    format!("oa_{om_key}.json")
+                );
+                assert_eq!(fs::symlink_metadata(&oa_path)?.mode() & 0o777, 0o600);
                 assert_eq!(fs::symlink_metadata(&sh_path)?.mode() & 0o777, 0o600);
                 assert_eq!(fs::symlink_metadata(&om_path)?.mode() & 0o777, 0o600);
                 assert_eq!(fs::symlink_metadata(&oi_path)?.mode() & 0o777, 0o600);
@@ -2977,6 +2989,13 @@ mod tests {
                 forged_oi["deps"] = serde_json::json!(["ForgedDep"]);
                 let forged_oi_bytes = serde_json::to_vec(&forged_oi)?;
 
+                // Well-formed forged artifact-set digest with the exact on-disk `stats`/`epoch`.
+                let mut forged_oa: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&oa_path)?)?;
+                assert_eq!(forged_oa["digest"], serde_json::json!(real_artset_dig));
+                forged_oa["digest"] = serde_json::json!("f".repeat(64));
+                let forged_oa_bytes = serde_json::to_vec(&forged_oa)?;
+
                 let assert_all_caches_miss_and_recompute_truth = || -> anyhow::Result<()> {
                     crate::module_builder::reset_lake_inputs_tag_memo();
                     crate::lake_build::clear_olean_interface_memo();
@@ -2990,6 +3009,11 @@ mod tests {
                     anyhow::ensure!(
                         md == real_meta_dig,
                         "forged olean_meta_v2 digest was trusted: {md}"
+                    );
+                    let ad = crate::module_builder::compute_olean_artifact_set_digest(&olean_path)?;
+                    anyhow::ensure!(
+                        ad == real_artset_dig,
+                        "forged olean_artset_v1 digest was trusted: {ad}"
                     );
                     crate::module_builder::reset_lake_inputs_tag_memo();
                     let (imps, is_m) =
@@ -3035,6 +3059,8 @@ mod tests {
                 fs::set_permissions(&om_path, fs::Permissions::from_mode(0o644))?;
                 fs::write(&oi_path, &forged_oi_bytes)?;
                 fs::set_permissions(&oi_path, fs::Permissions::from_mode(0o644))?;
+                fs::write(&oa_path, &forged_oa_bytes)?;
+                fs::set_permissions(&oa_path, fs::Permissions::from_mode(0o644))?;
                 assert_all_caches_miss_and_recompute_truth()?;
 
                 // 3. `0o755` subdirectory or `0o755` staging root must be rejected (without chmodding!).
@@ -3044,7 +3070,14 @@ mod tests {
                 fs::set_permissions(&om_path, fs::Permissions::from_mode(0o600))?;
                 fs::write(&oi_path, &forged_oi_bytes)?;
                 fs::set_permissions(&oi_path, fs::Permissions::from_mode(0o600))?;
-                for sub in ["src_hygiene_v2", "olean_meta_v2", "olean_iface_v2"] {
+                fs::write(&oa_path, &forged_oa_bytes)?;
+                fs::set_permissions(&oa_path, fs::Permissions::from_mode(0o600))?;
+                for sub in [
+                    "src_hygiene_v2",
+                    "olean_meta_v2",
+                    "olean_iface_v2",
+                    crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE,
+                ] {
                     fs::set_permissions(staging.join(sub), fs::Permissions::from_mode(0o755))?;
                 }
                 assert!(ensure_verified_private_staging_dir(Some("src_hygiene_v2")).is_none());
@@ -3054,7 +3087,12 @@ mod tests {
                     "verify must never chmod an untrusted 0o755 directory"
                 );
                 assert_all_caches_miss_and_recompute_truth()?;
-                for sub in ["src_hygiene_v2", "olean_meta_v2", "olean_iface_v2"] {
+                for sub in [
+                    "src_hygiene_v2",
+                    "olean_meta_v2",
+                    "olean_iface_v2",
+                    crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE,
+                ] {
                     fs::set_permissions(staging.join(sub), fs::Permissions::from_mode(0o700))?;
                 }
 
@@ -3065,6 +3103,8 @@ mod tests {
                 fs::set_permissions(&om_path, fs::Permissions::from_mode(0o600))?;
                 fs::write(&oi_path, &forged_oi_bytes)?;
                 fs::set_permissions(&oi_path, fs::Permissions::from_mode(0o600))?;
+                fs::write(&oa_path, &forged_oa_bytes)?;
+                fs::set_permissions(&oa_path, fs::Permissions::from_mode(0o600))?;
                 fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))?;
                 assert!(ensure_verified_private_staging_dir(None).is_none());
                 assert_all_caches_miss_and_recompute_truth()?;
@@ -3079,6 +3119,7 @@ mod tests {
                     (&sh_path, &forged_sh_bytes),
                     (&om_path, &forged_om_bytes),
                     (&oi_path, &forged_oi_bytes),
+                    (&oa_path, &forged_oa_bytes),
                 ] {
                     let ext =
                         root.join(format!("ext_{}", p.file_name().unwrap().to_string_lossy()));
@@ -3105,6 +3146,7 @@ mod tests {
                     (&sh_path, &forged_sh_bytes),
                     (&om_path, &forged_om_bytes),
                     (&oi_path, &forged_oi_bytes),
+                    (&oa_path, &forged_oa_bytes),
                 ] {
                     let ext_hl = root.join(format!(
                         "ext_hl_{}",
@@ -3128,6 +3170,7 @@ mod tests {
                     (&sh_path, &forged_sh_bytes),
                     (&om_path, &forged_om_bytes),
                     (&oi_path, &forged_oi_bytes),
+                    (&oa_path, &forged_oa_bytes),
                 ] {
                     let ext_hl = root.join(format!(
                         "ext_hl_{}",
@@ -3321,6 +3364,152 @@ mod tests {
         ));
         #[cfg(test)]
         crate::zygote::digest_test_hooks::clear();
+        match prev_staging {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run_res {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_olean_artset_v1_shm_cross_call_hit_and_stat_mismatch_fail_closed() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "turbo_olean_artset_shm_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let prev_staging = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let run_res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+                let staging = root.join("staging");
+                std::env::set_var("TURBO_LEAN_STAGING_DIR", &staging);
+                let olean = root.join("ArtSet.olean");
+                fs::write(&olean, vec![0x5au8; 4096])?;
+                fs::write(olean.with_extension("ir"), b"ir-bytes")?;
+                // Age past STAT_TRUST_WINDOW_NS (2s) so the fd-bound stats are trusted to store.
+                std::thread::sleep(std::time::Duration::from_millis(2200));
+
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let real = crate::module_builder::compute_olean_artifact_set_digest(&olean)?;
+                let oa_path = staging
+                    .join(crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE)
+                    .join(crate::module_builder::shm_olean_artifact_set_cache_file_name(&olean));
+                assert_eq!(fs::symlink_metadata(&oa_path)?.mode() & 0o777, 0o600);
+                let stored: serde_json::Value = serde_json::from_slice(&fs::read(&oa_path)?)?;
+                assert_eq!(stored["digest"], serde_json::json!(real));
+                assert_eq!(
+                    stored["epoch"],
+                    serde_json::json!(crate::TURBO_LEAN_BUILD_EPOCH)
+                );
+                assert_eq!(stored["stats"].as_array().map(|a| a.len()), Some(6));
+                assert!(stored["stats"][0].is_object() && stored["stats"][4].is_object());
+                assert!(stored["stats"][1].is_null() && stored["stats"][3].is_null());
+
+                let write_entry = |v: &serde_json::Value| -> anyhow::Result<()> {
+                    write_verified_private_shm_file(
+                        crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE,
+                        oa_path.file_name().unwrap().to_str().unwrap(),
+                        &serde_json::to_vec(v)?,
+                    )?;
+                    Ok(())
+                };
+                let fresh_call = || -> anyhow::Result<String> {
+                    // New memo window == a fresh process's view: only shm can answer.
+                    crate::module_builder::reset_lake_inputs_tag_memo();
+                    crate::module_builder::compute_olean_artifact_set_digest(&olean)
+                };
+
+                // 1. Cross-call shm hit: a private entry with exact stats + epoch is served
+                //    without rehashing (proved by a sentinel digest), then memoized in-process.
+                let sentinel = "a".repeat(64);
+                let mut hit = stored.clone();
+                hit["digest"] = serde_json::json!(sentinel);
+                write_entry(&hit)?;
+                assert_eq!(fresh_call()?, sentinel, "matching shm entry must be reused");
+                fs::remove_file(&oa_path)?;
+                assert_eq!(
+                    crate::module_builder::compute_olean_artifact_set_digest(&olean)?,
+                    sentinel,
+                    "shm hit must populate the in-process memo"
+                );
+
+                // 2. Epoch mismatch fails closed and recomputes the true digest.
+                let mut bad_epoch = hit.clone();
+                bad_epoch["epoch"] = serde_json::json!("forged-epoch");
+                write_entry(&bad_epoch)?;
+                assert_eq!(
+                    fresh_call()?,
+                    real,
+                    "epoch-mismatched shm entry was trusted"
+                );
+
+                // 3. Malformed digest (not 64 hex chars) fails closed.
+                let mut bad_digest = stored.clone();
+                bad_digest["digest"] = serde_json::json!("forged_artset_digest");
+                write_entry(&bad_digest)?;
+                assert_eq!(fresh_call()?, real, "malformed shm digest was trusted");
+                let mut empty_digest = stored.clone();
+                empty_digest["digest"] = serde_json::json!("");
+                write_entry(&empty_digest)?;
+                assert_eq!(fresh_call()?, real, "empty shm digest was trusted");
+
+                // 4. Any single stat field drift fails closed (forged entry keeps sentinel digest).
+                for field in ["ino", "size", "mtime_nsec", "ctime_nsec"] {
+                    let mut drift = hit.clone();
+                    let cur = drift["stats"][0][field].as_i64().unwrap_or(0);
+                    drift["stats"][0][field] = serde_json::json!(cur + 1);
+                    write_entry(&drift)?;
+                    assert_eq!(fresh_call()?, real, "stat drift in `{field}` was trusted");
+                }
+                // Absent companion forged as present (and vice versa) fails closed.
+                let mut forged_presence = hit.clone();
+                forged_presence["stats"][3] = forged_presence["stats"][0].clone();
+                write_entry(&forged_presence)?;
+                assert_eq!(fresh_call()?, real, "forged companion presence was trusted");
+                let mut forged_absence = hit.clone();
+                forged_absence["stats"][4] = serde_json::Value::Null;
+                write_entry(&forged_absence)?;
+                assert_eq!(fresh_call()?, real, "forged companion absence was trusted");
+
+                // 5. A real on-disk change (new `.ilean` companion) invalidates the shm entry
+                //    even though the stored stats were legitimate.
+                write_entry(&hit)?;
+                fs::write(olean.with_extension("ilean"), b"{}")?;
+                let changed = fresh_call()?;
+                assert_ne!(
+                    changed, sentinel,
+                    "stale shm entry served after companion added"
+                );
+                assert_ne!(
+                    changed, real,
+                    "companion presence must move the artifact-set digest"
+                );
+
+                // 6. A non-private (0o644) entry with matching stats fails closed.
+                fs::remove_file(olean.with_extension("ilean"))?;
+                fs::remove_file(&oa_path)?;
+                assert_eq!(fresh_call()?, real);
+                let mut perm_hit: serde_json::Value = serde_json::from_slice(&fs::read(&oa_path)?)?;
+                perm_hit["digest"] = serde_json::json!(sentinel);
+                fs::write(&oa_path, serde_json::to_vec(&perm_hit)?)?;
+                fs::set_permissions(&oa_path, fs::Permissions::from_mode(0o644))?;
+                assert_eq!(fresh_call()?, real, "0o644 shm entry was trusted");
+                Ok(())
+            }));
+        crate::module_builder::reset_lake_inputs_tag_memo();
         match prev_staging {
             Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
             None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
