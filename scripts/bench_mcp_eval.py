@@ -1072,18 +1072,37 @@ class _McpStdioClient:
         env = os.environ.copy()
         # Run directly against the requested binary rather than forwarding to a host daemon.
         env["TURBO_LEAN_NO_DAEMON"] = "1"
-        self._proc = subprocess.Popen(
-            [bin_path, "mcp", "--project-dir", str(project_dir)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
-        self._next_id = 1
-        init_resp = self.request("initialize", {})
-        if "error" in init_resp:
-            raise CorpusError(f"MCP initialize failed: {init_resp['error']}")
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        # Route stderr to an unlinked temp file rather than a 64 KiB OS pipe so long
+        # multi-obligation runs can never deadlock on unread stderr output.
+        self._stderr_file = tempfile.TemporaryFile(mode="w+b")
+        try:
+            self._proc = subprocess.Popen(
+                [bin_path, "mcp", "--project-dir", str(project_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_file,
+                env=env,
+            )
+            self._next_id = 1
+            init_resp = self.request("initialize", {})
+            if "error" in init_resp:
+                raise CorpusError(f"MCP initialize failed: {init_resp['error']}")
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        except Exception:
+            self.close()
+            raise
+
+    def _read_stderr_tail(self, max_chars: int = 400) -> str:
+        if getattr(self, "_stderr_file", None) is None:
+            return ""
+        try:
+            self._stderr_file.flush()
+            self._stderr_file.seek(0, os.SEEK_END)
+            size = self._stderr_file.tell()
+            self._stderr_file.seek(max(0, size - max(4096, max_chars * 4)))
+            return self._stderr_file.read().decode("utf-8", errors="replace")[-max_chars:]
+        except Exception:
+            return ""
 
     def _send(self, obj: dict) -> None:
         assert self._proc.stdin is not None
@@ -1098,12 +1117,7 @@ class _McpStdioClient:
         while True:
             line = self._proc.stdout.readline()
             if not line:
-                stderr_tail = ""
-                if self._proc.stderr is not None:
-                    try:
-                        stderr_tail = self._proc.stderr.read().decode("utf-8", errors="replace")[-400:]
-                    except Exception:
-                        pass
+                stderr_tail = self._read_stderr_tail(400)
                 raise CorpusError(f"MCP server closed stdout unexpectedly: {stderr_tail}")
             stripped = line.decode("ascii", errors="replace").strip()
             if not stripped:
@@ -1137,16 +1151,25 @@ class _McpStdioClient:
         return parsed, raw_text
 
     def close(self) -> None:
-        try:
-            if self._proc.stdin:
-                self._proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            self._proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self._proc.kill()
-            self._proc.wait()
+        proc = getattr(self, "_proc", None)
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        stderr_file = getattr(self, "_stderr_file", None)
+        if stderr_file is not None:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+            self._stderr_file = None
 
 
 def run_obligation(ob: dict, samples: int, seed: int, runner) -> dict:
@@ -2126,6 +2149,48 @@ def run_self_test() -> int:
         "ordinary namespace/name join",
         failures,
     )
+
+    # Verify _McpStdioClient handles >128 KiB stderr without pipe-buffer deadlock.
+    with tempfile.TemporaryDirectory(prefix="mcp_stderr_test_") as tmpdir:
+        fake_bin = Path(tmpdir) / "fake_mcp_server.py"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def read_msg():\n"
+            "    cl = None\n"
+            "    while True:\n"
+            "        line = sys.stdin.buffer.readline()\n"
+            "        if not line:\n"
+            "            return None\n"
+            "        s = line.decode('ascii').strip()\n"
+            "        if not s:\n"
+            "            if cl is not None:\n"
+            "                break\n"
+            "            continue\n"
+            "        if s.lower().startswith('content-length:'):\n"
+            "            cl = int(s.split(':', 1)[1].strip())\n"
+            "    return json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))\n"
+            "def send_msg(obj):\n"
+            "    b = json.dumps(obj).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "while True:\n"
+            "    msg = read_msg()\n"
+            "    if msg is None:\n"
+            "        break\n"
+            "    if 'id' in msg:\n"
+            "        sys.stderr.write('E' * 131072 + '\\n')\n"
+            "        sys.stderr.flush()\n"
+            "        send_msg({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'text': '{\"ok\":true}'}]}})\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        client = _McpStdioClient(str(fake_bin), Path(tmpdir))
+        try:
+            parsed_resp, _ = client.call_tool("turbo_auto_close", {})
+            _assert(parsed_resp.get("ok") is True, f"large stderr MCP roundtrip failed: {parsed_resp}", failures)
+        finally:
+            client.close()
 
     elapsed = time.perf_counter() - t0
     _assert(elapsed < 2.0, f"self-test exceeded 2s ({elapsed:.3f}s)", failures)

@@ -145,6 +145,8 @@ pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
     );
 }
 
+pub(crate) const STRICT_STANDARD_AXIOMS_ENV: &str = "TURBO_LEAN_STRICT_STANDARD_AXIOMS";
+
 pub(crate) const REQUEST_POLICY_KEYS: [&str; 5] = [
     "TURBO_LEAN_ALLOWED_AXIOMS",
     "TURBO_LEAN_ALLOWED_CSIMP",
@@ -253,24 +255,45 @@ pub(crate) fn configure_mcp_child_policy(cmd: &mut Command) {
     }
 }
 
+pub(crate) fn is_strict_standard_axioms_env(
+    env: &std::collections::HashMap<String, String>,
+) -> bool {
+    env.get(STRICT_STANDARD_AXIOMS_ENV)
+        .cloned()
+        .or_else(|| {
+            INBOUND_POLICY.with(|p| {
+                p.borrow()
+                    .as_ref()
+                    .and_then(|p| p.get(STRICT_STANDARD_AXIOMS_ENV).cloned())
+            })
+        })
+        .or_else(|| std::env::var(STRICT_STANDARD_AXIOMS_ENV).ok())
+        .is_some_and(|v| v.trim() == "1")
+}
+
 pub(crate) fn request_policy(
     env: &std::collections::HashMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
+    let strict_standard = is_strict_standard_axioms_env(env);
     REQUEST_POLICY_KEYS
         .into_iter()
         .map(|key| {
-            let value = env
-                .get(key)
-                .cloned()
-                .or_else(|| {
-                    INBOUND_POLICY.with(|p| {
+            if strict_standard {
+                // Strict standard-axioms-only mode (`turbo_auto_close` / `turbo_try_candidates`):
+                // NEVER fall back to ambient, inbound, or project-configured allowlists.
+                return (key.to_string(), String::new());
+            }
+            let value = match env.get(key) {
+                Some(explicit) => explicit.clone(),
+                None => INBOUND_POLICY
+                    .with(|p| {
                         p.borrow()
                             .as_ref()
                             .map(|p| p.get(key).cloned().unwrap_or_default())
                     })
-                })
-                .or_else(|| std::env::var(key).ok())
-                .unwrap_or_default();
+                    .or_else(|| std::env::var(key).ok())
+                    .unwrap_or_default(),
+            };
             let mut tags: Vec<_> = value
                 .split(',')
                 .map(str::trim)

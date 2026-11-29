@@ -7165,3 +7165,111 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_race_candidates_wire_max_jobs_cap_hex_roundtrip_and_worker_enforcement() {
+        // Adversarial Finding 2 regression: `encode_multi_decl_zygote_req` must hex-encode the
+        // `race_fork_jobs_cap` column matching `Wire.lean`, and `ZygoteWorker.lean` must parse
+        // and honor `maxJobsCap? = some 1`, `some 2`, and `some 4` (even on a warm pooled worker).
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_fork_jobs = std::env::var_os("TURBO_LEAN_RACE_FORK_JOBS");
+        let prev_max_rss = std::env::var_os("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB");
+        let prev_worker_rss = std::env::var_os("TURBO_LEAN_REPLAY_WORKER_RSS_MB");
+        std::env::remove_var("TURBO_LEAN_RACE_FORK_JOBS");
+        std::env::remove_var("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB");
+        std::env::remove_var("TURBO_LEAN_REPLAY_WORKER_RSS_MB");
+
+        let prefix = "import Init\n";
+        let cands = vec![
+            "theorem wire_cap_t : 1 + 1 = 2 := by exact Nat.add_comm 1 1\n".to_string(),
+            "theorem wire_cap_t : 1 + 1 = 2 := by rfl\n".to_string(),
+            "theorem wire_cap_t : 1 + 1 = 2 := by simp\n".to_string(),
+            "theorem wire_cap_t : 1 + 1 = 2 := by omega\n".to_string(),
+        ];
+
+        // 1. Wire-format hex check: cap column must be even-length hex matching Wire.lean.
+        for (cap, expected_hex) in [(1usize, "31"), (2usize, "32"), (4usize, "34")] {
+            let (_, _, req_line) =
+                encode_multi_decl_zygote_req(prefix, "race_candidates", &cands, &[], Some(cap))
+                    .expect("encode race_candidates with cap");
+            let mode_col = req_line.split('\t').nth(1).expect("mode column");
+            let colon_parts: Vec<&str> = mode_col.split(':').collect();
+            assert_eq!(colon_parts[0], "race_candidates");
+            assert_eq!(
+                colon_parts.len(),
+                4,
+                "expected race_candidates:<targets>:<stubs>:<hex_cap>, got `{mode_col}`"
+            );
+            assert_eq!(
+                colon_parts[3], expected_hex,
+                "cap {cap} must be hex-encoded as `{expected_hex}` (got `{}`)",
+                colon_parts[3]
+            );
+        }
+
+        // 2. Live round-trip against `ZygoteWorker.lean` proving `some 4`, `some 2`, and `some 1`
+        //    are decoded and honored (including across warm worker reuse).
+        let lean_bin = PathBuf::from(
+            crate::lake_build::resolve_lean_bin(Path::new(".")).expect("lean binary"),
+        );
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_zygote_wire_cap_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let store = TurboStore::open(Some(&tmp_dir.join("store"))).unwrap();
+        let hw_cap = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, MAX_RACE_FORK_CONCURRENCY);
+
+        for cap in [4usize, 2usize, 1usize] {
+            let mut env_vars = std::collections::HashMap::new();
+            env_vars.insert("TURBO_LEAN_ZYGOTE_FORK".to_string(), "1".to_string());
+            let req_tuple =
+                encode_multi_decl_zygote_req(prefix, "race_candidates", &cands, &[], Some(cap))
+                    .expect("encode race_candidates");
+            let rep = eval_with_zygote_pool_inner(
+                &store,
+                "leanprover/lean4:v4.35.0",
+                "",
+                &env_vars,
+                &lean_bin,
+                "",
+                false,
+                false,
+                None,
+                Some(30_000),
+                Some(req_tuple),
+                &[],
+                &[],
+                false,
+            )
+            .expect("live ZygoteWorker race_candidates wire round-trip");
+            assert!(rep.ok, "race_candidates cap={cap} must succeed: {rep:?}");
+            let expected_effective = cap.min(hw_cap);
+            assert_eq!(
+                rep.race_fork_jobs,
+                Some(expected_effective),
+                "ZygoteWorker.lean must parse and honor hex wire cap={cap} (hw_cap={hw_cap}): {rep:?}"
+            );
+        }
+
+        match prev_fork_jobs {
+            Some(v) => std::env::set_var("TURBO_LEAN_RACE_FORK_JOBS", v),
+            None => std::env::remove_var("TURBO_LEAN_RACE_FORK_JOBS"),
+        }
+        match prev_max_rss {
+            Some(v) => std::env::set_var("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", v),
+            None => std::env::remove_var("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB"),
+        }
+        match prev_worker_rss {
+            Some(v) => std::env::set_var("TURBO_LEAN_REPLAY_WORKER_RSS_MB", v),
+            None => std::env::remove_var("TURBO_LEAN_REPLAY_WORKER_RSS_MB"),
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }

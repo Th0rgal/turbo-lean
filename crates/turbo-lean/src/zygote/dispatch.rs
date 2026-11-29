@@ -99,6 +99,43 @@ pub fn eval_with_zygote_pool_for_targets_and_stubs(
     .map(|(rep, _, _)| rep)
 }
 
+/// Independently kernel-verify and audit real transitive axioms (`Lean.collectAxioms`) of
+/// `target_decls` in an UNSTUBBED prefix + target shard (`allow_stub = false`, `allow_sorry = true`).
+/// Unrelated earlier `sorry` theorems elaborate without aborting, while `reply.target_axioms`
+/// reports the complete transitive axiom closure of `target_decls` (including any `sorryAx`
+/// reachable through earlier `sorry`-stubbed lemmas). Never writes to `ZYGOTE_VERIFIED_SHARD_CACHE`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_with_zygote_pool_for_target_axiom_audit(
+    store: &TurboStore,
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    unstubbed_shard_source: &str,
+    target_decls: &[String],
+    timeout_ms: Option<u64>,
+    lean_args: &[String],
+) -> Result<ZygoteEvalReply> {
+    eval_with_zygote_pool_inner_ext(
+        store,
+        toolchain,
+        req_lean_path,
+        env_vars,
+        lean_bin,
+        unstubbed_shard_source,
+        false,
+        false,
+        None,
+        timeout_ms,
+        None,
+        lean_args,
+        target_decls,
+        false,
+        true,
+        false,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn eval_with_zygote_pool_for_targets_modulo_sorry(
     store: &TurboStore,
@@ -419,24 +456,19 @@ pub(crate) fn resolve_zygote_context(
     let (lake_inputs_digest, lake_inputs_uncacheable) =
         compute_lean_path_lake_inputs_digest(&effective_lean_path, env_vars);
     // Workers enforce the axiom policy they were spawned with: key them (and their replies) by it.
-    let extra_axioms: Vec<String> = env_vars
-        .get(crate::splitter::ALLOWED_AXIOMS_ENV)
-        .map(|s| {
-            s.split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(String::from)
-                .collect()
-        })
-        .unwrap_or_else(|| {
-            request_policy(env_vars)[crate::splitter::ALLOWED_AXIOMS_ENV]
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .collect()
-        });
     let policy = request_policy(env_vars);
-    let policy_digest = blake3::hash(&serde_json::to_vec(&policy).expect("policy serializes")).to_hex().to_string();
+    let strict_standard = is_strict_standard_axioms_env(env_vars);
+    let extra_axioms: Vec<String> = policy[crate::splitter::ALLOWED_AXIOMS_ENV]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let policy_digest = blake3::hash(
+        &serde_json::to_vec(&(&policy, strict_standard)).expect("policy serializes"),
+    )
+    .to_hex()
+    .to_string();
     let toolchain_policy = format!(
         "{}#{}#{}",
         toolchain,
@@ -799,7 +831,13 @@ pub(super) fn eval_with_zygote_pool_attempt(
     pre_resolved_context: Option<&ResolvedZygoteContext>,
 ) -> Result<(ZygoteEvalReply, ClosureBinding, String)> {
     let mut effective_env = env_vars.clone();
+    let strict_standard = is_strict_standard_axioms_env(env_vars);
     effective_env.extend(request_policy(env_vars));
+    if strict_standard {
+        effective_env.insert(STRICT_STANDARD_AXIOMS_ENV.to_string(), "1".to_string());
+    } else {
+        effective_env.remove(STRICT_STANDARD_AXIOMS_ENV);
+    }
     let env_vars = &effective_env;
     crate::module_builder::validate_lean_args(lean_args)?;
     let default_timeout_ms = if eval_mode { 900_000 } else { 90_000 };
@@ -956,6 +994,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
         #[cfg(not(target_os = "linux"))]
         let child_lean_path = effective_lean_path.clone();
 
+        if !strict_standard {
+            cmd.env_remove(STRICT_STANDARD_AXIOMS_ENV);
+        }
         cmd.envs(&worker_env)
             .env("LEAN_STACK_SIZE_KB", default_stack_kb)
             .env("LEAN_PATH", &child_lean_path)
@@ -2253,7 +2294,7 @@ pub(super) fn encode_multi_decl_zygote_req(
             mode,
             hex_encode_bytes(targets.join("\n").as_bytes()),
             hex_encode_bytes(stubs.join("\n").as_bytes()),
-            bounded
+            hex_encode_bytes(bounded.to_string().as_bytes())
         )
     } else if stubs.is_empty() && targets.is_empty() {
         mode.to_string()
@@ -2526,8 +2567,6 @@ pub fn eval_candidates_race_via_zygote_with_timeout(
         });
     }
     let fork_jobs = race_fork_concurrency_budget_for_env(candidate_decl_sources.len(), Some(env_vars))?;
-    let mut budgeted_env = env_vars.clone();
-    budgeted_env.insert("TURBO_LEAN_RACE_FORK_JOBS".to_string(), fork_jobs.to_string());
     let req_tuple = encode_multi_decl_zygote_req(
         prefix_source,
         "race_candidates",
@@ -2539,7 +2578,7 @@ pub fn eval_candidates_race_via_zygote_with_timeout(
         store,
         toolchain,
         req_lean_path,
-        &budgeted_env,
+        env_vars,
         lean_bin,
         "",
         false,

@@ -278,6 +278,13 @@ pub struct ZygoteEvalReply {
     pub candidate_failures: Vec<CandidateFailureDigest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub batch_diagnostics: Vec<BatchDiagEntry>,
+    /// Real transitive kernel axioms reachable from audited target declarations (`Lean.collectAxioms`).
+    /// `None` when the worker did not audit target axioms (callers requiring strict axiom audits fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_axioms: Option<Vec<String>>,
+    /// Effective fork concurrency cap parsed and honored by `ZygoteWorker.lean` in `race_candidates` mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub race_fork_jobs: Option<usize>,
 }
 
 /// Version of the host-side reply vetting (`StderrScan` + `mark_runtime_panic` + `decl_types`).

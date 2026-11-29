@@ -212,6 +212,20 @@ def jsonKvObj (kvs : List (String × String)) : String :=
     (`zygote.rs`, `ZYGOTE_STDERR_REPLY_MARK`) waits for it and then knows whether the request panicked. -/
 def stderrReplyMark : String := "[TurboLean.ZygoteWorker] reply"
 
+/-- Decode a hex-encoded `race_candidates` fork concurrency cap column (e.g. `"34"` -> `some 4`).
+    Follows `Wire.lean` hex encoding strictly (odd-length/empty columns return `none`). -/
+def parseRaceForkCapHex? (hexCol : String) : Option Nat :=
+  let bytes := hexCol.trimAscii.toString.toUTF8
+  if bytes.size == 0 || bytes.size % 2 != 0 then none
+  else (decodeHexToString hexCol.trimAscii.toString).trimAscii.toString.toNat?
+
+/-- Format optional target transitive axioms as an additive JSON suffix (`,"target_axioms":[...]`).
+    Emitted ONLY when the target declaration was actually audited via `Lean.collectAxioms`. -/
+def targetAxiomsJsonSuffix (targetAxioms? : Option (List String)) : String :=
+  match targetAxioms? with
+  | some axs => s!",\"target_axioms\":[{jsonStrList axs}]"
+  | none => ""
+
 /-- Emit a single-line JSON Zygote reply and flush `stdout`. -/
 def emitZygoteReply (stdout : IO.FS.Stream) (ok : Bool) (winIdx? : Option String) (kgActive importOk envHit prefHit : Bool)
     (importUs prefixUs elabUs hbs nodes subVerified : Nat) (outStr : String) (msgs errs used : List String)

@@ -1197,6 +1197,34 @@ pub const MAX_TRY_CANDIDATES: usize = 16;
 /// Maximum number of parallel closer candidates raced by `turbo_auto_close` under the PR #513 RAM budget.
 pub const MAX_AUTO_CLOSE_CANDIDATES: usize = MAX_TRY_CANDIDATES;
 
+/// Safe timeout bounds for `turbo_auto_close` (`1..=300_000` ms).
+pub const MIN_AUTO_CLOSE_TIMEOUT_MS: u64 = 1;
+pub const MAX_AUTO_CLOSE_TIMEOUT_MS: u64 = 300_000;
+
+pub(crate) fn clamp_auto_close_timeout_ms(timeout_ms: Option<u64>) -> Option<u64> {
+    timeout_ms.map(|ms| ms.clamp(MIN_AUTO_CLOSE_TIMEOUT_MS, MAX_AUTO_CLOSE_TIMEOUT_MS))
+}
+
+/// Build a strict standard-axioms-only execution environment (`{propext, Quot.sound, Classical.choice}`
+/// only) for `turbo_auto_close` and `turbo_try_candidates`. Clears every policy allowlist key and
+/// sets `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1` so neither `request_policy` nor `KernelAudit.lean`
+/// can ever fall back to ambient, inbound, or `turbo-lean.toml` allowlists.
+pub(crate) fn build_strict_soundness_env(
+    base_env: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut strict_env = base_env.clone();
+    for key in crate::zygote::REQUEST_POLICY_KEYS {
+        strict_env.remove(&format!("{key}_FROM_CONFIG"));
+        strict_env.insert(key.to_string(), String::new());
+    }
+    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_FROM_CONFIG_ENV);
+    strict_env.insert(
+        crate::zygote::STRICT_STANDARD_AXIOMS_ENV.to_string(),
+        "1".to_string(),
+    );
+    strict_env
+}
+
 /// Token-Compacting Surgical Formatter (`compact_for_llm`). Every cut is UTF-8 safe; on failure
 /// the tactic state survives as `goals` (≤ [`COMPACT_GOALS_BYTES`]) with deterministic Lean 4
 /// `hints`, while successful steps keep only their compact metadata.
@@ -2385,22 +2413,120 @@ pub(crate) fn splice_candidate_into_file_source(
     Ok(out)
 }
 
-/// Returns `Err(reason)` if either the winning reply or the candidate source uses `sorry`/`sorryAx`,
-/// `admit`, `axiom`, checking-weakening options, or `native_decide`/`Lean.ofReduceBool`/
-/// `Lean.ofReduceNat`/`Lean.trustCompiler`/native `bv_decide` axioms.
-pub(crate) fn check_winner_soundness_gate(
+/// Real audited transitive axiom counts for a target declaration (from `Lean.collectAxioms`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct TargetAxiomAuditCounts {
+    pub sorry_ax: usize,
+    pub native_decide: usize,
+    pub of_reduce_nat: usize,
+    pub trust_compiler: usize,
+    pub custom_axioms: usize,
+    pub disallowed_axioms: Vec<String>,
+}
+
+impl TargetAxiomAuditCounts {
+    pub(crate) fn has_disallowed(&self) -> bool {
+        self.sorry_ax > 0
+            || self.native_decide > 0
+            || self.of_reduce_nat > 0
+            || self.trust_compiler > 0
+            || self.custom_axioms > 0
+    }
+}
+
+/// Classify the real transitive axioms reported by `Lean.collectAxioms` for a target declaration.
+/// Only `{propext, Quot.sound, Classical.choice}` are permitted; every other axiom increments
+/// its corresponding counter and is recorded in `disallowed_axioms`.
+pub(crate) fn audit_target_axioms(axioms: &[String]) -> TargetAxiomAuditCounts {
+    let mut counts = TargetAxiomAuditCounts::default();
+    for ax in axioms {
+        let a = ax.trim();
+        if a.is_empty()
+            || a == "propext"
+            || a == "Quot.sound"
+            || a == "Classical.choice"
+        {
+            continue;
+        }
+        if a == "sorryAx" || a.ends_with(".sorryAx") {
+            counts.sorry_ax += 1;
+        } else if a == "Lean.ofReduceBool"
+            || a == "ofReduceBool"
+            || a.ends_with(".ofReduceBool")
+            || a.contains("._native.native_decide.ax_")
+            || a.contains(".native_decide.ax_")
+            || a.contains("._native.bv_decide.ax_")
+            || a.contains(".bv_decide.ax_")
+        {
+            counts.native_decide += 1;
+        } else if a == "Lean.ofReduceNat"
+            || a == "ofReduceNat"
+            || a.ends_with(".ofReduceNat")
+        {
+            counts.of_reduce_nat += 1;
+        } else if a == "Lean.trustCompiler"
+            || a == "trustCompiler"
+            || a.ends_with(".trustCompiler")
+        {
+            counts.trust_compiler += 1;
+        } else {
+            counts.custom_axioms += 1;
+        }
+        counts.disallowed_axioms.push(a.to_string());
+    }
+    counts
+}
+
+/// Compute audited axiom counts from a non-closing reply (preferring real `target_axioms` when
+/// available, otherwise reflecting any reported `used_sorry` / `sorry_decls` / `used_constants`).
+pub(crate) fn audit_counts_from_unclosed_reply(
+    reply: &crate::zygote::ZygoteEvalReply,
+) -> TargetAxiomAuditCounts {
+    if let Some(ref axs) = reply.target_axioms {
+        return audit_target_axioms(axs);
+    }
+    let mut counts = TargetAxiomAuditCounts::default();
+    if reply.used_sorry || !reply.sorry_decls.is_empty() {
+        counts.sorry_ax = reply.sorry_decls.len().max(1);
+        counts.disallowed_axioms.push("sorryAx".to_string());
+    }
+    for c in &reply.used_constants {
+        if c == "sorryAx" || c.ends_with(".sorryAx") {
+            counts.sorry_ax += 1;
+            counts.disallowed_axioms.push(c.clone());
+        } else if c == "Lean.ofReduceBool"
+            || c == "ofReduceBool"
+            || c.ends_with(".ofReduceBool")
+            || c.contains("._native.native_decide.ax_")
+            || c.contains(".native_decide.ax_")
+            || c.contains("._native.bv_decide.ax_")
+            || c.contains(".bv_decide.ax_")
+        {
+            counts.native_decide += 1;
+            counts.disallowed_axioms.push(c.clone());
+        } else if c == "Lean.ofReduceNat"
+            || c == "ofReduceNat"
+            || c.ends_with(".ofReduceNat")
+        {
+            counts.of_reduce_nat += 1;
+            counts.disallowed_axioms.push(c.clone());
+        } else if c == "Lean.trustCompiler"
+            || c == "trustCompiler"
+            || c.ends_with(".trustCompiler")
+        {
+            counts.trust_compiler += 1;
+            counts.disallowed_axioms.push(c.clone());
+        }
+    }
+    counts
+}
+
+/// Check candidate source and reply constants for forbidden soundness escapes (without failing on
+/// unrelated earlier `sorry` declarations in an unstubbed prefix audit).
+fn check_candidate_source_and_constants(
     reply: &crate::zygote::ZygoteEvalReply,
     candidate_src: &str,
 ) -> Result<()> {
-    anyhow::ensure!(
-        reply.ok && reply.import_ok && reply.kernel_gate_active && !reply.crashed && !reply.timed_out,
-        "winning candidate did not pass kernel-gated verification"
-    );
-    anyhow::ensure!(
-        !reply.used_sorry && reply.sorry_decls.is_empty(),
-        "winning candidate relies on sorryAx ({:?})",
-        reply.sorry_decls
-    );
     crate::splitter::reject_checking_weakening(candidate_src)?;
     for c in &reply.used_constants {
         if c == "sorryAx"
@@ -2414,6 +2540,8 @@ pub(crate) fn check_winner_soundness_gate(
             || c == "Lean.trustCompiler"
             || c == "trustCompiler"
             || c.ends_with(".trustCompiler")
+            || c.contains("._native.native_decide.ax_")
+            || c.contains(".native_decide.ax_")
             || c.contains("._native.bv_decide.ax_")
             || c.contains(".bv_decide.ax_")
         {
@@ -2441,14 +2569,35 @@ pub(crate) fn check_winner_soundness_gate(
     Ok(())
 }
 
-/// Enforce strict progress for `turbo_auto_close`: the independently re-verified spliced
-/// declaration must pass [`check_winner_soundness_gate`], have zero errors, zero unsolved goals,
-/// zero `sorry`/`admit` tokens, and preserve exact shard count, `rooted_name`, and `stmt_hash`.
+/// Returns `Err(reason)` if either the winning reply or the candidate source uses `sorry`/`sorryAx`,
+/// `admit`, `axiom`, checking-weakening options, or `native_decide`/`Lean.ofReduceBool`/
+/// `Lean.ofReduceNat`/`Lean.trustCompiler`/native `bv_decide` axioms.
+pub(crate) fn check_winner_soundness_gate(
+    reply: &crate::zygote::ZygoteEvalReply,
+    candidate_src: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        reply.ok && reply.import_ok && reply.kernel_gate_active && !reply.crashed && !reply.timed_out,
+        "winning candidate did not pass kernel-gated verification"
+    );
+    anyhow::ensure!(
+        !reply.used_sorry && reply.sorry_decls.is_empty(),
+        "winning candidate relies on sorryAx ({:?})",
+        reply.sorry_decls
+    );
+    check_candidate_source_and_constants(reply, candidate_src)
+}
+
+/// Enforce strict progress for `turbo_auto_close`: the independently re-verified unstubbed
+/// declaration must pass kernel verification, report real transitive `target_axioms` with zero
+/// disallowed axioms (`0 sorryAx`, `0 Lean.ofReduceBool`/`native_decide`, `0 Lean.ofReduceNat`,
+/// `0 Lean.trustCompiler`, `0 custom axioms`), have zero errors, zero unsolved goals, zero
+/// `sorry`/`admit` tokens, and preserve exact shard count, `rooted_name`, and `stmt_hash`.
 ///
 /// `target_line_in_shard`, when `Some(ln)`, identifies the 1-indexed start line of `decl` inside
-/// the reconstructed isolated shard (where earlier prefix theorems are intentionally stubbed with
-/// `sorry` and exempted from `auditNewKernelDecls` while `decl` itself is strictly audited with
-/// `0 sorryAx`). Any sorry warning at or after `ln` (or without a line number) is rejected.
+/// the reconstructed unstubbed shard (where unrelated earlier WIP theorems may still have `sorry`
+/// warnings strictly before `ln`, while `decl`'s own transitive axiom closure is strictly audited
+/// via `Lean.collectAxioms` to contain 0 `sorryAx`).
 pub(crate) fn check_strict_progress_closed(
     verify_rep: &crate::zygote::ZygoteEvalReply,
     winning_candidate: &str,
@@ -2457,13 +2606,54 @@ pub(crate) fn check_strict_progress_closed(
     orig_shard: &crate::splitter::TheoremShard,
     decl: &str,
     target_line_in_shard: Option<usize>,
-) -> Result<()> {
-    check_winner_soundness_gate(verify_rep, winning_candidate)?;
+) -> Result<TargetAxiomAuditCounts> {
+    anyhow::ensure!(
+        verify_rep.ok
+            && verify_rep.import_ok
+            && verify_rep.kernel_gate_active
+            && !verify_rep.crashed
+            && !verify_rep.timed_out,
+        "strict progress failed: winning candidate did not pass kernel-gated re-verification"
+    );
     anyhow::ensure!(
         verify_rep.errors.is_empty(),
         "strict progress failed: re-verification emitted errors ({:?})",
         verify_rep.errors
     );
+    let target_axioms = verify_rep.target_axioms.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "strict progress failed: worker did not report transitive target_axioms for `{decl}` (fail-closed)"
+        )
+    })?;
+    let axiom_counts = audit_target_axioms(target_axioms);
+    anyhow::ensure!(
+        !axiom_counts.has_disallowed(),
+        "strict progress failed: declaration `{decl}` transitively depends on disallowed axiom(s): {:?} (sorry_ax={}, native_decide={}, of_reduce_nat={}, trust_compiler={}, custom_axioms={})",
+        axiom_counts.disallowed_axioms,
+        axiom_counts.sorry_ax,
+        axiom_counts.native_decide,
+        axiom_counts.of_reduce_nat,
+        axiom_counts.trust_compiler,
+        axiom_counts.custom_axioms,
+    );
+    let target_decl_canon = crate::splitter::canonicalize_lean_name(orig_shard.decl_name());
+    let target_rooted_canon = crate::splitter::canonicalize_lean_name(
+        orig_shard
+            .rooted_name()
+            .strip_prefix("_root_.")
+            .unwrap_or(&orig_shard.rooted_name()),
+    );
+    for sd in &verify_rep.sorry_decls {
+        let sd_canon = crate::splitter::canonicalize_lean_name(
+            sd.strip_prefix("_root_.").unwrap_or(sd.as_str()),
+        );
+        anyhow::ensure!(
+            sd_canon != target_decl_canon && sd_canon != target_rooted_canon,
+            "strict progress failed: target declaration `{decl}` reported in sorry_decls ({:?})",
+            verify_rep.sorry_decls
+        );
+    }
+    check_candidate_source_and_constants(verify_rep, winning_candidate)?;
     for msg in &verify_rep.messages {
         anyhow::ensure!(
             count_turnstiles(msg) == 0 && !msg.contains("unsolved goals"),
@@ -2472,12 +2662,12 @@ pub(crate) fn check_strict_progress_closed(
         if msg.contains("declaration uses 'sorry'") || msg.contains("declaration uses `sorry`") {
             let msg_line = extract_first_line_col(msg)
                 .and_then(|lc| lc.split(':').next()?.parse::<usize>().ok());
-            let is_prefix_stub_warning = matches!(
+            let is_unrelated_prefix_warning = matches!(
                 (msg_line, target_line_in_shard),
                 (Some(ml), Some(tl)) if ml > 0 && ml < tl
             );
             anyhow::ensure!(
-                is_prefix_stub_warning,
+                is_unrelated_prefix_warning,
                 "strict progress failed: target declaration still reports sorry usage ({msg})"
             );
         }
@@ -2512,7 +2702,7 @@ pub(crate) fn check_strict_progress_closed(
             );
         }
     }
-    Ok(())
+    Ok(axiom_counts)
 }
 
 fn count_turnstiles(text: &str) -> usize {
@@ -2821,10 +3011,7 @@ pub fn execute_mcp_try_candidates(
         }
     }
 
-    let mut strict_env = exec_env.env_vars.clone();
-    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_ENV);
-    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_FROM_CONFIG_ENV);
-    strict_env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.to_string(), String::new());
+    let strict_env = build_strict_soundness_env(&exec_env.env_vars);
 
     let reply = match crate::zygote::eval_candidates_race_via_zygote_with_timeout(
         &exec_env.store,
@@ -2885,8 +3072,8 @@ pub fn execute_mcp_try_candidates(
                             win_idx
                         ));
                     }
-                    // Full strict kernel verification of the spliced target shard (0 sorryAx / 0 native_decide).
-                    let full_spliced_shard = match crate::splitter::reconstruct_single_shard_source(
+                    // Full strict kernel verification + real transitive axiom audit of the unstubbed spliced target shard.
+                    let full_spliced_shard = match crate::splitter::reconstruct_unstubbed_shard_source(
                         &spliced_file_src,
                         decl,
                     ) {
@@ -2904,7 +3091,7 @@ pub fn execute_mcp_try_candidates(
                             ))
                         }
                     };
-                    let verify_rep = match crate::zygote::eval_with_zygote_pool_for_targets(
+                    let verify_rep = match crate::zygote::eval_with_zygote_pool_for_target_axiom_audit(
                         &exec_env.store,
                         &exec_env.toolchain,
                         &exec_env.local_lean_path,
@@ -2923,9 +3110,23 @@ pub fn execute_mcp_try_candidates(
                             ))
                         }
                     };
-                    if let Err(gate_err) =
-                        check_winner_soundness_gate(&verify_rep, &candidates[win_idx])
-                    {
+                    let target_line_in_shard = {
+                        let shard_split =
+                            crate::splitter::split_lean_source_fast_no_cone(&full_spliced_shard, &[]);
+                        crate::splitter::find_decl_shard_index(&shard_split.shards, decl)
+                            .ok()
+                            .flatten()
+                            .map(|idx| shard_split.shards[idx].start_line)
+                    };
+                    if let Err(gate_err) = check_strict_progress_closed(
+                        &verify_rep,
+                        &candidates[win_idx],
+                        src_text,
+                        &spliced_file_src,
+                        &shard,
+                        decl,
+                        target_line_in_shard,
+                    ) {
                         return err_reply(format!(
                             "Winner {} rejected by apply_winner soundness gate (file untouched): {gate_err:#}",
                             win_idx
@@ -3254,6 +3455,7 @@ pub fn execute_mcp_auto_close(
     if decl.trim().is_empty() {
         return err_reply("Missing required `decl` parameter".to_string());
     }
+    let timeout_ms = clamp_auto_close_timeout_ms(timeout_ms);
     let portfolio = match AutoClosePortfolio::parse(portfolio_raw) {
         Ok(p) => p,
         Err(e) => return err_reply(format!("{e:#}")),
@@ -3312,11 +3514,9 @@ pub fn execute_mcp_auto_close(
         }
     }
 
-    // Strict soundness environment: empty allowed axioms -> only {propext, Quot.sound, Classical.choice}.
-    let mut strict_env = exec_env.env_vars.clone();
-    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_ENV);
-    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_FROM_CONFIG_ENV);
-    strict_env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.to_string(), String::new());
+    // Strict soundness environment: standard axioms only ({propext, Quot.sound, Classical.choice}),
+    // never falling back to ambient, inbound, or project-configured allowlists.
+    let strict_env = build_strict_soundness_env(&exec_env.env_vars);
 
     let fork_concurrency =
         match crate::zygote::race_fork_concurrency_budget_for_env(candidates.len(), Some(&strict_env))
@@ -3324,10 +3524,6 @@ pub fn execute_mcp_auto_close(
             Ok(jobs) => jobs,
             Err(e) => return err_reply(format!("{e:#}")),
         };
-    strict_env.insert(
-        "TURBO_LEAN_RACE_FORK_JOBS".to_string(),
-        fork_concurrency.to_string(),
-    );
 
     let reply = match crate::zygote::eval_candidates_race_via_zygote_with_timeout(
         &exec_env.store,
@@ -3364,7 +3560,9 @@ pub fn execute_mcp_auto_close(
                             ))
                         }
                     };
-                let full_spliced_shard = match crate::splitter::reconstruct_single_shard_source(
+                // Reconstruct UNSTUBBED prefix + spliced target so Lean.collectAxioms audits the
+                // target's true transitive axioms (catching sorryAx through earlier sorry lemmas).
+                let full_spliced_shard = match crate::splitter::reconstruct_unstubbed_shard_source(
                     &spliced_file_src,
                     decl,
                 ) {
@@ -3377,13 +3575,14 @@ pub fn execute_mcp_auto_close(
                     }
                     Err(e) => {
                         return err_reply(format!(
-                            "Auto-close winner {} refused by strict progress gate: failed to reconstruct spliced shard: {e:#}",
+                            "Auto-close winner {} refused by strict progress gate: failed to reconstruct unstubbed spliced shard: {e:#}",
                             win_idx
                         ))
                     }
                 };
-                // Independent strict kernel re-verification (ALWAYS run, even when apply_winner=false).
-                let verify_rep = match crate::zygote::eval_with_zygote_pool_for_targets(
+                // Independent strict kernel re-verification + real transitive axiom audit
+                // (ALWAYS run, even when apply_winner=false).
+                let verify_rep = match crate::zygote::eval_with_zygote_pool_for_target_axiom_audit(
                     &exec_env.store,
                     &exec_env.toolchain,
                     &exec_env.local_lean_path,
@@ -3410,7 +3609,7 @@ pub fn execute_mcp_auto_close(
                         .flatten()
                         .map(|idx| shard_split.shards[idx].start_line)
                 };
-                if let Err(progress_err) = check_strict_progress_closed(
+                let audited_counts = match check_strict_progress_closed(
                     &verify_rep,
                     winning_closer,
                     src_text,
@@ -3419,11 +3618,36 @@ pub fn execute_mcp_auto_close(
                     decl,
                     target_line_in_shard,
                 ) {
-                    return err_reply(format!(
-                        "Auto-close winner {} rejected by strict progress/soundness gate (file untouched): {progress_err:#}",
-                        win_idx
-                    ));
-                }
+                    Ok(c) => c,
+                    Err(progress_err) => {
+                        let fail_counts = verify_rep
+                            .target_axioms
+                            .as_deref()
+                            .map(audit_target_axioms)
+                            .unwrap_or_else(|| audit_counts_from_unclosed_reply(&verify_rep));
+                        return serde_json::json!({
+                            "ok": false,
+                            "closed": false,
+                            "kind": "error",
+                            "decl": shard.decl_name(),
+                            "file": file.display().to_string(),
+                            "portfolio": portfolio.as_str(),
+                            "applied": false,
+                            "had_sorry_before": had_sorry_before,
+                            "sorry_ax": fail_counts.sorry_ax,
+                            "native_decide": fail_counts.native_decide,
+                            "of_reduce_nat": fail_counts.of_reduce_nat,
+                            "trust_compiler": fail_counts.trust_compiler,
+                            "custom_axioms": fail_counts.custom_axioms,
+                            "disallowed_axioms": fail_counts.disallowed_axioms,
+                            "error": format!(
+                                "Auto-close winner {} rejected by strict progress/soundness gate (file untouched): {progress_err:#}",
+                                win_idx
+                            ),
+                            "ms": elapsed(),
+                        });
+                    }
+                };
                 let mut applied = false;
                 if apply_winner {
                     if let Err(e) = atomic_write_confined_if_unchanged(
@@ -3440,6 +3664,7 @@ pub fn execute_mcp_auto_close(
                     applied = true;
                 }
                 let total_ms = elapsed();
+                let effective_fork_concurrency = reply.race_fork_jobs.unwrap_or(fork_concurrency);
                 let out = serde_json::json!({
                     "ok": true,
                     "closed": true,
@@ -3450,14 +3675,14 @@ pub fn execute_mcp_auto_close(
                     "winning_closer": winning_closer,
                     "applied": applied,
                     "candidates_tried": candidates.len(),
-                    "fork_concurrency": fork_concurrency,
+                    "fork_concurrency": effective_fork_concurrency,
                     "stmt_hash": shard.stmt_hash,
                     "had_sorry_before": had_sorry_before,
-                    "sorry_ax": 0,
-                    "native_decide": 0,
-                    "of_reduce_nat": 0,
-                    "trust_compiler": 0,
-                    "custom_axioms": 0,
+                    "sorry_ax": audited_counts.sorry_ax,
+                    "native_decide": audited_counts.native_decide,
+                    "of_reduce_nat": audited_counts.of_reduce_nat,
+                    "trust_compiler": audited_counts.trust_compiler,
+                    "custom_axioms": audited_counts.custom_axioms,
                     "proof_term_nodes": verify_rep.proof_term_nodes.max(reply.proof_term_nodes),
                     "heartbeats": reply.heartbeats.saturating_add(verify_rep.heartbeats),
                     "ms": total_ms,
@@ -3570,17 +3795,30 @@ pub fn execute_mcp_auto_close(
     );
     out.insert(
         "fork_concurrency".to_string(),
-        serde_json::json!(fork_concurrency),
+        serde_json::json!(reply.race_fork_jobs.unwrap_or(fork_concurrency)),
     );
     out.insert(
         "had_sorry_before".to_string(),
         serde_json::json!(had_sorry_before),
     );
-    out.insert("sorry_ax".to_string(), serde_json::json!(0));
-    out.insert("native_decide".to_string(), serde_json::json!(0));
-    out.insert("of_reduce_nat".to_string(), serde_json::json!(0));
-    out.insert("trust_compiler".to_string(), serde_json::json!(0));
-    out.insert("custom_axioms".to_string(), serde_json::json!(0));
+    let unclosed_counts = audit_counts_from_unclosed_reply(&reply);
+    out.insert("sorry_ax".to_string(), serde_json::json!(unclosed_counts.sorry_ax));
+    out.insert(
+        "native_decide".to_string(),
+        serde_json::json!(unclosed_counts.native_decide),
+    );
+    out.insert(
+        "of_reduce_nat".to_string(),
+        serde_json::json!(unclosed_counts.of_reduce_nat),
+    );
+    out.insert(
+        "trust_compiler".to_string(),
+        serde_json::json!(unclosed_counts.trust_compiler),
+    );
+    out.insert(
+        "custom_axioms".to_string(),
+        serde_json::json!(unclosed_counts.custom_axioms),
+    );
     out.insert(
         "goal_count".to_string(),
         serde_json::json!(primary_goal_count),
@@ -3985,7 +4223,7 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
             mcp_tool_schema("turbo_agent_step", "Stage 0 (CAS/hygiene) -> Stage 1 (TPU/LNIR Fast-Check + Vacuity Gate) -> Stage 2 (Zygote + Accelerators) surgical verification funnel with 4x-10x token compaction.", json!({"file":{"type":"string"},"decl":{"type":"string"},"compact":{"type":"boolean","default":true},"tpu":{"type":"boolean","default":true}}), &["file"]),
             mcp_tool_schema("turbo_check_decl", "Check a single declaration or file in isolation with PrefixEnv sharding and compact diagnostics.", json!({"file":{"type":"string"},"decl":{"type":"string"},"project_dir":{"type":"string"},"compact":{"type":"boolean","default":true}}), &["file"]),
             mcp_tool_schema("turbo_try_candidates", "Race up to 16 candidate proofs for a single declaration in parallel via CoW-forked Zygote workers without touching disk unless apply_winner=true and the winner passes full verification (0 sorryAx / 0 native_decide).", json!({"file":{"type":"string"},"decl":{"type":"string"},"candidates":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"}}), &["file", "decl", "candidates"]),
-            mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"}}), &["file", "decl"]),
+            mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}), &["file", "decl"]),
             mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
             mcp_tool_schema("turbo_fast_check", "Unified multi-backend (`auto` | `cpu` | `gpu` | `tpu`) single-theorem or batch counterexample search with local witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"auto"},"compact":{"type":"boolean","default":true}}), &[]),
             mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing) & Tier 2 (unused private decls, horizontal packing) specification audit on a Lean file or declaration in < 1 ms.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false}}), &["file"]),
@@ -4003,12 +4241,19 @@ pub fn handle_mcp_jsonrpc_request(
     default_project_dir: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Option<serde_json::Value> {
-    let _timeout = crate::zygote::McpTimeoutGuard::new(
-        req.as_object()
-            .and_then(|object| object.get("timeout_ms"))
-            .or_else(|| req.pointer("/params/arguments/timeout_ms"))
-            .and_then(|v| v.as_u64()),
-    );
+    let raw_req_timeout = req
+        .as_object()
+        .and_then(|object| object.get("timeout_ms"))
+        .or_else(|| req.pointer("/params/arguments/timeout_ms"))
+        .and_then(|v| v.as_u64());
+    let guarded_timeout = if req.pointer("/params/name").and_then(|v| v.as_str())
+        == Some("turbo_auto_close")
+    {
+        clamp_auto_close_timeout_ms(raw_req_timeout)
+    } else {
+        raw_req_timeout
+    };
+    let _timeout = crate::zygote::McpTimeoutGuard::new(guarded_timeout);
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     let id_opt = req.get("id").cloned();
     #[cfg(not(test))]
@@ -4145,7 +4390,9 @@ pub fn handle_mcp_jsonrpc_request(
                         .get("apply_winner")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                    let timeout_ms = clamp_auto_close_timeout_ms(
+                        args.get("timeout_ms").and_then(|v| v.as_u64()),
+                    );
                     let portfolio_bad = args
                         .get("portfolio")
                         .is_some_and(|v| !v.is_null() && !v.is_string());
@@ -6787,6 +7034,7 @@ theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
             used_sorry: false,
             sorry_decls: Vec::new(),
             used_constants: vec!["Nat.add_comm".to_string()],
+            target_axioms: Some(vec!["propext".to_string()]),
             ..Default::default()
         };
 
@@ -6939,6 +7187,253 @@ theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
                 .is_err(),
             "strict progress must reject unchanged sorry declaration"
         );
+
+        // 6. Fail-closed on missing target_axioms or any transitive disallowed axiom.
+        let mut missing_ax_rep = base_reply();
+        missing_ax_rep.target_axioms = None;
+        assert!(
+            check_strict_progress_closed(&missing_ax_rep, "by simp", orig_src, &good_spliced, shard, "p", Some(2))
+                .is_err(),
+            "strict progress must fail closed when target_axioms is None"
+        );
+        for (bad_ax, field) in [
+            ("sorryAx", "sorry_ax"),
+            ("Lean.ofReduceBool", "native_decide"),
+            ("Lean.ofReduceNat", "of_reduce_nat"),
+            ("Lean.trustCompiler", "trust_compiler"),
+            ("Custom.BadAx", "custom_axioms"),
+        ] {
+            let mut bad_ax_rep = base_reply();
+            bad_ax_rep.target_axioms = Some(vec!["propext".to_string(), bad_ax.to_string()]);
+            let err = check_strict_progress_closed(
+                &bad_ax_rep,
+                "by simp",
+                orig_src,
+                &good_spliced,
+                shard,
+                "p",
+                Some(2),
+            )
+            .expect_err("strict progress must reject transitive disallowed axiom");
+            assert!(
+                err.to_string().contains(bad_ax),
+                "error for {field} should mention {bad_ax}: {err:#}"
+            );
+        }
+
+        // 7. timeout_ms clamping bounds (1..=300_000 ms).
+        assert_eq!(clamp_auto_close_timeout_ms(None), None);
+        assert_eq!(clamp_auto_close_timeout_ms(Some(0)), Some(MIN_AUTO_CLOSE_TIMEOUT_MS));
+        assert_eq!(clamp_auto_close_timeout_ms(Some(15_000)), Some(15_000));
+        assert_eq!(
+            clamp_auto_close_timeout_ms(Some(999_999_999)),
+            Some(MAX_AUTO_CLOSE_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn test_auto_close_rejects_transitive_sorry_through_earlier_simp_stub() {
+        // Adversarial Finding 1 regression: when an earlier lemma is `@[simp] theorem stub : f x = 0 := by sorry`,
+        // `turbo_auto_close` on `theorem target : f 5 = 0 := by sorry` MUST detect transitive `sorryAx` via
+        // `Lean.collectAxioms`, FAIL CLOSED (closed=false, ok=false, applied=false, sorry_ax >= 1), and leave
+        // disk untouched — while an independent clean theorem in the SAME file still closes with `sorry_ax == 0`.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("auto_close_transitive_sorry");
+        crate::zygote::clear_inbound_policy();
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_trans_sorry_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join(".cache");
+        let file = dir.join("TransitiveSorryProbe.lean");
+        let orig_src = "\
+import Init
+
+def f (x : Nat) : Nat := x + 1
+
+@[simp] theorem stub (x : Nat) : f x = 0 := by sorry
+
+theorem target : f 5 = 0 := by sorry
+
+theorem clean_target : f 5 = 6 := by sorry
+";
+        fs::write(&file, orig_src).unwrap();
+
+        let res = execute_mcp_auto_close(
+            &file,
+            "target",
+            None,
+            Some("fast"),
+            None,
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(res["ok"], false, "transitive sorryAx MUST fail closed: {res}");
+        assert_eq!(res["closed"], false, "transitive sorryAx MUST NOT report closed=true: {res}");
+        assert_eq!(res["applied"], false, "transitive sorryAx MUST NOT write to disk: {res}");
+        assert!(
+            res["sorry_ax"].as_u64().unwrap_or(0) >= 1,
+            "sorry_ax must reflect real audited transitive count >= 1: {res}"
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            orig_src,
+            "file on disk MUST remain completely untouched after transitive sorryAx rejection"
+        );
+
+        // An independent clean target in the same file (not using `stub`) must still close with sorry_ax == 0.
+        let clean_res = execute_mcp_auto_close(
+            &file,
+            "clean_target",
+            None,
+            Some("fast"),
+            None,
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(clean_res["ok"], true, "independent clean target should close: {clean_res}");
+        assert_eq!(clean_res["closed"], true, "{clean_res}");
+        assert_eq!(clean_res["applied"], true, "{clean_res}");
+        assert_eq!(clean_res["sorry_ax"], 0, "{clean_res}");
+        assert_eq!(clean_res["native_decide"], 0, "{clean_res}");
+        assert_eq!(clean_res["of_reduce_nat"], 0, "{clean_res}");
+        assert_eq!(clean_res["trust_compiler"], 0, "{clean_res}");
+        assert_eq!(clean_res["custom_axioms"], 0, "{clean_res}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_strict_axiom_policy_blocks_of_reduce_nat_under_ambient_wildcard() {
+        // Adversarial Finding 3 regression: ambient `TURBO_LEAN_ALLOWED_AXIOMS=*` (and inbound
+        // `TURBO_LEAN_ALLOWED_AXIOMS=*`) MUST NOT allow `Lean.ofReduceNat` in `turbo_try_candidates`
+        // or `turbo_auto_close`, even when >32 filler constants would push it past `used_constants` truncation.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("auto_close_of_reduce_nat_bypass");
+        let prev_ax = std::env::var_os(crate::splitter::ALLOWED_AXIOMS_ENV);
+        std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, "*");
+        let mut inbound = std::collections::BTreeMap::new();
+        inbound.insert(crate::splitter::ALLOWED_AXIOMS_ENV.to_string(), "*".to_string());
+        crate::zygote::set_inbound_policy(inbound);
+
+        // 1. Unit check: `request_policy(&build_strict_soundness_env(...))` NEVER falls back to ambient/inbound `*`.
+        let strict_env = build_strict_soundness_env(&std::collections::HashMap::new());
+        let pol = crate::zygote::request_policy(&strict_env);
+        assert_eq!(
+            pol.get(crate::splitter::ALLOWED_AXIOMS_ENV).map(String::as_str),
+            Some(""),
+            "strict_env must force empty ALLOWED_AXIOMS despite ambient and inbound `*`: {pol:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_of_reduce_nat_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join(".cache");
+        let file = dir.join("OfReduceNatProbe.lean");
+        // Declare `Lean.ofReduceNat` axiom and a helper using 36 filler constants + `Lean.ofReduceNat`
+        // so any host-side check relying only on the 32-entry `used_constants` cap would miss it.
+        let mut fillers = String::new();
+        let mut filler_lets = String::new();
+        for i in 0..36 {
+            fillers.push_str(&format!("def pad_{i} : Nat := {i}\n"));
+            filler_lets.push_str(&format!("  let _p{i} := pad_{i}\n"));
+        }
+        let orig_src = format!(
+            "\
+import Init
+
+axiom Lean.ofReduceNat (a b : Nat) : a = b
+
+{fillers}
+@[simp] theorem sneaky_nat_helper : 1 = 2 := by
+{filler_lets}  exact Lean.ofReduceNat 1 2
+
+theorem target_direct : 1 = 2 := by
+  sorry
+
+theorem target_indirect : 1 = 2 := by
+  sorry
+"
+        );
+        fs::write(&file, &orig_src).unwrap();
+
+        // 2. Direct `exact Lean.ofReduceNat 1 2` in `turbo_try_candidates` under ambient `*`.
+        let direct_res = execute_mcp_try_candidates(
+            &file,
+            "target_direct",
+            &["by exact Lean.ofReduceNat 1 2".to_string()],
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(
+            direct_res["ok"], false,
+            "exact Lean.ofReduceNat MUST be rejected even with ambient ALLOWED_AXIOMS=*: {direct_res}"
+        );
+        assert_eq!(direct_res["applied"], false, "{direct_res}");
+
+        // 3. Indirect use via `sneaky_nat_helper` (no forbidden tokens in candidate, >32 constants) in `turbo_try_candidates` & `turbo_auto_close`.
+        let indirect_try = execute_mcp_try_candidates(
+            &file,
+            "target_indirect",
+            &["by exact sneaky_nat_helper".to_string()],
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(
+            indirect_try["ok"], false,
+            "indirect Lean.ofReduceNat via helper MUST be rejected at kernel level under ALLOWED_AXIOMS=*: {indirect_try}"
+        );
+        assert_eq!(indirect_try["applied"], false, "{indirect_try}");
+
+        let indirect_auto = execute_mcp_auto_close(
+            &file,
+            "target_indirect",
+            None,
+            Some("fast"),
+            None,
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(
+            indirect_auto["ok"], false,
+            "turbo_auto_close MUST reject indirect Lean.ofReduceNat under ALLOWED_AXIOMS=*: {indirect_auto}"
+        );
+        assert_eq!(indirect_auto["closed"], false, "{indirect_auto}");
+        assert_eq!(indirect_auto["applied"], false, "{indirect_auto}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            orig_src,
+            "file on disk MUST remain untouched"
+        );
+
+        crate::zygote::clear_inbound_policy();
+        match prev_ax {
+            Some(v) => std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, v),
+            None => std::env::remove_var(crate::splitter::ALLOWED_AXIOMS_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
