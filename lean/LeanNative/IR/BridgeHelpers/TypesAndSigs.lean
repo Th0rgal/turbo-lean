@@ -207,7 +207,7 @@ partial def lowerImpureType (e : Lean.Expr) (env? : Option Lean.Environment := n
       else if declName == ``Unit || declName == ``PUnit || declName == ``lcErased || declName == ``lcVoid then .unit
       else if declName == ``ByteArray then .sarray .i8
       else if declName == ``FloatArray then .sarray .f64
-      else if declName == ``Array then .sarray (args[0]?.map (lowerImpureType · env?) |>.getD .taggedPtr)
+      else if declName == ``Array then .objPtr
       else if declName == ``Prod || declName == ``MProd || declName == ``PProd then
         match args[0]?, args[1]? with
         | some a, some b =>
