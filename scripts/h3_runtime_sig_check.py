@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -134,6 +135,16 @@ def sig_disagreements(entries: list[dict], protos: dict) -> list[str]:
     return bad
 
 
+def find_clang() -> tuple[str, list[str]] | None:
+    """Resolve clang without tripping over Lean's bundled toolchain clang in PATH."""
+    clang = "/usr/bin/clang" if os.access("/usr/bin/clang", os.X_OK) else shutil.which("clang")
+    if not clang:
+        return None
+    inc_clang = Path(clang).resolve().parent.parent / "include" / "clang"
+    extra = [f"-isystem{inc_clang}"] if inc_clang.is_dir() else []
+    return clang, extra
+
+
 def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path) -> list[str]:
     done = []
     with tempfile.TemporaryDirectory() as td:
@@ -141,8 +152,10 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path) -> l
         src.write_text(shim)
         subprocess.run(["cc", "-c", *CFLAGS, f"-I{inc}", str(src), "-o", str(obj)], check=True)
         done.append("cc -Werror")
-        if shutil.which("clang"):
-            subprocess.run(["clang", "-c", *CFLAGS, f"-I{inc}", str(src), "-o",
+        clang_info = find_clang()
+        if clang_info:
+            clang_bin, clang_extra = clang_info
+            subprocess.run([clang_bin, "-c", *CFLAGS, *clang_extra, f"-I{inc}", str(src), "-o",
                             str(Path(td, "c.o"))], check=True)
             done.append("clang -Werror")
         if shutil.which("c++"):
