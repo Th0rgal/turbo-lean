@@ -73,7 +73,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
             "proved_share_floor": (16, 1773),
             "max_lowered_unproved": 65,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (782, 902), "max_lowered_unproved": 98},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1092, 3696), "max_lowered_unproved": 2582},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -589,7 +589,7 @@ CORPUS_SCOPES: dict[str, str] = {
         "`C2CryptoSipHash`); subcorpora `std_init_data` and `c2_lake_packages` split the totals."
     ),
     "c1_corpus": (
-        "Non-aux compiled LCNF declarations of the 8 blocking Tier C1 3-way run test suites "
+        "Non-aux compiled LCNF declarations of the 9 blocking Tier C1 3-way run test suites "
         "(`C1_CORPUS_TESTS` in `scripts/test_scalar_frontend.py`): generated seed declaration "
         "batches, preamble helper declarations, Stage-1B declarations, and negative fail-closed "
         "boundary declarations. Compiler-generated auxiliary declarations matching "
@@ -753,7 +753,7 @@ unsafe def main (args : List String) : IO Unit := do
     `C2CryptoSipHash.SipRound, `C2CryptoSipHash.Mac, `C2CryptoSipHash
   ]
   let c1Mods : Array Name := #[
-    `batch_0, `batch_1, `batch_2, `batch_3, `batch_4, `batch_5, `batch_6,
+    @@C1_BATCH_MODS@@
     `C1Batch_stage1b,
     `C1Neg_nat_param, `C1Neg_direct_recursion, `C1Neg_mutual_recursion,
     `C1Neg_closure_param, `C1Neg_heap_adt, `C1Neg_string_lit,
@@ -767,6 +767,14 @@ unsafe def main (args : List String) : IO Unit := do
   let (c1t, c1p, c1u, c1r, c1c) ← auditMods env c1Mods
   IO.println s!"AUDIT_RESULT:{st},{sp},{su},{sr},{sc};{c2t},{c2p},{c2u},{c2r},{c2c};{c1t},{c1p},{c1u},{c1r},{c1c}"
 """
+
+
+def _lean_audit_driver_src(batch_count: int) -> str:
+    """The full audit driver, auditing every captured `batch_0..batch_{N-1}` C1 module."""
+    if batch_count <= 0:
+        raise RuntimeError("live C1 audit captured no fuzz batches")
+    mods = "".join(f"`batch_{i}, " for i in range(batch_count))
+    return _LEAN_AUDIT_DRIVER_SRC.replace("@@C1_BATCH_MODS@@", mods)
 
 
 def _lean_audit_driver_for_modules(modules: list[str], emit_reasons: bool = False) -> str:
@@ -940,6 +948,7 @@ def execute_live_lean_audit(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
             "test_unsigned_casts_and_input_dependent_boolean_branches",
             "test_c1_bitwise_rotations_clmul_swar_and_diamond_merges",
             "test_c1_multi_enum_state_machine_and_crc_polynomial_fold",
+            "test_c1x_scalar_corpus_to_250",
         )
         captured_batches: list[list[dict[str, Any]]] = []
         orig_probe = fuzzer.probe_engines
@@ -1033,7 +1042,7 @@ def execute_live_lean_audit(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
             list(pool.map(_compile_one, lean_files))
 
         driver_path = tmp_path / "AuditDriver.lean"
-        driver_path.write_text(_LEAN_AUDIT_DRIVER_SRC, encoding="utf-8")
+        driver_path.write_text(_lean_audit_driver_src(len(captured_batches)), encoding="utf-8")
 
         c2_pkgs = ["C2BitwiseScan", "C2FieldButterfly", "C2ProtocolMachine", "C2CryptoSipHash"]
         c2_lib_dirs: list[str] = []
