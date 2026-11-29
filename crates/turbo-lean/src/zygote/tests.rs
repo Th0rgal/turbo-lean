@@ -6977,3 +6977,191 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = crate::zygote::warm_local_zygote_daemon_nonblocking
             as fn(&TurboStore, &std::collections::HashMap<String, String>);
     }
+
+    #[test]
+    fn test_h2_mcp_3_near_miss_embedded_manifest_race_digests_and_diagnose_batch() {
+        // 1. Embedded manifest registration: `TurboLean.ZygoteWorker.NearMiss` must appear before `TurboLean.ZygoteWorker`.
+        let nm_idx = ZYGOTE_EMBEDDED_MODULES
+            .iter()
+            .position(|m| m.module == "TurboLean.ZygoteWorker.NearMiss")
+            .expect("NearMiss must be registered in ZYGOTE_EMBEDDED_MODULES");
+        let root_idx = ZYGOTE_EMBEDDED_MODULES
+            .iter()
+            .position(|m| m.module == "TurboLean.ZygoteWorker")
+            .expect("ZygoteWorker must be registered");
+        assert!(nm_idx < root_idx, "NearMiss must compile before ZygoteWorker");
+
+        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("h2_mcp_3_nearmiss")
+        else {
+            return;
+        };
+
+        // 2. Push-based near_miss_lemmas on unknown identifier & failed to synthesize (top-5 bounded).
+        let rep_id = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env_vars,
+            &lean_bin,
+            "import Init\ntheorem t (a b : Nat) : a + b = b + a := by exact Nat.add_com a b\n",
+            &["t".to_string()],
+            None,
+            &[],
+        )
+        .expect("unknown identifier eval");
+        assert!(!rep_id.ok);
+        assert!(
+            !rep_id.near_miss_lemmas.is_empty() && rep_id.near_miss_lemmas.len() <= 5,
+            "expected 1..=5 near_miss_lemmas: {:?}",
+            rep_id.near_miss_lemmas
+        );
+        assert!(
+            rep_id
+                .near_miss_lemmas
+                .iter()
+                .any(|nm| nm.name == "Nat.add_comm" && !nm.ty.is_empty()),
+            "expected Nat.add_comm with pretty-printed type: {:?}",
+            rep_id.near_miss_lemmas
+        );
+
+        let rep_synth = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env_vars,
+            &lean_bin,
+            "import Init\ntheorem s (P : Nat → Prop) (x : Nat) : Nat := if P x then 1 else 0\n",
+            &["s".to_string()],
+            None,
+            &[],
+        )
+        .expect("failed to synthesize eval");
+        assert!(!rep_synth.ok);
+        assert!(
+            rep_synth.near_miss_lemmas.len() <= 5
+                && rep_synth
+                    .near_miss_lemmas
+                    .iter()
+                    .any(|nm| nm.name.to_ascii_lowercase().contains("decidable")),
+            "expected Decidable near-miss suggestions on failed to synthesize: {:?}",
+            rep_synth.near_miss_lemmas
+        );
+
+        // 3. All-fail race_candidates emits per-candidate failure digests for every candidate.
+        let prefix = "import Init\ndef k : Nat := 1\n";
+        let all_bad = vec![
+            "theorem r (a b : Nat) : a + b = b + a := by exact Nat.add_com a b".to_string(),
+            "theorem r (a b : Nat) : a + b = b + a := by omega".to_string(),
+            "theorem r (a b : Nat) : a + b = b + a := by sorry".to_string(),
+        ];
+        // Make candidate 1 fail too (use an unprovable goal so all 3 fail).
+        let all_bad_unprovable = vec![
+            "theorem r (a b : Nat) : a + b = b + a + 1 := by exact Nat.add_com a b".to_string(),
+            "theorem r (a b : Nat) : a + b = b + a + 1 := by omega".to_string(),
+            "theorem r (a b : Nat) : a + b = b + a + 1 := by sorry".to_string(),
+        ];
+        let _ = all_bad;
+        let race_fail = eval_candidates_race_via_zygote_with_timeout(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env_vars,
+            &lean_bin,
+            prefix,
+            &all_bad_unprovable,
+            Some(30_000),
+            &[],
+        )
+        .expect("all-fail race IPC");
+        assert!(!race_fail.ok && race_fail.winning_candidate_idx.is_none());
+        assert_eq!(
+            race_fail.candidate_failures.len(),
+            3,
+            "all 3 failing candidates must report digests: {:?}",
+            race_fail.candidate_failures
+        );
+        assert_eq!(race_fail.candidate_failures[0].candidate_idx, 0);
+        assert_eq!(race_fail.candidate_failures[1].candidate_idx, 1);
+        assert_eq!(race_fail.candidate_failures[2].candidate_idx, 2);
+
+        // 4. diagnose_batch ALWAYS returns ok=false and NEVER writes to ZYGOTE_VERIFIED_SHARD_CACHE.
+        // Use a unique per-run declaration tag rather than process-wide cache length so parallel
+        // cargo test threads inserting unrelated verified shards cannot race this assertion.
+        let diag_tag = format!(
+            "diag_nocache_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        );
+        let d1_name = format!("{diag_tag}_ok");
+        let d2_name = format!("{diag_tag}_err");
+        assert!(
+            !verified_shard_cache_contains_source_needle(&diag_tag),
+            "unique diagnose_batch tag must not pre-exist in ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
+        let diag_rep = eval_subshards_batch_diagnose_via_zygote(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env_vars,
+            &lean_bin,
+            "import Init\n",
+            &[d1_name.clone(), d2_name.clone()],
+            &[
+                format!("theorem {d1_name} : 1 + 1 = 2 := rfl\n"),
+                format!("theorem {d2_name} (a b : Nat) : a + b = b + a := by exact Nat.add_com a b\n"),
+            ],
+            Some(30_000),
+            &[],
+        )
+        .expect("diagnose_batch IPC");
+        assert!(!diag_rep.ok, "diagnose_batch must ALWAYS return ok=false");
+        assert_eq!(diag_rep.batch_diagnostics.len(), 2, "{diag_rep:?}");
+        assert!(diag_rep.batch_diagnostics[0].ok);
+        assert!(!diag_rep.batch_diagnostics[1].ok);
+        assert!(
+            !verified_shard_cache_contains_source_needle(&diag_tag),
+            "diagnose_batch must NEVER write diagnosed shards to ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
+
+        // 5. Pipe-deadlock regression: a >70 KiB error payload (>140 KiB hex-encoded, exceeding
+        // Linux's 64 KiB pipe buffer) in parallel forked diagnose_batch MUST drain cleanly without deadlocking.
+        let mut fork_env = env_vars.clone();
+        fork_env.insert("TURBO_LEAN_ZYGOTE_FORK".to_string(), "1".to_string());
+        fork_env.insert("TURBO_LEAN_RACE_FORK_JOBS".to_string(), "2".to_string());
+        let big_str = "a".repeat(40_000);
+        let huge_d1 = format!("{diag_tag}_huge_err");
+        let huge_d2 = format!("{diag_tag}_after_huge_ok");
+        let huge_diag = eval_subshards_batch_diagnose_via_zygote(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &fork_env,
+            &lean_bin,
+            "import Init\n",
+            &[huge_d1.clone(), huge_d2.clone()],
+            &[
+                format!("theorem {huge_d1} : \"{big_str}\" = \"\" := by rfl\n"),
+                format!("theorem {huge_d2} : 2 + 2 = 4 := rfl\n"),
+            ],
+            Some(30_000),
+            &[],
+        )
+        .expect("huge-payload diagnose_batch must not deadlock on pipe buffer");
+        assert!(!huge_diag.ok, "diagnose_batch must ALWAYS return ok=false");
+        assert!(!huge_diag.timed_out, "huge-payload diagnose_batch timed out (pipe deadlock!)");
+        assert_eq!(huge_diag.batch_diagnostics.len(), 2, "{huge_diag:?}");
+        assert!(!huge_diag.batch_diagnostics[0].ok);
+        let total_raw_err_bytes: usize = huge_diag.errors.iter().map(|e| e.len()).sum();
+        assert!(
+            total_raw_err_bytes > 70_000,
+            "expected >70 KiB raw error payload (>140 KiB hex over pipe) to exercise >64 KiB pipe drain, got {} bytes",
+            total_raw_err_bytes
+        );
+        assert!(huge_diag.batch_diagnostics[1].ok);
+        assert!(
+            !verified_shard_cache_contains_source_needle(&diag_tag),
+            "huge-payload diagnose_batch must NEVER write to ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }

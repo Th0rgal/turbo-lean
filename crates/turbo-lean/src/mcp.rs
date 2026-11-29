@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -1101,6 +1101,11 @@ impl StepVerdict {
         let compact_ok = compact.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
         if let Some(obj) = full.as_object_mut() {
             obj.insert("ok".to_string(), serde_json::json!(compact_ok));
+            if !compact_ok && obj.get("near_miss_lemmas").is_none() {
+                if let Some(nm) = compact.get("near_miss_lemmas") {
+                    obj.insert("near_miss_lemmas".to_string(), nm.clone());
+                }
+            }
         }
         let status = full
             .get("status")
@@ -1129,11 +1134,65 @@ impl StepVerdict {
     }
 }
 
+/// Extract structured `near_miss_lemmas` embedded in a Zygote error string via
+/// [`crate::zygote::NEAR_MISS_LEMMAS_MARKER`].
+pub(crate) fn extract_near_miss_lemmas_from_err(
+    raw_err: &str,
+) -> Vec<crate::zygote::NearMissLemma> {
+    let mut out: Vec<crate::zygote::NearMissLemma> = Vec::new();
+    for line in raw_err.lines() {
+        if let Some(idx) = line.find(crate::zygote::NEAR_MISS_LEMMAS_MARKER) {
+            let json_part = &line[idx + crate::zygote::NEAR_MISS_LEMMAS_MARKER.len()..];
+            if let Ok(items) =
+                serde_json::from_str::<Vec<crate::zygote::NearMissLemma>>(json_part.trim())
+            {
+                for item in items {
+                    if out.len() >= 5 {
+                        break;
+                    }
+                    if !item.name.is_empty() && !out.iter().any(|x| x.name == item.name) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_near_miss_lemmas_json(
+    verbose: &serde_json::Value,
+    raw_err: &str,
+) -> Vec<serde_json::Value> {
+    if let Some(arr) = verbose.get("near_miss_lemmas").and_then(|v| v.as_array()) {
+        let mut out = Vec::new();
+        for item in arr.iter().take(5) {
+            if let Some(name) = item.get("name").and_then(|v| v.as_str()) {
+                let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !name.is_empty() {
+                    out.push(serde_json::json!({ "name": name, "type": ty }));
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    extract_near_miss_lemmas_from_err(raw_err)
+        .into_iter()
+        .map(|nm| serde_json::json!({ "name": nm.name, "type": nm.ty }))
+        .collect()
+}
+
 /// Byte cap for the one-line `err` summary of a failed step.
 const COMPACT_ERR_SUMMARY_BYTES: usize = 240;
 /// Byte cap for the preserved tactic state (`goals`) of a failed step: large enough for the
 /// hypotheses and `⊢` targets an agent needs to repair the proof, still far below a full log.
 const COMPACT_GOALS_BYTES: usize = 3584;
+/// Byte cap for per-candidate / per-hole goal summaries in multi-item responses.
+const COMPACT_ITEM_GOAL_BYTES: usize = 1024;
+/// Maximum number of parallel candidates accepted by `turbo_try_candidates` under the PR #513 RAM budget.
+pub const MAX_TRY_CANDIDATES: usize = 16;
 
 /// Token-Compacting Surgical Formatter (`compact_for_llm`). Every cut is UTF-8 safe; on failure
 /// the tactic state survives as `goals` (≤ [`COMPACT_GOALS_BYTES`]) with deterministic Lean 4
@@ -1259,7 +1318,11 @@ pub fn compact_for_llm_with_proof_src(
     let diags = crate::check::extract_mismatch_diagnostics(raw_err);
     let summary = raw_err
         .lines()
-        .filter(|l| !l.trim().is_empty() && !l.contains("[turbo-lean mismatch_diagnostics]"))
+        .filter(|l| {
+            !l.trim().is_empty()
+                && !l.contains("[turbo-lean mismatch_diagnostics]")
+                && !l.contains(crate::zygote::NEAR_MISS_LEMMAS_MARKER)
+        })
         .take(3)
         .collect::<Vec<_>>()
         .join(" | ");
@@ -1270,6 +1333,7 @@ pub fn compact_for_llm_with_proof_src(
         .and_then(|v| v.as_str())
         .or(fallback_proof_src);
     let hints = crate::check::lean4_error_hints(raw_err, proof_src);
+    let near_miss = extract_near_miss_lemmas_json(verbose, raw_err);
 
     let mut obj = serde_json::Map::new();
     obj.insert("ok".to_string(), serde_json::json!(false));
@@ -1299,6 +1363,12 @@ pub fn compact_for_llm_with_proof_src(
     }
     if !hints.is_empty() {
         obj.insert("hints".to_string(), serde_json::Value::Array(hints));
+    }
+    if !near_miss.is_empty() {
+        obj.insert(
+            "near_miss_lemmas".to_string(),
+            serde_json::Value::Array(near_miss),
+        );
     }
     obj.insert("ms".to_string(), serde_json::json!(elapsed_ms));
     serde_json::Value::Object(obj)
@@ -2138,6 +2208,1127 @@ pub fn execute_mcp_audit_spec(
     val
 }
 
+struct McpLeanExecEnv {
+    store: crate::db::TurboStore,
+    canon_dir: PathBuf,
+    toolchain: String,
+    env_vars: std::collections::HashMap<String, String>,
+    lean_bin: String,
+    local_lean_path: String,
+    lean_args: Vec<String>,
+}
+
+fn resolve_mcp_lean_exec_env(
+    resolved_file: &Path,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> Result<McpLeanExecEnv> {
+    let store = crate::db::TurboStore::open(cache_dir)?;
+    let proj_root = project_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| crate::lake_build::find_project_root(resolved_file));
+    let canon_dir = proj_root
+        .canonicalize()
+        .unwrap_or_else(|_| proj_root.clone());
+    let toolchain = crate::lake_build::detect_toolchain(&canon_dir);
+    let (env_vars, _) = crate::lake_build::resolve_lake_env(&store, &canon_dir)?;
+    let lean_bin = crate::lake_build::resolve_lean_bin(&canon_dir)?;
+    let local_lean_path = crate::lake_build::resolve_remote_lean_path(&canon_dir, Some(&env_vars));
+    let lean_args =
+        crate::module_builder::try_resolve_lean_args_for_path(&canon_dir, Some(resolved_file))?;
+    Ok(McpLeanExecEnv {
+        store,
+        canon_dir,
+        toolchain,
+        env_vars,
+        lean_bin,
+        local_lean_path,
+        lean_args,
+    })
+}
+
+fn contains_standalone_lean_token(src: &str, token: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    src.match_indices(token).any(|(idx, _)| {
+        let prev_ok = src[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident(c));
+        let next_ok = src[idx + token.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_ident(c));
+        prev_ok && next_ok
+    })
+}
+
+pub(crate) fn normalize_candidate_proof_body(candidate_raw: &str) -> Result<String> {
+    let trimmed = candidate_raw.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "candidate proof must be non-empty");
+    let body = trimmed
+        .strip_prefix(":=")
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    anyhow::ensure!(!body.is_empty(), "candidate proof body after `:=` is empty");
+    Ok(body.to_string())
+}
+
+/// Build `(target_shard, prefix_source, closing_scopes, candidate_decl_sources)` in memory
+/// by splicing each candidate proof onto `decl`'s exact signature via
+/// `splitter::extract_shard_stmt_and_proof` and `splitter::reconstruct_single_shard_source`.
+pub(crate) fn build_candidate_race_inputs(
+    src_text: &str,
+    decl: &str,
+    candidates: &[String],
+) -> Result<(crate::splitter::TheoremShard, String, String, Vec<String>)> {
+    let split = crate::splitter::split_lean_source_fast_no_cone(src_text, &[]);
+    let Some(shard_idx) = crate::splitter::find_decl_shard_index(&split.shards, decl)? else {
+        anyhow::bail!("Declaration `{}` not found in target file", decl);
+    };
+    let shard = split.shards[shard_idx].clone();
+    let (sig_text, _) = crate::splitter::extract_shard_stmt_and_proof(src_text, &shard);
+    anyhow::ensure!(
+        !sig_text.trim().is_empty(),
+        "Could not extract declaration signature for `{}`",
+        decl
+    );
+    let Some(reconstructed) = crate::splitter::reconstruct_single_shard_source(src_text, decl)?
+    else {
+        anyhow::bail!("Could not reconstruct isolated shard source for `{}`", decl);
+    };
+    let orig_decl = crate::splitter::extract_shard_orig_decl(src_text, &shard);
+    anyhow::ensure!(
+        !orig_decl.is_empty(),
+        "Could not locate original declaration span for `{}`",
+        decl
+    );
+    let Some(decl_pos) = reconstructed.rfind(&orig_decl) else {
+        anyhow::bail!(
+            "Could not align reconstructed shard prefix with declaration `{}` (mutual blocks are not supported for candidate splicing)",
+            decl
+        );
+    };
+    let prefix_source = reconstructed[..decl_pos].to_string();
+    let closing_scopes = reconstructed[decl_pos + orig_decl.len()..]
+        .trim_start_matches('\n')
+        .to_string();
+    let sig_trimmed = sig_text.trim_end();
+    let mut candidate_decl_sources = Vec::with_capacity(candidates.len());
+    for (idx, raw) in candidates.iter().enumerate() {
+        let body = normalize_candidate_proof_body(raw)
+            .with_context(|| format!("Invalid candidate at index {}", idx))?;
+        let mut spliced = if sig_trimmed.ends_with(":=") {
+            format!("{} {}", sig_trimmed, body)
+        } else {
+            format!("{} := {}", sig_trimmed, body)
+        };
+        if !closing_scopes.trim().is_empty() {
+            spliced.push('\n');
+            spliced.push_str(closing_scopes.trim_end());
+        }
+        spliced.push('\n');
+        candidate_decl_sources.push(spliced);
+    }
+    Ok((shard, prefix_source, closing_scopes, candidate_decl_sources))
+}
+
+/// Splice a verified winning candidate proof body onto `shard` inside `src_text` in memory,
+/// preserving surrounding lines, leading indentation, and trailing newline.
+pub(crate) fn splice_candidate_into_file_source(
+    src_text: &str,
+    shard: &crate::splitter::TheoremShard,
+    winning_candidate: &str,
+) -> Result<String> {
+    let body = normalize_candidate_proof_body(winning_candidate)?;
+    let (sig_text, _) = crate::splitter::extract_shard_stmt_and_proof(src_text, shard);
+    anyhow::ensure!(
+        !sig_text.trim().is_empty(),
+        "Cannot splice candidate: empty signature for `{}`",
+        shard.decl_name()
+    );
+    let lines: Vec<&str> = src_text.lines().collect();
+    anyhow::ensure!(
+        shard.start_line >= 1
+            && shard.end_line >= shard.start_line
+            && shard.end_line <= lines.len(),
+        "Declaration `{}` line range {}..={} out of bounds (file has {} lines)",
+        shard.decl_name(),
+        shard.start_line,
+        shard.end_line,
+        lines.len()
+    );
+    let first_line = lines[shard.start_line - 1];
+    let lead_ws_len = first_line.len() - first_line.trim_start().len();
+    let lead_ws = &first_line[..lead_ws_len];
+    let sig_trimmed = sig_text.trim_end();
+    let spliced_decl = if sig_trimmed.ends_with(":=") {
+        format!("{}{} {}", lead_ws, sig_trimmed, body)
+    } else {
+        format!("{}{} := {}", lead_ws, sig_trimmed, body)
+    };
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 4);
+    for l in &lines[..shard.start_line - 1] {
+        out_lines.push((*l).to_string());
+    }
+    out_lines.push(spliced_decl);
+    for l in &lines[shard.end_line..] {
+        out_lines.push((*l).to_string());
+    }
+    let mut out = out_lines.join("\n");
+    if src_text.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// Returns `Err(reason)` if either the winning reply or the candidate source uses `sorry`/`sorryAx`
+/// or `native_decide`/`Lean.ofReduceBool`/`Lean.ofReduceNat`/`Lean.trustCompiler`.
+pub(crate) fn check_winner_soundness_gate(
+    reply: &crate::zygote::ZygoteEvalReply,
+    candidate_src: &str,
+) -> Result<()> {
+    anyhow::ensure!(
+        reply.ok && reply.import_ok && reply.kernel_gate_active && !reply.crashed && !reply.timed_out,
+        "winning candidate did not pass kernel-gated verification"
+    );
+    anyhow::ensure!(
+        !reply.used_sorry && reply.sorry_decls.is_empty(),
+        "winning candidate relies on sorryAx ({:?})",
+        reply.sorry_decls
+    );
+    for c in &reply.used_constants {
+        if c == "sorryAx"
+            || c.ends_with(".sorryAx")
+            || c == "Lean.ofReduceBool"
+            || c == "ofReduceBool"
+            || c.ends_with(".ofReduceBool")
+            || c == "Lean.ofReduceNat"
+            || c == "ofReduceNat"
+            || c.ends_with(".ofReduceNat")
+            || c == "Lean.trustCompiler"
+            || c == "trustCompiler"
+            || c.ends_with(".trustCompiler")
+        {
+            anyhow::bail!("winning candidate uses forbidden soundness escape constant `{c}`");
+        }
+    }
+    let clean = crate::splitter::strip_lean_comments(candidate_src);
+    for forbidden in [
+        "sorry",
+        "sorryAx",
+        "native_decide",
+        "Lean.ofReduceBool",
+        "ofReduceBool",
+        "Lean.ofReduceNat",
+        "ofReduceNat",
+        "Lean.trustCompiler",
+        "trustCompiler",
+    ] {
+        if contains_standalone_lean_token(&clean, forbidden) {
+            anyhow::bail!("winning candidate contains forbidden soundness escape `{forbidden}`");
+        }
+    }
+    Ok(())
+}
+
+fn count_turnstiles(text: &str) -> usize {
+    text.lines()
+        .filter(|l| {
+            let trimmed = l.trim();
+            !trimmed.contains(": error:")
+                && !trimmed.contains(": error(")
+                && !trimmed.contains(": warning:")
+                && !trimmed.contains(": warning(")
+                && trimmed.contains('⊢')
+        })
+        .count()
+}
+
+pub(crate) fn format_compact_candidate_failure_digest(
+    cf: &crate::zygote::CandidateFailureDigest,
+    candidate_src: Option<&str>,
+    shard_start_line: usize,
+) -> serde_json::Value {
+    let raw_err = cf.error.as_str();
+    let summary = raw_err
+        .lines()
+        .filter(|l| {
+            !l.trim().is_empty()
+                && !l.contains("[turbo-lean mismatch_diagnostics]")
+                && !l.contains(crate::zygote::NEAR_MISS_LEMMAS_MARKER)
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let truncated_err =
+        crate::check::truncate_at_char_boundary(&summary, COMPACT_ERR_SUMMARY_BYTES);
+    let parsed_line = cf
+        .line
+        .filter(|&l| l > 0)
+        .or_else(|| {
+            extract_first_line_col(raw_err)
+                .and_then(|lc| lc.split(':').next()?.parse::<usize>().ok())
+        })
+        .map(|rel| {
+            if shard_start_line > 1 && rel >= 1 {
+                shard_start_line + rel - 1
+            } else {
+                rel
+            }
+        });
+    let extracted_goal = crate::check::extract_goal_state(raw_err).or_else(|| {
+        cf.goal
+            .as_deref()
+            .filter(|g| !g.trim().is_empty())
+            .map(String::from)
+    });
+    let goal_count = if let Some(ref g) = extracted_goal {
+        count_turnstiles(g).max(cf.goal_count)
+    } else {
+        cf.goal_count
+    };
+    let hints = crate::check::lean4_error_hints(raw_err, candidate_src);
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "candidate_idx".to_string(),
+        serde_json::json!(cf.candidate_idx),
+    );
+    if let Some(ln) = parsed_line {
+        obj.insert("line".to_string(), serde_json::json!(ln));
+    }
+    obj.insert("error".to_string(), serde_json::json!(truncated_err));
+    obj.insert("goal_count".to_string(), serde_json::json!(goal_count));
+    if let Some(g) = extracted_goal {
+        let kept = crate::check::truncate_at_char_boundary(&g, COMPACT_ITEM_GOAL_BYTES);
+        obj.insert("goal".to_string(), serde_json::json!(kept));
+        if kept.len() < g.len() {
+            obj.insert("goal_truncated".to_string(), serde_json::json!(true));
+        }
+    }
+    if !hints.is_empty() {
+        obj.insert("hints".to_string(), serde_json::Value::Array(hints));
+    }
+    if !cf.near_miss_lemmas.is_empty() {
+        let nm_json: Vec<serde_json::Value> = cf
+            .near_miss_lemmas
+            .iter()
+            .take(5)
+            .map(|nm| serde_json::json!({ "name": nm.name, "type": nm.ty }))
+            .collect();
+        obj.insert(
+            "near_miss_lemmas".to_string(),
+            serde_json::Value::Array(nm_json),
+        );
+    }
+    serde_json::Value::Object(obj)
+}
+
+#[derive(Debug, Clone)]
+struct FileWriteSnapshot {
+    text: String,
+    content_hash: blake3::Hash,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+}
+
+impl FileWriteSnapshot {
+    fn capture(path: &Path) -> Result<Self> {
+        let mut f = fs::File::open(path)
+            .with_context(|| format!("failed to open `{}`", path.display()))?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)
+            .with_context(|| format!("failed to read `{}`", path.display()))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("failed to stat `{}`", path.display()))?;
+        let content_hash = blake3::hash(text.as_bytes());
+        Ok(Self {
+            len: text.len() as u64,
+            mtime: meta.modified().ok(),
+            permissions: meta.permissions(),
+            text,
+            content_hash,
+        })
+    }
+
+    fn verify_unchanged(&self, path: &Path) -> Result<()> {
+        let mut f = fs::File::open(path)
+            .with_context(|| format!("failed to re-open `{}` before write", path.display()))?;
+        let mut cur_bytes = Vec::new();
+        f.read_to_end(&mut cur_bytes)
+            .with_context(|| format!("failed to re-read `{}` before write", path.display()))?;
+        let cur_meta = f
+            .metadata()
+            .with_context(|| format!("failed to re-stat `{}` before write", path.display()))?;
+        let cur_hash = blake3::hash(&cur_bytes);
+        anyhow::ensure!(
+            cur_bytes.len() as u64 == self.len && cur_hash == self.content_hash,
+            "refusing apply_winner: target file `{}` was modified concurrently on disk",
+            path.display()
+        );
+        if let (Some(orig_mt), Ok(cur_mt)) = (self.mtime, cur_meta.modified()) {
+            anyhow::ensure!(
+                cur_mt == orig_mt,
+                "refusing apply_winner: target file `{}` mtime changed concurrently on disk",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Canonicalize `target_file` and `project_dir` and ensure `target_file` resides inside
+/// `project_dir` (blocking `..` traversal, external absolute paths, and escaping symlinks).
+pub(crate) fn verify_apply_winner_confinement(
+    target_file: &Path,
+    project_dir: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let canonical_project_dir = project_dir.canonicalize().with_context(|| {
+        format!(
+            "refusing apply_winner: project directory `{}` could not be canonicalized",
+            project_dir.display()
+        )
+    })?;
+    let canonical_target = target_file.canonicalize().with_context(|| {
+        format!(
+            "refusing apply_winner: target file `{}` could not be canonicalized",
+            target_file.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canonical_target.starts_with(&canonical_project_dir),
+        "refusing apply_winner: target file `{}` resolves outside project directory `{}`",
+        target_file.display(),
+        canonical_project_dir.display()
+    );
+    Ok((canonical_target, canonical_project_dir))
+}
+
+fn atomic_write_confined_if_unchanged(
+    target_file: &Path,
+    project_dir: &Path,
+    expected: &FileWriteSnapshot,
+    new_content: &str,
+) -> Result<()> {
+    let (canonical_target, _) = verify_apply_winner_confinement(target_file, project_dir)?;
+    expected.verify_unchanged(&canonical_target)?;
+
+    let parent_dir = canonical_target.parent().with_context(|| {
+        format!(
+            "refusing apply_winner: target file `{}` has no parent directory",
+            canonical_target.display()
+        )
+    })?;
+    let tmp_name = format!(
+        ".turbo_lean_apply.{}.{}.tmp",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    );
+    let tmp_path = parent_dir.join(tmp_name);
+
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| {
+                format!("failed to create sibling temp file `{}`", tmp_path.display())
+            })?;
+        f.write_all(new_content.as_bytes()).with_context(|| {
+            format!("failed to write sibling temp file `{}`", tmp_path.display())
+        })?;
+        f.sync_all().with_context(|| {
+            format!("failed to sync sibling temp file `{}`", tmp_path.display())
+        })?;
+        drop(f);
+        let _ = fs::set_permissions(&tmp_path, expected.permissions.clone());
+
+        let (recheck_target, _) = verify_apply_winner_confinement(target_file, project_dir)?;
+        anyhow::ensure!(
+            recheck_target == canonical_target,
+            "refusing apply_winner: target path resolution changed concurrently"
+        );
+        expected.verify_unchanged(&canonical_target)?;
+
+        fs::rename(&tmp_path, &canonical_target).with_context(|| {
+            format!(
+                "failed to atomically rename `{}` onto `{}`",
+                tmp_path.display(),
+                canonical_target.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+/// Execute `turbo_try_candidates` MCP tool: race up to [`MAX_TRY_CANDIDATES`] (16) candidate proofs
+/// in parallel via CoW-forked Zygote workers without touching disk unless `apply_winner == true`
+/// AND the winner passes full verification (`0 sorryAx` / `0 native_decide`).
+pub fn execute_mcp_try_candidates(
+    file: &Path,
+    decl: &str,
+    candidates: &[String],
+    apply_winner: bool,
+    timeout_ms: Option<u64>,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> serde_json::Value {
+    let t0 = Instant::now();
+    let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let err_reply = |msg: String| {
+        serde_json::json!({
+            "ok": false,
+            "kind": "error",
+            "decl": if decl.is_empty() { "file" } else { decl },
+            "file": file.display().to_string(),
+            "applied": false,
+            "error": msg,
+            "ms": elapsed(),
+        })
+    };
+
+    if decl.trim().is_empty() {
+        return err_reply("Missing required `decl` parameter".to_string());
+    }
+    if candidates.is_empty() {
+        return err_reply("`candidates` must be a non-empty array of proof strings".to_string());
+    }
+    if candidates.len() > MAX_TRY_CANDIDATES {
+        return err_reply(format!(
+            "turbo_try_candidates enforces max <= {} candidates under the RAM budget (got {})",
+            MAX_TRY_CANDIDATES,
+            candidates.len()
+        ));
+    }
+
+    let resolved_file = resolve_mcp_target_file(file, project_dir);
+    if resolved_file.as_os_str().is_empty() || !resolved_file.is_file() {
+        return err_reply(format!("Target file does not exist: `{}`", file.display()));
+    }
+    let initial_snapshot = match FileWriteSnapshot::capture(&resolved_file) {
+        Ok(s) => s,
+        Err(e) => return err_reply(format!("Failed to read `{}`: {e:#}", file.display())),
+    };
+    let src_text = initial_snapshot.text.as_str();
+
+    let (shard, prefix_source, _closing_scopes, candidate_decl_sources) =
+        match build_candidate_race_inputs(src_text, decl, candidates) {
+            Ok(v) => v,
+            Err(e) => return err_reply(format!("{e:#}")),
+        };
+
+    let exec_env = match resolve_mcp_lean_exec_env(&resolved_file, project_dir, cache_dir) {
+        Ok(e) => e,
+        Err(e) => return err_reply(format!("{e:#}")),
+    };
+
+    let confinement_root: &Path = project_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(exec_env.canon_dir.as_path());
+    if apply_winner {
+        if let Err(e) = verify_apply_winner_confinement(&resolved_file, confinement_root) {
+            return err_reply(format!("{e:#}"));
+        }
+    }
+
+    let mut strict_env = exec_env.env_vars.clone();
+    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_ENV);
+    strict_env.remove(crate::splitter::ALLOWED_AXIOMS_FROM_CONFIG_ENV);
+    strict_env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.to_string(), String::new());
+
+    let reply = match crate::zygote::eval_candidates_race_via_zygote_with_timeout(
+        &exec_env.store,
+        &exec_env.toolchain,
+        &exec_env.local_lean_path,
+        &strict_env,
+        Path::new(&exec_env.lean_bin),
+        &prefix_source,
+        &candidate_decl_sources,
+        timeout_ms,
+        &exec_env.lean_args,
+    ) {
+        Ok(r) => r,
+        Err(e) => return err_reply(format!("{e:#}")),
+    };
+
+    let elapsed_ms = elapsed();
+    if reply.ok {
+        if let Some(win_idx) = reply.winning_candidate_idx {
+            if win_idx < candidates.len() {
+                if let Err(gate_err) = check_winner_soundness_gate(&reply, &candidates[win_idx]) {
+                    return err_reply(format!(
+                        "Winning candidate {} rejected by soundness gate: {gate_err:#}",
+                        win_idx
+                    ));
+                }
+                let mut applied = false;
+                if apply_winner {
+                    let spliced_file_src = match splice_candidate_into_file_source(
+                        src_text,
+                        &shard,
+                        &candidates[win_idx],
+                    ) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return err_reply(format!(
+                                "Winner {} verified in race but could not be spliced safely: {e:#}",
+                                win_idx
+                            ))
+                        }
+                    };
+                    // Verify structural statement preservation before writing to disk.
+                    let orig_split = crate::splitter::split_lean_source_fast_no_cone(src_text, &[]);
+                    let new_split =
+                        crate::splitter::split_lean_source_fast_no_cone(&spliced_file_src, &[]);
+                    let target_preserved = orig_split.shards.len() == new_split.shards.len()
+                        && crate::splitter::find_decl_shard_index(&new_split.shards, decl)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|new_idx| {
+                                let ns = &new_split.shards[new_idx];
+                                ns.rooted_name() == shard.rooted_name()
+                                    && ns.stmt_hash == shard.stmt_hash
+                            });
+                    if !target_preserved {
+                        return err_reply(format!(
+                            "Winner {} refused for apply_winner: candidate altered declaration structure or statement hash",
+                            win_idx
+                        ));
+                    }
+                    // Full strict kernel verification of the spliced target shard (0 sorryAx / 0 native_decide).
+                    let full_spliced_shard = match crate::splitter::reconstruct_single_shard_source(
+                        &spliced_file_src,
+                        decl,
+                    ) {
+                        Ok(Some(s)) => s,
+                        Ok(None) => {
+                            return err_reply(format!(
+                                "Winner {} refused for apply_winner: declaration `{}` disappeared after splice",
+                                win_idx, decl
+                            ))
+                        }
+                        Err(e) => {
+                            return err_reply(format!(
+                                "Winner {} refused for apply_winner: failed to reconstruct spliced shard: {e:#}",
+                                win_idx
+                            ))
+                        }
+                    };
+                    let verify_rep = match crate::zygote::eval_with_zygote_pool_for_targets(
+                        &exec_env.store,
+                        &exec_env.toolchain,
+                        &exec_env.local_lean_path,
+                        &strict_env,
+                        Path::new(&exec_env.lean_bin),
+                        &full_spliced_shard,
+                        &[shard.rooted_name()],
+                        timeout_ms,
+                        &exec_env.lean_args,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            return err_reply(format!(
+                                "Winner {} failed full apply_winner verification: {e:#}",
+                                win_idx
+                            ))
+                        }
+                    };
+                    if let Err(gate_err) =
+                        check_winner_soundness_gate(&verify_rep, &candidates[win_idx])
+                    {
+                        return err_reply(format!(
+                            "Winner {} rejected by apply_winner soundness gate (file untouched): {gate_err:#}",
+                            win_idx
+                        ));
+                    }
+                    if let Err(e) = atomic_write_confined_if_unchanged(
+                        &resolved_file,
+                        confinement_root,
+                        &initial_snapshot,
+                        &spliced_file_src,
+                    ) {
+                        return err_reply(format!(
+                            "Winner {} passed full verification but atomic apply_winner write failed: {e:#}",
+                            win_idx
+                        ));
+                    }
+                    applied = true;
+                }
+                let out = serde_json::json!({
+                    "ok": true,
+                    "decl": shard.decl_name(),
+                    "file": file.display().to_string(),
+                    "winning_candidate_idx": win_idx,
+                    "winning_candidate": candidates[win_idx],
+                    "applied": applied,
+                    "candidates_tried": candidates.len(),
+                    "proof_term_nodes": reply.proof_term_nodes,
+                    "heartbeats": reply.heartbeats,
+                    "ms": elapsed(),
+                });
+                let compact_bytes = serde_json::to_vec(&out).map(|b| b.len() as u64).unwrap_or(128);
+                record_agent_call_telemetry(AgentCallTelemetry {
+                    tool_name: "turbo_try_candidates".to_string(),
+                    project_dir: Some(exec_env.canon_dir),
+                    decl_name: Some(shard.decl_name().to_string()),
+                    zygote_verified: true,
+                    elapsed_ms: elapsed(),
+                    stage2_zygote_ms: elapsed(),
+                    heartbeats: reply.heartbeats,
+                    proof_term_nodes: reply.proof_term_nodes,
+                    raw_output_bytes: 2400 * candidates.len() as u64,
+                    compact_output_bytes: compact_bytes,
+                    ..Default::default()
+                });
+                return out;
+            }
+        }
+    }
+
+    // All candidates failed: emit compact per-candidate failure digests.
+    let mut digests: Vec<serde_json::Value> = Vec::new();
+    let mut top_near_miss: Vec<crate::zygote::NearMissLemma> = Vec::new();
+    let mut push_nm = |items: &[crate::zygote::NearMissLemma]| {
+        for item in items {
+            if top_near_miss.len() < 5 && !top_near_miss.iter().any(|x| x.name == item.name) {
+                top_near_miss.push(item.clone());
+            }
+        }
+    };
+    push_nm(&reply.near_miss_lemmas);
+
+    if !reply.candidate_failures.is_empty() {
+        for cf in &reply.candidate_failures {
+            push_nm(&cf.near_miss_lemmas);
+            let cand_src = candidates.get(cf.candidate_idx).map(String::as_str);
+            digests.push(format_compact_candidate_failure_digest(
+                cf,
+                cand_src,
+                shard.start_line,
+            ));
+        }
+    } else {
+        let fallback_err = if reply.timed_out {
+            "candidate race timed out".to_string()
+        } else if !reply.errors.is_empty() {
+            reply.errors.join("\n")
+        } else {
+            "all candidates failed verification".to_string()
+        };
+        for (idx, cand) in candidates.iter().enumerate() {
+            let cf = crate::zygote::CandidateFailureDigest {
+                candidate_idx: idx,
+                line: None,
+                error: fallback_err.clone(),
+                goal_count: 0,
+                goal: None,
+                near_miss_lemmas: reply.near_miss_lemmas.clone(),
+            };
+            digests.push(format_compact_candidate_failure_digest(
+                &cf,
+                Some(cand.as_str()),
+                shard.start_line,
+            ));
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    out.insert("ok".to_string(), serde_json::json!(false));
+    out.insert(
+        "kind".to_string(),
+        serde_json::json!("all_candidates_failed"),
+    );
+    out.insert("decl".to_string(), serde_json::json!(shard.decl_name()));
+    out.insert(
+        "file".to_string(),
+        serde_json::json!(file.display().to_string()),
+    );
+    out.insert("applied".to_string(), serde_json::json!(false));
+    out.insert(
+        "candidates_tried".to_string(),
+        serde_json::json!(candidates.len()),
+    );
+    out.insert(
+        "candidate_failures".to_string(),
+        serde_json::Value::Array(digests),
+    );
+    if !top_near_miss.is_empty() {
+        let nm_json: Vec<serde_json::Value> = top_near_miss
+            .iter()
+            .map(|nm| serde_json::json!({ "name": nm.name, "type": nm.ty }))
+            .collect();
+        out.insert(
+            "near_miss_lemmas".to_string(),
+            serde_json::Value::Array(nm_json),
+        );
+    }
+    out.insert("ms".to_string(), serde_json::json!(elapsed_ms));
+    let out_val = serde_json::Value::Object(out);
+    let compact_bytes = serde_json::to_vec(&out_val)
+        .map(|b| b.len() as u64)
+        .unwrap_or(160);
+    record_agent_call_telemetry(AgentCallTelemetry {
+        tool_name: "turbo_try_candidates".to_string(),
+        project_dir: Some(exec_env.canon_dir),
+        decl_name: Some(shard.decl_name().to_string()),
+        elapsed_ms,
+        stage2_zygote_ms: elapsed_ms,
+        heartbeats: reply.heartbeats,
+        raw_output_bytes: 2400 * candidates.len() as u64,
+        compact_output_bytes: compact_bytes,
+        ..Default::default()
+    });
+    out_val
+}
+
+struct DiagnoseSubshardPlan {
+    shard: crate::splitter::TheoremShard,
+    sub_body: String,
+    probed_whole_sorry: bool,
+    has_sorry_token: bool,
+    proof_src: String,
+}
+
+fn build_diagnose_file_subshards(
+    src_text: &str,
+    only_sorry: bool,
+    max_decls: usize,
+) -> (crate::splitter::SplitResult, Vec<DiagnoseSubshardPlan>) {
+    let split = crate::splitter::split_lean_source_fast_no_cone(src_text, &[]);
+    let mut plans = Vec::new();
+    for shard in &split.shards {
+        if plans.len() >= max_decls {
+            break;
+        }
+        let (sig_text, proof_src) = crate::splitter::extract_shard_stmt_and_proof(src_text, shard);
+        let stripped_proof = crate::splitter::strip_lean_comments(&proof_src);
+        let proof_trimmed = stripped_proof.trim();
+        let has_sorry_token = contains_standalone_lean_token(proof_trimmed, "sorry");
+        if only_sorry && !has_sorry_token {
+            continue;
+        }
+        let Ok(Some(reconstructed)) =
+            crate::splitter::reconstruct_single_shard_source(src_text, shard.decl_name())
+        else {
+            continue;
+        };
+        let proof_words: Vec<&str> = proof_trimmed.split_whitespace().collect();
+        let is_whole_sorry = proof_words == ["sorry"] || proof_words == ["by", "sorry"];
+        let (effective_src, probed_whole_sorry) = if is_whole_sorry && !sig_text.trim().is_empty() {
+            let orig_decl = crate::splitter::extract_shard_orig_decl(src_text, shard);
+            if !orig_decl.is_empty() {
+                if let Some(pos) = reconstructed.rfind(&orig_decl) {
+                    let sig_trimmed = sig_text.trim_end();
+                    let probed_decl = if sig_trimmed.ends_with(":=") {
+                        format!("{} by done", sig_trimmed)
+                    } else {
+                        format!("{} := by done", sig_trimmed)
+                    };
+                    (
+                        format!(
+                            "{}{}{}",
+                            &reconstructed[..pos],
+                            probed_decl,
+                            &reconstructed[pos + orig_decl.len()..]
+                        ),
+                        true,
+                    )
+                } else {
+                    (reconstructed, false)
+                }
+            } else {
+                (reconstructed, false)
+            }
+        } else {
+            (reconstructed, false)
+        };
+        let (_, sub_body) = crate::zygote::split_shard_for_zygote(&effective_src);
+        plans.push(DiagnoseSubshardPlan {
+            shard: shard.clone(),
+            sub_body,
+            probed_whole_sorry,
+            has_sorry_token,
+            proof_src,
+        });
+    }
+    (split, plans)
+}
+
+/// Enforce the strict soundness invariant on every `turbo_diagnose_file` response:
+/// `verified` MUST ALWAYS be `false`.
+pub(crate) fn finalize_diagnose_file_response(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("verified".to_string(), serde_json::json!(false));
+    }
+    debug_assert_eq!(val.get("verified").and_then(|v| v.as_bool()), Some(false));
+    val
+}
+
+/// Execute `turbo_diagnose_file` MCP tool: diagnose all `sorry`/failing declarations in a file in
+/// one parallel CoW-forked batch call.
+///
+/// **Strict soundness invariant**: ALWAYS returns `verified: false` and NEVER writes to the
+/// attested CAS cache or `ZYGOTE_VERIFIED_SHARD_CACHE`.
+pub fn execute_mcp_diagnose_file(
+    file: &Path,
+    only_sorry: bool,
+    include_passing: bool,
+    max_decls: usize,
+    timeout_ms: Option<u64>,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> serde_json::Value {
+    let t0 = Instant::now();
+    let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+    let err_reply = |msg: String| {
+        finalize_diagnose_file_response(serde_json::json!({
+            "ok": false,
+            "verified": false,
+            "kind": "error",
+            "file": file.display().to_string(),
+            "error": msg,
+            "ms": elapsed(),
+        }))
+    };
+
+    let resolved_file = resolve_mcp_target_file(file, project_dir);
+    if resolved_file.as_os_str().is_empty() || !resolved_file.is_file() {
+        return err_reply(format!("Target file does not exist: `{}`", file.display()));
+    }
+    let src_text = match fs::read_to_string(&resolved_file) {
+        Ok(s) => s,
+        Err(e) => return err_reply(format!("Failed to read `{}`: {}", file.display(), e)),
+    };
+
+    let bounded_max = max_decls.clamp(1, 128);
+    let (split, plans) = build_diagnose_file_subshards(&src_text, only_sorry, bounded_max);
+    let total_decls = split.shards.len();
+    if plans.is_empty() {
+        return finalize_diagnose_file_response(serde_json::json!({
+            "ok": true,
+            "verified": false,
+            "file": file.display().to_string(),
+            "total_decls": total_decls,
+            "diagnosed_count": 0,
+            "passing_count": 0,
+            "sorry_count": 0,
+            "error_count": 0,
+            "diagnostics": [],
+            "ms": elapsed(),
+        }));
+    }
+
+    let exec_env = match resolve_mcp_lean_exec_env(&resolved_file, project_dir, cache_dir) {
+        Ok(e) => e,
+        Err(e) => return err_reply(format!("{e:#}")),
+    };
+
+    let target_decl_names: Vec<String> = plans.iter().map(|p| p.shard.rooted_name()).collect();
+    let sub_decl_sources: Vec<String> = plans.iter().map(|p| p.sub_body.clone()).collect();
+
+    let reply = match crate::zygote::eval_subshards_batch_diagnose_via_zygote(
+        &exec_env.store,
+        &exec_env.toolchain,
+        &exec_env.local_lean_path,
+        &exec_env.env_vars,
+        Path::new(&exec_env.lean_bin),
+        &split.imports_header,
+        &target_decl_names,
+        &sub_decl_sources,
+        timeout_ms,
+        &exec_env.lean_args,
+    ) {
+        Ok(r) => r,
+        Err(e) => return err_reply(format!("{e:#}")),
+    };
+
+    if reply.timed_out || reply.crashed {
+        return err_reply(
+            reply
+                .errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "turbo_diagnose_file batch timed out or crashed".to_string()),
+        );
+    }
+
+    let mut passing_count = 0usize;
+    let mut sorry_count = 0usize;
+    let mut error_count = 0usize;
+    let mut diagnostics: Vec<serde_json::Value> = Vec::new();
+    let mut top_near_miss: Vec<crate::zygote::NearMissLemma> = Vec::new();
+    let mut push_nm = |items: &[crate::zygote::NearMissLemma]| {
+        for item in items {
+            if top_near_miss.len() < 5 && !top_near_miss.iter().any(|x| x.name == item.name) {
+                top_near_miss.push(item.clone());
+            }
+        }
+    };
+    push_nm(&reply.near_miss_lemmas);
+
+    for (idx, plan) in plans.iter().enumerate() {
+        let batch_entry = reply
+            .batch_diagnostics
+            .iter()
+            .find(|b| b.idx == idx);
+        let (entry_ok, entry_used_sorry, entry_err, entry_goal_count, entry_goal, entry_nm) =
+            match batch_entry {
+                Some(b) => (
+                    b.ok,
+                    b.used_sorry,
+                    b.error.as_str(),
+                    b.goal_count,
+                    b.goal.as_deref(),
+                    b.near_miss_lemmas.as_slice(),
+                ),
+                None => (false, false, "missing batch diagnostic entry", 0, None, &[][..]),
+            };
+        push_nm(entry_nm);
+
+        let has_real_error = !plan.probed_whole_sorry && !entry_err.is_empty();
+        let is_sorry = plan.probed_whole_sorry || (!has_real_error && entry_used_sorry) || plan.has_sorry_token;
+        let status = if has_real_error {
+            error_count += 1;
+            "error"
+        } else if is_sorry {
+            sorry_count += 1;
+            "sorry"
+        } else if !entry_ok {
+            error_count += 1;
+            "error"
+        } else {
+            passing_count += 1;
+            "ok"
+        };
+
+        if status == "ok" && !include_passing {
+            continue;
+        }
+
+        let mut item = serde_json::Map::new();
+        item.insert("decl".to_string(), serde_json::json!(plan.shard.decl_name()));
+        item.insert("status".to_string(), serde_json::json!(status));
+        item.insert("line".to_string(), serde_json::json!(plan.shard.start_line));
+        item.insert("used_sorry".to_string(), serde_json::json!(is_sorry));
+        if !entry_err.is_empty() && !plan.probed_whole_sorry {
+            let summary = entry_err
+                .lines()
+                .filter(|l| {
+                    !l.trim().is_empty()
+                        && !l.contains("[turbo-lean mismatch_diagnostics]")
+                        && !l.contains(crate::zygote::NEAR_MISS_LEMMAS_MARKER)
+                })
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" | ");
+            let truncated =
+                crate::check::truncate_at_char_boundary(&summary, COMPACT_ERR_SUMMARY_BYTES);
+            item.insert("err".to_string(), serde_json::json!(truncated));
+        }
+        let extracted_goal = crate::check::extract_goal_state(entry_err)
+            .or_else(|| entry_goal.filter(|g| !g.trim().is_empty()).map(String::from));
+        let goal_count = if let Some(ref g) = extracted_goal {
+            count_turnstiles(g).max(entry_goal_count)
+        } else {
+            entry_goal_count
+        };
+        if goal_count > 0 || extracted_goal.is_some() {
+            item.insert("goal_count".to_string(), serde_json::json!(goal_count));
+        }
+        if let Some(g) = extracted_goal {
+            let kept = crate::check::truncate_at_char_boundary(&g, COMPACT_ITEM_GOAL_BYTES);
+            item.insert("goal".to_string(), serde_json::json!(kept));
+            if kept.len() < g.len() {
+                item.insert("goal_truncated".to_string(), serde_json::json!(true));
+            }
+        }
+        if !plan.probed_whole_sorry && !entry_err.is_empty() {
+            let diags = crate::check::extract_mismatch_diagnostics(entry_err);
+            if let Some(first_diag) = diags.first() {
+                item.insert(
+                    "mismatch_diagnostics".to_string(),
+                    serde_json::json!({
+                        "expected_rhs": first_diag.get("expected_rhs"),
+                        "inferred_rhs": first_diag.get("inferred_rhs"),
+                        "numeric_delta": first_diag.get("numeric_delta"),
+                    }),
+                );
+            }
+            let hints = crate::check::lean4_error_hints(entry_err, Some(&plan.proof_src));
+            if !hints.is_empty() {
+                item.insert("hints".to_string(), serde_json::Value::Array(hints));
+            }
+        }
+        if !entry_nm.is_empty() {
+            let nm_json: Vec<serde_json::Value> = entry_nm
+                .iter()
+                .take(5)
+                .map(|nm| serde_json::json!({ "name": nm.name, "type": nm.ty }))
+                .collect();
+            item.insert(
+                "near_miss_lemmas".to_string(),
+                serde_json::Value::Array(nm_json),
+            );
+        }
+        diagnostics.push(serde_json::Value::Object(item));
+    }
+
+    let elapsed_ms = elapsed();
+    let mut out = serde_json::Map::new();
+    out.insert("ok".to_string(), serde_json::json!(true));
+    out.insert("verified".to_string(), serde_json::json!(false));
+    out.insert(
+        "file".to_string(),
+        serde_json::json!(file.display().to_string()),
+    );
+    out.insert("total_decls".to_string(), serde_json::json!(total_decls));
+    out.insert(
+        "diagnosed_count".to_string(),
+        serde_json::json!(plans.len()),
+    );
+    out.insert("passing_count".to_string(), serde_json::json!(passing_count));
+    out.insert("sorry_count".to_string(), serde_json::json!(sorry_count));
+    out.insert("error_count".to_string(), serde_json::json!(error_count));
+    out.insert(
+        "diagnostics".to_string(),
+        serde_json::Value::Array(diagnostics),
+    );
+    if !top_near_miss.is_empty() {
+        let nm_json: Vec<serde_json::Value> = top_near_miss
+            .iter()
+            .map(|nm| serde_json::json!({ "name": nm.name, "type": nm.ty }))
+            .collect();
+        out.insert(
+            "near_miss_lemmas".to_string(),
+            serde_json::Value::Array(nm_json),
+        );
+    }
+    out.insert("ms".to_string(), serde_json::json!(elapsed_ms));
+    let out_val = finalize_diagnose_file_response(serde_json::Value::Object(out));
+    let compact_bytes = serde_json::to_vec(&out_val)
+        .map(|b| b.len() as u64)
+        .unwrap_or(160);
+    record_agent_call_telemetry(AgentCallTelemetry {
+        tool_name: "turbo_diagnose_file".to_string(),
+        project_dir: Some(exec_env.canon_dir),
+        decl_name: None,
+        elapsed_ms,
+        stage2_zygote_ms: elapsed_ms,
+        heartbeats: reply.heartbeats,
+        raw_output_bytes: 2000 * plans.len() as u64,
+        compact_output_bytes: compact_bytes,
+        ..Default::default()
+    });
+    out_val
+}
+
 fn mcp_tool_schema(
     name: &str,
     desc: &str,
@@ -2153,13 +3344,15 @@ fn mcp_tool_schema(
     serde_json::json!({ "name": name, "description": desc, "inputSchema": schema })
 }
 
-/// Return the MCP `"tools/list"` definitions for the 7 universal `turbo-lean` tools.
+/// Return the MCP `"tools/list"` definitions for the 9 universal `turbo-lean` tools.
 pub fn mcp_tools_list_value() -> serde_json::Value {
     use serde_json::json;
     json!({
         "tools": [
             mcp_tool_schema("turbo_agent_step", "Stage 0 (CAS/hygiene) -> Stage 1 (TPU/LNIR Fast-Check + Vacuity Gate) -> Stage 2 (Zygote + Accelerators) surgical verification funnel with 4x-10x token compaction.", json!({"file":{"type":"string"},"decl":{"type":"string"},"compact":{"type":"boolean","default":true},"tpu":{"type":"boolean","default":true}}), &["file"]),
             mcp_tool_schema("turbo_check_decl", "Check a single declaration or file in isolation with PrefixEnv sharding and compact diagnostics.", json!({"file":{"type":"string"},"decl":{"type":"string"},"project_dir":{"type":"string"},"compact":{"type":"boolean","default":true}}), &["file"]),
+            mcp_tool_schema("turbo_try_candidates", "Race up to 16 candidate proofs for a single declaration in parallel via CoW-forked Zygote workers without touching disk unless apply_winner=true and the winner passes full verification (0 sorryAx / 0 native_decide).", json!({"file":{"type":"string"},"decl":{"type":"string"},"candidates":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"}}), &["file", "decl", "candidates"]),
+            mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
             mcp_tool_schema("turbo_fast_check", "Unified multi-backend (`auto` | `cpu` | `gpu` | `tpu`) single-theorem or batch counterexample search with local witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"auto"},"compact":{"type":"boolean","default":true}}), &[]),
             mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing) & Tier 2 (unused private decls, horizontal packing) specification audit on a Lean file or declaration in < 1 ms.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false}}), &["file"]),
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
@@ -2179,6 +3372,7 @@ pub fn handle_mcp_jsonrpc_request(
     let _timeout = crate::zygote::McpTimeoutGuard::new(
         req.as_object()
             .and_then(|object| object.get("timeout_ms"))
+            .or_else(|| req.pointer("/params/arguments/timeout_ms"))
             .and_then(|v| v.as_u64()),
     );
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -2188,7 +3382,7 @@ pub fn handle_mcp_jsonrpc_request(
         && std::env::var_os("TURBO_LEAN_DAEMON").is_none()
         && !crate::zygote::daemon_disabled()
         && matches!(req.pointer("/params/name").and_then(|v| v.as_str()),
-            Some("turbo_check_decl" | "turbo_agent_step" | "turbo_audit_spec" | "turbo_fast_check" | "turbo_pr_verify"))
+            Some("turbo_check_decl" | "turbo_agent_step" | "turbo_try_candidates" | "turbo_diagnose_file" | "turbo_audit_spec" | "turbo_fast_check" | "turbo_pr_verify"))
     {
         let result = crate::zygote::forward_mcp_request(req, default_project_dir, cache_dir);
         return Some(result.unwrap_or_else(|error| serde_json::json!({
@@ -2268,6 +3462,73 @@ pub fn handle_mcp_jsonrpc_request(
                     let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false)
                         && (res.get("kind").and_then(|v| v.as_str()) == Some("error")
                             || res.get("status").and_then(|v| v.as_str()) == Some("error"));
+                    (res, err)
+                }
+                "turbo_try_candidates" => {
+                    let file_str = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                    let decl = args.get("decl").and_then(|v| v.as_str()).unwrap_or("");
+                    let apply_winner = args
+                        .get("apply_winner")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                    let cands: Option<Vec<String>> = args
+                        .get("candidates")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| {
+                            arr.iter()
+                                .map(|x| x.as_str().map(String::from))
+                                .collect::<Option<Vec<String>>>()
+                        });
+                    let res = match cands {
+                        Some(list) => execute_mcp_try_candidates(
+                            Path::new(file_str),
+                            decl,
+                            &list,
+                            apply_winner,
+                            timeout_ms,
+                            project_dir,
+                            cache_dir,
+                        ),
+                        None => serde_json::json!({
+                            "ok": false,
+                            "kind": "error",
+                            "decl": if decl.is_empty() { "file" } else { decl },
+                            "file": file_str,
+                            "applied": false,
+                            "error": "Missing or invalid `candidates` array of strings"
+                        }),
+                    };
+                    let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false)
+                        && res.get("kind").and_then(|v| v.as_str()) == Some("error");
+                    (res, err)
+                }
+                "turbo_diagnose_file" => {
+                    let file_str = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                    let only_sorry = args
+                        .get("only_sorry")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let include_passing = args
+                        .get("include_passing")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let max_decls = args
+                        .get("max_decls")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n as usize)
+                        .unwrap_or(64);
+                    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                    let res = execute_mcp_diagnose_file(
+                        Path::new(file_str),
+                        only_sorry,
+                        include_passing,
+                        max_decls,
+                        timeout_ms,
+                        project_dir,
+                        cache_dir,
+                    );
+                    let err = res.get("ok").and_then(|v| v.as_bool()) == Some(false);
                     (res, err)
                 }
                 "turbo_fast_check" => {
@@ -2754,7 +4015,7 @@ mod tests {
         assert_eq!(response["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let response = handle_mcp_jsonrpc_request(&list, None, None).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     #[test]
@@ -2774,7 +4035,7 @@ mod tests {
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         assert_eq!(init_resp["result"]["serverInfo"]["version"], "0.5.0");
 
-        // 2. Test `tools/list` returns the 7 universal MCP tools
+        // 2. Test `tools/list` returns the 9 universal MCP tools
         let list_req =
             serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
         let list_resp = handle_mcp_jsonrpc_request(&list_req, None, None)
@@ -2782,7 +4043,7 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 9);
         let tool_names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -2792,6 +4053,8 @@ mod tests {
             vec![
                 "turbo_agent_step",
                 "turbo_check_decl",
+                "turbo_try_candidates",
+                "turbo_diagnose_file",
                 "turbo_fast_check",
                 "turbo_audit_spec",
                 "turbo_pr_verify",
@@ -2800,11 +4063,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            tools[6]["inputSchema"]["properties"]["reset"]["type"],
+            tools[8]["inputSchema"]["properties"]["reset"]["type"],
             "boolean"
         );
         assert_eq!(
-            tools[6]["inputSchema"]["properties"]["reset"]["default"],
+            tools[8]["inputSchema"]["properties"]["reset"]["default"],
             false
         );
 
@@ -4007,8 +5270,724 @@ theorem target (f : Nat → Nat) (h : ∀ x, f x = x) : ∀ y, f y = y := by
                 None => std::env::remove_var(k),
             }
         }
-        let after: Vec<_> = watched.iter().map(std::env::var_os).collect();
+        let after: Vec<_> = watched.iter().zip(&before).map(|(k, _)| std::env::var_os(k)).collect();
         assert_eq!(before, after, "in-process agent step must not leak process env");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_try_candidates_splicing_bounds_and_utf8_safe_failure_digests() {
+        let src = "\
+import Init
+
+namespace Demo
+
+def base : Nat := 21
+
+/-- Doc comment preserved on splice. -/
+@[simp]
+theorem target (n : Nat) : n + 0 = n := by
+  sorry
+
+theorem after_target : 1 = 1 := rfl
+
+end Demo
+";
+        let (shard, prefix, closing, spliced) = build_candidate_race_inputs(
+            src,
+            "Demo.target",
+            &[":= by omega".to_string(), "Nat.add_zero n".to_string()],
+        )
+        .expect("candidate splicing must succeed");
+        assert_eq!(shard.decl_name(), "Demo.target");
+        assert!(prefix.contains("namespace Demo"), "{prefix}");
+        assert!(prefix.contains("def base : Nat := 21"), "{prefix}");
+        assert!(closing.contains("end Demo"), "{closing}");
+        assert_eq!(spliced.len(), 2);
+        assert!(
+            spliced[0].contains("theorem target (n : Nat) : n + 0 = n := by omega"),
+            "{}",
+            spliced[0]
+        );
+        assert!(spliced[0].contains("end Demo"), "{}", spliced[0]);
+        assert!(
+            spliced[1].contains("theorem target (n : Nat) : n + 0 = n := Nat.add_zero n"),
+            "{}",
+            spliced[1]
+        );
+
+        let updated = splice_candidate_into_file_source(src, &shard, "by omega")
+            .expect("file splice must succeed");
+        assert!(updated.contains("theorem target (n : Nat) : n + 0 = n := by omega"));
+        assert!(updated.contains("theorem after_target : 1 = 1 := rfl"));
+        assert!(!updated.contains("sorry"));
+
+        // Enforce <= 16 candidate bound fail-closed.
+        let too_many: Vec<String> = (0..=MAX_TRY_CANDIDATES)
+            .map(|i| format!("by exact h_{i}"))
+            .collect();
+        let over_limit = execute_mcp_try_candidates(
+            Path::new("Unused.lean"),
+            "Demo.target",
+            &too_many,
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(over_limit["ok"], false);
+        assert_eq!(over_limit["kind"], "error");
+        assert_eq!(over_limit["applied"], false);
+        assert!(
+            over_limit["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("16"),
+            "{over_limit}"
+        );
+
+        // Empty candidates rejected.
+        let empty_res = execute_mcp_try_candidates(
+            Path::new("Unused.lean"),
+            "Demo.target",
+            &[],
+            false,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(empty_res["ok"], false);
+
+        // Non-string candidate element in JSON-RPC fails closed.
+        let bad_rpc = handle_mcp_jsonrpc_request(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "turbo_try_candidates",
+                    "arguments": {
+                        "file": "Unused.lean",
+                        "decl": "t",
+                        "candidates": ["by omega", 42]
+                    }
+                }
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bad_rpc["result"]["isError"], true, "{bad_rpc}");
+
+        // UTF-8 safety on per-candidate failure digest when multibyte `⊢ ∀ → ℕ ≤ ⟨` straddles byte 240.
+        let lead = format!("Demo.lean:2:2: error: {}", "x".repeat(217));
+        assert_eq!(lead.len(), 239);
+        let raw_err = format!(
+            "{lead}⊢ unsolved goals\nn : ℕ\nh : ∀ m, m ≤ n → ⟨m, h⟩ = ⟨m, h⟩\n⊢ n + 1 = n + 2\n\ncase second\n⊢ 0 = 1"
+        );
+        assert!(!raw_err.is_char_boundary(240));
+        let digest = format_compact_candidate_failure_digest(
+            &crate::zygote::CandidateFailureDigest {
+                candidate_idx: 3,
+                line: Some(2),
+                error: raw_err,
+                goal_count: 0,
+                goal: None,
+                near_miss_lemmas: vec![crate::zygote::NearMissLemma {
+                    name: "Nat.add_comm".to_string(),
+                    ty: "∀ (n m : Nat), n + m = m + n".to_string(),
+                }],
+            },
+            Some("by\n  intros\n  Qed."),
+            10,
+        );
+        assert_eq!(digest["candidate_idx"], 3);
+        assert_eq!(digest["line"], 11);
+        assert!(digest["error"].as_str().unwrap().len() <= COMPACT_ERR_SUMMARY_BYTES);
+        assert_eq!(digest["goal_count"], 2);
+        assert!(digest["goal"].as_str().unwrap().contains("⊢ n + 1 = n + 2"));
+        let hint_ids: Vec<&str> = digest["hints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["id"].as_str())
+            .collect();
+        assert!(hint_ids.contains(&"rocq_qed"), "{hint_ids:?}");
+        assert!(hint_ids.contains(&"lean3_intros"), "{hint_ids:?}");
+        assert_eq!(digest["near_miss_lemmas"][0]["name"], "Nat.add_comm");
+    }
+
+    #[test]
+    fn test_compact_for_llm_surfaces_near_miss_lemmas_and_strips_marker() {
+        let marker_json = serde_json::json!([
+            { "name": "Nat.add_comm", "type": "∀ (n m : Nat), n + m = m + n" },
+            { "name": "Nat.add_assoc", "type": "∀ (n m k : Nat), n + m + k = n + (m + k)" }
+        ]);
+        let raw_err = format!(
+            "A.lean:4:2: error: unknown identifier `Nat.add_com`\n⊢ a + b = b + a\n{}{}",
+            crate::zygote::NEAR_MISS_LEMMAS_MARKER,
+            marker_json
+        );
+        let verdict = StepVerdict::from_verbose(serde_json::json!({
+            "status": "error",
+            "ok": false,
+            "verified": false,
+            "decl": "t",
+            "error": raw_err
+        }));
+        let compact = verdict.to_compact_json();
+        assert_eq!(compact["ok"], false);
+        assert!(
+            !compact["err"]
+                .as_str()
+                .unwrap_or("")
+                .contains(crate::zygote::NEAR_MISS_LEMMAS_MARKER),
+            "compact err summary must not leak internal marker: {compact}"
+        );
+        assert_eq!(compact["goals"], "⊢ a + b = b + a");
+        let nms = compact["near_miss_lemmas"]
+            .as_array()
+            .expect("near_miss_lemmas must surface in compact ok:false response");
+        assert_eq!(nms.len(), 2);
+        assert_eq!(nms[0]["name"], "Nat.add_comm");
+        assert_eq!(
+            verdict.to_full_json()["near_miss_lemmas"][0]["name"],
+            "Nat.add_comm"
+        );
+    }
+
+    #[test]
+    fn test_try_candidates_e2e_race_all_fail_and_apply_winner_soundness_gate() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("try_cands_e2e");
+        crate::zygote::clear_inbound_policy();
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_try_cands_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join(".cache");
+        let file = dir.join("RaceDemo.lean");
+        let orig_src = "\
+import Init
+
+def seedVal : Nat := 20
+
+theorem add_goal (n : Nat) : n + 0 = n := by
+  sorry
+
+theorem compute_goal : 2 ^ 3 = 8 := by
+  sorry
+";
+        fs::write(&file, orig_src).unwrap();
+
+        // 1. All candidates fail -> compact per-candidate failure digests with hints + near_miss_lemmas + goal_count.
+        let all_fail = execute_mcp_try_candidates(
+            &file,
+            "add_goal",
+            &[
+                "by exact Nat.add_com n 0".to_string(),
+                "by\n  intros\n  Qed.".to_string(),
+                "by exact False.elim sorry".to_string(),
+            ],
+            false,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(all_fail["ok"], false, "{all_fail}");
+        assert_eq!(all_fail["kind"], "all_candidates_failed", "{all_fail}");
+        assert_eq!(all_fail["applied"], false);
+        let failures = all_fail["candidate_failures"]
+            .as_array()
+            .expect("candidate_failures array");
+        assert_eq!(failures.len(), 3, "{all_fail}");
+        assert_eq!(failures[0]["candidate_idx"], 0);
+        assert_eq!(failures[1]["candidate_idx"], 1);
+        assert_eq!(failures[2]["candidate_idx"], 2);
+        // Candidate 0 mistyped `Nat.add_com` -> push near_miss_lemmas should suggest `Nat.add_comm`!
+        let c0_nm: Vec<&str> = failures[0]["near_miss_lemmas"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            c0_nm.iter().any(|n| n.contains("add_comm")),
+            "expected Nat.add_comm near-miss for Nat.add_com: {all_fail}"
+        );
+        // Candidate 1 used `intros` + `Qed.` -> deterministic Lean 4 hints!
+        let c1_hints: Vec<&str> = failures[1]["hints"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x["id"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            c1_hints.contains(&"rocq_qed") && c1_hints.contains(&"lean3_intros"),
+            "expected rocq_qed and lean3_intros hints: {all_fail}"
+        );
+        // Disk MUST remain untouched.
+        assert_eq!(fs::read_to_string(&file).unwrap(), orig_src);
+
+        // 2. Race with apply_winner=false finds winner without modifying disk.
+        let win_no_apply = execute_mcp_try_candidates(
+            &file,
+            "add_goal",
+            &[
+                "by exact Nat.add_com n 0".to_string(),
+                "by exact Nat.add_zero n".to_string(),
+                "by sorry".to_string(),
+            ],
+            false,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(win_no_apply["ok"], true, "{win_no_apply}");
+        assert_eq!(win_no_apply["winning_candidate_idx"], 1);
+        assert_eq!(win_no_apply["applied"], false);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            orig_src,
+            "apply_winner=false must never modify disk"
+        );
+
+        // 3. apply_winner=true MUST reject `native_decide` and `sorry` even if ambient env sets ALLOWED_AXIOMS=*.
+        let prev_ax = std::env::var_os(crate::splitter::ALLOWED_AXIOMS_ENV);
+        std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, "*");
+        let reject_native = execute_mcp_try_candidates(
+            &file,
+            "compute_goal",
+            &["by native_decide".to_string(), "by sorry".to_string()],
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        match prev_ax {
+            Some(v) => std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, v),
+            None => std::env::remove_var(crate::splitter::ALLOWED_AXIOMS_ENV),
+        }
+        assert_eq!(
+            reject_native["ok"], false,
+            "apply_winner=true must reject native_decide and sorry: {reject_native}"
+        );
+        assert_eq!(reject_native["applied"], false);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            orig_src,
+            "rejected native_decide/sorry must leave file on disk untouched"
+        );
+
+        // 4. apply_winner=true splices clean verified winner (0 sorryAx / 0 native_decide) to disk.
+        let win_apply = execute_mcp_try_candidates(
+            &file,
+            "add_goal",
+            &[
+                "by exact Nat.add_com n 0".to_string(),
+                "by exact Nat.add_zero n".to_string(),
+            ],
+            true,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(win_apply["ok"], true, "{win_apply}");
+        assert_eq!(win_apply["winning_candidate_idx"], 1);
+        assert_eq!(win_apply["applied"], true);
+        let after_disk = fs::read_to_string(&file).unwrap();
+        assert!(
+            after_disk.contains("theorem add_goal (n : Nat) : n + 0 = n := by exact Nat.add_zero n"),
+            "{after_disk}"
+        );
+        assert!(
+            after_disk.contains("theorem compute_goal : 2 ^ 3 = 8 := by\n  sorry"),
+            "other declarations must be preserved verbatim: {after_disk}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_diagnose_file_batch_verified_false_and_never_caches() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("diag_file_e2e");
+        crate::zygote::clear_inbound_policy();
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_diag_file_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join(".cache");
+        let file = dir.join("MultiHole.lean");
+        let diag_tag = format!(
+            "diag_mcp_nocache_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        );
+        let src = format!(
+            "\
+import Init
+
+def inc_{diag_tag} (n : Nat) : Nat := n + 1
+
+theorem ok_thm_{diag_tag} (n : Nat) : n + 0 = n := by
+  exact Nat.add_zero n
+
+theorem sorry_hole_{diag_tag} (n : Nat) : inc_{diag_tag} n = n + 1 := by
+  sorry
+
+theorem near_miss_err_{diag_tag} (a b : Nat) : a + b = b + a := by
+  exact Nat.add_com a b
+
+theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
+  omega
+"
+        );
+        fs::write(&file, &src).unwrap();
+
+        assert!(
+            !crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag),
+            "unique diagnose tag must not pre-exist in ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
+        let rpc = handle_mcp_jsonrpc_request(
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 202,
+                "method": "tools/call",
+                "params": {
+                    "name": "turbo_diagnose_file",
+                    "arguments": {
+                        "file": file.to_string_lossy(),
+                        "timeout_ms": 30000
+                    }
+                }
+            }),
+            Some(&dir),
+            Some(&cache),
+        )
+        .unwrap();
+        assert_ne!(rpc["result"]["isError"], serde_json::json!(true), "{rpc}");
+        let body: serde_json::Value =
+            serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+
+        // Strict soundness invariant 1: verified MUST ALWAYS be false.
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["verified"], false, "turbo_diagnose_file must ALWAYS return verified:false: {body}");
+        assert_eq!(body["total_decls"], 4, "{body}");
+        assert_eq!(body["passing_count"], 1, "{body}");
+        assert_eq!(body["sorry_count"], 1, "{body}");
+        assert_eq!(body["error_count"], 2, "{body}");
+
+        let diags = body["diagnostics"].as_array().expect("diagnostics array");
+        assert_eq!(diags.len(), 3, "only sorry/failing decls by default: {body}");
+
+        let sorry_decl_name = format!("sorry_hole_{diag_tag}");
+        let nm_decl_name = format!("near_miss_err_{diag_tag}");
+        let sorry_diag = diags
+            .iter()
+            .find(|d| d["decl"] == sorry_decl_name.as_str())
+            .expect("sorry_hole diag");
+        assert_eq!(sorry_diag["status"], "sorry");
+        assert_eq!(sorry_diag["used_sorry"], true);
+        assert!(
+            sorry_diag["goal"].as_str().unwrap_or("").contains("⊢"),
+            "sorry hole should surface ⊢ goal: {sorry_diag}"
+        );
+
+        let nm_diag = diags
+            .iter()
+            .find(|d| d["decl"] == nm_decl_name.as_str())
+            .expect("near_miss_err diag");
+        assert_eq!(nm_diag["status"], "error");
+        let nm_names: Vec<&str> = nm_diag["near_miss_lemmas"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x["name"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            nm_names.iter().any(|n| n.contains("add_comm")),
+            "near_miss_err must surface Nat.add_comm: {nm_diag}"
+        );
+
+        // Strict soundness invariant 2: NEVER writes to ZYGOTE_VERIFIED_SHARD_CACHE or attested CAS cache!
+        assert!(
+            !crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag),
+            "turbo_diagnose_file must NEVER write to ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
+        let store = crate::db::TurboStore::open(Some(&cache)).unwrap();
+        let split = crate::splitter::split_lean_source_fast_no_cone(&src, &[]);
+        for sh in &split.shards {
+            let shard_key = crate::lake_build::compute_shard_key_with_args(
+                "leanprover/lean4:v4.35.0",
+                sh,
+                &[],
+                None,
+            );
+            assert!(
+                !store.has_theorem_shard(&shard_key),
+                "turbo_diagnose_file must NEVER write `{}` to theorem shard cache",
+                sh.decl_name()
+            );
+            assert!(
+                !store.has_theorem_shard(&crate::pack::client_attested_receipt_key(&shard_key)),
+                "turbo_diagnose_file must NEVER write attested CAS receipt for `{}`",
+                sh.decl_name()
+            );
+        }
+        let blobs_dir = store.root.join("blobs");
+        if blobs_dir.is_dir() {
+            let blob_files: usize = walkdir::WalkDir::new(&blobs_dir)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+                .count();
+            assert_eq!(
+                blob_files, 0,
+                "turbo_diagnose_file must NEVER write any CAS blobs"
+            );
+        }
+
+        // Strict soundness invariant 3: even on an all-passing file AND on missing file, verified MUST be false!
+        let all_ok_file = dir.join("AllOk.lean");
+        fs::write(
+            &all_ok_file,
+            format!("import Init\ntheorem p_{diag_tag} : 1 + 1 = 2 := rfl\n"),
+        )
+        .unwrap();
+        let all_ok_res = execute_mcp_diagnose_file(
+            &all_ok_file,
+            false,
+            false,
+            64,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(all_ok_res["ok"], true, "{all_ok_res}");
+        assert_eq!(
+            all_ok_res["verified"], false,
+            "even on an all-passing file, turbo_diagnose_file MUST return verified:false"
+        );
+        assert_eq!(all_ok_res["passing_count"], 1);
+        assert_eq!(all_ok_res["diagnostics"].as_array().unwrap().len(), 0);
+        assert!(!crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag));
+
+        // Regression: >70 KiB error payload in turbo_diagnose_file (parallel CoW fork) must not pipe-deadlock!
+        let huge_file = dir.join("HugeDiag.lean");
+        let big_str = "a".repeat(40_000);
+        fs::write(
+            &huge_file,
+            format!(
+                "import Init\n\ntheorem huge_err_{diag_tag} : \"{big_str}\" = \"\" := by rfl\n\ntheorem ok_after_huge_{diag_tag} : 1 + 1 = 2 := rfl\n"
+            ),
+        )
+        .unwrap();
+        let huge_res = execute_mcp_diagnose_file(
+            &huge_file,
+            false,
+            false,
+            64,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(huge_res["ok"], true, "huge-payload turbo_diagnose_file failed/deadlocked: {huge_res}");
+        assert_eq!(huge_res["verified"], false);
+        assert_eq!(huge_res["total_decls"], 2, "{huge_res}");
+        assert_eq!(huge_res["passing_count"], 1, "{huge_res}");
+        assert_eq!(huge_res["error_count"], 1, "{huge_res}");
+        assert!(!crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag));
+
+        let missing_res = execute_mcp_diagnose_file(
+            &dir.join("DoesNotExist.lean"),
+            false,
+            false,
+            64,
+            None,
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(missing_res["ok"], false);
+        assert_eq!(missing_res["verified"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_winner_soundness_gate_rejects_of_reduce_nat() {
+        let mut clean_reply = crate::zygote::ZygoteEvalReply {
+            ok: true,
+            import_ok: true,
+            kernel_gate_active: true,
+            crashed: false,
+            timed_out: false,
+            used_sorry: false,
+            sorry_decls: Vec::new(),
+            used_constants: vec!["Nat.add_comm".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            check_winner_soundness_gate(&clean_reply, "by exact Nat.add_comm a b").is_ok(),
+            "clean kernel-gated reply must pass soundness gate"
+        );
+
+        // 1. Constant check rejects `Lean.ofReduceNat` and suffix `.ofReduceNat`.
+        clean_reply.used_constants = vec!["Lean.ofReduceNat".to_string()];
+        let err_const = check_winner_soundness_gate(&clean_reply, "by rfl")
+            .expect_err("Lean.ofReduceNat constant must be rejected");
+        assert!(
+            err_const.to_string().contains("ofReduceNat"),
+            "{err_const:#}"
+        );
+
+        clean_reply.used_constants = vec!["Custom.ofReduceNat".to_string()];
+        assert!(
+            check_winner_soundness_gate(&clean_reply, "by rfl").is_err(),
+            "*.ofReduceNat constant must be rejected"
+        );
+
+        // 2. Source scan rejects both qualified `Lean.ofReduceNat` and unqualified `ofReduceNat`.
+        clean_reply.used_constants = vec!["Nat.add_comm".to_string()];
+        let err_src_qual =
+            check_winner_soundness_gate(&clean_reply, "by exact Lean.ofReduceNat (2 + 2) rfl")
+                .expect_err("Lean.ofReduceNat in source must be rejected");
+        assert!(
+            err_src_qual.to_string().contains("ofReduceNat"),
+            "{err_src_qual:#}"
+        );
+
+        let err_src_unqual =
+            check_winner_soundness_gate(&clean_reply, "by exact ofReduceNat (2 + 2) rfl")
+                .expect_err("unqualified ofReduceNat in source must be rejected");
+        assert!(
+            err_src_unqual.to_string().contains("ofReduceNat"),
+            "{err_src_unqual:#}"
+        );
+    }
+
+    #[test]
+    fn test_apply_winner_atomic_confinement_and_concurrent_edit_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_mcp_apply_guard_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = proj.join("Inside.lean");
+        let outside_file = outside.join("Outside.lean");
+        let orig_inside = "import Init\ntheorem t : 1 + 1 = 2 := by\n  sorry\n";
+        let orig_outside = "import Init\ntheorem ext : 1 + 1 = 2 := by\n  sorry\n";
+        fs::write(&inside_file, orig_inside).unwrap();
+        fs::write(&outside_file, orig_outside).unwrap();
+
+        // 1. Path confinement blocks external absolute paths and `..` traversal.
+        let abs_err = verify_apply_winner_confinement(&outside_file, &proj)
+            .expect_err("external absolute path must be rejected");
+        assert!(
+            abs_err.to_string().contains("outside project directory"),
+            "{abs_err:#}"
+        );
+        let traversal = proj.join("../outside/Outside.lean");
+        let trav_err = verify_apply_winner_confinement(&traversal, &proj)
+            .expect_err("`..` traversal outside project_dir must be rejected");
+        assert!(
+            trav_err.to_string().contains("outside project directory"),
+            "{trav_err:#}"
+        );
+
+        // 2. Escaping symlink inside project_dir is rejected.
+        #[cfg(unix)]
+        {
+            let escaping_link = proj.join("EscapeLink.lean");
+            std::os::unix::fs::symlink(&outside_file, &escaping_link).unwrap();
+            let sym_err = verify_apply_winner_confinement(&escaping_link, &proj)
+                .expect_err("symlink pointing outside project_dir must be rejected");
+            assert!(
+                sym_err.to_string().contains("outside project directory"),
+                "{sym_err:#}"
+            );
+        }
+
+        // 3. E2E execute_mcp_try_candidates with apply_winner=true refuses external path fail-closed.
+        let cache = proj.join(".cache");
+        let ext_res = execute_mcp_try_candidates(
+            &traversal,
+            "ext",
+            &["rfl".to_string()],
+            true,
+            Some(15_000),
+            Some(&proj),
+            Some(&cache),
+        );
+        assert_eq!(ext_res["ok"], false, "{ext_res}");
+        assert_eq!(ext_res["applied"], false, "{ext_res}");
+        assert!(
+            ext_res["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("outside project directory"),
+            "{ext_res}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            orig_outside,
+            "external file must remain completely untouched"
+        );
+
+        // 4. Concurrent content edit between read snapshot and atomic write fails closed.
+        let snap = FileWriteSnapshot::capture(&inside_file).unwrap();
+        let concurrent_edit = "import Init\n-- user edited concurrently\ntheorem t : 1 + 1 = 2 := by\n  sorry\n";
+        fs::write(&inside_file, concurrent_edit).unwrap();
+        let edit_err = atomic_write_confined_if_unchanged(
+            &inside_file,
+            &proj,
+            &snap,
+            "import Init\ntheorem t : 1 + 1 = 2 := rfl\n",
+        )
+        .expect_err("concurrent edit must fail closed");
+        assert!(
+            edit_err.to_string().contains("modified concurrently"),
+            "{edit_err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&inside_file).unwrap(),
+            concurrent_edit,
+            "concurrent user edit must not be clobbered"
+        );
+
+        // 5. Clean unchanged confined file succeeds atomically with zero leftover temp files.
+        let snap2 = FileWriteSnapshot::capture(&inside_file).unwrap();
+        let updated = "import Init\n-- user edited concurrently\ntheorem t : 1 + 1 = 2 := rfl\n";
+        atomic_write_confined_if_unchanged(&inside_file, &proj, &snap2, updated)
+            .expect("atomic write of unchanged confined file must succeed");
+        assert_eq!(fs::read_to_string(&inside_file).unwrap(), updated);
+
+        let leftovers: Vec<_> = fs::read_dir(&proj)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".turbo_lean_apply.")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover sibling temp files allowed: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

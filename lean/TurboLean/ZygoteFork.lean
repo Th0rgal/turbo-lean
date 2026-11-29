@@ -52,6 +52,12 @@ def posixWriteAll (_fd : UInt32) (_ba : @& ByteArray) : IO Bool :=
 def posixReadAll (_fd : UInt32) (_maxBytes : USize := 65536) : IO ByteArray :=
   pure ByteArray.empty
 
+def posixPollRead (fds : @& Array UInt32) : IO UInt32 :=
+  pure fds.size.toUInt32
+
+def posixReadChunk (_fd : UInt32) (_maxBytes : USize := 65536) : IO ByteArray :=
+  pure ByteArray.empty
+
 def waitStatusExitedZero (rawStatus : UInt32) : Bool :=
   (rawStatus &&& 0x7f) == 0 && ((rawStatus >>> 8) &&& 0xff) == 0
 
