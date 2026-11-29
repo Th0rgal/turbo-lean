@@ -2191,10 +2191,19 @@ pub(super) fn encode_multi_decl_zygote_req(
     mode: &str,
     decl_sources: &[String],
     lean_args: &[String],
+    race_fork_jobs_cap: Option<usize>,
 ) -> Result<(String, String, String)> {
     let (imports_csv, prefix_body) = split_shard_for_zygote(prefix_source);
-    let prefix_key = blake3::hash(prefix_body.as_bytes()).to_hex().to_string();
-    let hex_prefix = hex_encode_bytes(prefix_body.as_bytes());
+    let prefix_key = if prefix_body.trim().is_empty() {
+        String::new()
+    } else {
+        blake3::hash(prefix_body.as_bytes()).to_hex().to_string()
+    };
+    let hex_prefix = if prefix_body.trim().is_empty() {
+        String::new()
+    } else {
+        hex_encode_bytes(prefix_body.as_bytes())
+    };
     let ns_prefix = crate::splitter::open_namespace_prefix(prefix_source);
     let mut targets: Vec<String> = Vec::new();
     for s in decl_sources {
@@ -2236,7 +2245,17 @@ pub(super) fn encode_multi_decl_zygote_req(
         })
         .map(|sh| sh.rooted_name())
         .collect();
-    let mode_with_stubs = if stubs.is_empty() && targets.is_empty() {
+    let mode_with_stubs = if let Some(cap) = race_fork_jobs_cap.filter(|_| mode == "race_candidates")
+    {
+        let bounded = cap.clamp(1, MAX_RACE_FORK_CONCURRENCY);
+        format!(
+            "{}:{}:{}:{}",
+            mode,
+            hex_encode_bytes(targets.join("\n").as_bytes()),
+            hex_encode_bytes(stubs.join("\n").as_bytes()),
+            bounded
+        )
+    } else if stubs.is_empty() && targets.is_empty() {
         mode.to_string()
     } else {
         format!(
@@ -2296,8 +2315,13 @@ pub fn eval_subshards_batch_via_zygote(
             ..Default::default()
         });
     }
-    let req_tuple =
-        encode_multi_decl_zygote_req(prefix_source, "batch_fission", sub_decl_sources, lean_args)?;
+    let req_tuple = encode_multi_decl_zygote_req(
+        prefix_source,
+        "batch_fission",
+        sub_decl_sources,
+        lean_args,
+        None,
+    )?;
     eval_with_zygote_pool_inner(
         store,
         toolchain,
@@ -2501,17 +2525,21 @@ pub fn eval_candidates_race_via_zygote_with_timeout(
             ..Default::default()
         });
     }
+    let fork_jobs = race_fork_concurrency_budget_for_env(candidate_decl_sources.len(), Some(env_vars))?;
+    let mut budgeted_env = env_vars.clone();
+    budgeted_env.insert("TURBO_LEAN_RACE_FORK_JOBS".to_string(), fork_jobs.to_string());
     let req_tuple = encode_multi_decl_zygote_req(
         prefix_source,
         "race_candidates",
         candidate_decl_sources,
         lean_args,
+        Some(fork_jobs),
     )?;
     eval_with_zygote_pool_inner(
         store,
         toolchain,
         req_lean_path,
-        env_vars,
+        &budgeted_env,
         lean_bin,
         "",
         false,

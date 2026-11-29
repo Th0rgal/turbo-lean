@@ -831,9 +831,13 @@ def runRaceCandidatesSubs (hexSubs : List String)
     (forkEvalCand? : Option (String → IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List (String × String))) := none)
     (seqLineOffset : Nat := 0)
     (forkLineOffset : Nat := 0)
+    (maxJobsCap? : Option Nat := none)
     : IO (Bool × String × Nat × Nat × Nat × Nat × String × List String × List String × List String × List (String × String) × String) := do
   let forkEnabled ← TurboLean.ZygoteFork.isForkEnabled
-  let maxJobs ← TurboLean.ZygoteFork.raceForkConcurrency
+  let envMaxJobs ← TurboLean.ZygoteFork.raceForkConcurrency
+  let maxJobs := match maxJobsCap? with
+    | some c => Nat.min envMaxJobs (Nat.min 4 (Nat.max 1 c))
+    | none => envMaxJobs
   let hasPotentiallyPanickingCand := hexSubs.any fun hs =>
     let sc := decodeHexToString hs
     (sc.splitOn "panic!").length > 1 || (sc.splitOn "lcUnreachable").length > 1
@@ -3358,7 +3362,7 @@ def main (args : List String) : IO Unit := do
     let isBatchFission := modeFlag == "batch_fission" || modeFlag.startsWith "batch_fission"
     let isRaceCandidates := modeFlag == "race_candidates" || modeFlag.startsWith "race_candidates"
     let isDiagnoseBatch := modeFlag == "diagnose_batch" || modeFlag.startsWith "diagnose_batch"
-    let (stubTargets, stubs, requiredTargets, fastMapOpt) := if modeFlag.startsWith "allow_stub:" ||
+    let (stubTargets, stubs, requiredTargets, fastMapOpt, reqRaceForkCap?) := if modeFlag.startsWith "allow_stub:" ||
           modeFlag.startsWith "strict:" ||
           modeFlag.startsWith "batch_fission:" || modeFlag.startsWith "race_candidates:" ||
           modeFlag.startsWith "diagnose_batch:" then
@@ -3368,6 +3372,9 @@ def main (args : List String) : IO Unit := do
         let req := if modeFlag.startsWith "allow_stub:" || modeFlag.startsWith "strict:" then
             if rawCols.length > 2 then (lists.drop 2).headD [] else lists.headD []
           else []
+        let raceCap := if modeFlag.startsWith "race_candidates:" && rawCols.length > 2 then
+            ((rawCols.drop 2).headD "").trimAscii.toString.toNat?
+          else none
         let fmapLines := if rawCols.length > 3 then (lists.drop 3).headD [] else []
         let fmapParsed : Option (List (String × String)) := Id.run do
           let mut out : List (String × String) := []
@@ -3378,8 +3385,8 @@ def main (args : List String) : IO Unit := do
               out := (o, g) :: out
             | _ => return none
           return some out.reverse
-        (lists.headD [], (lists.drop 1).headD [], req, fmapParsed)
-      else ([], [], [], some [])
+        (lists.headD [], (lists.drop 1).headD [], req, fmapParsed, raceCap)
+      else ([], [], [], some [], none)
     let isProbeStub := modeFlag == "probe_stub"
     let isEmitOutline := modeFlag.startsWith "emit_outline_olean:"
     let allowStub := modeFlag == "allow_stub" || modeFlag.startsWith "allow_stub:" || isProbeStub || isEmitOutline ||
@@ -3557,7 +3564,7 @@ def main (args : List String) : IO Unit := do
                   (requiredTargets := some []) (fastMap := fastMap) (allowSorry := allowSorry)
               pure (ok, us, hbs, nodes, errs, msgs, outS, used, dts, nm)
           let (rOk, winIdx, rElabUs, rHbs, rNodes, rVer, rOut, rMsgs, rErrs, rUsed, rDeclTypes, rFailSuffix) ←
-            TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalRaceOnBase false (some evalRaceOnBase) prefLines prefLines
+            TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalRaceOnBase false (some evalRaceOnBase) prefLines prefLines reqRaceForkCap?
           if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs 0 rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
         else
@@ -3778,7 +3785,7 @@ def main (args : List String) : IO Unit := do
                       (requiredTargets := some []) (fastMap := fastMap) (allowSorry := allowSorry)
                   pure (ok, us, hbs, nodes, errs, msgs, outS, used, dts, nm)
               let (rOk, winIdx, rElabUs, rHbs, rNodes, rVer, rOut, rMsgs, rErrs, rUsed, rDeclTypes, rFailSuffix) ←
-                TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandSeq false (some evalCandForkFromBase) 0 forkLineOff
+                TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandSeq false (some evalCandForkFromBase) 0 forkLineOff reqRaceForkCap?
               if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
               TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit prefixCacheHit importUs prefixUs rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] (s!",\"compact_prefix\":{compactEnv?.isSome}" ++ rFailSuffix)
           else if bodyCode.trimAscii.toString.isEmpty then
@@ -3940,7 +3947,7 @@ def main (args : List String) : IO Unit := do
                         (requiredTargets := some []) (fastMap := fastMap)
                     pure (ok, us, hbs, nodes, errs, msgs, outS, used, dts, nm)
                 let (rOk, winIdx, rElabUs, rHbs, rNodes, rVer, rOut, rMsgs, rErrs, rUsed, rDeclTypes, rFailSuffix) ←
-                  TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandCombined (!prefErrs.isEmpty) (some evalCandCombined) prefLineOff prefLineOff
+                  TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandCombined false (some evalCandCombined) prefLineOff prefLineOff reqRaceForkCap?
                 if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
                 TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs prefixUs rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
             else if bodyCode.trimAscii.toString.isEmpty then

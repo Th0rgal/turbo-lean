@@ -467,6 +467,69 @@ pub(crate) fn export_replay_worker_budget(export_jobs: Option<usize>, budget_job
 /// shard; `TURBO_LEAN_REPLAY_WORKER_RSS_MB` overrides it as for kernel replay.
 pub(crate) const DEFAULT_ZYGOTE_SHARD_WORKER_RSS_MB: u64 = 1024;
 
+/// Hard ceiling on concurrent CoW-forked candidate children in `race_candidates`
+/// (matches `TurboLean.ZygoteFork.raceForkConcurrency`).
+pub const MAX_RACE_FORK_CONCURRENCY: usize = 4;
+
+/// Pure RAM-budgeted fork concurrency for CoW `race_candidates`:
+/// `min(requested.clamp(1, MAX_RACE_FORK_CONCURRENCY), effective_replay_jobs(...))`.
+/// Returns `None` when not even a single worker fits the RAM budget (fail-closed).
+pub(crate) fn race_fork_concurrency_from(
+    requested: Option<usize>,
+    candidate_count: usize,
+    cpus: usize,
+    max_total_rss_mb: u64,
+    per_worker_rss_mb: u64,
+    available_mb: u64,
+) -> Option<usize> {
+    let cap = candidate_count.clamp(1, MAX_RACE_FORK_CONCURRENCY);
+    let want = requested
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| cpus.max(1))
+        .min(cap)
+        .max(1);
+    effective_replay_jobs(want, max_total_rss_mb, per_worker_rss_mb, available_mb)
+        .map(|n| n.min(MAX_RACE_FORK_CONCURRENCY))
+}
+
+/// Resolve the PR #513 unified RAM-budgeted CoW fork concurrency (`1..=4`) for a `race_candidates`
+/// / `turbo_auto_close` request, honoring `TURBO_LEAN_RACE_FORK_JOBS`, `TURBO_LEAN_REPLAY_JOBS`,
+/// `TURBO_LEAN_JOBS`, `TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB`, and `TURBO_LEAN_REPLAY_WORKER_RSS_MB`.
+/// Fails closed if not even one worker fits the configured RAM budget.
+pub fn race_fork_concurrency_budget_for_env(
+    candidate_count: usize,
+    env_vars: Option<&std::collections::HashMap<String, String>>,
+) -> Result<usize> {
+    let env_req = env_vars
+        .and_then(|m| m.get("TURBO_LEAN_RACE_FORK_JOBS"))
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| positive_env::<usize>("TURBO_LEAN_RACE_FORK_JOBS"))
+        .or_else(replay_jobs_env);
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let per = positive_env("TURBO_LEAN_REPLAY_WORKER_RSS_MB")
+        .unwrap_or(DEFAULT_ZYGOTE_SHARD_WORKER_RSS_MB);
+    let total = max_total_zygote_rss_mb();
+    // Account for 1 resident warm parent Zygote worker (consistent with `parallel_replay_plan`).
+    let available = crate::shm_cache::MemoryBudgetGovernor::detect()
+        .budget_mb
+        .saturating_add(per);
+    race_fork_concurrency_from(env_req, candidate_count, cpus, total, per, available).ok_or_else(
+        || {
+            anyhow::anyhow!(
+                "race_candidates RAM budget exhausted: one {per} MiB worker (`TURBO_LEAN_REPLAY_WORKER_RSS_MB`) does not fit `TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB` = {total} MiB / {available} MiB available: fail-closed"
+            )
+        },
+    )
+}
+
+/// Convenience wrapper for [`race_fork_concurrency_budget_for_env`] using ambient process env.
+pub fn race_fork_concurrency_budget(candidate_count: usize) -> Result<usize> {
+    race_fork_concurrency_budget_for_env(candidate_count, None)
+}
+
 /// H2.3 unified replay width `min(requested, ⌊max_total_rss / per_worker⌋, ⌊available / per_worker⌋)`;
 /// `None` when not one worker fits, so the caller fails closed instead of risking an OOM.
 pub(crate) fn effective_replay_jobs(
@@ -979,5 +1042,84 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(permits.in_use(), 0);
         assert!(permits.acquire(0, 2, soon()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_race_fork_concurrency_from_bounds_and_fail_closed() {
+        // Never exceeds MAX_RACE_FORK_CONCURRENCY (4), even on 32 cores with huge RAM.
+        assert_eq!(
+            race_fork_concurrency_from(None, 16, 32, 65_536, 1024, 65_536),
+            Some(MAX_RACE_FORK_CONCURRENCY)
+        );
+        // Explicit request > 4 is clamped to 4.
+        assert_eq!(
+            race_fork_concurrency_from(Some(16), 16, 32, 65_536, 1024, 65_536),
+            Some(MAX_RACE_FORK_CONCURRENCY)
+        );
+        // Clamped by candidate count when fewer than 4 candidates.
+        assert_eq!(
+            race_fork_concurrency_from(None, 8, 8, 12_288, 1024, 64_000),
+            Some(4)
+        );
+        assert_eq!(
+            race_fork_concurrency_from(None, 2, 8, 12_288, 1024, 64_000),
+            Some(2)
+        );
+        // Tight PR #513 RAM budget clamps below 4.
+        assert_eq!(
+            race_fork_concurrency_from(Some(4), 16, 16, 2048, 1024, 64_000),
+            Some(2)
+        );
+        assert_eq!(
+            race_fork_concurrency_from(Some(4), 16, 16, 12_288, 1024, 1500),
+            Some(1)
+        );
+        // Exhausted RAM budget fails closed (None).
+        assert_eq!(
+            race_fork_concurrency_from(Some(4), 16, 16, 512, 1024, 64_000),
+            None
+        );
+        assert_eq!(
+            race_fork_concurrency_from(Some(4), 16, 16, 12_288, 1024, 512),
+            None
+        );
+    }
+
+    #[test]
+    fn test_race_fork_concurrency_budget_honors_env_and_fails_closed() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const KEYS: [&str; 5] = [
+            "TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB",
+            "TURBO_LEAN_REPLAY_WORKER_RSS_MB",
+            "TURBO_LEAN_RACE_FORK_JOBS",
+            "TURBO_LEAN_REPLAY_JOBS",
+            "TURBO_LEAN_JOBS",
+        ];
+        let prev: Vec<_> = KEYS.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        for k in KEYS {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "2048");
+        std::env::set_var("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "1024");
+        assert_eq!(race_fork_concurrency_budget(16).unwrap(), 2);
+        assert_eq!(race_fork_concurrency_budget(1).unwrap(), 1);
+        std::env::set_var("TURBO_LEAN_RACE_FORK_JOBS", "8");
+        assert_eq!(race_fork_concurrency_budget(16).unwrap(), 2);
+        std::env::set_var("TURBO_LEAN_RACE_FORK_JOBS", "1");
+        assert_eq!(race_fork_concurrency_budget(16).unwrap(), 1);
+        std::env::set_var("TURBO_LEAN_REPLAY_WORKER_RSS_MB", "4096");
+        let err = race_fork_concurrency_budget(16).unwrap_err().to_string();
+        assert!(
+            err.contains("budget exhausted") && err.contains("fail-closed"),
+            "{err}"
+        );
+        for (k, v) in prev {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }
