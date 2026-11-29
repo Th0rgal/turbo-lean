@@ -37,9 +37,11 @@ import os
 import platform
 import random
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -201,6 +203,24 @@ def iqr(xs) -> float:
     # Same quartile method as scripts/bench_rust_parity.py.
     q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
     return float(q3 - q1)
+
+
+def percentile(xs, q: float) -> float:
+    """Deterministic linear-interpolated percentile ``q`` in ``[0, 100]``."""
+    vals = sorted(_validate_numeric_seq(xs, "percentile"))
+    if not vals:
+        raise CorpusError("percentile requires at least one finite value")
+    if not _is_finite_number(q) or q < 0.0 or q > 100.0:
+        raise CorpusError(f"percentile q must be in 0..100, got {q!r}")
+    if len(vals) == 1:
+        return float(vals[0])
+    pos = (q / 100.0) * (len(vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(vals[lo])
+    frac = pos - lo
+    return float(vals[lo] + frac * (vals[hi] - vals[lo]))
 
 
 def rel_spread(xs) -> float | None:
@@ -892,6 +912,266 @@ def mock_attempt(ob: dict, sample_index: int, seed: int) -> dict:
     }
 
 
+# ------------------------------------------------ H2-MCP-4 turbo_auto_close runner
+
+AUTO_CLOSE_PORTFOLIOS = ("default", "fast", "arithmetic", "deep", "mathlib")
+_TOPLEVEL_DECL_START_RE = re.compile(
+    r"^(?:@\[[^\]]*\]\s*)*(?:(?:private|protected|noncomputable|partial|unsafe|scoped|local)\s+)*"
+    r"(?:theorem|lemma|def|abbrev|structure|inductive|class|instance|axiom|opaque|example|"
+    r"namespace|section|end|open|variable|universe|attribute|set_option|mutual|#check|#eval|#print)\b"
+)
+
+
+def _stub_decl_proof_with_sorry(source_text: str, start_line: int) -> str:
+    """Replace the proof body of the declaration starting at 1-indexed ``start_line`` with ``:= by\\n  sorry``.
+
+    Operates strictly in memory on a copy of the source text so tracked repo files are never modified.
+    """
+    lines = source_text.splitlines()
+    if start_line < 1 or start_line > len(lines):
+        raise CorpusError(f"start_line {start_line} out of range (file has {len(lines)} lines)")
+    header = _extract_lean_theorem_header(lines, start_line)
+    if header is None:
+        raise CorpusError(f"could not extract theorem header at line {start_line}")
+
+    # Find the exclusive end line (0-indexed) of the target declaration.
+    first_line = lines[start_line - 1]
+    base_indent = len(first_line) - len(first_line.lstrip(" "))
+    end_idx = start_line  # 0-indexed line after start_line
+    in_block = 0
+    while end_idx < len(lines):
+        raw_line = lines[end_idx]
+        stripped = raw_line.strip()
+        if in_block > 0:
+            in_block += raw_line.count("/-") - raw_line.count("-/")
+            if in_block < 0:
+                in_block = 0
+            end_idx += 1
+            continue
+        if not stripped or stripped.startswith("--"):
+            end_idx += 1
+            continue
+        if stripped.startswith("/-"):
+            in_block = raw_line.count("/-") - raw_line.count("-/")
+            if in_block < 0:
+                in_block = 0
+            end_idx += 1
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent <= base_indent and _TOPLEVEL_DECL_START_RE.match(stripped):
+            break
+        end_idx += 1
+
+    # Preserve any blank/comment lines that immediately precede the next declaration.
+    while end_idx > start_line and (not lines[end_idx - 1].strip() or lines[end_idx - 1].lstrip().startswith("--")):
+        end_idx -= 1
+
+    indent_prefix = " " * base_indent
+    stubbed_decl = f"{header.rstrip()} := by\n{indent_prefix}  sorry"
+    rebuilt = lines[: start_line - 1] + stubbed_decl.splitlines() + lines[end_idx:]
+    out = "\n".join(rebuilt)
+    if source_text.endswith("\n"):
+        out += "\n"
+    return out
+
+
+def _resolve_full_decl_name(ns: str, name: str) -> str:
+    """Combine enclosing ``namespace`` and declaration ``name`` without doubling shared suffix/prefix."""
+    ns = ns.strip()
+    name = name.strip()
+    if not ns or name.startswith(f"{ns}."):
+        return name
+    ns_parts = ns.split(".")
+    name_parts = name.split(".")
+    max_overlap = min(len(ns_parts), len(name_parts) - 1)
+    for k in range(max_overlap, 0, -1):
+        if ns_parts[-k:] == name_parts[:k]:
+            return ".".join(ns_parts + name_parts[k:])
+    return f"{ns}.{name}"
+
+
+def _materialize_obligation_for_auto_close(
+    ob: dict,
+    scratch_dir: Path,
+    root: Path,
+) -> tuple[Path, str, Path]:
+    """Write a temporary Lean file containing the target obligation stubbed with ``sorry``."""
+    lean_proj_dir = root / "lean"
+    src = ob["source"]
+    full_decl = _resolve_full_decl_name(ob.get("namespace") or "", ob["name"])
+    if src["kind"] == "minif2f_style":
+        tmp_path = scratch_dir / f"{ob['id']}.lean"
+        content = f"import Init\n\n{ob['statement'].rstrip()} := by\n  sorry\n"
+        tmp_path.write_text(content, encoding="utf-8")
+        return tmp_path, full_decl, lean_proj_dir
+
+    rel_path = src["path"]
+    disk_path = root / rel_path
+    if disk_path.is_file():
+        orig_text = disk_path.read_text(encoding="utf-8")
+    else:
+        blobs = _git_show_batch(root, [(src["commit"], rel_path)])
+        orig_text = blobs.get((src["commit"], rel_path))
+        if orig_text is None:
+            raise CorpusError(f"{ob['id']}: missing source {rel_path}")
+    stubbed = _stub_decl_proof_with_sorry(orig_text, src["line"])
+    safe_stem = Path(rel_path).stem
+    tmp_path = scratch_dir / f"{ob['id']}_{safe_stem}.lean"
+    tmp_path.write_text(stubbed, encoding="utf-8")
+    return tmp_path, full_decl, lean_proj_dir
+
+
+def _parse_auto_close_response(ob: dict, payload: dict, raw_text: str, wall_ms: float) -> dict:
+    """Convert a ``turbo_auto_close`` MCP tool payload into a strict ``normalize_sample`` input dict."""
+    ok_flag = payload.get("ok") is True and payload.get("closed") is True
+    sorry_ax = payload.get("sorry_ax", 0)
+    if not _is_strict_int(sorry_ax) or sorry_ax < 0:
+        sorry_ax = 1 if ok_flag else 0
+    escape_sum = 0
+    for key in ("native_decide", "of_reduce_nat", "trust_compiler", "custom_axioms"):
+        v = payload.get(key, 0)
+        if not _is_strict_int(v) or v < 0:
+            escape_sum += 1 if ok_flag else 0
+        else:
+            escape_sum += v
+    winner = payload.get("winning_closer") if isinstance(payload.get("winning_closer"), str) else ""
+    err_msg = None if ok_flag else (payload.get("error") or payload.get("kind") or "not_closed")
+    return {
+        "passed": ok_flag,
+        "sorry_ax": sorry_ax,
+        "native_decide": escape_sum,
+        "prompt_text": obligation_task(ob),
+        "completion_text": winner,
+        "tool_response_text": raw_text,
+        "tool_calls": 1,
+        "wall_ms": wall_ms,
+        "error": err_msg,
+    }
+
+
+def _resolve_turbo_lean_bin(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    root = repo_root()
+    for cand in (
+        root / "target" / "release" / "turbo-lean",
+        root / "target" / "debug" / "turbo-lean",
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    found = shutil.which("turbo-lean")
+    if found:
+        return found
+    raise CorpusError("could not find turbo-lean binary; pass --turbo-lean-bin /path/to/turbo-lean")
+
+
+class _McpStdioClient:
+    """Minimal Content-Length framed JSON-RPC 2.0 client over ``turbo-lean mcp`` stdio."""
+
+    def __init__(self, bin_path: str, project_dir: Path) -> None:
+        env = os.environ.copy()
+        # Run directly against the requested binary rather than forwarding to a host daemon.
+        env["TURBO_LEAN_NO_DAEMON"] = "1"
+        # Route stderr to an unlinked temp file rather than a 64 KiB OS pipe so long
+        # multi-obligation runs can never deadlock on unread stderr output.
+        self._stderr_file = tempfile.TemporaryFile(mode="w+b")
+        try:
+            self._proc = subprocess.Popen(
+                [bin_path, "mcp", "--project-dir", str(project_dir)],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_file,
+                env=env,
+            )
+            self._next_id = 1
+            init_resp = self.request("initialize", {})
+            if "error" in init_resp:
+                raise CorpusError(f"MCP initialize failed: {init_resp['error']}")
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+        except Exception:
+            self.close()
+            raise
+
+    def _read_stderr_tail(self, max_chars: int = 400) -> str:
+        if getattr(self, "_stderr_file", None) is None:
+            return ""
+        try:
+            self._stderr_file.flush()
+            self._stderr_file.seek(0, os.SEEK_END)
+            size = self._stderr_file.tell()
+            self._stderr_file.seek(max(0, size - max(4096, max_chars * 4)))
+            return self._stderr_file.read().decode("utf-8", errors="replace")[-max_chars:]
+        except Exception:
+            return ""
+
+    def _send(self, obj: dict) -> None:
+        assert self._proc.stdin is not None
+        body = _json_dumps_strict(obj).encode("utf-8")
+        frame = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+        self._proc.stdin.write(frame)
+        self._proc.stdin.flush()
+
+    def _recv(self) -> dict:
+        assert self._proc.stdout is not None
+        content_len: int | None = None
+        while True:
+            line = self._proc.stdout.readline()
+            if not line:
+                stderr_tail = self._read_stderr_tail(400)
+                raise CorpusError(f"MCP server closed stdout unexpectedly: {stderr_tail}")
+            stripped = line.decode("ascii", errors="replace").strip()
+            if not stripped:
+                if content_len is not None:
+                    break
+                continue
+            if stripped.lower().startswith("content-length:"):
+                content_len = int(stripped.split(":", 1)[1].strip())
+        payload = self._proc.stdout.read(content_len)
+        return _json_loads_strict(payload.decode("utf-8"))
+
+    def request(self, method: str, params: dict) -> dict:
+        req_id = self._next_id
+        self._next_id += 1
+        self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        return self._recv()
+
+    def call_tool(self, name: str, arguments: dict) -> tuple[dict, str]:
+        resp = self.request("tools/call", {"name": name, "arguments": arguments})
+        if "error" in resp:
+            raw = _json_dumps_strict(resp["error"])
+            return {"ok": False, "closed": False, "kind": "error", "error": raw}, raw
+        content = (resp.get("result") or {}).get("content") or []
+        raw_text = content[0].get("text", "{}") if content and isinstance(content[0], dict) else "{}"
+        try:
+            parsed = _json_loads_strict(raw_text)
+            if not isinstance(parsed, dict):
+                parsed = {"ok": False, "closed": False, "kind": "error", "error": raw_text}
+        except (json.JSONDecodeError, ValueError):
+            parsed = {"ok": False, "closed": False, "kind": "error", "error": raw_text}
+        return parsed, raw_text
+
+    def close(self) -> None:
+        proc = getattr(self, "_proc", None)
+        if proc is not None:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        stderr_file = getattr(self, "_stderr_file", None)
+        if stderr_file is not None:
+            try:
+                stderr_file.close()
+            except OSError:
+                pass
+            self._stderr_file = None
+
+
 def run_obligation(ob: dict, samples: int, seed: int, runner) -> dict:
     rows = []
     for i in range(samples):
@@ -981,6 +1261,8 @@ def aggregate(per_ob: list[dict], doc: dict, meta: dict) -> dict:
             **({"pass_at_5": k_means["pass_at_5"]} if "pass_at_5" in k_means else {}),
             "sound_pass_rate": round(sum(sound_rates) / n, 6) if n else None,
             "median_wall_ms": round(median(walls), 3) if walls else None,
+            "p50_wall_ms": round(percentile(walls, 50.0), 3) if walls else None,
+            "p95_wall_ms": round(percentile(walls, 95.0), 3) if walls else None,
             "mad_wall_ms": round(mad(walls), 3) if walls else None,
             "iqr_wall_ms": round(iqr(walls), 3) if walls else None,
             "median_total_tokens": round(median(tokens), 3) if tokens else None,
@@ -1400,6 +1682,78 @@ def cmd_run(args) -> int:
         if missing:
             print(f"unknown obligation ids: {sorted(missing)}", file=sys.stderr)
             return 2
+    if args.auto_close_runner:
+        if args.max_candidates is not None and not (1 <= args.max_candidates <= 16):
+            print("--max-candidates must be in 1..16", file=sys.stderr)
+            return 2
+        if args.timeout_ms is not None and args.timeout_ms < 1:
+            print("--timeout-ms must be >= 1", file=sys.stderr)
+            return 2
+        bin_path = _resolve_turbo_lean_bin(args.turbo_lean_bin)
+        root = repo_root()
+        lean_dir = root / "lean"
+        winners_by_tactic: dict[str, int] = {}
+        fork_concurrencies: list[int] = []
+        with tempfile.TemporaryDirectory(prefix="mcp_eval_auto_close_") as tmp_root:
+            scratch_dir = Path(tmp_root)
+            client = _McpStdioClient(bin_path, lean_dir)
+            try:
+                def auto_close_attempt(ob: dict, _sample_idx: int, _seed: int) -> dict:
+                    tmp_file, full_decl, proj_dir = _materialize_obligation_for_auto_close(
+                        ob, scratch_dir, root
+                    )
+                    tool_args: dict = {
+                        "file": str(tmp_file),
+                        "decl": full_decl,
+                        "portfolio": args.portfolio,
+                        "apply_winner": False,
+                        "project_dir": str(proj_dir),
+                    }
+                    if args.timeout_ms is not None:
+                        tool_args["timeout_ms"] = args.timeout_ms
+                    if args.max_candidates is not None:
+                        tool_args["max_candidates"] = args.max_candidates
+                    t0 = time.perf_counter()
+                    payload, raw_text = client.call_tool("turbo_auto_close", tool_args)
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    fc = payload.get("fork_concurrency")
+                    if _is_strict_int(fc) and fc > 0:
+                        fork_concurrencies.append(fc)
+                    row = _parse_auto_close_response(ob, payload, raw_text, elapsed_ms)
+                    if row["passed"] and row["sorry_ax"] == 0 and row["native_decide"] == 0:
+                        tactic = row["completion_text"] or "unknown"
+                        winners_by_tactic[tactic] = winners_by_tactic.get(tactic, 0) + 1
+                    return row
+
+                per = [run_obligation(ob, args.samples, args.seed, auto_close_attempt) for ob in obs]
+            finally:
+                client.close()
+        solved = sum(1 for r in per if r["correct"] > 0)
+        meta = {
+            "runner": f"turbo_auto_close:{args.portfolio}",
+            "seed": args.seed,
+            "samples": args.samples,
+            "dry_run": False,
+            "portfolio": args.portfolio,
+            "timeout_ms": args.timeout_ms,
+            "max_candidates": args.max_candidates,
+            "turbo_lean_bin": bin_path,
+            "auto_close_summary": {
+                "solved": solved,
+                "total": len(per),
+                "solve_rate": round(solved / len(per), 6) if per else 0.0,
+                "max_fork_concurrency": max(fork_concurrencies) if fork_concurrencies else None,
+                "winners_by_tactic": dict(sorted(winners_by_tactic.items())),
+            },
+        }
+        result = aggregate(per, doc, meta)
+        _write_result(result, args.out)
+        unsound = result["metrics"]["unsound_accepts"]
+        if args.fail_on_unsound and unsound:
+            print(f"unsound accepts: {unsound}", file=sys.stderr)
+            return 1
+        return 0
+
     runner = mock_attempt
     meta = {
         "runner": "mock" if args.mock_runner or args.dry_run else "mock",
@@ -1746,6 +2100,98 @@ def run_self_test() -> int:
     _assert(task.endswith(":= by\n  sorry\n"), "hole is sorry", failures)
     _assert(ob["statement"] in task, "statement embedded", failures)
 
+    # --- H2-MCP-4 auto-close runner helpers (offline) ---
+    _assert(abs(percentile([10.0, 20.0, 30.0, 40.0, 50.0], 50.0) - 30.0) < 1e-9, "p50 percentile", failures)
+    _assert(abs(percentile([10.0, 20.0, 30.0, 40.0, 50.0], 95.0) - 48.0) < 1e-9, "p95 percentile", failures)
+    _assert("p50_wall_ms" in result["metrics"] and "p95_wall_ms" in result["metrics"],
+            "aggregate reports p50/p95 wall_ms", failures)
+
+    sample_lean = (
+        "import Init\n\n"
+        "theorem before_thm : 1 = 1 := rfl\n\n"
+        "theorem target_thm (n : Nat) : n + 0 = n := by\n"
+        "  simp\n"
+        "  -- trailing proof line\n\n"
+        "theorem after_thm : 2 = 2 := rfl\n"
+    )
+    stubbed_lean = _stub_decl_proof_with_sorry(sample_lean, 5)
+    _assert("theorem target_thm (n : Nat) : n + 0 = n := by\n  sorry" in stubbed_lean,
+            f"stubbing must replace target proof with sorry: {stubbed_lean!r}", failures)
+    _assert("theorem before_thm : 1 = 1 := rfl" in stubbed_lean and "theorem after_thm : 2 = 2 := rfl" in stubbed_lean,
+            "stubbing must preserve surrounding declarations", failures)
+
+    ac_ok = normalize_sample(ob, _parse_auto_close_response(
+        ob,
+        {"ok": True, "closed": True, "winning_closer": "by grind", "sorry_ax": 0,
+         "native_decide": 0, "of_reduce_nat": 0, "trust_compiler": 0, "custom_axioms": 0},
+        '{"ok":true,"closed":true}',
+        18.5,
+    ), 18.5)
+    _assert(ac_ok["passed"] is True and ac_ok["sound"] is True, "sound auto-close pass accepted", failures)
+    ac_escape = normalize_sample(ob, _parse_auto_close_response(
+        ob,
+        {"ok": True, "closed": True, "winning_closer": "by native_decide", "sorry_ax": 0,
+         "native_decide": 0, "of_reduce_nat": 1, "trust_compiler": 0, "custom_axioms": 0},
+        '{"ok":true,"closed":true,"of_reduce_nat":1}',
+        12.0,
+    ), 12.0)
+    _assert(ac_escape["passed"] is False and ac_escape["sound"] is False,
+            "of_reduce_nat escape must fail soundness in auto-close parser", failures)
+    _assert(
+        _resolve_full_decl_name("LeanNative.Semantics.ScalarExprEquiv", "ScalarExprEquiv.refl")
+        == "LeanNative.Semantics.ScalarExprEquiv.refl",
+        "namespace/name overlap must not double segment",
+        failures,
+    )
+    _assert(
+        _resolve_full_decl_name("LeanNative.Proofs", "uint64_mul_two")
+        == "LeanNative.Proofs.uint64_mul_two",
+        "ordinary namespace/name join",
+        failures,
+    )
+
+    # Verify _McpStdioClient handles >128 KiB stderr without pipe-buffer deadlock.
+    with tempfile.TemporaryDirectory(prefix="mcp_stderr_test_") as tmpdir:
+        fake_bin = Path(tmpdir) / "fake_mcp_server.py"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "def read_msg():\n"
+            "    cl = None\n"
+            "    while True:\n"
+            "        line = sys.stdin.buffer.readline()\n"
+            "        if not line:\n"
+            "            return None\n"
+            "        s = line.decode('ascii').strip()\n"
+            "        if not s:\n"
+            "            if cl is not None:\n"
+            "                break\n"
+            "            continue\n"
+            "        if s.lower().startswith('content-length:'):\n"
+            "            cl = int(s.split(':', 1)[1].strip())\n"
+            "    return json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))\n"
+            "def send_msg(obj):\n"
+            "    b = json.dumps(obj).encode('utf-8')\n"
+            "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
+            "    sys.stdout.buffer.flush()\n"
+            "while True:\n"
+            "    msg = read_msg()\n"
+            "    if msg is None:\n"
+            "        break\n"
+            "    if 'id' in msg:\n"
+            "        sys.stderr.write('E' * 131072 + '\\n')\n"
+            "        sys.stderr.flush()\n"
+            "        send_msg({'jsonrpc': '2.0', 'id': msg['id'], 'result': {'content': [{'text': '{\"ok\":true}'}]}})\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        client = _McpStdioClient(str(fake_bin), Path(tmpdir))
+        try:
+            parsed_resp, _ = client.call_tool("turbo_auto_close", {})
+            _assert(parsed_resp.get("ok") is True, f"large stderr MCP roundtrip failed: {parsed_resp}", failures)
+        finally:
+            client.close()
+
     elapsed = time.perf_counter() - t0
     _assert(elapsed < 2.0, f"self-test exceeded 2s ({elapsed:.3f}s)", failures)
     if failures:
@@ -1757,7 +2203,7 @@ def run_self_test() -> int:
         "elapsed_s": round(elapsed, 4),
         "corpus_digest": digest,
         "obligations": 60,
-        "checks": "validate,git_source,schema_strict,pass_at_k,mad_iqr,soundness,determinism,paired_ci,anti_spoof,finite",
+        "checks": "validate,git_source,schema_strict,pass_at_k,mad_iqr,percentile,soundness,determinism,paired_ci,anti_spoof,finite,auto_close_helpers",
     }, sort_keys=True))
     return 0
 
@@ -1769,6 +2215,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--self-test", action="store_true", help="offline unit and adversarial suite; must finish in <2s")
     p.add_argument("--dry-run", action="store_true", help="run the mock runner and label the result dry-run")
     p.add_argument("--mock-runner", action="store_true", help="deterministic offline runner (no API key)")
+    p.add_argument("--auto-close-runner", action="store_true",
+                   help="H2-MCP-4 live runner: evaluate turbo_auto_close MCP tool over the pinned obligations")
+    p.add_argument("--turbo-lean-bin", help="path to turbo-lean binary for --auto-close-runner")
+    p.add_argument("--portfolio", choices=AUTO_CLOSE_PORTFOLIOS, default="default",
+                   help="closer portfolio profile for --auto-close-runner (default: default)")
+    p.add_argument("--timeout-ms", type=int, default=30000,
+                   help="per-obligation timeout in ms for --auto-close-runner (default: 30000)")
+    p.add_argument("--max-candidates", type=int,
+                   help="optional 1..16 closer cap passed to turbo_auto_close")
     p.add_argument("--samples", type=int, default=1, help="attempts per obligation (pass@k needs k<=samples)")
     p.add_argument("--seed", type=int, default=1, help="mock-runner seed")
     p.add_argument("--limit", type=int, help="only the first N obligations (smoke runs)")
@@ -1785,21 +2240,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    modes = sum(bool(x) for x in (args.validate_only, args.self_test, args.compare_json, args.dry_run or args.mock_runner))
+    offline_checks = bool(args.validate_only or args.self_test)
+    mock_mode = bool(args.dry_run or args.mock_runner)
+    modes = sum(bool(x) for x in (offline_checks, args.compare_json, mock_mode, args.auto_close_runner))
     if modes == 0:
-        print("choose --validate-only, --self-test, --dry-run/--mock-runner, or --compare-json", file=sys.stderr)
+        print("choose --validate-only, --self-test, --dry-run/--mock-runner, --auto-close-runner, or --compare-json", file=sys.stderr)
         return 2
     if modes != 1:
-        print("choose exactly one of --validate-only, --self-test, --dry-run/--mock-runner, --compare-json", file=sys.stderr)
+        print("choose exactly one mode: --validate-only/--self-test, --dry-run/--mock-runner, --auto-close-runner, or --compare-json", file=sys.stderr)
         return 2
     if args.samples < 1 or args.samples > 50:
         print("--samples must be in 1..50", file=sys.stderr)
         return 2
     try:
-        if args.self_test:
-            return run_self_test()
-        if args.validate_only:
-            return cmd_validate(corpus_path(args.corpus))
+        if offline_checks:
+            if args.validate_only:
+                rc = cmd_validate(corpus_path(args.corpus))
+                if rc != 0:
+                    return rc
+            if args.self_test:
+                return run_self_test()
+            return 0
         if args.compare_json:
             return cmd_compare(args)
         return cmd_run(args)

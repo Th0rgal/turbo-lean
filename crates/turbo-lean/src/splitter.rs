@@ -6250,6 +6250,15 @@ fn build_decl_prefix_and_scopes<'a>(
     target_decl: &str,
     cap: usize,
 ) -> anyhow::Result<Option<(usize, String, Vec<ScopeFrame>)>> {
+    build_decl_prefix_and_scopes_ext(spans, target_decl, cap, true)
+}
+
+fn build_decl_prefix_and_scopes_ext<'a>(
+    spans: &'a [CmdSpan<'a>],
+    target_decl: &str,
+    cap: usize,
+    stub_prefix: bool,
+) -> anyhow::Result<Option<(usize, String, Vec<ScopeFrame>)>> {
     let closed_sections = compute_closed_section_ranges(spans);
     let declarations = qualified_span_declarations(spans);
     let Some(decl_idx) = resolve_decl_index(
@@ -6260,7 +6269,11 @@ fn build_decl_prefix_and_scopes<'a>(
         return Ok(None);
     };
     let t_idx = declarations[decl_idx].0;
-    let omit_mask = compute_omitted_closed_section_spans(spans, &closed_sections, t_idx);
+    let omit_mask = if stub_prefix {
+        compute_omitted_closed_section_spans(spans, &closed_sections, t_idx)
+    } else {
+        vec![false; t_idx + 1]
+    };
     let mut prefix_skeleton_accum = String::with_capacity(cap);
     let mut scope_stack: Vec<ScopeFrame> = Vec::new();
     for (idx, span) in spans[..t_idx].iter().enumerate() {
@@ -6270,12 +6283,12 @@ fn build_decl_prefix_and_scopes<'a>(
             let next_start = spans.get(idx + 1).map(|n| n.start_line);
             push_omitted_span_newlines(&mut prefix_skeleton_accum, prev_end, span, next_start);
         } else {
-            push_joined_span(
-                &mut prefix_skeleton_accum,
-                prev_end,
-                span,
-                &stub_command_span(span),
-            );
+            let rendered = if stub_prefix {
+                stub_command_span(span)
+            } else {
+                span.orig_text.to_string()
+            };
+            push_joined_span(&mut prefix_skeleton_accum, prev_end, span, &rendered);
         }
     }
     if t_idx > 0 {
@@ -6324,6 +6337,27 @@ pub fn reconstruct_single_shard_source(
     Ok(Some(format!(
         "{}{}\n{}",
         prefix_skeleton_accum, spans[t_idx].orig_text, closing_scopes
+    )))
+}
+
+/// Reconstruct the self-contained UNSTUBBED prefix + `target_decl` + closing scopes so
+/// `Lean.collectAxioms` can compute the true transitive axiom closure of `target_decl` without
+/// artificially stubbing earlier proved theorems or hiding earlier `sorry` lemmas.
+pub fn reconstruct_unstubbed_shard_source(
+    src: &str,
+    target_decl: &str,
+) -> anyhow::Result<Option<String>> {
+    let clean = strip_lean_comments(src);
+    let spans = parse_command_spans(src, &clean);
+    let Some((t_idx, prefix_verbatim, scope_stack)) =
+        build_decl_prefix_and_scopes_ext(&spans, target_decl, src.len(), false)?
+    else {
+        return Ok(None);
+    };
+    let closing_scopes = format_closing_scopes(&scope_stack);
+    Ok(Some(format!(
+        "{}{}\n{}",
+        prefix_verbatim, spans[t_idx].orig_text, closing_scopes
     )))
 }
 

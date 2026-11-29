@@ -59,12 +59,26 @@ partial def globMatch : List Char → List Char → Bool
   | c :: p, s => match s with | d :: t => c == d && globMatch p t | [] => false
 
 /-- Standard axioms plus the project allowlist (`[axioms] allow` in `turbo-lean.toml`), which the
-    host passes as comma-separated `*` globs in `TURBO_LEAN_ALLOWED_AXIOMS`; never `sorryAx` or `Lean.trustCompiler`. -/
+    host passes as comma-separated `*` globs in `TURBO_LEAN_ALLOWED_AXIOMS`; never `sorryAx`,
+    `Lean.trustCompiler`, `Lean.ofReduceBool`, or `Lean.ofReduceNat`. -/
 def isAllowedAxiom (patterns : List String) (ax : Name) : Bool :=
   isAllowedStandardAxiom ax ||
     (ax != Name.mkSimple ("sor" ++ "ryAx") &&
      ax != Name.mkStr2 "Lean" ("trust" ++ "Compiler") &&
+     ax != Name.mkStr2 "Lean" ("ofReduce" ++ "Bool") &&
+     ax != Name.mkStr2 "Lean" ("ofReduce" ++ "Nat") &&
      patterns.any (globMatch ·.toList ax.toString.toList))
+
+/-- Read allowed axiom glob patterns from `TURBO_LEAN_ALLOWED_AXIOMS`, returning `[]` whenever
+    `TURBO_LEAN_STRICT_STANDARD_AXIOMS=1` is set so strict callers (`turbo_auto_close`,
+    `turbo_try_candidates`) never fall back to ambient or project allowlists. -/
+def readAllowedAxiomPatterns : IO (List String) := do
+  let strictStd := ((← IO.getEnv "TURBO_LEAN_STRICT_STANDARD_AXIOMS").getD "").trimAscii.toString == "1"
+  if strictStd then
+    return []
+  return (((← IO.getEnv "TURBO_LEAN_ALLOWED_AXIOMS").getD "").splitOn ",").filterMap fun p =>
+    let t := p.trimAscii.toString
+    if t.isEmpty then none else some t
 
 /-- Structural alpha/binder-insensitive `Expr` equality modulo `letE` `nondep` flags and binder names/infos
     (in Lean 4.35, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
@@ -980,6 +994,30 @@ def declaresHostName (env : Environment) (fastMap : List (String × String)) (t 
 def kernelPolicyHint (policy : String) (name : Name) : String :=
   s!"; configure [{policy}] allow = [\"{Lean.privateToUserName name}\"] in turbo-lean.toml"
 
+/-- Collect ALL transitive kernel axioms reachable from every declaration in `env.constants.map₂`
+    matching `targets` using Lean's kernel-level `Lean.collectAxioms` (equivalent to `#print axioms`),
+    never skipping prefix theorems or stubs. Returns `none` when `targets` is empty or no matching
+    declaration exists in `env.constants.map₂` so callers can fail closed. -/
+def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
+    (fastMap : List (String × String) := []) : Option (List String) := Id.run do
+  if targets.isEmpty then
+    return none
+  let mut matched := false
+  let mut seen : Std.HashMap String Bool := {}
+  let mut out : Array String := #[]
+  for (n, _) in env.constants.map₂.toList do
+    if ownedByTarget targets fastMap n then
+      matched := true
+      let axs : Array Name := Id.run ((Lean.collectAxioms n : ReaderT Environment Id (Array Name)).run env)
+      for ax in axs do
+        let s := canonicalName ax
+        if !(seen[s]?.getD false) then
+          seen := seen.insert s true
+          out := out.push s
+  if !matched then
+    return none
+  return some (out.qsort (· < ·)).toList
+
 /-- In-kernel soundness gate auditing all newly added declarations in `afterEnv.constants.map₂`
     (relative to `beforeEnv.constants.map₂`) for unapproved axioms, compiler-trusted evaluation,
     extern/implemented_by bypasses, nested inductives (sea-monster risk), and prior-environment tampering. -/
@@ -991,9 +1029,7 @@ def auditNewKernelDecls
   let unsfTag := "un" ++ "safe"
   let beforeMap := beforeEnv.constants.map₂
   let afterMap := afterEnv.constants.map₂
-  let patterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_AXIOMS").getD "").splitOn ",").filterMap fun p =>
-    let t := p.trimAscii.toString
-    if t.isEmpty then none else some t
+  let patterns ← readAllowedAxiomPatterns
   let mut violations : List String := []
   let mut sorryDecls : List String := []
   let mut seenSorry : Std.HashMap String Bool := {}

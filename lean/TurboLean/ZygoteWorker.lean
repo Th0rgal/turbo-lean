@@ -536,8 +536,9 @@ def compactPrefix? (baseEnv finalEnv : Environment) (imports : Array Import) (le
   return result
 
 /-- Elaborate and kernel-typecheck `bodyCode` on top of an immutable `baseEnv : Lean.Environment`
-    without mutating `baseEnv`, also computing top-5 push `near_miss_lemmas` on non-eval failure. -/
-def checkShardWithEnvAndNearMiss
+    without mutating `baseEnv`, computing top-5 push `near_miss_lemmas` on non-eval failure and
+    real transitive target axioms (`Lean.collectAxioms`) whenever `stubTargets` is non-empty. -/
+def checkShardWithEnvAndAudit
     (baseEnv : Environment)
     (bodyCode : String)
     (allowStub : Bool := false)
@@ -551,7 +552,7 @@ def checkShardWithEnvAndNearMiss
     (fastMap : List (String × String) := [])
     (includeStubsInDeclTypes : Bool := false)
     (allowSorry : Bool := false)
-    (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String)) := do
+    (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) := do
   -- Eval mode elaborates with the options `Lean.Elab.runFrontend` forces on the command
   -- line (snapshot reporting and asynchronous elaboration); check mode keeps `{}`.
   let initOpts : Options := if evalMode then
@@ -594,7 +595,32 @@ def checkShardWithEnvAndNearMiss
   let nearMiss ← if !finalOk && !evalMode && hasNearMissTrigger finalErrs then
       computeNearMissLemmas finalSt.env finalErrs
     else pure []
-  return (finalOk, elapsedUs, heartbeats, proofTermNodes, finalErrs, allMessages, capturedStdout, usedConstants, declTypes, sorryDecls, nearMiss)
+  let targetAxioms? := if !evalMode && !includeStubsInDeclTypes && !stubTargets.isEmpty then
+      collectTargetTransitiveAxioms finalSt.env stubTargets fastMap
+    else none
+  return (finalOk, elapsedUs, heartbeats, proofTermNodes, finalErrs, allMessages, capturedStdout, usedConstants, declTypes, sorryDecls, nearMiss, targetAxioms?)
+
+/-- Elaborate and kernel-typecheck `bodyCode` on top of an immutable `baseEnv : Lean.Environment`
+    without mutating `baseEnv`, also computing top-5 push `near_miss_lemmas` on non-eval failure. -/
+def checkShardWithEnvAndNearMiss
+    (baseEnv : Environment)
+    (bodyCode : String)
+    (allowStub : Bool := false)
+    (evalMode : Bool := false)
+    (fileName : String := "<zygote-shard>")
+    (emitOlean? : Option (Name × System.FilePath) := none)
+    (encodedLeanArgs : String := "")
+    (stubTargets : List String := [])
+    (stubs : List String := [])
+    (requiredTargets : Option (List String) := none)
+    (fastMap : List (String × String) := [])
+    (includeStubsInDeclTypes : Bool := false)
+    (allowSorry : Bool := false)
+    (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String)) := do
+  let (ok, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm, _) ←
+    checkShardWithEnvAndAudit baseEnv bodyCode allowStub evalMode fileName emitOlean? encodedLeanArgs
+      stubTargets stubs requiredTargets fastMap includeStubsInDeclTypes allowSorry emitOutlineOlean
+  return (ok, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm)
 
 /-- Elaborate and kernel-typecheck `bodyCode` on top of an immutable `baseEnv : Lean.Environment`
     without mutating `baseEnv`.
@@ -625,7 +651,12 @@ def serializeForkCandResult
     (errs msgs : List String) (outStr : String)
     (used : List String) (declTypes : List (String × String))
     (sorryDecls : List String := [])
-    (nearMiss : List (String × String) := []) : ByteArray :=
+    (nearMiss : List (String × String) := [])
+    (targetAxioms? : Option (List String) := none) : ByteArray :=
+  let taxField := match targetAxioms? with
+    | none => ""
+    | some [] => "1"
+    | some axs => s!"1:{encodeHexList axs}"
   let fields : List String := [
     if ok then "1" else "0",
     toString elabUs,
@@ -637,13 +668,21 @@ def serializeForkCandResult
     encodeHexList used,
     encodeHexPairs declTypes,
     encodeHexList sorryDecls,
-    encodeHexPairs nearMiss
+    encodeHexPairs nearMiss,
+    taxField
   ]
   (String.intercalate "\t" fields).toUTF8
 
-/-- Parse a serialized forked child payload back into the evaluation tuple (with optional `nearMiss`). -/
-def deserializeForkCandResultExt (ba : ByteArray)
-    : Option (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String)) :=
+/-- Decode the optional 12th column (`targetAxioms?`) from a forked child IPC payload. -/
+def decodeTargetAxiomsField (s : String) : Option (List String) :=
+  if s.isEmpty then none
+  else if s == "1" then some []
+  else if s.startsWith "1:" then some (decodeHexList (s.drop 2).toString)
+  else none
+
+/-- Parse a serialized forked child payload back into the 12-element evaluation tuple (with optional `targetAxioms?`). -/
+def deserializeForkCandResultWithAudit (ba : ByteArray)
+    : Option (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) :=
   match String.fromUTF8? ba with
   | none => none
   | some raw =>
@@ -661,7 +700,16 @@ def deserializeForkCandResultExt (ba : ByteArray)
       let declTypes := decodeHexPairs (cols[8]?.getD "")
       let sorryDecls := decodeHexList (cols[9]?.getD "")
       let nearMiss := decodeHexPairs (cols[10]?.getD "")
-      some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls, nearMiss)
+      let targetAxioms? := decodeTargetAxiomsField (cols[11]?.getD "")
+      some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls, nearMiss, targetAxioms?)
+
+/-- Parse a serialized forked child payload back into the evaluation tuple (with optional `nearMiss`). -/
+def deserializeForkCandResultExt (ba : ByteArray)
+    : Option (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String)) :=
+  match deserializeForkCandResultWithAudit ba with
+  | none => none
+  | some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls, nearMiss, _) =>
+    some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls, nearMiss)
 
 /-- Parse a serialized forked child payload back into the 10-element evaluation tuple. -/
 def deserializeForkCandResult (ba : ByteArray)
@@ -670,6 +718,39 @@ def deserializeForkCandResult (ba : ByteArray)
   | none => none
   | some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls, _) =>
     some (ok, elabUs, hbs, nodes, errs, msgs, outStr, used, declTypes, sorryDecls)
+
+/-- Execute `checkShardWithEnvAndAudit` in a CoW-forked child over compacted `baseEnv` (`m_rc == 0`),
+    preventing elaboration heap allocations from growing the long-lived parent Zygote RSS. -/
+def checkShardWithEnvForkedAndAudit
+    (baseEnv : Environment)
+    (bodyCode : String)
+    (allowStub : Bool := false)
+    (evalMode : Bool := false)
+    (fileName : String := "<zygote-shard>")
+    (emitOlean? : Option (Name × System.FilePath) := none)
+    (encodedLeanArgs : String := "")
+    (stubTargets : List String := [])
+    (stubs : List String := [])
+    (requiredTargets : Option (List String) := none)
+    (fastMap : List (String × String) := [])
+    (includeStubsInDeclTypes : Bool := false)
+    (allowSorry : Bool := false)
+    (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String) × Option (List String)) := do
+  let (childCleanExit, payload) ← TurboLean.ZygoteFork.runIsolatedInFork 2 do
+    let (ok, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm, tax?) ←
+      checkShardWithEnvAndAudit baseEnv bodyCode allowStub evalMode fileName emitOlean? encodedLeanArgs stubTargets stubs
+        (requiredTargets := requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := includeStubsInDeclTypes)
+        (allowSorry := allowSorry) (emitOutlineOlean := emitOutlineOlean)
+    return serializeForkCandResult ok us hbs nodes errs msgs outS used dts sds nm tax?
+  match deserializeForkCandResultWithAudit payload with
+  | some res =>
+    if childCleanExit then return res
+    else
+      let (_, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm, tax?) := res
+      let mergedErrs := if errs.isEmpty then ["[TurboLean.ZygoteFork] forked shard child exited non-zero"] else errs
+      return (false, us, hbs, nodes, mergedErrs, msgs, outS, used, dts, sds, nm, tax?)
+  | none =>
+    return (false, 0, 0, 0, ["[TurboLean.ZygoteFork] forked shard child crashed or produced empty payload"], [], "", [], [], [], [], none)
 
 /-- Execute `checkShardWithEnvAndNearMiss` in a CoW-forked child over compacted `baseEnv` (`m_rc == 0`),
     preventing elaboration heap allocations from growing the long-lived parent Zygote RSS. -/
@@ -688,21 +769,10 @@ def checkShardWithEnvForkedAndNearMiss
     (includeStubsInDeclTypes : Bool := false)
     (allowSorry : Bool := false)
     (emitOutlineOlean : Bool := false) : IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List String × List (String × String)) := do
-  let (childCleanExit, payload) ← TurboLean.ZygoteFork.runIsolatedInFork 2 do
-    let (ok, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm) ←
-      checkShardWithEnvAndNearMiss baseEnv bodyCode allowStub evalMode fileName emitOlean? encodedLeanArgs stubTargets stubs
-        (requiredTargets := requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := includeStubsInDeclTypes)
-        (allowSorry := allowSorry) (emitOutlineOlean := emitOutlineOlean)
-    return serializeForkCandResult ok us hbs nodes errs msgs outS used dts sds nm
-  match deserializeForkCandResultExt payload with
-  | some res =>
-    if childCleanExit then return res
-    else
-      let (_, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm) := res
-      let mergedErrs := if errs.isEmpty then ["[TurboLean.ZygoteFork] forked shard child exited non-zero"] else errs
-      return (false, us, hbs, nodes, mergedErrs, msgs, outS, used, dts, sds, nm)
-  | none =>
-    return (false, 0, 0, 0, ["[TurboLean.ZygoteFork] forked shard child crashed or produced empty payload"], [], "", [], [], [], [])
+  let (ok, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm, _) ←
+    checkShardWithEnvForkedAndAudit baseEnv bodyCode allowStub evalMode fileName emitOlean? encodedLeanArgs stubTargets stubs
+      requiredTargets fastMap includeStubsInDeclTypes allowSorry emitOutlineOlean
+  return (ok, us, hbs, nodes, errs, msgs, outS, used, dts, sds, nm)
 
 def checkShardWithEnvForked
     (baseEnv : Environment)
@@ -831,16 +901,23 @@ def runRaceCandidatesSubs (hexSubs : List String)
     (forkEvalCand? : Option (String → IO (Bool × Nat × Nat × Nat × List String × List String × String × List String × List (String × String) × List (String × String))) := none)
     (seqLineOffset : Nat := 0)
     (forkLineOffset : Nat := 0)
+    (maxJobsCap? : Option Nat := none)
     : IO (Bool × String × Nat × Nat × Nat × Nat × String × List String × List String × List String × List (String × String) × String) := do
   let forkEnabled ← TurboLean.ZygoteFork.isForkEnabled
-  let maxJobs ← TurboLean.ZygoteFork.raceForkConcurrency
+  let envMaxJobs ← TurboLean.ZygoteFork.raceForkConcurrency
+  let maxJobs := match maxJobsCap? with
+    | some c => Nat.min envMaxJobs (Nat.min 4 (Nat.max 1 c))
+    | none => envMaxJobs
+  let jobsSuffix := s!",\"race_fork_jobs\":{maxJobs}"
   let hasPotentiallyPanickingCand := hexSubs.any fun hs =>
     let sc := decodeHexToString hs
     (sc.splitOn "panic!").length > 1 || (sc.splitOn "lcUnreachable").length > 1
   match forkEvalCand? with
   | some forkEvalCand =>
     if !forkEnabled || maxJobs <= 1 || hexSubs.length <= 1 || hasPotentiallyPanickingCand then
-      runRaceCandidatesSubsSequential hexSubs evalCandSequential abortOnFirstFail seqLineOffset
+      let (ok, win, us, hbs, nodes, ver, outS, msgs, errs, used, dts, suf) ←
+        runRaceCandidatesSubsSequential hexSubs evalCandSequential abortOnFirstFail seqLineOffset
+      return (ok, win, us, hbs, nodes, ver, outS, msgs, errs, used, dts, jobsSuffix ++ suf)
     else
       let candArr := hexSubs.toArray
       let numCands := candArr.size
@@ -970,9 +1047,11 @@ def runRaceCandidatesSubs (hexSubs : List String)
 
       let winIdxJson := match winningIdx? with | some idx => toString idx | none => "null"
       let failSuffix := if raceOk then "" else buildCandidateFailuresSuffix candFailures forkLineOffset
-      return (raceOk, winIdxJson, totalElabUs, totalHbs, winNodes, if raceOk then 1 else 0, winOut, winMsgs, lastErrs, winUsed, winDeclTypes, failSuffix)
+      return (raceOk, winIdxJson, totalElabUs, totalHbs, winNodes, if raceOk then 1 else 0, winOut, winMsgs, lastErrs, winUsed, winDeclTypes, jobsSuffix ++ failSuffix)
   | none =>
-    runRaceCandidatesSubsSequential hexSubs evalCandSequential abortOnFirstFail seqLineOffset
+    let (ok, win, us, hbs, nodes, ver, outS, msgs, errs, used, dts, suf) ←
+      runRaceCandidatesSubsSequential hexSubs evalCandSequential abortOnFirstFail seqLineOffset
+    return (ok, win, us, hbs, nodes, ver, outS, msgs, errs, used, dts, jobsSuffix ++ suf)
 
 /-- Build the JSON suffix (`"batch_diagnostics"` + merged `"near_miss_lemmas"`) for `diagnose_batch`. -/
 def buildBatchDiagnosticsSuffix
@@ -2209,9 +2288,7 @@ def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name �
     (stubOk : Array String) (fastMap : List (String × String) := [])
     (allowSorry : Bool := false) :
     IO (List String × Array String × List (String × String) × List String × List (String × String × String)) := do
-  let patterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_AXIOMS").getD "").splitOn ",").filterMap fun p =>
-    let t := p.trimAscii.toString
-    if t.isEmpty then none else some t
+  let patterns ← readAllowedAxiomPatterns
   let csimpPatterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_CSIMP").getD "").splitOn ",").filterMap fun p =>
     let t := p.trimAscii.toString
     if t.isEmpty then none else some t
@@ -2262,9 +2339,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     (isImportAudit : Bool := false) : IO (List String × List (String × String × String)) := do
   if slice.isEmpty then
     return ([], [])
-  let patterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_AXIOMS").getD "").splitOn ",").filterMap fun p =>
-    let t := p.trimAscii.toString
-    if t.isEmpty then none else some t
+  let patterns ← readAllowedAxiomPatterns
   let csimpPatterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_CSIMP").getD "").splitOn ",").filterMap fun p =>
     let t := p.trimAscii.toString
     if t.isEmpty then none else some t
@@ -3358,7 +3433,7 @@ def main (args : List String) : IO Unit := do
     let isBatchFission := modeFlag == "batch_fission" || modeFlag.startsWith "batch_fission"
     let isRaceCandidates := modeFlag == "race_candidates" || modeFlag.startsWith "race_candidates"
     let isDiagnoseBatch := modeFlag == "diagnose_batch" || modeFlag.startsWith "diagnose_batch"
-    let (stubTargets, stubs, requiredTargets, fastMapOpt) := if modeFlag.startsWith "allow_stub:" ||
+    let (stubTargets, stubs, requiredTargets, fastMapOpt, reqRaceForkCap?) := if modeFlag.startsWith "allow_stub:" ||
           modeFlag.startsWith "strict:" ||
           modeFlag.startsWith "batch_fission:" || modeFlag.startsWith "race_candidates:" ||
           modeFlag.startsWith "diagnose_batch:" then
@@ -3368,6 +3443,9 @@ def main (args : List String) : IO Unit := do
         let req := if modeFlag.startsWith "allow_stub:" || modeFlag.startsWith "strict:" then
             if rawCols.length > 2 then (lists.drop 2).headD [] else lists.headD []
           else []
+        let raceCap := if modeFlag.startsWith "race_candidates:" && rawCols.length > 2 then
+            TurboLean.ZygoteWorker.parseRaceForkCapHex? ((rawCols.drop 2).headD "")
+          else none
         let fmapLines := if rawCols.length > 3 then (lists.drop 3).headD [] else []
         let fmapParsed : Option (List (String × String)) := Id.run do
           let mut out : List (String × String) := []
@@ -3378,8 +3456,8 @@ def main (args : List String) : IO Unit := do
               out := (o, g) :: out
             | _ => return none
           return some out.reverse
-        (lists.headD [], (lists.drop 1).headD [], req, fmapParsed)
-      else ([], [], [], some [])
+        (lists.headD [], (lists.drop 1).headD [], req, fmapParsed, raceCap)
+      else ([], [], [], some [], none)
     let isProbeStub := modeFlag == "probe_stub"
     let isEmitOutline := modeFlag.startsWith "emit_outline_olean:"
     let allowStub := modeFlag == "allow_stub" || modeFlag.startsWith "allow_stub:" || isProbeStub || isEmitOutline ||
@@ -3557,22 +3635,23 @@ def main (args : List String) : IO Unit := do
                   (requiredTargets := some []) (fastMap := fastMap) (allowSorry := allowSorry)
               pure (ok, us, hbs, nodes, errs, msgs, outS, used, dts, nm)
           let (rOk, winIdx, rElabUs, rHbs, rNodes, rVer, rOut, rMsgs, rErrs, rUsed, rDeclTypes, rFailSuffix) ←
-            TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalRaceOnBase false (some evalRaceOnBase) prefLines prefLines
+            TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalRaceOnBase false (some evalRaceOnBase) prefLines prefLines reqRaceForkCap?
           if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
           TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs 0 rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
         else
           let forkShard ← TurboLean.ZygoteFork.isSingleShardForkEnabled
-          let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss) ←
+          let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss, targetAxioms?) ←
             if forkShard then
-              TurboLean.ZygoteWorker.checkShardWithEnvForkedAndNearMiss baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
+              TurboLean.ZygoteWorker.checkShardWithEnvForkedAndAudit baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                 (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
                 (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
             else
-              TurboLean.ZygoteWorker.checkShardWithEnvAndNearMiss baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
+              TurboLean.ZygoteWorker.checkShardWithEnvAndAudit baseEnv bodyCode allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                 (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
                 (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
           if !ok && errs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
-          let nmSuffix := if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss
+          let nmSuffix := (if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss) ++
+            TurboLean.ZygoteWorker.targetAxiomsJsonSuffix targetAxioms?
           TurboLean.ZygoteWorker.emitZygoteReply stdout ok none kgActive true envCacheHit false importUs 0 elabUs hbs ptNodes (if ok then 1 else 0) capOut msgs errs usedConsts declTypes sorryDecls nmSuffix
       else
         let fnPref := customFileName?.getD "<zygote-prefix>"
@@ -3778,7 +3857,7 @@ def main (args : List String) : IO Unit := do
                       (requiredTargets := some []) (fastMap := fastMap) (allowSorry := allowSorry)
                   pure (ok, us, hbs, nodes, errs, msgs, outS, used, dts, nm)
               let (rOk, winIdx, rElabUs, rHbs, rNodes, rVer, rOut, rMsgs, rErrs, rUsed, rDeclTypes, rFailSuffix) ←
-                TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandSeq false (some evalCandForkFromBase) 0 forkLineOff
+                TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandSeq false (some evalCandForkFromBase) 0 forkLineOff reqRaceForkCap?
               if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
               TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit prefixCacheHit importUs prefixUs rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] (s!",\"compact_prefix\":{compactEnv?.isSome}" ++ rFailSuffix)
           else if bodyCode.trimAscii.toString.isEmpty then
@@ -3838,7 +3917,10 @@ def main (args : List String) : IO Unit := do
             let prefPtNodes := if !evalMode then TurboLean.ZygoteWorker.countNewDeclExprNodes baseEnv ckptState.env else 0
             let prefUsed := if !evalMode then (TurboLean.ZygoteWorker.collectNewDeclUsedConstants baseEnv ckptState.env).toList else []
             let prefDeclTypes := if !evalMode then TurboLean.ZygoteWorker.collectNewTheoremTypeHashes baseEnv ckptState.env (isProbeStub || allowSorry) fastMap else []
-            TurboLean.ZygoteWorker.emitZygoteReply stdout emitOk none kgActive true envCacheHit prefixCacheHit importUs prefixUs 0 prefHbs prefPtNodes (if emitOk then 1 else 0) prefOut prefMsgs emitErrs prefUsed prefDeclTypes emitSorryDecls
+            let prefTargetAxioms? := if !evalMode && !isProbeStub && !stubTargets.isEmpty then
+                TurboLean.ZygoteWorker.collectTargetTransitiveAxioms ckptState.env stubTargets fastMap
+              else none
+            TurboLean.ZygoteWorker.emitZygoteReply stdout emitOk none kgActive true envCacheHit prefixCacheHit importUs prefixUs 0 prefHbs prefPtNodes (if emitOk then 1 else 0) prefOut prefMsgs emitErrs prefUsed prefDeclTypes emitSorryDecls (TurboLean.ZygoteWorker.targetAxiomsJsonSuffix prefTargetAxioms?)
           else
             let targetState := match compactEnv?, ckptState.scopes.head? with
               | some env, some scope => Command.mkState env {} scope.opts
@@ -3883,7 +3965,10 @@ def main (args : List String) : IO Unit := do
                 let nm ← TurboLean.ZygoteWorker.computeNearMissLemmas finalSt.env finalErrs
                 pure (TurboLean.ZygoteWorker.nearMissJsonSuffix nm)
               else pure ""
-            TurboLean.ZygoteWorker.emitZygoteReply stdout finalOk none kgActive true envCacheHit prefixCacheHit importUs prefixUs elabUs finalHbs ptNodes (if finalOk then 1 else 0) finalOut finalMsgs finalErrs usedConsts finalDeclTypes sorryDecls nmSuffix
+            let targetAxioms? := if !evalMode && !isProbeStub && !stubTargets.isEmpty then
+                TurboLean.ZygoteWorker.collectTargetTransitiveAxioms finalSt.env stubTargets fastMap
+              else none
+            TurboLean.ZygoteWorker.emitZygoteReply stdout finalOk none kgActive true envCacheHit prefixCacheHit importUs prefixUs elabUs finalHbs ptNodes (if finalOk then 1 else 0) finalOut finalMsgs finalErrs usedConsts finalDeclTypes sorryDecls (nmSuffix ++ TurboLean.ZygoteWorker.targetAxiomsJsonSuffix targetAxioms?)
         | none, false =>
           if !prefErrs.isEmpty &&
               prefErrs.all (fun e => e.startsWith "[TurboLean.KernelGate]" || e.startsWith "forbidden token detected:") then
@@ -3940,7 +4025,7 @@ def main (args : List String) : IO Unit := do
                         (requiredTargets := some []) (fastMap := fastMap)
                     pure (ok, us, hbs, nodes, errs, msgs, outS, used, dts, nm)
                 let (rOk, winIdx, rElabUs, rHbs, rNodes, rVer, rOut, rMsgs, rErrs, rUsed, rDeclTypes, rFailSuffix) ←
-                  TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandCombined (!prefErrs.isEmpty) (some evalCandCombined) prefLineOff prefLineOff
+                  TurboLean.ZygoteWorker.runRaceCandidatesSubs hexSubs evalCandCombined false (some evalCandCombined) prefLineOff prefLineOff reqRaceForkCap?
                 if !rOk && rErrs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
                 TurboLean.ZygoteWorker.emitZygoteReply stdout rOk (some winIdx) kgActive true envCacheHit false importUs prefixUs rElabUs rHbs rNodes rVer rOut rMsgs rErrs rUsed rDeclTypes [] rFailSuffix
             else if bodyCode.trimAscii.toString.isEmpty then
@@ -3957,17 +4042,18 @@ def main (args : List String) : IO Unit := do
                 else bodyCode
               let combined := if prefixCode.endsWith "\n" then prefixCode ++ rest else prefixCode ++ "\n" ++ rest
               let forkShard ← TurboLean.ZygoteFork.isSingleShardForkEnabled
-              let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss) ←
+              let (ok, elabUs, hbs, ptNodes, errs, msgs, capOut, usedConsts, declTypes, sorryDecls, nearMiss, targetAxioms?) ←
                 if forkShard then
-                  TurboLean.ZygoteWorker.checkShardWithEnvForkedAndNearMiss baseEnv combined allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
+                  TurboLean.ZygoteWorker.checkShardWithEnvForkedAndAudit baseEnv combined allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                     (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
                     (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
                 else
-                  TurboLean.ZygoteWorker.checkShardWithEnvAndNearMiss baseEnv combined allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
+                  TurboLean.ZygoteWorker.checkShardWithEnvAndAudit baseEnv combined allowStub evalMode fn emitOlean? encodedLeanArgs stubTargets stubs
                     (requiredTargets := some requiredTargets) (fastMap := fastMap) (includeStubsInDeclTypes := isProbeStub)
                     (allowSorry := allowSorry) (emitOutlineOlean := isEmitOutline)
               if !ok && errs.contains TurboLean.ZygoteWorker.runtimePanicErr then poisoned := true
-              let nmSuffix := if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss
+              let nmSuffix := (if ok || evalMode then "" else TurboLean.ZygoteWorker.nearMissJsonSuffix nearMiss) ++
+                TurboLean.ZygoteWorker.targetAxiomsJsonSuffix targetAxioms?
               TurboLean.ZygoteWorker.emitZygoteReply stdout ok none kgActive true envCacheHit false importUs prefixUs elabUs hbs ptNodes (if ok then 1 else 0) capOut msgs errs usedConsts declTypes sorryDecls nmSuffix
     | none =>
       let rawErr := envErr?.getD "importModules failed"

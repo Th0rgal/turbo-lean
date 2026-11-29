@@ -28,10 +28,19 @@ Obligations are 55 real `LeanNative` declarations (scalar, ADT/environment, kern
 ```sh
 python3 scripts/bench_mcp_eval.py --validate-only
 python3 scripts/bench_mcp_eval.py --self-test
+python3 scripts/bench_mcp_eval.py --self-test --validate-only
 python3 scripts/bench_mcp_eval.py --dry-run --mock-runner
 ```
 
-All three are standard-library only, use no API key, and `--self-test` finishes in well under 2s.
+All four are standard-library only, use no API key, and `--self-test` finishes in well under 2s.
+
+## Live `turbo_auto_close` evaluation (`H2-MCP-4`)
+
+```sh
+python3 scripts/bench_mcp_eval.py --auto-close-runner --portfolio default --fail-on-unsound --out /tmp/h2_mcp_4_eval.json
+```
+
+Spawns a persistent `turbo-lean mcp` stdio session (direct, `TURBO_LEAN_NO_DAEMON=1`) and evaluates `turbo_auto_close` against temporary `sorry`-stubbed copies of all 60 pinned obligations without modifying any tracked file under `lean/LeanNative/**`, reporting `pass@1`, `p50_wall_ms`, `p95_wall_ms`, `auto_close_summary.winners_by_tactic`, and `unsound_accepts` (strictly gating `0 sorryAx`, `0 native_decide`, `0 ofReduceNat`, `0 trustCompiler`, and `0 custom_axioms`).
 
 ## Comparison
 
