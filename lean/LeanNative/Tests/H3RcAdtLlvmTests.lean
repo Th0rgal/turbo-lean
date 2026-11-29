@@ -191,7 +191,10 @@ def cHarness : String :=
   let ys := ", ".intercalate (inputs.map fun (_, y) => s!"{y}ULL")
   let main := ["int main(void) {", s!"  const uint64_t xs[] = \{{xs}};",
     s!"  const uint64_t ys[] = \{{ys}};", s!"  const int n = {inputs.length};"]
-  let lines := ["#include <stdint.h>", "#include <stdio.h>"] ++ protos ++ main ++ calls
+  -- Header-free on purpose: the Lean toolchain's bundled clang has no builtin resource headers
+  -- on its default search path, so `<stdio.h>` (→ `<stddef.h>`) fails to compile under it.
+  let prelude := ["typedef unsigned long long uint64_t;", "int printf(const char *, ...);"]
+  let lines := prelude ++ protos ++ main ++ calls
   "\n".intercalate (lines ++ ["  return 0;", "}"]) ++ "\n"
 
 def expectedLines : List String :=
