@@ -10,14 +10,18 @@ Defines:
    unknown closure applications (`app`, with under-application, exact-application, and
    over-application), direct known-closure calls (`directCall`), and `ite` branching
    (`docs/H3_RUNTIME_OBJECTS.md` §3.5).
-2. Deterministic lowering (`lowerClosureCode`) to `LeanNative.IR.LNIRCode`:
+2. Deterministic fail-closed lowering (`lowerClosureCode : VarId → ClosureCode → Except UBError LNIRCode`):
    - `pap` lowers to `incRef` on captured arguments + `lean_alloc_closure` + `lean_closure_set`
      slot initialization loop (exact `lean.h:957-973` two-phase ABI);
-   - `app` lowers to `incRef` on caller-retained closure & args + `lean_apply_1..16` (for
-     `1 ≤ n ≤ 16`) or `lean_apply_m` (for `n > 16`, `lean.h:983-1001`);
+   - `app` lowers to `incRef` on caller-retained closure & args + `lean_apply_1..16` for
+     `1 ≤ n ≤ 16` (`lean.h:983-998`), and returns fail-closed `.error (.unsupportedCall ...)`
+     for `n > 16` (`lean_apply_m`) or `n = 0` (`lean_apply_n`) per `docs/H3_RUNTIME_OBJECTS.md`
+     §3.5, guaranteeing exact C ABI operand-count conformance on every emitted extern call;
    - `directCall` lowers to `incRef` on args + non-extern direct `.call` to `closureBoxedSym`.
-3. Value, environment, and function-table refinement relations (`ValRefinesClosureSrc`,
-   `EnvRefinesClosureSrc`, `FnTableRefines`) and the `ClosureLoweringSoundSpec` contract.
+3. Value, environment, and frame-polymorphic function-table refinement relations
+   (`ValRefinesClosureSrc`, `EnvRefinesClosureSrc`, `FnTableRefines`) and the
+   `ClosureLoweringSoundSpec` contract, supporting heap-consuming boxed functions (including
+   `demoSrcFnTable`/`demoRtFnTable` heap-capturing closures).
 4. Concrete demo/witness function tables, positive witness program, and 5 semantic/RC mutants
    for kernel-checked refutation in `LeanNative.Proofs.H3.ClosureSoundness`.
 -/
@@ -230,16 +234,41 @@ def ClosureCode.varsLt (bound : VarId) : ClosureCode → Prop
   | .ite cond t e => cond < bound ∧ t.varsLt bound ∧ e.varsLt bound
   | .ret x => x < bound
 
-/-! ## Deterministic lowering to `LNIRCode` over `ClosureRtSym` -/
+/-- Every `.app` in `e` has call-site arity `1 ≤ argVars.length ≤ 16` (`lean_apply_1..16`,
+    per `docs/H3_RUNTIME_OBJECTS.md` §3.5; `n = 0` and `n > 16` are `Unsupported`). -/
+def ClosureExpr.applyAritiesSupported : ClosureExpr → Prop
+  | .app _ argVars => 1 ≤ argVars.length ∧ argVars.length ≤ leanClosureMaxArgs
+  | _ => True
 
-/-- Select the `lean.h` apply runtime symbol for `n` call-site arguments:
-    - `1 ≤ n ≤ 16` → `lean_apply_<n>` (`lean.h:983-998`)
-    - `n > 16`     → `lean_apply_m` (`lean.h:1001`, `/* Pre: n > 16 */`)
-    - `n = 0`      → `lean_apply_n` (fail-closed) -/
-def applySymForArgCount (n : Nat) : String :=
-  match ClosureRtSym.applyOfArity? n with
-  | some r => r.sym
-  | none => if n > leanClosureMaxArgs then ClosureRtSym.applyM.sym else ClosureRtSym.applyN.sym
+/-- Every `.app` in `c` has call-site arity `1 ≤ argVars.length ≤ 16`. -/
+def ClosureCode.applyAritiesSupported : ClosureCode → Prop
+  | .letBind _ rhs k => rhs.applyAritiesSupported ∧ k.applyAritiesSupported
+  | .ite _ t e => t.applyAritiesSupported ∧ e.applyAritiesSupported
+  | .ret _ => True
+
+/-- Every extern call in `code` targets a `ClosureRtSym` entry whose declared C ABI parameter
+    count (`r.sig.args.length`) equals the emitted operand list length (`args.length`). -/
+def externCallsAbiConformant : LNIRCode → Prop
+  | .letBind _ _ (.call fnName args _ true) k =>
+    (∃ r : ClosureRtSym, r.sym = fnName ∧ args.length = r.sig.args.length) ∧
+    externCallsAbiConformant k
+  | .letBind _ _ _ k => externCallsAbiConformant k
+  | .rawStore _ _ _ _ k => externCallsAbiConformant k
+  | .incRef _ _ k => externCallsAbiConformant k
+  | .decRef _ _ k => externCallsAbiConformant k
+  | .ite _ t e => externCallsAbiConformant t ∧ externCallsAbiConformant e
+  | .seqFor _ _ _ _ _ _ body k => externCallsAbiConformant body ∧ externCallsAbiConformant k
+  | .parFor _ _ _ _ _ k => externCallsAbiConformant k
+  | .ret _ => True
+  | .unreachable => True
+
+/-! ## Deterministic fail-closed lowering to `LNIRCode` over `ClosureRtSym` -/
+
+/-- Select the `lean.h` direct-apply runtime symbol for `n` call-site arguments:
+    - `1 ≤ n ≤ 16` → `some (.apply1..apply16)` (`lean.h:983-998`, exact `n + 1`-operand ABI)
+    - `n = 0` or `n > 16` → `none` (`Unsupported` per `docs/H3_RUNTIME_OBJECTS.md` §3.5). -/
+def applySymForArgCount? (n : Nat) : Option ClosureRtSym :=
+  ClosureRtSym.applyOfArity? n
 
 /-- Emit `.incRef v 1` for each variable in `vars` before `k` (caller-side RC retention
     for owned parameters passed to `lean_closure_set` / `lean_apply_*` / `___boxed` calls). -/
@@ -259,12 +288,14 @@ def lowerClosureSetVars (tmpIdx tmpVoid clVar : VarId) (idx : Nat) :
 /-- Lower one `ClosureExpr` binding `dst := rhs; k` to `LNIRCode`, allocating reusable
     scratch temporaries at `bound .. bound + 5`. Notice `pap` allocates into fresh `tClosure`
     before running `lean_closure_set` and copying into `dst`, so even `let x := pap f [x]`
-    never aliases `dst` with a captured variable in `fixedVars`. -/
-def lowerClosureLet (bound dst : VarId) (rhs : ClosureExpr) (k : LNIRCode) : LNIRCode :=
+    never aliases `dst` with a captured variable in `fixedVars`. Fails closed with
+    `.unsupportedCall` for `.app` with `n = 0` (`lean_apply_n`) or `n > 16` (`lean_apply_m`). -/
+def lowerClosureLet (bound dst : VarId) (rhs : ClosureExpr) (k : LNIRCode) :
+    Except UBError LNIRCode :=
   match rhs with
-  | .u64Lit w => .letBind dst .i64 (.scalar (.constU64 w)) k
-  | .boolLit b => .letBind dst .i1 (.scalar (.constBool b)) k
-  | .var x => .letBind dst .objPtr (.scalar (.var x)) k
+  | .u64Lit w => .ok (.letBind dst .i64 (.scalar (.constU64 w)) k)
+  | .boolLit b => .ok (.letBind dst .i1 (.scalar (.constBool b)) k)
+  | .var x => .ok (.letBind dst .objPtr (.scalar (.var x)) k)
   | .pap funId arity fixedVars =>
     let tFun := bound
     let tArity := bound + 1
@@ -272,28 +303,43 @@ def lowerClosureLet (bound dst : VarId) (rhs : ClosureExpr) (k : LNIRCode) : LNI
     let tIdx := bound + 3
     let tVoid := bound + 4
     let tClosure := bound + 5
-    incRefVars fixedVars
+    .ok (incRefVars fixedVars
       (.letBind tFun .i64 (.scalar (.constU64 funId.toUInt64))
         (.letBind tArity .i64 (.scalar (.constU64 arity.toUInt64))
           (.letBind tNumFixed .i64 (.scalar (.constU64 fixedVars.length.toUInt64))
             (.letBind tClosure .objPtr
               (.call ClosureRtSym.allocClosure.sym [tFun, tArity, tNumFixed] .objPtr true)
               (lowerClosureSetVars tIdx tVoid tClosure 0 fixedVars
-                (.letBind dst .objPtr (.scalar (.var tClosure)) k))))))
+                (.letBind dst .objPtr (.scalar (.var tClosure)) k)))))))
   | .app fnVar argVars =>
-    incRefVars (fnVar :: argVars)
-      (.letBind dst .objPtr
-        (.call (applySymForArgCount argVars.length) (fnVar :: argVars) .objPtr true) k)
+    match applySymForArgCount? argVars.length with
+    | some r =>
+      .ok (incRefVars (fnVar :: argVars)
+        (.letBind dst .objPtr
+          (.call r.sym (fnVar :: argVars) .objPtr true) k))
+    | none =>
+      if argVars.length > leanClosureMaxArgs then
+        .error (.unsupportedCall ClosureRtSym.applyM.sym)
+      else
+        .error (.unsupportedCall ClosureRtSym.applyN.sym)
   | .directCall funId argVars =>
-    incRefVars argVars
+    .ok (incRefVars argVars
       (.letBind dst .objPtr
-        (.call (closureBoxedSym funId) argVars .objPtr false) k)
+        (.call (closureBoxedSym funId) argVars .objPtr false) k))
 
-/-- Lower a `ClosureCode` program to `LNIRCode` with scratch temporaries starting at `bound`. -/
-def lowerClosureCode (bound : VarId) : ClosureCode → LNIRCode
-  | .letBind dst rhs k => lowerClosureLet bound dst rhs (lowerClosureCode bound k)
-  | .ite cond t e => .ite cond (lowerClosureCode bound t) (lowerClosureCode bound e)
-  | .ret x => .ret x
+/-- Lower a `ClosureCode` program to `LNIRCode` with scratch temporaries starting at `bound`.
+    Fails closed when any `.app` has call-site arity `0` or `> 16` (`docs/H3_RUNTIME_OBJECTS.md` §3.5). -/
+def lowerClosureCode (bound : VarId) : ClosureCode → Except UBError LNIRCode
+  | .letBind dst rhs k =>
+    match lowerClosureCode bound k with
+    | .ok k' => lowerClosureLet bound dst rhs k'
+    | .error err => .error err
+  | .ite cond t e =>
+    match lowerClosureCode bound t, lowerClosureCode bound e with
+    | .ok t', .ok e' => .ok (.ite cond t' e')
+    | .error err, _ => .error err
+    | .ok _, .error err => .error err
+  | .ret x => .ok (.ret x)
 
 /-! ## Value, environment, and function-table refinement relations -/
 
@@ -320,48 +366,59 @@ def EnvRefinesClosureSrc (bound : VarId) (st : HeapState)
     (senv : ClosureSrcEnv) (env : VarEnv) : Prop :=
   ∀ x sv, x < bound → senv x = some sv → ∃ v, env x = some v ∧ ValRefinesClosureSrc st sv v
 
-/-- Refinement between a source function table `sfns` and runtime boxed function table `rfns`.
-    Every entry `sf` in `sfns` has a matching runtime entry `rf` in `rfns` with the same `arity`
-    whose semantics refines `sf.sem` on well-formed refining arguments while returning an owned
-    value (`OwnedAbove st0 st' vres`) and preserving `HeapLiveExtends`, `HeapIdsBounded`, and
-    `HeapAcyclic`. -/
+/-- Frame-polymorphic refinement between a source function table `sfns` and runtime boxed
+    function table `rfns`. Every entry `sf` in `sfns` has a matching runtime entry `rf` in
+    `rfns` with the same `arity` whose semantics refines `sf.sem` on owned refining arguments
+    (`OwnedWithFrame st0 st frame rargs`), allowing `rf` to consume the ownership credits of
+    `rargs` (e.g. via `decRef` or `applyClosure`) while returning an owned result
+    (`OwnedWithFrame st0 st' frame [vres]`) and preserving the caller baseline (`HeapLiveExtends st0 st'`),
+    all surviving cells (`HeapPreservesSurviving st st'`), `HeapIdsBounded`, `HeapAcyclic`, and
+    `HeapClosed`. -/
 def FnTableRefines (sfns : ClosureSrcFnTable) (rfns : ClosureFnTable) : Prop :=
   ∀ funId sf, sfns funId = some sf →
     ∃ rf, rfns funId = some rf ∧
       rf.funId = sf.funId ∧
       rf.arity = sf.arity ∧
-      ∀ st0 st sargs rargs sres,
+      ∀ st0 st sargs rargs sres (frame : Nat → Nat),
         HeapIdsBounded st0 →
+        HeapClosed st0 →
         HeapIdsBounded st →
         HeapAcyclic st →
+        HeapClosed st →
         HeapLiveExtends st0 st →
+        OwnedWithFrame st0 st frame rargs →
         ValListRefinesClosureSrc st sargs rargs →
         sf.sem sargs = .ok sres →
         ∃ vres st',
           rf.sem rargs st = .ok (vres, st') ∧
           ValRefinesClosureSrc st' sres vres ∧
-          OwnedAbove st0 st' vres ∧
+          OwnedWithFrame st0 st' frame [vres] ∧
           HeapLiveExtends st0 st' ∧
+          HeapPreservesSurviving st st' ∧
           HeapIdsBounded st' ∧
-          HeapAcyclic st'
+          HeapAcyclic st' ∧
+          HeapClosed st'
 
 /-- Forward-simulation contract for H3.3 closure/PAP lowering. -/
 def ClosureLoweringSoundSpec (fuel : Nat) (bound : VarId)
     (sfns : ClosureSrcFnTable) (rfns : ClosureFnTable)
-    (rt : RuntimeTable) (lower : VarId → ClosureCode → LNIRCode) : Prop :=
+    (rt : RuntimeTable) (lower : VarId → ClosureCode → Except UBError LNIRCode) : Prop :=
   ∀ (senv : ClosureSrcEnv) (env : VarEnv) (st : HeapState)
-    (c : ClosureCode) (sv : ClosureSrcVal),
+    (c : ClosureCode) (lc : LNIRCode) (sv : ClosureSrcVal),
     c.varsLt bound →
+    lower bound c = .ok lc →
     HeapIdsBounded st →
     HeapAcyclic st →
+    HeapClosed st →
     EnvRefinesClosureSrc bound st senv env →
     evalClosureCode fuel sfns senv c = .ok sv →
     ∃ v st',
-      evalCodeRt rt fuel env st (lower bound c) (closureDirectFuncs rfns) = .ok (v, st') ∧
+      evalCodeRt rt fuel env st lc (closureDirectFuncs rfns) = .ok (v, st') ∧
       ValRefinesClosureSrc st' sv v ∧
       HeapLiveExtends st st' ∧
       HeapIdsBounded st' ∧
-      HeapAcyclic st'
+      HeapAcyclic st' ∧
+      HeapClosed st'
 
 /-! ## Concrete demo/witness function tables & programs (for soundness witnesses & tests) -/
 
@@ -385,7 +442,8 @@ def sumRtU64 : List Val → Except UBError UInt64
     - `4`: `mkCurried3(x) = PAP(5, arity 2, [x])` (arity 1, returns 2-stage curried closure)
     - `5`: `mkCurried3Step(x, y) = PAP(1, arity 3, [x, y])` (arity 2, returns 1-arg closure)
     - `8`: `sum16(a0..a15)` (arity 16, exercises `lean_apply_16`)
-    - `9`: `sum18(a0..a17)` (arity 18, exercises `lean_apply_m` with `n = 18 > 16`) -/
+    - `9`: `sum18(a0..a17)` (arity 18, exercises `directCall`, staged `16+2` PAP application,
+      and fail-closed `Unsupported` rejection of single-call 18-arg `.app`) -/
 def coreSrcFnTable : ClosureSrcFnTable
   | 0 => some ⟨0, 2, fun args =>
       match args with
@@ -576,6 +634,20 @@ def witnessNestedSharedCode : ClosureCode :=
     (.letBind 3 (.app 0 [1])
       (.ret 3))
 
+/-- Witness program over `demoSrcFnTable`/`demoRtFnTable` starting from `HeapState.empty`:
+    allocates `add10 = pap 3 2 [10]`, builds a heap-capturing closure via `mkCaptureApp` (entry 6)
+    capturing `add10`, and applies it twice via `applyCaptured` (entry 7), returning `10 + 15 = 25`. -/
+def witnessCaptureAndApplyCode : ClosureCode :=
+  .letBind 0 (.u64Lit 10)
+    (.letBind 1 (.u64Lit 5)
+      (.letBind 2 (.u64Lit 0)
+        (.letBind 3 (.pap 3 2 [0])              -- add10
+          (.letBind 4 (.pap 6 2 [])             -- mkCaptureApp
+            (.letBind 5 (.app 4 [3, 2])         -- outer = PAP(7, 2, [add10])
+              (.letBind 6 (.app 5 [1])          -- applyCaptured(add10, 5) = 15
+                (.letBind 7 (.app 5 [6])        -- shared reuse: applyCaptured(add10, 15) = 25
+                  (.ret 7))))))))
+
 /-! ## 5 H3.3 Mutants for two-sided kernel refutations (`docs/H3_RUNTIME_OBJECTS.md` §3.5, G5) -/
 
 /-- Helper to build a mutated `RuntimeTable` replacing all `lean_apply_*` semantics with `mutApply`. -/
@@ -714,18 +786,29 @@ def mutantTableNoIncFixedOnShared (fuel : Nat) (fns : ClosureFnTable) : RuntimeT
 /-- Mutant 5 (lowerer omits caller `incRef` on `.app`): fails with `.useAfterFree` when a
     closure bound in the environment is applied more than once. -/
 def mutantLowerClosureLetSkipIncRef (bound dst : VarId) (rhs : ClosureExpr)
-    (k : LNIRCode) : LNIRCode :=
+    (k : LNIRCode) : Except UBError LNIRCode :=
   match rhs with
   | .app fnVar argVars =>
-    .letBind dst .objPtr
-      (.call (applySymForArgCount argVars.length) (fnVar :: argVars) .objPtr true) k
+    match applySymForArgCount? argVars.length with
+    | some r =>
+      .ok (.letBind dst .objPtr (.call r.sym (fnVar :: argVars) .objPtr true) k)
+    | none =>
+      if argVars.length > leanClosureMaxArgs then
+        .error (.unsupportedCall ClosureRtSym.applyM.sym)
+      else
+        .error (.unsupportedCall ClosureRtSym.applyN.sym)
   | other => lowerClosureLet bound dst other k
 
-def mutantLowerClosureCodeSkipIncRef (bound : VarId) : ClosureCode → LNIRCode
+def mutantLowerClosureCodeSkipIncRef (bound : VarId) : ClosureCode → Except UBError LNIRCode
   | .letBind dst rhs k =>
-    mutantLowerClosureLetSkipIncRef bound dst rhs (mutantLowerClosureCodeSkipIncRef bound k)
+    match mutantLowerClosureCodeSkipIncRef bound k with
+    | .ok k' => mutantLowerClosureLetSkipIncRef bound dst rhs k'
+    | .error err => .error err
   | .ite cond t e =>
-    .ite cond (mutantLowerClosureCodeSkipIncRef bound t) (mutantLowerClosureCodeSkipIncRef bound e)
-  | .ret x => .ret x
+    match mutantLowerClosureCodeSkipIncRef bound t, mutantLowerClosureCodeSkipIncRef bound e with
+    | .ok t', .ok e' => .ok (.ite cond t' e')
+    | .error err, _ => .error err
+    | .ok _, .error err => .error err
+  | .ret x => .ok (.ret x)
 
 end LeanNative.Runtime

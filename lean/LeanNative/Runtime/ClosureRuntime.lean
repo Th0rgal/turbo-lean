@@ -32,8 +32,11 @@ directly over `LeanNative.Semantics.Val` and `LeanNative.Semantics.HeapState`:
     remaining arguments (fuel-bounded, total-or-error).
 * **Closed `ClosureRtSym` enumeration**:
   - Covers `lean_alloc_closure`, `lean_closure_set`, `lean_closure_get`, `lean_apply_1`..`16`,
-    `lean_apply_n`, and `lean_apply_m` (`Pre: n > 16`), with `lean.h` ABI signatures, C shim
-    helpers, and `RuntimeTable` integration.
+    `lean_apply_n`, and `lean_apply_m`, with `lean.h` ABI signatures, C shim helpers, and
+    `RuntimeTable` integration. Per `docs/H3_RUNTIME_OBJECTS.md` §3.5, `lean_apply_n` and
+    `lean_apply_m` (whose C ABI takes a 3-argument `(f, n, void*)` argument array) remain
+    fail-closed (`Unsupported`) in H3.3 Step 1, while `lean_apply_1`..`16` execute exact-arity
+    direct calls.
 
 All proofs live in `LeanNative.Proofs.H3.ClosureSoundness` so `audit-spec --policy strict-proofs`
 sees zero `inductive` or spec declarations inside `Proofs/`.
@@ -155,6 +158,22 @@ def HeapPreservesOther (targetId : Nat) (st st' : HeapState) : Prop :=
 def HeapAcyclic (st : HeapState) : Prop :=
   ∀ o, o ∈ st.heapObjs → ∀ id, (.objPtr id) ∈ o.objFields → id < o.id
 
+/-- Closed heap invariant: every live object (`getObjRefCount id ≠ 0`) has a backing `HeapObj`
+    in `heapObjs`, and every `.objPtr childId` stored in its `objFields` is also live. -/
+def HeapClosed (st : HeapState) : Prop :=
+  ∀ id, st.getObjRefCount id ≠ 0 →
+    ∃ o, st.liveHeapObj id = .ok o ∧
+      ∀ cid, (.objPtr cid) ∈ o.objFields → st.getObjRefCount cid ≠ 0
+
+/-- Surviving-cell preservation and no-resurrection framing:
+    1. `nextId` never decreases (`st.nextId ≤ st'.nextId`);
+    2. Freed/dead IDs `≤ st.nextId` are never resurrected;
+    3. Every live object in `st` whose reference count stays nonzero in `st'` keeps its exact `HeapObj`. -/
+def HeapPreservesSurviving (st st' : HeapState) : Prop :=
+  st.nextId ≤ st'.nextId ∧
+  (∀ id, id ≤ st.nextId → st.getObjRefCount id = 0 → st'.getObjRefCount id = 0) ∧
+  (∀ id o, st.liveHeapObj id = .ok o → st'.getObjRefCount id ≠ 0 → st'.liveHeapObj id = .ok o)
+
 /-- Ownership credit relative to a caller-protected baseline heap `st0`: an owned `.objPtr`
     in `st` has strictly higher reference count than in `st0` (either freshly allocated with
     `rc_0 = 0 < 1 = rc`, or caller-incremented with `rc_0 < rc`), so consuming it once cannot
@@ -162,6 +181,34 @@ def HeapAcyclic (st : HeapState) : Prop :=
 def OwnedAbove (st0 st : HeapState) : Val → Prop
   | .objPtr objId => st0.getObjRefCount objId < st.getObjRefCount objId
   | _ => True
+
+/-- Multiplicity of `.objPtr objId` in a value list `vs`. -/
+def objPtrCount (objId : Nat) : List Val → Nat
+  | [] => 0
+  | .objPtr id :: rest => (if id == objId then 1 else 0) + objPtrCount objId rest
+  | _ :: rest => objPtrCount objId rest
+
+/-- Number of owning edges from `parentId` to `childId` when `parentId` is live in `st`
+    and was not live in baseline `st0` (freshly allocated since `st0`). -/
+def freshEdgeCount (st0 st : HeapState) (parentId childId : Nat) : Nat :=
+  if st0.getObjRefCount parentId == 0 && st.getObjRefCount parentId != 0 then
+    match st.findHeapObj parentId with
+    | some o => objPtrCount childId o.objFields
+    | none => 0
+  else 0
+
+/-- Total owning edges to `childId` held by all objects live in `st` that are fresh
+    relative to baseline `st0` (`st0.getObjRefCount p = 0 ∧ st.getObjRefCount p ≠ 0`). -/
+def freshInternalRefs (st0 st : HeapState) (childId : Nat) : Nat :=
+  ((List.range (st.nextId + 1)).map (fun p => freshEdgeCount st0 st p childId)).sum
+
+/-- Multiplicity-aware, frame-polymorphic ownership credit accounting for owned values `vs`
+    in heap `st` relative to caller-protected baseline `st0` and extra caller credit frame `frame`:
+    every object `id` has enough reference count in `st` to simultaneously cover `st0`, `frame`,
+    all fresh internal heap edges since `st0`, and all occurrences of `.objPtr id` in `vs`. -/
+def OwnedWithFrame (st0 st : HeapState) (frame : Nat → Nat) (vs : List Val) : Prop :=
+  ∀ id, st0.getObjRefCount id + frame id + freshInternalRefs st0 st id + objPtrCount id vs ≤
+        st.getObjRefCount id
 
 /-- Value-level `incRef` by 1 (`lean_inc`): no-op on non-owning immediates, increments
     `.objPtr` / `.sarrayId`, rejects owning tuples per HEAPOBJ_CONTRACT C5.2. -/
@@ -439,25 +486,15 @@ def rtApplyK (k : Nat) (fuel : Nat) (fns : ClosureFnTable) : FnSem := fun args s
       .error (.typeError s!"lean_apply_{k} expects {k} arguments after closure")
   | [] => .error (.typeError s!"lean_apply_{k} expects a closure argument")
 
-/-- `lean_apply_n(f, n, args)` (`n ≥ 1`) runtime entry semantics. -/
-def rtApplyN (fuel : Nat) (fns : ClosureFnTable) : FnSem := fun args st =>
-  match args with
-  | clVal :: callArgs =>
-    if callArgs.isEmpty then
-      .error (.typeError "lean_apply_n expects at least 1 argument after closure")
-    else
-      applyClosure fuel fns st clVal callArgs
-  | [] => .error (.typeError "lean_apply_n expects a closure argument")
+/-- `lean_apply_n(f, n, args)` (`lean.h:999`): 3-argument `(f, n, void*)` C array ABI is
+    fail-closed (`Unsupported`) in H3.3 Step 1 per `docs/H3_RUNTIME_OBJECTS.md` §3.5. -/
+def rtApplyN (_fuel : Nat) (_fns : ClosureFnTable) : FnSem := fun _ _ =>
+  .error (.unsupportedCall "lean_apply_n")
 
-/-- `lean_apply_m(f, n, args)` (`lean.h:1000-1001`, precondition `n > 16`) runtime entry semantics. -/
-def rtApplyM (fuel : Nat) (fns : ClosureFnTable) : FnSem := fun args st =>
-  match args with
-  | clVal :: callArgs =>
-    if callArgs.length > leanClosureMaxArgs then
-      applyClosure fuel fns st clVal callArgs
-    else
-      .error (.typeError "lean_apply_m requires n > 16 arguments (lean.h precondition)")
-  | [] => .error (.typeError "lean_apply_m expects a closure argument")
+/-- `lean_apply_m(f, n, args)` (`lean.h:1000-1001`, `Pre: n > 16`): 3-argument `(f, n, void*)`
+    C array ABI is fail-closed (`Unsupported`) in H3.3 Step 1 per `docs/H3_RUNTIME_OBJECTS.md` §3.5. -/
+def rtApplyM (_fuel : Nat) (_fns : ClosureFnTable) : FnSem := fun _ _ =>
+  .error (.unsupportedCall "lean_apply_m")
 
 /-! ## Closed H3.3 `ClosureRtSym` enumeration & `RuntimeTable` integration -/
 

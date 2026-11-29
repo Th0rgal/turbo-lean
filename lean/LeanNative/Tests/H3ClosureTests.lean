@@ -6,7 +6,8 @@ import LeanNative.Proofs.H3.ClosureSoundness
 Kernel-checked theorems (`rfl` / `decide` / `lowerClosureCode_sound`, zero `native_decide`,
 zero `sorry`) plus `#guard` differential checks verifying `evalClosureCode` against lowered
 LNIR execution (`evalCodeRt ∘ lowerClosureCode`) across:
-* `ClosureRtSym` closure (21 entries), ABI signatures, H3.2-0 agreement, and C shim golden text;
+* `ClosureRtSym` closure (21 entries), ABI signatures, H3.2-0 agreement, disjointness from
+  `RtSym` and `NatRtSym`, and C shim golden text;
 * exact `lean_closure_object` layout (`tag = 245`, `m_fun`, `m_arity`, `m_num_fixed`, `m_objs[]`,
   LP64/ILP32 `closureByteSize`);
 * two-phase `lean_alloc_closure` + `lean_closure_set` + `lean_closure_get` round-trip and
@@ -14,8 +15,10 @@ LNIR execution (`evalCodeRt ∘ lowerClosureCode`) across:
 * exclusive (`rc = 1`) vs shared (`rc > 1`) closure release and nested closure RC preservation;
 * under-application (`1+1+1`, `2+1`, `1+2`, PAP-of-PAP), exact-application, and 2- and 3-stage
   over-application (`mkAdder`, `mkCurried3`);
-* direct `lean_apply_16` (`sum16`) and `lean_apply_m` (`sum18`, `n = 18 > 16`, plus `n ≤ 16`
-  precondition rejection);
+* direct `lean_apply_16` (`sum16`), staged `16+2` `sum18`, and fail-closed `Unsupported`
+  rejection of `n > 16` (`lean_apply_m`) with C ABI operand-count conformance;
+* heap-capturing & heap-consuming closures (`demoSrcFnTable`/`demoRtFnTable`, `mkCaptureApp`,
+  `applyCaptured`, `nestedCaptureReuseCode`, `witnessCaptureAndApplyCode`);
 * known-closure direct call (`directCall`), `ite` closure branching, and `let x := pap f [x]`
   self-shadowing safety.
 -/
@@ -143,13 +146,14 @@ theorem closure_all_applyK_owned :
     | .error _ => false
   | .error _ => false
 
--- lean_apply_m rejects n ≤ 16 per lean.h:1000 precondition
+-- lean_apply_m and lean_apply_n are fail-closed Unsupported per docs/H3_RUNTIME_OBJECTS.md §3.5
 #guard
   match allocClosureWithFixed HeapState.empty 8 16 [] with
   | .ok (id, st1) =>
-    match rtApplyM 8 coreRtFnTable (.objPtr id :: List.replicate 16 (.u64 1)) st1 with
-    | .error (.typeError _) => true
-    | _ => false
+    isErrEq (rtApplyM 8 coreRtFnTable (.objPtr id :: List.replicate 16 (.u64 1)) st1)
+      (.unsupportedCall "lean_apply_m") &&
+    isErrEq (rtApplyN 8 coreRtFnTable [.objPtr id, .u64 1] st1)
+      (.unsupportedCall "lean_apply_n")
   | .error _ => false
 
 /-! ## 3. Differential `#guard` harness (`evalClosureCode` vs `evalCodeRt ∘ lowerClosureCode`) -/
@@ -157,11 +161,14 @@ theorem closure_all_applyK_owned :
 def runLoweredU64 (sfns : ClosureSrcFnTable) (rfns : ClosureFnTable) (bound : VarId)
     (c : ClosureCode) : Except UBError UInt64 :=
   let _ := sfns
-  match evalCodeRt (closureRuntimeTableFull 8 rfns) 8 VarEnv.empty HeapState.empty
-      (lowerClosureCode bound c) (closureDirectFuncs rfns) with
-  | .ok (.u64 w, _) => .ok w
-  | .ok _ => .error (.typeError "expected u64")
+  match lowerClosureCode bound c with
   | .error err => .error err
+  | .ok lc =>
+    match evalCodeRt (closureRuntimeTableFull 8 rfns) 8 VarEnv.empty HeapState.empty
+        lc (closureDirectFuncs rfns) with
+    | .ok (.u64 w, _) => .ok w
+    | .ok _ => .error (.typeError "expected u64")
+    | .error err => .error err
 
 def diffClosureU64 (sfns : ClosureSrcFnTable) (rfns : ClosureFnTable) (bound : VarId)
     (c : ClosureCode) (expected : UInt64) : Bool :=
@@ -258,6 +265,7 @@ def nestedCaptureReuseCode : ClosureCode :=
                   (.ret 7))))))))
 
 #guard diffClosureU64 (demoSrcFnTable 8) (demoRtFnTable 8) 16 nestedCaptureReuseCode 25
+#guard diffClosureU64 (demoSrcFnTable 8) (demoRtFnTable 8) 16 witnessCaptureAndApplyCode 25
 
 -- Self-shadowing pap (`let x := pap 3 2 [x]`): verifies `tClosure := bound + 5` non-aliasing
 def selfShadowPapCode : ClosureCode :=
@@ -281,7 +289,7 @@ def iteClosureCode (flag : Bool) : ClosureCode :=
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 16 (iteClosureCode true) 14
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 16 (iteClosureCode false) 6
 
--- Arity 16 (`lean_apply_16`) and Arity 18 (`lean_apply_m`, `n = 18 > 16`)
+-- Arity 16 (`lean_apply_16`), staged `16+2` application for arity 18, and fail-closed `n > 16`
 def mkSumArgsCode (funId arity n : Nat) : ClosureCode :=
   let rec bindLits : Nat → ClosureCode → ClosureCode
     | 0, k => k
@@ -292,9 +300,22 @@ def mkSumArgsCode (funId arity n : Nat) : ClosureCode :=
       (.letBind (n + 1) (.app n vars)
         (.ret (n + 1))))
 
--- sum(1..16) = 136 via lean_apply_16; sum(1..18) = 171 via lean_apply_m
+def sum18StagedCode : ClosureCode :=
+  let rec bindLits : Nat → ClosureCode → ClosureCode
+    | 0, k => k
+    | i + 1, k => .letBind i (.u64Lit (i + 1).toUInt64) (bindLits i k)
+  let vars16 := List.range 16
+  bindLits 18
+    (.letBind 18 (.pap 9 18 [])
+      (.letBind 19 (.app 18 vars16)
+        (.letBind 20 (.app 19 [16, 17])
+          (.ret 20))))
+
+-- sum(1..16) = 136 via lean_apply_16; sum(1..18) = 171 via staged lean_apply_16 + lean_apply_2;
+-- single-call n = 18 > 16 is rejected fail-closed as Unsupported (`lean_apply_m`)
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 32 (mkSumArgsCode 8 16 16) 136
-#guard diffClosureU64 coreSrcFnTable coreRtFnTable 32 (mkSumArgsCode 9 18 18) 171
+#guard diffClosureU64 coreSrcFnTable coreRtFnTable 32 sum18StagedCode 171
+#guard isErrEq (lowerClosureCode 32 (mkSumArgsCode 9 18 18)) (.unsupportedCall "lean_apply_m")
 
 /-! ## 4. Kernel-checked end-to-end theorems via `lowerClosureCode_sound` -/
 
@@ -304,14 +325,17 @@ theorem poly3_pap_1_1_1_sound_witness :
       .ok (.u64 345) := rfl
   have hvars : (poly3_1_1_1 3 4 5).varsLt 16 := by
     simp [poly3_1_1_1, ClosureCode.varsLt, ClosureExpr.varsLt, varsAllLt]
-  obtain ⟨v, st', he, hr, _, _, _⟩ :=
-    lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
-      ClosureSrcEnv.empty VarEnv.empty HeapState.empty (poly3_1_1_1 3 4 5) (.u64 345)
-      hvars heapIdsBounded_empty_cl heapAcyclic_empty
-      (envRefinesClosureSrc_empty 16 HeapState.empty) heval
-  have hv : v = .u64 345 := hr
-  subst hv
-  simp [runLoweredU64, he]
+  cases hlc : lowerClosureCode 16 (poly3_1_1_1 3 4 5) with
+  | error _ => cases hlc
+  | ok lc =>
+    obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+      lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
+        ClosureSrcEnv.empty VarEnv.empty HeapState.empty (poly3_1_1_1 3 4 5) lc (.u64 345)
+        hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+        (envRefinesClosureSrc_empty 16 HeapState.empty) heval
+    have hv : v = .u64 345 := hr
+    subst hv
+    simp [runLoweredU64, hlc, he]
 
 theorem overApp3_curried_sound_witness :
     runLoweredU64 coreSrcFnTable coreRtFnTable 16 (overApp3 7 8 9) = .ok 789 := by
@@ -319,45 +343,56 @@ theorem overApp3_curried_sound_witness :
       .ok (.u64 789) := rfl
   have hvars : (overApp3 7 8 9).varsLt 16 := by
     simp [overApp3, ClosureCode.varsLt, ClosureExpr.varsLt, varsAllLt]
-  obtain ⟨v, st', he, hr, _, _, _⟩ :=
-    lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
-      ClosureSrcEnv.empty VarEnv.empty HeapState.empty (overApp3 7 8 9) (.u64 789)
-      hvars heapIdsBounded_empty_cl heapAcyclic_empty
-      (envRefinesClosureSrc_empty 16 HeapState.empty) heval
-  have hv : v = .u64 789 := hr
-  subst hv
-  simp [runLoweredU64, he]
+  cases hlc : lowerClosureCode 16 (overApp3 7 8 9) with
+  | error _ => cases hlc
+  | ok lc =>
+    obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+      lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
+        ClosureSrcEnv.empty VarEnv.empty HeapState.empty (overApp3 7 8 9) lc (.u64 789)
+        hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+        (envRefinesClosureSrc_empty 16 HeapState.empty) heval
+    have hv : v = .u64 789 := hr
+    subst hv
+    simp [runLoweredU64, hlc, he]
 
-theorem apply16_and_applyM_sound_witness :
+theorem apply16_sound_and_applyM_unsupported_witness :
     runLoweredU64 coreSrcFnTable coreRtFnTable 32 (mkSumArgsCode 8 16 16) = .ok 136 ∧
-    runLoweredU64 coreSrcFnTable coreRtFnTable 32 (mkSumArgsCode 9 18 18) = .ok 171 := by
-  constructor
+    lowerClosureCode 32 (mkSumArgsCode 9 18 18) = .error (.unsupportedCall "lean_apply_m") ∧
+    runLoweredU64 coreSrcFnTable coreRtFnTable 32 sum18StagedCode = .ok 171 := by
+  refine ⟨?_, ?_, ?_⟩
   · have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty (mkSumArgsCode 8 16 16) =
         .ok (.u64 136) := rfl
     have hvars : (mkSumArgsCode 8 16 16).varsLt 32 := by
       simp [mkSumArgsCode, mkSumArgsCode.bindLits, ClosureCode.varsLt, ClosureExpr.varsLt,
             varsAllLt, List.range, List.range.loop]
-    obtain ⟨v, st', he, hr, _, _, _⟩ :=
-      lowerClosureCode_sound (fuel := 8) (bound := 32) coreFnTableRefines
-        ClosureSrcEnv.empty VarEnv.empty HeapState.empty (mkSumArgsCode 8 16 16) (.u64 136)
-        hvars heapIdsBounded_empty_cl heapAcyclic_empty
-        (envRefinesClosureSrc_empty 32 HeapState.empty) heval
-    have hv : v = .u64 136 := hr
-    subst hv
-    simp [runLoweredU64, he]
-  · have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty (mkSumArgsCode 9 18 18) =
+    cases hlc : lowerClosureCode 32 (mkSumArgsCode 8 16 16) with
+    | error _ => cases hlc
+    | ok lc =>
+      obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+        lowerClosureCode_sound (fuel := 8) (bound := 32) coreFnTableRefines
+          ClosureSrcEnv.empty VarEnv.empty HeapState.empty (mkSumArgsCode 8 16 16) lc (.u64 136)
+          hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+          (envRefinesClosureSrc_empty 32 HeapState.empty) heval
+      have hv : v = .u64 136 := hr
+      subst hv
+      simp [runLoweredU64, hlc, he]
+  · rfl
+  · have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty sum18StagedCode =
         .ok (.u64 171) := rfl
-    have hvars : (mkSumArgsCode 9 18 18).varsLt 32 := by
-      simp [mkSumArgsCode, mkSumArgsCode.bindLits, ClosureCode.varsLt, ClosureExpr.varsLt,
+    have hvars : sum18StagedCode.varsLt 32 := by
+      simp [sum18StagedCode, sum18StagedCode.bindLits, ClosureCode.varsLt, ClosureExpr.varsLt,
             varsAllLt, List.range, List.range.loop]
-    obtain ⟨v, st', he, hr, _, _, _⟩ :=
-      lowerClosureCode_sound (fuel := 8) (bound := 32) coreFnTableRefines
-        ClosureSrcEnv.empty VarEnv.empty HeapState.empty (mkSumArgsCode 9 18 18) (.u64 171)
-        hvars heapIdsBounded_empty_cl heapAcyclic_empty
-        (envRefinesClosureSrc_empty 32 HeapState.empty) heval
-    have hv : v = .u64 171 := hr
-    subst hv
-    simp [runLoweredU64, he]
+    cases hlc : lowerClosureCode 32 sum18StagedCode with
+    | error _ => cases hlc
+    | ok lc =>
+      obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+        lowerClosureCode_sound (fuel := 8) (bound := 32) coreFnTableRefines
+          ClosureSrcEnv.empty VarEnv.empty HeapState.empty sum18StagedCode lc (.u64 171)
+          hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+          (envRefinesClosureSrc_empty 32 HeapState.empty) heval
+      have hv : v = .u64 171 := hr
+      subst hv
+      simp [runLoweredU64, hlc, he]
 
 theorem selfShadowPap_sound_witness :
     runLoweredU64 coreSrcFnTable coreRtFnTable 16 selfShadowPapCode = .ok 17 := by
@@ -365,13 +400,38 @@ theorem selfShadowPap_sound_witness :
       .ok (.u64 17) := rfl
   have hvars : selfShadowPapCode.varsLt 16 := by
     simp [selfShadowPapCode, ClosureCode.varsLt, ClosureExpr.varsLt, varsAllLt]
-  obtain ⟨v, st', he, hr, _, _, _⟩ :=
-    lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
-      ClosureSrcEnv.empty VarEnv.empty HeapState.empty selfShadowPapCode (.u64 17)
-      hvars heapIdsBounded_empty_cl heapAcyclic_empty
-      (envRefinesClosureSrc_empty 16 HeapState.empty) heval
-  have hv : v = .u64 17 := hr
-  subst hv
-  simp [runLoweredU64, he]
+  cases hlc : lowerClosureCode 16 selfShadowPapCode with
+  | error _ => cases hlc
+  | ok lc =>
+    obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+      lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
+        ClosureSrcEnv.empty VarEnv.empty HeapState.empty selfShadowPapCode lc (.u64 17)
+        hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+        (envRefinesClosureSrc_empty 16 HeapState.empty) heval
+    have hv : v = .u64 17 := hr
+    subst hv
+    simp [runLoweredU64, hlc, he]
+
+theorem demoHeapCapture_sound_witness :
+    runLoweredU64 (demoSrcFnTable 8) (demoRtFnTable 8) 16 nestedCaptureReuseCode = .ok 25 ∧
+    runLoweredU64 (demoSrcFnTable 8) (demoRtFnTable 8) 16 witnessCaptureAndApplyCode = .ok 25 := by
+  constructor
+  · have heval : evalClosureCode 8 (demoSrcFnTable 8) ClosureSrcEnv.empty nestedCaptureReuseCode =
+        .ok (.u64 25) := rfl
+    have hvars : nestedCaptureReuseCode.varsLt 16 := by
+      simp [nestedCaptureReuseCode, ClosureCode.varsLt, ClosureExpr.varsLt, varsAllLt]
+    cases hlc : lowerClosureCode 16 nestedCaptureReuseCode with
+    | error _ => cases hlc
+    | ok lc =>
+      obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+        lowerClosureCode_sound (fuel := 8) (bound := 16) (demoFnTableRefines 8)
+          ClosureSrcEnv.empty VarEnv.empty HeapState.empty nestedCaptureReuseCode lc (.u64 25)
+          hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+          (envRefinesClosureSrc_empty 16 HeapState.empty) heval
+      have hv : v = .u64 25 := hr
+      subst hv
+      simp [runLoweredU64, hlc, he]
+  · obtain ⟨lc, st', hlc, _, he⟩ := demoClosureLowering_posWitness
+    simp [runLoweredU64, hlc, he]
 
 end LeanNative.Tests.H3ClosureTests
