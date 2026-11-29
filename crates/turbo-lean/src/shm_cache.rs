@@ -772,6 +772,25 @@ pub fn ensure_verified_private_staging_dir(subdir: Option<&str>) -> Option<PathB
     Some(sub_path)
 }
 
+/// Verified-private directory for the cross-invocation declaration-identity probe caches
+/// (`decl_identities/`): the shm staging namespace when the staging root is usable, else a
+/// `0o700` `decl_identities` directory under the persistent [`cache_root`] (created by us).
+/// Launchers that hand us a non-private `TURBO_LEAN_STAGING_DIR` (e.g. a world-readable
+/// benchmark scratch dir) would otherwise silently disable both identity caches and pay the
+/// stock-`lean` identity probe on every invocation. Fail-closed: `None` when neither root
+/// can be verified as `0o700` `euid`-owned.
+pub(crate) fn identity_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = ensure_verified_private_staging_dir(Some("decl_identities")) {
+        return Some(dir);
+    }
+    let fallback = cache_root().join("decl_identities");
+    #[cfg(unix)]
+    verify_or_create_private_dir_one(&fallback, true)?;
+    #[cfg(not(unix))]
+    fs::create_dir_all(&fallback).ok()?;
+    Some(fallback)
+}
+
 /// Read a private cache file at `file_path` fail-closed WITHOUT mutating permissions:
 /// verifies `file_path.parent()` (and its parent when under `staging_shm_dir()` or `<root>/staging`)
 /// is a non-symlink directory owned by `geteuid()` with `0o700` permissions, and opens `file_path`
@@ -3411,6 +3430,90 @@ mod tests {
         match prev_staging {
             Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
             None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run_res {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_dir_prefers_staging_and_falls_back_to_cache_root() -> anyhow::Result<()> {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "turbo_identity_cache_dir_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        let prev_staging = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let prev_home = std::env::var_os("TURBO_LEAN_HOME");
+        let prev_cache_dir = std::env::var_os("TURBO_LEAN_CACHE_DIR");
+        let run_res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+                let home = root.join("home");
+                fs::create_dir_all(&home)?;
+                std::env::set_var("TURBO_LEAN_HOME", &home);
+                std::env::remove_var("TURBO_LEAN_CACHE_DIR");
+
+                // 1. A usable (0700) staging root stays preferred: `decl_identities`
+                //    resolves inside the staging namespace, not the cache root.
+                let private_staging = root.join("staging_private");
+                std::env::set_var("TURBO_LEAN_STAGING_DIR", &private_staging);
+                let staged = super::identity_cache_dir().expect("private staging usable");
+                assert_eq!(staged, private_staging.join("decl_identities"));
+                assert_eq!(
+                    fs::symlink_metadata(&staged)?.mode() & 0o777,
+                    0o700,
+                    "staged decl_identities must be 0o700"
+                );
+                assert!(!home.join("decl_identities").try_exists()?);
+
+                // 2. A world-readable staging root must be refused by the staging
+                //    verification, and the identity caches must fall back to a
+                //    verified-private `decl_identities` dir under the cache root so
+                //    cross-invocation probe results survive (bench-style scratch dirs
+                //    are created 0o755 and would otherwise disable both caches).
+                let perm755_staging = root.join("staging_0755");
+                fs::create_dir_all(&perm755_staging)?;
+                fs::set_permissions(&perm755_staging, fs::Permissions::from_mode(0o755))?;
+                std::env::set_var("TURBO_LEAN_STAGING_DIR", &perm755_staging);
+                let fallback = super::identity_cache_dir().expect("cache-root fallback");
+                assert_eq!(fallback, home.join("decl_identities"));
+                assert_eq!(
+                    fs::symlink_metadata(&fallback)?.mode() & 0o777,
+                    0o700,
+                    "fallback decl_identities must be created 0o700"
+                );
+
+                // 3. The fallback directory must round-trip a 0o600 cache entry through
+                //    the same fail-closed reader the coarse identity cache uses.
+                super::atomic_write_shm(&fallback.join("coarse-x.json"), b"{\"v\":2}")?;
+                assert_eq!(
+                    super::read_verified_private_file_at(&fallback.join("coarse-x.json"))
+                        .as_deref(),
+                    Some(&b"{\"v\":2}"[..])
+                );
+                Ok(())
+            }));
+        match prev_staging {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("TURBO_LEAN_HOME", v),
+            None => std::env::remove_var("TURBO_LEAN_HOME"),
+        }
+        match prev_cache_dir {
+            Some(v) => std::env::set_var("TURBO_LEAN_CACHE_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_CACHE_DIR"),
         }
         let _ = fs::remove_dir_all(&root);
         match run_res {

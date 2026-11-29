@@ -398,7 +398,7 @@ fn identity_cache_path(
         max_line,
     ))
     .ok()?;
-    let root = crate::shm_cache::ensure_verified_private_staging_dir(Some("decl_identities"))?;
+    let root = crate::shm_cache::identity_cache_dir()?;
     Some(root.join(format!("{}.json", blake3::hash(&bytes).to_hex())))
 }
 
@@ -580,7 +580,7 @@ fn decl_identity_coarse_lookup(
             });
         }
     }
-    let root = crate::shm_cache::ensure_verified_private_staging_dir(Some("decl_identities"))?;
+    let root = crate::shm_cache::identity_cache_dir()?;
     let path = root.join(format!("coarse-{key}.json"));
     if let Some(att) = read_coarse_decl_identity_entry(&path, &key) {
         if let Ok(mut memo) = decl_identity_coarse_memo().lock() {

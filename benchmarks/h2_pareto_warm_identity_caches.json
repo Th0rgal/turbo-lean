@@ -1,0 +1,150 @@
+{
+ "note": "H2-PARETO: verified-private cache-root fallback for the declaration-identity probe caches (shm_cache::identity_cache_dir). Launchers that hand turbo-lean a non-0700 TURBO_LEAN_STAGING_DIR (e.g. the M1b benchmark's 0o755 scratch dirs) previously silently disabled both cross-invocation identity caches, so every warm invocation re-ran the ~770ms stock-lean identity probe. With the fallback the coarse+fine caches persist under <cache_root>/decl_identities (created 0700 by us, same fail-closed verification), eliminating the probe on warm cache-hit and warm edited trials. Paired runs on the same host and commit d6876d4e with scripts/bench_check_loop.py --strict-comparison.",
+ "schema_version": 1,
+ "kind": "paired_comparison_receipt",
+ "created_utc": "2026-11-29T11:07:15Z",
+ "method": {
+  "script": "scripts/bench_check_loop.py",
+  "strict_comparison": true,
+  "verdict": "pass",
+  "cells_regressed": 0,
+  "cells_improved": 10,
+  "pfr_probe": "blocked_as_expected"
+ },
+ "baseline": {
+  "turbo_lean_commit": "d6876d4e04494ac72085141944a7d4712c7c88ab",
+  "turbo_lean_binary_sha256": "fde19450d3b45e58d003416919a1d8754620322057a1c1521f4f32eb627bf175",
+  "hostname": "uruk",
+  "trials": 5,
+  "results_path": "/tmp/m1_main_d6876d4e.json"
+ },
+ "candidate": {
+  "turbo_lean_commit": "d6876d4e04494ac72085141944a7d4712c7c88ab",
+  "turbo_lean_binary_sha256": "d38e3deb7de1d50bc5a8e72cd7f11b10ff95486fa8d9b7372c4df33f6461fe35",
+  "hostname": "uruk",
+  "trials": 5,
+  "results_path": "/tmp/m1_warmfix_d6876d4e.json"
+ },
+ "cells": [
+  {
+   "cell": "batteries_list_lemmas_top/cold_no_daemon",
+   "baseline_ms": 3576.0,
+   "candidate_ms": 3457.2,
+   "delta_pct": -3.32,
+   "noise_band_ms": 740.2,
+   "verdict": "unchanged"
+  },
+  {
+   "cell": "batteries_list_lemmas_top/warm_cache_hit_daemon",
+   "baseline_ms": 896.9,
+   "candidate_ms": 133.7,
+   "delta_pct": -85.09,
+   "noise_band_ms": 182.3,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_list_lemmas_top/warm_edited_proof_daemon",
+   "baseline_ms": 1293.3,
+   "candidate_ms": 499.2,
+   "delta_pct": -61.4,
+   "noise_band_ms": 154.3,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_mid/cold_no_daemon",
+   "baseline_ms": 12676.1,
+   "candidate_ms": 12573.6,
+   "delta_pct": -0.81,
+   "noise_band_ms": 3097.7,
+   "verdict": "unchanged"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_mid/warm_cache_hit_daemon",
+   "baseline_ms": 1636.1,
+   "candidate_ms": 304.0,
+   "delta_pct": -81.42,
+   "noise_band_ms": 188.6,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_mid/warm_edited_proof_daemon",
+   "baseline_ms": 2355.5,
+   "candidate_ms": 1050.0,
+   "delta_pct": -55.42,
+   "noise_band_ms": 260.6,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_top/cold_no_daemon",
+   "baseline_ms": 10455.9,
+   "candidate_ms": 10496.6,
+   "delta_pct": 0.39,
+   "noise_band_ms": 2116.2,
+   "verdict": "unchanged"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_top/warm_cache_hit_daemon",
+   "baseline_ms": 1200.9,
+   "candidate_ms": 302.8,
+   "delta_pct": -74.79,
+   "noise_band_ms": 217.6,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_top/warm_edited_proof_daemon",
+   "baseline_ms": 1707.8,
+   "candidate_ms": 815.3,
+   "delta_pct": -52.26,
+   "noise_band_ms": 337.2,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_string_lemmas_top/cold_no_daemon",
+   "baseline_ms": 14029.0,
+   "candidate_ms": 13982.3,
+   "delta_pct": -0.33,
+   "noise_band_ms": 2830.8,
+   "verdict": "unchanged"
+  },
+  {
+   "cell": "batteries_string_lemmas_top/warm_cache_hit_daemon",
+   "baseline_ms": 960.9,
+   "candidate_ms": 207.7,
+   "delta_pct": -78.38,
+   "noise_band_ms": 121.1,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_string_lemmas_top/warm_edited_proof_daemon",
+   "baseline_ms": 1314.3,
+   "candidate_ms": 559.1,
+   "delta_pct": -57.46,
+   "noise_band_ms": 163.0,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_unionfind_top/cold_no_daemon",
+   "baseline_ms": 3810.4,
+   "candidate_ms": 3815.5,
+   "delta_pct": 0.13,
+   "noise_band_ms": 787.1,
+   "verdict": "unchanged"
+  },
+  {
+   "cell": "batteries_unionfind_top/warm_cache_hit_daemon",
+   "baseline_ms": 757.3,
+   "candidate_ms": 89.2,
+   "delta_pct": -88.22,
+   "noise_band_ms": 100.7,
+   "verdict": "improved"
+  },
+  {
+   "cell": "batteries_unionfind_top/warm_edited_proof_daemon",
+   "baseline_ms": 944.6,
+   "candidate_ms": 310.5,
+   "delta_pct": -67.13,
+   "noise_band_ms": 119.5,
+   "verdict": "improved"
+  }
+ ]
+}
