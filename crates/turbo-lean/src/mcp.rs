@@ -1123,7 +1123,15 @@ impl StepVerdict {
     }
 }
 
-/// Token-Compacting Surgical Formatter (`compact_for_llm`).
+/// Byte cap for the one-line `err` summary of a failed step.
+const COMPACT_ERR_SUMMARY_BYTES: usize = 240;
+/// Byte cap for the preserved tactic state (`goals`) of a failed step: large enough for the
+/// hypotheses and `⊢` targets an agent needs to repair the proof, still far below a full log.
+const COMPACT_GOALS_BYTES: usize = 3584;
+
+/// Token-Compacting Surgical Formatter (`compact_for_llm`). Every cut is UTF-8 safe; on failure
+/// the tactic state survives as `goals` (≤ [`COMPACT_GOALS_BYTES`]) with deterministic Lean 4
+/// `hints`, while successful steps keep only their compact metadata.
 pub fn compact_for_llm(verbose: &serde_json::Value) -> serde_json::Value {
     let status = verbose
         .get("status")
@@ -1140,7 +1148,6 @@ pub fn compact_for_llm(verbose: &serde_json::Value) -> serde_json::Value {
         .and_then(|v| v.as_f64())
         .map(|ms| (ms * 10.0).round() / 10.0)
         .unwrap_or(1.0);
-    let verbose_bytes = serde_json::to_vec(verbose).map(|v| v.len()).unwrap_or(1680);
 
     let raw_violations = verbose
         .get("violations")
@@ -1216,7 +1223,6 @@ pub fn compact_for_llm(verbose: &serde_json::Value) -> serde_json::Value {
             "zygote"
         };
         let fast_tactic = extract_fast_tactic_from_verbose(verbose);
-        let tok_saved = (verbose_bytes.max(1680).saturating_sub(96) / 4).max(400);
         let mut obj = serde_json::Map::new();
         obj.insert("ok".to_string(), serde_json::json!(true));
         obj.insert("decl".to_string(), serde_json::json!(decl));
@@ -1225,7 +1231,6 @@ pub fn compact_for_llm(verbose: &serde_json::Value) -> serde_json::Value {
         if let Some(ft) = fast_tactic {
             obj.insert("fast_tactic".to_string(), serde_json::json!(ft));
         }
-        obj.insert("tok_saved".to_string(), serde_json::json!(tok_saved));
         return serde_json::Value::Object(obj);
     }
 
@@ -1237,15 +1242,18 @@ pub fn compact_for_llm(verbose: &serde_json::Value) -> serde_json::Value {
         .unwrap_or("verification error");
     let loc = extract_first_line_col(raw_err).unwrap_or_else(|| "1:1".to_string());
     let diags = crate::check::extract_mismatch_diagnostics(raw_err);
-    let mut truncated_err = raw_err
+    let summary = raw_err
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.contains("[turbo-lean mismatch_diagnostics]"))
         .take(3)
         .collect::<Vec<_>>()
         .join(" | ");
-    if truncated_err.len() > 240 {
-        truncated_err.truncate(240);
-    }
+    let truncated_err = crate::check::truncate_at_char_boundary(&summary, COMPACT_ERR_SUMMARY_BYTES);
+    let proof_src = verbose
+        .get("body_src")
+        .or_else(|| verbose.get("proof_src"))
+        .and_then(|v| v.as_str());
+    let hints = crate::check::lean4_error_hints(raw_err, proof_src);
 
     let mut obj = serde_json::Map::new();
     obj.insert("ok".to_string(), serde_json::json!(false));
@@ -1266,6 +1274,16 @@ pub fn compact_for_llm(verbose: &serde_json::Value) -> serde_json::Value {
         obj.insert("distilled_simp_hint".to_string(), serde_json::json!(hint));
     }
     obj.insert("err".to_string(), serde_json::json!(truncated_err));
+    if let Some(goals) = crate::check::extract_goal_state(raw_err) {
+        let kept = crate::check::truncate_at_char_boundary(&goals, COMPACT_GOALS_BYTES);
+        obj.insert("goals".to_string(), serde_json::json!(kept));
+        if kept.len() < goals.len() {
+            obj.insert("goals_truncated".to_string(), serde_json::json!(true));
+        }
+    }
+    if !hints.is_empty() {
+        obj.insert("hints".to_string(), serde_json::Value::Array(hints));
+    }
     obj.insert("ms".to_string(), serde_json::json!(elapsed_ms));
     serde_json::Value::Object(obj)
 }
@@ -1477,6 +1495,30 @@ fn invoke_mcp_fast_check_isolated(
     if let Some(ref pd) = resolved_proj {
         cmd.arg("--project-dir").arg(pd).current_dir(pd);
     }
+    strip_config_derived_child_env(&mut cmd);
+    crate::zygote::configure_mcp_child_policy(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let mut line = serde_json::to_vec(&req).ok()?;
+    line.push(b'\n');
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&line);
+    }
+    let out = child.wait_with_output().ok()?;
+    let rpc: serde_json::Value = serde_json::from_slice(out.stdout.trim_ascii()).ok()?;
+    let text = rpc.pointer("/result/content/0/text")?.as_str()?;
+    serde_json::from_str(text).ok()
+}
+
+fn agent_step_error(decl: Option<&str>, error: String) -> serde_json::Value {
+    serde_json::json!({
+        "status": "error", "ok": false, "verified": false, "decl": decl.unwrap_or("file"),
+        "error": error,
+    })
+}
+
+/// Drop `*_FROM_CONFIG` exclude / kernel-engine settings inherited from this process's own
+/// project config so an isolated child re-resolves them for its target project.
+fn strip_config_derived_child_env(cmd: &mut Command) {
     for (val_k, cfg_k) in [
         (
             crate::splitter::EXCLUDE_ENV,
@@ -1491,17 +1533,102 @@ fn invoke_mcp_fast_check_isolated(
             cmd.env_remove(val_k).env_remove(cfg_k);
         }
     }
-    crate::zygote::configure_mcp_child_policy(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let mut line = serde_json::to_vec(&req).ok()?;
-    line.push(b'\n');
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&line);
+}
+
+/// In-process `agent-step`: the same Stage-1 stateless counterexample probe, then the full
+/// evaluator, that `turbo-lean agent-step` runs, without spawning the CLI or printing to stdout.
+/// `low_memory = use_tpu = false` (as in the CLI dispatch) keeps the evaluator from mutating the
+/// process environment, which daemon request threads share.
+fn agent_step_in_process(
+    file: &Path,
+    decl: Option<&str>,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> serde_json::Value {
+    let run = || -> Result<serde_json::Value> {
+        if let Some(cex) =
+            crate::gpu_fastcheck::try_stateless_agent_step_cex(file, decl, project_dir, false)?
+        {
+            return Ok(cex);
+        }
+        let mut store = crate::db::TurboStore::open(cache_dir)?;
+        crate::gpu_fastcheck::evaluate_agent_step_value(
+            &mut store,
+            file,
+            decl,
+            project_dir,
+            false,
+            false,
+        )
+    };
+    run().unwrap_or_else(|e| agent_step_error(decl, format!("{e:#}")))
+}
+
+/// Isolated `turbo-lean agent-step` child, used only when a per-request caller policy is in
+/// force: the child re-resolves the target project's `turbo-lean.toml` under that policy.
+fn agent_step_subprocess(
+    file: &Path,
+    decl: Option<&str>,
+    project_dir: Option<&Path>,
+    cache_dir: Option<&Path>,
+) -> serde_json::Value {
+    let cli_bin = resolve_cli_bin();
+    if !cli_bin.exists() {
+        return agent_step_error(
+            decl,
+            format!("Failed to invoke agent-step on {}", file.display()),
+        );
     }
-    let out = child.wait_with_output().ok()?;
-    let rpc: serde_json::Value = serde_json::from_slice(out.stdout.trim_ascii()).ok()?;
-    let text = rpc.pointer("/result/content/0/text")?.as_str()?;
-    serde_json::from_str(text).ok()
+    if !crate::zygote::daemon_disabled()
+        && crate::db::TurboStore::open(cache_dir)
+            .ok()
+            .and_then(|store| {
+                crate::zygote::ensure_local_zygote_daemon(&store, &std::collections::HashMap::new())
+            })
+            .is_none()
+    {
+        return agent_step_error(
+            decl,
+            "Shared daemon startup failed; set TURBO_LEAN_NO_DAEMON=1 for in-process execution"
+                .to_string(),
+        );
+    }
+    let mut cmd = Command::new(&cli_bin);
+    cmd.env_remove("TURBO_LEAN_DAEMON").arg("--json");
+    if let Some(cd) = cache_dir {
+        cmd.arg("--cache-dir").arg(cd);
+    }
+    cmd.arg("agent-step").arg(file);
+    if let Some(d) = decl {
+        cmd.arg("--decl").arg(d);
+    }
+    if let Some(pd) = project_dir {
+        cmd.arg("--project-dir").arg(pd);
+    }
+    strip_config_derived_child_env(&mut cmd);
+    crate::zygote::configure_mcp_child_policy(&mut cmd);
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => return agent_step_error(decl, format!("Failed to invoke agent-step: {e}")),
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return agent_step_error(
+            decl,
+            format!("{}\n{}", stdout.trim(), stderr.trim()).trim().to_string(),
+        );
+    };
+    if !out.status.success() {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::json!(false));
+            obj.insert("verified".to_string(), serde_json::json!(false));
+            if obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                obj.insert("status".to_string(), serde_json::json!("error"));
+            }
+        }
+    }
+    val
 }
 
 fn invoke_agent_step_json(
@@ -1511,101 +1638,17 @@ fn invoke_agent_step_json(
     cache_dir: Option<&Path>,
 ) -> serde_json::Value {
     if file.as_os_str().is_empty() || !file.exists() {
-        return serde_json::json!({
-            "status": "error", "ok": false, "verified": false, "decl": decl.unwrap_or("file"),
-            "error": format!("Target file does not exist: `{}`", file.display()),
-        });
+        return agent_step_error(
+            decl,
+            format!("Target file does not exist: `{}`", file.display()),
+        );
     }
-    let decl_clean = decl.filter(|s| !s.is_empty());
-    if file.is_file() && crate::zygote::daemon_disabled() {
-        if let Ok(mut store) = crate::db::TurboStore::open(cache_dir) {
-            match crate::gpu_fastcheck::evaluate_agent_step_value(
-                &mut store,
-                file,
-                decl_clean,
-                project_dir,
-                false,
-                true,
-            ) {
-                Ok(val) => return val,
-                Err(e) => {
-                    return serde_json::json!({
-                        "status": "error",
-                        "ok": false,
-                        "verified": false,
-                        "decl": decl.unwrap_or("file"),
-                        "error": format!("{:#}", e),
-                    });
-                }
-            }
-        }
+    let decl = decl.filter(|s| !s.is_empty());
+    if file.is_file() && !crate::zygote::has_inbound_mcp_policy() {
+        agent_step_in_process(file, decl, project_dir, cache_dir)
+    } else {
+        agent_step_subprocess(file, decl, project_dir, cache_dir)
     }
-    let cli_bin = resolve_cli_bin();
-    if cli_bin.exists() {
-        if !crate::zygote::daemon_disabled() {
-            let shared = crate::db::TurboStore::open(cache_dir).ok().and_then(|store| {
-                crate::zygote::ensure_local_zygote_daemon(&store, &std::collections::HashMap::new())
-            });
-            if shared.is_none() {
-                return serde_json::json!({
-                    "status": "error", "ok": false, "verified": false,
-                    "error": "Shared daemon startup failed; set TURBO_LEAN_NO_DAEMON=1 for in-process execution"
-                });
-            }
-        }
-        let mut cmd = Command::new(&cli_bin);
-        cmd.env_remove("TURBO_LEAN_DAEMON");
-        cmd.arg("--json");
-        if let Some(cd) = cache_dir {
-            cmd.arg("--cache-dir").arg(cd);
-        }
-        cmd.arg("agent-step").arg(file);
-        if let Some(d) = decl_clean {
-            cmd.arg("--decl").arg(d);
-        }
-        if let Some(pd) = project_dir {
-            cmd.arg("--project-dir").arg(pd);
-        }
-        for (val_k, cfg_k) in [
-            (
-                crate::splitter::EXCLUDE_ENV,
-                crate::splitter::EXCLUDE_FROM_CONFIG_ENV,
-            ),
-            (
-                crate::kernel::KERNEL_ENGINE_ENV,
-                crate::kernel::KERNEL_ENGINE_FROM_CONFIG_ENV,
-            ),
-        ] {
-            if std::env::var(cfg_k).as_deref() == Ok("1") {
-                cmd.env_remove(val_k).env_remove(cfg_k);
-            }
-        }
-        crate::zygote::configure_mcp_child_policy(&mut cmd);
-        if let Ok(out) = cmd.output() {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
-                if !out.status.success() {
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("ok".to_string(), serde_json::json!(false));
-                        obj.insert("verified".to_string(), serde_json::json!(false));
-                        if obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
-                            obj.insert("status".to_string(), serde_json::json!("error"));
-                        }
-                    }
-                }
-                return val;
-            }
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            return serde_json::json!({
-                "status": "error", "ok": false, "verified": false, "decl": decl.unwrap_or("file"),
-                "error": format!("{}\n{}", stdout.trim(), stderr.trim()).trim().to_string(),
-            });
-        }
-    }
-    serde_json::json!({
-        "status": "error", "ok": false, "verified": false, "decl": decl.unwrap_or("file"),
-        "error": format!("Failed to invoke agent-step on {}", file.display()),
-    })
 }
 
 /// Execute `turbo_agent_step` MCP tool and record telemetry in `/dev/shm`.
@@ -2551,7 +2594,10 @@ mod tests {
             compact_verified["fast_tactic"],
             "by simp only [Nat.add_comm]"
         );
-        assert!(compact_verified["tok_saved"].as_u64().unwrap_or(0) >= 400);
+        assert!(
+            compact_verified.get("tok_saved").is_none(),
+            "token savings are session counters in the analytics ledger, not per-step fields"
+        );
 
         let verbose_cex = serde_json::json!({
             "status": "counterexample_rejected", "decl": "buggy_sub_underflow", "violations": 1,
@@ -3335,5 +3381,105 @@ mod tests {
             assert_eq!(compact["ok"], false);
             assert_eq!(compact["kind"], "error");
         }
+    }
+
+    #[test]
+    fn test_compact_error_cuts_on_char_boundary_and_keeps_goal_state() {
+        // A multibyte `⊢` (3 bytes) straddles byte 240 of the one-line summary.
+        let lead = format!("P/A.lean:3:2: error: {}", "x".repeat(218));
+        assert_eq!(lead.len(), 239);
+        let goal = "n : ℕ\nh : ∀ m, m ≤ n → ⟨m, h⟩ = ⟨m, h⟩\n⊢ ∃ k, n = k + 0";
+        let raw = format!("{lead}⊢ unsolved goals\n{goal}\n\ncase succ\nn : ℕ\n⊢ n + 1 = n + 1");
+        assert!(!raw.is_char_boundary(240));
+        let compact = compact_for_llm(&serde_json::json!({
+            "status": "error", "ok": false, "verified": false, "decl": "t", "error": raw,
+        }));
+        assert_eq!(compact["ok"], false);
+        assert_eq!(compact["kind"], "error");
+        let err = compact["err"].as_str().unwrap();
+        assert!(err.len() <= COMPACT_ERR_SUMMARY_BYTES);
+        assert_eq!(err, lead);
+        let goals = compact["goals"].as_str().unwrap();
+        assert!(goals.contains("h : ∀ m, m ≤ n → ⟨m, h⟩ = ⟨m, h⟩"), "{goals}");
+        assert!(goals.contains("⊢ ∃ k, n = k + 0"), "{goals}");
+        assert!(goals.contains("case succ") && goals.ends_with("⊢ n + 1 = n + 1"), "{goals}");
+        assert!(compact.get("goals_truncated").is_none());
+
+        // An oversized multibyte goal is capped on a char boundary and flagged.
+        let huge = format!("error: unsolved goals\n⊢ {}", "∀ ".repeat(4000));
+        let compact = compact_for_llm(&serde_json::json!({"ok": false, "error": huge}));
+        let goals = compact["goals"].as_str().unwrap();
+        assert!(goals.len() <= COMPACT_GOALS_BYTES && goals.len() > COMPACT_GOALS_BYTES - 4);
+        assert_eq!(compact["goals_truncated"], true);
+
+        // Mismatch diagnostics keep coexisting with the goal state; success stays metadata-only.
+        let mismatch = "P/A.lean:1:0: error: type mismatch\n  h\nhas type\n  x = 1 : Prop\nbut is expected to have type\n  x = 2 : Prop";
+        let compact = compact_for_llm(&serde_json::json!({"ok": false, "error": mismatch}));
+        assert_eq!(compact["mismatch_diagnostics"]["numeric_delta"], 1, "{compact}");
+        let ok = compact_for_llm(&serde_json::json!({"status": "theorem_verified", "verified": true, "decl": "t"}));
+        assert!(ok.get("goals").is_none() && ok.get("hints").is_none() && ok.get("err").is_none());
+    }
+
+    #[test]
+    fn test_compact_error_emits_lean4_hints_per_category() {
+        let hint_ids = |err: &str, body: Option<&str>| -> Vec<String> {
+            let mut verbose = serde_json::json!({"ok": false, "decl": "t", "error": err});
+            if let Some(b) = body {
+                verbose["body_src"] = serde_json::json!(b);
+            }
+            compact_for_llm(&verbose)["hints"]
+                .as_array()
+                .map(|a| a.iter().map(|h| h["id"].as_str().unwrap().to_string()).collect())
+                .unwrap_or_default()
+        };
+        let cases: [(&str, Option<&str>, &str); 9] = [
+            ("A.lean:2:0: error: unknown identifier 'begin'", Some("begin\n  simp\nend"), "lean3_begin_end"),
+            ("A.lean:4:0: error: unexpected identifier; expected command", Some("by\n  simp\nQed"), "rocq_qed"),
+            ("A.lean:2:2: error: unknown tactic", Some("by intros x y; simp"), "lean3_intros"),
+            ("A.lean:2:2: error: split failed: consider using `set_option trace.split.failure true`\n⊢ p ∧ q", Some("by split"), "split_vs_constructor"),
+            ("A.lean:2:2: error: tactic 'rewrite' failed, motive is not type correct\n⊢ ∀ x, f x = g x", Some("by rw [h]"), "rw_under_binder"),
+            ("A.lean:2:2: error: omega could not prove the goal:\na possible counterexample\n⊢ ↑n + 1 ≤ ↑m", Some("by omega"), "omega_casts"),
+            ("A.lean:2:2: error: ring failed, ring_nf subsidiary goal\n⊢ a * b ≤ c", Some("by ring"), "ring_vs_ring_nf"),
+            ("A.lean:2:2: error: tactic 'decide' failed for proposition\n  2 ^ 64 > 0\nsince its 'Decidable' instance reduced to\n  Nat.decLt ...\nfailed to reduce to true", Some("by decide"), "decide_vs_norm_num"),
+            ("A.lean:2:2: error: failed to synthesize\n  Decidable (p x)", Some("if p x then 1 else 0"), "missing_classical"),
+        ];
+        for (err, body, want) in cases {
+            let ids = hint_ids(err, body);
+            assert!(ids.iter().any(|id| id == want), "{want} not in {ids:?} for {err}");
+            let mut dedup = ids.clone();
+            dedup.dedup();
+            assert_eq!(dedup, ids);
+        }
+        // `simp_rw` already in use, identifiers merely containing `begin`/`intros`, and
+        // plain errors stay hint-free: hints are deterministic, not noise.
+        assert!(hint_ids("A.lean:2:2: error: motive is not type correct\n⊢ ∀ x, f x = 0", Some("by simp_rw [h]")).is_empty());
+        assert!(hint_ids("A.lean:2:2: error: unknown constant", Some("by exact beginning_intros_lemma")).is_empty());
+        assert!(hint_ids("A.lean:2:2: error: unknown constant 'foo'", None).is_empty());
+    }
+
+    #[test]
+    fn test_agent_step_runs_in_process_without_cli_or_env_mutation() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _env_scope = ScopedTelemetryTestEnv::new("inproc");
+        crate::zygote::clear_inbound_policy();
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_mcp_inproc_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Missing.lean");
+        let watched = ["TURBO_LEAN_FASTCHECK_BACKEND", "TURBO_LEAN_MAX_MEMORY_MB"];
+        let before: Vec<_> = watched.iter().map(std::env::var_os).collect();
+        let missing = execute_mcp_agent_step(&file, Some("t"), true, true, Some(&dir), Some(&dir.join(".cache")));
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["kind"], "error");
+        fs::write(&file, "theorem t : 1 = 1 := rfl\n").unwrap();
+        let _ = execute_mcp_agent_step(&file, Some("t"), true, true, Some(&dir), Some(&dir.join(".cache")));
+        let after: Vec<_> = watched.iter().map(std::env::var_os).collect();
+        assert_eq!(before, after, "in-process agent step must not leak process env");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

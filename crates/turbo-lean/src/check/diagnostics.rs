@@ -159,3 +159,128 @@ pub(super) fn format_mismatch_diagnostics_summary(diags: &[serde_json::Value]) -
         })
         .unwrap_or(token_saver_line)
 }
+
+/// One deterministic Lean 4 error hint: a stable `id`, a predicate over the (error, proof source)
+/// pair, and the fix to suggest. Order is the emission order.
+type HintRule = (&'static str, fn(&str, &str) -> bool, &'static str);
+
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(i, _)| {
+        let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '\'';
+        !text[..i].chars().next_back().is_some_and(ident)
+            && !text[i + word.len()..].chars().next().is_some_and(ident)
+    })
+}
+
+fn under_binder(err: &str) -> bool {
+    ["∀", "∃", "fun ", "λ", "Finset.sum", "∑", "∏"]
+        .iter()
+        .any(|b| err.contains(b))
+}
+
+const LEAN4_HINT_RULES: &[HintRule] = &[
+    (
+        "lean3_begin_end",
+        |e, s| has_word(s, "begin") || e.contains("unknown identifier 'begin'"),
+        "Lean 3 `begin ... end` blocks do not exist in Lean 4: write `:= by` followed by indented tactics.",
+    ),
+    (
+        "rocq_qed",
+        |e, s| has_word(s, "Qed") || has_word(e, "Qed"),
+        "`Qed`/`Proof.` are Rocq syntax: Lean 4 proofs end with the last tactic of the `by` block.",
+    ),
+    (
+        "lean3_intros",
+        |e, s| has_word(s, "intros") || has_word(e, "intros"),
+        "Prefer Lean 4 `intro x y` (named) or `intro _ _`; `intros` leaves inaccessible names.",
+    ),
+    (
+        "split_vs_constructor",
+        |e, s| e.contains("split failed") || (has_word(s, "split") && e.contains("∧")),
+        "Lean 4 `split` splits `if`/`match`; use `constructor` (or `refine ⟨?_, ?_⟩`) for `∧`/`↔`.",
+    ),
+    (
+        "rw_under_binder",
+        |e, s| {
+            (e.contains("motive is not type correct")
+                || (e.contains("did not find instance of the pattern") && under_binder(e)))
+                && !has_word(s, "simp_rw")
+        },
+        "`rw` cannot rewrite under binders (`∀`, `∃`, `fun`, `∑`): use `simp_rw [h]` or `simp only [h]`.",
+    ),
+    (
+        "omega_casts",
+        |e, _| {
+            e.contains("omega could not prove the goal")
+                && (e.contains('↑') || e.contains("Nat.cast") || e.contains("Int.ofNat") || e.contains(": ℤ") || e.contains(": ℝ"))
+        },
+        "`omega` sees casts as atoms: normalize first with `zify`/`push_cast` (or `Nat.cast_*` lemmas), or `exact_mod_cast`.",
+    ),
+    (
+        "ring_vs_ring_nf",
+        |e, _| e.contains("ring failed") || e.contains("Try this: ring_nf"),
+        "`ring` closes only commutative-ring identities: use `ring_nf` to normalize, then `linarith`/`simp`/`omega` for the rest.",
+    ),
+    (
+        "decide_vs_norm_num",
+        |e, s| {
+            (e.contains("failed to reduce to true") || e.contains("failed to reduce to false")
+                || e.contains("maximum recursion depth"))
+                && (has_word(s, "decide") || e.contains("decide"))
+        },
+        "`decide` needs a cheaply reducible `Decidable` instance: use `norm_num`/`simp` for numerals or large bounds.",
+    ),
+    (
+        "missing_classical",
+        |e, _| e.contains("failed to synthesize") && e.contains("Decidable"),
+        "Missing `Decidable` instance: add `classical` at the start of the proof or `open scoped Classical` above it.",
+    ),
+];
+
+/// Deterministic Lean 4 fix hints for an elaboration error, optionally refined by the proof
+/// source. Each hint is `{"id", "hint"}` with a stable `id`; no hint is emitted twice.
+pub fn lean4_error_hints(err: &str, proof_src: Option<&str>) -> Vec<serde_json::Value> {
+    let src = proof_src.unwrap_or("");
+    LEAN4_HINT_RULES
+        .iter()
+        .filter(|(_, matches, _)| matches(err, src))
+        .map(|(id, _, hint)| serde_json::json!({ "id": id, "hint": hint }))
+        .collect()
+}
+
+/// Longest prefix of `s` that fits in `max_bytes` and ends on a UTF-8 char boundary.
+pub fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn is_diag_header(line: &str) -> bool {
+    line.contains(": error") || line.contains(": warning") || line.starts_with("error:")
+}
+
+/// The tactic state (`⊢` goals with their hypotheses, all cases) reported in a Lean error, if
+/// any: from just after the diagnostic header (or `unsolved goals`) preceding the first `⊢` up to
+/// the next diagnostic header or turbo-lean marker.
+pub fn extract_goal_state(err: &str) -> Option<String> {
+    let lines: Vec<&str> = err.lines().collect();
+    let turnstile = lines
+        .iter()
+        .position(|l| l.contains('⊢') && !is_diag_header(l))?;
+    let start = lines[..turnstile]
+        .iter()
+        .rposition(|l| l.contains("unsolved goals") || is_diag_header(l))
+        .map_or(0, |i| i + 1);
+    let end = lines[turnstile..]
+        .iter()
+        .position(|l| is_diag_header(l) || l.contains("[turbo-lean "))
+        .map_or(lines.len(), |i| turnstile + i);
+    let goal = lines[start..end].join("\n");
+    let goal = goal.trim_matches('\n');
+    (!goal.trim().is_empty()).then(|| goal.to_string())
+}

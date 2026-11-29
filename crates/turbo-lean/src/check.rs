@@ -31,7 +31,9 @@ use crate::lake_build::{
 use crate::pr_verify::{try_fast_split_single_file, try_fast_split_single_file_from_path};
 use crate::splitter::{self, split_lean_source};
 
-pub use diagnostics::extract_mismatch_diagnostics;
+pub use diagnostics::{
+    extract_goal_state, extract_mismatch_diagnostics, lean4_error_hints, truncate_at_char_boundary,
+};
 pub(crate) use identity::{
     confirm_decl_identity, confirm_decl_identity_with_budget,
     confirm_file_decl_identities_with_budget, confirm_file_decl_identities_with_extra_dirs,
