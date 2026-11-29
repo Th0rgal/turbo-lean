@@ -206,7 +206,9 @@ theorem bucketThen_refines (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat) 
     ∃ env' : VarEnv, (∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → env' x = env x) ∧
       env' bkt = some (es[(mkIdx es.length hpos h).1.toNat]'(mkIdx es.length hpos h).2) ∧
       evalCodeRt (withArrays arch rt) fuel env st (bucketThen idxExpr k) funcs =
-        evalCodeRt (withArrays arch rt) fuel env' st k funcs := by
+        evalCodeRt (withArrays arch rt) fuel env' st k funcs ∧
+      env' sz = some (.u64 (tagSmallWord es.length)) ∧
+      env' idxB = some (.u64 (tagSmallWord (mkIdx es.length hpos h).1.toNat)) := by
   let env₁ := env.bind sz (.u64 (tagSmallWord es.length))
   have hsz : evalExprRt (withArrays arch rt) env st (lowerArrCall .getSize [bkts]) funcs =
       .ok (.u64 (tagSmallWord es.length), st) := by
@@ -223,13 +225,15 @@ theorem bucketThen_refines (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat) 
           simp [evalVarList, env₂, env₁, bkts, sz, idx, idxB, hb0]),
       rt_fgetBorrowed arch hrd (idxOf_box arch (by omega)) hi]
     simp [List.getElem?_eq_getElem hi]
-  refine ⟨(env₂.bind idxB (.u64 (tagSmallWord w.toNat))).bind bkt (es[w.toNat]), ?_, ?_, ?_⟩
+  refine ⟨(env₂.bind idxB (.u64 (tagSmallWord w.toNat))).bind bkt (es[w.toNat]), ?_, ?_, ?_, ?_, ?_⟩
   · intro x h1 h2 h3 h4
     simp [env₂, env₁, VarEnv.bind, h1, h2, h3, h4]
   · simp [hwn]
   · rw [bucketThen, evalCodeRt_letBind_ok hsz, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hw),
       evalCodeRt_letBind_ok (evalExprRt_scalar_ok (eval_boxIdxExpr (env := env₂) (VarEnv.bind_self _ _ _))),
       evalCodeRt_letBind_ok hget]
+  · rfl
+  · simp [env₂, VarEnv.bind, bkt, idxB, hwn]
 
 theorem evalExprRt_localCall {rt : RuntimeTable} {env : VarEnv} {st : HeapState} {funcs : FuncTable}
     {f : String} {args : List VarId} {ty : LNIRType} :
@@ -264,7 +268,7 @@ theorem lookup_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D 
   have hpos' : 0 < es.length := hlen ▸ hpos
   have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
   rw [lookupWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk, hrun⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
+  obtain ⟨env', hfr, hbk, hrun, -, -⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
     (env := env.bind hsh (.u64 k)) (h := k)
     (.letBind res ty (.call fn [bkt, key] ty) (.ret res)) hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
     (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hb) (VarEnv.bind_self _ _ _)

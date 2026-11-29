@@ -1,4 +1,5 @@
 import LeanNative.Proofs.H3.HashMapLookup
+import LeanNative.Proofs.H3.HashMapInsert
 
 /-!
 # H3.2-A2 HashMap tests (slices 1-2: bucket selection, `contains` / `get?`)
@@ -92,5 +93,69 @@ private def isBool (b : Bool) : Except UBError (Val × HeapState) → Bool
 #guard match look getCode 21 with
   | .ok (v, _) => v == nilV
   | _ => false
+
+/-! ## Slice 3: `insert` (key absent, no resize) on the same heap
+
+The map has size `n`, buckets as above; `insertCode` is given `bkts` (owned, unique), the boxed
+size `szv`, `key` and `val = 99`. -/
+
+private def ins (code : LNIRCode) (k : UInt64) (n : Nat) : Except UBError (Val × HeapState) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    ((((VarEnv.empty.bind bkts (.objPtr hm.1)).bind szv (.u64 (tagSmallWord n))).bind key
+      (.u64 k)).bind val (.u64 99)) hm.2 code (T 8 4)
+
+/-- The `Raw` cell: size field, bucket slot `j` of the (same) array, and the old counts. -/
+private def insOk (sizeOut : Nat) (j : Nat) (oldHead : Val) :
+    Except UBError (Val × HeapState) → Bool
+  | .ok (.objPtr p, st) =>
+    match st.liveHeapObj p with
+    | .ok o =>
+      o.tag == 0 && o.objFields.head? == some (.u64 (tagSmallWord sizeOut)) &&
+      o.objFields[1]? == some (.objPtr hm.1) &&
+      (match st.readArr hm.1 with
+        | .ok (es, _) => es.length == 8 &&
+          (match es[j]? with
+            | some (.objPtr q) => (st.liveHeapObj q).toOption.isSome && oldHead != .objPtr q
+            | _ => false)
+        | .error _ => false) &&
+      st.getObjRefCount hm.1 == 1 && st.getObjRefCount c₁.1 == 1 && st.getObjRefCount c₂.1 == 1
+    | .error _ => false
+  | _ => false
+
+/-- The new head cell of bucket `j` is `cons k 99 oldHead` with count `1`. -/
+private def headIs (k : UInt64) (j : Nat) (oldHead : Val) :
+    Except UBError (Val × HeapState) → Bool
+  | .ok (_, st) =>
+    match st.readArr hm.1 with
+    | .ok (es, _) =>
+      match es[j]? with
+      | some (.objPtr q) => (st.liveHeapObj q).toOption.map (fun c => (c.tag, c.objFields)) ==
+          some (1, [.u64 k, .u64 99, oldHead]) && st.getObjRefCount q == 1
+      | _ => false
+    | .error _ => false
+  | _ => false
+
+private def failsClosed : Except UBError (Val × HeapState) → Bool
+  | .error (.typeError "reached unreachable code") => true
+  | _ => false
+
+-- `21` collides into bucket `5` (cons onto the 2-chain), `3` lands in empty bucket `3`;
+-- size `2 ↦ 3`, the array is updated in place, no pre-existing count moves.
+#guard insOk 3 5 (.objPtr c₁.1) (ins (insertCode .x86_64) 21 2)
+#guard headIs 21 5 (.objPtr c₁.1) (ins (insertCode .x86_64) 21 2)
+#guard insOk 3 3 nilV (ins (insertCode .x86_64) 3 2)
+#guard headIs 3 3 nilV (ins (insertCode .x86_64) 3 2)
+-- Fail closed (not yet lowered): key present (`replace`), resize (`(6+1)*4/3 > 8`), size cap.
+#guard failsClosed (ins (insertCode .x86_64) 13 2)
+#guard failsClosed (ins (insertCode .x86_64) 3 6)
+#guard failsClosed (ins (insertCode .x86_64) 3 (sizeCap .x86_64))
+-- Below the threshold: `(5+1)*4/3 = 8 ≤ 8` still inserts in place.
+#guard insOk 6 3 nilV (ins (insertCode .x86_64) 3 5)
+-- Mutant `insert` without the size increment: same buckets, wrong size field (killed).
+#guard insOk 2 3 nilV (ins (mutantInsertNoBump .x86_64) 3 2)
+#guard !insOk 3 3 nilV (ins (mutantInsertNoBump .x86_64) 3 2)
+
+/-- `sizeCap` on LP64 is `2^61` (the `s * 4` overflow guard binds before `LEAN_MAX_SMALL_NAT`). -/
+example : sizeCap .x86_64 = 2 ^ 61 := by decide
 
 end LeanNative.Tests.H3HashMapTests

@@ -141,4 +141,61 @@ def lookupWith (ie : ScalarExpr) (fn : String) (retTy : LNIRType) : LNIRCode :=
 def containsCode : LNIRCode := lookupWith idxExpr acContainsName .i1
 def getCode : LNIRCode := lookupWith idxExpr acGetName .taggedPtr
 
+/-! ## `Raw₀.insert` on `UInt64` keys (slice 3: key absent, no resize)
+
+Inputs: `bkts` (the owned `buckets` array), `szv` (the boxed `Nat` size), `key`, `val` (owned);
+i.e. the caller has already projected `m.size` / `m.buckets` and passes ownership of `buckets`.
+Output: a fresh `Raw` cell (tag `0`, fields `[lean_box size', buckets']`).
+
+Path, mirroring `Std.DHashMap.Internal.Raw₀.insert`:
+1. bucket selection (`bucketThen`), then the borrowed `contains` walk;
+2. `s' := lean_unbox(szv) + bump`, with a **fail-closed** guard `s' ≤ sizeCap arch`
+   (`= min LEAN_MAX_SMALL_NAT 2^61`: `lean_box s'` stays a valid scalar and `s' * 4` cannot wrap);
+3. the resize test `numBucketsForCapacity s' = s' * 4 / 3 ≤ buckets.size`;
+4. `lean_inc(bkt)`; `cell := cons key val bkt`; `buckets' := lean_array_fset(bkts, idx, cell)`
+   (in place when `buckets` is unique; the `fset`'s `lean_dec` of the old slot cancels the inc);
+5. `Raw.mk (lean_box s') buckets'`.
+
+The key-present (`replace`), resize (`expand`) and over-cap branches are **not lowered yet**:
+they fail closed (`unreachable`, an `.error`, never a wrong map). -/
+
+def val : VarId := 8
+def szv : VarId := 9
+
+/-- Largest size the scalar path accepts: `min LEAN_MAX_SMALL_NAT 2^61`. -/
+def sizeCap (arch : TargetArch) : Nat := min (maxSmallNat arch) (2 ^ 61)
+
+/-- Step 4-5: cons the new cell onto the bucket, store it, and wrap `Raw.mk (lean_box s') _`. -/
+def commitCode : LNIRCode :=
+  .incRef bkt 1 <|
+  .letBind 11 .objPtr (.allocCtor 1 [key, val, bkt] []) <|
+  .letBind 12 .objPtr (lowerArrCall .fset [bkts, idxB, 11]) <|
+  .letBind 16 .taggedPtr (.scalar (.binOp .bitOr (.binOp .shl (.var 13) (.constU64 1))
+    (.constU64 1))) <|
+  .letBind 17 .objPtr (.allocCtor 0 [16, 12] []) (.ret 17)
+
+/-- `insert` with size cap `cap` and size increment `bump` (`1` is `Std`; `0` is the A2 mutant
+"insert drops the size increment", which must be killed). -/
+def insertWith (cap bump : UInt64) : LNIRCode :=
+  .letBind hsh .i64 (.scalar (.var key)) <|
+  bucketThen idxExpr <|
+  .letBind 10 .i1 (.call acContainsName [bkt, key] .i1) <|
+  .ite 10 .unreachable <|
+  .letBind 13 .i64 (.scalar (.binOp .add (.binOp .shr (.var szv) (.constU64 1)) (.constU64 bump))) <|
+  .letBind 15 .i1 (.scalar (.binOp .le (.var 13) (.constU64 cap))) <|
+  .ite 15 (
+    .letBind 18 .i64 (.scalar (.binOp .div (.binOp .mul (.var 13) (.constU64 4)) (.constU64 3))) <|
+    .letBind 19 .i1 (.scalar (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1)))) <|
+    .ite 19 commitCode .unreachable)
+  .unreachable
+
+def insertCode (arch : TargetArch) : LNIRCode := insertWith (sizeCap arch).toUInt64 1
+
+/-- Mutant: `insert` drops the size increment (`size' := size`). Must be killed. -/
+def mutantInsertNoBump (arch : TargetArch) : LNIRCode := insertWith (sizeCap arch).toUInt64 0
+
+/-- `Raw.size` (field `0`, borrowed boxed `Nat`) of the map cell `mv`. -/
+def mv : VarId := 20
+def sizeCode : LNIRCode := .letBind 21 .taggedPtr (.ctorGetObj mv 0) (.ret 21)
+
 end LeanNative.Runtime.HashMap
