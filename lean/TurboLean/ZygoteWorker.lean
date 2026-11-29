@@ -845,8 +845,8 @@ def runRaceCandidatesSubs (hexSubs : List String)
       let candArr := hexSubs.toArray
       let numCands := candArr.size
       let mut nextLaunch : Nat := 0
-      -- Active children: `(pid, candIdx, readFd)`
-      let mut active : Array (UInt32 × Nat × UInt32) := #[]
+      -- Active children: `(pid, candIdx, readFd, payloadBuf)`
+      let mut active : Array (UInt32 × Nat × UInt32 × ByteArray) := #[]
       let mut stopLaunching := false
       let mut raceOk := false
       let mut winningIdx? : Option Nat := none
@@ -879,34 +879,45 @@ def runRaceCandidatesSubs (hexSubs : List String)
             TurboLean.ZygoteFork.posixClose wFd
             throw e
         TurboLean.ZygoteFork.posixClose wFd
-        return (pid, cIdx, rFd)
+        return (pid, cIdx, rFd, ByteArray.empty)
 
       while (nextLaunch < numCands && !stopLaunching) || !active.isEmpty do
         while !stopLaunching && nextLaunch < numCands && active.size < maxJobs do
-          let openR := active.map (fun (_, _, fd) => fd)
+          let openR := active.map (fun (_, _, fd, _) => fd)
           let entry ← spawnOne nextLaunch openR
           active := active.push entry
           nextLaunch := nextLaunch + 1
 
         if !active.isEmpty then
-          let (reapedPid, rawSt) ← TurboLean.ZygoteFork.posixWaitPid 0
-          if reapedPid == 0 then
-            -- Defensive drain if no child could be waited
-            for (_, _, fd) in active do
+          -- Drain active child pipes via poll() BEFORE waitpid() so >64 KiB payloads never deadlock.
+          let fds := active.map (fun (_, _, fd, _) => fd)
+          let readyIdx := (← TurboLean.ZygoteFork.posixPollRead fds).toNat
+          if readyIdx >= active.size then
+            -- Defensive cleanup if poll() fails
+            for (pid, _, fd, _) in active do
+              TurboLean.ZygoteFork.posixKillSigkill pid
               TurboLean.ZygoteFork.posixClose fd
+              discard <| TurboLean.ZygoteFork.posixWaitPid pid
             active := #[]
             stopLaunching := true
           else
-            let matched? := active.findIdx? (fun (p, _, _) => p == reapedPid)
-            match matched? with
-            | none => pure ()
-            | some slotIdx =>
-              let (_, cIdx, rFd) := active[slotIdx]!
-              active := active.eraseIdxIfInBounds slotIdx
-              let payload ← TurboLean.ZygoteFork.posixReadAll rFd 65536
+            let (pid, cIdx, rFd, buf) := active[readyIdx]!
+            let chunk ← TurboLean.ZygoteFork.posixReadChunk rFd 65536
+            if chunk.size > 0 then
+              active := active.set! readyIdx (pid, cIdx, rFd, ByteArray.empty)
+              let nextBuf :=
+                if buf.size < 16777216 then
+                  let rem := 16777216 - buf.size
+                  if chunk.size <= rem then buf ++ chunk else buf ++ chunk.extract 0 rem
+                else
+                  buf
+              active := active.set! readyIdx (pid, cIdx, rFd, nextBuf)
+            else
               TurboLean.ZygoteFork.posixClose rFd
+              active := active.eraseIdxIfInBounds readyIdx
+              let (_, rawSt) ← TurboLean.ZygoteFork.posixWaitPid pid
               let exitedZero := TurboLean.ZygoteFork.waitStatusExitedZero rawSt
-              match deserializeForkCandResultExt payload with
+              match deserializeForkCandResultExt buf with
               | some (candOkRaw, candElabUs, candHbs, candNodes, candErrs, candMsgs, candOut, candUsed, candDeclTypes, _, candNearMiss) =>
                 let candOk := candOkRaw && exitedZero
                 totalElabUs := totalElabUs + candElabUs
@@ -923,7 +934,7 @@ def runRaceCandidatesSubs (hexSubs : List String)
                   winDeclTypes := []
                   winNodes := 0
                   candFailures := candFailures.push (cIdx, candErrs, candNearMiss)
-                  for (sibPid, _, _) in active do
+                  for (sibPid, _, _, _) in active do
                     TurboLean.ZygoteFork.posixKillSigkill sibPid
                 else if !sawPanic && candOk then
                   let isBetter := !raceOk || (candNodes > 0 && (winNodes == 0 || candNodes < winNodes))
@@ -937,7 +948,7 @@ def runRaceCandidatesSubs (hexSubs : List String)
                     winDeclTypes := candDeclTypes
                     lastErrs := []
                   stopLaunching := true
-                  for (sibPid, _, _) in active do
+                  for (sibPid, _, _, _) in active do
                     TurboLean.ZygoteFork.posixKillSigkill sibPid
                 else if !sawPanic && !raceOk then
                   if !candErrs.isEmpty then
@@ -948,7 +959,7 @@ def runRaceCandidatesSubs (hexSubs : List String)
                   candFailures := candFailures.push (cIdx, recordedErrs, candNearMiss)
                   if abortOnFirstFail then
                     stopLaunching := true
-                    for (sibPid, _, _) in active do
+                    for (sibPid, _, _, _) in active do
                       TurboLean.ZygoteFork.posixKillSigkill sibPid
               | none =>
                 if !sawPanic && !raceOk then
@@ -1031,7 +1042,8 @@ def runDiagnoseBatchSubs
       let subArr := hexSubs.toArray
       let numSubs := subArr.size
       let mut nextLaunch : Nat := 0
-      let mut active : Array (UInt32 × Nat × UInt32) := #[]
+      -- Active children: `(pid, subIdx, readFd, payloadBuf)`
+      let mut active : Array (UInt32 × Nat × UInt32 × ByteArray) := #[]
       let mut totalElabUs : Nat := 0
       let mut totalHbs : Nat := 0
       let mut allOut : String := ""
@@ -1058,32 +1070,44 @@ def runDiagnoseBatchSubs
             TurboLean.ZygoteFork.posixClose wFd
             throw e
         TurboLean.ZygoteFork.posixClose wFd
-        return (pid, sIdx, rFd)
+        return (pid, sIdx, rFd, ByteArray.empty)
 
       while (nextLaunch < numSubs && !sawPanic) || !active.isEmpty do
         while !sawPanic && nextLaunch < numSubs && active.size < maxJobs do
-          let openR := active.map (fun (_, _, fd) => fd)
+          let openR := active.map (fun (_, _, fd, _) => fd)
           let entry ← spawnOne nextLaunch openR
           active := active.push entry
           nextLaunch := nextLaunch + 1
 
         if !active.isEmpty then
-          let (reapedPid, rawSt) ← TurboLean.ZygoteFork.posixWaitPid 0
-          if reapedPid == 0 then
-            for (_, _, fd) in active do
+          -- Drain active child pipes via poll() BEFORE waitpid() so >64 KiB diagnostic payloads never deadlock.
+          let fds := active.map (fun (_, _, fd, _) => fd)
+          let readyIdx := (← TurboLean.ZygoteFork.posixPollRead fds).toNat
+          if readyIdx >= active.size then
+            for (pid, _, fd, _) in active do
+              TurboLean.ZygoteFork.posixKillSigkill pid
               TurboLean.ZygoteFork.posixClose fd
+              discard <| TurboLean.ZygoteFork.posixWaitPid pid
             active := #[]
             break
           else
-            match active.findIdx? (fun (p, _, _) => p == reapedPid) with
-            | none => pure ()
-            | some slotIdx =>
-              let (_, sIdx, rFd) := active[slotIdx]!
-              active := active.eraseIdxIfInBounds slotIdx
-              let payload ← TurboLean.ZygoteFork.posixReadAll rFd 65536
+            let (pid, sIdx, rFd, buf) := active[readyIdx]!
+            let chunk ← TurboLean.ZygoteFork.posixReadChunk rFd 65536
+            if chunk.size > 0 then
+              active := active.set! readyIdx (pid, sIdx, rFd, ByteArray.empty)
+              let nextBuf :=
+                if buf.size < 16777216 then
+                  let rem := 16777216 - buf.size
+                  if chunk.size <= rem then buf ++ chunk else buf ++ chunk.extract 0 rem
+                else
+                  buf
+              active := active.set! readyIdx (pid, sIdx, rFd, nextBuf)
+            else
               TurboLean.ZygoteFork.posixClose rFd
+              active := active.eraseIdxIfInBounds readyIdx
+              let (_, rawSt) ← TurboLean.ZygoteFork.posixWaitPid pid
               let exitedZero := TurboLean.ZygoteFork.waitStatusExitedZero rawSt
-              match deserializeForkCandResultExt payload with
+              match deserializeForkCandResultExt buf with
               | some (sOkRaw, sUs, sHbs, _sNodes, sErrs, sMsgs, sOut, _sUsed, _sDts, sSorryDecls, sNm) =>
                 let sOk := sOkRaw && exitedZero
                 totalElabUs := totalElabUs + sUs
@@ -1095,7 +1119,7 @@ def runDiagnoseBatchSubs
                 diags := diags.push (sIdx, declNameAt sIdx, sOk && !usedSorry, usedSorry, sErrs, sNm)
                 if sErrs.contains runtimePanicErr then
                   sawPanic := true
-                  for (sibPid, _, _) in active do
+                  for (sibPid, _, _, _) in active do
                     TurboLean.ZygoteFork.posixKillSigkill sibPid
               | none =>
                 let crashErr := "[TurboLean.ZygoteFork] diagnose subshard child exited before producing verdict"

@@ -75,13 +75,24 @@ opaque posixKillSigkill (pid : UInt32) : IO Unit
 @[extern c inline "({ extern int waitpid(int, int *, int); extern int *__errno_location(void) __attribute__((weak)); int target = ((uint32_t)(#1) == 0) ? -1 : (int)(#1); int status = 0; int r = -1; for (;;) { r = waitpid(target, &status, 0); if (r >= 0) break; if (__errno_location && *__errno_location() == 4) continue; break; } uint32_t out_pid = (r > 0) ? (uint32_t)r : 0u; uint32_t out_st = (r > 0) ? (uint32_t)status : 0u; lean_object *p = lean_alloc_ctor(0, 2, 0); lean_ctor_set(p, 0, lean_box_uint32(out_pid)); lean_ctor_set(p, 1, lean_box_uint32(out_st)); lean_io_result_mk_ok(p); })"]
 opaque posixWaitPid (pid : UInt32) : IO (UInt32 × UInt32)
 
-/-- Write all bytes of `ba` to `fd`, retrying on partial writes. Returns `true` iff all bytes were written. -/
-@[extern c inline "({ extern long write(int, const void *, size_t); int fd = (int)(#1); const uint8_t *buf = lean_sarray_cptr(#2); size_t len = lean_sarray_size(#2); size_t off = 0; int ok = 1; while (off < len) { long w = write(fd, buf + off, len - off); if (w <= 0) { ok = 0; break; } off += (size_t)w; } lean_io_result_mk_ok(lean_box(ok ? 1 : 0)); })"]
+/-- Write all bytes of `ba` to `fd`, retrying on partial writes and `EINTR`. Returns `true` iff all bytes were written. -/
+@[extern c inline "({ extern long write(int, const void *, size_t); extern int *__errno_location(void) __attribute__((weak)); int fd = (int)(#1); const uint8_t *buf = lean_sarray_cptr(#2); size_t len = lean_sarray_size(#2); size_t off = 0; int ok = 1; while (off < len) { long w = write(fd, buf + off, len - off); if (w < 0) { if (__errno_location && *__errno_location() == 4) continue; ok = 0; break; } if (w == 0) { ok = 0; break; } off += (size_t)w; } lean_io_result_mk_ok(lean_box(ok ? 1 : 0)); })"]
 opaque posixWriteAll (fd : UInt32) (ba : @& ByteArray) : IO Bool
 
-/-- Read up to `maxBytes` from `fd` until EOF (`0`). -/
-@[extern c inline "({ extern long read(int, void *, size_t); int fd = (int)(#1); size_t cap = (size_t)(#2); if (cap < 64) cap = 64; lean_object *arr = lean_alloc_sarray(1, 0, cap); size_t total = 0; for (;;) { if (total == cap) { size_t next_cap = cap * 2; if (next_cap > 16777216) break; lean_object *next = lean_alloc_sarray(1, total, next_cap); __builtin_memcpy(lean_sarray_cptr(next), lean_sarray_cptr(arr), total); lean_dec_ref(arr); arr = next; cap = next_cap; } long r = read(fd, lean_sarray_cptr(arr) + total, cap - total); if (r <= 0) break; total += (size_t)r; } lean_sarray_set_size(arr, total); lean_io_result_mk_ok(arr); })"]
+/-- Read up to 16 MiB from `fd` until EOF (`0`), retrying on `EINTR`. -/
+@[extern c inline "({ extern long read(int, void *, size_t); extern int *__errno_location(void) __attribute__((weak)); int fd = (int)(#1); size_t cap = (size_t)(#2); if (cap < 64) cap = 64; lean_object *arr = lean_alloc_sarray(1, 0, cap); size_t total = 0; for (;;) { if (total == cap) { size_t next_cap = cap * 2; if (next_cap > 16777216) break; lean_object *next = lean_alloc_sarray(1, total, next_cap); __builtin_memcpy(lean_sarray_cptr(next), lean_sarray_cptr(arr), total); lean_dec_ref(arr); arr = next; cap = next_cap; } long r = read(fd, lean_sarray_cptr(arr) + total, cap - total); if (r < 0) { if (__errno_location && *__errno_location() == 4) continue; break; } if (r == 0) break; total += (size_t)r; } lean_sarray_set_size(arr, total); lean_io_result_mk_ok(arr); })"]
 opaque posixReadAll (fd : UInt32) (maxBytes : USize := 65536) : IO ByteArray
+
+/-- Poll up to 64 POSIX read fds until at least one is readable or hits EOF/HUP/ERR.
+    Returns the index in `fds` of a ready fd, or `fds.size` on empty array / unrecoverable error.
+    Retries automatically on `EINTR` (`errno == 4`). -/
+@[extern c inline "({ extern int poll(void *, unsigned long, int); extern int *__errno_location(void) __attribute__((weak)); size_t n = lean_array_size(#1); size_t m = n > 64 ? 64 : n; uint32_t ready = (uint32_t)m; if (m > 0) { struct { int fd; short events; short revents; } pfds[64]; for (size_t i = 0; i < m; i++) { pfds[i].fd = (int)lean_unbox_uint32(lean_array_get_core(#1, i)); pfds[i].events = 1; pfds[i].revents = 0; } int r = -1; for (;;) { r = poll(pfds, (unsigned long)m, -1); if (r >= 0) break; if (__errno_location && *__errno_location() == 4) continue; break; } if (r > 0) { for (size_t i = 0; i < m; i++) { if (pfds[i].revents != 0) { ready = (uint32_t)i; break; } } } } lean_io_result_mk_ok(lean_box_uint32(ready)); })"]
+opaque posixPollRead (fds : @& Array UInt32) : IO UInt32
+
+/-- Read a single chunk of up to `maxBytes` (clamped to `[64, 1048576]`) from `fd`,
+    retrying on `EINTR`. Returns an empty `ByteArray` on EOF or non-`EINTR` error. -/
+@[extern c inline "({ extern long read(int, void *, size_t); extern int *__errno_location(void) __attribute__((weak)); int fd = (int)(#1); size_t cap = (size_t)(#2); if (cap < 64) cap = 64; if (cap > 1048576) cap = 1048576; lean_object *arr = lean_alloc_sarray(1, 0, cap); long r = -1; for (;;) { r = read(fd, lean_sarray_cptr(arr), cap); if (r >= 0) break; if (__errno_location && *__errno_location() == 4) continue; r = 0; break; } lean_sarray_set_size(arr, (size_t)r); lean_io_result_mk_ok(arr); })"]
+opaque posixReadChunk (fd : UInt32) (maxBytes : USize := 65536) : IO ByteArray
 
 /-- True iff `rawWaitStatus` exited normally with exit code `0` (`(status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0`). -/
 def waitStatusExitedZero (rawStatus : UInt32) : Bool :=

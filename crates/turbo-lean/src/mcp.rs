@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -2383,7 +2383,7 @@ pub(crate) fn splice_candidate_into_file_source(
 }
 
 /// Returns `Err(reason)` if either the winning reply or the candidate source uses `sorry`/`sorryAx`
-/// or `native_decide`/`Lean.ofReduceBool`/`Lean.trustCompiler`.
+/// or `native_decide`/`Lean.ofReduceBool`/`Lean.ofReduceNat`/`Lean.trustCompiler`.
 pub(crate) fn check_winner_soundness_gate(
     reply: &crate::zygote::ZygoteEvalReply,
     candidate_src: &str,
@@ -2401,8 +2401,13 @@ pub(crate) fn check_winner_soundness_gate(
         if c == "sorryAx"
             || c.ends_with(".sorryAx")
             || c == "Lean.ofReduceBool"
+            || c == "ofReduceBool"
             || c.ends_with(".ofReduceBool")
+            || c == "Lean.ofReduceNat"
+            || c == "ofReduceNat"
+            || c.ends_with(".ofReduceNat")
             || c == "Lean.trustCompiler"
+            || c == "trustCompiler"
             || c.ends_with(".trustCompiler")
         {
             anyhow::bail!("winning candidate uses forbidden soundness escape constant `{c}`");
@@ -2414,7 +2419,11 @@ pub(crate) fn check_winner_soundness_gate(
         "sorryAx",
         "native_decide",
         "Lean.ofReduceBool",
+        "ofReduceBool",
+        "Lean.ofReduceNat",
+        "ofReduceNat",
         "Lean.trustCompiler",
+        "trustCompiler",
     ] {
         if contains_standalone_lean_token(&clean, forbidden) {
             anyhow::bail!("winning candidate contains forbidden soundness escape `{forbidden}`");
@@ -2515,6 +2524,150 @@ pub(crate) fn format_compact_candidate_failure_digest(
     serde_json::Value::Object(obj)
 }
 
+#[derive(Debug, Clone)]
+struct FileWriteSnapshot {
+    text: String,
+    content_hash: blake3::Hash,
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    permissions: fs::Permissions,
+}
+
+impl FileWriteSnapshot {
+    fn capture(path: &Path) -> Result<Self> {
+        let mut f = fs::File::open(path)
+            .with_context(|| format!("failed to open `{}`", path.display()))?;
+        let mut text = String::new();
+        f.read_to_string(&mut text)
+            .with_context(|| format!("failed to read `{}`", path.display()))?;
+        let meta = f
+            .metadata()
+            .with_context(|| format!("failed to stat `{}`", path.display()))?;
+        let content_hash = blake3::hash(text.as_bytes());
+        Ok(Self {
+            len: text.len() as u64,
+            mtime: meta.modified().ok(),
+            permissions: meta.permissions(),
+            text,
+            content_hash,
+        })
+    }
+
+    fn verify_unchanged(&self, path: &Path) -> Result<()> {
+        let mut f = fs::File::open(path)
+            .with_context(|| format!("failed to re-open `{}` before write", path.display()))?;
+        let mut cur_bytes = Vec::new();
+        f.read_to_end(&mut cur_bytes)
+            .with_context(|| format!("failed to re-read `{}` before write", path.display()))?;
+        let cur_meta = f
+            .metadata()
+            .with_context(|| format!("failed to re-stat `{}` before write", path.display()))?;
+        let cur_hash = blake3::hash(&cur_bytes);
+        anyhow::ensure!(
+            cur_bytes.len() as u64 == self.len && cur_hash == self.content_hash,
+            "refusing apply_winner: target file `{}` was modified concurrently on disk",
+            path.display()
+        );
+        if let (Some(orig_mt), Ok(cur_mt)) = (self.mtime, cur_meta.modified()) {
+            anyhow::ensure!(
+                cur_mt == orig_mt,
+                "refusing apply_winner: target file `{}` mtime changed concurrently on disk",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Canonicalize `target_file` and `project_dir` and ensure `target_file` resides inside
+/// `project_dir` (blocking `..` traversal, external absolute paths, and escaping symlinks).
+pub(crate) fn verify_apply_winner_confinement(
+    target_file: &Path,
+    project_dir: &Path,
+) -> Result<(PathBuf, PathBuf)> {
+    let canonical_project_dir = project_dir.canonicalize().with_context(|| {
+        format!(
+            "refusing apply_winner: project directory `{}` could not be canonicalized",
+            project_dir.display()
+        )
+    })?;
+    let canonical_target = target_file.canonicalize().with_context(|| {
+        format!(
+            "refusing apply_winner: target file `{}` could not be canonicalized",
+            target_file.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canonical_target.starts_with(&canonical_project_dir),
+        "refusing apply_winner: target file `{}` resolves outside project directory `{}`",
+        target_file.display(),
+        canonical_project_dir.display()
+    );
+    Ok((canonical_target, canonical_project_dir))
+}
+
+fn atomic_write_confined_if_unchanged(
+    target_file: &Path,
+    project_dir: &Path,
+    expected: &FileWriteSnapshot,
+    new_content: &str,
+) -> Result<()> {
+    let (canonical_target, _) = verify_apply_winner_confinement(target_file, project_dir)?;
+    expected.verify_unchanged(&canonical_target)?;
+
+    let parent_dir = canonical_target.parent().with_context(|| {
+        format!(
+            "refusing apply_winner: target file `{}` has no parent directory",
+            canonical_target.display()
+        )
+    })?;
+    let tmp_name = format!(
+        ".turbo_lean_apply.{}.{}.tmp",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    );
+    let tmp_path = parent_dir.join(tmp_name);
+
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| {
+                format!("failed to create sibling temp file `{}`", tmp_path.display())
+            })?;
+        f.write_all(new_content.as_bytes()).with_context(|| {
+            format!("failed to write sibling temp file `{}`", tmp_path.display())
+        })?;
+        f.sync_all().with_context(|| {
+            format!("failed to sync sibling temp file `{}`", tmp_path.display())
+        })?;
+        drop(f);
+        let _ = fs::set_permissions(&tmp_path, expected.permissions.clone());
+
+        let (recheck_target, _) = verify_apply_winner_confinement(target_file, project_dir)?;
+        anyhow::ensure!(
+            recheck_target == canonical_target,
+            "refusing apply_winner: target path resolution changed concurrently"
+        );
+        expected.verify_unchanged(&canonical_target)?;
+
+        fs::rename(&tmp_path, &canonical_target).with_context(|| {
+            format!(
+                "failed to atomically rename `{}` onto `{}`",
+                tmp_path.display(),
+                canonical_target.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
 /// Execute `turbo_try_candidates` MCP tool: race up to [`MAX_TRY_CANDIDATES`] (16) candidate proofs
 /// in parallel via CoW-forked Zygote workers without touching disk unless `apply_winner == true`
 /// AND the winner passes full verification (`0 sorryAx` / `0 native_decide`).
@@ -2559,13 +2712,14 @@ pub fn execute_mcp_try_candidates(
     if resolved_file.as_os_str().is_empty() || !resolved_file.is_file() {
         return err_reply(format!("Target file does not exist: `{}`", file.display()));
     }
-    let src_text = match fs::read_to_string(&resolved_file) {
+    let initial_snapshot = match FileWriteSnapshot::capture(&resolved_file) {
         Ok(s) => s,
-        Err(e) => return err_reply(format!("Failed to read `{}`: {}", file.display(), e)),
+        Err(e) => return err_reply(format!("Failed to read `{}`: {e:#}", file.display())),
     };
+    let src_text = initial_snapshot.text.as_str();
 
     let (shard, prefix_source, _closing_scopes, candidate_decl_sources) =
-        match build_candidate_race_inputs(&src_text, decl, candidates) {
+        match build_candidate_race_inputs(src_text, decl, candidates) {
             Ok(v) => v,
             Err(e) => return err_reply(format!("{e:#}")),
         };
@@ -2574,6 +2728,15 @@ pub fn execute_mcp_try_candidates(
         Ok(e) => e,
         Err(e) => return err_reply(format!("{e:#}")),
     };
+
+    let confinement_root: &Path = project_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(exec_env.canon_dir.as_path());
+    if apply_winner {
+        if let Err(e) = verify_apply_winner_confinement(&resolved_file, confinement_root) {
+            return err_reply(format!("{e:#}"));
+        }
+    }
 
     let mut strict_env = exec_env.env_vars.clone();
     strict_env.remove(crate::splitter::ALLOWED_AXIOMS_ENV);
@@ -2608,7 +2771,7 @@ pub fn execute_mcp_try_candidates(
                 let mut applied = false;
                 if apply_winner {
                     let spliced_file_src = match splice_candidate_into_file_source(
-                        &src_text,
+                        src_text,
                         &shard,
                         &candidates[win_idx],
                     ) {
@@ -2621,7 +2784,7 @@ pub fn execute_mcp_try_candidates(
                         }
                     };
                     // Verify structural statement preservation before writing to disk.
-                    let orig_split = crate::splitter::split_lean_source_fast_no_cone(&src_text, &[]);
+                    let orig_split = crate::splitter::split_lean_source_fast_no_cone(src_text, &[]);
                     let new_split =
                         crate::splitter::split_lean_source_fast_no_cone(&spliced_file_src, &[]);
                     let target_preserved = orig_split.shards.len() == new_split.shards.len()
@@ -2685,12 +2848,15 @@ pub fn execute_mcp_try_candidates(
                             win_idx
                         ));
                     }
-                    if let Err(e) = fs::write(&resolved_file, &spliced_file_src) {
+                    if let Err(e) = atomic_write_confined_if_unchanged(
+                        &resolved_file,
+                        confinement_root,
+                        &initial_snapshot,
+                        &spliced_file_src,
+                    ) {
                         return err_reply(format!(
-                            "Winner {} passed full verification but writing `{}` failed: {}",
-                            win_idx,
-                            resolved_file.display(),
-                            e
+                            "Winner {} passed full verification but atomic apply_winner write failed: {e:#}",
+                            win_idx
                         ));
                     }
                     applied = true;
@@ -5461,26 +5627,36 @@ theorem compute_goal : 2 ^ 3 = 8 := by
         fs::create_dir_all(&dir).unwrap();
         let cache = dir.join(".cache");
         let file = dir.join("MultiHole.lean");
-        let src = "\
+        let diag_tag = format!(
+            "diag_mcp_nocache_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        );
+        let src = format!(
+            "\
 import Init
 
-def inc (n : Nat) : Nat := n + 1
+def inc_{diag_tag} (n : Nat) : Nat := n + 1
 
-theorem ok_thm (n : Nat) : n + 0 = n := by
+theorem ok_thm_{diag_tag} (n : Nat) : n + 0 = n := by
   exact Nat.add_zero n
 
-theorem sorry_hole (n : Nat) : inc n = n + 1 := by
+theorem sorry_hole_{diag_tag} (n : Nat) : inc_{diag_tag} n = n + 1 := by
   sorry
 
-theorem near_miss_err (a b : Nat) : a + b = b + a := by
+theorem near_miss_err_{diag_tag} (a b : Nat) : a + b = b + a := by
   exact Nat.add_com a b
 
-theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
+theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
   omega
-";
-        fs::write(&file, src).unwrap();
+"
+        );
+        fs::write(&file, &src).unwrap();
 
-        let vcache_before = crate::zygote::verified_shard_cache_len();
+        assert!(
+            !crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag),
+            "unique diagnose tag must not pre-exist in ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
         let rpc = handle_mcp_jsonrpc_request(
             &serde_json::json!({
                 "jsonrpc": "2.0",
@@ -5513,7 +5689,12 @@ theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
         let diags = body["diagnostics"].as_array().expect("diagnostics array");
         assert_eq!(diags.len(), 3, "only sorry/failing decls by default: {body}");
 
-        let sorry_diag = diags.iter().find(|d| d["decl"] == "sorry_hole").expect("sorry_hole diag");
+        let sorry_decl_name = format!("sorry_hole_{diag_tag}");
+        let nm_decl_name = format!("near_miss_err_{diag_tag}");
+        let sorry_diag = diags
+            .iter()
+            .find(|d| d["decl"] == sorry_decl_name.as_str())
+            .expect("sorry_hole diag");
         assert_eq!(sorry_diag["status"], "sorry");
         assert_eq!(sorry_diag["used_sorry"], true);
         assert!(
@@ -5521,7 +5702,10 @@ theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
             "sorry hole should surface ⊢ goal: {sorry_diag}"
         );
 
-        let nm_diag = diags.iter().find(|d| d["decl"] == "near_miss_err").expect("near_miss_err diag");
+        let nm_diag = diags
+            .iter()
+            .find(|d| d["decl"] == nm_decl_name.as_str())
+            .expect("near_miss_err diag");
         assert_eq!(nm_diag["status"], "error");
         let nm_names: Vec<&str> = nm_diag["near_miss_lemmas"]
             .as_array()
@@ -5533,13 +5717,12 @@ theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
         );
 
         // Strict soundness invariant 2: NEVER writes to ZYGOTE_VERIFIED_SHARD_CACHE or attested CAS cache!
-        let vcache_after = crate::zygote::verified_shard_cache_len();
-        assert_eq!(
-            vcache_after, vcache_before,
+        assert!(
+            !crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag),
             "turbo_diagnose_file must NEVER write to ZYGOTE_VERIFIED_SHARD_CACHE"
         );
         let store = crate::db::TurboStore::open(Some(&cache)).unwrap();
-        let split = crate::splitter::split_lean_source_fast_no_cone(src, &[]);
+        let split = crate::splitter::split_lean_source_fast_no_cone(&src, &[]);
         for sh in &split.shards {
             let shard_key = crate::lake_build::compute_shard_key_with_args(
                 "leanprover/lean4:v4.35.0",
@@ -5573,7 +5756,11 @@ theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
 
         // Strict soundness invariant 3: even on an all-passing file AND on missing file, verified MUST be false!
         let all_ok_file = dir.join("AllOk.lean");
-        fs::write(&all_ok_file, "import Init\ntheorem p : 1 + 1 = 2 := rfl\n").unwrap();
+        fs::write(
+            &all_ok_file,
+            format!("import Init\ntheorem p_{diag_tag} : 1 + 1 = 2 := rfl\n"),
+        )
+        .unwrap();
         let all_ok_res = execute_mcp_diagnose_file(
             &all_ok_file,
             false,
@@ -5590,7 +5777,33 @@ theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
         );
         assert_eq!(all_ok_res["passing_count"], 1);
         assert_eq!(all_ok_res["diagnostics"].as_array().unwrap().len(), 0);
-        assert_eq!(crate::zygote::verified_shard_cache_len(), vcache_before);
+        assert!(!crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag));
+
+        // Regression: >70 KiB error payload in turbo_diagnose_file (parallel CoW fork) must not pipe-deadlock!
+        let huge_file = dir.join("HugeDiag.lean");
+        let big_str = "a".repeat(40_000);
+        fs::write(
+            &huge_file,
+            format!(
+                "import Init\n\ntheorem huge_err_{diag_tag} : \"{big_str}\" = \"\" := by rfl\n\ntheorem ok_after_huge_{diag_tag} : 1 + 1 = 2 := rfl\n"
+            ),
+        )
+        .unwrap();
+        let huge_res = execute_mcp_diagnose_file(
+            &huge_file,
+            false,
+            false,
+            64,
+            Some(30_000),
+            Some(&dir),
+            Some(&cache),
+        );
+        assert_eq!(huge_res["ok"], true, "huge-payload turbo_diagnose_file failed/deadlocked: {huge_res}");
+        assert_eq!(huge_res["verified"], false);
+        assert_eq!(huge_res["total_decls"], 2, "{huge_res}");
+        assert_eq!(huge_res["passing_count"], 1, "{huge_res}");
+        assert_eq!(huge_res["error_count"], 1, "{huge_res}");
+        assert!(!crate::zygote::verified_shard_cache_contains_source_needle(&diag_tag));
 
         let missing_res = execute_mcp_diagnose_file(
             &dir.join("DoesNotExist.lean"),
@@ -5605,5 +5818,176 @@ theorem bad_arith (n : Nat) : n + 1 = n + 2 := by
         assert_eq!(missing_res["verified"], false);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_check_winner_soundness_gate_rejects_of_reduce_nat() {
+        let mut clean_reply = crate::zygote::ZygoteEvalReply {
+            ok: true,
+            import_ok: true,
+            kernel_gate_active: true,
+            crashed: false,
+            timed_out: false,
+            used_sorry: false,
+            sorry_decls: Vec::new(),
+            used_constants: vec!["Nat.add_comm".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            check_winner_soundness_gate(&clean_reply, "by exact Nat.add_comm a b").is_ok(),
+            "clean kernel-gated reply must pass soundness gate"
+        );
+
+        // 1. Constant check rejects `Lean.ofReduceNat` and suffix `.ofReduceNat`.
+        clean_reply.used_constants = vec!["Lean.ofReduceNat".to_string()];
+        let err_const = check_winner_soundness_gate(&clean_reply, "by rfl")
+            .expect_err("Lean.ofReduceNat constant must be rejected");
+        assert!(
+            err_const.to_string().contains("ofReduceNat"),
+            "{err_const:#}"
+        );
+
+        clean_reply.used_constants = vec!["Custom.ofReduceNat".to_string()];
+        assert!(
+            check_winner_soundness_gate(&clean_reply, "by rfl").is_err(),
+            "*.ofReduceNat constant must be rejected"
+        );
+
+        // 2. Source scan rejects both qualified `Lean.ofReduceNat` and unqualified `ofReduceNat`.
+        clean_reply.used_constants = vec!["Nat.add_comm".to_string()];
+        let err_src_qual =
+            check_winner_soundness_gate(&clean_reply, "by exact Lean.ofReduceNat (2 + 2) rfl")
+                .expect_err("Lean.ofReduceNat in source must be rejected");
+        assert!(
+            err_src_qual.to_string().contains("ofReduceNat"),
+            "{err_src_qual:#}"
+        );
+
+        let err_src_unqual =
+            check_winner_soundness_gate(&clean_reply, "by exact ofReduceNat (2 + 2) rfl")
+                .expect_err("unqualified ofReduceNat in source must be rejected");
+        assert!(
+            err_src_unqual.to_string().contains("ofReduceNat"),
+            "{err_src_unqual:#}"
+        );
+    }
+
+    #[test]
+    fn test_apply_winner_atomic_confinement_and_concurrent_edit_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_mcp_apply_guard_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let outside = root.join("outside");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let inside_file = proj.join("Inside.lean");
+        let outside_file = outside.join("Outside.lean");
+        let orig_inside = "import Init\ntheorem t : 1 + 1 = 2 := by\n  sorry\n";
+        let orig_outside = "import Init\ntheorem ext : 1 + 1 = 2 := by\n  sorry\n";
+        fs::write(&inside_file, orig_inside).unwrap();
+        fs::write(&outside_file, orig_outside).unwrap();
+
+        // 1. Path confinement blocks external absolute paths and `..` traversal.
+        let abs_err = verify_apply_winner_confinement(&outside_file, &proj)
+            .expect_err("external absolute path must be rejected");
+        assert!(
+            abs_err.to_string().contains("outside project directory"),
+            "{abs_err:#}"
+        );
+        let traversal = proj.join("../outside/Outside.lean");
+        let trav_err = verify_apply_winner_confinement(&traversal, &proj)
+            .expect_err("`..` traversal outside project_dir must be rejected");
+        assert!(
+            trav_err.to_string().contains("outside project directory"),
+            "{trav_err:#}"
+        );
+
+        // 2. Escaping symlink inside project_dir is rejected.
+        #[cfg(unix)]
+        {
+            let escaping_link = proj.join("EscapeLink.lean");
+            std::os::unix::fs::symlink(&outside_file, &escaping_link).unwrap();
+            let sym_err = verify_apply_winner_confinement(&escaping_link, &proj)
+                .expect_err("symlink pointing outside project_dir must be rejected");
+            assert!(
+                sym_err.to_string().contains("outside project directory"),
+                "{sym_err:#}"
+            );
+        }
+
+        // 3. E2E execute_mcp_try_candidates with apply_winner=true refuses external path fail-closed.
+        let cache = proj.join(".cache");
+        let ext_res = execute_mcp_try_candidates(
+            &traversal,
+            "ext",
+            &["rfl".to_string()],
+            true,
+            Some(15_000),
+            Some(&proj),
+            Some(&cache),
+        );
+        assert_eq!(ext_res["ok"], false, "{ext_res}");
+        assert_eq!(ext_res["applied"], false, "{ext_res}");
+        assert!(
+            ext_res["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("outside project directory"),
+            "{ext_res}"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_file).unwrap(),
+            orig_outside,
+            "external file must remain completely untouched"
+        );
+
+        // 4. Concurrent content edit between read snapshot and atomic write fails closed.
+        let snap = FileWriteSnapshot::capture(&inside_file).unwrap();
+        let concurrent_edit = "import Init\n-- user edited concurrently\ntheorem t : 1 + 1 = 2 := by\n  sorry\n";
+        fs::write(&inside_file, concurrent_edit).unwrap();
+        let edit_err = atomic_write_confined_if_unchanged(
+            &inside_file,
+            &proj,
+            &snap,
+            "import Init\ntheorem t : 1 + 1 = 2 := rfl\n",
+        )
+        .expect_err("concurrent edit must fail closed");
+        assert!(
+            edit_err.to_string().contains("modified concurrently"),
+            "{edit_err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(&inside_file).unwrap(),
+            concurrent_edit,
+            "concurrent user edit must not be clobbered"
+        );
+
+        // 5. Clean unchanged confined file succeeds atomically with zero leftover temp files.
+        let snap2 = FileWriteSnapshot::capture(&inside_file).unwrap();
+        let updated = "import Init\n-- user edited concurrently\ntheorem t : 1 + 1 = 2 := rfl\n";
+        atomic_write_confined_if_unchanged(&inside_file, &proj, &snap2, updated)
+            .expect("atomic write of unchanged confined file must succeed");
+        assert_eq!(fs::read_to_string(&inside_file).unwrap(), updated);
+
+        let leftovers: Vec<_> = fs::read_dir(&proj)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".turbo_lean_apply.")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "no leftover sibling temp files allowed: {leftovers:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

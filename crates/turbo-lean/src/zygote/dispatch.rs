@@ -15,12 +15,12 @@ pub(super) static ZYGOTE_VERIFIED_SHARD_CACHE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 #[cfg(test)]
-pub(crate) fn verified_shard_cache_len() -> usize {
+pub(crate) fn verified_shard_cache_contains_source_needle(needle: &str) -> bool {
     ZYGOTE_VERIFIED_SHARD_CACHE
         .get()
         .and_then(|m| m.lock().ok())
-        .map(|g| g.len())
-        .unwrap_or(0)
+        .map(|g| g.keys().any(|(_, _, _, src)| src.contains(needle)))
+        .unwrap_or(false)
 }
 
 /// Marker prefix appended to non-eval error replies when push `near_miss_lemmas` were discovered.

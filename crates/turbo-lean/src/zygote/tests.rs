@@ -7085,7 +7085,19 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert_eq!(race_fail.candidate_failures[2].candidate_idx, 2);
 
         // 4. diagnose_batch ALWAYS returns ok=false and NEVER writes to ZYGOTE_VERIFIED_SHARD_CACHE.
-        let before_vcache = verified_shard_cache_len();
+        // Use a unique per-run declaration tag rather than process-wide cache length so parallel
+        // cargo test threads inserting unrelated verified shards cannot race this assertion.
+        let diag_tag = format!(
+            "diag_nocache_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        );
+        let d1_name = format!("{diag_tag}_ok");
+        let d2_name = format!("{diag_tag}_err");
+        assert!(
+            !verified_shard_cache_contains_source_needle(&diag_tag),
+            "unique diagnose_batch tag must not pre-exist in ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
         let diag_rep = eval_subshards_batch_diagnose_via_zygote(
             &store,
             "leanprover/lean4:v4.35.0",
@@ -7093,10 +7105,10 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             &env_vars,
             &lean_bin,
             "import Init\n",
-            &["d1".to_string(), "d2".to_string()],
+            &[d1_name.clone(), d2_name.clone()],
             &[
-                "theorem d1 : 1 + 1 = 2 := rfl\n".to_string(),
-                "theorem d2 (a b : Nat) : a + b = b + a := by exact Nat.add_com a b\n".to_string(),
+                format!("theorem {d1_name} : 1 + 1 = 2 := rfl\n"),
+                format!("theorem {d2_name} (a b : Nat) : a + b = b + a := by exact Nat.add_com a b\n"),
             ],
             Some(30_000),
             &[],
@@ -7106,10 +7118,49 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert_eq!(diag_rep.batch_diagnostics.len(), 2, "{diag_rep:?}");
         assert!(diag_rep.batch_diagnostics[0].ok);
         assert!(!diag_rep.batch_diagnostics[1].ok);
-        assert_eq!(
-            verified_shard_cache_len(),
-            before_vcache,
-            "diagnose_batch must NEVER write to ZYGOTE_VERIFIED_SHARD_CACHE"
+        assert!(
+            !verified_shard_cache_contains_source_needle(&diag_tag),
+            "diagnose_batch must NEVER write diagnosed shards to ZYGOTE_VERIFIED_SHARD_CACHE"
+        );
+
+        // 5. Pipe-deadlock regression: a >70 KiB error payload (>140 KiB hex-encoded, exceeding
+        // Linux's 64 KiB pipe buffer) in parallel forked diagnose_batch MUST drain cleanly without deadlocking.
+        let mut fork_env = env_vars.clone();
+        fork_env.insert("TURBO_LEAN_ZYGOTE_FORK".to_string(), "1".to_string());
+        fork_env.insert("TURBO_LEAN_RACE_FORK_JOBS".to_string(), "2".to_string());
+        let big_str = "a".repeat(40_000);
+        let huge_d1 = format!("{diag_tag}_huge_err");
+        let huge_d2 = format!("{diag_tag}_after_huge_ok");
+        let huge_diag = eval_subshards_batch_diagnose_via_zygote(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &fork_env,
+            &lean_bin,
+            "import Init\n",
+            &[huge_d1.clone(), huge_d2.clone()],
+            &[
+                format!("theorem {huge_d1} : \"{big_str}\" = \"\" := by rfl\n"),
+                format!("theorem {huge_d2} : 2 + 2 = 4 := rfl\n"),
+            ],
+            Some(30_000),
+            &[],
+        )
+        .expect("huge-payload diagnose_batch must not deadlock on pipe buffer");
+        assert!(!huge_diag.ok, "diagnose_batch must ALWAYS return ok=false");
+        assert!(!huge_diag.timed_out, "huge-payload diagnose_batch timed out (pipe deadlock!)");
+        assert_eq!(huge_diag.batch_diagnostics.len(), 2, "{huge_diag:?}");
+        assert!(!huge_diag.batch_diagnostics[0].ok);
+        let total_raw_err_bytes: usize = huge_diag.errors.iter().map(|e| e.len()).sum();
+        assert!(
+            total_raw_err_bytes > 70_000,
+            "expected >70 KiB raw error payload (>140 KiB hex over pipe) to exercise >64 KiB pipe drain, got {} bytes",
+            total_raw_err_bytes
+        );
+        assert!(huge_diag.batch_diagnostics[1].ok);
+        assert!(
+            !verified_shard_cache_contains_source_needle(&diag_tag),
+            "huge-payload diagnose_batch must NEVER write to ZYGOTE_VERIFIED_SHARD_CACHE"
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
