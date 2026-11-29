@@ -1,0 +1,1374 @@
+{
+  "schema_version": 1,
+  "id": "h2-mcp-2-obligations",
+  "pinned_commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9",
+  "obligation_count": 60,
+  "notes": "Pinned at origin/main a96b1d90cf3f820c37e59a3246342b21123eccb9. Repo theorems cite path+line of the declaration header. Statements are the contract the harness shows an agent; they are not re-extracted at runtime. miniF2F-style rows are self-contained Nat/Int/Bool goals in the same shape as miniF2F arithmetic items.",
+  "obligations": [
+    {
+      "id": "mcp-eval-001",
+      "category": "scalar",
+      "difficulty": "easy",
+      "error_pattern": "arith",
+      "name": "uint64_mul_two",
+      "statement": "theorem uint64_mul_two (a : UInt64) : a * (2 : UInt64) = a <<< (1 : UInt64)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "easy",
+        "arith"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PeepholeProofs.lean",
+        "line": 26,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-002",
+      "category": "scalar",
+      "difficulty": "easy",
+      "error_pattern": "omega",
+      "name": "c99Scalar_size_pos",
+      "statement": "theorem c99Scalar_size_pos (ty : C99ScalarType) (width : ArchWidth) : 0 < ty.sizeOf width",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "easy",
+        "omega"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/HybridCAbiProofs.lean",
+        "line": 33,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-003",
+      "category": "scalar",
+      "difficulty": "easy",
+      "error_pattern": "arith",
+      "name": "bv64_and_63_eq_mod",
+      "statement": "theorem bv64_and_63_eq_mod (b : BitVec 64) : (b &&& 63#64) = b % 64#64",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "easy",
+        "arith"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/TargetBitVecProofs.lean",
+        "line": 38,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-004",
+      "category": "scalar",
+      "difficulty": "easy",
+      "error_pattern": "simp",
+      "name": "zero_bitOr",
+      "statement": "theorem zero_bitOr (a : UInt256) : bitOr zero a = a",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "easy",
+        "simp"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/IR/Types.lean",
+        "line": 469,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-005",
+      "category": "scalar",
+      "difficulty": "medium",
+      "error_pattern": "rw",
+      "name": "evalBinOp_div_two",
+      "statement": "theorem evalBinOp_div_two (v : Val) : evalBinOp .div v (.u64 2) = evalBinOp .shr v (.u64 1)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "medium",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PeepholeProofs.lean",
+        "line": 105,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-006",
+      "category": "scalar",
+      "difficulty": "medium",
+      "error_pattern": "rw",
+      "name": "evalScalarExpr_add_self_u64",
+      "statement": "theorem evalScalarExpr_add_self_u64 (env : VarEnv) (x : ScalarExpr) (a : UInt64) (hx : evalScalarExpr env x = .ok (.u64 a)) : evalScalarExpr env (.binOp .add x x) = evalScalarExpr env (.binOp .shl x (.constU64 1))",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "medium",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PeepholeProofs.lean",
+        "line": 587,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-007",
+      "category": "scalar",
+      "difficulty": "easy",
+      "error_pattern": "simp",
+      "name": "normSymExpr_constU64",
+      "statement": "theorem normSymExpr_constU64 (n : UInt64) : normSymExpr (.constU64 n) = .constU64 n",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "easy",
+        "simp"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/SymbolicTV.lean",
+        "line": 842,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-008",
+      "category": "scalar",
+      "difficulty": "easy",
+      "error_pattern": "arith",
+      "name": "normSymBinOpStep_mod_const",
+      "statement": "theorem normSymBinOpStep_mod_const (a b : UInt64) : normSymBinOpStep .mod (.constU64 a) (.constU64 b) = .constU64 (a % b)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "easy",
+        "arith"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/SymbolicTVUnarySoundness.lean",
+        "line": 375,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-009",
+      "category": "scalar",
+      "difficulty": "medium",
+      "error_pattern": "omega",
+      "name": "shared_dec_ref_stays_live",
+      "statement": "theorem shared_dec_ref_stays_live (h : LeanObjectHeader) (hs : BitVec.slt 1#32 h.rc = true) : stepDecRefHeader h = ({ h with rc := h.rc - 1#32 }, false)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "medium",
+        "omega"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/HeapObjAbiProofs.lean",
+        "line": 480,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-010",
+      "category": "scalar",
+      "difficulty": "medium",
+      "error_pattern": "arith",
+      "name": "sar_bv_eq_u64",
+      "statement": "theorem sar_bv_eq_u64 (x y : UInt64) : BitVec.sshiftRight x.toBitVec (y.toBitVec &&& 63#64).toNat = (let sh := y &&& 63; let hi := if x >>> 63 == 0 then (0 : UInt64) else 0xffffffffffffffff; (x >>> sh) ||| (hi <<< ((64 : UInt64) - sh)))",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "medium",
+        "arith"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/MetalSIMT6.lean",
+        "line": 300,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-011",
+      "category": "scalar",
+      "difficulty": "medium",
+      "error_pattern": "rw",
+      "name": "evalBinOp_clmul_left_u64",
+      "statement": "theorem evalBinOp_clmul_left_u64 (op : BinOp) (vl vr val : Val) : (op = .clmul64 \u2228 op = .clmul64Hi \u2228 op = .gf2Affine \u2228 op = .eor3) \u2192 evalBinOp op vl vr = .ok val \u2192 \u2203 n : UInt64, vl = .u64 n",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "medium",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/SuperoptHelpersSoundness.lean",
+        "line": 144,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-012",
+      "category": "leannative",
+      "difficulty": "easy",
+      "error_pattern": "omega",
+      "name": "codeBlockFuel_pos",
+      "statement": "theorem codeBlockFuel_pos (code : LNIRCode) : 0 < codeBlockFuel code",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "easy",
+        "omega"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LLVMCFGHelpersProofs.lean",
+        "line": 20,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-013",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "omega",
+      "name": "reg_cut_feasible_sound",
+      "statement": "theorem reg_cut_feasible_sound (c : RegCut) : regCutFeasible c = true \u2194 c.live \u2264 c.budget",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "omega"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Spec.lean",
+        "line": 911,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-014",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "omega",
+      "name": "meetsCorpusGeomeanOnePercentGain_iff",
+      "statement": "theorem meetsCorpusGeomeanOnePercentGain_iff (corpus : List CorpusTimingSample) : meetsCorpusGeomeanOnePercentGain corpus = true \u2194 corpus \u2260 [] \u2227 (\u2200 s \u2208 corpus, 0 < s.baselineNs \u2227 0 < s.candidateNs) \u2227 corpusProdCandidate corpus * (100 ^ corpus.length) \u2264 corpusProdBaseline corpus * (99 ^ corpus.length)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "omega"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/CostAutotuneSoundness.lean",
+        "line": 42,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-015",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "arith",
+      "name": "isAligned_add_multiple",
+      "statement": "theorem isAligned_add_multiple (addr : BitVec 64) (align k : Nat) (h_al : isAligned addr align = true) (h_fit : addr.toNat + k * align < 2 ^ 64) : isAligned (BitVec.ofNat 64 (addr.toNat + k * align)) align = true",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "arith"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Backend/TargetIR.lean",
+        "line": 178,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-016",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "arith",
+      "name": "lowerToLLVM_nonvacuous",
+      "statement": "theorem lowerToLLVM_nonvacuous (fuel : Nat) (hFuel : codeBlockFuel absDiffDecl.body \u2264 fuel) : \u2203 fn, lowerDecl absDiffDecl = some fn \u2227 evalCode 2 (bindParamEnv VarEnv.empty absDiffDecl.params [.u64 3, .u64 10]) HeapState.empty absDiffDecl.body = .ok (.u64 7, HeapState.empty)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "arith"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LLVMLowerProofs.lean",
+        "line": 164,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-017",
+      "category": "scalar",
+      "difficulty": "medium",
+      "error_pattern": "simp",
+      "name": "SymExpr_beq_eq_true",
+      "statement": "theorem SymExpr_beq_eq_true (a b : SymExpr) : (a == b) = true \u2194 a = b",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "scalar",
+        "medium",
+        "simp"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/SymbolicTVUnarySoundness.lean",
+        "line": 103,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-018",
+      "category": "leannative",
+      "difficulty": "easy",
+      "error_pattern": "rw",
+      "name": "packInputDeviceBuffersGo_nil",
+      "statement": "theorem packInputDeviceBuffersGo_nil (env : VarEnv) (st : HeapState) (len idx : Nat) : packInputDeviceBuffersGo env st len idx [] = some []",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "easy",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/MetalLowerSpec.lean",
+        "line": 64,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-019",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "adt",
+      "name": "beq_self",
+      "statement": "theorem beq_self (v : Val) : (v == v) = true",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 63,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-020",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "cases",
+      "name": "bind_apply",
+      "statement": "theorem bind_apply (env : VarEnv) (x y : VarId) (v : Val) : (env.bind x v) y = if y == x then some v else env y",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 115,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-021",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "rw",
+      "name": "bind_self",
+      "statement": "theorem bind_self (env : VarEnv) (x : VarId) (v : Val) : (env.bind x v) x = some v",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 119,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-022",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "cases",
+      "name": "bind_ne",
+      "statement": "theorem bind_ne (env : VarEnv) (x y : VarId) (v : Val) (h : (y == x) = false) : (env.bind x v) y = env y",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 123,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-023",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "adt",
+      "name": "lookupSlot_writeSlot_same",
+      "statement": "theorem lookupSlot_writeSlot_same (m : StorageMapBuffer) (slot val : UInt256) : (m.writeSlot slot val).lookupSlot slot = val",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 154,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-024",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "cases",
+      "name": "lookupSlot_writeSlot_ne",
+      "statement": "theorem lookupSlot_writeSlot_ne (m : StorageMapBuffer) (slot1 slot2 val : UInt256) (hne : (slot1 == slot2) = false) : (m.writeSlot slot1 val).lookupSlot slot2 = m.lookupSlot slot2",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 158,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-025",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "adt",
+      "name": "storageLoad_after_storageStore_same",
+      "statement": "theorem storageLoad_after_storageStore_same (st : HeapState) (mapId : Nat) (slot val : UInt256) : (st.storageStore mapId slot val).storageLoad mapId slot = val",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 503,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-026",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "cases",
+      "name": "storageLoad_after_storageStore_ne",
+      "statement": "theorem storageLoad_after_storageStore_ne (st : HeapState) (mapId : Nat) (slot1 slot2 val : UInt256) (hne : (slot1 == slot2) = false) : (st.storageStore mapId slot1 val).storageLoad mapId slot2 = st.storageLoad mapId slot2",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 509,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-027",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "simp",
+      "name": "ScalarExprEquiv.refl",
+      "statement": "theorem refl (e : ScalarExpr) : ScalarExprEquiv e e",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "simp"
+      ],
+      "namespace": "LeanNative.ScalarExprEquiv",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Refinement.lean",
+        "line": 16,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-028",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "cases",
+      "name": "evalIte_bool",
+      "statement": "theorem evalIte_bool (env : VarEnv) (c : VarId) (t e : LNIRCode) (b : Bool) (henv : env c = some (.bool b)) : evalCode 2 env HeapState.empty (.ite c t e) = if b then evalCode 2 env HeapState.empty t else evalCode 2 env HeapState.empty e",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LLVMCFGHelpersProofs.lean",
+        "line": 537,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-029",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "cases",
+      "name": "evalIte_u64",
+      "statement": "theorem evalIte_u64 (env : VarEnv) (c : VarId) (t e : LNIRCode) (n : UInt64) (henv : env c = some (.u64 n)) : evalCode 2 env HeapState.empty (.ite c t e) = if n != 0 then evalCode 2 env HeapState.empty t else evalCode 2 env HeapState.empty e",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LLVMCFGHelpersProofs.lean",
+        "line": 544,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-030",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "adt",
+      "name": "find?_append_left",
+      "statement": "theorem find?_append_left {\u03b1 : Type} (p : \u03b1 \u2192 Bool) (xs ys : List \u03b1) (x : \u03b1) (hx : xs.find? p = some x) : (xs ++ ys).find? p = some x",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LLVMCFGHelpersProofs.lean",
+        "line": 26,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-031",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "adt",
+      "name": "find?_append_right",
+      "statement": "theorem find?_append_right {\u03b1 : Type} (p : \u03b1 \u2192 Bool) (xs ys : List \u03b1) (hnone : \u2200 a \u2208 xs, p a = false) : (xs ++ ys).find? p = ys.find? p",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LLVMCFGHelpersProofs.lean",
+        "line": 40,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-032",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "cases",
+      "name": "setAssoc_lookup_ne",
+      "statement": "theorem setAssoc_lookup_ne {\u03b1 : Type} (xs : List (String \u00d7 \u03b1)) (k q : String) (v : \u03b1) (hne : q \u2260 k) : (PTXRegFile.setAssoc xs k v).lookup q = xs.lookup q",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PTXSIMT1.lean",
+        "line": 120,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-033",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "adt",
+      "name": "findLabelPC_at_split",
+      "statement": "theorem findLabelPC_at_split (pre suf : List PTXStmt) (lbl : String) (hno : \u2200 s \u2208 pre, s \u2260 .label lbl) : findLabelPC? (pre ++ (.label lbl :: suf)) lbl = some (pre.length + 1)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PTXSIMT2.lean",
+        "line": 213,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-034",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "simp",
+      "name": "pureExec_nil",
+      "statement": "theorem pureExec_nil (nP nR nRd : Nat) (rf : PTXRegFile) : PureExec [] nP nR nRd rf rf",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "simp"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PTXScalarProofs.lean",
+        "line": 175,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-035",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "cases",
+      "name": "sliceAt_mid_split",
+      "statement": "theorem sliceAt_mid_split (pre mid suf : List PTXStmt) : SliceAt (pre ++ mid ++ suf) mid pre.length",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/PTXLowerProofs1.lean",
+        "line": 62,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-036",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "adt",
+      "name": "list_all_halted_false",
+      "statement": "theorem list_all_halted_false {done todo : List MSLThreadState} {th : MSLThreadState} (h : th.halted = false) : (done ++ (th :: todo)).all (\u00b7.halted) = false",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/MetalSIMT2.lean",
+        "line": 156,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-037",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "rw",
+      "name": "sptLookup_insert_same",
+      "statement": "theorem sptLookup_insert_same {\u03b1 : Type} (t : SptTree \u03b1) (k : List Bool) (val : \u03b1) : sptLookup (sptInsert t k val) k = some val",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Spec.lean",
+        "line": 154,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-038",
+      "category": "adt",
+      "difficulty": "easy",
+      "error_pattern": "rw",
+      "name": "spt_rom_fetch_deterministic",
+      "statement": "theorem spt_rom_fetch_deterministic {\u03b1 : Type} (rom : SptTree \u03b1) (pcBits : List Bool) (instr : \u03b1) : sptLookup (sptInsert rom pcBits instr) pcBits = some instr",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "easy",
+        "rw"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Spec.lean",
+        "line": 356,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-039",
+      "category": "adt",
+      "difficulty": "medium",
+      "error_pattern": "simp",
+      "name": "hloVarReg_injective",
+      "statement": "theorem hloVarReg_injective {a b : VarId} (h : hloVarReg a = hloVarReg b) : a = b",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "medium",
+        "simp"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/StableHLOCodeProofs.lean",
+        "line": 367,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-040",
+      "category": "adt",
+      "difficulty": "hard",
+      "error_pattern": "adt",
+      "name": "evalOps_append_nonReturn",
+      "statement": "theorem evalOps_append_nonReturn (ops1 ops2 : List StableHLOOp) (tenv tenv1 : Env) (hAll : ops1.all isNonReturnOp = true) (h1 : evalOps tenv ops1 = .ok tenv1) : evalOps tenv (ops1 ++ ops2) = evalOps tenv1 ops2",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "hard",
+        "adt"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/StableHLOScalarProofs.lean",
+        "line": 83,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-041",
+      "category": "adt",
+      "difficulty": "hard",
+      "error_pattern": "cases",
+      "name": "incRefObj_decRefObj_cancel",
+      "statement": "theorem incRefObj_decRefObj_cancel (bufs : List ArrayBuffer) (nid objId count : Nat) : decRefObj (incRefObj { buffers := bufs, nextId := nid, refCounts := [(true, objId, 1)] } objId count) objId count = some { buffers := bufs, nextId := nid, refCounts := [(true, objId, 1)] }",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "adt",
+        "hard",
+        "cases"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Value.lean",
+        "line": 427,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-042",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "unknown_ident",
+      "name": "eqSatPass_body_refines",
+      "statement": "theorem eqSatPass_body_refines (rules : List VerifiedExprRule) (d : LNIRDecl) : CodeRefines d.body ((eqSatPass rules).runDecl d).1.body",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "unknown_ident"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Transform/EqSat.lean",
+        "line": 57,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-043",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "unknown_ident",
+      "name": "ofVerifiedTVPassContract_body_refines",
+      "statement": "theorem ofVerifiedTVPassContract_body_refines (vc : VerifiedTVPassContract) (branchAssurance : AssuranceLevel) (d : LNIRDecl) : CodeRefines d.body ((ofVerifiedTVPassContract vc branchAssurance).runDecl d).1.body",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "unknown_ident"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Transform/Pass.lean",
+        "line": 155,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-044",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "unknown_ident",
+      "name": "certifyCounterexample_no_false_positive",
+      "statement": "theorem certifyCounterexample_no_false_positive (fuel : Nat) (d : LNIRDecl) (env : VarEnv) (st : HeapState) (h : certifyCounterexample fuel d env st = true) : \u2203 v st', evalCode fuel env st d.body = .ok (v, st') \u2227 isCounterexampleVal v = true",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "unknown_ident"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Backend/FastCheck.lean",
+        "line": 319,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-045",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "unknown_ident",
+      "name": "filterOutVarId_contains",
+      "statement": "theorem filterOutVarId_contains (dst v : VarId) (xs : List VarId) : (filterOutVarId dst xs).contains v = true \u2192 v \u2260 dst \u2227 xs.contains v = true",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "unknown_ident"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/SymbolicTVRefinesCtxSoundness.lean",
+        "line": 200,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-046",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "unknown_ident",
+      "name": "negWitnessDroppedParam_killed",
+      "statement": "theorem negWitnessDroppedParam_killed : \u00ac H1ForwardSim (mutate negWitnessDroppedParam)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "unknown_ident"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/H1/SpecLocked.lean",
+        "line": 152,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-047",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "type_mismatch",
+      "name": "wrapBool_sound",
+      "statement": "theorem wrapBool_sound (venv : VarEnv) (cmp : ScalarExpr) (retTy : LNIRType) (se : ScalarExpr) (b : Bool) (v : Val) (hs : (if lnirTypeEq retTy .i1 then some cmp else if lnirTypeEq retTy .i8 then some (.select cmp (.constU64 1) (.constU64 0)) else none) = some se) (ho : wrapBoolOut b retTy = .ok v) (hc : evalScalarExpr venv cmp = .ok (.bool b)) : evalScalarExpr venv se = .ok v",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "type_mismatch"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean",
+        "line": 113,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-048",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "type_mismatch",
+      "name": "loadInt?_storeInt_disjoint",
+      "statement": "theorem loadInt?_storeInt_disjoint (m : ByteMem) (a1 : BitVec 64) (w1 : IntWidth) (v : BitVec w1.bits) (a2 : BitVec 64) (w2 : IntWidth) (h_disj : rangesDisjoint a1.toNat w1.byteSize a2.toNat w2.byteSize = true) : (m.storeInt a1 w1 v).loadInt? a2 w2 = m.loadInt? a2 w2",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "type_mismatch"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Backend/TargetIR.lean",
+        "line": 480,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-049",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "type_mismatch",
+      "name": "evalScalarExpr_congr_used",
+      "statement": "theorem evalScalarExpr_congr_used (env1 env2 : VarEnv) (e : ScalarExpr) (h : \u2200 z, scalarExprUsesVar z e = true \u2192 env1 z = env2 z) : evalScalarExpr env1 e = evalScalarExpr env2 e",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "type_mismatch"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/SymbolicTVRefinesDeadSoundness.lean",
+        "line": 220,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-050",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "type_mismatch",
+      "name": "incRef_congr",
+      "statement": "theorem incRef_congr {objVar : VarId} {count : Nat} {k1 k2 : LNIRCode} (hk : CodeRefines k1 k2) : CodeRefines (.incRef objVar count k1) (.incRef objVar count k2)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "type_mismatch"
+      ],
+      "namespace": "LeanNative.CodeRefines",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Semantics/Refinement.lean",
+        "line": 201,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-051",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "multi_hole",
+      "name": "fuseMapScaleAdd_loop_sound",
+      "statement": "theorem fuseMapScaleAdd_loop_sound (env : VarEnv) (st : HeapState) (srcBuf tmpVar : VarId) (len : Nat) (s1 b1 s2 b2 : UInt64) (elems1 : List UInt64) (hloop1 : evalParKernelLoop env st [srcBuf] len (.mapScaleAdd s1 b1) (List.range len) = .ok elems1) : evalFused env st srcBuf len s1 b1 s2 b2 = evalSequential env st srcBuf len s1 b1 s2 b2",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "multi_hole"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/KernelFusionProofs.lean",
+        "line": 532,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-052",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "multi_hole",
+      "name": "lowerUnboxedRegionCode_sound",
+      "statement": "theorem lowerUnboxedRegionCode_sound (dst posVar idxVar baseVar : VarId) (layout : UnboxedStructLayout) (slice : BorrowedRegionSlice) (code : LNIRCode) (fuel : Nat) (env : VarEnv) (st : HeapState) (v : Val) (st' : HeapState) (hl : lowerUnboxedRegionCode dst posVar idxVar layout slice baseVar (.ret dst) = some code) (h : evalCode fuel env st code = .ok (v, st')) : st' = st",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "multi_hole"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/UnboxedRegionProofs.lean",
+        "line": 330,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-053",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "multi_hole",
+      "name": "eval_hoistExclusivity_refines",
+      "statement": "theorem eval_hoistExclusivity_refines (st : HeapState) (bufId : Nat) (writes : List (Nat \u00d7 UInt64)) : applyWritesUnopt st bufId writes = applyWritesHoisted st bufId writes",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "multi_hole"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/LoopOptProofs.lean",
+        "line": 212,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-054",
+      "category": "leannative",
+      "difficulty": "medium",
+      "error_pattern": "multi_hole",
+      "name": "select_src_unit",
+      "statement": "theorem select_src_unit : evalRealLCNFDecl selectFuel selectCtx selectDecl [.unit, .u64 5, .u64 9] HeapState.empty = .error selectScrutineeError",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "medium",
+        "multi_hole"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/H1/ErrorRefinement.lean",
+        "line": 141,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-055",
+      "category": "leannative",
+      "difficulty": "hard",
+      "error_pattern": "multi_hole",
+      "name": "foldlM_add_ok",
+      "statement": "theorem foldlM_add_ok (step : BitVec 64 \u2192 Nat \u2192 Except ShapeError (BitVec 64)) (g : Nat \u2192 UInt64) : \u2200 (is : List Nat) (acc : UInt64), (\u2200 j, j \u2208 is \u2192 \u2200 s, step s j = .ok (s + (g j).toBitVec)) \u2192 is.foldlM step acc.toBitVec = .ok ((is.foldl (fun a j => a + g j) acc).toBitVec)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "leannative",
+        "hard",
+        "multi_hole"
+      ],
+      "namespace": "LeanNative",
+      "source": {
+        "kind": "repo_theorem",
+        "repo": "Th0rgal/turbo-lean",
+        "path": "lean/LeanNative/Proofs/StableHLOTensorProofs.lean",
+        "line": 234,
+        "commit": "a96b1d90cf3f820c37e59a3246342b21123eccb9"
+      }
+    },
+    {
+      "id": "mcp-eval-056",
+      "category": "minif2f",
+      "difficulty": "easy",
+      "error_pattern": "arith",
+      "name": "imo_1959_p1_add_sq",
+      "statement": "theorem imo_1959_p1_add_sq (n : Nat) : n + n = 2 * n",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "minif2f",
+        "easy",
+        "arith"
+      ],
+      "source": {
+        "kind": "minif2f_style",
+        "repo": "Th0rgal/turbo-lean",
+        "note": "miniF2F-style arithmetic obligation. The statement in this manifest is the pin; Mathlib is not required to validate the corpus."
+      }
+    },
+    {
+      "id": "mcp-eval-057",
+      "category": "minif2f",
+      "difficulty": "easy",
+      "error_pattern": "omega",
+      "name": "nat_le_add_right",
+      "statement": "theorem nat_le_add_right (a b : Nat) : a \u2264 a + b",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "minif2f",
+        "easy",
+        "omega"
+      ],
+      "source": {
+        "kind": "minif2f_style",
+        "repo": "Th0rgal/turbo-lean",
+        "note": "miniF2F-style arithmetic obligation. The statement in this manifest is the pin; Mathlib is not required to validate the corpus."
+      }
+    },
+    {
+      "id": "mcp-eval-058",
+      "category": "minif2f",
+      "difficulty": "medium",
+      "error_pattern": "arith",
+      "name": "sum_consec_even",
+      "statement": "theorem sum_consec_even (n : Nat) : n + (n + 1) + (n + 2) + (n + 3) = 4 * n + 6",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "minif2f",
+        "medium",
+        "arith"
+      ],
+      "source": {
+        "kind": "minif2f_style",
+        "repo": "Th0rgal/turbo-lean",
+        "note": "miniF2F-style arithmetic obligation. The statement in this manifest is the pin; Mathlib is not required to validate the corpus."
+      }
+    },
+    {
+      "id": "mcp-eval-059",
+      "category": "minif2f",
+      "difficulty": "medium",
+      "error_pattern": "omega",
+      "name": "div_mul_le",
+      "statement": "theorem div_mul_le (a b : Nat) (hb : 0 < b) : (a / b) * b \u2264 a",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "minif2f",
+        "medium",
+        "omega"
+      ],
+      "source": {
+        "kind": "minif2f_style",
+        "repo": "Th0rgal/turbo-lean",
+        "note": "miniF2F-style arithmetic obligation. The statement in this manifest is the pin; Mathlib is not required to validate the corpus."
+      }
+    },
+    {
+      "id": "mcp-eval-060",
+      "category": "minif2f",
+      "difficulty": "hard",
+      "error_pattern": "arith",
+      "name": "sq_nonneg_rearrange",
+      "statement": "theorem sq_nonneg_rearrange (a b : Int) : 0 \u2264 (a - b) * (a - b)",
+      "hole": "sorry",
+      "expected_sound": true,
+      "tags": [
+        "minif2f",
+        "hard",
+        "arith"
+      ],
+      "source": {
+        "kind": "minif2f_style",
+        "repo": "Th0rgal/turbo-lean",
+        "note": "miniF2F-style arithmetic obligation. The statement in this manifest is the pin; Mathlib is not required to validate the corpus."
+      }
+    }
+  ]
+}
