@@ -93,8 +93,7 @@ fn compile_and_read_probe_identities(
         .then(|| identity_cache_path(probe, project_dir, lean_args, env?, min_line, max_line))
         .flatten();
     if let Some(entries) = cache_path.as_ref().and_then(|path| {
-        read_verified_isolated_artifact(path)
-            .ok()
+        crate::shm_cache::read_verified_private_file_at(path)
             .and_then(|bytes| serde_json::from_slice::<Vec<OleanDeclEntry>>(&bytes).ok())
     }) {
         return Ok(entries);
@@ -603,9 +602,10 @@ fn decl_identity_coarse_lookup(
 
 /// Read and validate one coarse entry
 /// (`{"v":2,"key":...,"decl_name":...,"kernel_type_hash":...}`), opened fail-closed through
-/// `read_verified_isolated_artifact` and refused unless it echoes the key it was filed under.
+/// `read_verified_private_file_at` (private `0o700` parent chain, `0o600` euid-owned
+/// single-link non-symlink file) and refused unless it echoes the key it was filed under.
 fn read_coarse_decl_identity_entry(path: &Path, key: &str) -> Option<ConfirmedDeclIdentity> {
-    let bytes = read_verified_isolated_artifact(path).ok()?;
+    let bytes = crate::shm_cache::read_verified_private_file_at(path)?;
     let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     if val.get("v")?.as_u64()? != 2 || val.get("key")?.as_str()? != key {
         return None;

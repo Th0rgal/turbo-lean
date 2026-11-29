@@ -1162,17 +1162,13 @@ pub(super) fn private_temp_subdir_in(base: &Path, prefix: &str) -> Option<PathBu
     let uid = 0u32;
     #[cfg(unix)]
     let dir = {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        use std::os::unix::fs::DirBuilderExt;
         // Another user must not be able to rename/replace our dir anywhere up the resolved
         // hierarchy: every ancestor must be owned by root or us and may only be
         // group/other-writable when sticky (like the default /tmp).
         let base = fs::canonicalize(base).ok()?;
-        for anc in base.ancestors() {
-            let pm = fs::metadata(anc).ok()?;
-            let writable_by_others = pm.mode() & 0o022 != 0 && pm.mode() & 0o1000 == 0;
-            if writable_by_others || (pm.uid() != 0 && pm.uid() != uid) {
-                return None;
-            }
+        if !crate::shm_cache::resolved_ancestors_trusted(&base) {
+            return None;
         }
         let dir = base.join(format!("{prefix}_{uid}"));
         match fs::DirBuilder::new().mode(0o700).create(&dir) {
