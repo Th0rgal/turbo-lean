@@ -1092,11 +1092,19 @@ def _run_provenance(bin_path: str, root: Path) -> dict:
     def git(*a: str) -> str:
         r = subprocess.run(["git", *a], cwd=root, capture_output=True, text=True)
         return r.stdout.strip()
-    digest = hashlib.sha256(Path(bin_path).read_bytes()).hexdigest()
+    def sha(p: Path) -> str | None:
+        return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+    dirty = sorted(l[3:] for l in git("status", "--porcelain", "--untracked-files=no").splitlines() if l.strip())
     return {
         "source_sha": git("rev-parse", "HEAD"),
-        "source_dirty_paths": len([l for l in git("status", "--porcelain").splitlines() if l.strip()]),
-        "turbo_lean_bin_sha256": digest,
+        "source_dirty_paths": len(dirty),
+        "source_dirty_files": dirty,
+        # The bytes of *this* harness as loaded, so an edited working copy can never pass as HEAD's.
+        "harness_sha256": sha(Path(__file__).resolve()),
+        "corpus_sha256": sha(root / "benchmarks" / "mcp_eval" / "obligations.json"),
+        "turbo_lean_bin_sha256": sha(Path(bin_path)),
+        "turbo_zygote_sha256": sha(root / "lean" / ".lake" / "build" / "bin" / "turbo-zygote"),
+        "hostname": platform.node(),
         "nproc": os.cpu_count(),
     }
 
@@ -1532,7 +1540,8 @@ def _validate_result_header(result, side: str) -> tuple[str, str, dict]:
     return digest, runner, host
 
 
-def compare_results(baseline: dict, candidate: dict, *, allow_host_mismatch: bool = False) -> dict:
+def compare_results(baseline: dict, candidate: dict, *, allow_host_mismatch: bool = False,
+                    allow_runner_mismatch: bool = False) -> dict:
     b_digest, b_runner, b_host = _validate_result_header(baseline, "baseline")
     c_digest, c_runner, c_host = _validate_result_header(candidate, "candidate")
     if b_digest != c_digest:
@@ -1540,7 +1549,7 @@ def compare_results(baseline: dict, candidate: dict, *, allow_host_mismatch: boo
             "corpus_digest differs; refusing to gate across two corpora "
             f"({b_digest[:12]} vs {c_digest[:12]})"
         )
-    if b_runner != c_runner:
+    if b_runner != c_runner and not allow_runner_mismatch:
         raise CompareError(
             f"meta.runner differs; refusing to compare across runners ({b_runner!r} vs {c_runner!r})"
         )
@@ -1661,7 +1670,8 @@ def compare_results(baseline: dict, candidate: dict, *, allow_host_mismatch: boo
         "kind": "mcp_eval_comparison",
         "verdict": verdict,
         "corpus_digest": b_digest,
-        "runner": b_runner,
+        "runner": b_runner if b_runner == c_runner else f"{b_runner} -> {c_runner}",
+        "cross_runner": b_runner != c_runner,
         "obligations_paired": len(pairs),
         "regressions": regressions,
         "improvements": improvements,
@@ -1861,7 +1871,8 @@ def cmd_compare(args) -> int:
         print(f"compare: {exc}", file=sys.stderr)
         return 2
     try:
-        report = compare_results(baseline, candidate, allow_host_mismatch=args.allow_host_mismatch)
+        report = compare_results(baseline, candidate, allow_host_mismatch=args.allow_host_mismatch,
+                                 allow_runner_mismatch=args.allow_runner_mismatch)
     except CompareError as exc:
         print(f"compare: {exc}", file=sys.stderr)
         return 2
@@ -2062,6 +2073,12 @@ def run_self_test() -> int:
     # Identical compare passes (first 6 mock obligations have 0 unsound accepts).
     same = compare_results(result, _deep_copy(result))
     _assert(same["verdict"] == "pass", f"identical compare should pass ({same['summary']})", failures)
+    other_runner = _deep_copy(result)
+    other_runner["meta"]["runner"] = "other-runner"
+    _assert_raises(CompareError, lambda: compare_results(result, other_runner),
+                   "cross-runner compare refused by default", failures)
+    cross = compare_results(result, other_runner, allow_runner_mismatch=True)
+    _assert(cross["cross_runner"] is True and "->" in cross["runner"], "opt-in cross-runner report is labelled", failures)
 
     # --- Adversarial test 2: Paired pass-rate noise band catches 0.62 -> 0.40 regression ---
     base_62 = _make_synthetic_result(doc, [i < 37 for i in range(60)])
@@ -2325,6 +2342,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-file-check", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--compare-json", nargs=2, metavar=("BASELINE", "CANDIDATE"),
                    help="paired comparison of two result JSON files")
+    p.add_argument("--allow-runner-mismatch", action="store_true",
+                   help="with --compare-json, pair two different runners (cross-tool report, labelled cross_runner)")
     p.add_argument("--allow-host-mismatch", action="store_true",
                    help="with --compare-json, allow comparing results recorded on different hosts")
     return p
