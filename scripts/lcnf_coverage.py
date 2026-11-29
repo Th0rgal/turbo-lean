@@ -26,9 +26,12 @@ Methodology & Honesty Rules:
   result. The per-declaration `lowerRealLCNFDecl_sound` that the driver measures runs with empty
   tables, where a local call still evaluates to `unsupportedCall`; its conclusion stays vacuous for
   such declarations, so they remain classified `lowered_vacuous_local_call` under `lowered_unproved`.
-- External `Batteries` modules outside the in-toolchain `Init.Data.*` / `Std.Data.*` and the
-  `verification/c2-lake-packages/*` `.olean` artifacts are explicitly reported as `unknown` rather
-  than extrapolated; measuring them is a later leaf.
+- H1.0b: the external `leanprover-community/batteries` library pinned by
+  `verification/c2-lake-packages/batteries` (`PINNED_BATTERIES_REV`) is the `external_batteries`
+  corpus. With its `lake build Batteries` tree present it is measured live, with a breakdown of
+  rejections by lowerer error (`rejection_blockers`), and compared with the committed results.
+  Without the tree (CI, offline), `--check` verifies the committed pinned measurement and reports
+  the corpus as offline-verified; `TURBO_REQUIRE_EXTERNAL_BATTERIES=1` makes the live run mandatory.
 """
 from __future__ import annotations
 
@@ -38,9 +41,11 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -58,8 +63,8 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # W2-H1.4 coverage ratchet, enforced by `--check`. The bounds only move toward more proof: a
 # commit that proves more lowers `max_lowered_unproved` or raises a `proved_share_floor`
 # (proved, total) in the same change. `lowered_unproved` was 4 constructs before L1 deleted
-# `lowerPureCode`. `batteries` is the in-toolchain `Init.Data` / `Std.Data` subcorpus; the
-# external Batteries checkout stays `unknown` (H1.0b).
+# `lowerPureCode`. `batteries` is the in-toolchain `Init.Data` / `Std.Data` subcorpus;
+# `external_batteries` is the pinned external Batteries library (H1.0b).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 32, "max_lowered_unproved": 2},
     "corpora": {
@@ -73,6 +78,11 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
             "max_lowered_unproved": 19,
+        },
+        "external_batteries": {
+            "source": ("external_batteries", None),
+            "proved_share_floor": (59, 10658),
+            "max_lowered_unproved": 1060,
         },
     },
 }
@@ -96,6 +106,38 @@ CON_LECHE_PINNED_MODULE_COUNTS: dict[str, int] = {
 }
 _LIVE_AUDIT_CACHE: dict[str, dict[str, Any]] = {}
 _CON_LECHE_CACHE: dict[str, dict[str, Any]] = {}
+
+# H1.0b: the external `leanprover-community/batteries` corpus, pinned by the nightly C2 Lake
+# package `verification/c2-lake-packages/batteries` (PR #502). Nothing is fetched here: the
+# live measurement runs on the tree `lake build Batteries` leaves in that package (or on
+# `TURBO_BATTERIES_OLEANS`). Without a tree, `--check` verifies the committed pinned
+# measurement offline (revision, module count, sums, blocker breakdown) and reports the
+# corpus as `offline_verified`; `TURBO_REQUIRE_EXTERNAL_BATTERIES=1` makes the live run
+# mandatory (nightly). A present tree at another revision or a partial tree fails closed.
+PINNED_BATTERIES_REV = "66e469188fe07963e5cf666c7d4433f45b8131c5"
+BATTERIES_REPOSITORY = "https://github.com/leanprover-community/batteries.git"
+BATTERIES_PACKAGE_DIR = Path("verification") / "c2-lake-packages" / "batteries"
+BATTERIES_OLEANS_ENV = "TURBO_BATTERIES_OLEANS"
+REQUIRE_EXTERNAL_BATTERIES_ENV = "TURBO_REQUIRE_EXTERNAL_BATTERIES"
+EXTERNAL_BATTERIES = "external_batteries"
+# Pinned revision -> number of library modules: `Batteries` plus every `Batteries/**.lean` in
+# `git ls-tree -r --name-only 66e469188fe07963e5cf666c7d4433f45b8131c5` (194 + 1; the
+# `BatteriesTest` and `scripts` trees are not part of the `Batteries` library).
+BATTERIES_PINNED_MODULE_COUNTS: dict[str, int] = {
+    "66e469188fe07963e5cf666c7d4433f45b8131c5": 195,
+}
+EXTERNAL_BATTERIES_SCOPE = (
+    "Non-aux compiled LCNF declarations of every module of the external "
+    "`leanprover-community/batteries` library (`Batteries` and `Batteries.*`) at the pinned "
+    "revision, audited as one group (a call between two Batteries declarations is a local call). "
+    "Specializations that the compiler places in a Batteries module (`..._at_...spec_N`) are "
+    "that module's declarations and are counted. Rejections are broken down by the lowerer's "
+    "first error line with quoted names erased (`rejection_blockers`)."
+)
+# Most frequent blockers published in `benchmarks/h1_coverage_ratchet.json`; the results file
+# keeps the full breakdown.
+RATCHET_TOP_BLOCKERS = 10
+_BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
@@ -582,15 +624,39 @@ partial def codeHasLocalCall (localSet : Std.HashSet Name) (c : Code .impure) : 
   | .cases cs => cs.alts.any (fun a => codeHasLocalCall localSet a.getCode)
   | _ => false
 
+-- One-pass equivalent of `collectCodeLocalCallees localNames c`: the same traversal as
+-- `codeHasSelfTailCall` (a `.fap` / `.pap` / `.const` let value names the callee), returning
+-- the callee set restricted to `localSet` in one walk instead of one walk per local name
+-- (quadratic on the ~10k-declaration external Batteries corpus).
+partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.HashSet Name)
+    (c : Code .impure) : Std.HashSet Name :=
+  match c with
+  | .let d k =>
+    let acc := match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => if localSet.contains fn then acc.insert fn else acc
+      | _ => acc
+    collectLocalCalleesInto localSet acc k
+  | .fun d k _ | .jp d k => collectLocalCalleesInto localSet (collectLocalCalleesInto localSet acc d.value) k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    collectLocalCalleesInto localSet acc k
+  | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode) acc
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
+-- `target` is in a mutual cycle iff it is reachable from its own callees (self-edges are
+-- removed before the graph is built). Same search as a list-based walk, but the visited
+-- set is a hash set and the frontier an array stack, so one query is O(V + E): the
+-- external Batteries corpus has ~10k declarations, where a list-based walk is cubic.
 partial def declInMutualCycle (declMap : Std.HashMap Name (List Name)) (target : Name) : Bool :=
-  let rec reaches (visited : List Name) (frontier : List Name) : Bool :=
-    match frontier with
-    | [] => false
-    | cur :: rest =>
+  let rec reaches (visited : Std.HashSet Name) (frontier : Array Name) : Bool :=
+    match frontier.back? with
+    | none => false
+    | some cur =>
+      let rest := frontier.pop
       if cur == target then true
       else if visited.contains cur then reaches visited rest
-      else reaches (cur :: visited) ((declMap.getD cur []) ++ rest)
-  reaches [] (declMap.getD target [])
+      else reaches (visited.insert cur) ((declMap.getD cur []).foldl (·.push ·) rest)
+  reaches {} (declMap.getD target []).toArray
 
 def runCoreOnEnv (env : Environment) (x : CoreM α) : IO (Except String α) := do
   let ctx : Core.Context := { fileName := "<audit>", fileMap := default, maxHeartbeats := 0 }
@@ -614,7 +680,8 @@ def toImpureDecls (env : Environment) (decls : Array (Decl .pure)) : IO (Array (
   | .ok d => return d
   | .error e => throw (IO.userError s!"module toImpure conversion failed: {e}")
 
-unsafe def auditMods (env : Environment) (mods : Array Name) : IO (Nat × Nat × Nat × Nat × Nat) := do
+unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool := false) :
+    IO (Nat × Nat × Nat × Nat × Nat) := do
   -- Fail closed: a module that cannot be converted to impure IR must fail the
   -- audit loudly, never contribute a silent zero, and a module missing from
   -- the imported environment must be named. The declaration set of this
@@ -624,7 +691,8 @@ unsafe def auditMods (env : Environment) (mods : Array Name) : IO (Nat × Nat ×
   -- user function declared in the same group is classified exactly like a
   -- same-module call (a vacuous local call), matching the eval
   -- `unsupportedCall` vacuity of `lowerRealLCNFDecl_sound` instead of being
-  -- rejected or counted proved.
+  -- rejected or counted proved. With `emitReasons`, every rejection also prints
+  -- one `AUDIT_REJECT:` line (`mutual_cycle`, or `lowerer:` + the first error line).
   let mut corpusDecls : Array (Name × Decl .impure) := #[]
   for modName in mods do
     let some modIdx := env.getModuleIdx? modName
@@ -640,21 +708,32 @@ unsafe def auditMods (env : Environment) (mods : Array Name) : IO (Nat × Nat ×
   let mut callGraph : Std.HashMap Name (List Name) := {}
   for (_, d) in corpusDecls do
     if let .code c := d.value then
-      callGraph := callGraph.insert d.name ((collectCodeLocalCallees corpusNames c).filter (· != d.name))
+      callGraph := callGraph.insert d.name
+        ((collectLocalCalleesInto localSet {} c).toList.filter (· != d.name))
   let mut tot := 0; let mut prv := 0; let mut unp := 0; let mut rej := 0; let mut cyc := 0
   for (_, d) in corpusDecls do
     tot := tot + 1
     if declInMutualCycle callGraph d.name then
       rej := rej + 1
       cyc := cyc + 1
+      if emitReasons then IO.println "AUDIT_REJECT:mutual_cycle"
     else
-      let r ← runCoreOnEnv env (ingestLCNFImpureDecl d corpusNames .x86_64 true)
+      -- The bridge consults `localDeclNames` only through `RealBridgeCtx.findLocalCallee?`,
+      -- which is queried at the `.fap` sites of this declaration's own body (and the bridge
+      -- adds the declaration's own name). Passing the declaration's in-group callees is
+      -- therefore the same lookup table as passing the whole group, without the bridge's
+      -- per-declaration O(|group|^2) context build (~7 s per declaration on Batteries).
+      let localCallees := (callGraph.getD d.name []).toArray
+      let r ← runCoreOnEnv env (ingestLCNFImpureDecl d localCallees .x86_64 true)
       match r with
       | .ok _ =>
         let hasCall := match d.value with | .code c => codeHasLocalCall localSet c | .extern _ => false
         if hasCall then unp := unp + 1 else prv := prv + 1
-      | .error _ =>
+      | .error e =>
         rej := rej + 1
+        if emitReasons then
+          let firstLine := (e.splitOn "\n").headD ""
+          IO.println s!"AUDIT_REJECT:lowerer:{firstLine}"
   return (tot, prv, unp, rej, cyc)
 """
 
@@ -690,9 +769,10 @@ unsafe def main (args : List String) : IO Unit := do
 """
 
 
-def _lean_audit_driver_for_modules(modules: list[str]) -> str:
+def _lean_audit_driver_for_modules(modules: list[str], emit_reasons: bool = False) -> str:
     """The same audit driver, restricted to an explicitly named module set."""
     names = ",\n    ".join(f"`{m}" for m in modules)
+    reasons = " (emitReasons := true)" if emit_reasons else ""
     return _LEAN_AUDIT_DRIVER_HEAD + f"""
 unsafe def main (args : List String) : IO Unit := do
   enableInitializersExecution
@@ -701,7 +781,7 @@ unsafe def main (args : List String) : IO Unit := do
     {names}
   ]
   let env ← importModules (mods.map (fun m => {{ module := m }})) {{}} (loadExts := true)
-  let (t, p, u, r, c) ← auditMods env mods
+  let (t, p, u, r, c) ← auditMods env mods{reasons}
   IO.println s!"AUDIT_RESULT:{{t}},{{p}},{{u}},{{r}},{{c}}"
 """
 
@@ -754,6 +834,13 @@ def _parse_audit_result_groups(
 
 def _run_audit_driver(root_dir: Path, driver_src: str, lib_dirs: list[str]) -> tuple[int, int, int, int, int]:
     """Run one audit driver against `lib_dirs`; return (total, proved, unproved, rejected, rejected_not_lowered)."""
+    return _run_audit_driver_with_output(root_dir, driver_src, lib_dirs)[0]
+
+
+def _run_audit_driver_with_output(
+    root_dir: Path, driver_src: str, lib_dirs: list[str]
+) -> tuple[tuple[int, int, int, int, int], str]:
+    """`_run_audit_driver`, also returning the driver's stdout (for `AUDIT_REJECT:` lines)."""
     lean_dir = root_dir / "lean"
     env = _lean_env()
     with tempfile.TemporaryDirectory(prefix="lcnf-audit-driver-") as tmp:
@@ -768,7 +855,7 @@ def _run_audit_driver(root_dir: Path, driver_src: str, lib_dirs: list[str]) -> t
         )
     if proc.returncode != 0:
         raise RuntimeError(f"Lean audit driver failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-    return _parse_audit_result_groups(proc.stdout, proc.stderr, expected_groups=1)[0]
+    return _parse_audit_result_groups(proc.stdout, proc.stderr, expected_groups=1)[0], proc.stdout
 
 
 def measure_fixture_corpus(root_dir: Path, lean_body: str, mod_name: str = "FixtureCorpus") -> dict[str, Any]:
@@ -1203,12 +1290,222 @@ def measure_con_leche(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     return result
 
 
-def _batteries_unknown_reason() -> str:
-    return (
-        "External `leanprover-community/batteries` modules beyond `Init.Data.*` and "
-        "`Std.Data.*` are not measured by this invocation (`C2x` adds the nightly "
-        "Batteries checkout); reported as unknown rather than estimated."
-    )
+NO_BATTERIES_TREE = "no_prebuilt_batteries_tree"
+
+
+def normalize_rejection_blocker(line: str) -> str:
+    """Blocker category of one `AUDIT_REJECT:` payload: the first error line, names erased."""
+    if line == "mutual_cycle":
+        return line
+    msg = line.removeprefix("lowerer:").removeprefix("[lean-native] ")
+    msg = re.sub(r"`[^`]*`", "`_`", msg)
+    return re.sub(r"(self-tail recursion in )[^\s:]+", r"\1_", msg).strip() or "<empty error>"
+
+
+def parse_rejection_blockers(stdout: str) -> dict[str, int]:
+    blockers: dict[str, int] = {}
+    for ln in stdout.splitlines():
+        if ln.startswith("AUDIT_REJECT:"):
+            key = normalize_rejection_blocker(ln.removeprefix("AUDIT_REJECT:"))
+            blockers[key] = blockers.get(key, 0) + 1
+    return dict(sorted(blockers.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def _batteries_pin_error(root_dir: Path) -> str | None:
+    """The package's Lake pins must name `PINNED_BATTERIES_REV` (checked offline).
+
+    Both files are parsed structurally: `lake-manifest.json` must list exactly one revision
+    for `BATTERIES_REPOSITORY`, and `lakefile.toml` must have a `[[require]]` entry for
+    `batteries` (or that repository) whose `rev` is the pin. Malformed files are named errors.
+    """
+    pkg = root_dir / BATTERIES_PACKAGE_DIR
+    parsed: dict[str, Any] = {}
+    for name, parse in (("lake-manifest.json", json.loads), ("lakefile.toml", tomllib.loads)):
+        try:
+            parsed[name] = parse((pkg / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:  # TOMLDecodeError and JSONDecodeError are ValueErrors
+            return f"cannot read the Batteries Lake pin `{BATTERIES_PACKAGE_DIR}/{name}`: {exc}"
+    manifest, lakefile = parsed["lake-manifest.json"], parsed["lakefile.toml"]
+    packages = manifest.get("packages") if isinstance(manifest, dict) else None
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        return f"`{BATTERIES_PACKAGE_DIR}/lake-manifest.json` must hold a `packages` list of objects"
+    revs = [p.get("rev") for p in packages if p.get("url") == BATTERIES_REPOSITORY]
+    if revs != [PINNED_BATTERIES_REV]:
+        shown = [r if isinstance(r, str) else repr(r) for r in revs]
+        return (
+            f"`{BATTERIES_PACKAGE_DIR}/lake-manifest.json` pins Batteries at {shown} "
+            f"but PINNED_BATTERIES_REV is {PINNED_BATTERIES_REV}"
+        )
+    requires = lakefile.get("require")
+    if not isinstance(requires, list) or not all(isinstance(r, dict) for r in requires):
+        return f"`{BATTERIES_PACKAGE_DIR}/lakefile.toml` must hold `[[require]]` tables"
+    reqs = [r for r in requires if r.get("name") == "batteries" or r.get("git") == BATTERIES_REPOSITORY]
+    lake_revs = [r.get("rev") if isinstance(r.get("rev"), str) else repr(r.get("rev")) for r in reqs]
+    if lake_revs != [PINNED_BATTERIES_REV]:
+        return (
+            f"`{BATTERIES_PACKAGE_DIR}/lakefile.toml` requires Batteries at {lake_revs} "
+            f"but PINNED_BATTERIES_REV is {PINNED_BATTERIES_REV}"
+        )
+    return None
+
+
+def _batteries_olean_root(root_dir: Path) -> Path | None:
+    raw = os.environ.get(BATTERIES_OLEANS_ENV, "").strip()
+    if raw:
+        return Path(raw)
+    default = root_dir / BATTERIES_PACKAGE_DIR / ".lake" / "packages" / "batteries" / ".lake" / "build" / "lib" / "lean"
+    return default if default.is_dir() else None
+
+
+def _batteries_modules(olean_root: Path) -> list[str]:
+    mods = (".".join(p.relative_to(olean_root).with_suffix("").parts) for p in olean_root.rglob("*.olean"))
+    return sorted(m for m in mods if m == "Batteries" or m.startswith("Batteries."))
+
+
+def measure_external_batteries(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
+    """Measure the pinned external Batteries corpus with the real lowerer, or say why not.
+
+    No tree: `not_measured` (`not_measured_code` = `NO_BATTERIES_TREE`), which `--check`
+    accepts against the committed pinned measurement; with `TURBO_REQUIRE_EXTERNAL_BATTERIES=1`
+    it is an error. Pin drift, a wrong revision, or a partial tree are named errors.
+    """
+    olean_root = _batteries_olean_root(root_dir)
+    cache_key = f"{root_dir.resolve()}|{olean_root}|{os.environ.get(REQUIRE_EXTERNAL_BATTERIES_ENV, '')}"
+    if cache_key in _BATTERIES_CACHE:
+        return _BATTERIES_CACHE[cache_key]
+
+    def err(code: str, reason: str) -> dict[str, Any]:
+        return {"measurement_source": "error", "error_code": code, "reason": f"{code}: {reason}"}
+
+    expected = BATTERIES_PINNED_MODULE_COUNTS.get(PINNED_BATTERIES_REV)
+    pin_error = _batteries_pin_error(root_dir)
+    if expected is None:
+        result = err("unmapped_pinned_batteries_revision", f"{PINNED_BATTERIES_REV} has no module count")
+    elif pin_error is not None:
+        result = err("batteries_pin_drift", pin_error)
+    elif olean_root is None:
+        if os.environ.get(REQUIRE_EXTERNAL_BATTERIES_ENV, "") == "1":
+            result = err(
+                "external_batteries_required",
+                f"{REQUIRE_EXTERNAL_BATTERIES_ENV}=1 but no built tree: run `lake build Batteries` "
+                f"in `{BATTERIES_PACKAGE_DIR}` or set {BATTERIES_OLEANS_ENV}",
+            )
+        else:
+            result = {
+                "measurement_source": "not_measured",
+                "not_measured_code": NO_BATTERIES_TREE,
+                "reason": (
+                    f"no built Batteries tree (run `lake build Batteries` in `{BATTERIES_PACKAGE_DIR}` "
+                    f"or set {BATTERIES_OLEANS_ENV}); `--check` verifies the committed measurement "
+                    f"pinned at {PINNED_BATTERIES_REV} offline"
+                ),
+            }
+    elif not olean_root.is_dir():
+        result = err("batteries_tree_missing", f"{BATTERIES_OLEANS_ENV}=`{olean_root}` is not a directory")
+    else:
+        rev, probe = "unknown", olean_root.resolve()  # a relative env path must still reach `.git`
+        for _ in range(6):
+            if (probe / ".git").exists():
+                rev = _git_head(probe)
+                break
+            probe = probe.parent
+        modules = _batteries_modules(olean_root)
+        if rev != PINNED_BATTERIES_REV:
+            result = err("batteries_revision_mismatch", f"tree `{olean_root}` is at `{rev}`, pinned {PINNED_BATTERIES_REV}")
+        elif len(modules) != expected:
+            result = err(
+                "batteries_module_count_mismatch",
+                f"tree `{olean_root}` has {len(modules)} Batteries modules, pinned revision has {expected} "
+                f"(partial build? run `lake build Batteries`)",
+            )
+        else:
+            (tot, prv, unp, rej, cyc), out = _run_audit_driver_with_output(
+                root_dir, _lean_audit_driver_for_modules(modules, emit_reasons=True), [str(olean_root)]
+            )
+            blockers = parse_rejection_blockers(out)
+            if sum(blockers.values()) != rej or blockers.get("mutual_cycle", 0) != cyc:
+                raise RuntimeError(
+                    f"Batteries audit rejection lines ({sum(blockers.values())}, mutual_cycle="
+                    f"{blockers.get('mutual_cycle', 0)}) do not match AUDIT_RESULT rejected={rej} cycles={cyc}"
+                )
+            result = {
+                "measurement_source": "live_invocation",
+                "measured_at_utc": _utc_now(),
+                "scope": EXTERNAL_BATTERIES_SCOPE,
+                "toolchain": PINNED_TOOLCHAIN,
+                "repository": BATTERIES_REPOSITORY,
+                "commit_sha": PINNED_BATTERIES_REV,
+                "olean_root": str(olean_root),
+                "module_count": len(modules),
+                "total_declarations": tot,
+                "proved": prv,
+                "lowered_unproved": unp,
+                "rejected": rej,
+                "rejected_not_lowered": cyc,
+                "rejected_not_lowered_reason": REJECTED_NOT_LOWERED_REASON,
+                "rejection_blockers": blockers,
+            }
+    _BATTERIES_CACHE[cache_key] = result
+    return result
+
+
+def external_batteries_provenance(corp: dict[str, Any], measured_source_commit: str) -> dict[str, Any]:
+    """Top-level `external_batteries` block of the results file (pins and blocker breakdown)."""
+    return {
+        "repository": BATTERIES_REPOSITORY,
+        "commit_sha": corp["commit_sha"],
+        "module_count": corp["module_count"],
+        "measured_source_commit": measured_source_commit,
+        "rejection_blockers": dict(corp["rejection_blockers"]),
+    }
+
+
+def validate_external_batteries(doc: dict[str, Any]) -> list[str]:
+    """H1.0b: the committed baseline must hold a measured, pinned, self-consistent Batteries corpus."""
+    corp = doc.get("corpora", {}).get(EXTERNAL_BATTERIES) if isinstance(doc.get("corpora"), dict) else None
+    prov = doc.get(EXTERNAL_BATTERIES)
+    if not isinstance(corp, dict) or "measurement_source" in corp:
+        return [f"Results file must carry a measured `corpora.{EXTERNAL_BATTERIES}` (H1.0b)"]
+    if not isinstance(prov, dict):
+        return [f"Results file is missing the `{EXTERNAL_BATTERIES}` provenance block (H1.0b)"]
+    errors: list[str] = []
+    # The corpus counts themselves (types, sums, bounds) gate every offline use of this baseline.
+    _validate_measured_entry(f"corpora.{EXTERNAL_BATTERIES}", corp, errors)
+    if "subcorpora" in corp:
+        errors.append(f"Results file `corpora.{EXTERNAL_BATTERIES}` must not carry subcorpora")
+    tot = corp.get("total_declarations")
+    if type(tot) is int and tot <= 0:
+        # 0/0 would make every proved-share floor vacuous (0 * t < p * 0 is False).
+        errors.append(f"Results file `corpora.{EXTERNAL_BATTERIES}.total_declarations` must be > 0, got {tot}")
+    want = {
+        "repository": BATTERIES_REPOSITORY,
+        "commit_sha": PINNED_BATTERIES_REV,
+        "module_count": BATTERIES_PINNED_MODULE_COUNTS.get(PINNED_BATTERIES_REV),
+    }
+    for key, value in want.items():
+        if type(prov.get(key)) is not type(value) or prov.get(key) != value:
+            errors.append(f"Results file `{EXTERNAL_BATTERIES}.{key}` is {prov.get(key)!r}, expected {value!r}")
+    msc = prov.get("measured_source_commit")
+    if not isinstance(msc, str) or not msc:
+        errors.append(f"Results file `{EXTERNAL_BATTERIES}.measured_source_commit` is missing")
+    if set(prov) != {*want, "measured_source_commit", "rejection_blockers"}:
+        errors.append(f"Results file `{EXTERNAL_BATTERIES}` has unexpected keys {sorted(prov)}")
+    blockers = prov.get("rejection_blockers")
+    if not isinstance(blockers, dict) or not all(
+        isinstance(k, str) and k and type(v) is int and v > 0 for k, v in blockers.items()
+    ):
+        return errors + [f"Results file `{EXTERNAL_BATTERIES}.rejection_blockers` must map names to positive integers"]
+    if sum(blockers.values()) != corp.get("rejected"):
+        errors.append(
+            f"Results file `{EXTERNAL_BATTERIES}.rejection_blockers` sums to {sum(blockers.values())} "
+            f"but the corpus records rejected={corp.get('rejected')}"
+        )
+    if blockers.get("mutual_cycle", 0) != corp.get("rejected_not_lowered"):
+        errors.append(
+            f"Results file `{EXTERNAL_BATTERIES}.rejection_blockers.mutual_cycle` is "
+            f"{blockers.get('mutual_cycle', 0)} but rejected_not_lowered={corp.get('rejected_not_lowered')}"
+        )
+    return errors
 
 
 def build_live_corpora(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
@@ -1255,10 +1552,7 @@ def build_live_corpora(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
             "rejected_not_lowered": c1["rejected_not_lowered"],
             "rejected_not_lowered_reason": c1["rejected_not_lowered_reason"],
         }
-    corpora["external_batteries"] = {
-        "status": "unknown",
-        "reason": _batteries_unknown_reason(),
-    }
+    corpora[EXTERNAL_BATTERIES] = measure_external_batteries(root_dir)
     corpora["con_leche_h3_benchmark"] = measure_con_leche(root_dir)
     return corpora
 
@@ -1315,8 +1609,15 @@ def build_coverage_report(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
     }
 
 
-def results_document(report: dict[str, Any], root_dir: Path = ROOT_DIR) -> dict[str, Any]:
-    """Build the committed baseline (`scripts/lcnf_coverage_results.json`) from a live report."""
+def results_document(
+    report: dict[str, Any], root_dir: Path = ROOT_DIR, previous: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Build the committed baseline (`scripts/lcnf_coverage_results.json`) from a live report.
+
+    Without a built Batteries tree the external corpus cannot be re-measured; its committed
+    pinned measurement (`previous`, by default the results file) is carried over unchanged,
+    including its own `measured_source_commit`.
+    """
     head = _git_head(root_dir)
     corpora: dict[str, Any] = {}
     for cname, corp in report.get("corpora", {}).items():
@@ -1338,7 +1639,7 @@ def results_document(report: dict[str, Any], root_dir: Path = ROOT_DIR) -> dict[
                 for sname, sc in corp["subcorpora"].items()
             }
         corpora[cname] = entry
-    return {
+    doc: dict[str, Any] = {
         "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
         "toolchain": PINNED_TOOLCHAIN,
         "measured_source_commit": head,
@@ -1348,6 +1649,23 @@ def results_document(report: dict[str, Any], root_dir: Path = ROOT_DIR) -> dict[
         ),
         "corpora": corpora,
     }
+    ext = report.get("corpora", {}).get(EXTERNAL_BATTERIES, {})
+    if ext.get("measurement_source") == "live_invocation":
+        doc[EXTERNAL_BATTERIES] = external_batteries_provenance(ext, head)
+    elif ext.get("not_measured_code") == NO_BATTERIES_TREE:
+        if previous is None:
+            previous = _load_json(root_dir / "scripts" / "lcnf_coverage_results.json")
+        if isinstance(previous, dict) and not validate_external_batteries(previous):
+            corpora[EXTERNAL_BATTERIES] = previous["corpora"][EXTERNAL_BATTERIES]
+            doc[EXTERNAL_BATTERIES] = previous[EXTERNAL_BATTERIES]
+    return doc
+
+
+def _load_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def _validate_measured_entry(path: str, entry: Any, errors: list[str], depth: int = 0) -> None:
@@ -1480,7 +1798,9 @@ def validate_results_document(doc: Any) -> list[str]:
         errors.append("Results file `corpora` must be a JSON object")
         return errors
     for cname, entry in corpora.items():
-        _validate_measured_entry(f"corpora.{cname}", entry, errors)
+        if cname != EXTERNAL_BATTERIES:  # validated (with its provenance) just below
+            _validate_measured_entry(f"corpora.{cname}", entry, errors)
+    errors.extend(validate_external_batteries(doc))
     return errors
 
 
@@ -1526,6 +1846,7 @@ def check_coverage_report(
 ) -> dict[str, Any]:
     errors: list[str] = []
     skipped_corpora: list[str] = []
+    offline_verified: list[str] = []
     rep = report if report is not None else build_coverage_report(root_dir)
 
     digests = rep.get("bridge_source_digests")
@@ -1632,6 +1953,14 @@ def check_coverage_report(
         tot = corp["total_declarations"]
         if tot != corp["proved"] + corp["lowered_unproved"] + corp["rejected"]:
             errors.append(f"Corpus `{cname}` declaration counts do not sum to total_declarations")
+        if "rejection_blockers" in corp:
+            blockers = corp["rejection_blockers"]
+            if not isinstance(blockers, dict) or not all(
+                isinstance(k, str) and type(v) is int and v > 0 for k, v in blockers.items()
+            ):
+                errors.append(f"Corpus `{cname}` rejection_blockers must map names to positive integers")
+            elif sum(blockers.values()) != corp["rejected"]:
+                errors.append(f"Corpus `{cname}` rejection_blockers do not sum to rejected")
         rnl = corp.get("rejected_not_lowered")
         if (
             rnl is None
@@ -1726,11 +2055,34 @@ def check_coverage_report(
             base_corpora = {}
         live_corpora = rep.get("corpora", {})
         status_failed: set[str] = set()
+        ext_live = live_corpora.get(EXTERNAL_BATTERIES)
+        ext_prov = baseline_doc.get(EXTERNAL_BATTERIES) if isinstance(baseline_doc, dict) else None
+        if (
+            isinstance(ext_live, dict)
+            and ext_live.get("measurement_source") == "not_measured"
+            and ext_live.get("not_measured_code") == NO_BATTERIES_TREE
+            and isinstance(baseline_doc, dict)
+            and not validate_external_batteries(baseline_doc)
+        ):
+            # H1.0b offline mode (CI without the nightly Batteries build): the committed pinned
+            # measurement (counts and provenance) validated cleanly; nothing is compared live. A
+            # baseline that fails validation is never offline-verified, so the counted-baseline
+            # guard below names it too.
+            offline_verified.append(EXTERNAL_BATTERIES)
+        elif isinstance(ext_live, dict) and ext_live.get("measurement_source") == "live_invocation":
+            for key in ("commit_sha", "module_count", "rejection_blockers"):
+                if not isinstance(ext_prov, dict) or ext_prov.get(key) != ext_live.get(key):
+                    errors.append(
+                        f"Corpus `{EXTERNAL_BATTERIES}` `{key}` differs from scripts/lcnf_coverage_results.json "
+                        f"(file={(ext_prov or {}).get(key)!r} vs live={ext_live.get(key)!r})"
+                    )
         for cname, corp in live_corpora.items():
             if not isinstance(corp, dict):
                 errors.append(
                     f"Live corpus `{cname}` must be a JSON object, got {type(corp).__name__}"
                 )
+                continue
+            if cname in offline_verified:
                 continue
             base_c = base_corpora.get(cname)
             if isinstance(base_c, dict) and base_c.get("measurement_source") != "not_measured":
@@ -1819,8 +2171,8 @@ def check_coverage_report(
                 continue
             if not isinstance(base_c, dict):
                 continue  # already named by validate_results_document
-            if cname in status_failed:
-                continue  # already named by the counted-baseline status guard
+            if cname in status_failed or cname in offline_verified:
+                continue  # already named by the counted-baseline status guard / verified offline
             if base_c.get("measurement_source") == "not_measured":
                 # An honest baseline stub matching a live not_measured report is
                 # an intentional skip (e.g. an external corpus deliberately absent).
@@ -1884,13 +2236,24 @@ def check_coverage_report(
         "ok": len(errors) == 0,
         "errors": errors,
         "skipped_corpora": skipped_corpora,
+        "offline_verified_corpora": offline_verified,
         "report": rep,
     }
 
 
-def _ratchet_counts(rep: dict[str, Any], source: tuple[str, str | None]) -> dict[str, Any] | None:
+def _ratchet_counts(
+    rep: dict[str, Any], source: tuple[str, str | None], results: Any = None
+) -> dict[str, Any] | None:
     cname, sname = source
     corp = rep.get("corpora", {}).get(cname)
+    if (
+        cname == EXTERNAL_BATTERIES
+        and isinstance(corp, dict)
+        and corp.get("not_measured_code") == NO_BATTERIES_TREE
+        and isinstance(results, dict)
+        and not validate_external_batteries(results)
+    ):
+        corp = {"measurement_source": "live_invocation", **results["corpora"][cname]}  # offline: pinned baseline
     if not isinstance(corp, dict) or corp.get("measurement_source") != "live_invocation":
         return None
     if sname is not None:
@@ -1906,18 +2269,68 @@ def _share(n: int, total: int) -> float:
     return round(n / total, 4) if total else 0.0
 
 
-def ratchet_report(rep: dict[str, Any], root_dir: Path = ROOT_DIR) -> dict[str, Any]:
+def _ratchet_external_batteries(rep: dict[str, Any], results: Any) -> dict[str, Any]:
+    """Pins and blocker summary of the external Batteries corpus for the ratchet file.
+
+    A live measurement in `rep` is the only source when present, so live counts are never
+    paired with stale committed metadata. The validated committed results are used only in
+    offline mode (no Batteries tree, `NO_BATTERIES_TREE`).
+    """
+    unknown = {"status": "unknown", "reason": "no valid pinned external Batteries measurement"}
+    live = rep.get("corpora", {}).get(EXTERNAL_BATTERIES)
+    if not isinstance(live, dict):
+        return unknown
+    if live.get("measurement_source") == "live_invocation":
+        blockers = live.get("rejection_blockers")
+        if (
+            _ratchet_counts(rep, (EXTERNAL_BATTERIES, None)) is None
+            or not isinstance(blockers, dict)
+            or not all(isinstance(k, str) and type(v) is int and v > 0 for k, v in blockers.items())
+            or not isinstance(live.get("commit_sha"), str)
+            or type(live.get("module_count")) is not int
+        ):
+            return unknown
+        prov, corp = external_batteries_provenance(live, ""), live
+    elif (
+        live.get("not_measured_code") == NO_BATTERIES_TREE
+        and isinstance(results, dict)
+        and not validate_external_batteries(results)
+    ):
+        prov, corp = results[EXTERNAL_BATTERIES], results["corpora"][EXTERNAL_BATTERIES]
+    else:
+        return unknown
+    return {
+        "status": "measured",
+        "repository": prov["repository"],
+        "commit_sha": prov["commit_sha"],
+        "module_count": prov["module_count"],
+        "rejected": corp["rejected"],
+        "distinct_rejection_blockers": len(prov["rejection_blockers"]),
+        "top_rejection_blockers": [
+            {"blocker": k, "count": v, "share_of_rejected": _share(v, corp["rejected"])}
+            for k, v in sorted(prov["rejection_blockers"].items(), key=lambda kv: (-kv[1], kv[0]))[
+                :RATCHET_TOP_BLOCKERS
+            ]
+        ],
+    }
+
+
+def ratchet_report(rep: dict[str, Any], root_dir: Path = ROOT_DIR, results: Any = None) -> dict[str, Any]:
     """Machine-readable H1 coverage summary (`benchmarks/h1_coverage_ratchet.json`).
 
     Deterministic for a given tree: it carries no date or HEAD, so `--check` compares it
-    byte-for-byte with the committed file.
+    byte-for-byte with the committed file. The external Batteries entry comes from the
+    results document (`results`, by default the committed file), which `--check` has
+    compared with the live measurement whenever a Batteries tree is present.
     """
     sys.path.insert(0, str(root_dir / "scripts"))
     import h1_mutant_matrix as mm
 
+    if results is None:
+        results = _load_json(root_dir / "scripts" / "lcnf_coverage_results.json")
     corpora: dict[str, Any] = {}
     for label, cfg in H1_COVERAGE_RATCHET["corpora"].items():
-        counts = _ratchet_counts(rep, cfg["source"])
+        counts = _ratchet_counts(rep, cfg["source"], results)
         cname, sname = cfg["source"]
         entry: dict[str, Any] = {"source": cname if sname is None else f"{cname}.{sname}"}
         if counts is None:
@@ -1960,7 +2373,7 @@ def ratchet_report(rep: dict[str, Any], root_dir: Path = ROOT_DIR) -> dict[str, 
             "ratchet": dict(H1_COVERAGE_RATCHET["matrix"]),
         },
         "corpora": corpora,
-        "external_batteries": rep.get("corpora", {}).get("external_batteries", {"status": "unknown"}),
+        "external_batteries": _ratchet_external_batteries(rep, results),
     }
 
 
@@ -1988,6 +2401,19 @@ def check_coverage_ratchet(doc: dict[str, Any], committed: Any) -> list[str]:
             errors.append(f"Ratchet: corpus `{label}` ({entry['source']}) was not measured live")
             continue
         floor = entry["ratchet"]["proved_share_floor"]
+        counts = [entry.get(f) for f in ("total_declarations", "proved", "lowered_unproved")]
+        floors = [floor.get("proved"), floor.get("total_declarations"), entry["ratchet"].get("max_lowered_unproved")]
+        if not all(type(v) is int and v >= 0 for v in counts + floors):
+            errors.append(f"Ratchet: corpus `{label}` ({entry['source']}) has non-integer or negative counts/bounds")
+            continue
+        if entry["total_declarations"] <= 0 or floor["total_declarations"] <= 0:
+            # 0/0 would pass the cross-multiplied floor (0 * t < p * 0 is False).
+            errors.append(
+                f"Ratchet: corpus `{label}` ({entry['source']}) has total_declarations="
+                f"{entry['total_declarations']} (floor {floor['total_declarations']}); an empty corpus "
+                f"cannot satisfy proved_share_floor"
+            )
+            continue
         if entry["proved"] * floor["total_declarations"] < floor["proved"] * entry["total_declarations"]:
             errors.append(
                 f"Ratchet: corpus `{label}` proved share {entry['proved']}/{entry['total_declarations']} "
@@ -2033,7 +2459,11 @@ class TestLcnfCoverage(unittest.TestCase):
         )
         bat = rep["corpora"]["std_init_and_c2"]
         self.assertEqual(bat["measurement_source"], "live_invocation")
-        self.assertEqual(rep["corpora"]["external_batteries"]["status"], "unknown")
+        ext = rep["corpora"][EXTERNAL_BATTERIES]
+        self.assertIn(ext["measurement_source"], ("live_invocation", "not_measured"))
+        if ext["measurement_source"] == "not_measured":
+            self.assertEqual(ext["not_measured_code"], NO_BATTERIES_TREE)
+            self.assertIn(EXTERNAL_BATTERIES, chk["offline_verified_corpora"])
         self.assertGreater(bat["total_declarations"], 0)
         self.assertEqual(
             bat["total_declarations"],
@@ -2326,7 +2756,11 @@ class TestLcnfCoverage(unittest.TestCase):
             if "subcorpora" in entry:
                 corp["subcorpora"] = json.loads(json.dumps(entry["subcorpora"]))
             corpora[cname] = corp
-        corpora["external_batteries"] = {"status": "unknown", "reason": "test unknown corpus"}
+        corpora[EXTERNAL_BATTERIES] = {  # the CI shape: no Batteries tree, verified offline
+            "measurement_source": "not_measured",
+            "not_measured_code": NO_BATTERIES_TREE,
+            "reason": "no built Batteries tree (test fixture)",
+        }
         corpora["con_leche_h3_benchmark"] = {
             "measurement_source": "not_measured",
             "reason": "no prebuilt pinned con-leche tree (test fixture)",
@@ -2354,6 +2788,7 @@ class TestLcnfCoverage(unittest.TestCase):
         self.assertTrue(chk["ok"], chk["errors"])
         self.assertIn("con_leche_h3_benchmark", chk["skipped_corpora"])
         self.assertNotIn("external_batteries", chk["skipped_corpora"])
+        self.assertEqual(chk["offline_verified_corpora"], [EXTERNAL_BATTERIES])
 
     def test_check_rejects_arbitrary_nested_subcorpus_mutation(self) -> None:
         # The reproduced defect: mutating `subcorpora.std_init_data.proved`
@@ -2888,7 +3323,9 @@ unsafe def main (_args : List String) : IO Unit := do
             "measurement_source": "not_measured",
             "reason": "stub",
         }
-        chk_unk = check_coverage_report(ROOT_DIR, rep, results=stub_vs_unknown)
+        rep_unk = json.loads(json.dumps(rep))
+        rep_unk["corpora"][EXTERNAL_BATTERIES] = {"status": "unknown", "reason": "test unknown corpus"}
+        chk_unk = check_coverage_report(ROOT_DIR, rep_unk, results=stub_vs_unknown)
         self.assertFalse(chk_unk["ok"])
         self.assertTrue(any("external_batteries" in e and "unknown" in e for e in chk_unk["errors"]), chk_unk["errors"])
 
@@ -2900,21 +3337,403 @@ unsafe def main (_args : List String) : IO Unit := do
         # claim the measurement does not perform is dishonest output.
         self.assertNotIn("expandCompilerAuxDecls", CORPUS_SCOPES["c1_corpus"])
 
-    def test_std_init_and_c2_renamed_and_external_batteries_separate_unknown(self) -> None:
-        # Point 3: the corpus holding Init/Std + C2 is named `std_init_and_c2` (not
-        # a misleading Batteries name), and external Batteries is its own top-level
-        # corpus entry with status `unknown`.
+    def test_std_init_and_c2_renamed_and_external_batteries_separate_corpus(self) -> None:
+        # Point 3: the corpus holding Init/Std + C2 is named `std_init_and_c2` (not a
+        # misleading Batteries name), and external Batteries (H1.0b) is its own top-level
+        # corpus: measured live with a blocker breakdown, or offline with no number.
         self.assertIn("std_init_and_c2", CORPUS_SCOPES)
         self.assertEqual(set(CORPUS_SCOPES.keys()), {"std_init_and_c2", "c1_corpus"})
         rep = build_coverage_report(ROOT_DIR)
         corpora = rep["corpora"]
         self.assertIn("std_init_and_c2", corpora)
-        self.assertIn("external_batteries", corpora)
-        ext = corpora["external_batteries"]
-        self.assertEqual(ext.get("status"), "unknown")
-        self.assertTrue(ext.get("reason"))
-        for field in RESULT_FIELDS:
-            self.assertNotIn(field, ext)
+        ext = corpora[EXTERNAL_BATTERIES]
+        self.assertTrue(ext.get("reason") or ext.get("rejection_blockers"))
+        if ext["measurement_source"] == "live_invocation":
+            self.assertEqual(ext["commit_sha"], PINNED_BATTERIES_REV)
+            self.assertEqual(ext["module_count"], BATTERIES_PINNED_MODULE_COUNTS[PINNED_BATTERIES_REV])
+            self.assertEqual(sum(ext["rejection_blockers"].values()), ext["rejected"])
+        else:
+            for field in RESULT_FIELDS:
+                self.assertNotIn(field, ext)
+
+    # ------------------------------------------------------------------
+    # H1.0b: external Batteries corpus, measured at the pinned revision and
+    # verified offline in CI (no network, no Batteries build).
+    # ------------------------------------------------------------------
+
+    def _ext_live_from_baseline(self) -> dict[str, Any]:
+        base = self._v_committed_baseline()
+        rep = self._v_fake_live_report()
+        prov = base[EXTERNAL_BATTERIES]
+        rep["corpora"][EXTERNAL_BATTERIES] = {
+            "measurement_source": "live_invocation",
+            **base["corpora"][EXTERNAL_BATTERIES],
+            "commit_sha": prov["commit_sha"],
+            "module_count": prov["module_count"],
+            "rejection_blockers": dict(prov["rejection_blockers"]),
+        }
+        return rep
+
+    def test_external_batteries_committed_measurement_is_pinned_and_consistent(self) -> None:
+        base = self._v_committed_baseline()
+        self.assertEqual(validate_external_batteries(base), [])
+        corp, prov = base["corpora"][EXTERNAL_BATTERIES], base[EXTERNAL_BATTERIES]
+        self.assertGreater(corp["total_declarations"], 0)
+        self.assertEqual(prov["commit_sha"], PINNED_BATTERIES_REV)
+        self.assertIsNone(_batteries_pin_error(ROOT_DIR))
+        self.assertEqual(sum(prov["rejection_blockers"].values()), corp["rejected"])
+        ratchet = json.loads(RATCHET_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(ratchet["external_batteries"]["status"], "measured")
+        self.assertEqual(ratchet["corpora"][EXTERNAL_BATTERIES]["total_declarations"], corp["total_declarations"])
+
+    def test_external_batteries_offline_check_rejects_tampered_baseline(self) -> None:
+        rep = self._v_fake_live_report()
+        ok = check_coverage_report(ROOT_DIR, rep, results=self._v_committed_baseline())
+        self.assertTrue(ok["ok"], ok["errors"])
+        mutations: list[tuple[str, Any, str]] = [
+            ("commit", lambda d: d[EXTERNAL_BATTERIES].update(commit_sha="0" * 40), "commit_sha"),
+            ("modules", lambda d: d[EXTERNAL_BATTERIES].update(module_count=194), "module_count"),
+            ("blocker sum", lambda d: d[EXTERNAL_BATTERIES]["rejection_blockers"].update(mutual_cycle=1), "mutual_cycle"),
+            ("blocker type", lambda d: d[EXTERNAL_BATTERIES]["rejection_blockers"].update(x="1"), "positive integers"),
+            ("extra key", lambda d: d[EXTERNAL_BATTERIES].update(note=1), "unexpected keys"),
+            ("no provenance", lambda d: d.pop(EXTERNAL_BATTERIES), "provenance"),
+            ("no corpus", lambda d: d["corpora"].pop(EXTERNAL_BATTERIES), "H1.0b"),
+            (
+                "stub corpus",
+                lambda d: d["corpora"].update({EXTERNAL_BATTERIES: {"measurement_source": "not_measured", "reason": "x"}}),
+                "H1.0b",
+            ),
+            ("count drift", lambda d: d["corpora"][EXTERNAL_BATTERIES].update(rejected=1), "sum"),
+        ]
+        for label, mutate, needle in mutations:
+            bad = self._v_committed_baseline()
+            mutate(bad)
+            chk = check_coverage_report(ROOT_DIR, rep, results=bad)
+            self.assertFalse(chk["ok"], label)
+            self.assertTrue(any(needle in e for e in chk["errors"]), (label, chk["errors"]))
+        # Only the exact no-tree code is an offline skip; any other not_measured fails closed.
+        rep_bad = json.loads(json.dumps(rep))
+        del rep_bad["corpora"][EXTERNAL_BATTERIES]["not_measured_code"]
+        chk = check_coverage_report(ROOT_DIR, rep_bad, results=self._v_committed_baseline())
+        self.assertFalse(chk["ok"])
+        self.assertEqual(chk["offline_verified_corpora"], [])
+
+    def test_external_batteries_live_measurement_is_compared_with_baseline(self) -> None:
+        base = self._v_committed_baseline()
+        rep = self._ext_live_from_baseline()
+        ok = check_coverage_report(ROOT_DIR, rep, results=base)
+        self.assertTrue(ok["ok"], ok["errors"])
+        self.assertEqual(ok["offline_verified_corpora"], [])
+        drift = json.loads(json.dumps(rep))
+        blockers = drift["corpora"][EXTERNAL_BATTERIES]["rejection_blockers"]
+        a, b = list(blockers)[:2]
+        blockers[a] -= 1
+        blockers[b] += 1
+        chk = check_coverage_report(ROOT_DIR, drift, results=base)
+        self.assertTrue(any("rejection_blockers" in e and "differs" in e for e in chk["errors"]), chk["errors"])
+        drift = json.loads(json.dumps(rep))
+        drift["corpora"][EXTERNAL_BATTERIES]["proved"] += 1
+        drift["corpora"][EXTERNAL_BATTERIES]["rejected"] -= 1
+        chk = check_coverage_report(ROOT_DIR, drift, results=base)
+        self.assertTrue(any("external_batteries" in e and "proved=" in e for e in chk["errors"]), chk["errors"])
+
+    def test_external_batteries_ratchet_and_results_are_identical_offline_and_live(self) -> None:
+        base = self._v_committed_baseline()
+        offline, live = self._v_fake_live_report(), self._ext_live_from_baseline()
+        for rep in (offline, live):
+            rep["lcnf_constructor_matrix"]["summary"] = {"total": 1, "proved": 1, "lowered_unproved": 0, "rejected": 0}
+        r_off, r_live = ratchet_report(offline, ROOT_DIR, base), ratchet_report(live, ROOT_DIR, base)
+        self.assertEqual(r_off["corpora"][EXTERNAL_BATTERIES], r_live["corpora"][EXTERNAL_BATTERIES])
+        self.assertEqual(r_off["external_batteries"], r_live["external_batteries"])
+        committed = json.loads(RATCHET_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(r_off["external_batteries"], committed["external_batteries"])
+        top = r_off["external_batteries"]["top_rejection_blockers"]
+        self.assertEqual([t["count"] for t in top], sorted((t["count"] for t in top), reverse=True))
+        doc = results_document(offline, ROOT_DIR, previous=base)
+        self.assertEqual(doc["corpora"][EXTERNAL_BATTERIES], base["corpora"][EXTERNAL_BATTERIES])
+        self.assertEqual(doc[EXTERNAL_BATTERIES], base[EXTERNAL_BATTERIES])
+        self.assertEqual(validate_external_batteries(results_document(live, ROOT_DIR)), [])
+
+    def test_external_batteries_measurement_fails_closed_on_drift_wrong_tree_or_partial(self) -> None:
+        import shutil
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / BATTERIES_PACKAGE_DIR
+            pkg.mkdir(parents=True)
+            for name in ("lake-manifest.json", "lakefile.toml"):
+                shutil.copy(ROOT_DIR / BATTERIES_PACKAGE_DIR / name, pkg / name)
+            tree = root / "oleans"
+            (tree / "Batteries").mkdir(parents=True)
+            (tree / "Batteries.olean").write_bytes(b"")
+            (tree / "Batteries" / "Lean.olean").write_bytes(b"")
+
+            def measure(**env: str) -> dict[str, Any]:
+                _BATTERIES_CACHE.clear()
+                with mock.patch.dict(os.environ, env, clear=False):
+                    for k in (BATTERIES_OLEANS_ENV, REQUIRE_EXTERNAL_BATTERIES_ENV):
+                        if k not in env:
+                            os.environ.pop(k, None)
+                    return measure_external_batteries(root)
+
+            absent = measure()
+            self.assertEqual(absent["measurement_source"], "not_measured")
+            self.assertEqual(absent["not_measured_code"], NO_BATTERIES_TREE)
+            self.assertEqual(measure(**{REQUIRE_EXTERNAL_BATTERIES_ENV: "1"})["error_code"], "external_batteries_required")
+            self.assertEqual(measure(**{BATTERIES_OLEANS_ENV: str(root / "nope")})["error_code"], "batteries_tree_missing")
+            with mock.patch(f"{__name__}._git_head", return_value="f" * 40):
+                (tree / ".git").mkdir()
+                wrong = measure(**{BATTERIES_OLEANS_ENV: str(tree)})
+            self.assertEqual(wrong["error_code"], "batteries_revision_mismatch")
+            with mock.patch(f"{__name__}._git_head", return_value=PINNED_BATTERIES_REV):
+                partial = measure(**{BATTERIES_OLEANS_ENV: str(tree)})
+            self.assertEqual(partial["error_code"], "batteries_module_count_mismatch")
+            lakefile = pkg / "lakefile.toml"
+            lakefile.write_text(lakefile.read_text(encoding="utf-8").replace(PINNED_BATTERIES_REV, "0" * 40))
+            self.assertEqual(measure()["error_code"], "batteries_pin_drift")
+        _BATTERIES_CACHE.clear()
+
+    # --- Adversarial review of #521 (W2-H1.0b) regressions ---------------------------
+
+    def test_review521_offline_check_never_verifies_tampered_counts(self) -> None:
+        # Blocking 1: a baseline whose provenance is intact but whose corpus counts are
+        # malformed was still listed as offline-verified.
+        rep = self._v_fake_live_report()
+        for label, field, value in (("str", "proved", "59"), ("bool", "rejected_not_lowered", True), ("missing", "proved", None)):
+            bad = self._v_committed_baseline()
+            if value is None:
+                del bad["corpora"][EXTERNAL_BATTERIES][field]
+            else:
+                bad["corpora"][EXTERNAL_BATTERIES][field] = value
+            self.assertTrue(validate_external_batteries(bad), label)
+            chk = check_coverage_report(ROOT_DIR, rep, results=bad)
+            self.assertFalse(chk["ok"], label)
+            self.assertEqual(chk["offline_verified_corpora"], [], label)
+            self.assertTrue(any(f"corpora.{EXTERNAL_BATTERIES}" in e and field in e for e in chk["errors"]), chk["errors"])
+
+    def _run_main(self, argv: list[str], **patches: Any) -> tuple[int, str, str]:
+        import contextlib
+        import io
+        from unittest import mock
+
+        out, err = io.StringIO(), io.StringIO()
+        m = sys.modules[__name__]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(sys, "argv", ["lcnf_coverage.py", *argv]))
+            for name, value in patches.items():
+                stack.enter_context(mock.patch.object(m, name, value))
+            stack.enter_context(contextlib.redirect_stdout(out))
+            stack.enter_context(contextlib.redirect_stderr(err))
+            code = main()
+        return code, out.getvalue(), err.getvalue()
+
+    def test_review521_main_offline_check_on_tampered_baseline_fails_without_keyerror(self) -> None:
+        # Blocking 1: `main()` raised `KeyError: 'proved'` printing the offline summary
+        # when the tampered baseline left the ratchet entry without counts.
+        rep = self._v_fake_live_report()
+        bad = self._v_committed_baseline()
+        bad["corpora"][EXTERNAL_BATTERIES]["proved"] = "59"
+        real_check = check_coverage_report
+        code, out, err = self._run_main(
+            ["--check"],
+            check_coverage_report=lambda root, **kw: real_check(root, rep, results=bad),
+            _load_json=lambda path: json.loads(json.dumps(bad)),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("external_batteries=skipped", out)
+        self.assertIn("must be an integer", err)
+        # Defence in depth: even if a corpus were listed offline-verified while the ratchet
+        # entry has no counts, the summary line degrades to an error instead of raising.
+        forged = real_check(ROOT_DIR, rep, results=self._v_committed_baseline())
+        forged["offline_verified_corpora"] = [EXTERNAL_BATTERIES]
+        code, out, _ = self._run_main(
+            ["--check"],
+            check_coverage_report=lambda root, **kw: forged,
+            _load_json=lambda path: None,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("external_batteries=error (offline baseline unusable)", out)
+
+    def test_review521_zero_total_declarations_cannot_bypass_proved_share_floor(self) -> None:
+        # Blocking 2: 0/0 passed `0 * 10658 < 59 * 0` (False) in the ratchet.
+        rep = self._v_fake_live_report()
+        zero = self._v_committed_baseline()
+        zero["corpora"][EXTERNAL_BATTERIES].update(
+            total_declarations=0, proved=0, lowered_unproved=0, rejected=0, rejected_not_lowered=0
+        )
+        zero[EXTERNAL_BATTERIES]["rejection_blockers"] = {}
+        self.assertTrue(any("must be > 0" in e for e in validate_external_batteries(zero)))
+        chk = check_coverage_report(ROOT_DIR, rep, results=zero)
+        self.assertFalse(chk["ok"])
+        self.assertEqual(chk["offline_verified_corpora"], [])
+        ratchet = ratchet_report(rep, ROOT_DIR, self._v_committed_baseline())
+        for label in ratchet["corpora"]:
+            doc = json.loads(json.dumps(ratchet))
+            doc["corpora"][label].update(total_declarations=0, proved=0, lowered_unproved=0, rejected=0)
+            errs = check_coverage_ratchet(doc, doc)
+            self.assertTrue(any(f"corpus `{label}`" in e and "total_declarations=0" in e for e in errs), (label, errs))
+        doc = json.loads(json.dumps(ratchet))
+        doc["corpora"][EXTERNAL_BATTERIES]["proved"] = True
+        self.assertTrue(any("non-integer" in e for e in check_coverage_ratchet(doc, doc)))
+        # bool provenance integers are rejected too (True == 1 must not pass as a count).
+        b = self._v_committed_baseline()
+        b[EXTERNAL_BATTERIES]["module_count"] = float(b[EXTERNAL_BATTERIES]["module_count"])
+        self.assertTrue(any("module_count" in e for e in validate_external_batteries(b)))
+        b = self._v_committed_baseline()
+        b[EXTERNAL_BATTERIES]["rejection_blockers"]["mutual_cycle"] = True
+        self.assertTrue(validate_external_batteries(b))
+
+    def test_review521_batteries_pin_error_parses_lake_files_structurally(self) -> None:
+        # Blocking 3: substring matching on `lakefile.toml` and unvalidated manifest shape.
+        import shutil
+
+        src = ROOT_DIR / BATTERIES_PACKAGE_DIR
+        good_manifest = (src / "lake-manifest.json").read_text(encoding="utf-8")
+        good_lakefile = (src / "lakefile.toml").read_text(encoding="utf-8")
+        manifest_obj = json.loads(good_manifest)
+        other = "0" * 40
+
+        def pkg_with(manifest: Any = None, lakefile: str | None = None) -> str | None:
+            with tempfile.TemporaryDirectory() as tmp:
+                pkg = Path(tmp) / BATTERIES_PACKAGE_DIR
+                pkg.mkdir(parents=True)
+                shutil.copy(src / "lake-manifest.json", pkg / "lake-manifest.json")
+                shutil.copy(src / "lakefile.toml", pkg / "lakefile.toml")
+                if manifest is not None:
+                    (pkg / "lake-manifest.json").write_text(
+                        manifest if isinstance(manifest, str) else json.dumps(manifest), encoding="utf-8"
+                    )
+                if lakefile is not None:
+                    (pkg / "lakefile.toml").write_text(lakefile, encoding="utf-8")
+                return _batteries_pin_error(Path(tmp))
+
+        self.assertIsNone(pkg_with())
+
+        def pkgs(*entries: Any) -> dict[str, Any]:
+            return {**manifest_obj, "packages": list(entries)}
+
+        good_pkg = manifest_obj["packages"][0]
+        manifest_cases = {
+            "not an object": [1, 2],
+            "packages not a list": {**manifest_obj, "packages": {"batteries": good_pkg}},
+            "package not an object": pkgs(good_pkg, "batteries"),
+            "rev not a string": pkgs({**good_pkg, "rev": 7}),
+            "two revisions": pkgs(good_pkg, {**good_pkg, "rev": other}),
+            "drifted": pkgs({**good_pkg, "rev": other}),
+            "no batteries": pkgs(),
+            "malformed json": "{",
+        }
+        for label, manifest in manifest_cases.items():
+            msg = pkg_with(manifest=manifest)
+            self.assertIsNotNone(msg, label)
+            self.assertIn("lake-manifest.json", msg, label)
+            self.assertNotIn("lakefile.toml", msg, label)
+        self.assertIn("7", pkg_with(manifest=pkgs({**good_pkg, "rev": 7})))
+        lakefile_cases = {
+            # The old substring check accepted the pin in a comment or another table.
+            "pin only in comment": good_lakefile.replace(f'rev = "{PINNED_BATTERIES_REV}"', f'rev = "{other}"')
+            + f'\n# rev = "{PINNED_BATTERIES_REV}"\n',
+            "pin on another require": good_lakefile.replace(PINNED_BATTERIES_REV, other)
+            + f'\n[[require]]\nname = "aesop"\ngit = "https://example.invalid/aesop"\nrev = "{PINNED_BATTERIES_REV}"\n',
+            "drifted": good_lakefile.replace(PINNED_BATTERIES_REV, other),
+            "no require": 'name = "c2-batteries"\n',
+            "rev not a string": good_lakefile.replace(f'"{PINNED_BATTERIES_REV}"', "7"),
+            "malformed toml": "[[require]\n",
+        }
+        for label, lakefile in lakefile_cases.items():
+            msg = pkg_with(lakefile=lakefile)
+            self.assertIsNotNone(msg, label)
+            self.assertIn("lakefile.toml", msg, label)
+            self.assertNotIn("lake-manifest.json", msg, label)
+
+    def test_review521_ratchet_external_batteries_follows_live_measurement(self) -> None:
+        # Blocking 4: with `results=None`, a live corpus' counts were paired with the
+        # committed (stale) blockers/metadata.
+        live = self._ext_live_from_baseline()
+        live["lcnf_constructor_matrix"]["summary"] = {"total": 1, "proved": 1, "lowered_unproved": 0, "rejected": 0}
+        ext = live["corpora"][EXTERNAL_BATTERIES]
+        ext["rejection_blockers"] = {"new blocker `_`": ext["rejected"] - ext["rejected_not_lowered"]} | (
+            {"mutual_cycle": ext["rejected_not_lowered"]} if ext["rejected_not_lowered"] else {}
+        )
+        ext["module_count"] = 196
+        r = ratchet_report(live, ROOT_DIR)  # results=None: committed file is on disk
+        eb = r["external_batteries"]
+        self.assertEqual(eb["module_count"], 196)
+        self.assertEqual(eb["distinct_rejection_blockers"], len(ext["rejection_blockers"]))
+        self.assertEqual(eb["top_rejection_blockers"][0]["blocker"], "new blocker `_`")
+        self.assertEqual(eb["rejected"], r["corpora"][EXTERNAL_BATTERIES]["rejected"])
+        # Offline (no tree), the validated committed measurement is used even when results=None.
+        offline = self._v_fake_live_report()
+        offline["lcnf_constructor_matrix"]["summary"] = live["lcnf_constructor_matrix"]["summary"]
+        committed = json.loads(RATCHET_FILE.read_text(encoding="utf-8"))
+        self.assertEqual(ratchet_report(offline, ROOT_DIR)["external_batteries"], committed["external_batteries"])
+        # Any other non-live state is unknown, not the stale committed block.
+        err = json.loads(json.dumps(offline))
+        err["corpora"][EXTERNAL_BATTERIES] = {"measurement_source": "error", "error_code": "x", "reason": "x"}
+        self.assertEqual(ratchet_report(err, ROOT_DIR)["external_batteries"]["status"], "unknown")
+        bad_live = json.loads(json.dumps(live))
+        bad_live["corpora"][EXTERNAL_BATTERIES]["rejection_blockers"] = ["x"]
+        self.assertEqual(ratchet_report(bad_live, ROOT_DIR)["external_batteries"]["status"], "unknown")
+
+    def test_review521_malformed_live_rejection_blockers_are_named_errors(self) -> None:
+        live = self._ext_live_from_baseline()
+        for bad in (["mutual_cycle"], "x", {"x": "3"}, {"x": True}, {"x": None}):
+            rep = json.loads(json.dumps(live))
+            rep["corpora"][EXTERNAL_BATTERIES]["rejection_blockers"] = bad
+            chk = check_coverage_report(ROOT_DIR, rep, results=self._v_committed_baseline())
+            self.assertFalse(chk["ok"], bad)
+            self.assertTrue(any("rejection_blockers must map" in e for e in chk["errors"]), (bad, chk["errors"]))
+
+    def test_review521_relative_batteries_oleans_env_finds_ancestor_git(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pkg = root / BATTERIES_PACKAGE_DIR
+            pkg.mkdir(parents=True)
+            for name in ("lake-manifest.json", "lakefile.toml"):
+                (pkg / name).write_text((ROOT_DIR / BATTERIES_PACKAGE_DIR / name).read_text(encoding="utf-8"))
+            checkout = root / "batteries"
+            tree = checkout / ".lake" / "build" / "lib" / "lean"
+            tree.mkdir(parents=True)
+            (checkout / ".git").mkdir()
+            (tree / "Batteries.olean").write_bytes(b"")
+            seen: list[Path] = []
+
+            def head(p: Path) -> str:
+                seen.append(p)
+                return PINNED_BATTERIES_REV
+
+            cwd = os.getcwd()
+            _BATTERIES_CACHE.clear()
+            try:
+                os.chdir(tree)
+                with mock.patch.dict(os.environ, {BATTERIES_OLEANS_ENV: "."}), mock.patch(
+                    f"{__name__}._git_head", side_effect=head
+                ):
+                    os.environ.pop(REQUIRE_EXTERNAL_BATTERIES_ENV, None)
+                    res = measure_external_batteries(root)
+            finally:
+                os.chdir(cwd)
+                _BATTERIES_CACHE.clear()
+            self.assertEqual([p.resolve() for p in seen], [checkout.resolve()])
+            self.assertEqual(res["error_code"], "batteries_module_count_mismatch")
+
+    def test_rejection_blocker_normalization_erases_names(self) -> None:
+        self.assertEqual(normalize_rejection_blocker("mutual_cycle"), "mutual_cycle")
+        self.assertEqual(
+            normalize_rejection_blocker("lowerer:[lean-native] Unsupported constructor `Foo.bar`"),
+            "Unsupported constructor `_`",
+        )
+        self.assertEqual(
+            normalize_rejection_blocker(
+                "lowerer:[lean-native] unsupported self-tail recursion in A.b._at_.C.spec_0: no qualified loop lowering"
+            ),
+            "unsupported self-tail recursion in _: no qualified loop lowering",
+        )
+        out = "AUDIT_REJECT:mutual_cycle\nAUDIT_REJECT:lowerer:x `a`\nAUDIT_REJECT:lowerer:x `b`\nAUDIT_RESULT:3,0,0,3,1\n"
+        self.assertEqual(list(parse_rejection_blockers(out).items()), [("x `_`", 2), ("mutual_cycle", 1)])
 
     def test_con_leche_reports_natoppins_exclusion_and_rejects_partial_tree(self) -> None:
         # Point 4: con-leche output must state the NatOpPins exclusion and its reason
@@ -3423,14 +4242,15 @@ def main() -> int:
         return 2
 
     chk = check_coverage_report(ROOT_DIR, require_results=args.check)
-    ratchet = ratchet_report(chk["report"], ROOT_DIR)
+    new_results = results_document(chk["report"], ROOT_DIR) if args.write_results else None
+    ratchet = ratchet_report(chk["report"], ROOT_DIR, new_results)
     if args.check:
         ratchet_errors = check_coverage_ratchet(ratchet, _load_committed_ratchet())
         chk["errors"].extend(ratchet_errors)
         chk["ok"] = chk["ok"] and not ratchet_errors
     if args.write_results:
         RESULTS_FILE.write_text(
-            json.dumps(results_document(chk["report"], ROOT_DIR), indent=2, sort_keys=True) + "\n",
+            json.dumps(new_results, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
         print(f"[lcnf-coverage] wrote {RESULTS_FILE.relative_to(ROOT_DIR)}", file=sys.stderr)
@@ -3460,10 +4280,21 @@ def main() -> int:
         for label, cname in (
             ("std_init_and_c2", "std_init_and_c2"),
             ("c1", "c1_corpus"),
+            ("external_batteries", EXTERNAL_BATTERIES),
             ("con_leche", "con_leche_h3_benchmark"),
         ):
             corp = corpora.get(cname, {})
-            if corp.get("measurement_source") == "live_invocation":
+            base = ratchet["corpora"].get(EXTERNAL_BATTERIES, {})
+            if cname in chk["offline_verified_corpora"] and not (
+                type(base.get("proved")) is int and type(base.get("total_declarations")) is int
+            ):
+                parts.append(f"{label}=error (offline baseline unusable)")
+            elif cname in chk["offline_verified_corpora"]:
+                parts.append(
+                    f"{label}={base['proved']}/{base['total_declarations']} proved "
+                    f"(offline: committed measurement pinned at {PINNED_BATTERIES_REV[:8]})"
+                )
+            elif corp.get("measurement_source") == "live_invocation":
                 parts.append(
                     f"{label}={corp['proved']}/{corp['total_declarations']} proved "
                     f"(+{corp['lowered_unproved']} vacuous_local_call, "

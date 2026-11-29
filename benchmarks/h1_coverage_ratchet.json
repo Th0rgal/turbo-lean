@@ -51,11 +51,84 @@
       "rejected_share": 0.0,
       "source": "std_init_and_c2.c2_lake_packages",
       "total_declarations": 32
+    },
+    "external_batteries": {
+      "lowered_unproved": 1060,
+      "lowered_unproved_share": 0.0995,
+      "proved": 59,
+      "proved_share": 0.0055,
+      "ratchet": {
+        "max_lowered_unproved": 1060,
+        "proved_share_floor": {
+          "proved": 59,
+          "total_declarations": 10658
+        }
+      },
+      "rejected": 9539,
+      "rejected_share": 0.895,
+      "source": "external_batteries",
+      "total_declarations": 10658
     }
   },
   "external_batteries": {
-    "reason": "External `leanprover-community/batteries` modules beyond `Init.Data.*` and `Std.Data.*` are not measured by this invocation (`C2x` adds the nightly Batteries checkout); reported as unknown rather than estimated.",
-    "status": "unknown"
+    "commit_sha": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+    "distinct_rejection_blockers": 21,
+    "module_count": 195,
+    "rejected": 9539,
+    "repository": "https://github.com/leanprover-community/batteries.git",
+    "status": "measured",
+    "top_rejection_blockers": [
+      {
+        "blocker": "unsupported string literal",
+        "count": 1845,
+        "share_of_rejected": 0.1934
+      },
+      {
+        "blocker": "Unsupported non-scalar argument of type `_`",
+        "count": 1568,
+        "share_of_rejected": 0.1644
+      },
+      {
+        "blocker": "Unsupported partial application (`_`) in Stage 1B",
+        "count": 915,
+        "share_of_rejected": 0.0959
+      },
+      {
+        "blocker": "Unsupported payload-carrying constructor `_` in Stage 1B",
+        "count": 776,
+        "share_of_rejected": 0.0814
+      },
+      {
+        "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
+        "count": 721,
+        "share_of_rejected": 0.0756
+      },
+      {
+        "blocker": "unsupported erased runtime argument in pure core",
+        "count": 628,
+        "share_of_rejected": 0.0658
+      },
+      {
+        "blocker": "unsupported self-tail recursion in _: no qualified loop lowering",
+        "count": 574,
+        "share_of_rejected": 0.0602
+      },
+      {
+        "blocker": "Unsupported parameter `_` of `_` type `_` (runtime Nat, tagged object, or function/closure type)",
+        "count": 492,
+        "share_of_rejected": 0.0516
+      },
+      {
+        "blocker": "Unsupported constructor `_`",
+        "count": 367,
+        "share_of_rejected": 0.0385
+      },
+      {
+        "blocker": "Unsupported signed integer type (`_` / `_`) in `_`",
+        "count": 326,
+        "share_of_rejected": 0.0342
+      }
+    ]
   },
   "lcnf_constructor_matrix": {
     "lowered_unproved": 2,
