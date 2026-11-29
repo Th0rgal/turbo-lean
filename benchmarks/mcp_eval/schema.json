@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "title": "H2-MCP-2 pinned MCP evaluation corpus",
+  "description": "Pinned Lean 4 obligations used by scripts/bench_mcp_eval.py. Each obligation is a real declaration from this repository (or a miniF2F-style arithmetic stand-in whose statement is fully recorded here). The harness never fetches the corpus and never calls an external model in --validate-only, --dry-run, --mock-runner, or --self-test.",
+  "obligation": {
+    "type": "object",
+    "required": [
+      "id",
+      "category",
+      "difficulty",
+      "error_pattern",
+      "source",
+      "name",
+      "statement",
+      "expected_sound"
+    ],
+    "properties": {
+      "id": {
+        "type": "string",
+        "pattern": "^mcp-eval-[0-9]{3}$",
+        "description": "Stable unique id. Ordering of the file is the canonical order."
+      },
+      "category": {
+        "enum": ["scalar", "adt", "leannative", "minif2f"]
+      },
+      "difficulty": {
+        "enum": ["easy", "medium", "hard"]
+      },
+      "error_pattern": {
+        "enum": ["omega", "arith", "simp", "rw", "adt", "cases", "unknown_ident", "type_mismatch", "multi_hole"]
+      },
+      "source": {
+        "type": "object",
+        "required": ["kind", "repo"],
+        "properties": {
+          "kind": {"enum": ["repo_theorem", "minif2f_style"]},
+          "repo": {"type": "string"},
+          "path": {"type": "string"},
+          "line": {"type": "integer", "minimum": 1},
+          "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+          "note": {"type": "string"}
+        },
+        "additionalProperties": false
+      },
+      "name": {"type": "string", "minLength": 1},
+      "statement": {"type": "string", "minLength": 1},
+      "namespace": {"type": "string"},
+      "hole": {
+        "type": "string",
+        "description": "The proof obligation presented to the agent. Defaults to `sorry`."
+      },
+      "expected_sound": {
+        "type": "boolean",
+        "description": "True iff a kernel accept of this obligation must report 0 sorryAx and 0 native_decide."
+      },
+      "tags": {
+        "type": "array",
+        "items": {"type": "string"}
+      }
+    },
+    "additionalProperties": false
+  },
+  "corpus": {
+    "type": "object",
+    "required": ["schema_version", "id", "pinned_commit", "obligation_count", "obligations"],
+    "properties": {
+      "schema_version": {"const": 1},
+      "id": {"const": "h2-mcp-2-obligations"},
+      "pinned_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+      "obligation_count": {"const": 60},
+      "notes": {"type": "string"},
+      "obligations": {
+        "type": "array",
+        "minItems": 60,
+        "maxItems": 60,
+        "items": {"$ref": "#/obligation"}
+      }
+    },
+    "additionalProperties": false
+  }
+}
