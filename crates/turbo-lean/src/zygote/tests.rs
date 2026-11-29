@@ -151,7 +151,7 @@ use super::*;
             .map(|key| (key.to_string(), raw.to_string()))
             .collect();
         let canonical = request_policy(&env);
-        assert_eq!(canonical.len(), 4);
+        assert_eq!(canonical.len(), REQUEST_POLICY_KEYS.len());
         assert!(canonical.values().all(|value| value == "a,b"));
         set_inbound_policy(env.into_iter().collect());
         let mut child = Command::new("unused");
@@ -563,7 +563,7 @@ use super::*;
             assert_eq!(request_policy(&env)[key], "a,b");
             env.insert(key.into(), String::new());
         }
-        assert_eq!(request_policy(&env).len(), 4);
+        assert_eq!(request_policy(&env).len(), REQUEST_POLICY_KEYS.len());
     }
 
     #[test]
@@ -6955,7 +6955,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert_eq!(crate::zygote::ZYGOTE_REPLAY_VERSION, 3);
         assert!(crate::zygote::verifier_provenance_ok(5, 3));
         assert!(!crate::zygote::PINNED_FFI_PACKAGES.is_empty());
-        assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 4);
+        assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 5);
         assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 5);
         assert_eq!(crate::zygote::MAX_WIRE_LINE_BYTES, 16 * 1024);
         assert_eq!(crate::zygote::IMPORT_UNAVAILABLE_CODE, "zygote_import_unavailable");

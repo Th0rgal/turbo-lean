@@ -620,10 +620,11 @@ impl TacticAccelerator for LeanNativeFastReject {
     }
 
     fn try_accelerate(&self, input: &AcceleratorInput) -> Option<AcceleratorCertificate> {
+        let backend = crate::gpu_fastcheck::effective_fastcheck_backend();
         run_fastcheck_backend_certificate(
             &input.decl_name,
             &input.stmt_src,
-            "auto",
+            &backend,
             self.name(),
             crate::gpu_fastcheck::try_lnir_fast_reject,
         )
@@ -4092,13 +4093,18 @@ impl TacticAccelerator for ExternalProcessAccelerator {
         }
         .max(1);
 
-        let mut child = Command::new(&self.spec.command[0])
+        let mut child_cmd = Command::new(&self.spec.command[0]);
+        child_cmd
             .args(&self.spec.command[1..])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .stderr(Stdio::null());
+        if let Some(backend) = crate::gpu_fastcheck::scoped_fastcheck_backend() {
+            if std::env::var_os("TURBO_LEAN_FASTCHECK_BACKEND").is_none() {
+                child_cmd.env("TURBO_LEAN_FASTCHECK_BACKEND", backend);
+            }
+        }
+        let mut child = child_cmd.spawn().ok()?;
 
         if let Some(mut stdin) = child.stdin.take() {
             let mut payload = serde_json::to_string(input).ok()?;
