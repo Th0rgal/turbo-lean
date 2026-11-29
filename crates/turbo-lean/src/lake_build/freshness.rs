@@ -2198,15 +2198,33 @@ pub(super) fn lake_build_modules_opts(
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let tail: Vec<&str> = log.lines().rev().take(40).collect();
         anyhow::bail!(
             "`{} <{} modules>` failed:\n{}",
             tools.lake.display(),
             modules.len(),
-            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+            lake_failure_excerpt(&log)
         );
     }
     Ok(())
+}
+
+/// The last 40 lines of a failed Lake run, preceded by every earlier `error:` line: Lake prints
+/// a target's error when its job finishes, which can be thousands of log lines before the end.
+pub(super) fn lake_failure_excerpt(log: &str) -> String {
+    const TAIL: usize = 40;
+    let lines: Vec<&str> = log.lines().collect();
+    let split = lines.len().saturating_sub(TAIL);
+    let earlier: Vec<&str> = lines[..split]
+        .iter()
+        .copied()
+        .filter(|l| l.starts_with("error:"))
+        .collect();
+    let tail = lines[split..].join("\n");
+    if earlier.is_empty() {
+        tail
+    } else {
+        format!("{}\n...\n{tail}", earlier.join("\n"))
+    }
 }
 
 pub(crate) fn has_lake_config(canon_dir: &Path) -> bool {
@@ -5815,6 +5833,64 @@ mod tests {
             std::process::id(),
             crate::pack::next_tmp_id()
         ))
+    }
+
+    #[test]
+    fn lake_failure_excerpt_keeps_error_lines_before_the_tail() {
+        let mut lines: Vec<String> = vec!["error: Gen: some modules have bad imports".into()];
+        lines.extend((0..100).map(|i| format!("info: line {i}")));
+        lines.push("error: build failed".into());
+        let excerpt = lake_failure_excerpt(&lines.join("\n"));
+        assert!(excerpt.starts_with("error: Gen: some modules have bad imports\n...\n"));
+        assert!(excerpt.ends_with("info: line 99\nerror: build failed"));
+        assert_eq!(excerpt.lines().count(), 2 + 40);
+        assert_eq!(excerpt.matches("error: build failed").count(), 1);
+        // Nothing to add: a short log, or a long one whose errors are all in the tail.
+        let short = "info: a\nerror: build failed";
+        assert_eq!(lake_failure_excerpt(short), short);
+        let tail_only = lines[1..].join("\n");
+        assert_eq!(
+            lake_failure_excerpt(&tail_only),
+            lines[lines.len() - 40..].join("\n")
+        );
+    }
+
+    /// Lake reports a lib whose root file is missing as soon as it resolves the lib, before
+    /// thousands of lines of other modules' output; the error must reach the caller.
+    #[test]
+    fn lake_build_failure_reports_error_lines_beyond_the_tail() -> Result<()> {
+        let dir = tmp_dir("lake_error_lines");
+        fs::create_dir_all(&dir)?;
+        fs::write(
+            dir.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib P where\nlean_lib Gen where\n  roots := #[`Gen]\n",
+        )?;
+        // Unique per run, so a Lake artifact cache cannot replay `P` without its output.
+        let run = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let chatter: String = (0..60)
+            .map(|i| format!("#eval IO.println \"{run} line {i}\"\n"))
+            .collect();
+        fs::write(dir.join("P.lean"), chatter)?;
+        let err = lake_build_modules(&dir, &["P".into(), "Gen".into()], None)
+            .expect_err("Gen has no root file")
+            .to_string();
+        assert!(
+            err.contains("error: Gen: some modules have bad imports"),
+            "{err}"
+        );
+        assert!(err.contains("line 59"), "{err}");
+        // A lib whose root exists but fails is still a failure, with its error in the report.
+        fs::write(dir.join("P.lean"), "theorem bad : 1 = 2 := rfl\n")?;
+        let err = lake_build_modules(&dir, &["P".into()], None)
+            .expect_err("P does not elaborate")
+            .to_string();
+        assert!(err.contains("error:"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// Run `f` with `TURBO_LEAN_NO_REBUILD_UPSTREAM` forced to `enabled`, restoring the ambient
