@@ -1,0 +1,205 @@
+{
+  "note": "M1b within-run noise bands derived (no re-measurement) from the measured runs_ms of scripts/bench_check_loop_baseline.json via `python3 scripts/bench_check_loop.py --noise-report scripts/bench_check_loop_baseline.json`. MAD/IQR describe noise inside one 5-trial run on host uruk; between-run drift (up to ~13% cold) is still covered by the M1 gate's MIN_REL_TOLERANCE, which remains authoritative.",
+  "schema_version": 1,
+  "kind": "noise_band_report",
+  "created_utc": "2026-11-28T21:00:44Z",
+  "source": {
+    "kind": "baseline",
+    "created_utc": "2026-11-16T13:23:25Z",
+    "turbo_lean_commit": "eae0d401743184585f9aea22763372255bb0c219",
+    "turbo_lean_binary_sha256": "885dfd0cbb4276501e79d6e9ff7d33f8fc41e2f94caaf417d632e165220e0d02",
+    "hostname": "uruk",
+    "machine_label": null,
+    "trials": 5
+  },
+  "noise_policy": {
+    "rule": "significant iff |delta| / baseline_median > max(min_floor_pct, mad_k * max(rel_mad_baseline, rel_mad_candidate))",
+    "min_floor_pct": 1.0,
+    "mad_k": 2.0,
+    "min_samples": 3
+  },
+  "by_mode": {
+    "cold_no_daemon": {
+      "cells": 5,
+      "noise_band_pct_max": 1.0,
+      "noise_band_pct_median": 1.0
+    },
+    "warm_cache_hit_daemon": {
+      "cells": 5,
+      "noise_band_pct_max": 7.129,
+      "noise_band_pct_median": 2.923
+    },
+    "warm_edited_proof_daemon": {
+      "cells": 5,
+      "noise_band_pct_max": 4.903,
+      "noise_band_pct_median": 1.494
+    }
+  },
+  "cells": {
+    "batteries_list_lemmas_top/cold_no_daemon": {
+      "n": 5,
+      "median_ms": 3391.2,
+      "mad_ms": 8.1,
+      "q1_ms": 3364.4,
+      "q3_ms": 3397.8,
+      "iqr_ms": 33.4,
+      "rel_mad": 0.00239,
+      "rel_iqr": 0.00985,
+      "noise_band_pct": 1.0
+    },
+    "batteries_list_lemmas_top/warm_cache_hit_daemon": {
+      "n": 5,
+      "median_ms": 901.7,
+      "mad_ms": 15.7,
+      "q1_ms": 889.2,
+      "q3_ms": 921.4,
+      "iqr_ms": 32.2,
+      "rel_mad": 0.01741,
+      "rel_iqr": 0.03571,
+      "noise_band_pct": 3.482
+    },
+    "batteries_list_lemmas_top/warm_edited_proof_daemon": {
+      "n": 5,
+      "median_ms": 1231.2,
+      "mad_ms": 9.2,
+      "q1_ms": 1222.0,
+      "q3_ms": 1238.5,
+      "iqr_ms": 16.5,
+      "rel_mad": 0.00747,
+      "rel_iqr": 0.0134,
+      "noise_band_pct": 1.494
+    },
+    "batteries_string_lemmas_top/cold_no_daemon": {
+      "n": 5,
+      "median_ms": 13769.3,
+      "mad_ms": 8.2,
+      "q1_ms": 13715.1,
+      "q3_ms": 13771.8,
+      "iqr_ms": 56.7,
+      "rel_mad": 0.0006,
+      "rel_iqr": 0.00412,
+      "noise_band_pct": 1.0
+    },
+    "batteries_string_lemmas_top/warm_cache_hit_daemon": {
+      "n": 5,
+      "median_ms": 944.2,
+      "mad_ms": 13.8,
+      "q1_ms": 931.2,
+      "q3_ms": 960.0,
+      "iqr_ms": 28.8,
+      "rel_mad": 0.01462,
+      "rel_iqr": 0.0305,
+      "noise_band_pct": 2.923
+    },
+    "batteries_string_lemmas_top/warm_edited_proof_daemon": {
+      "n": 5,
+      "median_ms": 1268.6,
+      "mad_ms": 31.1,
+      "q1_ms": 1232.0,
+      "q3_ms": 1278.6,
+      "iqr_ms": 46.6,
+      "rel_mad": 0.02452,
+      "rel_iqr": 0.03673,
+      "noise_band_pct": 4.903
+    },
+    "batteries_rbtree_lemmas_top/cold_no_daemon": {
+      "n": 5,
+      "median_ms": 10232.0,
+      "mad_ms": 13.5,
+      "q1_ms": 10218.5,
+      "q3_ms": 10245.1,
+      "iqr_ms": 26.6,
+      "rel_mad": 0.00132,
+      "rel_iqr": 0.0026,
+      "noise_band_pct": 1.0
+    },
+    "batteries_rbtree_lemmas_top/warm_cache_hit_daemon": {
+      "n": 5,
+      "median_ms": 1148.7,
+      "mad_ms": 15.2,
+      "q1_ms": 1145.8,
+      "q3_ms": 1163.9,
+      "iqr_ms": 18.1,
+      "rel_mad": 0.01323,
+      "rel_iqr": 0.01576,
+      "noise_band_pct": 2.646
+    },
+    "batteries_rbtree_lemmas_top/warm_edited_proof_daemon": {
+      "n": 5,
+      "median_ms": 1654.6,
+      "mad_ms": 17.9,
+      "q1_ms": 1607.1,
+      "q3_ms": 1655.8,
+      "iqr_ms": 48.7,
+      "rel_mad": 0.01082,
+      "rel_iqr": 0.02943,
+      "noise_band_pct": 2.164
+    },
+    "batteries_rbtree_lemmas_mid/cold_no_daemon": {
+      "n": 5,
+      "median_ms": 12353.6,
+      "mad_ms": 5.7,
+      "q1_ms": 12350.8,
+      "q3_ms": 12359.3,
+      "iqr_ms": 8.5,
+      "rel_mad": 0.00046,
+      "rel_iqr": 0.00069,
+      "noise_band_pct": 1.0
+    },
+    "batteries_rbtree_lemmas_mid/warm_cache_hit_daemon": {
+      "n": 5,
+      "median_ms": 1541.8,
+      "mad_ms": 6.3,
+      "q1_ms": 1535.5,
+      "q3_ms": 1545.9,
+      "iqr_ms": 10.4,
+      "rel_mad": 0.00409,
+      "rel_iqr": 0.00675,
+      "noise_band_pct": 1.0
+    },
+    "batteries_rbtree_lemmas_mid/warm_edited_proof_daemon": {
+      "n": 5,
+      "median_ms": 2283.3,
+      "mad_ms": 3.4,
+      "q1_ms": 2282.6,
+      "q3_ms": 2286.7,
+      "iqr_ms": 4.1,
+      "rel_mad": 0.00149,
+      "rel_iqr": 0.0018,
+      "noise_band_pct": 1.0
+    },
+    "batteries_unionfind_top/cold_no_daemon": {
+      "n": 5,
+      "median_ms": 3673.3,
+      "mad_ms": 12.4,
+      "q1_ms": 3660.9,
+      "q3_ms": 3679.0,
+      "iqr_ms": 18.1,
+      "rel_mad": 0.00338,
+      "rel_iqr": 0.00493,
+      "noise_band_pct": 1.0
+    },
+    "batteries_unionfind_top/warm_cache_hit_daemon": {
+      "n": 5,
+      "median_ms": 796.7,
+      "mad_ms": 28.4,
+      "q1_ms": 768.3,
+      "q3_ms": 799.4,
+      "iqr_ms": 31.1,
+      "rel_mad": 0.03565,
+      "rel_iqr": 0.03904,
+      "noise_band_pct": 7.129
+    },
+    "batteries_unionfind_top/warm_edited_proof_daemon": {
+      "n": 5,
+      "median_ms": 916.0,
+      "mad_ms": 5.2,
+      "q1_ms": 911.5,
+      "q3_ms": 921.2,
+      "iqr_ms": 9.7,
+      "rel_mad": 0.00568,
+      "rel_iqr": 0.01059,
+      "noise_band_pct": 1.135
+    }
+  }
+}
