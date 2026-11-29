@@ -1771,7 +1771,7 @@ fn agent_step_in_process(
     ));
     let run = || -> Result<serde_json::Value> {
         if let Some(cex) =
-            crate::gpu_fastcheck::try_stateless_agent_step_cex(file, decl, project_dir, false)?
+            crate::gpu_fastcheck::try_stateless_agent_step_cex(file, decl, project_dir, false, tpu)?
         {
             return Ok(cex);
         }
@@ -3682,8 +3682,8 @@ mod tests {
             ("A.lean:2:2: error: tactic 'rewrite' failed, motive is not type correct\n⊢ ∀ x, f x = g x", Some("by rw [h]"), "rw_under_binder"),
             ("A.lean:2:2: error: omega could not prove the goal:\na possible counterexample\n⊢ ↑n + 1 ≤ ↑m", Some("by omega"), "omega_casts"),
             ("A.lean:2:2: error: ring failed, ring_nf subsidiary goal\n⊢ a * b ≤ c", Some("by ring"), "ring_vs_ring_nf"),
-            ("A.lean:2:2: error: tactic 'decide' failed for proposition\n  2 ^ 64 > 0\nsince its 'Decidable' instance\n  Nat.decLt ...\ndid not reduce to 'true'", Some("by decide"), "decide_vs_norm_num"),
-            ("A.lean:2:2: error: tactic 'decide' failed for proposition\n  1 = 2\nsince its 'Decidable' instance reduced to 'false'", Some("by decide"), "decide_vs_norm_num"),
+            ("A.lean:2:2: error: Tactic `decide` failed to reduce\n  @Nat.decLt 0 (2 ^ 64)\nto `true` or `false`.\n\nAfter unfolding the instances `Nat.decLt` and `Nat.decLe`, reduction got stuck at\n  Nat.ble 1 (2 ^ 64)", Some("by decide"), "decide_vs_norm_num"),
+            ("A.lean:2:2: error: Tactic `decide` proved that the proposition\n  1 = 2\nis false", Some("by decide"), "decide_vs_norm_num"),
             ("A.lean:2:2: error: failed to synthesize\n  Decidable (p x)", Some("if p x then 1 else 0"), "missing_classical"),
         ];
         for (err, body, want) in cases {
