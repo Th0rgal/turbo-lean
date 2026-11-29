@@ -13,19 +13,25 @@ Defines:
    `LeanNative.IR.LNIRCode`, reusing `evalExprRt` / `evalCodeRt` from `NatLowering.lean`:
    - `IO.RealWorld` is completely erased from every runtime call (exact `lean.h` v4.35.0 ABI
      conformance, `externCallsIOAbiConformant`);
+   - Scalar payloads stored in `IO.Result` field 0 are properly boxed per Lean v4.35.0 C ABI:
+     `pureU64 n` emits `lean_box_uint64(n)`, `pureBool b` emits `lean_box(b)`, and `ite`
+     unboxes via `lean_unbox` (so `pure ()` ≠ `pure (1 : UInt64)` at runtime);
    - `EST.Out.ok` / `EST.Out.error` lower to 1-field `lean_io_result_mk_ok` (`tag = 0`) /
      `lean_io_result_mk_error` (`tag = 1`);
-   - `bind` and `tryCatch` inspect `lean_io_result_is_ok` / `lean_io_result_is_error` and
-     extract via `lean_io_result_get_value` / `lean_io_result_get_error` with hygienic
-     fresh-binder renaming (`IOVarRename`), preserving arbitrary nested shadowing;
-   - `putStr` / `getLine` lower to `lean_get_{stdout,stderr,stdin}` +
-     `lean_io_prim_handle_{put_str,get_line}` with zero world-token operands.
-3. Value, result (including exact `IOWorld` / trace equality), and environment refinement
-   relations (`ValRefinesIOSrc`, `ValRefinesIOResult`, `EnvRefinesIOSrc`, `IOLoweringSoundSpec`).
-4. Positive non-vacuity witness (`witnessIOFullAction`) and 5 semantic/ABI mutants
+   - `bind` uses owned extraction (`lean_io_result_take_value`) and releases the bound variable
+     at scope exit (`.decRef`); `tryCatch` borrows `lean_io_result_get_error`, increments
+     (`.incRef`) before releasing the `IO.Result` (`.decRef`), and releases the error variable
+     at handler exit;
+   - `putStr` / `getLine` obtain an `IO.FS.Stream` via `lean_get_{stdout,stderr,stdin}`, project
+     field 4 (`putStr`) / field 3 (`getLine`), retain the closure (`.incRef`), release the stream
+     (`.decRef`), and invoke via `lean_apply_2` / `lean_apply_1` (`docs/H3_RUNTIME_OBJECTS.md` §3.6).
+3. Value, result (including exact `IOWorld` / trace equality and exclusive RC ownership),
+   environment, and `OwnedWithFrame` RC-framing refinement relations (`ValRefinesIOSrc`,
+   `ValRefinesIOResult`, `EnvRefinesIOSrc`, `IOLoweringSoundSpec`).
+4. Positive non-vacuity witness (`witnessIOFullAction`) and 7 semantic/ABI/RC mutants
    (ok/error tag swap, dropped IO effect, swapped `bind` effect ordering, un-erased world token
-   arity mismatch, and dropped `tryCatch` error payload) for kernel-checked refutation in
-   `LeanNative.Proofs.H3.IOSoundness`.
+   arity mismatch, dropped `tryCatch` error payload, non-short-circuiting `bind`, and borrowed
+   `bind` extraction UAF) for kernel-checked refutation in `LeanNative.Proofs.H3.IOSoundness`.
 -/
 
 namespace LeanNative.Runtime
@@ -142,7 +148,7 @@ def evalIOAction (env : IOSrcEnv) (w : IOWorld) : IOAction → Except UBError IO
     | some _ => .error (.typeError "evalIOAction: ite expects bool")
     | none => .error (.unboundVar condVar)
 
-/-! ## Hygienic world-token-erasing lowering to `LNIRCode` over `IORtSym` -/
+/-! ## Hygienic world-token-erasing lowering to `LNIRCode` over `IORtSym` + `ClosureRtSym` -/
 
 /-- Variable renaming map used during ANF lowering so nested `bind`/`tryCatch` binders
     never shadow outer user or temporary variables. -/
@@ -156,9 +162,14 @@ def update (ren : IOVarRename) (srcVar dstVar : VarId) : IOVarRename :=
 end IOVarRename
 
 /-- Continuation-passing lowering of `IOAction` into flat ANF `LNIRCode`, storing the resulting
-    1-field `EST.Out` (`IO.Result`) object pointer into `resVar` and then running `k`, using
-    only scratch temporaries `≥ tmp` (so `resVar < tmp` guarantees zero shadowing).
-    Linear `IO.RealWorld` tokens are completely erased from all emitted calls. -/
+    exclusively owned 1-field `EST.Out` (`IO.Result`) object pointer into `resVar` and then
+    running `k`, using only scratch temporaries `≥ tmp` (`resVar < tmp` guarantees zero shadowing).
+    - Linear `IO.RealWorld` tokens are erased from every native runtime call;
+    - Scalar payloads are boxed via `lean_box_uint64` / `lean_box` (`lean.h:349,3117`);
+    - `putStr` / `getLine` project `FS.Stream` closure fields 4 / 3 and invoke via `lean_apply_2` /
+      `lean_apply_1` (`Init/System/IO.lean:701,742-754`, `docs/H3_RUNTIME_OBJECTS.md` §3.6);
+    - `bind` / `tryCatch` perform owned extraction (`lean_io_result_take_value`, or
+      `lean_io_result_get_error` + `incRef` + `decRef`) and release scoped bindings on exit. -/
 def lowerIOActionInto (resVar tmp : VarId) (ren : IOVarRename) :
     IOAction → LNIRCode → LNIRCode
   | .pureUnit, k =>
@@ -166,28 +177,36 @@ def lowerIOActionInto (resVar tmp : VarId) (ren : IOVarRename) :
       (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp] .objPtr true) k)
   | .pureU64 n, k =>
     .letBind tmp .i64 (.scalar (.constU64 n))
-      (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp] .objPtr true) k)
+      (.letBind (tmp + 1) .objPtr (.call IORtSym.boxUInt64.sym [tmp] .objPtr true)
+        (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp + 1] .objPtr true) k))
   | .pureBool b, k =>
-    .letBind tmp .i1 (.scalar (.constBool b))
-      (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp] .objPtr true) k)
+    .letBind tmp .i64 (.scalar (.constU64 (if b then 1 else 0)))
+      (.letBind (tmp + 1) .objPtr (.call IORtSym.box.sym [tmp] .objPtr true)
+        (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp + 1] .objPtr true) k))
   | .pureStr s, k =>
     .letBind tmp .objPtr (.call (ioStrLitSym s) [] .objPtr true)
       (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp] .objPtr true) k)
   | .pureVar x, k =>
-    .letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [ren x] .objPtr true) k
+    .incRef (ren x) 1
+      (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [ren x] .objPtr true) k)
   | .throwUser msgVar, k =>
-    .letBind tmp .objPtr (.call IORtSym.mkIoUserError.sym [ren msgVar] .objPtr true)
-      (.letBind resVar .objPtr (.call IORtSym.ioResultMkError.sym [tmp] .objPtr true) k)
+    .incRef (ren msgVar) 1
+      (.letBind tmp .objPtr (.call IORtSym.mkIoUserError.sym [ren msgVar] .objPtr true)
+        (.letBind resVar .objPtr (.call IORtSym.ioResultMkError.sym [tmp] .objPtr true) k))
   | .throwErr errVar, k =>
-    .letBind resVar .objPtr (.call IORtSym.ioResultMkError.sym [ren errVar] .objPtr true) k
+    .incRef (ren errVar) 1
+      (.letBind resVar .objPtr (.call IORtSym.ioResultMkError.sym [ren errVar] .objPtr true) k)
   | .errMessage errVar, k =>
     .letBind tmp .objPtr (.ctorGetObj (ren errVar) 0)
-      (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp] .objPtr true) k)
+      (.incRef tmp 1
+        (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp] .objPtr true) k))
   | .showError errVar, k =>
-    .letBind tmp .objPtr (.call IORtSym.ioResultMkError.sym [ren errVar] .objPtr true)
-      (.letBind (tmp + 1) .unit (.call IORtSym.ioResultShowError.sym [tmp] .unit true)
-        (.letBind (tmp + 2) .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
-          (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp + 2] .objPtr true) k)))
+    .incRef (ren errVar) 1
+      (.letBind tmp .objPtr (.call IORtSym.ioResultMkError.sym [ren errVar] .objPtr true)
+        (.letBind (tmp + 1) .unit (.call IORtSym.ioResultShowError.sym [tmp] .unit true)
+          (.decRef tmp 1
+            (.letBind (tmp + 2) .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
+              (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp + 2] .objPtr true) k)))))
   | .markEndInit, k =>
     .letBind tmp .unit (.call IORtSym.ioMarkEndInit.sym [] .unit true)
       (.letBind (tmp + 1) .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
@@ -197,10 +216,21 @@ def lowerIOActionInto (resVar tmp : VarId) (ren : IOVarRename) :
       | .stdout => IORtSym.getStdout.sym
       | .stderr => IORtSym.getStderr.sym
     .letBind tmp .objPtr (.call getSym [] .objPtr true)
-      (.letBind resVar .objPtr (.call IORtSym.ioPrimHandlePutStr.sym [tmp, ren strVar] .objPtr true) k)
+      (.letBind (tmp + 1) .objPtr (.ctorGetObj tmp ioStreamPutStrIdx)
+        (.incRef (tmp + 1) 1
+          (.decRef tmp 1
+            (.incRef (ren strVar) 1
+              (.letBind (tmp + 2) .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
+                (.letBind resVar .objPtr
+                  (.call ClosureRtSym.apply2.sym [tmp + 1, ren strVar, tmp + 2] .objPtr true) k))))))
   | .getLine, k =>
     .letBind tmp .objPtr (.call IORtSym.getStdin.sym [] .objPtr true)
-      (.letBind resVar .objPtr (.call IORtSym.ioPrimHandleGetLine.sym [tmp] .objPtr true) k)
+      (.letBind (tmp + 1) .objPtr (.ctorGetObj tmp ioStreamGetLineIdx)
+        (.incRef (tmp + 1) 1
+          (.decRef tmp 1
+            (.letBind (tmp + 2) .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
+              (.letBind resVar .objPtr
+                (.call ClosureRtSym.apply1.sym [tmp + 1, tmp + 2] .objPtr true) k)))))
   | .bind dst act1 act2, k =>
     let r1 := tmp
     let isOkVar := tmp + 1
@@ -209,8 +239,9 @@ def lowerIOActionInto (resVar tmp : VarId) (ren : IOVarRename) :
     lowerIOActionInto r1 tmpNext ren act1
       (.letBind isOkVar .i1 (.call IORtSym.ioResultIsOk.sym [r1] .i1 true)
         (.ite isOkVar
-          (.letBind freshDst .objPtr (.call IORtSym.ioResultGetValue.sym [r1] .objPtr true)
-            (lowerIOActionInto resVar tmpNext (ren.update dst freshDst) act2 k))
+          (.letBind freshDst .objPtr (.call IORtSym.ioResultTakeValue.sym [r1] .objPtr true)
+            (lowerIOActionInto resVar tmpNext (ren.update dst freshDst) act2
+              (.decRef freshDst 1 k)))
           (.letBind resVar .objPtr (.scalar (.var r1)) k)))
   | .tryCatch errVar act1 handler, k =>
     let r1 := tmp
@@ -221,12 +252,16 @@ def lowerIOActionInto (resVar tmp : VarId) (ren : IOVarRename) :
       (.letBind isErrVar .i1 (.call IORtSym.ioResultIsError.sym [r1] .i1 true)
         (.ite isErrVar
           (.letBind freshErr .objPtr (.call IORtSym.ioResultGetError.sym [r1] .objPtr true)
-            (lowerIOActionInto resVar tmpNext (ren.update errVar freshErr) handler k))
+            (.incRef freshErr 1
+              (.decRef r1 1
+                (lowerIOActionInto resVar tmpNext (ren.update errVar freshErr) handler
+                  (.decRef freshErr 1 k)))))
           (.letBind resVar .objPtr (.scalar (.var r1)) k)))
   | .ite condVar t e, k =>
-    .ite (ren condVar)
-      (lowerIOActionInto resVar tmp ren t k)
-      (lowerIOActionInto resVar tmp ren e k)
+    .letBind tmp .i64 (.call IORtSym.unbox.sym [ren condVar] .i64 true)
+      (.ite tmp
+        (lowerIOActionInto resVar (tmp + 1) ren t k)
+        (lowerIOActionInto resVar (tmp + 1) ren e k))
 
 /-- Top-level world-token-erasing lowering of an `IOAction` whose free input variables are
     below `bound` (reserving `bound` for the final `EST.Out` result and `≥ bound + 1` for
@@ -236,10 +271,12 @@ def lowerIOAction (bound : VarId) (act : IOAction) : LNIRCode :=
 
 /-- Exact C ABI operand-count conformance for lowered IO code: every emitted extern call
     targets either an `IORtSym` entry with exact `r.sig.args.length` operands (zero un-erased
-    world tokens) or an `ioStrLitSym` entry with 0 operands. -/
+    world tokens), a `ClosureRtSym` entry (`lean_apply_1`/`lean_apply_2`) with exact
+    `c.sig.args.length` operands, or an `ioStrLitSym` entry with 0 operands. -/
 def externCallsIOAbiConformant : LNIRCode → Prop
   | .letBind _ _ (.call fnName args _ true) k =>
     ((∃ r : IORtSym, r.sym = fnName ∧ args.length = r.sig.args.length) ∨
+     (∃ c : ClosureRtSym, c.sym = fnName ∧ args.length = c.sig.args.length) ∨
      (∃ s : String, ioStrLitSym s = fnName ∧ args.length = 0)) ∧
     externCallsIOAbiConformant k
   | .letBind _ _ _ k => externCallsIOAbiConformant k
@@ -252,28 +289,42 @@ def externCallsIOAbiConformant : LNIRCode → Prop
   | .ret _ => True
   | .unreachable => True
 
-/-! ## Value, world-trace, and environment refinement relations -/
+/-! ## Value, world-trace, RC ownership, and environment refinement relations -/
 
-/-- Value refinement between a source `IOSrcVal` and a runtime `Val` in `st`. -/
+/-- Value refinement between a source `IOSrcVal` and a boxed `lean_obj_arg` runtime `Val` in `st`:
+    - `unit` ↦ `lean_box(0) = .u64 1`
+    - `u64 w` ↦ live boxed `UInt64` heap object (`lean_box_uint64`, `tag = 0`, `scalarFields = [.u64 w]`)
+    - `bool b` ↦ tagged scalar `lean_box(b)` (`false ↦ 1`, `true ↦ 3`)
+    - `str s` ↦ live UTF-8 string heap object
+    - `ioErr msg` ↦ live `IO.Error.userError msg` heap object (`tag = 18`). -/
 def ValRefinesIOSrc (st : HeapState) : IOSrcVal → Val → Prop
   | .unit, v       => v = ioWorldTokenVal
-  | .u64 w, v      => v = .u64 w
-  | .bool b, v     => v = .bool b
+  | .u64 w, v      => ValRepresentsBoxedUInt64 st v w
+  | .bool b, v     => v = ioBoxedBoolVal b
   | .str s, v      => ∃ strId, v = .objPtr strId ∧ st.readStr strId = .ok s
   | .ioErr msg, v  => ValRepresentsIOUserError st v msg
 
-/-- Full `EST.Out` + linear `IOWorld` trace refinement:
-    1. The runtime `Val` is a live 1-field `EST.Out.ok` (`tag = 0`) or `EST.Out.error` (`tag = 1`)
-       constructor whose payload refines the source value / `IO.Error.userError`;
-    2. The ambient `IOWorld` in `st` (`stdout`, `stderr`, `stdin`, ordered `trace`, `initialized`)
-       equals the source `IOSrcResult.world` byte-for-byte. -/
+/-- Full `EST.Out` + linear `IOWorld` trace + exclusive RC ownership refinement:
+    1. The ambient `IOWorld` in `st` (`stdout`, `stderr`, `stdin`, ordered `trace`, `initialized`)
+       equals the source `IOSrcResult.world` byte-for-byte;
+    2. The runtime `Val` is a live, **exclusively owned (`rc = 1`)** 1-field `EST.Out.ok`
+       (`tag = 0`) or `EST.Out.error` (`tag = 1`) constructor whose boxed `lean_obj_arg` payload
+       refines the source value / `IO.Error.userError`. -/
 def ValRefinesIOResult (st : HeapState) : IOSrcResult → Val → Prop
   | .ok sv w, v =>
     readIOWorld st = .ok w ∧
-    ∃ payload, ValRepresentsIOResultOk st v payload ∧ ValRefinesIOSrc st sv payload
+    ∃ objId payload,
+      v = .objPtr objId ∧
+      st.getObjRefCount objId = 1 ∧
+      ValRepresentsIOResultOk st v payload ∧
+      ValRefinesIOSrc st sv payload
   | .error msg w, v =>
     readIOWorld st = .ok w ∧
-    ∃ errVal, ValRepresentsIOResultError st v errVal ∧ ValRepresentsIOUserError st errVal msg
+    ∃ objId errVal,
+      v = .objPtr objId ∧
+      st.getObjRefCount objId = 1 ∧
+      ValRepresentsIOResultError st v errVal ∧
+      ValRepresentsIOUserError st errVal msg
 
 /-- Environment refinement under renaming `ren` with all active targets strictly below `tmp`
     and distinct from `resVar`. -/
@@ -287,19 +338,29 @@ def EnvRefinesIOSrc (bound : VarId) (st : HeapState) (senv : IOSrcEnv) (env : Va
   ∀ x sv, senv x = some sv → x < bound ∧ ∃ v, env x = some v ∧ ValRefinesIOSrc st sv v
 
 /-- Forward-simulation contract for H3.3 Step 2 IO / `EStateM` lowering under runtime table `rt`
-    and lowerer `lower`. -/
+    and lowerer `lower`, enforcing:
+    - exact `ValRefinesIOResult` (boxed payloads, exclusive `rc = 1` `EST.Out`, exact `IOWorld`);
+    - `HeapLiveExtends st st'` (zero premature release of caller-owned heap objects);
+    - `OwnedWithFrame st st' (fun _ => 0) [v]` (full RC credit for the returned `IO.Result` and
+      all fresh internal edges above baseline `st`);
+    - preservation of `HeapIdsBounded`, `HeapAcyclic`, and `HeapClosed`. -/
 def IOLoweringSoundSpec (rt : RuntimeTable) (lower : VarId → IOAction → LNIRCode) : Prop :=
   ∀ (fuel : Nat) (bound : VarId) (senv : IOSrcEnv) (env : VarEnv)
     (st : HeapState) (w : IOWorld) (act : IOAction) (res : IOSrcResult),
     HeapIdsBounded st →
+    HeapAcyclic st →
+    HeapClosed st →
     readIOWorld st = .ok w →
     EnvRefinesIOSrc bound st senv env →
     evalIOAction senv w act = .ok res →
     ∃ v st',
       evalCodeRt rt fuel env st (lower bound act) = .ok (v, st') ∧
       ValRefinesIOResult st' res v ∧
-      HeapExtends st st' ∧
-      HeapIdsBounded st'
+      HeapLiveExtends st st' ∧
+      OwnedWithFrame st st' (fun _ => 0) [v] ∧
+      HeapIdsBounded st' ∧
+      HeapAcyclic st' ∧
+      HeapClosed st'
 
 /-! ## Positive non-vacuity witness & test programs -/
 
@@ -308,12 +369,12 @@ def witnessIOSeedWorld : IOWorld := IOWorld.withStdin ["world"]
 
 /-- End-to-end positive witness program exercising:
     1. `markEndInit` (`lean_io_mark_end_initialization`),
-    2. `putStr .stdout "hello "` (`lean_get_stdout` + `lean_io_prim_handle_put_str`),
-    3. `getLine` reading `"world"` from `stdin` (`lean_get_stdin` + `lean_io_prim_handle_get_line`),
+    2. `putStr .stdout "hello "` (`lean_get_stdout` → `FS.Stream.putStr` + `lean_apply_2`),
+    3. `getLine` reading `"world"` from `stdin` (`lean_get_stdin` → `FS.Stream.getLine` + `lean_apply_1`),
     4. `putStr .stdout` echoing the read line in exact order,
     5. `throwUser "boom"` (`lean_mk_io_user_error` + `lean_io_result_mk_error`),
     6. `tryCatch` catching `IO.Error.userError "boom"`, extracting the message via `errMessage`,
-       logging it to `stderr` via `putStr .stderr`, and returning `42`! -/
+       logging it to `stderr` via `putStr .stderr`, and returning boxed `42` (`lean_box_uint64`)! -/
 def witnessIOFullAction : IOAction :=
   .bind 0 .markEndInit
     (.bind 1 (.pureStr "hello ")
@@ -337,11 +398,11 @@ def witnessIOExpectedWorld : IOWorld :=
                .putStr .stdout "world", .putStr .stderr "boom"]
     initialized := true }
 
-/-- Witness program for Mutant 1 (ok/error tag swap): `pure 42`. -/
+/-- Witness program for Mutant 1 (ok/error tag swap): `pure (42 : UInt64)`. -/
 def witnessPure42Action : IOAction := .pureU64 42
 
-/-- Witness program for Mutant 2a (dropped IO effect) and Mutant 3 (un-erased world token):
-    writes `"hello"` to `stdout`. -/
+/-- Witness program for Mutant 2a (dropped IO effect), Mutant 3 (un-erased world token),
+    and Mutant 6 (borrowed `bind` extraction UAF): writes `"hello"` to `stdout`. -/
 def witnessPutHelloAction : IOAction :=
   .bind 0 (.pureStr "hello") (.putStr .stdout 0)
 
@@ -359,7 +420,14 @@ def witnessCatchMsgAction : IOAction :=
     (.bind 1 (.pureStr "boom") (.throwUser 1))
     (.bind 2 (.errMessage 0) (.putStr .stderr 2))
 
-/-! ## 5 H3.3 Step 2 Mutants for kernel-checked refutation (`*_killed`) -/
+/-- Witness program for Mutant 5 (`bind` does not short-circuit on error):
+    throws `"fatal"` and follows it with a `putStr` that must NOT execute. -/
+def witnessBindNoShortCircuitAction : IOAction :=
+  .bind 0 (.pureStr "fatal")
+    (.bind 1 (.throwUser 0)
+      (.putStr .stdout 0))
+
+/-! ## 7 H3.3 Step 2 Mutants for kernel-checked refutation (`*_killed`) -/
 
 /-- Mutant 1 (ok/error tag swap): `lean_io_result_mk_ok` allocates tag `1` (`ioResultErrorTag`)
     and `lean_io_result_mk_error` allocates tag `0` (`ioResultOkTag`). -/
@@ -373,29 +441,34 @@ def mutantTableSwapOkErrorTag : RuntimeTable := fun s =>
   else
     ioRuntimeTableFull s
 
-/-- Mutant 2a (dropped IO effect): `lean_io_prim_handle_put_str` returns `EST.Out.ok ()`
-    without appending to `world.stdout`/`world.stderr` or recording the trace event. -/
-def rtIOPrimHandlePutStrDropEffect : FnSem := fun args st =>
-  match args with
-  | [hVal, sVal] =>
-    match decodeIOHandle st hVal, strArg st sVal, readIOWorld st with
-    | .ok hid, .ok _, .ok _ =>
-      if hid == ioStdoutHandleId || hid == ioStderrHandleId then
-        let (resId, st') := st.allocHeapCtor ioResultOkTag [ioWorldTokenVal] []
-        .ok (.objPtr resId, st')
-      else
-        .error (.unsupportedCall "lean_io_prim_handle_put_str")
-    | .error err, _, _ => .error err
-    | .ok _, .error err, _ => .error err
-    | .ok _, .ok _, .error err => .error err
-  | _ => .error (.typeError "mutant put_str expects 2 arguments")
+/-- Mutant 2a (dropped IO effect): `stdout.putStr` closure consumes its string argument and
+    returns `EST.Out.ok ()` without appending to `world.stdout` or recording the trace event. -/
+def rtStreamPutStrDropEffect : FnSem :=
+  mkIOBoxedWrapper fun args st =>
+    match args with
+    | [sVal] =>
+      match strArg st sVal, readIOWorld st with
+      | .ok _, .ok _ =>
+        match decRefVal st sVal with
+        | .error err => .error err
+        | .ok st1 =>
+          let (resId, st2) := st1.allocHeapCtor ioResultOkTag [ioWorldTokenVal] []
+          .ok (.objPtr resId, st2)
+      | .error err, _ => .error err
+      | .ok _, .error err => .error err
+    | _ => .error (.typeError "mutant FS.Stream.putStr expects 1 string argument")
+
+def ioStreamFnTableDropPutStr : ClosureFnTable := fun funId =>
+  if funId == ioStdoutPutStrFnId then
+    some ⟨ioStdoutPutStrFnId, "lean_native_rt_stdout_put_str", 2, rtStreamPutStrDropEffect⟩
+  else
+    ioStreamFnTable funId
 
 def mutantTableDropPutStrEffect : RuntimeTable := fun s =>
-  if s == IORtSym.ioPrimHandlePutStr.sym then
-    some ⟨IORtSym.ioPrimHandlePutStr.sym, IORtSym.ioPrimHandlePutStr.shim,
-      IORtSym.ioPrimHandlePutStr.sig, rtIOPrimHandlePutStrDropEffect⟩
-  else
-    ioRuntimeTableFull s
+  ioRuntimeTable s <|>
+  ioStrLitEntry? s <|>
+  closureRuntimeTable 2 ioStreamFnTableDropPutStr s <|>
+  leanRuntimeTable s
 
 /-- Mutant 2b (swapped IO effect ordering in `bind`, `docs/H3_RUNTIME_OBJECTS.md` §3.6 IO1):
     when sequencing two `putStr` actions via `bind`, swaps their execution order (`act2` before `act1`). -/
@@ -411,8 +484,9 @@ def mutantLowerIOActionIntoSwapBind (resVar tmp : VarId) (ren : IOVarRename) :
     mutantLowerIOActionIntoSwapBind r1 tmpNext ren act1
       (.letBind isOkVar .i1 (.call IORtSym.ioResultIsOk.sym [r1] .i1 true)
         (.ite isOkVar
-          (.letBind freshDst .objPtr (.call IORtSym.ioResultGetValue.sym [r1] .objPtr true)
-            (mutantLowerIOActionIntoSwapBind resVar tmpNext (ren.update dst freshDst) act2 k))
+          (.letBind freshDst .objPtr (.call IORtSym.ioResultTakeValue.sym [r1] .objPtr true)
+            (mutantLowerIOActionIntoSwapBind resVar tmpNext (ren.update dst freshDst) act2
+              (.decRef freshDst 1 k)))
           (.letBind resVar .objPtr (.scalar (.var r1)) k)))
   | other, k => lowerIOActionInto resVar tmp ren other k
 
@@ -420,7 +494,7 @@ def mutantLowerSwapBindOrder (bound : VarId) (act : IOAction) : LNIRCode :=
   mutantLowerIOActionIntoSwapBind bound (bound + 1) id act (.ret bound)
 
 /-- Mutant 3 (un-erased world token arity mismatch): passes an extra `lean_io_mk_world()`
-    argument to `lean_io_prim_handle_put_str` (3 operands instead of the v4.35.0 2-operand ABI),
+    argument to `lean_get_stdout` (1 operand instead of the v4.35.0 0-operand C ABI),
     violating both `externCallsIOAbiConformant` and runtime soundness. -/
 def mutantLowerIOActionIntoUnerasedWorld (resVar tmp : VarId) (ren : IOVarRename) :
     IOAction → LNIRCode → LNIRCode
@@ -428,10 +502,14 @@ def mutantLowerIOActionIntoUnerasedWorld (resVar tmp : VarId) (ren : IOVarRename
     let getSym := match ch with
       | .stdout => IORtSym.getStdout.sym
       | .stderr => IORtSym.getStderr.sym
-    .letBind tmp .objPtr (.call getSym [] .objPtr true)
-      (.letBind (tmp + 1) .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
-        (.letBind resVar .objPtr
-          (.call IORtSym.ioPrimHandlePutStr.sym [tmp, ren strVar, tmp + 1] .objPtr true) k))
+    .letBind tmp .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
+      (.letBind (tmp + 1) .objPtr (.call getSym [tmp] .objPtr true)
+        (.letBind (tmp + 2) .objPtr (.ctorGetObj (tmp + 1) ioStreamPutStrIdx)
+          (.incRef (tmp + 2) 1
+            (.decRef (tmp + 1) 1
+              (.incRef (ren strVar) 1
+                (.letBind resVar .objPtr
+                  (.call ClosureRtSym.apply2.sym [tmp + 2, ren strVar, tmp] .objPtr true) k))))))
   | .bind dst act1 act2, k =>
     let r1 := tmp
     let isOkVar := tmp + 1
@@ -440,8 +518,9 @@ def mutantLowerIOActionIntoUnerasedWorld (resVar tmp : VarId) (ren : IOVarRename
     mutantLowerIOActionIntoUnerasedWorld r1 tmpNext ren act1
       (.letBind isOkVar .i1 (.call IORtSym.ioResultIsOk.sym [r1] .i1 true)
         (.ite isOkVar
-          (.letBind freshDst .objPtr (.call IORtSym.ioResultGetValue.sym [r1] .objPtr true)
-            (mutantLowerIOActionIntoUnerasedWorld resVar tmpNext (ren.update dst freshDst) act2 k))
+          (.letBind freshDst .objPtr (.call IORtSym.ioResultTakeValue.sym [r1] .objPtr true)
+            (mutantLowerIOActionIntoUnerasedWorld resVar tmpNext (ren.update dst freshDst) act2
+              (.decRef freshDst 1 k)))
           (.letBind resVar .objPtr (.scalar (.var r1)) k)))
   | other, k => lowerIOActionInto resVar tmp ren other k
 
@@ -460,12 +539,58 @@ def mutantLowerIOActionIntoCatchDropsErr (resVar tmp : VarId) (ren : IOVarRename
     lowerIOActionInto r1 tmpNext ren act1
       (.letBind isErrVar .i1 (.call IORtSym.ioResultIsError.sym [r1] .i1 true)
         (.ite isErrVar
-          (.letBind freshErr .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
-            (lowerIOActionInto resVar tmpNext (ren.update errVar freshErr) handler k))
+          (.decRef r1 1
+            (.letBind freshErr .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
+              (lowerIOActionInto resVar tmpNext (ren.update errVar freshErr) handler k)))
           (.letBind resVar .objPtr (.scalar (.var r1)) k)))
   | other, k => lowerIOActionInto resVar tmp ren other k
 
 def mutantLowerCatchDropsError (bound : VarId) (act : IOAction) : LNIRCode :=
   mutantLowerIOActionIntoCatchDropsErr bound (bound + 1) id act (.ret bound)
+
+/-- Mutant 5 (`bind` does not short-circuit on error): on the error branch of `bind`, drops
+    the error `IO.Result` and still executes the continuation `act2` with `lean_box(0)`. -/
+def mutantLowerIOActionIntoBindNoShortCircuit (resVar tmp : VarId) (ren : IOVarRename) :
+    IOAction → LNIRCode → LNIRCode
+  | .bind dst act1 act2, k =>
+    let r1 := tmp
+    let isOkVar := tmp + 1
+    let freshDst := tmp + 2
+    let tmpNext := tmp + 3
+    mutantLowerIOActionIntoBindNoShortCircuit r1 tmpNext ren act1
+      (.letBind isOkVar .i1 (.call IORtSym.ioResultIsOk.sym [r1] .i1 true)
+        (.ite isOkVar
+          (.letBind freshDst .objPtr (.call IORtSym.ioResultTakeValue.sym [r1] .objPtr true)
+            (mutantLowerIOActionIntoBindNoShortCircuit resVar tmpNext (ren.update dst freshDst) act2
+              (.decRef freshDst 1 k)))
+          (.decRef r1 1
+            (.letBind freshDst .objPtr (.call IORtSym.ioMkWorld.sym [] .objPtr true)
+              (mutantLowerIOActionIntoBindNoShortCircuit resVar tmpNext (ren.update dst freshDst) act2 k)))))
+  | other, k => lowerIOActionInto resVar tmp ren other k
+
+def mutantLowerBindNoShortCircuit (bound : VarId) (act : IOAction) : LNIRCode :=
+  mutantLowerIOActionIntoBindNoShortCircuit bound (bound + 1) id act (.ret bound)
+
+/-- Mutant 6 (B3 RC regression — borrowed extraction UAF in `bind`): uses borrowed
+    `lean_io_result_get_value(r1)` WITHOUT `incRef` before releasing `r1` (`.decRef r1 1`),
+    causing a use-after-free when `act2` dereferences `freshDst`. -/
+def mutantLowerIOActionIntoBindBorrowedUAF (resVar tmp : VarId) (ren : IOVarRename) :
+    IOAction → LNIRCode → LNIRCode
+  | .bind dst act1 act2, k =>
+    let r1 := tmp
+    let isOkVar := tmp + 1
+    let freshDst := tmp + 2
+    let tmpNext := tmp + 3
+    lowerIOActionInto r1 tmpNext ren act1
+      (.letBind isOkVar .i1 (.call IORtSym.ioResultIsOk.sym [r1] .i1 true)
+        (.ite isOkVar
+          (.letBind freshDst .objPtr (.call IORtSym.ioResultGetValue.sym [r1] .objPtr true)
+            (.decRef r1 1
+              (lowerIOActionInto resVar tmpNext (ren.update dst freshDst) act2 k)))
+          (.letBind resVar .objPtr (.scalar (.var r1)) k)))
+  | other, k => lowerIOActionInto resVar tmp ren other k
+
+def mutantLowerBindBorrowedUAF (bound : VarId) (act : IOAction) : LNIRCode :=
+  mutantLowerIOActionIntoBindBorrowedUAF bound (bound + 1) id act (.ret bound)
 
 end LeanNative.Runtime

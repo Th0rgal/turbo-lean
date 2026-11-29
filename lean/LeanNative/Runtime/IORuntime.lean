@@ -5,11 +5,22 @@ import LeanNative.Runtime.ClosureRuntime
 # H3.3 Step 2: `IO` / `EStateM` World-Token Erasure & Runtime Model (`IORuntime.lean`)
 
 Formal model of Lean 4's `IO` / `EST` (`EStateM IO.Error IO.RealWorld`) runtime objects,
-linear `RealWorld` token erasure, and standard-stream primitives (`include/lean/lean.h`,
-v4.35.0, lines 112, 3168–3199, 3225; `Init/System/ST.lean:68–95`; `Init/System/IOError.lean:24–150`;
-`Init/System/IO.lean:742–869`; `docs/H3_RUNTIME_OBJECTS.md` §2.4 CC2, §3.6) directly over
+linear `RealWorld` token erasure, boxed scalar payloads, `IO.FS.Stream` closure structures,
+and `IO.FS.Handle` primitives (`include/lean/lean.h`, v4.35.0, lines 112, 349–350, 3117–3125,
+3168–3199, 3225; `Init/System/ST.lean:68–95`; `Init/System/IOError.lean:24–150`;
+`Init/System/IO.lean:701–869`; `docs/H3_RUNTIME_OBJECTS.md` §2.4 CC2, §3.6) directly over
 `LeanNative.Semantics.Val` and `LeanNative.Semantics.HeapState`:
 
+* **Boxed `lean_obj_arg` payloads in `IO.Result`**:
+  - `lean_io_result_mk_ok` / `lean_io_result_mk_error` enforce `isLeanObjVal` (either a heap
+    `.objPtr` or a tagged immediate scalar `(w &&& 1) == 1`): raw unboxed `.i64`/`.i1` scalars
+    are rejected fail-closed!
+  - `lean_box_uint64(n)` allocates `lean_alloc_ctor(0, 0, sizeof(uint64_t))` (`tag = 0`,
+    `objFields = []`, `scalarFields = [.u64 n]`); `lean_unbox_uint64` reads scalar field 0.
+  - `lean_box(n)` returns the tagged immediate `.u64 ((n <<< 1) ||| 1)` (used for `Bool`:
+    `false ↦ lean_box(0) = 1`, `true ↦ lean_box(1) = 3`); `lean_unbox` shifts right by 1.
+  - Because `pure ()` stores `lean_box(0) = .u64 1` while `pure (1 : UInt64)` stores a boxed
+    `.objPtr boxId`, `pure ()` and `pure (1 : UInt64)` are strictly distinct at runtime.
 * **`IO.Result` (`EST.Out` / `EStateM.Result`) layout**:
   - `EST.Out.ok a w` (`tag = 0`, `ioResultOkTag`) lowers to `lean_io_result_mk_ok(a)`:
     `lean_alloc_ctor(0, 1, 0)` with `objFields = [a]` and `scalarFields = []` (world erased).
@@ -17,25 +28,24 @@ v4.35.0, lines 112, 3168–3199, 3225; `Init/System/ST.lean:68–95`; `Init/Syst
     `lean_alloc_ctor(1, 1, 0)` with `objFields = [e]` and `scalarFields = []` (world erased).
   - `IO.Error.userError msg` (`tag = 18`, `ioErrorUserTag`, `Init/System/IOError.lean:140`)
     lowers to `lean_mk_io_user_error(msg)`: `lean_alloc_ctor(18, 1, 0)` with `objFields = [msg]`.
-* **Linear `RealWorld` token erasure (`lean_box(0)`, CC2)**:
-  - `lean_io_mk_world()` returns `ioWorldTokenVal := .u64 (tagSmallWord 0)` (`lean_box(0)`),
-    a non-owning tagged immediate (`Val.owns = false`, `Val.wfField = true`).
-  - `lean_void_mk(a)` decrements `a` and returns `ioWorldTokenVal`.
-  - Native `IO` functions erase `IO.RealWorld` from their parameter list (`eraseWorldParams`),
-    while `___boxed` wrappers (`mkIOBoxedWrapper`, CC2) accept and ignore the trailing erased
-    world token for uniform closure invocation via `lean_apply_*`.
-* **Linear `IOWorld` channel in `HeapState`**:
-  - Tracks `stdout`, `stderr`, `stdin`, ordered `trace : List IOEvent`, and `initialized : Bool`
-    in a reserved `ArrayBuffer` (`ioWorldBufId := 0`), completely disjoint from `heapObjs`
-    (`allocHeapCtor` allocates IDs `≥ 1` and never touches `buffers`), so existing `evalExprRt`
-    and `evalCodeRt` from `NatLowering.lean` thread IO effects with zero duplication.
-* **Closed `IORtSym` enumeration (17 entries)**:
-  - Exact `lean.h` v4.35.0 & `libleanshared` ABI signatures for `lean_io_mk_world`, `lean_void_mk`,
-    `lean_io_result_{mk_ok,mk_error,is_ok,is_error,get_value,get_error,take_value,show_error}`,
-    `lean_io_mark_end_initialization`, `lean_mk_io_user_error`, `lean_get_{stdout,stderr,stdin}`,
-    `lean_io_prim_handle_{put_str,get_line}`.
-  - Non-standard handles (anything other than stdout/stderr for `put_str` or stdin for `get_line`)
-    are fail-closed `.unsupportedCall` per `docs/H3_RUNTIME_OBJECTS.md` §3.6.
+  - `lean_io_result_show_error` formats `"uncaught exception: " ++ msg` to `stderr`, matching
+    `src/runtime/io.cpp`.
+* **`IO.FS.Stream` vs `IO.FS.Handle` separation (`Init/System/IO.lean:701,742-754,862-869`)**:
+  - `lean_get_stdout()`, `lean_get_stderr()`, and `lean_get_stdin()` return owned `IO.FS.Stream`
+    constructor objects (`tag = 0`, 6 closure fields: `flush`, `read`, `write`, `getLine` (idx 3),
+    `putStr` (idx 4), `isTty`), NOT `LeanExternal` `FILE*` handles!
+  - `putStr` / `getLine` on standard streams project field 4 / field 3, retain (`incRef`),
+    release the stream (`decRef`), and dispatch through `lean_apply_2` / `lean_apply_1` over
+    `ioStreamFnTable` (`docs/H3_RUNTIME_OBJECTS.md` §3.6).
+  - `lean_io_prim_handle_put_str` / `lean_io_prim_handle_get_line` operate strictly on
+    `LeanExternal` (`tag = 254`) `IO.FS.Handle` objects; passing an `IO.FS.Stream` to them
+    fails closed with `.typeError`, and non-standard handles fail closed with `.unsupportedCall`.
+* **Linear `RealWorld` token erasure (`lean_box(0)`, CC2)** & **linear `IOWorld` channel**:
+  - `IOWorld` (`stdout`, `stderr`, `stdin`, ordered `trace`, `initialized`) lives in reserved
+    `HeapState.buffers[ioWorldBufId]` (`0`), completely disjoint from `heapObjs` (`id ≥ 1`).
+* **Closed `IORtSym` enumeration (21 entries)**:
+  - Exact `lean.h` v4.35.0 & `libleanshared` ABI signatures, composed with `closureRuntimeTable`
+    (`lean_apply_1..16`) and `leanRuntimeTable` in `ioRuntimeTableFull`.
 
 All proofs live in `LeanNative.Proofs.H3.IOSoundness` so `audit-spec --policy strict-proofs`
 sees zero `inductive`, `structure`, or spec `def` declarations inside `Proofs/`.
@@ -57,20 +67,55 @@ def ioResultErrorTag : Nat := 1
 /-- `IO.Error.userError` constructor tag (`Init/System/IOError.lean:140`, constructor index 18). -/
 def ioErrorUserTag : Nat := 18
 
+/-- `IO.FS.Stream` structure constructor tag (`Init/System/IO.lean:701`, 6 closure fields). -/
+def ioStreamCtorTag : Nat := 0
+
+/-- Field indices of `IO.FS.Stream` (`Init/System/IO.lean:701-735`):
+    `0 = flush`, `1 = read`, `2 = write`, `3 = getLine`, `4 = putStr`, `5 = isTty`. -/
+def ioStreamFlushIdx   : Nat := 0
+def ioStreamReadIdx    : Nat := 1
+def ioStreamWriteIdx   : Nat := 2
+def ioStreamGetLineIdx : Nat := 3
+def ioStreamPutStrIdx  : Nat := 4
+def ioStreamIsTtyIdx   : Nat := 5
+
 /-- `LeanExternal` (`lean.h:112`): heap object tag for external handle objects (`IO.FS.Handle`). -/
 def leanExternalTag : Nat := 254
 
 /-- Erased `IO.RealWorld` / `Void` / `Unit` runtime token: `lean_box(0)` (`lean.h:3168`). -/
 def ioWorldTokenVal : Val := .u64 (tagSmallWord 0)
 
+/-- Boxed `Bool` runtime representation (`lean.h:349`): `false ↦ lean_box(0) = 1`,
+    `true ↦ lean_box(1) = 3`. -/
+def ioBoxedBoolVal (b : Bool) : Val :=
+  .u64 (tagSmallWord (if b then 1 else 0))
+
+/-- Prefix emitted by `lean_io_result_show_error` (`src/runtime/io.cpp`) before the error message. -/
+def ioUncaughtExceptionPrefix : String := "uncaught exception: "
+
 /-- Reserved `HeapState.buffers` ID for the ambient `IOWorld` state (`0`, disjoint from all
     allocated object/buffer IDs which start at `nextId + 1 ≥ 1`). -/
 def ioWorldBufId : Nat := 0
 
-/-- Standard handle identifiers stored in `LeanExternal` handle objects. -/
+/-- Standard handle identifiers stored in `LeanExternal` `IO.FS.Handle` objects. -/
 def ioStdinHandleId  : Nat := 0
 def ioStdoutHandleId : Nat := 1
 def ioStderrHandleId : Nat := 2
+
+/-- Distinct closure function IDs backing `IO.FS.Stream` method closures in `ioStreamFnTable`. -/
+def ioStdoutPutStrFnId       : Nat := 1001
+def ioStderrPutStrFnId       : Nat := 1002
+def ioStdinGetLineFnId       : Nat := 1003
+def ioStreamUnsupported1FnId : Nat := 1004
+def ioStreamUnsupported2FnId : Nat := 1005
+
+/-- True iff `v` is a valid Lean `lean_obj_arg` value: either a heap `.objPtr` or a tagged
+    immediate scalar (`lean_is_scalar`, low bit `1`). Raw unboxed `.bool` / even `.u64` / `.unit`
+    values are NOT valid `lean_obj_arg` payloads in `IO.Result` field 0 (`lean.h:348-350,3190`). -/
+def isLeanObjVal : Val → Bool
+  | .objPtr _ => true
+  | .u64 w => (w &&& 1) == 1
+  | _ => false
 
 /-! ## IO channels, ordered event trace, and linear `IOWorld` model -/
 
@@ -119,9 +164,11 @@ def popIn (w : IOWorld) : String × IOWorld :=
   | line :: rest => (line, { w with stdin := rest, trace := w.trace ++ [.getLine line] })
   | [] => ("", { w with trace := w.trace ++ [.getLine ""] })
 
-/-- Record `lean_io_result_show_error`: prints `msg` to `stderr` and records `.showError`. -/
+/-- Record `lean_io_result_show_error`: prints `"uncaught exception: " ++ msg` to `stderr`
+    and records `.showError ("uncaught exception: " ++ msg)` in `trace`, matching `io.cpp`. -/
 def recordShowError (w : IOWorld) (msg : String) : IOWorld :=
-  { w with stderr := w.stderr ++ [msg], trace := w.trace ++ [.showError msg] }
+  let formatted := ioUncaughtExceptionPrefix ++ msg
+  { w with stderr := w.stderr ++ [formatted], trace := w.trace ++ [.showError formatted] }
 
 /-- Record `lean_io_mark_end_initialization`. -/
 def markEndInit (w : IOWorld) : IOWorld :=
@@ -241,7 +288,7 @@ def writeIOWorld (st : HeapState) (w : IOWorld) : HeapState :=
 def heapWithIOWorld (w : IOWorld) : HeapState :=
   writeIOWorld HeapState.empty w
 
-/-! ## `IO.Result` (`EST.Out`), `IO.Error`, and `IO.FS.Handle` heap encodings -/
+/-! ## Boxed scalars, `IO.Result` (`EST.Out`), `IO.Error`, `IO.FS.Stream`, and `IO.FS.Handle` -/
 
 /-- Decoded view of a live `EST.Out` (`IO.Result`) heap object. -/
 inductive IOResultView where
@@ -249,10 +296,20 @@ inductive IOResultView where
   | error (objId : Nat) (err : Val)
   deriving Repr, DecidableEq, Inhabited
 
+/-- Representation predicate: `v` in `st` is a live boxed `UInt64` object (`lean_box_uint64`,
+    `lean.h:3117-3121`: `lean_alloc_ctor(0, 0, sizeof(uint64_t))`). -/
+def ValRepresentsBoxedUInt64 (st : HeapState) (v : Val) (w : UInt64) : Prop :=
+  ∃ objId o,
+    v = .objPtr objId ∧
+    st.liveHeapObj objId = .ok o ∧
+    o.tag = 0 ∧
+    o.objFields = [] ∧
+    o.scalarFields = [.u64 w]
+
 /-- Representation predicate: `v` in `st` is a live `EST.Out.ok` constructor (`tag = 0`,
-    1 object field `val`, `scalarFields = []`, world token erased). -/
+    1 boxed `lean_obj_arg` field `val`, `scalarFields = []`, world token erased). -/
 def ValRepresentsIOResultOk (st : HeapState) (v : Val) (val : Val) : Prop :=
-  val.wfField = true ∧
+  isLeanObjVal val = true ∧
   ∃ objId o,
     v = .objPtr objId ∧
     st.liveHeapObj objId = .ok o ∧
@@ -261,9 +318,9 @@ def ValRepresentsIOResultOk (st : HeapState) (v : Val) (val : Val) : Prop :=
     o.scalarFields = []
 
 /-- Representation predicate: `v` in `st` is a live `EST.Out.error` constructor (`tag = 1`,
-    1 object field `err`, `scalarFields = []`, world token erased). -/
+    1 boxed `lean_obj_arg` field `err`, `scalarFields = []`, world token erased). -/
 def ValRepresentsIOResultError (st : HeapState) (v : Val) (err : Val) : Prop :=
-  err.wfField = true ∧
+  isLeanObjVal err = true ∧
   ∃ objId o,
     v = .objPtr objId ∧
     st.liveHeapObj objId = .ok o ∧
@@ -282,7 +339,21 @@ def ValRepresentsIOUserError (st : HeapState) (v : Val) (msg : String) : Prop :=
     o.scalarFields = [] ∧
     st.readStr strId = .ok msg
 
-/-- Representation predicate: `v` in `st` is a live `LeanExternal` handle with identifier `hid`. -/
+/-- Representation predicate: `v` in `st` is a live `IO.FS.Stream` constructor (`tag = 0`,
+    6 closure fields) whose `getLine` (idx 3) and `putStr` (idx 4) closures target
+    `getLineFnId` (arity 1) and `putStrFnId` (arity 2). -/
+def ValRepresentsIOStream (st : HeapState) (v : Val) (getLineFnId putStrFnId : Nat) : Prop :=
+  ∃ objId o c0 c1 c2 c3 c4 c5,
+    v = .objPtr objId ∧
+    st.liveHeapObj objId = .ok o ∧
+    o.tag = ioStreamCtorTag ∧
+    o.objFields = [.objPtr c0, .objPtr c1, .objPtr c2, .objPtr c3, .objPtr c4, .objPtr c5] ∧
+    o.scalarFields = [] ∧
+    ValRepresentsClosure st (.objPtr c3) getLineFnId 1 [] ∧
+    ValRepresentsClosure st (.objPtr c4) putStrFnId 2 []
+
+/-- Representation predicate: `v` in `st` is a live `LeanExternal` `IO.FS.Handle` (`tag = 254`)
+    with handle identifier `hid`. Disjoint from `IO.FS.Stream` (`tag = 0`). -/
 def ValRepresentsIOHandle (st : HeapState) (v : Val) (hid : Nat) : Prop :=
   hid < 2 ^ 64 ∧
   ∃ objId o,
@@ -291,6 +362,23 @@ def ValRepresentsIOHandle (st : HeapState) (v : Val) (hid : Nat) : Prop :=
     o.tag = leanExternalTag ∧
     o.objFields = [] ∧
     o.scalarFields = [.u64 hid.toUInt64]
+
+/-- Decode a live boxed `UInt64` object (`lean_unbox_uint64`). -/
+def decodeBoxedUInt64 (st : HeapState) (v : Val) : Except UBError UInt64 :=
+  match v with
+  | .objPtr objId =>
+    match st.liveHeapObj objId with
+    | .error err => .error err
+    | .ok o =>
+      if o.tag != 0 then
+        .error (.typeError "lean_unbox_uint64: expected tag 0")
+      else if !o.objFields.isEmpty then
+        .error (.typeError "lean_unbox_uint64: unexpected object fields")
+      else
+        match o.scalarFields with
+        | [.u64 w] => .ok w
+        | _ => .error (.typeError "lean_unbox_uint64: expected single u64 scalar field")
+  | _ => .error (.typeError "lean_unbox_uint64: expected objPtr")
 
 /-- Decode a live `EST.Out` (`IO.Result`) heap object. -/
 def decodeIOResult (st : HeapState) (v : Val) : Except UBError IOResultView :=
@@ -302,8 +390,8 @@ def decodeIOResult (st : HeapState) (v : Val) : Except UBError IOResultView :=
       if o.scalarFields.isEmpty then
         match o.objFields with
         | [payload] =>
-          if !payload.wfField then
-            .error (.typeError "decodeIOResult: payload violates Val.wfField")
+          if !isLeanObjVal payload then
+            .error (.typeError "decodeIOResult: payload is not a boxed lean_obj_arg")
           else if o.tag == ioResultOkTag then
             .ok (.ok objId payload)
           else if o.tag == ioResultErrorTag then
@@ -332,7 +420,8 @@ def decodeIOUserError (st : HeapState) (v : Val) : Except UBError String :=
         | _ => .error (.typeError "decodeIOUserError: expected single string objPtr field")
   | _ => .error (.typeError "decodeIOUserError: expected objPtr")
 
-/-- Decode a live `LeanExternal` handle object to its handle ID. -/
+/-- Decode a live `LeanExternal` `IO.FS.Handle` object to its handle ID.
+    Rejects `IO.FS.Stream` (`tag = 0`) fail-closed with `.typeError`. -/
 def decodeIOHandle (st : HeapState) (v : Val) : Except UBError Nat :=
   match v with
   | .objPtr objId =>
@@ -349,23 +438,35 @@ def decodeIOHandle (st : HeapState) (v : Val) : Except UBError Nat :=
         | _ => .error (.typeError "decodeIOHandle: expected single u64 handle id")
   | _ => .error (.typeError "decodeIOHandle: expected objPtr")
 
-/-- Allocate an `EST.Out.ok` constructor (`lean_alloc_ctor(0, 1, 0)`). -/
+/-- Allocate an `EST.Out.ok` constructor (`lean_alloc_ctor(0, 1, 0)`), rejecting unboxed scalars. -/
 def allocIOResultOk (st : HeapState) (a : Val) : Except UBError (Nat × HeapState) :=
-  if !a.wfField then
-    .error (.typeError "lean_io_result_mk_ok: payload violates Val.wfField")
+  if !isLeanObjVal a then
+    .error (.typeError "lean_io_result_mk_ok: payload is not a boxed lean_obj_arg")
   else
     .ok (st.allocHeapCtor ioResultOkTag [a] [])
 
-/-- Allocate an `EST.Out.error` constructor (`lean_alloc_ctor(1, 1, 0)`). -/
+/-- Allocate an `EST.Out.error` constructor (`lean_alloc_ctor(1, 1, 0)`), rejecting unboxed scalars. -/
 def allocIOResultError (st : HeapState) (e : Val) : Except UBError (Nat × HeapState) :=
-  if !e.wfField then
-    .error (.typeError "lean_io_result_mk_error: error violates Val.wfField")
+  if !isLeanObjVal e then
+    .error (.typeError "lean_io_result_mk_error: error is not a boxed lean_obj_arg")
   else
     .ok (st.allocHeapCtor ioResultErrorTag [e] [])
 
-/-- Allocate a `LeanExternal` standard stream handle (`rc = 1`). -/
+/-- Allocate a `LeanExternal` `IO.FS.Handle` object (`rc = 1`, `tag = 254`). -/
 def allocIOHandle (st : HeapState) (hid : Nat) : Nat × HeapState :=
   st.allocHeapCtor leanExternalTag [] [.u64 hid.toUInt64]
+
+/-- Allocate a 6-field `IO.FS.Stream` constructor (`tag = 0`, `Init/System/IO.lean:701`) populated
+    with 6 fresh `LeanClosure` (`tag = 245`, `rc = 1`, `objFields = []`) method objects. -/
+def allocIOStream (st : HeapState) (getLineFnId putStrFnId : Nat) : Nat × HeapState :=
+  let (c0, st1) := st.allocHeapCtor leanClosureTag [] (encodeClosureScalars ioStreamUnsupported1FnId 1 0)
+  let (c1, st2) := st1.allocHeapCtor leanClosureTag [] (encodeClosureScalars ioStreamUnsupported2FnId 2 0)
+  let (c2, st3) := st2.allocHeapCtor leanClosureTag [] (encodeClosureScalars ioStreamUnsupported2FnId 2 0)
+  let (c3, st4) := st3.allocHeapCtor leanClosureTag [] (encodeClosureScalars getLineFnId 1 0)
+  let (c4, st5) := st4.allocHeapCtor leanClosureTag [] (encodeClosureScalars putStrFnId 2 0)
+  let (c5, st6) := st5.allocHeapCtor leanClosureTag [] (encodeClosureScalars ioStreamUnsupported1FnId 1 0)
+  st6.allocHeapCtor ioStreamCtorTag
+    [.objPtr c0, .objPtr c1, .objPtr c2, .objPtr c3, .objPtr c4, .objPtr c5] []
 
 /-! ## World-token signature erasure & `___boxed` wrapper (CC2, `docs/H3_RUNTIME_OBJECTS.md` §2.4) -/
 
@@ -408,7 +509,103 @@ def mkIOBoxedWrapper (nativeSem : FnSem) : FnSem := fun args st =>
       .error (.typeError "mkIOBoxedWrapper: trailing world token must be lean_box(0) or unit")
   | [] => .error (.typeError "mkIOBoxedWrapper: missing trailing erased world token")
 
-/-! ## Runtime entry semantics for the 17 `IORtSym` `lean.h` / `libleanshared` primitives -/
+/-! ## `IO.FS.Stream` closure method implementations & `ioStreamFnTable` -/
+
+/-- Boxed `FS.Stream.putStr` method (`arity = 2`: owned `String` + erased world token).
+    Follows CC1 + CC2: validates trailing world token, reads UTF-8 string, consumes owned
+    string argument (`decRefVal`), updates `IOWorld`, and returns fresh `EST.Out.ok ()`. -/
+def rtStreamPutStr (ch : IOChannel) : FnSem :=
+  mkIOBoxedWrapper fun args st =>
+    match args with
+    | [sVal] =>
+      match strArg st sVal, readIOWorld st with
+      | .ok s, .ok w =>
+        match decRefVal st sVal with
+        | .error err => .error err
+        | .ok st1 =>
+          let st2 := writeIOWorld st1 (w.appendOut ch s)
+          let (resId, st3) := st2.allocHeapCtor ioResultOkTag [ioWorldTokenVal] []
+          .ok (.objPtr resId, st3)
+      | .error err, _ => .error err
+      | .ok _, .error err => .error err
+    | _ => .error (.typeError "FS.Stream.putStr expects 1 string argument (+ erased world token)")
+
+/-- Boxed `FS.Stream.getLine` method (`arity = 1`: erased world token).
+    Follows CC2: validates trailing world token, pops next line from `world.stdin`
+    (or `""` on EOF), allocates fresh `String`, and returns fresh `EST.Out.ok line`. -/
+def rtStreamGetLine : FnSem :=
+  mkIOBoxedWrapper fun args st =>
+    match args with
+    | [] =>
+      match readIOWorld st with
+      | .ok w =>
+        let (line, w') := w.popIn
+        let st1 := writeIOWorld st w'
+        let (strId, st2) := st1.allocStr line
+        let (resId, st3) := st2.allocHeapCtor ioResultOkTag [.objPtr strId] []
+        .ok (.objPtr resId, st3)
+      | .error err => .error err
+    | _ => .error (.typeError "FS.Stream.getLine expects 0 value arguments (+ erased world token)")
+
+/-- Closed `ClosureFnTable` backing standard `IO.FS.Stream` method closures (`stdout.putStr`,
+    `stderr.putStr`, `stdin.getLine`); all other stream methods (`flush`, `read`, `write`, `isTty`,
+    `stdout.getLine`, `stdin.putStr`) fail closed with `.unsupportedCall`. -/
+def ioStreamFnTable : ClosureFnTable := fun funId =>
+  if funId == ioStdoutPutStrFnId then
+    some ⟨ioStdoutPutStrFnId, "lean_native_rt_stdout_put_str", 2, rtStreamPutStr .stdout⟩
+  else if funId == ioStderrPutStrFnId then
+    some ⟨ioStderrPutStrFnId, "lean_native_rt_stderr_put_str", 2, rtStreamPutStr .stderr⟩
+  else if funId == ioStdinGetLineFnId then
+    some ⟨ioStdinGetLineFnId, "lean_native_rt_stdin_get_line", 1, rtStreamGetLine⟩
+  else if funId == ioStreamUnsupported1FnId then
+    some ⟨ioStreamUnsupported1FnId, "lean_native_rt_stream_unsupported_1", 1,
+      fun _ _ => .error (.unsupportedCall "IO.FS.Stream.method")⟩
+  else if funId == ioStreamUnsupported2FnId then
+    some ⟨ioStreamUnsupported2FnId, "lean_native_rt_stream_unsupported_2", 2,
+      fun _ _ => .error (.unsupportedCall "IO.FS.Stream.method")⟩
+  else
+    none
+
+/-! ## Runtime entry semantics for the 21 `IORtSym` `lean.h` / `libleanshared` primitives -/
+
+/-- `lean_box(size_t n)` (`lean.h:349`): returns tagged immediate `(n << 1) | 1` for `n < 2^63`. -/
+def rtBox : FnSem := fun args st =>
+  match args with
+  | [.u64 w] =>
+    if w.toNat < 2 ^ 63 then
+      .ok (.u64 (tagSmallWord w.toNat), st)
+    else
+      .error (.arithmeticOverflow "lean_box: scalar exceeds 63-bit tagged immediate range")
+  | _ => .error (.typeError "lean_box expects 1 u64/usize argument")
+
+/-- `lean_unbox(b_lean_obj_arg o)` (`lean.h:350`): unboxes a tagged immediate `(o >> 1)`. -/
+def rtUnbox : FnSem := fun args st =>
+  match args with
+  | [.u64 tagged] =>
+    if (tagged &&& 1) == 1 then
+      .ok (.u64 (UInt64.ofNat (untagSmallWord tagged)), st)
+    else
+      .error (.typeError "lean_unbox: expected tagged immediate scalar (low bit 1)")
+  | _ => .error (.typeError "lean_unbox expects 1 tagged scalar argument")
+
+/-- `lean_box_uint64(uint64_t v)` (`lean.h:3117-3121`): allocates `lean_alloc_ctor(0, 0, 8)`
+    storing `v` in scalar field 0 (`rc = 1`). -/
+def rtBoxUInt64 : FnSem := fun args st =>
+  match args with
+  | [.u64 w] =>
+    let (objId, st') := st.allocHeapCtor 0 [] [.u64 w]
+    .ok (.objPtr objId, st')
+  | _ => .error (.typeError "lean_box_uint64 expects 1 u64 argument")
+
+/-- `lean_unbox_uint64(b_lean_obj_arg o)` (`lean.h:3123-3125`): borrows boxed `UInt64` object
+    and returns scalar field 0. -/
+def rtUnboxUInt64 : FnSem := fun args st =>
+  match args with
+  | [v] =>
+    match decodeBoxedUInt64 st v with
+    | .ok w => .ok (.u64 w, st)
+    | .error err => .error err
+  | _ => .error (.typeError "lean_unbox_uint64 expects 1 boxed UInt64 argument")
 
 /-- `lean_io_mk_world()` (`lean.h:3168`): returns `lean_box(0)`. -/
 def rtIOMkWorld : FnSem := fun args st =>
@@ -500,9 +697,9 @@ def rtIOResultTakeValue : FnSem := fun args st =>
     | .error err => .error err
   | _ => .error (.typeError "lean_io_result_take_value expects 1 argument")
 
-/-- `lean_io_result_show_error(b_lean_obj_arg r)` (`lean.h:3188`):
-    borrows an error `IO.Result`, decodes its `IO.Error.userError`, appends the message to
-    `world.stderr`, and records `.showError` in `world.trace`. -/
+/-- `lean_io_result_show_error(b_lean_obj_arg r)` (`lean.h:3188`, `src/runtime/io.cpp`):
+    borrows an error `IO.Result`, decodes its `IO.Error.userError`, appends
+    `"uncaught exception: " ++ msg` to `world.stderr`, and records `.showError` in `world.trace`. -/
 def rtIOResultShowError : FnSem := fun args st =>
   match args with
   | [r] =>
@@ -537,33 +734,37 @@ def rtMkIOUserError : FnSem := fun args st =>
     | .error err => .error err
   | _ => .error (.typeError "lean_mk_io_user_error expects 1 string objPtr argument")
 
-/-- `lean_get_stdout()` (`Init/System/IO.lean:748`): returns an owned stdout handle. -/
+/-- `lean_get_stdout()` (`Init/System/IO.lean:748`): returns an owned `IO.FS.Stream` structure
+    of closures (field 4 = `stdout.putStr`). -/
 def rtGetStdout : FnSem := fun args st =>
   match args with
   | [] =>
-    let (hid, st') := allocIOHandle st ioStdoutHandleId
-    .ok (.objPtr hid, st')
+    let (streamId, st') := allocIOStream st ioStreamUnsupported1FnId ioStdoutPutStrFnId
+    .ok (.objPtr streamId, st')
   | _ => .error (.typeError "lean_get_stdout expects 0 arguments")
 
-/-- `lean_get_stderr()` (`Init/System/IO.lean:754`): returns an owned stderr handle. -/
+/-- `lean_get_stderr()` (`Init/System/IO.lean:754`): returns an owned `IO.FS.Stream` structure
+    of closures (field 4 = `stderr.putStr`). -/
 def rtGetStderr : FnSem := fun args st =>
   match args with
   | [] =>
-    let (hid, st') := allocIOHandle st ioStderrHandleId
-    .ok (.objPtr hid, st')
+    let (streamId, st') := allocIOStream st ioStreamUnsupported1FnId ioStderrPutStrFnId
+    .ok (.objPtr streamId, st')
   | _ => .error (.typeError "lean_get_stderr expects 0 arguments")
 
-/-- `lean_get_stdin()` (`Init/System/IO.lean:742`): returns an owned stdin handle. -/
+/-- `lean_get_stdin()` (`Init/System/IO.lean:742`): returns an owned `IO.FS.Stream` structure
+    of closures (field 3 = `stdin.getLine`). -/
 def rtGetStdin : FnSem := fun args st =>
   match args with
   | [] =>
-    let (hid, st') := allocIOHandle st ioStdinHandleId
-    .ok (.objPtr hid, st')
+    let (streamId, st') := allocIOStream st ioStdinGetLineFnId ioStreamUnsupported2FnId
+    .ok (.objPtr streamId, st')
   | _ => .error (.typeError "lean_get_stdin expects 0 arguments")
 
 /-- `lean_io_prim_handle_put_str(b_lean_obj_arg h, b_lean_obj_arg s)` (`Init/System/IO.lean:869`):
-    writes string `s` to stdout/stderr in `IOWorld` and returns `EST.Out.ok ()` (`lean_box(0)`).
-    Any non-stdout/stderr handle fails closed with `.unsupportedCall` (`docs/H3_RUNTIME_OBJECTS.md` §3.6). -/
+    operates strictly on `LeanExternal` (`tag = 254`) `IO.FS.Handle` objects (rejecting
+    `IO.FS.Stream` with `.typeError`). Writes `s` to stdout/stderr in `IOWorld` and returns
+    `EST.Out.ok ()`; any non-stdout/stderr handle fails closed with `.unsupportedCall`. -/
 def rtIOPrimHandlePutStr : FnSem := fun args st =>
   match args with
   | [hVal, sVal] =>
@@ -585,8 +786,10 @@ def rtIOPrimHandlePutStr : FnSem := fun args st =>
   | _ => .error (.typeError "lean_io_prim_handle_put_str expects 2 arguments (handle, string)")
 
 /-- `lean_io_prim_handle_get_line(b_lean_obj_arg h)` (`Init/System/IO.lean:862`):
-    pops the next line from `world.stdin` (or `""` on EOF), allocates a fresh string object,
-    and returns `EST.Out.ok line`. Any non-stdin handle fails closed with `.unsupportedCall`. -/
+    operates strictly on `LeanExternal` (`tag = 254`) `IO.FS.Handle` objects (rejecting
+    `IO.FS.Stream` with `.typeError`). Pops the next line from `world.stdin` (or `""` on EOF),
+    allocates a fresh string object, and returns `EST.Out.ok line`; any non-stdin handle fails
+    closed with `.unsupportedCall`. -/
 def rtIOPrimHandleGetLine : FnSem := fun args st =>
   match args with
   | [hVal] =>
@@ -606,8 +809,13 @@ def rtIOPrimHandleGetLine : FnSem := fun args st =>
 
 /-! ## Closed H3.3 Step 2 `IORtSym` enumeration & `RuntimeTable` integration -/
 
-/-- Closed enumeration of the 17 H3.3 Step 2 IO / `EStateM` `lean.h` & `libleanshared` entries. -/
+/-- Closed enumeration of the 21 H3.3 Step 2 IO / `EStateM` + scalar-boxing `lean.h` &
+    `libleanshared` entries. -/
 inductive IORtSym where
+  | box
+  | unbox
+  | boxUInt64
+  | unboxUInt64
   | ioMkWorld
   | voidMk
   | ioResultMkOk
@@ -631,6 +839,10 @@ namespace IORtSym
 
 /-- The `lean.h` / `libleanshared` name without its `lean_` prefix. -/
 def stem : IORtSym → String
+  | .box                 => "box"
+  | .unbox               => "unbox"
+  | .boxUInt64           => "box_uint64"
+  | .unboxUInt64         => "unbox_uint64"
   | .ioMkWorld           => "io_mk_world"
   | .voidMk              => "void_mk"
   | .ioResultMkOk        => "io_result_mk_ok"
@@ -657,6 +869,10 @@ def shim (r : IORtSym) : String := "lean_native_rt_" ++ r.stem
 
 /-- Exact `lean.h` (`v4.35.0`) / `Init/System/IO.lean` ABI signature of each IO entry. -/
 def sig : IORtSym → AbiSig
+  | .box                 => ⟨[.scalar .usize], .owned⟩
+  | .unbox               => ⟨[.borrowed], .scalar .usize⟩
+  | .boxUInt64           => ⟨[.scalar .u64], .owned⟩
+  | .unboxUInt64         => ⟨[.borrowed], .scalar .u64⟩
   | .ioMkWorld           => ⟨[], .owned⟩
   | .voidMk              => ⟨[.owned], .owned⟩
   | .ioResultMkOk        => ⟨[.owned], .owned⟩
@@ -675,9 +891,10 @@ def sig : IORtSym → AbiSig
   | .ioPrimHandlePutStr  => ⟨[.borrowed, .borrowed], .owned⟩
   | .ioPrimHandleGetLine => ⟨[.borrowed], .owned⟩
 
-/-- Complete list of all 17 H3.3 Step 2 IO runtime entries in emission order. -/
+/-- Complete list of all 21 H3.3 Step 2 IO runtime entries in emission order. -/
 def all : List IORtSym :=
-  [ .ioMkWorld, .voidMk
+  [ .box, .unbox, .boxUInt64, .unboxUInt64
+  , .ioMkWorld, .voidMk
   , .ioResultMkOk, .ioResultMkError
   , .ioResultIsOk, .ioResultIsError
   , .ioResultGetValue, .ioResultGetError, .ioResultTakeValue
@@ -692,6 +909,10 @@ def ofSym? (s : String) : Option IORtSym :=
 
 /-- Reference semantics of an `IORtSym` entry. -/
 def sem : IORtSym → FnSem
+  | .box                 => rtBox
+  | .unbox               => rtUnbox
+  | .boxUInt64           => rtBoxUInt64
+  | .unboxUInt64         => rtUnboxUInt64
   | .ioMkWorld           => rtIOMkWorld
   | .voidMk              => rtVoidMk
   | .ioResultMkOk        => rtIOResultMkOk
@@ -795,7 +1016,7 @@ def ioStrLitEntry? (s : String) : Option RuntimeEntry :=
           | _ => .error (.typeError s!"{s} expects 0 arguments") }
   | none => none
 
-/-- Closed `RuntimeTable` of the 17 H3.3 Step 2 IO runtime entries. -/
+/-- Closed `RuntimeTable` of the 21 H3.3 Step 2 IO + scalar-boxing runtime entries. -/
 def ioRuntimeTable : RuntimeTable :=
   fun s => (IORtSym.ofSym? s).map IORtSym.entry
 
@@ -803,10 +1024,18 @@ def ioRuntimeTable : RuntimeTable :=
 def inIORuntimeTable (s : String) : Bool :=
   (IORtSym.ofSym? s).isSome
 
-/-- Combined H3.3 Step 2 + H3.2-0 `RuntimeTable`: IO entries override the fail-closed H3.2-0
-    `io_mk_world` / `io_result_mk_ok` stubs, add the remaining 15 IO primitives and string
-    literal pool entries, and preserve all other base entries without shadowing. -/
+/-- Combined H3.3 Step 2 + H3.3 Step 1 (`IO.FS.Stream` closure dispatch) + H3.2-0 `RuntimeTable`:
+    - `ioRuntimeTable` overrides the 6 H3.2-0 stubs (`box`, `unbox`, `box_uint64`, `unbox_uint64`,
+      `io_mk_world`, `io_result_mk_ok`) and adds the remaining 15 IO primitives;
+    - `ioStrLitEntry?` serves UTF-8 string literals;
+    - `closureRuntimeTable 2 ioStreamFnTable` serves `lean_apply_1` / `lean_apply_2` for
+      `IO.FS.Stream` method closures (`stdout.putStr`, `stderr.putStr`, `stdin.getLine`);
+    - `leanRuntimeTable` preserves all remaining H3.2-0 base entries without shadowing. -/
 def ioRuntimeTableFull : RuntimeTable :=
-  fun s => ioRuntimeTable s <|> ioStrLitEntry? s <|> leanRuntimeTable s
+  fun s =>
+    ioRuntimeTable s <|>
+    ioStrLitEntry? s <|>
+    closureRuntimeTable 2 ioStreamFnTable s <|>
+    leanRuntimeTable s
 
 end LeanNative.Runtime

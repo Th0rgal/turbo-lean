@@ -13,13 +13,16 @@ Also serves as the dual-import check (`NatLowering` + `String` + `ClosureLowerin
 Kernel-checked theorems (`rfl` / `decide` / `lowerIOAction_sound`, zero `native_decide`,
 zero `sorry`) plus `#guard` differential checks verifying `evalIOAction` against lowered
 LNIR execution (`evalCodeRt ∘ lowerIOAction`) across:
-* `IORtSym` closure (17 entries), `lean.h` v4.35.0 ABI signatures, H3.2-0 agreement,
+* `IORtSym` closure (21 entries), `lean.h` v4.35.0 ABI signatures, H3.2-0 agreement,
   disjointness from `RtSym`, `NatRtSym`, `StrSym`, and `ClosureRtSym`, and C shim golden text;
-* `IO.Result` layout (`tag = 0` ok / `tag = 1` error / `IO.Error.userError` `tag = 18` /
-  `LeanExternal` `tag = 254`), `lean_box(0)` world token erasure, `lean_void_mk`,
-  `lean_io_result_take_value`, and CC2 `mkIOBoxedWrapper`;
-* `IOWorld` codec round-trip on empty strings, ASCII, multi-byte UTF-8, and ordered traces;
-* fail-closed `.unsupportedCall` rejection of non-standard handles;
+* B1 boxed scalar payloads in `IO.Result` (`lean_box_uint64` for `UInt64`, `lean_box` for `Bool`,
+  fail-closed rejection of raw scalars, and runtime separation `pure () ≠ pure (1 : UInt64)`);
+* B2 `IO.FS.Stream` vs `IO.FS.Handle` separation (`lean_get_{stdout,stderr,stdin}` return
+  6-field closure structures; `lean_io_prim_handle_{put_str,get_line}` reject `FS.Stream`
+  with `.typeError` and reject non-standard handles with `.unsupportedCall`);
+* B3 owned extraction (`lean_io_result_take_value`, `tryCatch` `incRef`+`decRef`, and scope-exit
+  RC cleanup with zero leaked temporaries);
+* `lean_io_result_show_error` `"uncaught exception: " ++ msg` prefix (`src/runtime/io.cpp`);
 * differential `#guard` suite over `pure*`, `putStr` (`stdout`/`stderr`), `getLine` (normal + EOF),
   `bind` sequencing, error short-circuiting, `tryCatch` recovery/pass-through/`errMessage`/`showError`,
   `throwErr`, `markEndInit`, `ite`, nested variable shadowing, and `witnessIOFullAction`.
@@ -31,6 +34,7 @@ open LeanNative.IR
 open LeanNative.Semantics
 open LeanNative.Runtime
 open LeanNative.Proofs.H3.IO
+open LeanNative.Proofs.H3.Closure
 
 /-! ## Helpers for `Except` comparison in `#guard` -/
 
@@ -46,7 +50,11 @@ def isErrEq {α : Type} (e : Except UBError α) (expected : UBError) : Bool :=
 
 /-! ## 1. Table closure, ABI signatures, disjointness, and C shim golden checks -/
 
-theorem io_table_size : IORtSym.all.length = 17 := ioRtSym_count
+theorem io_table_size : IORtSym.all.length = 21 := ioRtSym_count
+
+theorem io_box_uint64_hit :
+    ioRuntimeTable "lean_box_uint64" = some IORtSym.boxUInt64.entry :=
+  ioRuntimeTable_sym .boxUInt64
 
 theorem io_mk_ok_hit :
     ioRuntimeTable "lean_io_result_mk_ok" = some IORtSym.ioResultMkOk.entry :=
@@ -76,6 +84,14 @@ theorem io_unsupported_prims_absent :
     inIORuntimeTable "lean_st_mk_ref" = false ∧
     inIORuntimeTable "lean_io_process_spawn" = false := by decide
 
+#guard IORtSym.box.cDef ==
+  "LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }"
+#guard IORtSym.unbox.cDef ==
+  "LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }"
+#guard IORtSym.boxUInt64.cDef ==
+  "LEAN_EXPORT lean_obj_res lean_native_rt_box_uint64(uint64_t a0) { return lean_box_uint64(a0); }"
+#guard IORtSym.unboxUInt64.cDef ==
+  "LEAN_EXPORT uint64_t lean_native_rt_unbox_uint64(b_lean_obj_arg a0) { return lean_unbox_uint64(a0); }"
 #guard IORtSym.ioMkWorld.cDef ==
   "LEAN_EXPORT lean_obj_res lean_native_rt_io_mk_world(void) { return lean_io_mk_world(); }"
 #guard IORtSym.voidMk.cDef ==
@@ -110,14 +126,43 @@ theorem io_unsupported_prims_absent :
   "{\"sym\": \"lean_io_result_mk_error\", \"shim\": \"lean_native_rt_io_result_mk_error\", " ++
   "\"args\": [\"lean_obj_arg\"], \"ret\": \"lean_obj_res\"}"
 
-/-! ## 2. `IO.Result` layout, world-token erasure, RC, & handle fail-closed checks -/
+/-! ## 2. B1 scalar boxing, B2 `FS.Stream` vs `Handle`, B3 RC, & `show_error` prefix checks -/
 
 #guard ioResultOkTag == 0 && ioResultErrorTag == 1 && ioErrorUserTag == 18 && leanExternalTag == 254
 #guard ioWorldTokenVal == .u64 1 && untagSmallWord 1 == 0
+#guard ioBoxedBoolVal false == .u64 1 && ioBoxedBoolVal true == .u64 3
 #guard eraseWorldParams (ioFnSig [.objPtr, .i64]) == [.objPtr, .i64]
 #guard ioNativeArity (ioFnSig [.objPtr, .i64]) == 2 && ioLogicalArity (ioFnSig [.objPtr, .i64]) == 3
 
--- `lean_io_result_take_value` releases exclusive wrapper and preserves owned string payload RC
+-- B1: `pure ()` ≠ `pure (1 : UInt64)` at runtime (tagged `.u64 1` vs heap `.objPtr boxId`)
+#guard
+  match evalCodeRt ioRuntimeTableFull 8 VarEnv.empty HeapState.empty (lowerIOAction 4 .pureUnit),
+        evalCodeRt ioRuntimeTableFull 8 VarEnv.empty HeapState.empty (lowerIOAction 4 (.pureU64 1)) with
+  | .ok (rU, stU), .ok (rN, stN) =>
+    match decodeIOResult stU rU, decodeIOResult stN rN with
+    | .ok (.ok _ pU), .ok (.ok _ pN) =>
+      pU == ioWorldTokenVal && pU != pN && isOkEq (decodeBoxedUInt64 stN pN) 1
+    | _, _ => false
+  | _, _ => false
+
+-- B1: raw unboxed `.bool` and even `.u64` are rejected fail-closed by `lean_io_result_mk_ok`
+#guard
+  match rtIOResultMkOk [.bool true] HeapState.empty,
+        rtIOResultMkOk [.u64 42] HeapState.empty with
+  | .error (.typeError _), .error (.typeError _) => true
+  | _, _ => false
+
+-- B2: `lean_get_stdout()` returns `IO.FS.Stream` (NOT `LeanExternal`), so passing it to
+-- `lean_io_prim_handle_put_str` fails closed with `.typeError`!
+#guard
+  match rtGetStdout [] HeapState.empty with
+  | .ok (streamVal, st1) =>
+    let (strId, st2) := st1.allocStr "boom"
+    isErrEq (rtIOPrimHandlePutStr [streamVal, .objPtr strId] st2)
+      (.typeError "decodeIOHandle: expected LeanExternal (tag 254)")
+  | .error _ => false
+
+-- B3: `lean_io_result_take_value` releases exclusive wrapper and preserves owned string payload RC
 #guard
   let (strId, st1) := HeapState.empty.allocStr "payload"
   match rtIOResultMkOk [.objPtr strId] st1 with
@@ -136,31 +181,34 @@ theorem io_unsupported_prims_absent :
   | .ok (v, st2) => v == ioWorldTokenVal && st2.getObjRefCount strId == 0
   | .error _ => false
 
--- CC2 `mkIOBoxedWrapper` drops trailing `lean_box(0)` and delegates to native IO entry
+-- CC2 `mkIOBoxedWrapper` drops trailing `lean_box(0)` and delegates to native `Handle` IO entry
 #guard
   let boxedPut := mkIOBoxedWrapper rtIOPrimHandlePutStr
-  match rtGetStdout [] HeapState.empty with
-  | .ok (hOut, st1) =>
-    let (strId, st2) := st1.allocStr "boxed!"
-    match boxedPut [hOut, .objPtr strId, ioWorldTokenVal] st2 with
-    | .ok (resVal, st3) =>
-      isOkEq (rtIOResultIsOk [resVal] st3) (.bool true, st3) &&
-      isOkEq (readIOWorld st3) (IOWorld.empty.appendOut .stdout "boxed!")
-    | .error _ => false
+  let (hOutId, st1) := allocIOHandle HeapState.empty ioStdoutHandleId
+  let (strId, st2) := st1.allocStr "boxed!"
+  match boxedPut [.objPtr hOutId, .objPtr strId, ioWorldTokenVal] st2 with
+  | .ok (resVal, st3) =>
+    isOkEq (rtIOResultIsOk [resVal] st3) (.bool true, st3) &&
+    isOkEq (readIOWorld st3) (IOWorld.empty.appendOut .stdout "boxed!")
   | .error _ => false
+
+-- Polish: `lean_io_result_show_error` emits `"uncaught exception: " ++ msg`
+#guard (IOWorld.empty.recordShowError "disk full").stderr == ["uncaught exception: disk full"]
+#guard (IOWorld.empty.recordShowError "disk full").trace == [.showError "uncaught exception: disk full"]
 
 -- `IOWorld` codec round-trip on ASCII, empty strings, and multi-byte UTF-8
 def utf8SampleWorld : IOWorld :=
   { stdout := ["", "hello", "café € ⊢ 😀"]
     stderr := ["warn: αβγ"]
     stdin  := ["line1", ""]
-    trace  := [.endInit, .putStr .stdout "café € ⊢ 😀", .getLine "line1", .showError "err!"]
+    trace  := [.endInit, .putStr .stdout "café € ⊢ 😀", .getLine "line1",
+               .showError "uncaught exception: err!"]
     initialized := true }
 
 #guard decodeIOWorldWords (encodeIOWorldWords utf8SampleWorld) == some utf8SampleWorld
 #guard isOkEq (readIOWorld (heapWithIOWorld utf8SampleWorld)) utf8SampleWorld
 
--- Fail-closed `.unsupportedCall` on non-standard handles
+-- Fail-closed `.unsupportedCall` on non-standard `IO.FS.Handle`s
 #guard
   let (hInId, st1) := allocIOHandle HeapState.empty ioStdinHandleId
   let (hFileId, st2) := allocIOHandle st1 99
@@ -177,8 +225,8 @@ def utf8SampleWorld : IOWorld :=
 def decodeRuntimeIOSrcVal (st : HeapState) (v : Val) (expected : IOSrcVal) : Bool :=
   match expected, v with
   | .unit, val       => val == ioWorldTokenVal
-  | .u64 w, .u64 w'  => w == w'
-  | .bool b, .bool b' => b == b'
+  | .u64 w, val      => isOkEq (decodeBoxedUInt64 st val) w
+  | .bool b, val     => val == ioBoxedBoolVal b
   | .str s, .objPtr sid => isOkEq (st.readStr sid) s
   | .ioErr msg, val  => isOkEq (decodeIOUserError st val) msg
   | _, _ => false
@@ -191,18 +239,21 @@ def diffIOAction (bound : VarId) (w0 : IOWorld) (act : IOAction) (expected : IOS
     | .ok (resVal, st') =>
       isOkEq (readIOWorld st') expected.world &&
       match expected, decodeIOResult st' resVal with
-      | .ok sv _, .ok (.ok _ payload) => decodeRuntimeIOSrcVal st' payload sv
-      | .error msg _, .ok (.error _ errVal) => isOkEq (decodeIOUserError st' errVal) msg
+      | .ok sv _, .ok (.ok objId payload) =>
+        st'.getObjRefCount objId == 1 && decodeRuntimeIOSrcVal st' payload sv
+      | .error msg _, .ok (.error objId errVal) =>
+        st'.getObjRefCount objId == 1 && isOkEq (decodeIOUserError st' errVal) msg
       | _, _ => false
   srcOk && rtOk
 
--- Pure values (`unit`, `u64`, `bool`, UTF-8 `String`)
+-- Pure values (`unit`, boxed `u64`, boxed `bool`, UTF-8 `String`)
 #guard diffIOAction 8 IOWorld.empty .pureUnit (.ok .unit IOWorld.empty)
 #guard diffIOAction 8 IOWorld.empty (.pureU64 0xdeadbeef) (.ok (.u64 0xdeadbeef) IOWorld.empty)
 #guard diffIOAction 8 IOWorld.empty (.pureBool true) (.ok (.bool true) IOWorld.empty)
+#guard diffIOAction 8 IOWorld.empty (.pureBool false) (.ok (.bool false) IOWorld.empty)
 #guard diffIOAction 8 IOWorld.empty (.pureStr "café € ⊢ 😀") (.ok (.str "café € ⊢ 😀") IOWorld.empty)
 
--- Ordered `putStr` across `stdout` and `stderr`
+-- Ordered `putStr` across `stdout` and `stderr` via `IO.FS.Stream` closures
 def multiStreamAct : IOAction :=
   .bind 0 (.pureStr "A")
     (.bind 1 (.pureStr "B")
@@ -214,7 +265,7 @@ def multiStreamAct : IOAction :=
 #guard diffIOAction 8 IOWorld.empty multiStreamAct
   (.ok .unit (((IOWorld.empty.appendOut .stdout "A").appendOut .stderr "E").appendOut .stdout "B"))
 
--- `getLine` consuming multiple lines + EOF returning `""`
+-- `getLine` consuming multiple lines + EOF returning `""` via `IO.FS.Stream` closure
 def readThreeLinesAct : IOAction :=
   .bind 0 .getLine
     (.bind 1 (.putStr .stdout 0)
@@ -253,7 +304,7 @@ def tryCatchOkAct : IOAction :=
 #guard diffIOAction 8 IOWorld.empty tryCatchOkAct
   (.ok (.u64 7) (IOWorld.empty.appendOut .stdout "ok!"))
 
--- `tryCatch` with `showError` + rethrow via `throwErr`
+-- `tryCatch` with `showError` (`"uncaught exception: disk full"`) + rethrow via `throwErr`
 def tryCatchShowRethrowAct : IOAction :=
   .tryCatch 0
     (.bind 1 (.pureStr "disk full") (.throwUser 1))
@@ -262,7 +313,7 @@ def tryCatchShowRethrowAct : IOAction :=
 #guard diffIOAction 8 IOWorld.empty tryCatchShowRethrowAct
   (.error "disk full" (IOWorld.empty.recordShowError "disk full"))
 
--- `ite` branching selecting between success and error
+-- `ite` branching unboxing boxed `Bool` via `lean_unbox`
 def iteIOAct (flag : Bool) : IOAction :=
   .bind 0 (.pureBool flag)
     (.ite 0
@@ -284,9 +335,18 @@ def nestedShadowAct : IOAction :=
 #guard diffIOAction 8 IOWorld.empty nestedShadowAct
   (.ok .unit ((IOWorld.empty.appendOut .stdout "inner").appendOut .stdout "outer"))
 
--- Full end-to-end positive witness program
+-- Full end-to-end positive witness program (zero temporary heap leaks!)
 #guard diffIOAction 16 witnessIOSeedWorld witnessIOFullAction
   (.ok (.u64 42) witnessIOExpectedWorld)
+
+-- Verify B3 zero-leak RC cleanup: after `witnessPutHelloAction` completes, ONLY the final
+-- `EST.Out.ok ()` object remains live (`heapObjs.length == 1`)!
+#guard
+  match evalCodeRt ioRuntimeTableFull 16 VarEnv.empty HeapState.empty
+      (lowerIOAction 8 witnessPutHelloAction) with
+  | .ok (.objPtr resId, st') =>
+    st'.getObjRefCount resId == 1 && st'.heapObjs.length == 1
+  | _ => false
 
 /-! ## 4. Kernel-checked end-to-end theorems via `lowerIOAction_sound` -/
 
@@ -298,10 +358,12 @@ theorem multiStream_sound_witness :
         (((IOWorld.empty.appendOut .stdout "A").appendOut .stderr "E").appendOut .stdout "B") := by
   have heval : evalIOAction IOSrcEnv.empty IOWorld.empty multiStreamAct =
       .ok (.ok .unit (((IOWorld.empty.appendOut .stdout "A").appendOut .stderr "E").appendOut .stdout "B")) := rfl
-  obtain ⟨v, st', hrun, ⟨hw, _⟩, _, _⟩ :=
+  obtain ⟨v, st', hrun, ⟨hw, _⟩, _, _, _, _, _⟩ :=
     lowerIOAction_sound 16 8 IOSrcEnv.empty VarEnv.empty (heapWithIOWorld IOWorld.empty)
       IOWorld.empty multiStreamAct _
       (writeIOWorld_preserves_bounded LeanNative.Proofs.H3.Nat.heapIdsBounded_empty _)
+      (writeIOWorld_preserves_acyclic heapAcyclic_empty _)
+      (writeIOWorld_preserves_closed heapClosed_empty _)
       (readIOWorld_heapWithIOWorld IOWorld.empty)
       (envRefinesIOSrc_empty 8 _) heval
   exact ⟨v, st', hrun, hw⟩
@@ -313,10 +375,12 @@ theorem nestedShadow_sound_witness :
       readIOWorld st' = .ok ((IOWorld.empty.appendOut .stdout "inner").appendOut .stdout "outer") := by
   have heval : evalIOAction IOSrcEnv.empty IOWorld.empty nestedShadowAct =
       .ok (.ok .unit ((IOWorld.empty.appendOut .stdout "inner").appendOut .stdout "outer")) := rfl
-  obtain ⟨v, st', hrun, ⟨hw, _⟩, _, _⟩ :=
+  obtain ⟨v, st', hrun, ⟨hw, _⟩, _, _, _, _, _⟩ :=
     lowerIOAction_sound 16 8 IOSrcEnv.empty VarEnv.empty (heapWithIOWorld IOWorld.empty)
       IOWorld.empty nestedShadowAct _
       (writeIOWorld_preserves_bounded LeanNative.Proofs.H3.Nat.heapIdsBounded_empty _)
+      (writeIOWorld_preserves_acyclic heapAcyclic_empty _)
+      (writeIOWorld_preserves_closed heapClosed_empty _)
       (readIOWorld_heapWithIOWorld IOWorld.empty)
       (envRefinesIOSrc_empty 8 _) heval
   exact ⟨v, st', hrun, hw⟩
