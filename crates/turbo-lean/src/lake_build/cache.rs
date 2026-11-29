@@ -1369,6 +1369,7 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         ("unsafe", "TURBO_LEAN_ALLOWED_UNSAFE"),
         ("implemented_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         ("ffi", "TURBO_LEAN_ALLOWED_FFI"),
+        ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();

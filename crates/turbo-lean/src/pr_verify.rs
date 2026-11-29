@@ -4288,6 +4288,7 @@ pub fn run_ci_verify_command(
         ("csimp", "TURBO_LEAN_ALLOWED_CSIMP"),
         ("unsafe", "TURBO_LEAN_ALLOWED_UNSAFE"),
         ("implemented_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
+        ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();

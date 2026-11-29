@@ -313,6 +313,18 @@ pub(crate) fn normalized_policy_env_vec(key: &str) -> Vec<String> {
     out
 }
 
+/// `[host_effects] trust` in `turbo-lean.toml`, exported by the CLI like the other allowlists:
+/// module-name `*`-globs of clean git-pinned dependency modules whose host reads the project
+/// declares harmless to their `.olean` (see `source_ineligible_for_stamp_reuse`).
+pub(crate) const TRUSTED_HOST_EFFECTS_ENV: &str = "TURBO_LEAN_TRUSTED_HOST_EFFECTS";
+
+/// Whether `[host_effects] trust` covers dependency module `module`.
+pub(crate) fn host_effects_trusted(module: &str) -> bool {
+    normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV)
+        .iter()
+        .any(|p| glob_match(p, module))
+}
+
 pub(crate) fn current_kernel_policy_digest() -> String {
     let mut axioms = extra_allowed_axiom_patterns();
     axioms.retain(|a| !STANDARD_AXIOMS.contains(&a.as_str()));
@@ -322,12 +334,14 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     let unsafe_decls = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_UNSAFE");
     let impl_by = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
+    let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let excludes = active_exclude_patterns();
     if axioms.is_empty()
         && csimp.is_empty()
         && unsafe_decls.is_empty()
         && impl_by.is_empty()
         && ffi.is_empty()
+        && host_effects.is_empty()
         && excludes.is_empty()
     {
         return String::new();
@@ -340,6 +354,7 @@ pub(crate) fn current_kernel_policy_digest() -> String {
         ("unsafe", &unsafe_decls),
         ("implemented_by", &impl_by),
         ("ffi", &ffi),
+        ("host_effects", &host_effects),
     ] {
         h.update(tag.as_bytes());
         h.update(b":");

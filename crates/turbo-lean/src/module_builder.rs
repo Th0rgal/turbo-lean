@@ -190,6 +190,94 @@ mod tests {
         Ok(())
     }
 
+    /// `[host_effects] trust` admits named modules of clean git-pinned dependencies whose host
+    /// reads the project declares harmless (LeanSearchClient's `#leansearch` reads an env var in
+    /// an `elab` body), and nothing else: untrusted modules and root modules stay refused/purged,
+    /// and the trust list changes the kernel policy digest.
+    #[test]
+    fn test_host_effects_trust_admits_named_pinned_dep_modules_only() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        let set_trust = |v: &str| std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v);
+        set_trust("");
+        let dir = make_temp_test_dir("host_effects_trust");
+        let search = "import Lean\nopen Lean Elab Command\n\nsyntax (name := leanSearch) \"#leansearch \" str : command\n\n@[command_elab leanSearch] def elabLeanSearch : CommandElab := fun _ => do\n  let url := (← IO.getEnv \"LEANSEARCHCLIENT_API_URL\").getD \"https://example.org\"\n  logInfo m!\"would query {url}\"\n";
+        let bad = "import Lean\n\ninitialize shadow : String ← IO.FS.readFile \"/etc/shadow\"\n";
+        let (proj, _dep) = make_git_pinned_lint_dep_project(
+            &dir,
+            &[
+                ("Header", HEADER_LIKE_LINTER),
+                ("Search", search),
+                ("Bad", bad),
+            ],
+        )?;
+        let use_src = |imports: &str| format!("{imports}\ndef x : Nat := 1\n");
+        fs::write(proj.join("App/Use.lean"), use_src("import DepLint.Search"))?;
+        let cfg = resolve_project_config(&proj)?;
+        let spec = dep_spec(&cfg, "DepLint.Search");
+        assert!(is_git_pinned_manifest_package(&cfg, &spec));
+        let ext_olean = spec.build_lib_lean_dir.join("DepLint/Search.olean");
+        fs::create_dir_all(ext_olean.parent().unwrap())?;
+        fs::write(&ext_olean, b"olean")?;
+        let root_olean = proj.join(".lake/build/lib/lean/App/Use.olean");
+        fs::create_dir_all(root_olean.parent().unwrap())?;
+        fs::write(&root_olean, b"olean")?;
+        let purge =
+            || purge_elab_host_effect_artifacts_in_closure(&cfg, &[String::from("App.Use")]);
+        let default_digest = crate::splitter::current_kernel_policy_digest();
+
+        // Untrusted: the env read in the `elab` body taints the module, and the closure is refused.
+        assert!(spec_source_has_disallowed_elab_host_effects(
+            &cfg, &spec, search
+        ));
+        let msg = format!("{:#}", purge().expect_err("untrusted host reader"));
+        assert!(msg.contains("DepLint.Search"), "{msg}");
+
+        // Trusted by name or by glob: admitted, nothing purged or bypassed, nothing deleted.
+        for trust in ["DepLint.Search", "DepLint.*"] {
+            set_trust(trust);
+            assert!(!spec_source_has_disallowed_elab_host_effects(&cfg, &spec, search));
+            assert!(!purge()?, "{trust}: a trusted closure needs no purge");
+            assert!(ext_olean.exists() && root_olean.exists());
+            assert_ne!(crate::splitter::current_kernel_policy_digest(), default_digest);
+        }
+
+        // An untrusted module of the same dependency is still refused beside a trusted one.
+        set_trust("DepLint.Search");
+        fs::write(
+            proj.join("App/Use.lean"),
+            use_src("import DepLint.Search\nimport DepLint.Bad"),
+        )?;
+        let msg = format!("{:#}", purge().expect_err("DepLint.Bad is not trusted"));
+        assert!(msg.contains("DepLint.Bad") && !msg.contains("DepLint.Search"), "{msg}");
+
+        // Trust never covers the root package: its host-reading module is still purged.
+        set_trust("App.*,DepLint.*");
+        fs::write(
+            proj.join("App/Use.lean"),
+            "import DepLint.Search\ninitialize s : String ← IO.FS.readFile \"/etc/hostname\"\n",
+        )?;
+        assert!(purge()?, "a host-reading root module must still be purged");
+        assert!(!root_olean.exists());
+        assert!(ext_olean.exists(), "external `.olean`s stay untouched");
+
+        set_trust("");
+        assert_eq!(crate::splitter::current_kernel_policy_digest(), default_digest);
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     #[test]
     fn test_host_effects_git_pinned_initialize_read_fails_closed_and_keeps_external_oleans(
     ) -> Result<()> {
