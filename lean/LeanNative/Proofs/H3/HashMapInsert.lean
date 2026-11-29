@@ -14,8 +14,9 @@ unchanged, the two new cells have count `1`.
 
 `mutantInsertNoBump_killed`: dropping the size increment is observably wrong on every such input.
 
-Not yet covered (fail closed in the lowering with `unreachable`): the key-present `replace`
-branch, `expand` (resize), sizes at/over `sizeCap`, and a shared (rc > 1) bucket array.
+The key-present `replace` branch is proved in `HashMapReplace.lean`. Not yet covered (fail closed
+in the lowering with `unreachable`): `expand` (resize), sizes at/over `sizeCap`, and a shared
+(rc > 1) bucket array.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapInsert
@@ -564,7 +565,11 @@ theorem mutantInsertNoBump_killed {β : Type} (arch : TargetArch) (rt : RuntimeT
     insertWith_run arch rt fuel D ev bs hpos hhb hm h1 env k b hwf size hbk hk hv hsz hsmall
       (sizeCap arch).toUInt64 0 (by decide) (by rw [sizeCap_toNat]; exact sizeCap_le arch)
       _ rfl (mkIdx bs.size hpos k).2 hn'
-      (by rw [sizeCap_toNat]; simp at hle ⊢; omega) (by simp at hc ⊢; omega)
+      (by
+        rw [sizeCap_toNat]
+        simp at hle ⊢
+        omega)
+      (by simp at hc ⊢; omega)
   have hstd := std_insert_absent size bs hpos k b hn' (by simpa using hc)
   refine ⟨_, st', _, hrun, hraw, ?_⟩
   rw [hstd]

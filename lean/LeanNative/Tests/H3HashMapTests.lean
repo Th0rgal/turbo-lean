@@ -2,7 +2,7 @@ import LeanNative.Proofs.H3.HashMapLookup
 import LeanNative.Proofs.H3.HashMapInsert
 
 /-!
-# H3.2-A2 HashMap tests (slices 1-2: bucket selection, `contains` / `get?`)
+# H3.2-A2 HashMap tests (slices 1-4: bucket selection, `contains` / `get?`, `insert`)
 
 Concrete kernel witnesses for `LeanNative.Runtime.HashMap.bucketGetCode` on an 8-bucket array
 (`Std.HashMap.emptyWithCapacity 8` has 8 buckets): empty buckets are `lean_box(0)`
@@ -145,8 +145,7 @@ private def failsClosed : Except UBError (Val × HeapState) → Bool
 #guard headIs 21 5 (.objPtr c₁.1) (ins (insertCode .x86_64) 21 2)
 #guard insOk 3 3 nilV (ins (insertCode .x86_64) 3 2)
 #guard headIs 3 3 nilV (ins (insertCode .x86_64) 3 2)
--- Fail closed (not yet lowered): key present (`replace`), resize (`(6+1)*4/3 > 8`), size cap.
-#guard failsClosed (ins (insertCode .x86_64) 13 2)
+-- Fail closed (not yet lowered): resize (`(6+1)*4/3 > 8`), size cap.
 #guard failsClosed (ins (insertCode .x86_64) 3 6)
 #guard failsClosed (ins (insertCode .x86_64) 3 (sizeCap .x86_64))
 -- Below the threshold: `(5+1)*4/3 = 8 ≤ 8` still inserts in place.
@@ -154,6 +153,72 @@ private def failsClosed : Except UBError (Val × HeapState) → Bool
 -- Mutant `insert` without the size increment: same buckets, wrong size field (killed).
 #guard insOk 2 3 nilV (ins (mutantInsertNoBump .x86_64) 3 2)
 #guard !insOk 3 3 nilV (ins (mutantInsertNoBump .x86_64) 3 2)
+
+/-! ## Slice 4: `insert` on a present key (`AssocList.replace` in place) -/
+
+/-- The `Raw` cell keeps size `n`, the array is the same object, bucket `5`'s chain is
+`[(0x500000000, v₁), (13, v₂)]` in the same two cells (`c₁`, `c₂`), all counts `1`. -/
+private def replOk (n : Nat) (v₁ v₂ : Val) : Except UBError (Val × HeapState) → Bool
+  | .ok (.objPtr p, st) =>
+    (st.liveHeapObj p).toOption.map (fun o => (o.tag, o.objFields)) ==
+        some (0, [.u64 (tagSmallWord n), .objPtr hm.1]) &&
+      (match st.readArr hm.1 with
+        | .ok (es, _) => es == (List.replicate 8 nilV).set 5 (.objPtr c₁.1)
+        | .error _ => false) &&
+      (st.liveHeapObj c₁.1).toOption.map (·.objFields) ==
+        some [.u64 0x500000000, v₁, .objPtr c₂.1] &&
+      (st.liveHeapObj c₂.1).toOption.map (·.objFields) == some [.u64 13, v₂, nilV] &&
+      st.getObjRefCount hm.1 == 1 && st.getObjRefCount c₁.1 == 1 && st.getObjRefCount c₂.1 == 1 &&
+      st.getObjRefCount p == 1 && st.nextId == hm.2.nextId + 1
+  | _ => false
+
+-- Hit in the second link and in the head link; the size field stays `2`.
+#guard replOk 2 (.u64 7) (.u64 99) (ins (insertCode .x86_64) 13 2)
+#guard replOk 2 (.u64 99) (.u64 42) (ins (insertCode .x86_64) 0x500000000 2)
+-- `Std` agrees: replacing keeps the size and `get?` returns the new value.
+#guard ((((∅ : Std.HashMap UInt64 Nat).insert 0x500000000 7).insert 13 42).insert 13 99).size = 2
+#guard ((((∅ : Std.HashMap UInt64 Nat).insert 0x500000000 7).insert 13 42).insert 13 99).get? (13 : UInt64) = some 99
+-- After the lowered replace, the lowered `get?` returns the new value (`some 99`).
+#guard match ins (insertCode .x86_64) 13 2 with
+  | .ok (_, st) =>
+    match evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+        ((VarEnv.empty.bind bkts (.objPtr hm.1)).bind key (.u64 13)) st getCode (T 8 4) with
+    | .ok (.objPtr q, st') => (st'.liveHeapObj q).toOption.map (·.objFields) == some [.u64 99]
+    | _ => false
+  | _ => false
+
+/-! Owned values: bucket `5` is `[(13, o)]` with `o` a unique heap object; replacing `13` by a
+fresh unique object `n` moves `n` into the cell and frees `o` (the `lean_dec`). -/
+
+private def ov : Nat × HeapState := HeapState.empty.allocHeapCtor 0 [.u64 1] []
+private def nv : Nat × HeapState := ov.2.allocHeapCtor 0 [.u64 2] []
+private def oc : Nat × HeapState := nv.2.allocHeapCtor 1 [.u64 13, .objPtr ov.1, nilV] []
+private def om : Nat × HeapState := oc.2.allocArr ((List.replicate 8 nilV).set 5 (.objPtr oc.1)) 8
+
+private def insO (st : HeapState) : Except UBError (Val × HeapState) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    ((((VarEnv.empty.bind bkts (.objPtr om.1)).bind szv (.u64 (tagSmallWord 1))).bind key
+      (.u64 13)).bind val (.objPtr nv.1)) st (insertCode .x86_64) (T 8 4)
+
+#guard match insO om.2 with
+  | .ok (.objPtr p, st) =>
+    st.getObjRefCount ov.1 == 0 && st.getObjRefCount nv.1 == 1 && st.getObjRefCount oc.1 == 1 &&
+      st.getObjRefCount om.1 == 1 && st.getObjRefCount p == 1 &&
+      (st.liveHeapObj oc.1).toOption.map (·.objFields) == some [.u64 13, .objPtr nv.1, nilV]
+  | _ => false
+-- Shared old value (count `2`): the release only lowers it to `1`.
+#guard match (om.2.incRefObj ov.1 1) with
+  | .ok st0 => match insO st0 with
+    | .ok (_, st) => st.getObjRefCount ov.1 == 1 && (st.liveHeapObj ov.1).toOption.isSome
+    | _ => false
+  | _ => false
+-- Fail closed: a shared bucket array, or a shared cell, is never written in place.
+#guard match (om.2.incRefObj om.1 1) with
+  | .ok st0 => failsClosed (insO st0)
+  | _ => false
+#guard match (om.2.incRefObj oc.1 1) with
+  | .ok st0 => failsClosed (insO st0)
+  | _ => false
 
 /-- `sizeCap` on LP64 is `2^61` (the `s * 4` overflow guard binds before `LEAN_MAX_SMALL_NAT`). -/
 example : sizeCap .x86_64 = 2 ^ 61 := by decide

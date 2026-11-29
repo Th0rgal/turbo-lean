@@ -179,7 +179,9 @@ theorem acGet_run {β : Type} (ev : β → Val) (st : HeapState) (fuel : Nat) (k
       rw [evalCode]
       have hinc : ∀ (e₁ e₂ : VarEnv) (v : Val), e₁ 9 = some v → e₂ 0 = some v →
           st.evalIncRef e₁ 9 1 = st.evalIncRef e₂ 0 1 := by
-        intro e₁ e₂ v h1 h2; simp only [HeapState.evalIncRef, h1, h2]; cases v <;> rfl
+        intro e₁ e₂ v h1 h2
+        simp only [HeapState.evalIncRef, h1, h2]
+        cases v <;> rfl
       rw [hinc _ (VarEnv.empty.bind 0 (ev b)) (ev b) (VarEnv.bind_self _ _ _) (VarEnv.bind_self _ _ _)]
       cases st.evalIncRef (VarEnv.empty.bind 0 (ev b)) 0 1 with
       | error e => rfl

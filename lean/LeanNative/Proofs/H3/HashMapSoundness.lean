@@ -153,7 +153,9 @@ theorem mutantBucketGet_inBounds {α : Type} (arch : TargetArch) (rt : RuntimeTa
   have hi : w.toNat < buckets.size := by
     simp only [w]; rw [UInt64.toNat_and]
     refine Nat.lt_of_le_of_lt Nat.and_le_right ?_
-    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; simp; omega)]; simp; omega
+    rw [UInt64.toNat_sub_of_le _ _ (by rw [UInt64.le_iff_toNat_le]; simp; omega)]
+    simp
+    omega
   have hget : evalExprRt (withArrays arch rt) (env₂.bind idxB (.u64 (tagSmallWord w.toNat))) st
       (lowerArrCall .fgetBorrowed [bkts, idxB]) funcs = .ok (enc buckets[w.toNat], st) := by
     rw [evalExprRt_lowerArrCall arch rt .fgetBorrowed _ st _ [.objPtr a, .u64 (tagSmallWord w.toNat)]

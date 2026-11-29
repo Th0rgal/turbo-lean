@@ -124,8 +124,45 @@ def acContainsDecl : LNIRDecl :=
 def acGetDecl : LNIRDecl :=
   { name := acGetName, params := acParams, retTy := .taggedPtr, body := acGetBody }
 
+/-! ## In-place `AssocList.replace` on an exclusive chain (the key-present `insert` branch)
+
+`Std.DHashMap.Internal.Raw₀.insert` on a present key detaches the bucket (`uset i .nil`) so that
+it is unique, then `AssocList.replace a b` rebuilds it with reset/reuse: on a unique chain every
+cell is reused in place, and the only heap effect is that the matching cell's value slot now holds
+`b` and the old value loses the cell's reference. `acSetBody` is that effect: walk the chain, check
+`lean_is_exclusive` on every visited cell (a shared cell fails closed with `unreachable`: the
+copying path is not lowered), and at the hit `v₀ := lean_ctor_get(l, 1)`,
+`lean_ctor_set(l, 1, v)` (consuming `v`), returning the old value `v₀`, which is now owned. A `nil`
+bucket (no hit) fails closed too. Keys are `UInt64`, so `k' == k` means the cell already holds the key
+`Std` writes. -/
+
+def vv : VarId := 2
+
+def acSetName : String := "hm_ac_set"
+
+def acSetBody : LNIRCode :=
+  .letBind 3 .i64 (.call "lean_native_ctor_tag" [lv] .i64) <|
+  .letBind 4 .i1 (.scalar (.binOp .eq (.var 3) (.constU64 0))) <|
+  .ite 4 .unreachable <|
+  .letBind 5 .i1 (.isExclusive lv) <|
+  .ite 5 (
+    .letBind 6 .i64 (.ctorGetObj lv 0) <|
+    .letBind 7 .i1 (.scalar (.binOp .eq (.var 6) (.var kv))) <|
+    .ite 7 (
+      .letBind 8 .taggedPtr (.ctorGetObj lv 1) <|
+      .letBind 9 .i64 (.scalar (.constU64 1)) <|
+      .letBind 10 .i64 (.call "lean_native_ctor_set" [lv, 9, vv] .i64) (.ret 8))
+    (.letBind 11 .taggedPtr (.ctorGetObj lv 2) <|
+      .letBind 12 .taggedPtr (.call acSetName [11, kv, vv] .taggedPtr) (.ret 12)))
+  .unreachable
+
+def acSetDecl : LNIRDecl :=
+  { name := acSetName
+    params := [⟨lv, "l", .taggedPtr, true⟩, ⟨kv, "k", .i64, false⟩, ⟨vv, "v", .taggedPtr, false⟩]
+    retTy := .taggedPtr, body := acSetBody }
+
 /-- The (self-recursive) HashMap helper module. -/
-def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl]
+def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl, acSetDecl]
 
 /-! ## `Raw₀.contains` / `Raw₀.Const.get?` on `UInt64` keys
 
@@ -156,8 +193,12 @@ Path, mirroring `Std.DHashMap.Internal.Raw₀.insert`:
    (in place when `buckets` is unique; the `fset`'s `lean_dec` of the old slot cancels the inc);
 5. `Raw.mk (lean_box s') buckets'`.
 
-The key-present (`replace`), resize (`expand`) and over-cap branches are **not lowered yet**:
-they fail closed (`unreachable`, an `.error`, never a wrong map). -/
+Key present (`replace`, `replaceCode`): `lean_is_exclusive(buckets)` (else fail closed), the
+in-place `hm_ac_set` walk, `Raw.mk szv buckets` (the size is unchanged), then `lean_dec` of the
+replaced value.
+
+The resize (`expand`) and over-cap branches are **not lowered yet**: they fail closed
+(`unreachable`, an `.error`, never a wrong map). -/
 
 def val : VarId := 8
 def szv : VarId := 9
@@ -174,13 +215,23 @@ def commitCode : LNIRCode :=
     (.constU64 1))) <|
   .letBind 17 .objPtr (.allocCtor 0 [16, 12] []) (.ret 17)
 
+/-- Key-present branch: exclusive array check, in-place replace, `Raw.mk szv buckets`, release
+of the old value (`22`). -/
+def replaceCode : LNIRCode :=
+  .letBind 24 .i1 (.isExclusive bkts) <|
+  .ite 24 (
+    .letBind 22 .taggedPtr (.call acSetName [bkt, key, val] .taggedPtr) <|
+    .letBind 23 .objPtr (.allocCtor 0 [szv, bkts] []) <|
+    .decRef 22 1 (.ret 23))
+  .unreachable
+
 /-- `insert` with size cap `cap` and size increment `bump` (`1` is `Std`; `0` is the A2 mutant
 "insert drops the size increment", which must be killed). -/
 def insertWith (cap bump : UInt64) : LNIRCode :=
   .letBind hsh .i64 (.scalar (.var key)) <|
   bucketThen idxExpr <|
   .letBind 10 .i1 (.call acContainsName [bkt, key] .i1) <|
-  .ite 10 .unreachable <|
+  .ite 10 replaceCode <|
   .letBind 13 .i64 (.scalar (.binOp .add (.binOp .shr (.var szv) (.constU64 1)) (.constU64 bump))) <|
   .letBind 15 .i1 (.scalar (.binOp .le (.var 13) (.constU64 cap))) <|
   .ite 15 (
