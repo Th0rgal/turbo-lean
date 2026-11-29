@@ -4115,61 +4115,104 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
 /// Cross-process shm namespace for [`compute_olean_artifact_set_digest_with_policy`].
 pub(crate) const SHM_OLEAN_ARTSET_NAMESPACE: &str = "olean_artset_v1";
 
+/// Cross-process shm namespace for [`compute_module_artifact_tier_digests_locked`].
+pub(crate) const SHM_OLEAN_TIER_NAMESPACE: &str = "olean_tier_v1";
+
+/// Verified-private shm entry bound to an exact 6-way artifact stat bundle and build epoch.
 #[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct ShmOleanArtifactSetEntry {
-    pub(super) stats: [Option<crate::zygote::OleanFileStatSig>; 6],
-    pub(super) digest: String,
+struct ShmStat6Entry<P> {
+    stats: [Option<crate::zygote::OleanFileStatSig>; 6],
     #[serde(default)]
-    pub(super) epoch: String,
+    epoch: String,
+    #[serde(flatten)]
+    payload: P,
 }
 
-pub(crate) fn shm_olean_artifact_set_cache_file_name(olean_path: &Path) -> String {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShmDigestPayload {
+    digest: String,
+}
+
+fn shm_stat6_cache_file_name(prefix: &str, olean_path: &Path) -> String {
     let key = blake3::hash(olean_path.to_string_lossy().as_bytes())
         .to_hex()
         .to_string();
-    format!("oa_{}.json", &key[..28])
+    format!("{prefix}_{}.json", &key[..28])
 }
 
-/// Fail-closed shm lookup: returns a digest only for a verified-private entry whose six stat
+pub(crate) fn shm_olean_artifact_set_cache_file_name(olean_path: &Path) -> String {
+    shm_stat6_cache_file_name("oa", olean_path)
+}
+
+pub(crate) fn shm_olean_tier_cache_file_name(olean_path: &Path) -> String {
+    shm_stat6_cache_file_name("ot", olean_path)
+}
+
+fn is_blake3_hex_digest(d: &str) -> bool {
+    d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Fail-closed shm lookup: returns the payload only for a verified-private entry whose six stat
 /// signatures are trusted for reuse and equal `cur_stats`, and whose epoch is this build's.
+fn read_shm_stat6_entry<P: serde::de::DeserializeOwned>(
+    namespace: &str,
+    file_name: &str,
+    cur_stats: &[Option<crate::zygote::OleanFileStatSig>; 6],
+) -> Option<P> {
+    if !olean_stat_bundle6_trusted_for_reuse(cur_stats) {
+        return None;
+    }
+    let bytes = crate::shm_cache::read_verified_private_shm_file(namespace, file_name)?;
+    let entry = serde_json::from_slice::<ShmStat6Entry<P>>(&bytes).ok()?;
+    (entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+        && entry.stats == *cur_stats
+        && olean_stat_bundle6_trusted_for_reuse(&entry.stats))
+    .then_some(entry.payload)
+}
+
+/// Best-effort shm store; callers only pass fd-bound stats already trusted to store.
+fn write_shm_stat6_entry<P: serde::Serialize>(
+    namespace: &str,
+    file_name: &str,
+    stats: &[Option<crate::zygote::OleanFileStatSig>; 6],
+    payload: P,
+) {
+    let entry = ShmStat6Entry {
+        stats: *stats,
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        payload,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let _ = crate::shm_cache::write_verified_private_shm_file(namespace, file_name, &bytes);
+    }
+}
+
 fn read_shm_olean_artifact_set_digest(
     olean_path: &Path,
     cur_stats: &[Option<crate::zygote::OleanFileStatSig>; 6],
 ) -> Option<String> {
-    if !olean_stat_bundle6_trusted_for_reuse(cur_stats) {
-        return None;
-    }
-    let bytes = crate::shm_cache::read_verified_private_shm_file(
+    read_shm_stat6_entry::<ShmDigestPayload>(
         SHM_OLEAN_ARTSET_NAMESPACE,
         &shm_olean_artifact_set_cache_file_name(olean_path),
-    )?;
-    let entry = serde_json::from_slice::<ShmOleanArtifactSetEntry>(&bytes).ok()?;
-    (entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
-        && entry.stats == *cur_stats
-        && olean_stat_bundle6_trusted_for_reuse(&entry.stats)
-        && entry.digest.len() == 64
-        && entry.digest.bytes().all(|b| b.is_ascii_hexdigit()))
-    .then_some(entry.digest)
+        cur_stats,
+    )
+    .map(|p| p.digest)
+    .filter(|d| is_blake3_hex_digest(d))
 }
 
-/// Best-effort shm store; callers only pass fd-bound stats already trusted to store.
 fn write_shm_olean_artifact_set_digest(
     olean_path: &Path,
     stats: &[Option<crate::zygote::OleanFileStatSig>; 6],
     digest: &str,
 ) {
-    let entry = ShmOleanArtifactSetEntry {
-        stats: *stats,
-        digest: digest.to_string(),
-        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-    };
-    if let Ok(bytes) = serde_json::to_vec(&entry) {
-        let _ = crate::shm_cache::write_verified_private_shm_file(
-            SHM_OLEAN_ARTSET_NAMESPACE,
-            &shm_olean_artifact_set_cache_file_name(olean_path),
-            &bytes,
-        );
-    }
+    write_shm_stat6_entry(
+        SHM_OLEAN_ARTSET_NAMESPACE,
+        &shm_olean_artifact_set_cache_file_name(olean_path),
+        stats,
+        ShmDigestPayload {
+            digest: digest.to_string(),
+        },
+    );
 }
 
 pub(crate) fn olean_artifact_paths(olean_path: &Path) -> [(&'static str, PathBuf); 6] {
@@ -4212,7 +4255,7 @@ pub(crate) enum DepImportVisibility {
     All,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ModuleArtifactTierDigests {
     pub(crate) full: String,
     pub(crate) dep_export: String,
@@ -4332,8 +4375,34 @@ pub(super) fn compute_module_artifact_tier_digests_locked(
 ) -> Result<ModuleArtifactTierDigests> {
     let artifacts = olean_artifact_paths(olean_path);
     let paths: Vec<_> = artifacts.iter().map(|(_, p)| p.clone()).collect();
+    let path_stats = || std::array::from_fn(|i| path_olean_stat_sig(&paths[i]));
+    let shm_file = shm_olean_tier_cache_file_name(olean_path);
+    // Cross-process memo: reused only for an exact, trusted 6-way stat match under this build's
+    // epoch with three well-formed digests; anything else falls through to a full rehash. Runs
+    // under the same publication-consistency check as the rehash below.
+    let lookup = || {
+        Ok(read_shm_stat6_entry::<ModuleArtifactTierDigests>(
+            SHM_OLEAN_TIER_NAMESPACE,
+            &shm_file,
+            &path_stats(),
+        )
+        .filter(|t| {
+            [&t.full, &t.dep_export, &t.dep_meta]
+                .iter()
+                .all(|d| is_blake3_hex_digest(d))
+        }))
+    };
+    if let Some(hit) = match guard {
+        Some(guard) => guard.read_consistent(&paths, lookup),
+        None => lookup(),
+    }? {
+        return Ok(hit);
+    }
+    let read_started_ns = crate::zygote::wall_clock_ns();
     let compute = || {
         let mut present_hashes: [Option<[u8; 32]>; 6] = [None; 6];
+        let mut fd_stats: [Option<crate::zygote::OleanFileStatSig>; 6] = [None; 6];
+        let mut all_fd_stable = true;
         for (idx, (tag, path)) in artifacts.iter().enumerate() {
             let present = match fs::metadata(path) {
                 Ok(meta) => {
@@ -4351,8 +4420,21 @@ pub(super) fn compute_module_artifact_tier_digests_locked(
                 }
             };
             if present {
-                let bytes = fs::read(path)
-                    .with_context(|| format!("Failed to read artifact {}", path.display()))?;
+                let (pre, bytes, post) = (|| -> std::io::Result<_> {
+                    use std::io::Read;
+                    let mut f = fs::File::open(path)?;
+                    let pre = crate::zygote::OleanFileStatSig::from_meta(&f.metadata()?);
+                    let mut bytes = Vec::with_capacity(pre.size as usize);
+                    f.read_to_end(&mut bytes)?;
+                    Ok((
+                        pre,
+                        bytes,
+                        crate::zygote::OleanFileStatSig::from_meta(&f.metadata()?),
+                    ))
+                })()
+                .with_context(|| format!("Failed to read artifact {}", path.display()))?;
+                all_fd_stable &= pre == post;
+                fd_stats[idx] = Some(post);
                 present_hashes[idx] = Some(*blake3::hash(&bytes).as_bytes());
             }
         }
@@ -4373,16 +4455,28 @@ pub(super) fn compute_module_artifact_tier_digests_locked(
             }
             h.finalize().to_hex().to_string()
         };
-        Ok(ModuleArtifactTierDigests {
-            full: fold_subset(b"olean-art-v2\n", &[0, 1, 2, 3, 4, 5]),
-            dep_export: fold_subset(b"olean-export-v2\n", &[0, 4, 5]),
-            dep_meta: fold_subset(b"olean-meta-v1\n", &[0, 4, 5]),
-        })
+        Ok((
+            ModuleArtifactTierDigests {
+                full: fold_subset(b"olean-art-v2\n", &[0, 1, 2, 3, 4, 5]),
+                dep_export: fold_subset(b"olean-export-v2\n", &[0, 4, 5]),
+                dep_meta: fold_subset(b"olean-meta-v1\n", &[0, 4, 5]),
+            },
+            all_fd_stable.then_some(fd_stats),
+        ))
     };
-    match guard {
+    let (res, bound_stats) = match guard {
         Some(guard) => guard.read_consistent(&paths, compute),
         None => compute(),
+    }?;
+    // Store only fd-stable reads whose stats still match the paths and predate the trust window.
+    if let Some(fd_stats) = bound_stats {
+        if path_stats() == fd_stats
+            && olean_stat_bundle6_trusted_to_store(&fd_stats, read_started_ns)
+        {
+            write_shm_stat6_entry(SHM_OLEAN_TIER_NAMESPACE, &shm_file, &fd_stats, &res);
+        }
     }
+    Ok(res)
 }
 
 pub(super) fn compute_olean_artifact_set_digest_locked(
