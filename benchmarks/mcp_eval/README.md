@@ -52,6 +52,8 @@ Races `--candidates-json` (a list, or `{obligation_id: list}`; default: the 13 `
 
 Both live runners record `meta.provenance` (`source_sha`, dirty-path count, `turbo_lean_bin_sha256`) and `meta.cache_state`. `--warmup N` makes `N` unrecorded calls first (`warm`; their wall times are kept in `meta.warmup_calls_ms`); `--warmup 0` records the cold first call (`cold_first_call`). Token metrics remain the deterministic 4-byte estimator over prompt, completion and tool-response text; they are not LLM usage and cannot support a token claim on their own.
 
+Certified baseline: `benchmarks/h2_mcp_5_certified_baseline.json` (12 runs, one identical clean provenance tuple; the gate for any session prototype). `benchmarks/h2_mcp_5_paired_baseline.json` is kept as historical and uncertified (no harness pin). A run only counts toward certification when its own `meta.provenance` shows `source_dirty_paths == 0` and matches the manifest's binary, zygote, corpus and harness hashes.
+
 ## Comparison
 
 ```sh
