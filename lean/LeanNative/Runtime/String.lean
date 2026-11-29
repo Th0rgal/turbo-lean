@@ -1,4 +1,5 @@
 import LeanNative.Runtime.CShim
+import LeanNative.Runtime.NatLowering
 import LeanNative.Semantics.Eval
 
 /-!
@@ -30,8 +31,9 @@ the boxed small `Nat` (`lean_box`), modelled as `.u64` and fail-closed at `≥ 2
 
 **Table and evaluation.** `stringRuntimeTable o` is the closed lookup for the entries,
 `withStrings o rt` extends any table with it (disjoint from `leanRuntimeTable`,
-`strSym_not_rtSym`), and `evalExprRt` is the R1 call rule (`.call f args _ true` runs
-`(rt f).sem`, otherwise `evalExpr`). `lowerStrCall` is the lowering of a string `Init` call.
+`strSym_not_rtSym`), and evaluation reuses the R1 call rule `evalExprRt` of
+`LeanNative.Runtime.NatLowering` (`.call f args _ true` runs `(rt f).sem`, otherwise
+`evalExpr`). `lowerStrCall` is the lowering of a string `Init` call.
 
 **Literals.** A literal evaluates to a fresh `rc = 1` object (K4). `emitStrLiteral` emits the
 persistent static `lean_string_object` of the probe (`m_rc = 0`, `m_tag = 249`), with size and
@@ -254,18 +256,6 @@ def stringRuntimeTable (o : StrOracle) : RuntimeTable := fun s => (StrSym.ofSym?
 /-- `rt` extended with the string entries (string entries first; the names are disjoint). -/
 def withStrings (o : StrOracle) (rt : RuntimeTable) : RuntimeTable :=
   fun s => (stringRuntimeTable o s).or (rt s)
-
-/-- R1: an extern call runs its table entry; everything else is `evalExpr`. -/
-def evalExprRt (rt : RuntimeTable) (env : VarEnv) (st : HeapState) (e : LNIRExpr)
-    (funcs : FuncTable := fun _ => none) : Except UBError (Val × HeapState) :=
-  match e with
-  | .call f args _ true =>
-    match evalVarList env args with
-    | .ok vals => match rt f with
-      | some en => en.sem vals st
-      | none => .error (.unsupportedCall f)
-    | .error err => .error err
-  | e => evalExpr env st e funcs
 
 /-- Lowering of a string `Init` call to its runtime entry (R2: `isExtern` only for table names). -/
 def lowerStrCall (r : StrSym) (args : List VarId) : LNIRExpr := .call r.sym args r.retTy true
