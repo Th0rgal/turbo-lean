@@ -29,9 +29,9 @@ bits; it is exactly `lean.h:3418` `lean_hashmap_mk_idx` (`hash & (lean_unbox(sz)
 still always in bounds, so a map built and queried with it is still correct: the differential
 must **agree**. No `*_killed` theorem is stated for it.
 
-Scope of this slice: the bucket-selection step only. `AssocList` traversal, `insert` / `erase` /
-`size` / resize, and bucket COW are listed as remaining gaps in
-`LeanNative.Proofs.H3.HashMapSoundness`.
+Slices: (1) bucket selection; (2) borrowed recursive `AssocList` walks `hmDecls` and the
+`contains` / `get?` lookups (`LeanNative.Proofs.H3.HashMapLookup`). `insert` / `erase` / `size`,
+bucket COW and resize are later A2 slices.
 -/
 
 namespace LeanNative.Runtime.HashMap
@@ -65,15 +65,80 @@ def mutantIdxExpr : ScalarExpr := maskExpr (.var hsh)
 /-- `lean_box` of a `usize` index. -/
 def boxIdxExpr : ScalarExpr := .binOp .bitOr (.binOp .shl (.var idx) (.constU64 1)) (.constU64 1)
 
-/-- `buckets[mkIdx buckets.size _ hash]` (borrowed), parameterised by the index expression. -/
-def bucketGetWith (ie : ScalarExpr) : LNIRCode :=
+/-- Select bucket `buckets[ie]` (borrowed) into `bkt`, then continue with `k`. -/
+def bucketThen (ie : ScalarExpr) (k : LNIRCode) : LNIRCode :=
   .letBind sz .taggedPtr (lowerArrCall .getSize [bkts]) <|
   .letBind idx .usize (.scalar ie) <|
   .letBind idxB .taggedPtr (.scalar boxIdxExpr) <|
-  .letBind bkt .taggedPtr (lowerArrCall .fgetBorrowed [bkts, idxB]) (.ret bkt)
+  .letBind bkt .taggedPtr (lowerArrCall .fgetBorrowed [bkts, idxB]) k
+
+/-- `buckets[mkIdx buckets.size _ hash]` (borrowed), parameterised by the index expression. -/
+def bucketGetWith (ie : ScalarExpr) : LNIRCode := bucketThen ie (.ret bkt)
 
 def bucketGetCode : LNIRCode := bucketGetWith idxExpr
 
 def mutantBucketGetCode : LNIRCode := bucketGetWith mutantIdxExpr
+
+/-! ## `AssocList` bucket walks (`Std.DHashMap.Internal.AssocList.contains` / `get?`)
+
+`AssocList.nil` is the field-less constructor (`lean_box(0)`, the evaluator's `.tuple [.u64 0]`),
+`AssocList.cons k v t` a heap constructor with tag `1` and object fields `[k, v, t]`. Both walks
+borrow the list (`lean_obj_tag`, `lean_ctor_get`) and recurse through the module call table, as
+the compiled `AssocList.contains` / `AssocList.get?` do. Keys are `UInt64` (`hash k = k`, `BEq`
+is `==` on the unboxed word). Local layout: `lv` list, `kv` key, then scratch. -/
+
+def lv : VarId := 0
+def kv : VarId := 1
+
+def acContainsName : String := "hm_ac_contains"
+def acGetName : String := "hm_ac_get?"
+
+/-- Shared head of both walks: `nil` branch `onNil`, matching-head branch `onHit`, otherwise a
+tail call of `self` on `(t, k)`. -/
+def acWalk (self : String) (retTy : LNIRType) (onNil onHit : LNIRCode) : LNIRCode :=
+  .letBind 2 .i64 (.call "lean_native_ctor_tag" [lv] .i64) <|
+  .letBind 3 .i1 (.scalar (.binOp .eq (.var 2) (.constU64 0))) <|
+  .ite 3 onNil <|
+  .letBind 4 .i64 (.ctorGetObj lv 0) <|
+  .letBind 5 .i1 (.scalar (.binOp .eq (.var 4) (.var kv))) <|
+  .ite 5 onHit <|
+  .letBind 6 .taggedPtr (.ctorGetObj lv 2) <|
+  .letBind 7 retTy (.call self [6, kv] retTy) (.ret 7)
+
+def acContainsBody : LNIRCode :=
+  acWalk acContainsName .i1 (.letBind 8 .i1 (.scalar (.constBool false)) (.ret 8))
+    (.letBind 8 .i1 (.scalar (.constBool true)) (.ret 8))
+
+/-- On a hit: `v := lean_ctor_get(l, 1)` (borrowed), `lean_inc(v)`, return `some v`. -/
+def acGetBody : LNIRCode :=
+  acWalk acGetName .taggedPtr (.letBind 8 .taggedPtr (.allocCtor 0 [] []) (.ret 8))
+    (.letBind 9 .taggedPtr (.ctorGetObj lv 1) <| .incRef 9 1 <|
+      .letBind 8 .objPtr (.allocCtor 1 [9] []) (.ret 8))
+
+def acParams : List LNIRParam :=
+  [⟨lv, "l", .taggedPtr, true⟩, ⟨kv, "k", .i64, false⟩]
+
+def acContainsDecl : LNIRDecl :=
+  { name := acContainsName, params := acParams, retTy := .i1, body := acContainsBody }
+
+def acGetDecl : LNIRDecl :=
+  { name := acGetName, params := acParams, retTy := .taggedPtr, body := acGetBody }
+
+/-- The (self-recursive) HashMap helper module. -/
+def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl]
+
+/-! ## `Raw₀.contains` / `Raw₀.Const.get?` on `UInt64` keys
+
+Inputs `bkts` (the `buckets` array, borrowed) and `key`; `hash k = k` so `hsh := key`. -/
+
+def key : VarId := 6
+def res : VarId := 7
+
+def lookupWith (ie : ScalarExpr) (fn : String) (retTy : LNIRType) : LNIRCode :=
+  .letBind hsh .i64 (.scalar (.var key)) <|
+  bucketThen ie (.letBind res retTy (.call fn [bkt, key] retTy) (.ret res))
+
+def containsCode : LNIRCode := lookupWith idxExpr acContainsName .i1
+def getCode : LNIRCode := lookupWith idxExpr acGetName .taggedPtr
 
 end LeanNative.Runtime.HashMap

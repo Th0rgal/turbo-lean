@@ -1,7 +1,7 @@
-import LeanNative.Proofs.H3.HashMapSoundness
+import LeanNative.Proofs.H3.HashMapLookup
 
 /-!
-# H3.2-A2 HashMap bucket-selection tests (first slice)
+# H3.2-A2 HashMap tests (slices 1-2: bucket selection, `contains` / `get?`)
 
 Concrete kernel witnesses for `LeanNative.Runtime.HashMap.bucketGetCode` on an 8-bucket array
 (`Std.HashMap.emptyWithCapacity 8` has 8 buckets): empty buckets are `lean_box(0)`
@@ -57,5 +57,40 @@ theorem scramble_uses_high_bits : (scrambleHash 0x500000000).toNat &&& 7 = 5 ∧
 /-- No new runtime entry: the slice only calls A1 array symbols. -/
 theorem no_new_entries : arrayRuntimeTable .x86_64 "lean_hashmap_mk_idx" = none ∧
     inRuntimeTable "lean_hashmap_mk_idx" = false := by decide
+
+/-! ## Slice 2: `contains` / `get?` on a real bucket chain
+
+Bucket `5` holds `[(0x500000000, 7), (13, 42)]` (both keys hash to bucket `5` under `mkIdx 8`),
+empty buckets are `AssocList.nil` (`.tuple [.u64 0]`). -/
+
+open LeanNative.Proofs.H3.HashMapLookup (T)
+
+private def nilV : Val := .tuple [.u64 0]
+private def c₂ : Nat × HeapState := HeapState.empty.allocHeapCtor 1 [.u64 13, .u64 42, nilV] []
+private def c₁ : Nat × HeapState := c₂.2.allocHeapCtor 1 [.u64 0x500000000, .u64 7, .objPtr c₂.1] []
+private def hm : Nat × HeapState := c₁.2.allocArr ((List.replicate 8 nilV).set 5 (.objPtr c₁.1)) 8
+
+private def look (code : LNIRCode) (k : UInt64) : Except UBError (Val × HeapState) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    ((VarEnv.empty.bind bkts (.objPtr hm.1)).bind key (.u64 k)) hm.2 code (T 8 4)
+
+private def isBool (b : Bool) : Except UBError (Val × HeapState) → Bool
+  | .ok (.bool b', st) => b' == b && st.getObjRefCount c₁.1 == 1 && st.getObjRefCount hm.1 == 1
+  | _ => false
+
+-- `contains`: second link hit, first link hit, same-bucket miss, empty-bucket miss.
+#guard isBool true (look containsCode 13)
+#guard isBool true (look containsCode 0x500000000)
+#guard isBool false (look containsCode 21)
+#guard isBool false (look containsCode 3)
+
+-- `get?` hit: a fresh `some` cell owning `42`; miss: `lean_box(0)`; the chain is untouched.
+#guard match look getCode 13 with
+  | .ok (.objPtr p, st) => (st.liveHeapObj p).toOption.map (·.objFields) == some [.u64 42] &&
+      st.getObjRefCount c₂.1 == 1
+  | _ => false
+#guard match look getCode 21 with
+  | .ok (v, _) => v == nilV
+  | _ => false
 
 end LeanNative.Tests.H3HashMapTests

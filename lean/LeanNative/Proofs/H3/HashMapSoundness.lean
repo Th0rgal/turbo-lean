@@ -114,7 +114,7 @@ theorem bucketGet_refines {α : Type} (arch : TargetArch) (rt : RuntimeTable) (f
           simp [evalVarList, env₂, env₁, bkts, sz, idx, idxB, hb0]),
       rt_fgetBorrowed arch hrd (idxOf_box arch (by omega)) (by simpa using hi)]
     simp [Array.getElem?_eq_getElem hi]
-  rw [bucketGetCode, bucketGetWith, evalCodeRt_letBind_ok hsz, evalCodeRt_letBind_ok
+  rw [bucketGetCode, bucketGetWith, bucketThen, evalCodeRt_letBind_ok hsz, evalCodeRt_letBind_ok
     (evalExprRt_scalar_ok hw), evalCodeRt_letBind_ok (evalExprRt_scalar_ok
     (eval_boxIdxExpr (env := env₂) (VarEnv.bind_self _ _ _))), evalCodeRt_letBind_ok hget, evalCodeRt]
   simp [Array.uget, hwn]
@@ -162,7 +162,7 @@ theorem mutantBucketGet_inBounds {α : Type} (arch : TargetArch) (rt : RuntimeTa
       rt_fgetBorrowed arch hrd (idxOf_box arch (by omega)) (by simpa using hi)]
     simp [Array.getElem?_eq_getElem hi]
   refine ⟨hi, ?_⟩
-  rw [mutantBucketGetCode, bucketGetWith, evalCodeRt_letBind_ok hsz, mutantIdxExpr,
+  rw [mutantBucketGetCode, bucketGetWith, bucketThen, evalCodeRt_letBind_ok hsz, mutantIdxExpr,
     evalCodeRt_letBind_ok (evalExprRt_scalar_ok hw), evalCodeRt_letBind_ok (evalExprRt_scalar_ok
     (eval_boxIdxExpr (env := env₂) (VarEnv.bind_self _ _ _))), evalCodeRt_letBind_ok hget, evalCodeRt]
   simp only [VarEnv.bind_self]; rfl
