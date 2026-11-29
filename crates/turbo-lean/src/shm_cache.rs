@@ -130,6 +130,9 @@ fn create_private_dir_chain(dir: &Path) -> std::io::Result<()> {
 #[cfg(unix)]
 fn ensure_trusted_cache_root(root: &Path) -> Option<()> {
     use std::os::unix::fs::MetadataExt;
+    // Drop trailing slashes / `.` components: `lstat("link/")` follows the symlink.
+    let root: PathBuf = root.components().collect();
+    let root = root.as_path();
     if !root.is_absolute()
         || root
             .components()
@@ -158,6 +161,11 @@ fn ensure_trusted_cache_root(root: &Path) -> Option<()> {
         return None;
     }
     create_private_dir_chain(root).ok()?;
+    // Re-check the resolved chain: a sticky ancestor (like /tmp) leaves a window while the
+    // missing components are created one by one.
+    if !resolved_ancestors_trusted(&fs::canonicalize(root).ok()?) {
+        return None;
+    }
     let meta = fs::symlink_metadata(root).ok()?;
     (!meta.file_type().is_symlink() && trusted_dir_meta(&meta)).then_some(())
 }
@@ -751,6 +759,24 @@ fn stage_unique_tmp_path_ext(target: &Path, ext: &str) -> std::io::Result<PathBu
 /// Atomically write `bytes` to `target` by staging into a process+sequence-unique temporary file
 /// in `target.parent()` and invoking `fs::rename` over `target`.
 pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Pin the parent directory inode before staging (`O_NOFOLLOW` for private staging parents),
+    // so the entry is only ever published into that exact `(st_dev, st_ino)`.
+    #[cfg(unix)]
+    let private = is_private_staging_parent(parent);
+    #[cfg(unix)]
+    let (pinned_dir, pinned_key) = match ensure_parent_dir_for_leaf_write(parent)
+        .and_then(|()| open_dir_pinned(parent, private))
+    {
+        Ok(pinned) => pinned,
+        Err(e) => {
+            debug_log_cache_err("atomic_write_shm(pin)", &e);
+            return Err(e);
+        }
+    };
     let (mut tmp_f, tmp_path) = match open_unique_exclusive_tmp(target, 0o600) {
         Ok(pair) => pair,
         Err(e) => {
@@ -758,40 +784,106 @@ pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
             return Err(e);
         }
     };
-    if let Err(e) = tmp_f.write_all(bytes) {
+    let fail = |stage: &str, e: std::io::Error| -> std::io::Result<()> {
+        // Unlink through the pinned fd (the path may now name a swapped directory).
+        #[cfg(unix)]
+        let removed = unlinkat_in(&pinned_dir, &tmp_path).is_ok();
+        #[cfg(not(unix))]
+        let removed = false;
+        if !removed {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        debug_log_cache_err(stage, &e);
+        Err(e)
+    };
+    if let Err(e) = tmp_f.write_all(bytes).and_then(|()| tmp_f.sync_all()) {
         drop(tmp_f);
-        let _ = fs::remove_file(&tmp_path);
-        debug_log_cache_err("atomic_write_shm(write)", &e);
-        return Err(e);
-    }
-    if let Err(e) = tmp_f.sync_all() {
-        drop(tmp_f);
-        let _ = fs::remove_file(&tmp_path);
-        debug_log_cache_err("atomic_write_shm(sync)", &e);
-        return Err(e);
+        return fail("atomic_write_shm(write)", e);
     }
     drop(tmp_f);
     #[cfg(test)]
     if let Some(hook) = BEFORE_ATOMIC_RENAME_HOOK.with(|h| h.borrow().clone()) {
         hook(target);
     }
-    // Re-verify a private staging parent right before publishing: a directory swapped for a
-    // symlink (or loosened) after the temp file was opened must not receive the entry.
     #[cfg(unix)]
-    if let Some(parent) = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty() && is_private_staging_parent(p))
     {
-        if let Err(e) = private_parent_chain_io(parent) {
-            let _ = fs::remove_file(&tmp_path);
-            debug_log_cache_err("atomic_write_shm(reverify)", &e);
-            return Err(e);
+        // Right before publishing: a private parent swapped for a symlink or loosened is refused,
+        // and ANY parent whose path now names a different inode (directory swap) is refused.
+        let reverify = (|| {
+            if private {
+                private_parent_chain_io(parent)?;
+            }
+            if open_dir_pinned(parent, private)?.1 != pinned_key {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("parent directory inode changed: {}", parent.display()),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = reverify {
+            return fail("atomic_write_shm(reverify)", e);
+        }
+        // Rename relative to the pinned fd, so no path swap after the re-check can redirect it.
+        if let Err(e) = renameat_in(&pinned_dir, &tmp_path, target) {
+            return fail("atomic_write_shm(rename)", e);
         }
     }
+    #[cfg(not(unix))]
+    let _ = parent;
+    #[cfg(not(unix))]
     if let Err(e) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        debug_log_cache_err("atomic_write_shm(rename)", &e);
-        return Err(e);
+        return fail("atomic_write_shm(rename)", e);
+    }
+    Ok(())
+}
+
+/// Open `dir` with `O_DIRECTORY` (plus `O_NOFOLLOW` when `nofollow`) and `fstat` its
+/// `(st_dev, st_ino)`.
+#[cfg(unix)]
+fn open_dir_pinned(dir: &Path, nofollow: bool) -> std::io::Result<(fs::File, (u64, u64))> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(dir)?;
+    let key = file_inode_key(&f).ok_or_else(|| std::io::Error::other("fstat failed"))?;
+    Ok((f, key))
+}
+
+#[cfg(unix)]
+fn leaf_cstr(p: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    p.file_name()
+        .and_then(|n| std::ffi::CString::new(n.as_bytes()).ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("no file name: {}", p.display()),
+            )
+        })
+}
+
+/// `renameat(dir, from.file_name(), dir, to.file_name())`.
+#[cfg(unix)]
+fn renameat_in(dir: &fs::File, from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let (from, to) = (leaf_cstr(from)?, leaf_cstr(to)?);
+    let fd = dir.as_raw_fd();
+    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `unlinkat(dir, path.file_name(), 0)`.
+#[cfg(unix)]
+fn unlinkat_in(dir: &fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let name = leaf_cstr(path)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -3835,6 +3927,81 @@ mod tests {
                 fs::read_dir(&moved)?.next().is_none(),
                 "temp file must be cleaned up"
             );
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_dir_rejects_trailing_slash_symlink_root() -> anyhow::Result<()> {
+        with_identity_fallback_env("slash_link", |root| {
+            let real = root.join("real_home");
+            fs::create_dir_all(&real)?;
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+            let link = root.join("link_home");
+            std::os::unix::fs::symlink(&real, &link)?;
+            // `lstat("link_home/")` follows the link; normalization must still see the symlink.
+            for suffix in ["/", "//", "/."] {
+                let mut s = link.clone().into_os_string();
+                s.push(suffix);
+                std::env::set_var("TURBO_LEAN_HOME", &s);
+                assert_eq!(super::identity_cache_dir(), None, "root {suffix:?}");
+                assert!(!real.join("staging").try_exists()?);
+            }
+            // A trailing slash on a genuine private root is still accepted.
+            let mut s = real.clone().into_os_string();
+            s.push("/");
+            std::env::set_var("TURBO_LEAN_HOME", &s);
+            assert!(super::identity_cache_dir().is_some());
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_shm_rejects_parent_inode_swap_to_fresh_private_dir() -> anyhow::Result<()>
+    {
+        with_identity_fallback_env("inode_swap", |root| {
+            std::env::set_var("TURBO_LEAN_HOME", root.join("home"));
+            let dir = super::identity_cache_dir().expect("fallback");
+            let moved = root.join("moved");
+            let target = dir.join("coarse-i.json");
+
+            // Swap for a brand-new, fully private (0o700, euid-owned, non-symlink) directory:
+            // every path-level check passes, only the pinned `(st_dev, st_ino)` differs.
+            let (d, m) = (dir.clone(), moved.clone());
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::rename(&d, &m).unwrap();
+                    fs::create_dir(&d).unwrap();
+                    fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+                }))
+            });
+            let res = super::atomic_write_shm(&target, b"{}");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(res.is_err(), "rename into a swapped parent inode must fail");
+            assert!(fs::read_dir(&dir)?.next().is_none(), "nothing in new dir");
+            assert!(fs::read_dir(&moved)?.next().is_none(), "temp cleaned up");
+
+            // Non-staging parents are pinned too.
+            let plain = root.join("plain");
+            fs::create_dir_all(&plain)?;
+            let plain_moved = root.join("plain_moved");
+            let (d, m) = (plain.clone(), plain_moved.clone());
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::rename(&d, &m).unwrap();
+                    fs::create_dir(&d).unwrap();
+                }))
+            });
+            let res = super::atomic_write_shm(&plain.join("x.json"), b"{}");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(res.is_err(), "plain parent inode swap must fail");
+            assert!(fs::read_dir(&plain)?.next().is_none());
+
+            // Unswapped writes still succeed.
+            super::atomic_write_shm(&plain.join("y.json"), b"{}")?;
+            assert_eq!(fs::read(plain.join("y.json"))?, b"{}");
             Ok(())
         })
     }
