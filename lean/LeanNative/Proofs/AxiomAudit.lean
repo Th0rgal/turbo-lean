@@ -57,6 +57,7 @@ import LeanNative.Proofs.CostAutotuneSoundness
 import LeanNative.Proofs.SliceBridgeStandaloneProofs
 import LeanNative.Proofs.TargetIRFuzzProofs
 import LeanNative.Proofs.LedgerEmbedded32Proofs
+import LeanNative.Proofs.H3.AccelCertSoundness
 
 namespace LeanNative.Proofs
 
@@ -857,9 +858,37 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.LedgerEmbedded32.execFn_modOfFnForTarget_eq
   , ``LeanNative.Proofs.LedgerEmbedded32.lowerModuleForTarget_sound
   , ``LeanNative.Proofs.LedgerEmbedded32.ledgerBip32Varint_e2e_nonvacuous
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.idR_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.idL_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.reduceR_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.absorbR_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.assocR_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.idem_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.constFold_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.selectTrue_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.selectFalse_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.selectSame_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.fmaSplit_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.notNot_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.deepRewrite_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.deep_sound
+  , ``LeanNative.Transform.Accel.firstMatch_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_replaySteps
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_replayCert
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.acceptClaim_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_code_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_eq_none
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_eq_none_of_oob
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_oob
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_tgt
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
   ]
 
-#guard auditedTheoremNames.length == 911
+#guard auditedTheoremNames.length == 939
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

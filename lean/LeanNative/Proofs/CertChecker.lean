@@ -169,6 +169,12 @@ def verifiedTheoremRegistry : List String :=
   let ir := ["bitAnd_self", "bitOr_self", "bitXor_zero", "zero_bitXor", "bitOr_zero", "zero_bitOr"]
   let fc := ["certifyCounterexample_no_false_positive", "substScalarExpr_nil",
     "substSingleConstraint_sound", "propagatePrecondition_letBind_sound"]
+  let accelCert := ["strictSteps_sound", "strictSteps_replaySteps", "checkClaim_replayCert",
+    "checkClaim_sound", "acceptClaim_sound", "checkClaim_code_sound", "applyCheckedClaimCode_sound",
+    "applyCheckedClaimCode_eq_none", "strictSteps_eq_none_of_oob", "checkClaim_false_of_oob",
+    "checkClaim_false_of_noFire", "checkClaim_false_of_tgt", "checkClaim_iff"]
+  let accelRule := ["deepRewrite_sound", "deep_sound"]
+  let accel := ["firstMatch_sound"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.PeepholeProofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.LoopOptProofs." ++ ·)) ++
@@ -189,7 +195,10 @@ def verifiedTheoremRegistry : List String :=
   (sem.map ("LeanNative.Semantics." ++ ·)) ++
   (spec.map ("LeanNative.Spec." ++ ·)) ++
   (ir.map ("LeanNative.IR.UInt256." ++ ·)) ++
-  (fc.map ("LeanNative.Backend.FastCheck." ++ ·))
+  (fc.map ("LeanNative.Backend.FastCheck." ++ ·)) ++
+  (accelCert.map ("LeanNative.Proofs.H3.AccelCertSoundness." ++ ·)) ++
+  (accelRule.map ("LeanNative.Proofs.H3.AccelRuleSoundness." ++ ·)) ++
+  (accel.map ("LeanNative.Transform.Accel." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=
