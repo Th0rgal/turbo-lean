@@ -63,10 +63,26 @@ theorem acceptClaim_sound (c : AccelClaim) : ExprRefines (.scalar c.src) (.scala
   · exact checkClaim_sound c ‹_›
   · exact ExprRefines.refl _
 
-/-- Code-level: an accepted certificate rewrites every `letBind` RHS soundly (Step 1 lift). -/
-theorem checkClaim_code_sound (c : AccelClaim) (code : LNIRCode) :
-    CodeRefines code (applyRewriteCertCode accelRules c.cert code) :=
-  applyRewriteCertCode_sound accelRules c.cert code
+/-- Code-level soundness of the fail-closed lift: any produced code was gated by an accepted claim
+and refines the input (Step 1 lift `applyRewriteCertCode_sound`). -/
+theorem applyCheckedClaimCode_sound (c : AccelClaim) (code code' : LNIRCode)
+    (h : applyCheckedClaimCode c code = some code') :
+    checkClaim c = true ∧ CodeRefines code code' := by
+  unfold applyCheckedClaimCode at h
+  split at h
+  · cases h; exact ⟨‹_›, applyRewriteCertCode_sound accelRules c.cert code⟩
+  · contradiction
+
+/-- Code-level: an accepted claim (`checkClaim c = true`) rewrites every `letBind` RHS soundly. -/
+theorem checkClaim_code_sound (c : AccelClaim) (h : checkClaim c = true) (code : LNIRCode) :
+    applyCheckedClaimCode c code = some (applyRewriteCertCode accelRules c.cert code) ∧
+      CodeRefines code (applyRewriteCertCode accelRules c.cert code) :=
+  ⟨by simp [applyCheckedClaimCode, h], applyRewriteCertCode_sound accelRules c.cert code⟩
+
+/-- Fail-closed: a rejected claim (`checkClaim c = false`) rewrites no code. -/
+theorem applyCheckedClaimCode_eq_none (c : AccelClaim) (h : checkClaim c = false)
+    (code : LNIRCode) : applyCheckedClaimCode c code = none := by
+  simp [applyCheckedClaimCode, h]
 
 /-! ## Fail-closed rejection -/
 

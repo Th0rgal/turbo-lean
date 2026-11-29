@@ -879,6 +879,8 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_sound
   , ``LeanNative.Proofs.H3.AccelCertSoundness.acceptClaim_sound
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_code_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_eq_none
   , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_eq_none_of_oob
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_oob
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
@@ -886,7 +888,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
   ]
 
-#guard auditedTheoremNames.length == 937
+#guard auditedTheoremNames.length == 939
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

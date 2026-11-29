@@ -55,9 +55,12 @@ def idem (op : BinOp) : ScalarExpr → Option ScalarExpr
   | .binOp o x y => if o = op ∧ x = y then some x else none
   | _ => none
 
-/-- `a op b ⟶ fold(a op b)` on two `UInt64` literals. -/
+/-- `a op b ⟶ fold(a op b)` on two `UInt64` literals; `none` when the operator does not fold
+(e.g. `.sar`, checked 256-bit ops), so the rule is strict. -/
 def constFold : ScalarExpr → Option ScalarExpr
-  | .binOp op (.constU64 a) (.constU64 b) => some (LeanNative.Proofs.rewriteConstFoldBinOp op a b)
+  | .binOp op (.constU64 a) (.constU64 b) =>
+    let r := LeanNative.Proofs.rewriteConstFoldBinOp op a b
+    if r ≠ .binOp op (.constU64 a) (.constU64 b) then some r else none
   | _ => none
 
 /-- `select true t f ⟶ t`. -/

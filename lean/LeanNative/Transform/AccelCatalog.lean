@@ -172,4 +172,9 @@ def checkClaim (c : AccelClaim) : Bool := checkClaimIn accelCatalog c
 /-- Fail-closed acceptance: the claimed target when the checker accepts, else the source. -/
 def acceptClaim (c : AccelClaim) : ScalarExpr := if checkClaim c then c.tgt else c.src
 
+/-- Fail-closed code lift: rewrite every `letBind` RHS with `c.cert` only when `checkClaim c`
+accepts the claim; a rejected claim yields `none`. -/
+def applyCheckedClaimCode (c : AccelClaim) (code : LNIRCode) : Option LNIRCode :=
+  if checkClaim c then some (applyRewriteCertCode accelRules c.cert code) else none
+
 end LeanNative.Transform.Accel

@@ -144,14 +144,19 @@ theorem idem_sound (op : BinOp) (h : ∀ v, evalBinOp op v v = .ok v)
     simp only [evalScalarExpr] at hsrc
     cases hx : evalScalarExpr env x with
     | error _ => rw [hx] at hsrc; contradiction
-    | ok w => rw [hx] at hsrc; simp only at hsrc; rw [h w] at hsrc; exact hsrc
+    | ok w =>
+      rw [hx] at hsrc
+      simp only at hsrc
+      rw [h w] at hsrc
+      exact hsrc
   | _ => contradiction
 
 theorem constFold_sound (e e' : ScalarExpr) (he : constFold e = some e') :
     ExprRefines (.scalar e) (.scalar e') := by
   unfold constFold at he
   split at he
-  · rename_i op a b; cases he
+  · rename_i op a b
+    obtain ⟨-, rfl⟩ := guard_some he
     exact ExprRefines.of_scalar_equiv fun env =>
       (LeanNative.Proofs.evalBinOp_const_fold_sound op a b env).symm
   · contradiction
@@ -195,7 +200,8 @@ theorem fmaSplit_sound (e e' : ScalarExpr) (he : fmaSplit e = some e') :
 theorem evalUnaryOp_not_not (v w : Val) (h : evalUnaryOp .not v = .ok w) :
     evalUnaryOp .not w = .ok v := by
   unfold evalUnaryOp at h
-  cases v <;> simp at h <;> subst h <;> simp [evalUnaryOp, UInt256.bitNot]
+  cases v <;> simp at h
+  all_goals (subst h; simp [evalUnaryOp, UInt256.bitNot])
 
 theorem notNot_sound (e e' : ScalarExpr) (he : notNot e = some e') :
     ExprRefines (.scalar e) (.scalar e') := by

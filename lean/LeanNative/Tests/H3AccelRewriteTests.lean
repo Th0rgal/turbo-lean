@@ -1,4 +1,5 @@
 import LeanNative.Proofs.H3.AccelCertSoundness
+import LeanNative.Proofs.CertChecker
 
 /-!
 # H3.5 Step 2 accelerator rewrite tests
@@ -99,5 +100,59 @@ theorem accept_empty_refl : checkClaim ⟨x, x, ⟨[]⟩⟩ = true := by decide
 /-- Fail-closed acceptance keeps the source on a tampered claim. -/
 theorem acceptClaim_tampered :
     acceptClaim { claimMul8 with tgt := bin .shl x (k 2) } = claimMul8.src := by decide
+
+/-! ## Strict `const_fold` -/
+
+/-- `const_fold` does not fire on operators it cannot fold (`sar`, checked 256-bit ops). -/
+theorem constFold_sar_none : constFold (bin .sar (k 8) (k 1)) = none := by decide
+theorem constFold_addChecked256_none : constFold (bin .addChecked256 (k 1) (k 2)) = none := by
+  decide
+theorem constFold_add_fires : constFold (bin .add (k 2) (k 3)) = some (k 5) := by decide
+theorem reject_constFold_sar_noop : checkClaim ⟨bin .sar (k 8) (k 1), bin .sar (k 8) (k 1), ⟨[28]⟩⟩
+    = false := by decide
+
+/-! ## Fail-closed code lift -/
+
+private def code0 : LNIRCode := .letBind 1 .i64 (.scalar claimIdChain.src) (.ret 1)
+
+#guard match applyCheckedClaimCode claimIdChain code0 with
+  | some (.letBind _ _ v _) => v == .scalar x
+  | _ => false
+
+theorem idChain_code_refines :
+    CodeRefines code0 (applyRewriteCertCode accelRules claimIdChain.cert code0) :=
+  (checkClaim_code_sound _ accept_idChain code0).2
+
+theorem tampered_code_rejected :
+    applyCheckedClaimCode { claimIdChain with cert := ⟨[3, 0]⟩ } code0 = none :=
+  applyCheckedClaimCode_eq_none _ reject_swapped code0
+
+/-! ## Registry names resolve to the declared theorems -/
+
+/-- Elaboration-checked names (a double-backtick literal fails on an undeclared constant) of the
+16 H3.5 Step 2 registry entries; every one is registered under its exact fully-qualified name. -/
+def accelRegistryNames : List Lean.Name :=
+  [ ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_replaySteps
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_replayCert
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.acceptClaim_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_code_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_eq_none
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_eq_none_of_oob
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_oob
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_tgt
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.deepRewrite_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.deep_sound
+  , ``LeanNative.Transform.Accel.firstMatch_sound ]
+
+#guard accelRegistryNames.length == 16
+#guard accelRegistryNames.all (isRegisteredTheorem ·.toString)
+#guard (verifiedTheoremRegistry.filter fun s => s.startsWith "LeanNative.Proofs.H3.Accel" ||
+  s.startsWith "LeanNative.Transform.Accel.").length == 16
+#guard !isRegisteredTheorem "LeanNative.Proofs.checkClaim_sound"
 
 end LeanNative.Tests.H3AccelRewriteTests
