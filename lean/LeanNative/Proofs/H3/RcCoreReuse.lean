@@ -1,4 +1,4 @@
-import LeanNative.Proofs.H3.RcCore
+import LeanNative.Semantics.RcCore
 
 /-!
 # H3.1 Step 1: soundness of `reset`/`reuse` on the RC core calculus (`RcCoreReuse.lean`)
@@ -1300,7 +1300,10 @@ def upd (φ : Addr → Addr) (a b : Addr) : Addr → Addr :=
   fun c => if c = a then b else φ c
 
 /-- Forget a token: the pure-allocation run only ever holds `null`. -/
-def eraseTok (_ : Tok) : Tok := .null
+def eraseTok (t : Tok) : Tok :=
+  match t with
+  | .null => .null
+  | .slot _ => .null
 
 /-- Heap correspondence under `φ`: each live in-place object is a pure-allocation object at
     `φ a` with the same tag, renamed fields and the same count; `φ` is injective on live
@@ -1765,9 +1768,10 @@ theorem eval_sim : ∀ (n : Nat) (e : Expr) (s1 s2 : St) (φ : Addr → Addr),
             exact hw.envLive y c hy
           have hel : ∀ y c, (y, .ptr c) ∈ env' → Live s1.heap c :=
             fun y c hy => hw.envLive y c (hsub _ hy)
-          simp only [Option.map_some, eraseTok]
+          simp only [Option.map_some]
           cases tk with
           | null =>
+            simp only [eraseTok]
             apply ih k _ _ (upd φ s1.heap.next s2.heap.next) (wf_stepReuseNull hw htk hm)
             refine sim_alloc (a := s1.heap.next) (hrel_grow1 hr) ?_ hw.fieldLive hvl hel rfl
             intro hl
@@ -1775,6 +1779,7 @@ theorem eval_sim : ∀ (n : Nat) (e : Expr) (s1 s2 : St) (φ : Addr → Addr),
             rw [Heap.grow_cells, hw.bounded _ (Nat.le_refl _)] at hc
             exact HCell.noConfusion hc
           | slot a =>
+            simp only [eraseTok]
             have hra : s1.heap.cells a = .resv :=
               hw.tokResv w a (take_some w s1.toks _ toks' htk).1
             simp only [hra, ite_true]
