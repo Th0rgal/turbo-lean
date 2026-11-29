@@ -16000,6 +16000,91 @@ allow = [
         res
     }
 
+    /// After a Lake file-input edit, `check` re-checks the input-bearing libraries and their
+    /// dependents with Lake. A library whose root file is missing (generated, gitignored, like
+    /// lfglabs-dev/verity's `PrintAxioms`) is not a seed: Lake cannot build it ("some modules
+    /// have bad imports") and nothing can import it. A dependent the edit broke still fails.
+    #[test]
+    fn test_input_recheck_skips_libs_with_missing_root_but_not_broken_dependents() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_cache = std::env::var("TURBO_LEAN_CACHE_DIR").ok();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_missing_root_lib_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let cache_dir = tmp_dir.join("store");
+        std::env::set_var("TURBO_LEAN_CACHE_DIR", &cache_dir);
+        let res = (|| -> Result<()> {
+            let repo = tmp_dir.join("repo");
+            fs::create_dir_all(repo.join("Smoke"))?;
+            fs::create_dir_all(repo.join("Data"))?;
+            fs::write(
+                repo.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                repo.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage demo\ninput_dir smokeSources where\n  path := \"Data\"\n  filter := .extension \"sol\"\n  text := true\n@[default_target]\nlean_lib Smoke where\n  globs := #[.one `Smoke.A]\n  needs := #[smokeSources]\n@[default_target]\nlean_lib Downstream where\n  globs := #[.one `Smoke.B]\nlean_lib Gen where\n  roots := #[`Gen]\n",
+            )?;
+            fs::write(repo.join(".gitignore"), ".lake/\n/Gen.lean\n")?;
+            let (v1, v2) = ("contract A {}\n", "contract AMuchLonger {}\n");
+            let b_expecting = |v: &str| {
+                format!(
+                    "import Smoke.A\ntheorem useLen : solText.length = {} := by rfl\n",
+                    v.len()
+                )
+            };
+            fs::write(repo.join("Data/a.sol"), v1)?;
+            fs::write(
+                repo.join("Smoke/A.lean"),
+                "def solText : String := include_str \"../Data/a.sol\"\n",
+            )?;
+            fs::write(repo.join("Smoke/B.lean"), b_expecting(v1))?;
+            git_init_and_commit(&repo, "base")?;
+            let repo = fs::canonicalize(&repo)?;
+            let mut store = TurboStore::open(Some(&cache_dir))?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            crate::lake_build::run_build_command(
+                &mut store,
+                true,
+                Vec::new(),
+                repo.clone(),
+                "trusted".to_string(),
+                0,
+                false,
+            )?;
+            let check_a = |store: &mut TurboStore| {
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                crate::lake_build::recheck_dependents_if_nonlocal(
+                    store,
+                    &repo,
+                    &repo.join("Smoke/A.lean"),
+                )
+            };
+            // The input edit breaks `Smoke.B`: the re-check must fail on it, not on `Gen`.
+            fs::write(repo.join("Data/a.sol"), v2)?;
+            let err = format!("{:#}", check_a(&mut store).expect_err("Smoke.B is stale"));
+            assert!(
+                err.contains("Smoke/B.lean") || err.contains("Smoke.B"),
+                "{err}"
+            );
+            assert!(!err.contains("Gen"), "{err}");
+            // Once `Smoke.B` matches the input, the re-check passes despite `Gen`.
+            fs::write(repo.join("Smoke/B.lean"), b_expecting(v2))?;
+            check_a(&mut store)?;
+            Ok(())
+        })();
+        match saved_cache {
+            Some(v) => std::env::set_var("TURBO_LEAN_CACHE_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_CACHE_DIR"),
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        res
+    }
+
     /// Round-5 regression suite covering:
     /// - Finding 1 ([P0]): `try_stateless_remote_check` refreshes stale imported `.olean`s on
     ///   Lake `input_dir` edits and fails closed (`Err`) on unsupported/missing Lake inputs.
