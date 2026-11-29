@@ -54,6 +54,10 @@ Both live runners record `meta.provenance` (`source_sha`, dirty-path count, `tur
 
 Certified baseline: `benchmarks/h2_mcp_5_certified_baseline.json` (12 runs, one identical clean provenance tuple; the gate for any session prototype). `benchmarks/h2_mcp_5_paired_baseline.json` is kept as historical and uncertified (no harness pin). A run only counts toward certification when its own `meta.provenance` shows `source_dirty_paths == 0` and matches the manifest's binary, zygote, corpus and harness hashes.
 
+## Session prototype evaluation (`H2-MCP-5`, frozen spec)
+
+`h2_mcp_5_session_policy.json` fixes, before any outcome was recorded, the deterministic multistep policy, budgets, schedule, certification evidence and analysis for comparing stateless prefix replay (arm A) against a sticky tactic-state session (arm B) under identical candidates, rollback and information. The unit is the distinct obligation (60), repeats are averaged per obligation, and the gate is a paired bootstrap `ci_low > 0` with no lost obligation and full per-pass certification in both arms. Latency and RAM are reported separately; tokens are excluded. The single-call baseline (11/60) is context only.
+
 ## Comparison
 
 ```sh

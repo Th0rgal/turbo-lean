@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "kind": "h2_mcp_5_session_eval_frozen_spec",
+  "frozen_before_outcomes": true,
+  "baseline_manifest": "benchmarks/h2_mcp_5_certified_baseline.json",
+  "baseline_source_sha": "c893b00f",
+  "question": "Under one fixed deterministic multistep tactic policy with identical candidates, branching, rollback, information and budgets, does a sticky Lean.Elab.Tactic state session (arm B) close more distinct obligations at pass@1 than stateless prefix replay (arm A)?",
+  "corpus": {
+    "path": "benchmarks/mcp_eval/obligations.json",
+    "sha256_must_equal_baseline_corpus_sha256": true,
+    "obligations": "all 60",
+    "order": "ids sorted ascending (mcp-eval-001 .. mcp-eval-060)"
+  },
+  "arms": {
+    "A_replay": "Stateless: every policy step re-elaborates the whole declaration `<header> := by <t1> .. <tk> all_goals sorry` from the cached file-prefix Command.State (the same prefix reuse the zygote already has) and reads the remaining goals from the marker's TacticInfo. No tactic state survives between steps.",
+    "B_sticky": "Sticky: the declaration is elaborated once (`<header> := by all_goals sorry`); the marker's goals, MetavarContext and environment become node 0. Each step runs one tactic with Tactic evalTactic from a stored immutable node and stores the result as a new node; rollback = stepping from an earlier node id.",
+    "shared": "Both arms run in the same session worker process (lean/TurboLean/SessionWorker.lean, its own lean_exe, no fork, no CAS/olean/cache writes), from the same prefix Command.State, with the policy implemented once in scripts/bench_mcp_eval.py. The policy sees only (step_ok, goal_count, goal_fingerprint = sha256 of Meta.ppGoal of all goals) for both arms."
+  },
+  "policy": {
+    "name": "dfs-closers-then-openers-v1",
+    "closers_in_order": ["rfl", "simp", "omega", "grind", "decide", "simp_all", "trivial", "ac_rfl", "bv_omega", "(simp; omega)", "(simp_all; omega)", "(simp_all; grind)"],
+    "openers_in_order": ["intros", "constructor", "split"],
+    "closers_source": "the 13 DEFAULT_TRY_CANDIDATES of the certified baseline without the `by` prefix; `constructor` moves to openers (it opens goals)",
+    "algorithm": [
+      "solve(node, depth): if goal_count == 0 -> SOLVED with the path script.",
+      "For each closer c in order: step(node, c). If ok and goal_count == node.goal_count - 1, commit: return solve(child, depth) (closers do not consume depth; no backtracking over a closed goal).",
+      "If depth < max_depth: for each opener o in order: step(node, o). If ok and goal_fingerprint != node.goal_fingerprint: r = solve(child, depth + 1); if r is SOLVED or a budget stop, return r; else roll back to node and continue.",
+      "Otherwise FAIL.",
+      "A SOLVED script is counted only after the certification check below passes."
+    ],
+    "max_depth": 2,
+    "seed": "none needed (policy is deterministic); bootstrap seed = harness BOOTSTRAP_SEED 20260401, 2000 samples"
+  },
+  "budgets_per_obligation_per_arm": {
+    "max_steps": 120,
+    "search_wall_ms": 30000,
+    "per_step_timeout_ms": 5000,
+    "per_step_timeout_rule": "min(per_step_timeout_ms, remaining search_wall_ms); enforced by an IO.CancelToken on the Core/Command context in both arms",
+    "max_heartbeats": "0 (disabled in both arms during search: a per-command heartbeat counter would charge arm A for the replayed prefix; time and step budgets are the only limits)",
+    "excluded_from_budget": "file-prefix elaboration and session open (shared, identical for both arms, reported separately), and the final certification check",
+    "max_nodes_per_session": 512,
+    "session_idle_ttl_s": 600,
+    "session_rss_cap_mb": "TURBO_LEAN_REPLAY_WORKER_RSS_MB (default 4096); the worker refuses work and exits once its RSS exceeds it",
+    "parallel_workers": 4,
+    "parallel_workers_source": "budget.rs MAX_RACE_FORK_CONCURRENCY"
+  },
+  "schedule": {
+    "repeats": 3,
+    "arm_order": "per (obligation, repeat): A then B when (index_in_sorted_order + repeat) is even, else B then A",
+    "same_process_for_both_arms_of_an_obligation": true
+  },
+  "certification_of_every_counted_pass": {
+    "in_worker": [
+      "re-elaborate `<header> := by <script>` (no marker) from the UNMODIFIED prefix Command.State (file options, default heartbeats, 120 s timeout)",
+      "zero error messages and no `declaration uses sorry` diagnostic",
+      "the expected full declaration name is a new thmInfo",
+      "statement pin: kernelStatementHash of the new constant equals that of the open-time stub",
+      "kernelReplayNewDecls-equivalent independent kernel replay (Lean.Kernel.Environment.replay from the prefix kernel env, prefix constants unchanged)",
+      "auditNewKernelDecls(prefixEnv, afterEnv) with TURBO_LEAN_STRICT_STANDARD_AXIOMS=1 and no stub exemption",
+      "collectDeclAxioms counts reported as measured: sorryAx, Lean.ofReduceBool, Lean.ofReduceNat, Lean.trustCompiler, custom (non-standard); all must be 0",
+      "script tokens: no sorry/admit/native_decide/set_option/debug"
+    ],
+    "external": "each distinct accepted (obligation, script) is spliced into a scratch copy of its file under lean/.lake/ and checked with `turbo-lean --json check <file> --decl <name> --no-auto-worktree-link --max-memory-mb 6144` (private --cache-dir); ok with 0 sorry required",
+    "unsound_accept": "a SOLVED search whose certification fails is a rejected claim, not a pass; any counted pass lacking full evidence fails the whole evaluation"
+  },
+  "analysis": {
+    "unit": "distinct obligation (n = 60); repeats are averaged per obligation, never pooled as samples",
+    "per_obligation": "p_arm = solved_repeats / 3; delta = p_B - p_A",
+    "primary": "paired_bootstrap_ci(deltas) from the harness (2000 samples, seed 20260401): mean, ci_low, ci_high",
+    "pass_gate": [
+      "ci_low > 0",
+      "no loss: no obligation with p_A > p_B",
+      "0 counted passes without full certification evidence in either arm",
+      "all runs with source_dirty_paths == 0 and one provenance tuple"
+    ],
+    "reported_separately_never_gating": [
+      "latency: per-step ms p50/p95 per arm, per-obligation search ms, open ms",
+      "RAM: worker peak RSS",
+      "policy trace divergence between arms (first differing step) as a validity diagnostic",
+      "single-call context: certified baseline pass@1 11/60 (auto_close / try_candidates); never credited to state retention"
+    ],
+    "tokens": "excluded (no real agent usage in this experiment)",
+    "outcome_rule": "pass_gate true -> Draft PR with the prototype; otherwise evidence-only commit and the prototype is removed"
+  },
+  "amendment_rule": "Any change after the first recorded outcome is an amendment committed separately with the reason; outcomes under the original spec stay reported."
+}
