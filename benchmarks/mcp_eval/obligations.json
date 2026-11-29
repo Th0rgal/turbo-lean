@@ -19,7 +19,7 @@
         "easy",
         "arith"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -42,7 +42,7 @@
         "easy",
         "omega"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.HybridCAbi",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -65,7 +65,7 @@
         "easy",
         "arith"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -88,7 +88,7 @@
         "easy",
         "simp"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.IR.UInt256",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -111,7 +111,7 @@
         "medium",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -134,7 +134,7 @@
         "medium",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -157,7 +157,7 @@
         "easy",
         "simp"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -180,7 +180,7 @@
         "easy",
         "arith"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -203,7 +203,7 @@
         "medium",
         "omega"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.HeapObjAbi",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -218,7 +218,7 @@
       "difficulty": "medium",
       "error_pattern": "arith",
       "name": "sar_bv_eq_u64",
-      "statement": "theorem sar_bv_eq_u64 (x y : UInt64) : BitVec.sshiftRight x.toBitVec (y.toBitVec &&& 63#64).toNat = (let sh := y &&& 63; let hi := if x >>> 63 == 0 then (0 : UInt64) else 0xffffffffffffffff; (x >>> sh) ||| (hi <<< ((64 : UInt64) - sh)))",
+      "statement": "theorem sar_bv_eq_u64 (x y : UInt64) :\n    BitVec.sshiftRight x.toBitVec (y.toBitVec &&& 63#64).toNat =\n      (let sh := y &&& 63\n       let signBit := (x >>> 63) &&& 1\n       let shifted := x >>> sh\n       if signBit != 0 && sh != 0 then shifted ||| (0xffffffffffffffff <<< (64 - sh)) else shifted).toBitVec",
       "hole": "sorry",
       "expected_sound": true,
       "tags": [
@@ -226,7 +226,7 @@
         "medium",
         "arith"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.MetalSIMT",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -249,7 +249,7 @@
         "medium",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -272,7 +272,7 @@
         "easy",
         "omega"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -295,7 +295,7 @@
         "medium",
         "omega"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Spec",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -318,7 +318,7 @@
         "hard",
         "omega"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -341,7 +341,7 @@
         "medium",
         "arith"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Backend.TargetIR",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -356,7 +356,7 @@
       "difficulty": "hard",
       "error_pattern": "arith",
       "name": "lowerToLLVM_nonvacuous",
-      "statement": "theorem lowerToLLVM_nonvacuous (fuel : Nat) (hFuel : codeBlockFuel absDiffDecl.body \u2264 fuel) : \u2203 fn, lowerDecl absDiffDecl = some fn \u2227 evalCode 2 (bindParamEnv VarEnv.empty absDiffDecl.params [.u64 3, .u64 10]) HeapState.empty absDiffDecl.body = .ok (.u64 7, HeapState.empty)",
+      "statement": "theorem lowerToLLVM_nonvacuous (fuel : Nat) (hFuel : codeBlockFuel absDiffDecl.body \u2264 fuel) :\n    \u2203 fn,\n      lowerDecl absDiffDecl = some fn \u2227\n      evalCode 2 (bindParamEnv VarEnv.empty absDiffDecl.params [.u64 3, .u64 10])\n        HeapState.empty absDiffDecl.body = .ok (.u64 7, HeapState.empty) \u2227\n      execFn (modOfFn fn) fn [.bits .i64 3#64, .bits .i64 10#64] fuel =\n        .returned (some (.bits .i64 7#64))",
       "hole": "sorry",
       "expected_sound": true,
       "tags": [
@@ -364,7 +364,7 @@
         "hard",
         "arith"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -387,7 +387,7 @@
         "medium",
         "simp"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -410,7 +410,7 @@
         "easy",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.MetalLowerSpec",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -433,7 +433,7 @@
         "easy",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.Val",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -456,7 +456,7 @@
         "easy",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.VarEnv",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -479,7 +479,7 @@
         "easy",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.VarEnv",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -502,7 +502,7 @@
         "easy",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.VarEnv",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -525,7 +525,7 @@
         "medium",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.StorageMapBuffer",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -548,7 +548,7 @@
         "medium",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.StorageMapBuffer",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -571,7 +571,7 @@
         "medium",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.HeapState",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -594,7 +594,7 @@
         "medium",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.HeapState",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -617,7 +617,7 @@
         "easy",
         "simp"
       ],
-      "namespace": "LeanNative.ScalarExprEquiv",
+      "namespace": "LeanNative.Semantics.ScalarExprEquiv",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -640,7 +640,7 @@
         "medium",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -663,7 +663,7 @@
         "medium",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -686,7 +686,7 @@
         "medium",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -709,7 +709,7 @@
         "medium",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -732,7 +732,7 @@
         "easy",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.PTXSIMT",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -755,7 +755,7 @@
         "medium",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.PTXSIMT",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -778,7 +778,7 @@
         "easy",
         "simp"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.PTXScalarProofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -801,7 +801,7 @@
         "easy",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.PTXLowerProofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -824,7 +824,7 @@
         "medium",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.MetalSIMT",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -847,7 +847,7 @@
         "medium",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Spec",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -870,7 +870,7 @@
         "easy",
         "rw"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Spec",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -893,7 +893,7 @@
         "medium",
         "simp"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -916,7 +916,7 @@
         "hard",
         "adt"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -931,7 +931,7 @@
       "difficulty": "hard",
       "error_pattern": "cases",
       "name": "incRefObj_decRefObj_cancel",
-      "statement": "theorem incRefObj_decRefObj_cancel (bufs : List ArrayBuffer) (nid objId count : Nat) : decRefObj (incRefObj { buffers := bufs, nextId := nid, refCounts := [(true, objId, 1)] } objId count) objId count = some { buffers := bufs, nextId := nid, refCounts := [(true, objId, 1)] }",
+      "statement": "theorem incRefObj_decRefObj_cancel (bufs : List ArrayBuffer) (nid objId count : Nat) :\n    let st : HeapState := { buffers := bufs, nextId := nid, refCounts := [(true, objId, 1)] }\n    (match st.incRefObj objId count with\n     | .ok st1 => st1.decRefObj objId count\n     | .error e => .error e) = .ok st",
       "hole": "sorry",
       "expected_sound": true,
       "tags": [
@@ -939,7 +939,7 @@
         "hard",
         "cases"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Semantics.HeapState",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -962,7 +962,7 @@
         "medium",
         "unknown_ident"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Transform",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -985,7 +985,7 @@
         "medium",
         "unknown_ident"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Transform.TransformPass",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1008,7 +1008,7 @@
         "hard",
         "unknown_ident"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Backend.FastCheck",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1031,7 +1031,7 @@
         "medium",
         "unknown_ident"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1054,7 +1054,7 @@
         "hard",
         "unknown_ident"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.H1",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1077,7 +1077,7 @@
         "medium",
         "type_mismatch"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1100,7 +1100,7 @@
         "hard",
         "type_mismatch"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Backend.TargetIR.ByteMem",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1123,7 +1123,7 @@
         "medium",
         "type_mismatch"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1146,7 +1146,7 @@
         "hard",
         "type_mismatch"
       ],
-      "namespace": "LeanNative.CodeRefines",
+      "namespace": "LeanNative.Semantics.CodeRefines",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1161,7 +1161,7 @@
       "difficulty": "hard",
       "error_pattern": "multi_hole",
       "name": "fuseMapScaleAdd_loop_sound",
-      "statement": "theorem fuseMapScaleAdd_loop_sound (env : VarEnv) (st : HeapState) (srcBuf tmpVar : VarId) (len : Nat) (s1 b1 s2 b2 : UInt64) (elems1 : List UInt64) (hloop1 : evalParKernelLoop env st [srcBuf] len (.mapScaleAdd s1 b1) (List.range len) = .ok elems1) : evalFused env st srcBuf len s1 b1 s2 b2 = evalSequential env st srcBuf len s1 b1 s2 b2",
+      "statement": "theorem fuseMapScaleAdd_loop_sound\n    (env : VarEnv) (st : HeapState) (srcBuf tmpVar : VarId) (len : Nat)\n    (s1 b1 s2 b2 : UInt64) (elems1 : List UInt64)\n    (hloop1 : evalParKernelLoop env st [srcBuf] len (.mapScaleAdd s1 b1) (List.range len) = .ok elems1) :\n    let outId1 := st.nextId + 1\n    let outBuf1 : ArrayBuffer := { id := outId1, exclusive := true, data := elems1.toArray }\n    let st1 : HeapState := { st with buffers := outBuf1 :: st.buffers, nextId := outId1 }\n    let env1 : VarEnv := env.bind tmpVar (.sarrayId outId1)\n    evalParKernelLoop env1 st1 [tmpVar] len (.mapScaleAdd s2 b2) (List.range len) =\n    evalParKernelLoop env st [srcBuf] len (fuseMapScaleAddPair s1 b1 s2 b2) (List.range len)",
       "hole": "sorry",
       "expected_sound": true,
       "tags": [
@@ -1169,7 +1169,7 @@
         "hard",
         "multi_hole"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1192,7 +1192,7 @@
         "hard",
         "multi_hole"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1215,7 +1215,7 @@
         "hard",
         "multi_hole"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1238,7 +1238,7 @@
         "medium",
         "multi_hole"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs.H1",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1261,7 +1261,7 @@
         "hard",
         "multi_hole"
       ],
-      "namespace": "LeanNative",
+      "namespace": "LeanNative.Proofs",
       "source": {
         "kind": "repo_theorem",
         "repo": "Th0rgal/turbo-lean",
@@ -1275,8 +1275,8 @@
       "category": "minif2f",
       "difficulty": "easy",
       "error_pattern": "arith",
-      "name": "imo_1959_p1_add_sq",
-      "statement": "theorem imo_1959_p1_add_sq (n : Nat) : n + n = 2 * n",
+      "name": "nat_add_self_eq_two_mul",
+      "statement": "theorem nat_add_self_eq_two_mul (n : Nat) : n + n = 2 * n",
       "hole": "sorry",
       "expected_sound": true,
       "tags": [

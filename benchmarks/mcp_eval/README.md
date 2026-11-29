@@ -10,7 +10,7 @@ The harness measures, per solve and in aggregate:
 - tool-call count per solve
 - sound-verification status (`sorry_ax = 0` and `native_decide = 0`)
 
-Statistics follow the M1b check-loop bench: median, MAD, IQR, a noise-band verdict, and `--compare-json baseline.json candidate.json` for paired gating of later `H2-MCP-3/4/5` runs.
+Statistics follow the M1b check-loop bench: median, MAD, IQR, paired bootstrap CI gating for rate metrics (`pass@1`, `sound_pass_rate`), noise-band gating for magnitude metrics, and `--compare-json baseline.json candidate.json` for paired gating of later `H2-MCP-3/4/5` runs.
 
 ## Layout
 
@@ -18,11 +18,10 @@ Statistics follow the M1b check-loop bench: median, MAD, IQR, a noise-band verdi
 | --- | --- |
 | `obligations.json` | The 60 pinned obligations. Order is canonical. |
 | `schema.json` | Field contract checked by `--validate-only`. |
-| `examples/` | One mock runner trace per error pattern, used by `--self-test`. |
 
-Obligations are real `LeanNative` declarations (scalar, ADT/environment, kernel/refinement) plus six miniF2F-style arithmetic statements whose full text lives in the manifest, so validation never needs Mathlib or a network.
+Obligations are 55 real `LeanNative` declarations (scalar, ADT/environment, kernel/refinement) plus five miniF2F-style arithmetic statements whose full text lives in the manifest, so validation never needs Mathlib or a network.
 
-`source.commit` is the `origin/main` revision the line pins were taken from (`a96b1d90cf3f820c37e59a3246342b21123eccb9`). A later edit of a source file does not silently retarget the pin: the statement text in this file is the contract.
+`source.commit` is the `origin/main` revision the line pins were taken from (`a96b1d90cf3f820c37e59a3246342b21123eccb9`). When `--validate-only` runs inside a git checkout, it checks each `repo_theorem` statement and enclosing `namespace` against `git show <source.commit>:<source.path>` at `source.line`. A later edit of a source file does not silently retarget the pin: the statement text pinned at `source.commit` is the contract.
 
 ## Offline checks
 
@@ -40,4 +39,4 @@ All three are standard-library only, use no API key, and `--self-test` finishes 
 python3 scripts/bench_mcp_eval.py --compare-json baseline.json candidate.json
 ```
 
-Exit `0` when no gated metric regresses past its noise band, `1` on regression, `2` on usage / schema errors. Host and corpus-digest mismatches are refused rather than treated as a pass.
+Exit `0` when no gated metric regresses past its noise band and `unsound_accepts == 0`, `1` on regression or nonzero unsound accepts, `2` on usage / schema / non-finite errors. Corpus-digest, `meta.runner`, and host mismatches are refused by default (`--allow-host-mismatch` opts out of the host check only). Metrics are always recomputed from `obligations[].attempts`.
