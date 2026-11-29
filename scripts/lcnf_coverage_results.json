@@ -1,12 +1,12 @@
 {
   "corpora": {
     "c1_corpus": {
-      "lowered_unproved": 98,
-      "proved": 782,
+      "lowered_unproved": 146,
+      "proved": 786,
       "rejected": 22,
       "rejected_not_lowered": 2,
       "rejected_not_lowered_reason": "mutual_cycle",
-      "total_declarations": 902
+      "total_declarations": 954
     },
     "std_init_and_c2": {
       "lowered_unproved": 84,
@@ -35,7 +35,7 @@
       "total_declarations": 1805
     }
   },
-  "measured_source_commit": "7a2b6db3463c3d545ef1564db2b9279aa4c41c9e",
+  "measured_source_commit": "26621faddd676633ae237275d90e89355adba434",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
   "toolchain": "leanprover/lean4:v4.35.0"

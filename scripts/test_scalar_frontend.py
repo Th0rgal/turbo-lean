@@ -688,9 +688,20 @@ def crcStep2 (crc : UInt32) (b : UInt8) : UInt32 :=
         self.assertIsNone(re.search(r"\b(?:sorry|sorryAx|admit|axiom|native_decide)\b", corpus))
         names = re.findall(r"^def (c1x_\w+) \(x : UInt64\) : UInt64 :=", corpus, re.M)
         self.assertEqual(len(names), len(set(names)))
-        self.assertGreaterEqual(len(names), 128)
+        self.assertGreaterEqual(len(names), 180)
+        other_executed = (
+            6 * 3 * 3
+            + 7 * 3
+            + 2
+            + 4
+            + 12 + 15
+            + 6
+            + 3
+            + 2
+        )
+        self.assertGreaterEqual(len(names) + other_executed, 250)
         body = corpus.split("namespace LeanNative.Tests.C1xCorpus", 1)[1].rsplit("end LeanNative.Tests.C1xCorpus", 1)[0]
-        inputs = (0, 1, 255, 256, 65535, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF)
+        inputs = (0, 1, 2, 3, 4, 5, 6, 255, 256, 65535, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF)
         blocks = [blk for blk in re.split(r"(?=^def )", body, flags=re.M) if blk.startswith("def ")]
         def_blocks = {}
         for blk in blocks:

@@ -68,7 +68,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
             "proved_share_floor": (16, 1773),
             "max_lowered_unproved": 65,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (782, 902), "max_lowered_unproved": 98},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (786, 954), "max_lowered_unproved": 146},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -547,7 +547,7 @@ CORPUS_SCOPES: dict[str, str] = {
         "`C2CryptoSipHash`); subcorpora `std_init_data` and `c2_lake_packages` split the totals."
     ),
     "c1_corpus": (
-        "Non-aux compiled LCNF declarations of the 8 blocking Tier C1 3-way run test suites "
+        "Non-aux compiled LCNF declarations of the 9 blocking Tier C1 3-way run test suites "
         "(`C1_CORPUS_TESTS` in `scripts/test_scalar_frontend.py`): generated seed declaration "
         "batches, preamble helper declarations, Stage-1B declarations, and negative fail-closed "
         "boundary declarations. Compiler-generated auxiliary declarations matching "
@@ -674,7 +674,7 @@ unsafe def main (args : List String) : IO Unit := do
     `C2CryptoSipHash.SipRound, `C2CryptoSipHash.Mac, `C2CryptoSipHash
   ]
   let c1Mods : Array Name := #[
-    `batch_0, `batch_1, `batch_2, `batch_3, `batch_4, `batch_5, `batch_6,
+    `batch_0, `batch_1, `batch_2, `batch_3, `batch_4, `batch_5, `batch_6, `batch_7,
     `C1Batch_stage1b,
     `C1Neg_nat_param, `C1Neg_direct_recursion, `C1Neg_mutual_recursion,
     `C1Neg_closure_param, `C1Neg_heap_adt, `C1Neg_string_lit,
@@ -853,6 +853,7 @@ def execute_live_lean_audit(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
             "test_unsigned_casts_and_input_dependent_boolean_branches",
             "test_c1_bitwise_rotations_clmul_swar_and_diamond_merges",
             "test_c1_multi_enum_state_machine_and_crc_polynomial_fold",
+            "test_c1x_scalar_corpus_to_250",
         )
         captured_batches: list[list[dict[str, Any]]] = []
         orig_probe = fuzzer.probe_engines

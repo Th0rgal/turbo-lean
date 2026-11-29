@@ -60,6 +60,8 @@ def c1x_parity (x : UInt64) : UInt64 := (c1x_byte0 x ^^^ c1x_byte7 x) &&& (1 : U
 def c1x_swap16 (x : UInt64) : UInt64 := ((x &&& 0x00FF00FF00FF00FF) <<< (8 : UInt64)) ||| ((x &&& 0xFF00FF00FF00FF00) >>> (8 : UInt64))
 def c1x_swap32 (x : UInt64) : UInt64 := ((x &&& 0x0000FFFF0000FFFF) <<< (16 : UInt64)) ||| ((x &&& 0xFFFF0000FFFF0000) >>> (16 : UInt64))
 def c1x_bswap64 (x : UInt64) : UInt64 := c1x_swap16 (c1x_swap32 (((x &&& 0x00000000FFFFFFFF) <<< (32 : UInt64)) ||| ((x &&& 0xFFFFFFFF00000000) >>> (32 : UInt64))))
+-- Bucketed rotate, not a variable-distance rotate: `r &&& 63` only selects one of
+-- four fixed distances (13, 17, 32, 41). A zero bucket returns `x` unchanged.
 def c1x_rotl (x r : UInt64) : UInt64 :=
   let s := r &&& (63 : UInt64)
   if s == 0 then x
@@ -67,6 +69,8 @@ def c1x_rotl (x r : UInt64) : UInt64 :=
   else if s < 32 then (x <<< (17 : UInt64)) ||| (x >>> (47 : UInt64))
   else if s < 48 then (x <<< (32 : UInt64)) ||| (x >>> (32 : UInt64))
   else (x <<< (41 : UInt64)) ||| (x >>> (23 : UInt64))
+-- Bucketed rotate, not a variable-distance rotate: `r &&& 63` only selects one of
+-- four fixed distances (13, 17, 32, 41). A zero bucket returns `x` unchanged.
 def c1x_rotr (x r : UInt64) : UInt64 :=
   let s := r &&& (63 : UInt64)
   if s == 0 then x
@@ -533,5 +537,76 @@ def c1x_absdiff_u (x : UInt64) : UInt64 := c1x_absdiff (c1x_lo32 x) (c1x_hi32 x)
 def c1x_min2_u (x : UInt64) : UInt64 := c1x_min2 (c1x_lo32 x) (c1x_hi32 x)
 def c1x_max2_u (x : UInt64) : UInt64 := c1x_max2 (c1x_lo32 x) (c1x_hi32 x)
 def c1x_blend_u (x : UInt64) : UInt64 := c1x_blend (c1x_sign_mask x) x (c1x_bswap64 x)
+
+def c1x_lane0 (x : UInt64) : UInt64 := (x &&& (255 : UInt64)) * 3 + 1
+def c1x_lane1 (x : UInt64) : UInt64 := ((x >>> (8 : UInt64)) &&& (255 : UInt64)) * 5 + 2
+def c1x_lane2 (x : UInt64) : UInt64 := ((x >>> (16 : UInt64)) &&& (255 : UInt64)) * 7 + 3
+def c1x_lane3 (x : UInt64) : UInt64 := ((x >>> (24 : UInt64)) &&& (255 : UInt64)) * 11 + 4
+def c1x_lane4 (x : UInt64) : UInt64 := ((x >>> (32 : UInt64)) &&& (255 : UInt64)) * 13 + 5
+def c1x_lane5 (x : UInt64) : UInt64 := ((x >>> (40 : UInt64)) &&& (255 : UInt64)) * 17 + 6
+def c1x_lane6 (x : UInt64) : UInt64 := ((x >>> (48 : UInt64)) &&& (255 : UInt64)) * 19 + 7
+def c1x_lane7 (x : UInt64) : UInt64 := ((x >>> (56 : UInt64)) &&& (255 : UInt64)) * 23 + 8
+def c1x_lane_xor (x : UInt64) : UInt64 := ((x &&& (255 : UInt64)) * 3) ^^^ (((x >>> (8 : UInt64)) &&& (255 : UInt64)) * 5) ^^^ (((x >>> (16 : UInt64)) &&& (255 : UInt64)) * 7)
+def c1x_lane_sum (x : UInt64) : UInt64 := ((x &&& (255 : UInt64)) * 3) + (((x >>> (8 : UInt64)) &&& (255 : UInt64)) * 5) + (((x >>> (16 : UInt64)) &&& (255 : UInt64)) * 7)
+def c1x_odd_lanes (x : UInt64) : UInt64 := (((x >>> (8 : UInt64)) &&& (255 : UInt64)) * 5) ^^^ (((x >>> (24 : UInt64)) &&& (255 : UInt64)) * 11)
+def c1x_even_lanes (x : UInt64) : UInt64 := ((x &&& (255 : UInt64)) * 3) ^^^ (((x >>> (16 : UInt64)) &&& (255 : UInt64)) * 7)
+def c1x_lane_delta (x : UInt64) : UInt64 := let a := (x &&& (255 : UInt64)) * 3; let b := ((x >>> (8 : UInt64)) &&& (255 : UInt64)) * 5; if a < b then b - a else a - b
+def c1x_nib0 (x : UInt64) : UInt64 := x &&& (15 : UInt64)
+def c1x_nib1 (x : UInt64) : UInt64 := (x >>> (4 : UInt64)) &&& (15 : UInt64)
+def c1x_nib2 (x : UInt64) : UInt64 := (x >>> (8 : UInt64)) &&& (15 : UInt64)
+def c1x_nib3 (x : UInt64) : UInt64 := (x >>> (12 : UInt64)) &&& (15 : UInt64)
+def c1x_nibble_sum (x : UInt64) : UInt64 := (x &&& (15 : UInt64)) + ((x >>> (4 : UInt64)) &&& (15 : UInt64)) + ((x >>> (8 : UInt64)) &&& (15 : UInt64))
+def c1x_nibble_xor (x : UInt64) : UInt64 := (x &&& (15 : UInt64)) ^^^ ((x >>> (4 : UInt64)) &&& (15 : UInt64)) ^^^ ((x >>> (8 : UInt64)) &&& (15 : UInt64))
+def c1x_nibble_pack (x : UInt64) : UInt64 := (x &&& (15 : UInt64)) ||| (((x >>> (4 : UInt64)) &&& (15 : UInt64)) <<< (4 : UInt64))
+def c1x_mul_odd (x : UInt64) : UInt64 := (x ||| (1 : UInt64)) * 0xD6E8FEB86659FD93
+def c1x_mul_mix (x : UInt64) : UInt64 := ((x ||| (1 : UInt64)) * 0xD6E8FEB86659FD93) ^^^ ((((x >>> (7 : UInt64)) ||| (1 : UInt64)) * 0xD6E8FEB86659FD93) <<< (1 : UInt64))
+def c1x_add_chain (x : UInt64) : UInt64 := let a := x + 0x1111111111111111; let b := a + 0x2222222222222222; b ^^^ (b >>> (17 : UInt64))
+def c1x_sub_chain (x : UInt64) : UInt64 := let a := x - 0x0101010101010101; a ||| (a <<< (3 : UInt64))
+def c1x_xor_chain (x : UInt64) : UInt64 := (x ^^^ 0x5555555555555555) ^^^ 0x3333333333333333
+def c1x_or_and_mix (x : UInt64) : UInt64 := ((x ||| 0x00FF00FF00FF00FF) &&& 0x0F0F0F0F0F0F0F0F) ^^^ (x >>> (5 : UInt64))
+def c1x_not_and (x : UInt64) : UInt64 := (~~~x) &&& ((x <<< (1 : UInt64)) ||| (1 : UInt64))
+def c1x_shift_mix (x : UInt64) : UInt64 := (x <<< (3 : UInt64)) ^^^ (x >>> (5 : UInt64)) ^^^ (x <<< (11 : UInt64))
+def c1x_div_mod_pair (x : UInt64) : UInt64 := let d := (x &&& (15 : UInt64)) + 1; (x / d) ^^^ ((x % d) <<< (8 : UInt64))
+def c1x_mod_digits (x : UInt64) : UInt64 := let n := x &&& 0xFFFF; (n % 3) ||| ((n % 5) <<< (4 : UInt64)) ||| ((n % 7) <<< (8 : UInt64))
+def c1x_cmp_hi_lo (x : UInt64) : UInt64 := let lo := x &&& 0xFFFFFFFF; let hi := x >>> (32 : UInt64); if lo < hi then 1 else if lo == hi then 2 else 3
+def c1x_bool_maj (x : UInt64) : UInt64 := let a := (x &&& (1 : UInt64)) == 1; let b := (x &&& (2 : UInt64)) == 2; let c := (x &&& (4 : UInt64)) == 4; if (a && b) || (a && c) || (b && c) then 1 else 0
+def c1x_bool_parity3 (x : UInt64) : UInt64 := (x &&& (1 : UInt64)) ^^^ ((x >>> (8 : UInt64)) &&& (1 : UInt64)) ^^^ ((x >>> (16 : UInt64)) &&& (1 : UInt64))
+def c1x_u8_muladd (x : UInt64) : UInt64 := let a := x.toUInt8; let b := (x >>> (8 : UInt64)).toUInt8; ((a * b) + (a ^^^ b)).toUInt64
+def c1x_u16_diff (x : UInt64) : UInt64 := let a := x.toUInt16; let b := (x >>> (16 : UInt64)).toUInt16; (if a < b then b - a else a - b).toUInt64
+def c1x_u32_mix (x : UInt64) : UInt64 := let a := x.toUInt32; let b := (x >>> (32 : UInt64)).toUInt32; ((a + b) ^^^ (a * (b ||| 1))).toUInt64
+def c1x_nested_cmp (x : UInt64) : UInt64 := let a := if x < 64 then x + 9 else x ^^^ 0x3C; if a ≤ 128 then a * 2 else a >>> (2 : UInt64)
+def c1x_ite_diamond (x : UInt64) : UInt64 := if (x &&& (1 : UInt64)) == 0 then x ^^^ (x >>> (1 : UInt64)) else x ^^^ (x <<< (13 : UInt64))
+def c1x_select_byte (x : UInt64) : UInt64 := match (x >>> (4 : UInt64)) &&& (3 : UInt64) with | 0 => (x >>> (32 : UInt64)) &&& (255 : UInt64) | 1 => (x >>> (40 : UInt64)) &&& (255 : UInt64) | 2 => (x >>> (48 : UInt64)) &&& (255 : UInt64) | _ => (x >>> (56 : UInt64)) &&& (255 : UInt64)
+def c1x_match_scale (x : UInt64) : UInt64 := match x &&& (3 : UInt64) with | 0 => x + 1 | 1 => x ^^^ 0xFF | 2 => x <<< (1 : UInt64) | _ => x >>> (1 : UInt64)
+def c1x_sat_pair (x : UInt64) : UInt64 := let a := x &&& (255 : UInt64); let b := (x >>> (8 : UInt64)) &&& (255 : UInt64); let s := a + b; if s < 256 then s else 255
+def c1x_clamp_byte (x : UInt64) : UInt64 := let v := x &&& (255 : UInt64); let lo := (x >>> (4 : UInt64)) &&& (15 : UInt64); if v < lo then lo else if (255 : UInt64) < v then 255 else v
+def c1x_min_lanes (x : UInt64) : UInt64 := let a := x &&& (255 : UInt64); let b := (x >>> (8 : UInt64)) &&& (255 : UInt64); if a < b then a else b
+def c1x_max_lanes (x : UInt64) : UInt64 := let a := (x >>> (32 : UInt64)) &&& (255 : UInt64); let b := (x >>> (40 : UInt64)) &&& (255 : UInt64); if a < b then b else a
+def c1x_median_hi (x : UInt64) : UInt64 := let a := (x >>> (40 : UInt64)) &&& (255 : UInt64); let b := (x >>> (48 : UInt64)) &&& (255 : UInt64); let c := (x >>> (56 : UInt64)) &&& (255 : UInt64); if a < b then (if b < c then b else (if a < c then c else a)) else (if a < c then a else (if b < c then c else b))
+def c1x_blend_lanes (x : UInt64) : UInt64 := let m := if (x &&& (1 : UInt64)) == 1 then 0xFFFFFFFFFFFFFFFF else 0; (m &&& (x &&& 0xFFFFFFFF)) ||| ((~~~m) &&& (x >>> (32 : UInt64)))
+def c1x_pop_lanes (x : UInt64) : UInt64 := (x &&& (1 : UInt64)) + ((x >>> (1 : UInt64)) &&& (1 : UInt64)) + ((x >>> (8 : UInt64)) &&& (1 : UInt64)) + ((x >>> (9 : UInt64)) &&& (1 : UInt64))
+def c1x_reverse_pair (x : UInt64) : UInt64 := let b := x &&& (255 : UInt64); (((b &&& 0xF0) >>> (4 : UInt64)) ||| ((b &&& 0x0F) <<< (4 : UInt64)))
+def c1x_spread_compact (x : UInt64) : UInt64 := let s := (x &&& (255 : UInt64)) ^^^ ((x >>> (8 : UInt64)) &&& (255 : UInt64)); (s &&& (1 : UInt64)) ||| ((s >>> (6 : UInt64)) &&& (2 : UInt64))
+def c1x_gray_round (x : UInt64) : UInt64 := let g := x ^^^ (x >>> (1 : UInt64)); g ^^^ (g >>> (1 : UInt64))
+def c1x_crc_pair (x : UInt64) : UInt64 := if (x &&& (1 : UInt64)) != 0 then (x >>> (1 : UInt64)) ^^^ 0xEDB88320 else x >>> (1 : UInt64)
+def c1x_fnv_fold (x : UInt64) : UInt64 := (0xCBF29CE484222325 ^^^ (x &&& (255 : UInt64))) * 0x100000001B3
+def c1x_hash_mix (x : UInt64) : UInt64 := let z := (x + 0x9E3779B97F4A7C15) ^^^ ((x + 0x9E3779B97F4A7C15) >>> (30 : UInt64)); z * 0xBF58476D1CE4E5B9
+def c1x_sip_fold (x : UInt64) : UInt64 := (x + (x ^^^ 0x6C7967656E657261)) ^^^ ((x <<< (13 : UInt64)) ||| (x >>> (51 : UInt64)))
+def c1x_chacha_fold (x : UInt64) : UInt64 := let a := (x &&& 0xFFFFFFFF) + (x >>> (32 : UInt64)); a ^^^ ((x >>> (32 : UInt64)) <<< (16 : UInt64))
+def c1x_gf_twice (x : UInt64) : UInt64 := let s := ((x &&& (255 : UInt64)) <<< (1 : UInt64)) ^^^ (if ((x >>> (7 : UInt64)) &&& (1 : UInt64)) == 1 then 0x1B else 0); s &&& (255 : UInt64)
+def c1x_clmul_fold (x : UInt64) : UInt64 := if ((x >>> (32 : UInt64)) &&& (1 : UInt64)) != 0 then x &&& 0xFFFFFFFF else 0
+def c1x_swar_fold (x : UInt64) : UInt64 := ((x &&& 0x7F7F7F7F7F7F7F7F) + (((x >>> (1 : UInt64)) &&& 0x7F7F7F7F7F7F7F7F))) ^^^ ((x &&& 0x8080808080808080))
+def c1x_rot_bucket (x : UInt64) : UInt64 := let s := x &&& (63 : UInt64); if s < 16 then (x <<< (13 : UInt64)) ||| (x >>> (51 : UInt64)) else (x <<< (17 : UInt64)) ||| (x >>> (47 : UInt64))
+def c1x_bswap_delta (x : UInt64) : UInt64 := let y := ((x &&& 0x00FF00FF00FF00FF) <<< (8 : UInt64)) ||| ((x &&& 0xFF00FF00FF00FF00) >>> (8 : UInt64)); if x < y then y - x else x - y
+def c1x_pack_check (x : UInt64) : UInt64 := ((x &&& (255 : UInt64)) ||| (((x >>> (8 : UInt64)) &&& (255 : UInt64)) <<< (8 : UInt64))) ^^^ (x &&& 0xFFFF)
+def c1x_prefix_sum (x : UInt64) : UInt64 := let a := x &&& (255 : UInt64); let b := (x >>> (8 : UInt64)) &&& (255 : UInt64); a + b
+def c1x_byte_spread (x : UInt64) : UInt64 := (x &&& (255 : UInt64)) ||| (((x >>> (16 : UInt64)) &&& (255 : UInt64)) <<< (16 : UInt64)) ||| (((x >>> (32 : UInt64)) &&& (255 : UInt64)) <<< (32 : UInt64))
+def c1x_byte_fold4 (x : UInt64) : UInt64 := ((x &&& (255 : UInt64)) + ((x >>> (8 : UInt64)) &&& (255 : UInt64))) ^^^ (((x >>> (16 : UInt64)) &&& (255 : UInt64)) <<< (8 : UInt64))
+def c1x_low_mask_mix (x : UInt64) : UInt64 := (x &&& 0x00FF00FF00FF00FF) ^^^ ((x &&& 0xFF00FF00FF00FF00) >>> (8 : UInt64))
+def c1x_high_mask_mix (x : UInt64) : UInt64 := (x &&& 0xFFFF0000FFFF0000) ^^^ ((x &&& 0x0000FFFF0000FFFF) <<< (16 : UInt64))
+def c1x_add_xor_const (x : UInt64) : UInt64 := (x + 0x9E3779B97F4A7C15) ^^^ 0xC6A4A7935BD1E995
+def c1x_mul_add_const (x : UInt64) : UInt64 := (x * 0xBF58476D1CE4E5B9) + 0x94D049BB133111EB
+def c1x_shift_xor_const (x : UInt64) : UInt64 := (x <<< (9 : UInt64)) ^^^ (x >>> (23 : UInt64)) ^^^ 0x6C7967656E657261
+def c1x_final_compose (x : UInt64) : UInt64 := ((x &&& (255 : UInt64)) * 3) ^^^ (((x >>> (8 : UInt64)) &&& (255 : UInt64)) * 5) ^^^ (x + 0x9E3779B97F4A7C15)
 
 end LeanNative.Tests.C1xCorpus
