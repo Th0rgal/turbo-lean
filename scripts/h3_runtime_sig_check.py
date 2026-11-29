@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""H3.2-0 RuntimeTable gate (docs/H3_RUNTIME_OBJECTS.md R4, R5, G6).
+
+1. Export the closed table (`--json`) and the C shim (`--emit-shim`) from
+   `LeanNative.Runtime.CShim` via `scripts/h3_runtime_table.lean`.
+2. R4: every entry's `sig` agrees with its prototype in the pinned `lean.h`
+   (`lean_obj_arg` owned, `b_lean_obj_arg` borrowed, `u_lean_obj_arg` unique;
+   an unannotated `lean_object *` accepts owned/borrowed; scalars by C spelling).
+3. Drift: the committed `crates/turbo-lean/runtime/lean_native_rt.c` equals the
+   regenerated shim byte for byte (`--write` refreshes it).
+4. Compile: `cc -c -Wall -Wextra -Werror -Wmissing-prototypes -std=c11` (and clang / C++
+   when available) against the pinned `include/lean/lean.h`.
+5. Symbols: every shim name is a defined text symbol (`nm`).
+6. ABI probe: link the shim with `libleanshared` and run box/ctor/RC round trips.
+
+`--self-test` plants a signature mismatch and a missing helper and requires both to fail.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LEAN_DIR = ROOT / "lean"
+SHIM_PATH = ROOT / "crates/turbo-lean/runtime/lean_native_rt.c"
+GEN = ROOT / "scripts/h3_runtime_table.lean"
+CFLAGS = ["-Wall", "-Wextra", "-Werror", "-Wmissing-prototypes", "-std=c11"]
+
+OBJ_MODES = {
+    "lean_obj_arg": {"lean_obj_arg"},
+    "b_lean_obj_arg": {"b_lean_obj_arg"},
+    "u_lean_obj_arg": {"u_lean_obj_arg"},
+    "lean_object *": {"lean_obj_arg", "b_lean_obj_arg"},
+    "lean_obj_res": {"lean_obj_res"},
+    "b_lean_obj_res": {"b_lean_obj_res"},
+}
+RET_OBJ = {"lean_obj_res": {"lean_obj_res"}, "b_lean_obj_res": {"b_lean_obj_res"},
+           "lean_object *": {"lean_obj_res"}}
+
+PROBE_C = r"""
+#include <lean/lean.h>
+#include <stdio.h>
+void lean_initialize_runtime_module(void);
+%(protos)s
+int main(void) {
+  lean_initialize_runtime_module();
+  lean_object *b = lean_native_rt_box(42);
+  if (!lean_native_rt_is_scalar(b) || lean_native_rt_unbox(b) != 42) return 1;
+  if (lean_native_rt_unbox_uint64(lean_native_rt_box_uint64(UINT64_MAX)) != UINT64_MAX)
+    return 2;
+  lean_object *c = lean_native_rt_alloc_ctor(3, 1, 8);
+  lean_native_rt_ctor_set(c, 0, lean_native_rt_box(7));
+  lean_native_rt_ctor_set_uint64(c, sizeof(void *), 0x0123456789abcdefULL);
+  if (lean_native_rt_obj_tag(c) != 3 || lean_native_rt_ctor_num_objs(c) != 1) return 3;
+  if (lean_native_rt_unbox(lean_native_rt_ctor_get(c, 0)) != 7) return 4;
+  if (lean_native_rt_ctor_get_uint64(c, sizeof(void *)) != 0x0123456789abcdefULL) return 5;
+  if (!lean_native_rt_is_exclusive(c)) return 6;
+  lean_native_rt_inc(c);
+  if (lean_native_rt_is_exclusive(c)) return 7;
+  lean_native_rt_dec(c);
+  lean_native_rt_ctor_set_tag(c, 1);
+  if (lean_native_rt_obj_tag(c) != 1) return 8;
+  lean_object *r = lean_native_rt_io_result_mk_ok(c);
+  if (lean_native_rt_obj_tag(r) != 0) return 9;
+  lean_native_rt_dec(r);
+  if (!lean_native_rt_is_scalar(lean_native_rt_io_mk_world())) return 10;
+  puts("ABI_PROBE_OK");
+  return 0;
+}
+"""
+
+
+def fail(msg: str) -> None:
+    print(f"[h3-runtime-sig-check] FAIL: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def lean_prefix() -> Path:
+    out = subprocess.run(["lean", "--print-prefix"], cwd=LEAN_DIR, check=True,
+                         capture_output=True, text=True)
+    return Path(out.stdout.strip())
+
+
+def export(flag: str) -> str:
+    env = dict(**__import__("os").environ, SANDBOXED_ALLOW_RAW_LAKE="1")
+    out = subprocess.run(["lake", "env", "lean", "--run", str(GEN), flag], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
+def norm(ty: str) -> str:
+    ty = re.sub(r"\bLEAN_ALWAYS_INLINE\b", "", ty)
+    ty = re.sub(r"\s*\*\s*", " *", ty.strip())
+    return re.sub(r"\s+", " ", ty).strip()
+
+
+def header_protos(lean_h: str) -> dict[str, tuple[str, list[str]]]:
+    """name -> (return type, [param types]) for static inline / LEAN_EXPORT prototypes."""
+    protos: dict[str, tuple[str, list[str]]] = {}
+    pat = re.compile(r"^(?:static inline|LEAN_EXPORT)\s+([^(;{]*?)\b(lean_\w+)\(([^)]*)\)",
+                     re.M)
+    for m in pat.finditer(lean_h):
+        ret = norm(m.group(1).replace("static inline", ""))
+        params = [] if m.group(3).strip() in ("", "void") else [
+            norm(re.sub(r"\s*\b\w+$", "", p.strip())) for p in m.group(3).split(",")]
+        protos.setdefault(m.group(2), (ret, params))
+    return protos
+
+
+def compatible(table_ty: str, header_ty: str, objs: dict[str, set[str]]) -> bool:
+    return table_ty in objs.get(header_ty, {header_ty})
+
+
+def sig_disagreements(entries: list[dict], protos: dict) -> list[str]:
+    bad = []
+    for e in entries:
+        if e["sym"] not in protos:
+            bad.append(f"{e['sym']}: no prototype in lean.h")
+            continue
+        ret, params = protos[e["sym"]]
+        if len(params) != len(e["args"]):
+            bad.append(f"{e['sym']}: arity {len(e['args'])} != lean.h {len(params)}")
+        bad += [f"{e['sym']}: arg {i} {t} vs lean.h {h}"
+                for i, (t, h) in enumerate(zip(e["args"], params))
+                if not compatible(t, h, OBJ_MODES)]
+        if not compatible(e["ret"], ret, RET_OBJ):
+            bad.append(f"{e['sym']}: ret {e['ret']} vs lean.h {ret}")
+    return bad
+
+
+def find_clang() -> tuple[str, list[str]] | None:
+    """Resolve clang without tripping over Lean's bundled toolchain clang in PATH."""
+    clang = "/usr/bin/clang" if os.access("/usr/bin/clang", os.X_OK) else shutil.which("clang")
+    if not clang:
+        return None
+    inc_clang = Path(clang).resolve().parent.parent / "include" / "clang"
+    extra = [f"-isystem{inc_clang}"] if inc_clang.is_dir() else []
+    return clang, extra
+
+
+def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path) -> list[str]:
+    done = []
+    with tempfile.TemporaryDirectory() as td:
+        src, obj = Path(td, "lean_native_rt.c"), Path(td, "lean_native_rt.o")
+        src.write_text(shim)
+        subprocess.run(["cc", "-c", *CFLAGS, f"-I{inc}", str(src), "-o", str(obj)], check=True)
+        done.append("cc -Werror")
+        clang_info = find_clang()
+        if clang_info:
+            clang_bin, clang_extra = clang_info
+            subprocess.run([clang_bin, "-c", *CFLAGS, *clang_extra, f"-I{inc}", str(src), "-o",
+                            str(Path(td, "c.o"))], check=True)
+            done.append("clang -Werror")
+        if shutil.which("c++"):
+            subprocess.run(["c++", "-x", "c++", "-c", "-Wall", "-Wextra", "-Werror", f"-I{inc}",
+                            str(src), "-o", str(Path(td, "cxx.o"))], check=True)
+            done.append("c++ -Werror")
+        nm = subprocess.run(["nm", "--defined-only", str(obj)], check=True,
+                            capture_output=True, text=True).stdout
+        defined = {ln.split()[-1] for ln in nm.splitlines() if " T " in ln}
+        missing = [e["shim"] for e in entries if e["shim"] not in defined]
+        if missing:
+            fail(f"shim symbols not defined: {missing}")
+        done.append(f"nm {len(defined)} T symbols")
+        protos = "\n".join(ln for ln in shim.splitlines()
+                           if ln.startswith("LEAN_EXPORT") and ln.endswith(");"))
+        probe = Path(td, "probe.c")
+        probe.write_text(PROBE_C % {"protos": protos})
+        exe = Path(td, "probe")
+        subprocess.run(["cc", *CFLAGS, f"-I{inc}", str(probe), str(obj), f"-L{lib}",
+                        "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe)], check=True)
+        out = subprocess.run([str(exe)], capture_output=True, text=True)
+        if out.returncode != 0 or "ABI_PROBE_OK" not in out.stdout:
+            fail(f"ABI probe failed rc={out.returncode}")
+        done.append("ABI probe")
+    return done
+
+
+def self_test(entries: list[dict], protos: dict) -> None:
+    flipped = [dict(e) for e in entries]
+    victim = next(e for e in flipped if e["sym"] == "lean_ctor_set")
+    victim["args"] = [victim["args"][0], victim["args"][1], "b_lean_obj_arg"]
+    ghost = {"sym": "lean_no_such_helper", "shim": "x", "args": [], "ret": "void"}
+    if not sig_disagreements(flipped, protos):
+        fail("self-test: planted ownership flip on lean_ctor_set not detected")
+    if not sig_disagreements([ghost], protos):
+        fail("self-test: planted unknown helper not detected")
+    print("[h3-runtime-sig-check] self-test: planted mismatch + unknown helper detected")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--write", action="store_true", help="refresh the committed shim")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--json", action="store_true", help="print a JSON receipt")
+    args = ap.parse_args()
+
+    table = json.loads(export("--json"))
+    entries = table["entries"]
+    shim = export("--emit-shim")
+    if export("--emit-shim") != shim:
+        fail("shim emission is not deterministic")
+    prefix = lean_prefix()
+    protos = header_protos((prefix / "include/lean/lean.h").read_text())
+    bad = sig_disagreements(entries, protos)
+    if bad:
+        fail("lean.h signature disagreements:\n  " + "\n  ".join(bad))
+    if args.self_test:
+        self_test(entries, protos)
+    if args.write:
+        SHIM_PATH.parent.mkdir(parents=True, exist_ok=True)
+        SHIM_PATH.write_text(shim)
+    elif not SHIM_PATH.exists() or SHIM_PATH.read_text() != shim:
+        fail(f"{SHIM_PATH.relative_to(ROOT)} is stale; run with --write")
+    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean")
+    receipt = {"entries": len(entries), "sig_disagreements": 0, "checks": done}
+    print(json.dumps(receipt) if args.json else
+          f"[h3-runtime-sig-check] OK: {len(entries)} entries, 0 disagreements; " +
+          ", ".join(done))
+
+
+if __name__ == "__main__":
+    main()

@@ -83,7 +83,8 @@ class MutantMatrixPasses(unittest.TestCase):
         self.assertEqual(doc["mutant_kill_matrix"]["count"], len(mm.H1_KILLED_MUTANTS))
         self.assertEqual(doc["spec_locked"]["pinned_sha256"], mm.SPEC_LOCKED_SHA256)
         self.assertLessEqual(doc["lcnf_constructor_matrix"]["lowered_unproved"], 2)
-        self.assertEqual(set(doc["corpora"]), {"batteries", "c1", "c2"})
+        self.assertEqual(set(doc["corpora"]), {"batteries", "c1", "c2", "external_batteries"})
+        self.assertEqual(doc["external_batteries"]["status"], "measured")  # H1.0b
 
 
 class MutantMatrixFailsClosed(unittest.TestCase):
@@ -172,7 +173,7 @@ class CoverageRatchetFailsClosed(unittest.TestCase):
         self.assertTrue(any("matrix lowered_unproved" in e for e in self._errors_after(bump)))
 
     def test_proved_share_drop_fails(self):
-        for label in ("batteries", "c1", "c2"):
+        for label in ("batteries", "c1", "c2", "external_batteries"):
             def drop(d, label=label):
                 d["corpora"][label]["proved"] -= 1
                 d["corpora"][label]["rejected"] += 1

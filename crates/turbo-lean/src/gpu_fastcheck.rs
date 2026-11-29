@@ -6066,18 +6066,70 @@ fn is_known_binder_value_type(ty: &str) -> bool {
         || t.contains("->")
 }
 
+thread_local! {
+    static SCOPED_FASTCHECK_BACKEND: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Thread-local fast-check backend guard used by in-process `agent-step` / MCP invocations so
+/// `tpu` (`use_tpu`) takes effect without mutating the shared process environment.
+pub(crate) struct ScopedFastcheckBackendGuard(Option<String>);
+
+impl ScopedFastcheckBackendGuard {
+    pub(crate) fn set(backend: Option<String>) -> Self {
+        Self(SCOPED_FASTCHECK_BACKEND.with(|slot| slot.replace(backend)))
+    }
+}
+
+impl Drop for ScopedFastcheckBackendGuard {
+    fn drop(&mut self) {
+        SCOPED_FASTCHECK_BACKEND.with(|slot| *slot.borrow_mut() = self.0.take());
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Backend observed inside `try_stateless_agent_step_cex` (test-only probe).
+    static STAGE1_BACKEND_PROBE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn scoped_fastcheck_backend() -> Option<String> {
+    SCOPED_FASTCHECK_BACKEND.with(|slot| slot.borrow().clone())
+}
+
+/// Effective fast-check backend preference for the current thread:
+/// explicit `TURBO_LEAN_FASTCHECK_BACKEND` env var > thread-local scoped preference > `"auto"`.
+pub(crate) fn effective_fastcheck_backend() -> String {
+    if let Ok(env_val) = std::env::var("TURBO_LEAN_FASTCHECK_BACKEND") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    scoped_fastcheck_backend().unwrap_or_else(|| "auto".to_string())
+}
+
 fn resolve_agent_step_env_and_paths(
     file: &Path,
     project_dir: Option<&Path>,
     low_memory: bool,
     use_tpu: bool,
-) -> (Option<u64>, bool, PathBuf, PathBuf) {
+) -> (
+    Option<u64>,
+    bool,
+    PathBuf,
+    PathBuf,
+    Option<ScopedFastcheckBackendGuard>,
+) {
     if low_memory && std::env::var("TURBO_LEAN_MAX_MEMORY_MB").is_err() {
         std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "512");
     }
-    if use_tpu && std::env::var("TURBO_LEAN_FASTCHECK_BACKEND").is_err() {
-        std::env::set_var("TURBO_LEAN_FASTCHECK_BACKEND", "tpu");
-    }
+    let backend_guard = if use_tpu && std::env::var("TURBO_LEAN_FASTCHECK_BACKEND").is_err() {
+        Some(ScopedFastcheckBackendGuard::set(Some("tpu".to_string())))
+    } else {
+        None
+    };
     let max_memory_mb: Option<u64> = std::env::var("TURBO_LEAN_MAX_MEMORY_MB")
         .ok()
         .and_then(|s| s.parse().ok());
@@ -6102,6 +6154,7 @@ fn resolve_agent_step_env_and_paths(
         effective_low_memory,
         canon_dir,
         resolved_file,
+        backend_guard,
     )
 }
 
@@ -6335,15 +6388,20 @@ pub(crate) fn extract_confirmed_fastcheck_pairs(
 
 /// Fast pre-SQLite Stage-1 counterexample check for `turbo-lean agent-step`.
 /// Returns `Some(json)` when a counterexample is immediately found in memory without needing `state.db`.
+/// `use_tpu` installs the same scoped `tpu` backend guard as the stateful path; `false` leaves any
+/// caller-installed scoped backend untouched.
 pub fn try_stateless_agent_step_cex(
     file: &Path,
     decl_filter: Option<&str>,
     project_dir: Option<&Path>,
     low_memory: bool,
+    use_tpu: bool,
 ) -> Result<Option<serde_json::Value>> {
     let t0 = Instant::now();
-    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file) =
-        resolve_agent_step_env_and_paths(file, project_dir, low_memory, false);
+    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file, _backend_guard) =
+        resolve_agent_step_env_and_paths(file, project_dir, low_memory, use_tpu);
+    #[cfg(test)]
+    STAGE1_BACKEND_PROBE.with(|p| *p.borrow_mut() = Some(effective_fastcheck_backend()));
     if !resolved_file.is_file() {
         return Ok(None);
     }
@@ -6479,7 +6537,7 @@ pub fn evaluate_agent_step_value(
 ) -> Result<serde_json::Value> {
     let t0 = Instant::now();
     crate::module_builder::reset_lake_inputs_tag_memo();
-    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file) =
+    let (max_memory_mb, effective_low_memory, canon_dir, resolved_file, _backend_guard) =
         resolve_agent_step_env_and_paths(file, project_dir, low_memory, use_tpu);
 
     let custom_lnc = std::env::var("LEAN_NATIVE_CORE_BIN")
@@ -7999,8 +8057,55 @@ allow_decl_names = [\"ShadowAst\"]
         )
         .unwrap();
         let res =
-            try_stateless_agent_step_cex(&wrapper, Some("A.foo"), Some(&tmp_dir), false).unwrap();
+            try_stateless_agent_step_cex(&wrapper, Some("A.foo"), Some(&tmp_dir), false, false)
+                .unwrap();
         assert!(res.is_none());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stateless_agent_step_cex_preserves_scoped_tpu_backend() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_FASTCHECK_BACKEND");
+        std::env::remove_var("TURBO_LEAN_FASTCHECK_BACKEND");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_agent_step_scoped_tpu_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let file = tmp_dir.join("T.lean");
+        fs::write(&file, "theorem t (n : Nat) : n = n := by rfl\n").unwrap();
+        let probe = || STAGE1_BACKEND_PROBE.with(|p| p.borrow_mut().take());
+        // The stateless stage-1 path's only backend mutation is `resolve_agent_step_env_and_paths`:
+        // with `use_tpu` it holds `tpu` for its scope, and `false` must not clobber a caller's
+        // (`agent_step_in_process`) scoped `tpu` guard.
+        for use_tpu in [true, false] {
+            let (.., guard) =
+                resolve_agent_step_env_and_paths(&file, Some(&tmp_dir), false, use_tpu);
+            assert_eq!(guard.is_some(), use_tpu);
+            let want = if use_tpu { "tpu" } else { "auto" };
+            assert_eq!(effective_fastcheck_backend(), want);
+        }
+        {
+            let _outer = ScopedFastcheckBackendGuard::set(Some("tpu".into()));
+            for use_tpu in [true, false] {
+                let (.., _g) =
+                    resolve_agent_step_env_and_paths(&file, Some(&tmp_dir), false, use_tpu);
+                assert_eq!(effective_fastcheck_backend(), "tpu", "use_tpu={use_tpu}");
+            }
+            let _ = try_stateless_agent_step_cex(&file, Some("t"), Some(&tmp_dir), false, false);
+            assert_eq!(probe().as_deref(), Some("tpu"), "use_tpu=false keeps caller tpu");
+            assert_eq!(effective_fastcheck_backend(), "tpu");
+        }
+        let _ = try_stateless_agent_step_cex(&file, Some("t"), Some(&tmp_dir), false, true);
+        assert_eq!(probe().as_deref(), Some("tpu"), "use_tpu=true routes tpu");
+        assert_eq!(effective_fastcheck_backend(), "auto");
+        if let Some(v) = prev {
+            std::env::set_var("TURBO_LEAN_FASTCHECK_BACKEND", v);
+        }
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -8071,6 +8176,7 @@ allow_decl_names = [\"ShadowAst\"]
             &src_file,
             Some("CustomWord.custom_and_left"),
             Some(&tmp_dir),
+            false,
             false,
         )
         .unwrap();

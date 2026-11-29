@@ -690,7 +690,7 @@ def crcStep2 (crc : UInt32) (b : UInt8) : UInt32 :=
         self.assertEqual(len(names), len(set(names)))
         self.assertGreaterEqual(len(names), 180)
         other_executed = (
-            6 * 3 * 3
+            2 * 3 * 3
             + 7 * 3
             + 2
             + 4
