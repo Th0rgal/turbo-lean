@@ -164,11 +164,33 @@ pub(super) fn format_mismatch_diagnostics_summary(diags: &[serde_json::Value]) -
 /// pair, and the fix to suggest. Order is the emission order.
 type HintRule = (&'static str, fn(&str, &str) -> bool, &'static str);
 
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '\''
+}
+
 fn has_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(i, _)| {
-        let ident = |c: char| c.is_alphanumeric() || c == '_' || c == '.' || c == '\'';
-        !text[..i].chars().next_back().is_some_and(ident)
-            && !text[i + word.len()..].chars().next().is_some_and(ident)
+        let before = &text[..i];
+        let after = &text[i + word.len()..];
+        let prev = before.chars().next_back();
+        let next = after.chars().next();
+        // Treat `'word'` as single-quoted (as in Lean error messages) rather than primed idents,
+        // avoid matching qualified names (`Foo.begin`) or namespace prefixes (`Proof.mk`),
+        // and still match Rocq's trailing-dot `Qed.` / `Proof.` cleanly.
+        let prev_is_opening_quote = prev == Some('\'')
+            && !before[..before.len() - 1]
+                .chars()
+                .next_back()
+                .is_some_and(is_ident_char);
+        let prev_is_word = prev.is_some_and(|c| (is_ident_char(c) && !prev_is_opening_quote) || c == '.');
+        let next_is_closing_quote = next == Some('\'') && prev_is_opening_quote;
+        let next_is_word = next.is_some_and(|c| is_ident_char(c) && !next_is_closing_quote)
+            || (next == Some('.')
+                && after[1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_'));
+        !prev_is_word && !next_is_word
     })
 }
 
@@ -186,8 +208,13 @@ const LEAN4_HINT_RULES: &[HintRule] = &[
     ),
     (
         "rocq_qed",
-        |e, s| has_word(s, "Qed") || has_word(e, "Qed"),
-        "`Qed`/`Proof.` are Rocq syntax: Lean 4 proofs end with the last tactic of the `by` block.",
+        |e, s| {
+            has_word(s, "Qed")
+                || has_word(e, "Qed")
+                || has_word(s, "Proof.")
+                || has_word(e, "Proof.")
+        },
+        "`Qed.`/`Proof.` are Rocq syntax: Lean 4 proofs end with the last tactic of the `by` block.",
     ),
     (
         "lean3_intros",
@@ -224,7 +251,10 @@ const LEAN4_HINT_RULES: &[HintRule] = &[
     (
         "decide_vs_norm_num",
         |e, s| {
-            (e.contains("failed to reduce to true") || e.contains("failed to reduce to false")
+            (e.contains("did not reduce to 'true'")
+                || e.contains("reduced to 'false'")
+                || e.contains("failed to reduce to true")
+                || e.contains("failed to reduce to false")
                 || e.contains("maximum recursion depth"))
                 && (has_word(s, "decide") || e.contains("decide"))
         },
@@ -261,7 +291,12 @@ pub fn truncate_at_char_boundary(s: &str, max_bytes: usize) -> &str {
 }
 
 fn is_diag_header(line: &str) -> bool {
-    line.contains(": error") || line.contains(": warning") || line.starts_with("error:")
+    line.contains(": error:")
+        || line.contains(": error(")
+        || line.contains(": warning:")
+        || line.contains(": warning(")
+        || line.starts_with("error:")
+        || line.starts_with("warning:")
 }
 
 /// The tactic state (`⊢` goals with their hypotheses, all cases) reported in a Lean error, if
@@ -278,7 +313,11 @@ pub fn extract_goal_state(err: &str) -> Option<String> {
         .map_or(0, |i| i + 1);
     let end = lines[turnstile..]
         .iter()
-        .position(|l| is_diag_header(l) || l.contains("[turbo-lean "))
+        .position(|l| {
+            is_diag_header(l)
+                || l.contains("[turbo-lean ")
+                || l.contains("[TOKEN-SAVER FIX HINT]")
+        })
         .map_or(lines.len(), |i| turnstile + i);
     let goal = lines[start..end].join("\n");
     let goal = goal.trim_matches('\n');
