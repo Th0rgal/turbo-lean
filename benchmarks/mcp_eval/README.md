@@ -42,6 +42,16 @@ python3 scripts/bench_mcp_eval.py --auto-close-runner --portfolio default --fail
 
 Spawns a persistent `turbo-lean mcp` stdio session (direct, `TURBO_LEAN_NO_DAEMON=1`) and evaluates `turbo_auto_close` against temporary `sorry`-stubbed copies of all 60 pinned obligations without modifying any tracked file under `lean/LeanNative/**`, reporting `pass@1`, `p50_wall_ms`, `p95_wall_ms`, `auto_close_summary.winners_by_tactic`, and `unsound_accepts` (strictly gating `0 sorryAx`, `0 native_decide`, `0 ofReduceNat`, `0 trustCompiler`, and `0 custom_axioms`).
 
+## Live `turbo_try_candidates` evaluation (`H2-MCP-5` paired baseline)
+
+```sh
+python3 scripts/bench_mcp_eval.py --try-candidates-runner --warmup 2 --fail-on-unsound --out /tmp/h2_mcp_5_tc.json
+```
+
+Races `--candidates-json` (a list, or `{obligation_id: list}`; default: the 13 `default` auto-close closers) through `turbo_try_candidates`. A pass requires `applied == true`: only `apply_winner` re-verifies the unstubbed splice (strict progress, preserved `stmt_hash`, transitive `collectAxioms` with 0 disallowed axioms), so scratch copies live under `lean/.lake/` to satisfy path confinement and an un-applied `ok` never counts.
+
+Both live runners record `meta.provenance` (`source_sha`, dirty-path count, `turbo_lean_bin_sha256`) and `meta.cache_state`. `--warmup N` makes `N` unrecorded calls first (`warm`; their wall times are kept in `meta.warmup_calls_ms`); `--warmup 0` records the cold first call (`cold_first_call`). Token metrics remain the deterministic 4-byte estimator over prompt, completion and tool-response text; they are not LLM usage and cannot support a token claim on their own.
+
 ## Comparison
 
 ```sh

@@ -1,0 +1,403 @@
+{
+  "schema_version": 1,
+  "kind": "h2_mcp_5_paired_baseline",
+  "note": "H2-MCP-5 step 1: pinned paired baseline for turbo_auto_close and turbo_try_candidates on post-#537 main, before any session-worker prototype. Token fields are the harness 4-byte estimator over prompt/completion/tool-response text, NOT LLM usage; no token lift may be claimed from them. The shipping gate for a session prototype is therefore measured pass@1 lift (paired, all 60 obligations) beyond these bands with 0 unsound accepts, or real agent usage from a recorded source.",
+  "source": {
+    "turbo_lean_commit": "109d6ac5534037a34b122be8c4e4547b0a7fdeca",
+    "dirty_tracked_paths_during_runs": "r1/r2: 0; w*/tc*: 1 (scripts/bench_mcp_eval.py runner only, not in the binary)",
+    "turbo_lean_binary_sha256": "9d2c7ab9c0c7c0486114a49c8cdd0bd8d829f051cef115094a8ea1ff8a4b1cde",
+    "turbo_lean_binary_reproduced": "cargo clean -p turbo-lean --release && cargo build --release --bin turbo-lean rebuilt a byte-identical binary (same sha256) after all runs",
+    "turbo_zygote_sha256": "98161f28b5b20d08710f7056cb2a58e7148f6c6b22723a517987b4c8571432f5",
+    "lean_native_spec_c_sha256": "3df1c87be7ca81fe7842f9f86230ddaaacd4bae1952cd1566a8419e7689c25c1",
+    "corpus_digest": "68905cb92bf9736a026ae5861bc7578b95728ba88e1a6d878993aa1748dd3a4f",
+    "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "hostname": "uruk",
+    "nproc": 8,
+    "mem_gib": 62,
+    "build_recipe": [
+      "cd lean && SANDBOXED_ALLOW_RAW_LAKE=1 lake build LeanNative.Spec turbo-zygote <corpus modules>",
+      "cargo build --release --bin turbo-lean  # build.rs needs lean/.lake/build/ir/LeanNative/Spec.c"
+    ],
+    "run_recipe": "python3 scripts/bench_mcp_eval.py {--auto-close-runner --portfolio default | --try-candidates-runner} --timeout-ms 30000 --fail-on-unsound [--warmup 2]"
+  },
+  "cold_warm": "r1, r2 and tc_cold1 record the cold first MCP call (~2.4 s, obligation 001); w* runs make 2 unrecorded warm-up calls (warmup_calls_ms) and are the gating baseline. Cold vs warm differs only in obligation 001 wall time; p50/p95 bands overlap.",
+  "bands": {
+    "turbo_auto_close:default:warm": {
+      "runs": 3,
+      "pass_at_1": [
+        0.183333
+      ],
+      "unsound_accepts_total": 0,
+      "p50_wall_ms_median": 871.4,
+      "p50_wall_ms_range": [
+        862.0,
+        897.5
+      ],
+      "p95_wall_ms_median": 7660.5,
+      "p95_wall_ms_range": [
+        7577.4,
+        7696.2
+      ],
+      "within_run_mad_wall_ms_median": 306.7,
+      "within_run_iqr_wall_ms_median": 883.4,
+      "solved_id_sets_identical": true
+    },
+    "turbo_try_candidates:default:warm": {
+      "runs": 3,
+      "pass_at_1": [
+        0.183333
+      ],
+      "unsound_accepts_total": 0,
+      "p50_wall_ms_median": 880.7,
+      "p50_wall_ms_range": [
+        878.2,
+        896.9
+      ],
+      "p95_wall_ms_median": 7735.0,
+      "p95_wall_ms_range": [
+        7642.8,
+        7783.9
+      ],
+      "within_run_mad_wall_ms_median": 299.1,
+      "within_run_iqr_wall_ms_median": 849.6,
+      "solved_id_sets_identical": true
+    },
+    "all_9_runs": {
+      "runs": 9,
+      "pass_at_1": [
+        0.183333
+      ],
+      "unsound_accepts_total": 0,
+      "p50_wall_ms_median": 896.9,
+      "p50_wall_ms_range": [
+        862.0,
+        991.6
+      ],
+      "p95_wall_ms_median": 7735.0,
+      "p95_wall_ms_range": [
+        7577.4,
+        8373.9
+      ],
+      "within_run_mad_wall_ms_median": 312.8,
+      "within_run_iqr_wall_ms_median": 883.4,
+      "solved_id_sets_identical": true
+    }
+  },
+  "paired_compare_json": {
+    "ac_w1_vs_ac_w2": "pass, 0 regressed / 0 improved / 6 unchanged",
+    "ac_w1_vs_ac_w3": "pass, 6 unchanged",
+    "tc_w1_vs_tc_w2": "pass, 6 unchanged",
+    "tc_w1_vs_tc_w3": "pass, 6 unchanged",
+    "tc_cold1_vs_tc_w1": "pass, 6 unchanged",
+    "ac_vs_tc": "refused by harness (meta.runner differs) by design"
+  },
+  "findings": [
+    "Both tools solve the identical 11/60 set in all 9 runs (001,007,008,018,030,031,036,054,056,057,058); 0 unsound accepts in 540 attempts.",
+    "Racing the same 13 closers through try_candidates (with apply_winner re-verification) is indistinguishable from auto_close: same pass set, p50/p95 inside each other's run-to-run range.",
+    "Winner ties (grind vs omega, grind vs simp_all) flip between runs on 1 obligation: the race reports the first finisher, so winners_by_tactic is not a gated metric.",
+    "All 49 failures are all-candidates-failed (not timeouts, not errors): a session worker can only win by enabling multi-step proofs the one-shot closers cannot reach, not by latency."
+  ],
+  "runs": {
+    "base_ac_r1": {
+      "created_utc": "2026-11-29T20:02:44Z",
+      "runner": "turbo_auto_close:default",
+      "cache_state": "cold_first_call",
+      "warmup_calls_ms": [],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 991.598,
+      "p95_wall_ms": 8373.861,
+      "mad_wall_ms": 390.494,
+      "iqr_wall_ms": 1061.267,
+      "median_total_tokens": 1448.0,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 6,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_ac_r2": {
+      "created_utc": "2026-11-29T20:16:02Z",
+      "runner": "turbo_auto_close:default",
+      "cache_state": "cold_first_call",
+      "warmup_calls_ms": [],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 923.061,
+      "p95_wall_ms": 7875.429,
+      "mad_wall_ms": 351.216,
+      "iqr_wall_ms": 1048.139,
+      "median_total_tokens": 1448.0,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 6,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_ac_w1": {
+      "created_utc": "2026-11-29T20:37:28Z",
+      "runner": "turbo_auto_close:default",
+      "cache_state": "warm",
+      "warmup_calls_ms": [
+        2415.861,
+        451.615
+      ],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 897.458,
+      "p95_wall_ms": 7660.508,
+      "mad_wall_ms": 344.147,
+      "iqr_wall_ms": 896.665,
+      "median_total_tokens": 1448.0,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 5,
+        "by omega": 1,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_ac_w2": {
+      "created_utc": "2026-11-29T20:41:21Z",
+      "runner": "turbo_auto_close:default",
+      "cache_state": "warm",
+      "warmup_calls_ms": [
+        2404.567,
+        449.174
+      ],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 862.045,
+      "p95_wall_ms": 7696.202,
+      "mad_wall_ms": 275.707,
+      "iqr_wall_ms": 883.369,
+      "median_total_tokens": 1447.5,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 6,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_ac_w3": {
+      "created_utc": "2026-11-29T20:45:13Z",
+      "runner": "turbo_auto_close:default",
+      "cache_state": "warm",
+      "warmup_calls_ms": [
+        2418.767,
+        458.724
+      ],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 871.405,
+      "p95_wall_ms": 7577.444,
+      "mad_wall_ms": 306.732,
+      "iqr_wall_ms": 846.479,
+      "median_total_tokens": 1448.0,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 5,
+        "by omega": 1,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_tc_cold1": {
+      "created_utc": "2026-11-29T20:35:32Z",
+      "runner": "turbo_try_candidates:default",
+      "cache_state": "cold_first_call",
+      "warmup_calls_ms": [],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 919.727,
+      "p95_wall_ms": 7778.956,
+      "mad_wall_ms": 330.931,
+      "iqr_wall_ms": 979.313,
+      "median_total_tokens": 1265.5,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 6,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_tc_w1": {
+      "created_utc": "2026-11-29T20:39:25Z",
+      "runner": "turbo_try_candidates:default",
+      "cache_state": "warm",
+      "warmup_calls_ms": [
+        2371.701,
+        450.452
+      ],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 896.909,
+      "p95_wall_ms": 7783.863,
+      "mad_wall_ms": 312.82,
+      "iqr_wall_ms": 854.265,
+      "median_total_tokens": 1265.5,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 6,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    },
+    "base_tc_w2": {
+      "created_utc": "2026-11-29T20:43:17Z",
+      "runner": "turbo_try_candidates:default",
+      "cache_state": "warm",
+      "warmup_calls_ms": [
+        2411.803,
+        447.004
+      ],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 878.2,
+      "p95_wall_ms": 7735.014,
+      "mad_wall_ms": 299.15,
+      "iqr_wall_ms": 849.608,
+      "median_total_tokens": 1265.5,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 5,
+        "by rfl": 4,
+        "by simp": 1,
+        "by simp_all": 1
+      }
+    },
+    "base_tc_w3": {
+      "created_utc": "2026-11-29T20:47:08Z",
+      "runner": "turbo_try_candidates:default",
+      "cache_state": "warm",
+      "warmup_calls_ms": [
+        2412.016,
+        446.406
+      ],
+      "pass_at_1": 0.183333,
+      "unsound_accepts": 0,
+      "p50_wall_ms": 880.739,
+      "p95_wall_ms": 7642.831,
+      "mad_wall_ms": 298.515,
+      "iqr_wall_ms": 846.336,
+      "median_total_tokens": 1265.5,
+      "solved_ids": [
+        "mcp-eval-001",
+        "mcp-eval-007",
+        "mcp-eval-008",
+        "mcp-eval-018",
+        "mcp-eval-030",
+        "mcp-eval-031",
+        "mcp-eval-036",
+        "mcp-eval-054",
+        "mcp-eval-056",
+        "mcp-eval-057",
+        "mcp-eval-058"
+      ],
+      "winners_by_tactic": {
+        "by grind": 6,
+        "by rfl": 4,
+        "by simp": 1
+      }
+    }
+  }
+}

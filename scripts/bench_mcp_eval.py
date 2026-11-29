@@ -1049,6 +1049,58 @@ def _parse_auto_close_response(ob: dict, payload: dict, raw_text: str, wall_ms: 
     }
 
 
+# H2-MCP-5 paired baseline: the `default` auto_close portfolio, raced verbatim via turbo_try_candidates.
+DEFAULT_TRY_CANDIDATES = (
+    "by rfl", "by simp", "by omega", "by grind", "by decide", "by simp_all", "by constructor",
+    "by trivial", "by ac_rfl", "by bv_omega", "by simp; omega", "by simp_all; omega", "by simp_all; grind",
+)
+
+
+def _load_try_candidates(path: str | None) -> dict | list:
+    """``--candidates-json``: a 1..16 string list for every obligation, or ``{id: list}``."""
+    if path is None:
+        return list(DEFAULT_TRY_CANDIDATES)
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    lists = data.values() if isinstance(data, dict) else [data]
+    for lst in lists:
+        if not (isinstance(lst, list) and 1 <= len(lst) <= 16 and all(isinstance(c, str) and c.strip() for c in lst)):
+            raise CorpusError("--candidates-json must hold 1..16 non-empty candidate strings per obligation")
+    return data
+
+
+def _parse_try_candidates_response(ob: dict, payload: dict, raw_text: str, wall_ms: float) -> dict:
+    """A try_candidates pass counts only when the winner was *applied*: with ``apply_winner`` the
+    server re-verifies the unstubbed splice (strict progress, preserved ``stmt_hash``, transitive
+    ``collectAxioms`` with 0 disallowed axioms) before writing, so an un-applied ``ok`` is not trusted."""
+    ok_flag = payload.get("ok") is True and payload.get("applied") is True
+    winner = payload.get("winning_candidate") if isinstance(payload.get("winning_candidate"), str) else ""
+    return {
+        "passed": ok_flag,
+        "sorry_ax": 0,
+        "native_decide": 0,
+        "prompt_text": obligation_task(ob),
+        "completion_text": winner,
+        "tool_response_text": raw_text,
+        "tool_calls": 1,
+        "wall_ms": wall_ms,
+        "error": None if ok_flag else (payload.get("error") or payload.get("kind") or "not_closed"),
+    }
+
+
+def _run_provenance(bin_path: str, root: Path) -> dict:
+    """Binary hash + source pin recorded in every live result so numbers are reproducible."""
+    def git(*a: str) -> str:
+        r = subprocess.run(["git", *a], cwd=root, capture_output=True, text=True)
+        return r.stdout.strip()
+    digest = hashlib.sha256(Path(bin_path).read_bytes()).hexdigest()
+    return {
+        "source_sha": git("rev-parse", "HEAD"),
+        "source_dirty_paths": len([l for l in git("status", "--porcelain").splitlines() if l.strip()]),
+        "turbo_lean_bin_sha256": digest,
+        "nproc": os.cpu_count(),
+    }
+
+
 def _resolve_turbo_lean_bin(explicit: str | None) -> str:
     if explicit:
         return explicit
@@ -1682,62 +1734,88 @@ def cmd_run(args) -> int:
         if missing:
             print(f"unknown obligation ids: {sorted(missing)}", file=sys.stderr)
             return 2
-    if args.auto_close_runner:
+    if args.auto_close_runner or args.try_candidates_runner:
         if args.max_candidates is not None and not (1 <= args.max_candidates <= 16):
             print("--max-candidates must be in 1..16", file=sys.stderr)
             return 2
         if args.timeout_ms is not None and args.timeout_ms < 1:
             print("--timeout-ms must be >= 1", file=sys.stderr)
             return 2
+        if args.warmup < 0:
+            print("--warmup must be >= 0", file=sys.stderr)
+            return 2
+        tc_mode = bool(args.try_candidates_runner)
+        tc_cands = _load_try_candidates(args.candidates_json) if tc_mode else None
         bin_path = _resolve_turbo_lean_bin(args.turbo_lean_bin)
         root = repo_root()
         lean_dir = root / "lean"
         winners_by_tactic: dict[str, int] = {}
         fork_concurrencies: list[int] = []
-        with tempfile.TemporaryDirectory(prefix="mcp_eval_auto_close_") as tmp_root:
+        warmup_ms: list[float] = []
+        # try_candidates only re-verifies on apply_winner, which is path-confined to project_dir.
+        scratch_parent = (lean_dir / ".lake") if tc_mode else None
+        if scratch_parent is not None:
+            scratch_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="mcp_eval_scratch_", dir=scratch_parent) as tmp_root:
             scratch_dir = Path(tmp_root)
             client = _McpStdioClient(bin_path, lean_dir)
             try:
-                def auto_close_attempt(ob: dict, _sample_idx: int, _seed: int) -> dict:
+                def attempt(ob: dict, _sample_idx: int, _seed: int) -> dict:
                     tmp_file, full_decl, proj_dir = _materialize_obligation_for_auto_close(
                         ob, scratch_dir, root
                     )
-                    tool_args: dict = {
-                        "file": str(tmp_file),
-                        "decl": full_decl,
-                        "portfolio": args.portfolio,
-                        "apply_winner": False,
-                        "project_dir": str(proj_dir),
-                    }
+                    tool_args: dict = {"file": str(tmp_file), "decl": full_decl, "project_dir": str(proj_dir)}
+                    if tc_mode:
+                        cands = tc_cands.get(ob["id"]) if isinstance(tc_cands, dict) else tc_cands
+                        if cands is None:
+                            raise CorpusError(f"{ob['id']}: no candidates in --candidates-json")
+                        if args.max_candidates is not None:
+                            cands = cands[: args.max_candidates]
+                        tool_args.update(candidates=list(cands), apply_winner=True)
+                    else:
+                        tool_args.update(portfolio=args.portfolio, apply_winner=False)
+                        if args.max_candidates is not None:
+                            tool_args["max_candidates"] = args.max_candidates
                     if args.timeout_ms is not None:
                         tool_args["timeout_ms"] = args.timeout_ms
-                    if args.max_candidates is not None:
-                        tool_args["max_candidates"] = args.max_candidates
+                    tool = "turbo_try_candidates" if tc_mode else "turbo_auto_close"
                     t0 = time.perf_counter()
-                    payload, raw_text = client.call_tool("turbo_auto_close", tool_args)
+                    payload, raw_text = client.call_tool(tool, tool_args)
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     fc = payload.get("fork_concurrency")
                     if _is_strict_int(fc) and fc > 0:
                         fork_concurrencies.append(fc)
-                    row = _parse_auto_close_response(ob, payload, raw_text, elapsed_ms)
+                    parse = _parse_try_candidates_response if tc_mode else _parse_auto_close_response
+                    row = parse(ob, payload, raw_text, elapsed_ms)
                     if row["passed"] and row["sorry_ax"] == 0 and row["native_decide"] == 0:
                         tactic = row["completion_text"] or "unknown"
                         winners_by_tactic[tactic] = winners_by_tactic.get(tactic, 0) + 1
                     return row
 
-                per = [run_obligation(ob, args.samples, args.seed, auto_close_attempt) for ob in obs]
+                # Explicit cold/warm split: unrecorded warm-up calls absorb MCP/Zygote cold start.
+                for i in range(args.warmup):
+                    t0 = time.perf_counter()
+                    attempt(obs[i % len(obs)], 0, args.seed)
+                    warmup_ms.append(round((time.perf_counter() - t0) * 1000.0, 3))
+                winners_by_tactic.clear()
+                fork_concurrencies.clear()
+                per = [run_obligation(ob, args.samples, args.seed, attempt) for ob in obs]
             finally:
                 client.close()
         solved = sum(1 for r in per if r["correct"] > 0)
         meta = {
-            "runner": f"turbo_auto_close:{args.portfolio}",
+            "runner": "turbo_try_candidates:default" if tc_mode else f"turbo_auto_close:{args.portfolio}",
             "seed": args.seed,
             "samples": args.samples,
             "dry_run": False,
-            "portfolio": args.portfolio,
+            "portfolio": None if tc_mode else args.portfolio,
+            "candidates_json": args.candidates_json if tc_mode else None,
             "timeout_ms": args.timeout_ms,
             "max_candidates": args.max_candidates,
             "turbo_lean_bin": bin_path,
+            "provenance": _run_provenance(bin_path, root),
+            "cache_state": "warm" if args.warmup else "cold_first_call",
+            "warmup_calls_ms": warmup_ms,
             "auto_close_summary": {
                 "solved": solved,
                 "total": len(per),
@@ -2128,6 +2206,13 @@ def run_self_test() -> int:
         18.5,
     ), 18.5)
     _assert(ac_ok["passed"] is True and ac_ok["sound"] is True, "sound auto-close pass accepted", failures)
+    tc_unapplied = _parse_try_candidates_response(ob, {"ok": True, "applied": False}, "{}", 1.0)
+    _assert(tc_unapplied["passed"] is False, "try_candidates ok without re-verified apply is not a pass", failures)
+    tc_applied = _parse_try_candidates_response(ob, {"ok": True, "applied": True, "winning_candidate": "by simp"}, "{}", 1.0)
+    _assert(tc_applied["passed"] is True and tc_applied["completion_text"] == "by simp",
+            "try_candidates applied winner is a pass", failures)
+    _assert(len(DEFAULT_TRY_CANDIDATES) == 13 and len(set(DEFAULT_TRY_CANDIDATES)) == 13,
+            "try_candidates default mirrors the 13-closer auto_close default portfolio", failures)
     ac_escape = normalize_sample(ob, _parse_auto_close_response(
         ob,
         {"ok": True, "closed": True, "winning_closer": "by native_decide", "sorry_ax": 0,
@@ -2217,7 +2302,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mock-runner", action="store_true", help="deterministic offline runner (no API key)")
     p.add_argument("--auto-close-runner", action="store_true",
                    help="H2-MCP-4 live runner: evaluate turbo_auto_close MCP tool over the pinned obligations")
-    p.add_argument("--turbo-lean-bin", help="path to turbo-lean binary for --auto-close-runner")
+    p.add_argument("--try-candidates-runner", action="store_true",
+                   help="H2-MCP-5 live runner: race --candidates-json (default: the auto_close default "
+                        "portfolio) via turbo_try_candidates; a pass needs the apply_winner re-verification")
+    p.add_argument("--candidates-json",
+                   help="JSON list of 1..16 candidates, or {obligation_id: list}, for --try-candidates-runner")
+    p.add_argument("--warmup", type=int, default=0,
+                   help="unrecorded warm-up tool calls before measuring (0 = cold first call is recorded)")
+    p.add_argument("--turbo-lean-bin", help="path to turbo-lean binary for the live runners")
     p.add_argument("--portfolio", choices=AUTO_CLOSE_PORTFOLIOS, default="default",
                    help="closer portfolio profile for --auto-close-runner (default: default)")
     p.add_argument("--timeout-ms", type=int, default=30000,
@@ -2242,12 +2334,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     offline_checks = bool(args.validate_only or args.self_test)
     mock_mode = bool(args.dry_run or args.mock_runner)
-    modes = sum(bool(x) for x in (offline_checks, args.compare_json, mock_mode, args.auto_close_runner))
+    modes = sum(bool(x) for x in (offline_checks, args.compare_json, mock_mode, args.auto_close_runner,
+                                  args.try_candidates_runner))
     if modes == 0:
-        print("choose --validate-only, --self-test, --dry-run/--mock-runner, --auto-close-runner, or --compare-json", file=sys.stderr)
+        print("choose --validate-only, --self-test, --dry-run/--mock-runner, --auto-close-runner, --try-candidates-runner, or --compare-json", file=sys.stderr)
         return 2
     if modes != 1:
-        print("choose exactly one mode: --validate-only/--self-test, --dry-run/--mock-runner, --auto-close-runner, or --compare-json", file=sys.stderr)
+        print("choose exactly one mode: --validate-only/--self-test, --dry-run/--mock-runner, --auto-close-runner, --try-candidates-runner, or --compare-json", file=sys.stderr)
         return 2
     if args.samples < 1 or args.samples > 50:
         print("--samples must be in 1..50", file=sys.stderr)
