@@ -9,6 +9,33 @@ use std::process::Command;
 
 use super::*;
 
+#[allow(clippy::type_complexity)]
+pub(super) static ZYGOTE_VERIFIED_SHARD_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String, String, String), ZygoteEvalReply>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn verified_shard_cache_len() -> usize {
+    ZYGOTE_VERIFIED_SHARD_CACHE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .map(|g| g.len())
+        .unwrap_or(0)
+}
+
+/// Marker prefix appended to non-eval error replies when push `near_miss_lemmas` were discovered.
+pub const NEAR_MISS_LEMMAS_MARKER: &str = "[turbo-lean near_miss_lemmas] ";
+
+/// Format `near_miss_lemmas` as a structured single-line marker for error propagation.
+pub fn format_near_miss_marker(lemmas: &[NearMissLemma]) -> Option<String> {
+    if lemmas.is_empty() {
+        return None;
+    }
+    serde_json::to_string(lemmas)
+        .ok()
+        .map(|json| format!("{NEAR_MISS_LEMMAS_MARKER}{json}"))
+}
+
 /// Check `shard_source` with its prefix `sorry` stubs admitted, but never the `sorryAx` of `stub_targets`.
 #[allow(clippy::too_many_arguments)]
 pub fn eval_with_zygote_pool_for_targets(
@@ -716,6 +743,20 @@ pub(super) fn eval_with_zygote_pool_inner_with_context_ext(
                 rep.simp_hotspots = sh;
             }
         }
+        if !eval_mode
+            && !diagnose_hotspots
+            && batch_fission_override.is_none()
+            && !rep.ok
+            && !rep.near_miss_lemmas.is_empty()
+            && !rep
+                .errors
+                .iter()
+                .any(|e| e.contains(NEAR_MISS_LEMMAS_MARKER))
+        {
+            if let Some(marker) = format_near_miss_marker(&rep.near_miss_lemmas) {
+                rep.errors.push(marker);
+            }
+        }
         Ok((rep, binding, identity))
     };
     let (rep, binding, identity) = attempt(timeout_ms, initial_context)?;
@@ -821,15 +862,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
         None => imports_csv.clone(),
     };
 
-    #[allow(clippy::type_complexity)]
-    static ZYGOTE_VERIFIED_SHARD_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<
-            std::collections::HashMap<(String, String, String, String), ZygoteEvalReply>,
-        >,
-    > = std::sync::OnceLock::new();
     let is_allow_sorry_mode = stub_mode == "allow_sorry" || stub_mode.starts_with("allow_sorry+");
-    let is_diagnose_mode =
-        stub_mode == "diagnose_hotspots" || stub_mode.starts_with("diagnose_hotspots:");
+    let is_diagnose_mode = stub_mode == "diagnose_hotspots"
+        || stub_mode.starts_with("diagnose_hotspots:")
+        || stub_mode == "diagnose_batch"
+        || stub_mode.starts_with("diagnose_batch:")
+        || batch_fission_override
+            .as_ref()
+            .is_some_and(|(_, _, rl)| rl.contains("\tdiagnose_batch"));
     let verified_cache_key = if !eval_mode
         && !is_allow_sorry_mode
         && !is_diagnose_mode
@@ -1589,6 +1629,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             let mut sorry_decls = Vec::new();
             let mut timeout_hotspots = Vec::new();
             let mut simp_hotspots = Vec::new();
+            let mut near_miss_lemmas: Vec<NearMissLemma> = Vec::new();
             for r in replies {
                 stdout.push_str(&r.stdout);
                 messages.extend(r.messages);
@@ -1604,6 +1645,13 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 }
                 timeout_hotspots.extend(r.timeout_hotspots);
                 simp_hotspots.extend(r.simp_hotspots);
+                for nm in r.near_miss_lemmas {
+                    if near_miss_lemmas.len() < 5
+                        && !near_miss_lemmas.iter().any(|x| x.name == nm.name)
+                    {
+                        near_miss_lemmas.push(nm);
+                    }
+                }
                 for c in r.used_constants {
                     if used_constants.len() < 32 && !used_constants.contains(&c) {
                         used_constants.push(c);
@@ -1637,6 +1685,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 sorry_decls,
                 timeout_hotspots,
                 simp_hotspots,
+                near_miss_lemmas,
                 scanner_version,
                 replay_version,
                 timed_out: false,
@@ -2267,6 +2316,134 @@ pub fn eval_subshards_batch_via_zygote(
     )
 }
 
+/// Encode a `diagnose_batch` multi-subshard IPC request for `turbo_diagnose_file`.
+/// Each entry in `sub_decl_sources` corresponds 1:1 with `target_decl_names`; every explicit
+/// `sorry` stub found in `prefix_source` or any subshard's stubbed prefix is passed in `stubs`
+/// so each subshard only audits its own target declaration.
+pub(super) fn encode_diagnose_batch_zygote_req(
+    prefix_source: &str,
+    target_decl_names: &[String],
+    sub_decl_sources: &[String],
+    lean_args: &[String],
+) -> Result<(String, String, String)> {
+    let (imports_csv, prefix_body) = split_shard_for_zygote(prefix_source);
+    let prefix_key = if prefix_body.trim().is_empty() {
+        String::new()
+    } else {
+        blake3::hash(prefix_body.as_bytes()).to_hex().to_string()
+    };
+    let hex_prefix = if prefix_body.trim().is_empty() {
+        String::new()
+    } else {
+        hex_encode_bytes(prefix_body.as_bytes())
+    };
+    let ns_prefix = crate::splitter::open_namespace_prefix(prefix_source);
+    let mut stubs: Vec<String> = Vec::new();
+    let mut push_stubs = |src: &str| {
+        let shards = crate::splitter::split_lean_source_fast_no_cone(src, &[]).shards;
+        for sh in shards {
+            if crate::splitter::strip_lean_comments(&sh.proof_text).trim() == "sorry" {
+                let rooted = sh.rooted_name();
+                if !stubs.contains(&rooted) {
+                    stubs.push(rooted);
+                }
+            }
+        }
+    };
+    push_stubs(prefix_source);
+    for s in sub_decl_sources {
+        let scoped = if ns_prefix.is_empty() {
+            std::borrow::Cow::Borrowed(s.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{}{}", ns_prefix, s))
+        };
+        push_stubs(&scoped);
+    }
+    let mode_with_stubs = format!(
+        "diagnose_batch:{}:{}",
+        hex_encode_bytes(target_decl_names.join("\n").as_bytes()),
+        hex_encode_bytes(stubs.join("\n").as_bytes()),
+    );
+    let hex_decls_csv = sub_decl_sources
+        .iter()
+        .map(|s| {
+            let mut decl = s.trim_end().to_string();
+            decl.push('\n');
+            hex_encode_bytes(decl.as_bytes())
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let hex_opts = encode_lean_args_hex(lean_args);
+    let req_line = if hex_opts.is_empty() {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            imports_csv, mode_with_stubs, prefix_key, hex_prefix, hex_decls_csv
+        )
+    } else {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            imports_csv, mode_with_stubs, prefix_key, hex_prefix, hex_decls_csv, hex_opts
+        )
+    };
+    Ok((imports_csv, prefix_key, req_line))
+}
+
+/// Diagnose multiple declarations (`sub_decl_sources` paired 1:1 with `target_decl_names`) in one
+/// parallel CoW-forked Zygote batch call (`diagnose_batch` mode).
+///
+/// **Strict soundness invariant**: ALWAYS returns `ok = false` and NEVER reads or writes
+/// `ZYGOTE_VERIFIED_SHARD_CACHE` or the attested CAS cache.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_subshards_batch_diagnose_via_zygote(
+    store: &TurboStore,
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    prefix_source: &str,
+    target_decl_names: &[String],
+    sub_decl_sources: &[String],
+    timeout_ms: Option<u64>,
+    lean_args: &[String],
+) -> Result<ZygoteEvalReply> {
+    crate::module_builder::validate_lean_args(lean_args)?;
+    if sub_decl_sources.is_empty() {
+        return Ok(ZygoteEvalReply {
+            ok: false,
+            kernel_gate_active: true,
+            import_ok: true,
+            env_cache_hit: true,
+            prefix_cache_hit: true,
+            ..Default::default()
+        });
+    }
+    let req_tuple = encode_diagnose_batch_zygote_req(
+        prefix_source,
+        target_decl_names,
+        sub_decl_sources,
+        lean_args,
+    )?;
+    let mut rep = eval_with_zygote_pool_inner(
+        store,
+        toolchain,
+        req_lean_path,
+        env_vars,
+        lean_bin,
+        "",
+        true,
+        false,
+        None,
+        timeout_ms,
+        Some(req_tuple),
+        lean_args,
+        &[],
+        false,
+    )?;
+    // Defense-in-depth soundness guard: diagnostic batches are never verified verdicts.
+    rep.ok = false;
+    Ok(rep)
+}
+
 /// Evaluate an ordered list of candidate declarations (`candidate_decl_sources`) against a shared
 /// `prefix_source` in a single IPC roundtrip (`race_candidates` mode).
 /// The Zygote worker checkpoints `prefix_source` once and tests each candidate in order, stopping
@@ -2281,6 +2458,32 @@ pub fn eval_candidates_race_via_zygote(
     lean_bin: &Path,
     prefix_source: &str,
     candidate_decl_sources: &[String],
+    lean_args: &[String],
+) -> Result<ZygoteEvalReply> {
+    eval_candidates_race_via_zygote_with_timeout(
+        store,
+        toolchain,
+        req_lean_path,
+        env_vars,
+        lean_bin,
+        prefix_source,
+        candidate_decl_sources,
+        None,
+        lean_args,
+    )
+}
+
+/// Like [`eval_candidates_race_via_zygote`], with an explicit optional `timeout_ms` budget.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_candidates_race_via_zygote_with_timeout(
+    store: &TurboStore,
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    prefix_source: &str,
+    candidate_decl_sources: &[String],
+    timeout_ms: Option<u64>,
     lean_args: &[String],
 ) -> Result<ZygoteEvalReply> {
     crate::splitter::reject_checking_weakening(prefix_source)?;
@@ -2314,7 +2517,7 @@ pub fn eval_candidates_race_via_zygote(
         false,
         false,
         None,
-        None,
+        timeout_ms,
         Some(req_tuple),
         lean_args,
         &[],

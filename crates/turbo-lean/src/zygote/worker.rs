@@ -76,6 +76,13 @@ pub(super) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
         c_opt: "-O0",
     },
     EmbeddedZygoteModule {
+        module: "TurboLean.ZygoteWorker.NearMiss",
+        rel_path: "TurboLean/ZygoteWorker/NearMiss.lean",
+        src: include_str!("../../../../lean/TurboLean/ZygoteWorker/NearMiss.lean"),
+        emit_olean: true,
+        c_opt: "-O0",
+    },
+    EmbeddedZygoteModule {
         module: "TurboLean.ZygoteWorker",
         rel_path: "TurboLean/ZygoteWorker.lean",
         src: ZYGOTE_WORKER_LEAN_SRC,
@@ -154,6 +161,49 @@ pub struct SimpHotspot {
     pub succeeded: u64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearMissLemma {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateFailureDigest {
+    pub candidate_idx: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub goal_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_miss_lemmas: Vec<NearMissLemma>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchDiagEntry {
+    pub idx: usize,
+    #[serde(default)]
+    pub decl: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub used_sorry: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub goal_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_miss_lemmas: Vec<NearMissLemma>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ZygoteEvalReply {
     pub ok: bool,
@@ -222,6 +272,12 @@ pub struct ZygoteEvalReply {
     pub timeout_hotspots: Vec<TimeoutHotspot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub simp_hotspots: Vec<SimpHotspot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_miss_lemmas: Vec<NearMissLemma>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_failures: Vec<CandidateFailureDigest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_diagnostics: Vec<BatchDiagEntry>,
 }
 
 /// Version of the host-side reply vetting (`StderrScan` + `mark_runtime_panic` + `decl_types`).
