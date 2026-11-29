@@ -681,6 +681,63 @@ def crcStep2 (crc : UInt32) (b : UInt8) : UInt32 :=
         self.assertEqual(result["mismatches"], [])
         self._assert_batch_sanitizer_receipts(result)
 
+    def test_c1x_scalar_corpus_to_250(self):
+        engines = fuzzer.probe_engines()
+        self.assertTrue(all(engines[k] for k in ("stock_lean_c", "lnir_eval", "c_abi_llvm")), engines)
+        corpus = (fuzzer.ROOT / "lean" / "LeanNative" / "Tests" / "C1xCorpus.lean").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"\b(?:sorry|sorryAx|admit|axiom|native_decide)\b", corpus))
+        names = re.findall(r"^def (c1x_\w+) \(x : UInt64\) : UInt64 :=", corpus, re.M)
+        self.assertEqual(len(names), len(set(names)))
+        self.assertGreaterEqual(len(names), 180)
+        other_executed = (
+            2 * 3 * 3
+            + 7 * 3
+            + 2
+            + 4
+            + 12 + 15
+            + 6
+            + 3
+            + 2
+        )
+        self.assertGreaterEqual(len(names) + other_executed, 250)
+        body = corpus.split("namespace LeanNative.Tests.C1xCorpus", 1)[1].rsplit("end LeanNative.Tests.C1xCorpus", 1)[0]
+        inputs = (0, 1, 2, 3, 4, 5, 6, 255, 256, 65535, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF)
+        blocks = [blk for blk in re.split(r"(?=^def )", body, flags=re.M) if blk.startswith("def ")]
+        def_blocks = {}
+        for blk in blocks:
+            name = re.match(r"def (c1x_\w+)", blk).group(1)
+            self.assertNotIn(name, def_blocks, name)
+            def_blocks[name] = blk
+        self.assertEqual(len(def_blocks), len(re.findall(r"^def ", body, re.M)))
+        executed = 0
+        last = None
+        for start in range(0, len(names), 4):
+            chunk = names[start:start + 4]
+            needed = set(chunk)
+            changed = True
+            while changed:
+                changed = False
+                for name in list(needed):
+                    for ref in re.findall(r"\bc1x_\w+", def_blocks[name]):
+                        if ref not in needed:
+                            needed.add(ref)
+                            changed = True
+            preamble = "".join(def_blocks[name] for name in def_blocks if name in needed)
+            programs = [
+                {"seed": i, "arg0": v, "preamble": preamble, "tree": {"k": "raw_lean", "expr": f"({name} x0)"}}
+                for i, (name, v) in enumerate((n, v) for n in chunk for v in inputs)
+            ]
+            try:
+                result = fuzzer.run_three_way_batch(programs, engines)
+            except subprocess.CalledProcessError as error:
+                self.fail(f"c1x chunk {start} failed: {error}; stdout={error.stdout}; stderr={error.stderr}")
+            self.assertEqual(result["executed_count"], len(programs), chunk[0])
+            self.assertEqual(result["mismatches"], [], chunk[0])
+            executed += result["executed_count"]
+            last = result
+        self.assertEqual(executed, len(names) * len(inputs))
+        self._assert_batch_sanitizer_receipts(last)
+
     def test_wasm32_usize_semantics_and_gpu_usize_rejection(self):
         engines = fuzzer.probe_engines()
         core_bin = engines["core_bin"]
