@@ -10,13 +10,18 @@ dec_eq,dec_lt,hash}` entries, string literals (static emit), and `String` fields
 **Representation.** A string value is `.objPtr id` of a heap object with the `lean.h` string tag
 (`LeanString = 249`), no object fields and one scalar payload slot. The §2.1 plan adds
 `ObjKind.string` and `Val.str` to `Value.lean`; this leaf keeps to its own files, so the
-payload is the non-owning byte tuple `encodeStr s = .tuple [.u64 b₀, …]` of the UTF-8 encoding
-of `s`. `decodeStr` reads it back and re-validates UTF-8 (`String.fromUTF8?`), so a corrupted
-payload is a `.typeError`, never a string. `decodeStr_encodeStr` makes the encoding exact. The
-payload owns nothing (`encodeStr_owns`), so `decRefValsFuel` frees a string without new code (K1).
+payload is the non-owning byte tuple of `m_data`. `utf8Layout s` is the `lean_string_object`
+layout: `m_size = utf8ByteSize + 1`, `m_length = s.length`, and `m_data` is the UTF-8 encoding
+with `0x00` at index `utf8ByteSize`. `decodeStr` reads a buffer back, requiring the NUL and
+re-validating UTF-8 (`String.fromUTF8?`), so a corrupted payload is a `.typeError`, never a
+string. The payload owns nothing (`encodeStr_owns`), so `decRefValsFuel` frees a string
+without new code (K1).
 
 **Entries** (`StrSym`). `sig` is the `lean.h` prototype (`lean.h:1456-1505`); `sem` is the
-`Init` definition on decoded payloads. `append`/`push` consume their first argument: at
+`Init` definition on decoded payloads, except `append` and `dec_eq`, which run on byte
+buffers: `StrLayout.append` drops the NUL of `s1` and copies `s2` with its NUL
+(`m_size' = m_size1 + m_size2 - 1`), and `StrLayout.eq` is `lean_string_eq` (pointer equality,
+else `m_size` equality and `memcmp`). `append`/`push` consume their first argument: at
 `rc = 1` the payload is updated in place and the same pointer is returned; at `rc > 1` the
 source is decremented once and a fresh `rc = 1` object is allocated (R3, mirroring the
 exclusivity test of `lean_string_append` without trusting it). `length`/`utf8_byte_size` return
@@ -37,26 +42,57 @@ namespace LeanNative.Runtime
 
 open LeanNative.IR LeanNative.Semantics
 
-/-! ## Payload -/
+/-! ## Payload: the `lean_string_object` layout -/
 
 /-- `lean.h` `LeanString`: the `m_tag` of a string object. -/
 def strTag : Nat := 249
 
-/-- Non-owning payload of a string object: its UTF-8 bytes. -/
-def encodeStr (s : String) : Val := .tuple (s.toByteArray.data.toList.map fun b => .u64 b.toUInt64)
+/-- The byte-level fields of a `lean_string_object` (`lean.h:281-287`): `m_size` counts the
+bytes of `m_data` *including* the trailing NUL, `m_length` counts Unicode scalars. -/
+structure StrLayout where
+  size : Nat
+  length : Nat
+  data : List UInt8
+  deriving DecidableEq, Repr
+
+/-- The layout of `s`: `m_size = utf8ByteSize + 1`, `m_length = s.length`, and `m_data` is the
+UTF-8 encoding followed by `0x00` at index `utf8ByteSize`. -/
+def utf8Layout (s : String) : StrLayout :=
+  ⟨s.utf8ByteSize + 1, s.length, s.toByteArray.data.toList ++ [0]⟩
+
+namespace StrLayout
+
+/-- `lean_string_append` on buffers: drop the NUL of `s1`, copy `s2` with its NUL, so
+`m_size' = m_size1 + m_size2 - 1` and `m_length' = m_length1 + m_length2`. -/
+def append (l₁ l₂ : StrLayout) : StrLayout :=
+  ⟨l₁.size + l₂.size - 1, l₁.length + l₂.length, l₁.data.dropLast ++ l₂.data⟩
+
+/-- `lean_string_eq` without the pointer shortcut: `m_size` first, then `lean_string_eq_cold`
+(`memcmp` of `m_size` bytes). -/
+def eq (l₁ l₂ : StrLayout) : Bool :=
+  l₁.size == l₂.size && l₁.data.take l₁.size == l₂.data.take l₁.size
+
+end StrLayout
+
+/-- A byte buffer as a non-owning payload slot. -/
+def bytesVal (bs : List UInt8) : Val := .tuple (bs.map fun b => .u64 b.toUInt64)
+
+/-- Non-owning payload of a string object: its `m_data` (UTF-8 bytes and the NUL). -/
+def encodeStr (s : String) : Val := bytesVal (utf8Layout s).data
 
 /-- One payload byte. -/
 def decodeByte : Val → Option UInt8
   | .u64 x => if x < 256 then some x.toUInt8 else none
   | _ => none
 
-/-- Read a payload back, re-validating UTF-8. -/
-def decodeStr : Val → Option String
-  | .tuple vs => vs.mapM decodeByte >>= fun bs => String.fromUTF8? ⟨bs.toArray⟩
-  | _ => none
+/-- A NUL-terminated buffer holding valid UTF-8 before its terminator. -/
+def ofBytes? (bs : List UInt8) : Option String :=
+  if bs.getLast? = some 0 then String.fromUTF8? ⟨bs.dropLast.toArray⟩ else none
 
-/-- `(m_size - 1, m_length)` of the runtime object: UTF-8 byte size and code point count. -/
-def utf8Layout (s : String) : Nat × Nat := (s.utf8ByteSize, s.length)
+/-- Read a payload back, re-validating the terminator and UTF-8. -/
+def decodeStr : Val → Option String
+  | .tuple vs => vs.mapM decodeByte >>= ofBytes?
+  | _ => none
 
 /-! ## Heap operations -/
 
@@ -74,9 +110,12 @@ namespace LeanNative.Semantics.HeapState
 
 open LeanNative.Runtime
 
+/-- Allocate a fresh `rc = 1` string object with buffer `bs`. -/
+def allocBytes (st : HeapState) (bs : List UInt8) : Nat × HeapState :=
+  st.allocHeapCtor strTag [] [bytesVal bs]
+
 /-- Allocate a fresh `rc = 1` string object. -/
-def allocStr (st : HeapState) (s : String) : Nat × HeapState :=
-  st.allocHeapCtor strTag [] [encodeStr s]
+def allocStr (st : HeapState) (s : String) : Nat × HeapState := st.allocBytes (utf8Layout s).data
 
 /-- The string held by live object `id`; `.typeError` if it is not a well-formed string object. -/
 def readStr (st : HeapState) (id : Nat) : Except UBError String :=
@@ -87,10 +126,12 @@ def readStr (st : HeapState) (id : Nat) : Except UBError String :=
       | some s => .ok s
       | none => .error (.typeError "expected a well-formed string object")
 
-/-- Overwrite the payload of string object `id` (used only at `rc = 1`, by `consumeStr`). -/
-def writeStr (st : HeapState) (id : Nat) (s : String) : HeapState :=
+/-- Overwrite the buffer of string object `id` (used only at `rc = 1`, by `consumeBytes`). -/
+def writeBytes (st : HeapState) (id : Nat) (bs : List UInt8) : HeapState :=
   { st with heapObjs := st.heapObjs.map fun o =>
-      if o.id == id then { o with scalarFields := [encodeStr s] } else o }
+      if o.id == id then { o with scalarFields := [bytesVal bs] } else o }
+
+def writeStr (st : HeapState) (id : Nat) (s : String) : HeapState := st.writeBytes id (utf8Layout s).data
 
 end LeanNative.Semantics.HeapState
 
@@ -107,14 +148,18 @@ def strArg (st : HeapState) : Val → Except UBError String
 def boxSmallNat (n : Nat) : Except UBError Val :=
   if n < 2 ^ 63 then .ok (.u64 n.toUInt64) else .error (.arithmeticOverflow "string size exceeds small nat")
 
-/-- Consume the owned string `a` (holding `s`) and return `u` (R3): in place at `rc = 1`,
-otherwise decrement `a` once and allocate a fresh object. -/
-def consumeStr (st : HeapState) (a : Nat) (u : String) : Except UBError (Val × HeapState) :=
+/-- Consume the owned string `a` and return buffer `bs` (R3): in place at `rc = 1`, otherwise
+decrement `a` once and allocate a fresh object. -/
+def consumeBytes (st : HeapState) (a : Nat) (bs : List UInt8) : Except UBError (Val × HeapState) :=
   let rc := st.getObjRefCount a
-  if rc = 1 then .ok (.objPtr a, st.writeStr a u)
+  if rc = 1 then .ok (.objPtr a, st.writeBytes a bs)
   else
-    let (id, st') := (st.setObjRc a (rc - 1)).allocStr u
+    let (id, st') := (st.setObjRc a (rc - 1)).allocBytes bs
     .ok (.objPtr id, st')
+
+/-- `consumeBytes` with the layout of `u`. -/
+def consumeStr (st : HeapState) (a : Nat) (u : String) : Except UBError (Val × HeapState) :=
+  consumeBytes st a (utf8Layout u).data
 
 /-! ## Entries -/
 
@@ -164,14 +209,18 @@ def withStr (st : HeapState) (v : Val) (k : String → Except UBError (Val × He
 /-- Reference semantics: the `Init` definition on decoded payloads. -/
 def sem (o : StrOracle) : StrSym → FnSem
   | .append, [.objPtr a, b], st =>
-    withStr st (.objPtr a) fun s => withStr st b fun t => consumeStr st a (s ++ t)
+    withStr st (.objPtr a) fun s => withStr st b fun t =>
+      consumeBytes st a ((utf8Layout s).append (utf8Layout t)).data
   | .push, [.objPtr a, .u64 c], st =>
     withStr st (.objPtr a) fun s =>
       if h : c.toNat.isValidChar then consumeStr st a (s.push (Char.ofNatAux c.toNat h))
       else .error (.typeError "lean_string_push: not a Unicode scalar value")
-  | .length, [a], st => withStr st a fun s => (boxSmallNat s.length).map (·, st)
-  | .utf8ByteSize, [a], st => withStr st a fun s => (boxSmallNat s.utf8ByteSize).map (·, st)
-  | .decEq, [a, b], st => withStr st a fun s => withStr st b fun t => .ok (.bool (decide (s = t)), st)
+  | .length, [a], st => withStr st a fun s => (boxSmallNat (utf8Layout s).length).map (·, st)
+  | .utf8ByteSize, [a], st =>
+    withStr st a fun s => (boxSmallNat ((utf8Layout s).size - 1)).map (·, st)
+  | .decEq, [.objPtr a, .objPtr b], st =>
+    withStr st (.objPtr a) fun s => withStr st (.objPtr b) fun t =>
+      .ok (.bool (a == b || (utf8Layout s).eq (utf8Layout t)), st)
   | .decLt, [a, b], st => withStr st a fun s => withStr st b fun t => .ok (.bool (decide (s < t)), st)
   | .hash, [a], st => withStr st a fun s => .ok (.u64 (o.hashStr s), st)
   | r, _, _ => .error (.typeError s!"{r.sym}: bad arguments")
@@ -234,13 +283,13 @@ private def hexDigit (n : Nat) : Char := "0123456789abcdef".toList.getD n '0'
 def cByteEscape (b : UInt8) : String :=
   String.ofList ['\\', 'x', hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)]
 
-/-- The persistent static string object of a literal, in the layout `lean -c` emits
-(`m_size` and `m_capacity` count the `'\0'` terminator). -/
+/-- The persistent static string object of a literal, in the layout `lean -c` emits: `m_size`
+and `m_capacity` are `utf8Layout`'s `m_size` (counting the NUL, which the C literal supplies). -/
 def emitStrLiteral (name : String) (s : String) : String :=
-  let (size, len) := utf8Layout s
-  let data := String.join (s.toByteArray.data.toList.map cByteEscape)
+  let l := utf8Layout s
+  let data := String.join (l.data.dropLast.map cByteEscape)
   s!"static const lean_string_object {name}_value = \{.m_header = \{.m_rc = 0, .m_cs_sz = 0, " ++
-    s!".m_other = 0, .m_tag = {strTag}}, .m_size = {size + 1}, .m_capacity = {size + 1}, " ++
-    s!".m_length = {len}, .m_data = \"{data}\"};"
+    s!".m_other = 0, .m_tag = {strTag}}, .m_size = {l.size}, .m_capacity = {l.size}, " ++
+    s!".m_length = {l.length}, .m_data = \"{data}\"};"
 
 end LeanNative.Runtime
