@@ -145,11 +145,12 @@ pub fn govern_machine_wide_zygote_rss(current_pid: u32, current_rss_mb: u64) {
     );
 }
 
-pub(crate) const REQUEST_POLICY_KEYS: [&str; 4] = [
+pub(crate) const REQUEST_POLICY_KEYS: [&str; 5] = [
     "TURBO_LEAN_ALLOWED_AXIOMS",
     "TURBO_LEAN_ALLOWED_CSIMP",
     "TURBO_LEAN_ALLOWED_UNSAFE",
     "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY",
+    "TURBO_LEAN_ALLOWED_FFI",
 ];
 
 pub(crate) const MCP_RUNTIME_POLICY_KEYS: [&str; 5] = [

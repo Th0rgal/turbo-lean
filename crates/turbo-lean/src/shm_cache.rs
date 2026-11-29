@@ -64,10 +64,110 @@ pub fn configured_cache_root_env() -> Option<PathBuf> {
 
 /// Persistent per-user cache root for the store.
 pub fn cache_root() -> PathBuf {
-    configured_cache_root_env().unwrap_or_else(|| {
-        PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
-            .join(".cache/turbo-lean")
-    })
+    persistent_cache_root().unwrap_or_else(|| PathBuf::from("/tmp/.cache/turbo-lean"))
+}
+
+/// [`cache_root`] without its shared, un-UID-scoped `/tmp/.cache/turbo-lean` last resort:
+/// `None` when `TURBO_LEAN_HOME`, `TURBO_LEAN_CACHE_DIR`, and `HOME` are all unset.
+pub fn persistent_cache_root() -> Option<PathBuf> {
+    persistent_cache_root_from(configured_cache_root_env(), std::env::var_os("HOME"))
+}
+
+fn persistent_cache_root_from(
+    configured: Option<PathBuf>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    configured.or_else(|| home.map(|h| PathBuf::from(h).join(".cache/turbo-lean")))
+}
+
+/// A directory another local user cannot rename or replace entries in: owned by root or
+/// `geteuid()`, and group/other-writable only when sticky (like the default `/tmp`).
+#[cfg(unix)]
+fn trusted_dir_meta(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let euid = unsafe { libc::geteuid() };
+    let writable_by_others = meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0;
+    meta.is_dir() && (meta.uid() == 0 || meta.uid() == euid) && !writable_by_others
+}
+
+/// Every ancestor of the already-resolved `canonical` path (inclusive, up to `/`) is a
+/// [`trusted_dir_meta`] directory.
+#[cfg(unix)]
+pub(crate) fn resolved_ancestors_trusted(canonical: &Path) -> bool {
+    canonical
+        .ancestors()
+        .all(|anc| fs::metadata(anc).is_ok_and(|m| trusted_dir_meta(&m)))
+}
+
+/// Create each missing component of `dir` one at a time as an `0o700` directory (unlike
+/// `DirBuilder::recursive(true).mode(0o700)`, which leaves missing parents at `0o777 & !umask`).
+#[cfg(unix)]
+fn create_private_dir_chain(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    let missing: Vec<&Path> = dir
+        .ancestors()
+        .take_while(|a| !a.as_os_str().is_empty() && fs::symlink_metadata(a).is_err())
+        .collect();
+    for d in missing.into_iter().rev() {
+        match fs::DirBuilder::new().mode(0o700).create(d) {
+            Ok(()) => {
+                let created = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                    .open(d)?;
+                created.set_permissions(fs::Permissions::from_mode(0o700))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Verify (creating missing components `0o700`) that `root` is an absolute, `..`-free,
+/// non-symlink [`trusted_dir_meta`] directory whose every lexical and resolved ancestor up to
+/// `/` is trusted too, so no other local user can swap anything beneath it.
+#[cfg(unix)]
+fn ensure_trusted_cache_root(root: &Path) -> Option<()> {
+    use std::os::unix::fs::MetadataExt;
+    // Drop trailing slashes / `.` components: `lstat("link/")` follows the symlink.
+    let root: PathBuf = root.components().collect();
+    let root = root.as_path();
+    if !root.is_absolute()
+        || root
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let euid = unsafe { libc::geteuid() };
+    for anc in root.ancestors() {
+        match fs::symlink_metadata(anc) {
+            // Intermediate symlinks are fine when nobody else could have planted them; their
+            // targets are checked through the resolved chain below.
+            Ok(m) if m.file_type().is_symlink() => {
+                if anc == root || (m.uid() != 0 && m.uid() != euid) {
+                    return None;
+                }
+            }
+            Ok(m) if !trusted_dir_meta(&m) => return None,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    let existing = root.ancestors().find(|a| fs::symlink_metadata(a).is_ok())?;
+    if !resolved_ancestors_trusted(&fs::canonicalize(existing).ok()?) {
+        return None;
+    }
+    create_private_dir_chain(root).ok()?;
+    // Re-check the resolved chain: a sticky ancestor (like /tmp) leaves a window while the
+    // missing components are created one by one.
+    if !resolved_ancestors_trusted(&fs::canonicalize(root).ok()?) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(root).ok()?;
+    (!meta.file_type().is_symlink() && trusted_dir_meta(&meta)).then_some(())
 }
 
 /// Package publication protocol (independent of HOME/TURBO_LEAN_HOME): every new reader
@@ -206,7 +306,10 @@ fn ensure_parent_dir_for_leaf_write(parent: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     if is_private_staging_parent(parent) {
-        return ensure_private_dir_all(parent);
+        ensure_private_dir_all(parent)?;
+        #[cfg(unix)]
+        private_parent_chain_io(parent)?;
+        return Ok(());
     }
     fs::create_dir_all(parent)?;
     if !fs::metadata(parent)?.is_dir() {
@@ -224,22 +327,9 @@ pub(crate) fn ensure_private_dir_all(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         if fs::symlink_metadata(dir).is_err() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            match builder.create(dir) {
-                Ok(()) => {
-                    let mut opts = fs::OpenOptions::new();
-                    opts.read(true)
-                        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-                    if let Ok(created_f) = opts.open(dir) {
-                        let _ = created_f.set_permissions(fs::Permissions::from_mode(0o700));
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
+            create_private_dir_chain(dir)?;
         }
         let sym = fs::symlink_metadata(dir)?;
         if sym.file_type().is_symlink() || !sym.file_type().is_dir() {
@@ -669,6 +759,24 @@ fn stage_unique_tmp_path_ext(target: &Path, ext: &str) -> std::io::Result<PathBu
 /// Atomically write `bytes` to `target` by staging into a process+sequence-unique temporary file
 /// in `target.parent()` and invoking `fs::rename` over `target`.
 pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    // Pin the parent directory inode before staging (`O_NOFOLLOW` for private staging parents),
+    // so the entry is only ever published into that exact `(st_dev, st_ino)`.
+    #[cfg(unix)]
+    let private = is_private_staging_parent(parent);
+    #[cfg(unix)]
+    let (pinned_dir, pinned_key) = match ensure_parent_dir_for_leaf_write(parent)
+        .and_then(|()| open_dir_pinned(parent, private))
+    {
+        Ok(pinned) => pinned,
+        Err(e) => {
+            debug_log_cache_err("atomic_write_shm(pin)", &e);
+            return Err(e);
+        }
+    };
     let (mut tmp_f, tmp_path) = match open_unique_exclusive_tmp(target, 0o600) {
         Ok(pair) => pair,
         Err(e) => {
@@ -676,23 +784,106 @@ pub fn atomic_write_shm(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
             return Err(e);
         }
     };
-    if let Err(e) = tmp_f.write_all(bytes) {
+    let fail = |stage: &str, e: std::io::Error| -> std::io::Result<()> {
+        // Unlink through the pinned fd (the path may now name a swapped directory).
+        #[cfg(unix)]
+        let removed = unlinkat_in(&pinned_dir, &tmp_path).is_ok();
+        #[cfg(not(unix))]
+        let removed = false;
+        if !removed {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        debug_log_cache_err(stage, &e);
+        Err(e)
+    };
+    if let Err(e) = tmp_f.write_all(bytes).and_then(|()| tmp_f.sync_all()) {
         drop(tmp_f);
-        let _ = fs::remove_file(&tmp_path);
-        debug_log_cache_err("atomic_write_shm(write)", &e);
-        return Err(e);
-    }
-    if let Err(e) = tmp_f.sync_all() {
-        drop(tmp_f);
-        let _ = fs::remove_file(&tmp_path);
-        debug_log_cache_err("atomic_write_shm(sync)", &e);
-        return Err(e);
+        return fail("atomic_write_shm(write)", e);
     }
     drop(tmp_f);
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_ATOMIC_RENAME_HOOK.with(|h| h.borrow().clone()) {
+        hook(target);
+    }
+    #[cfg(unix)]
+    {
+        // Right before publishing: a private parent swapped for a symlink or loosened is refused,
+        // and ANY parent whose path now names a different inode (directory swap) is refused.
+        let reverify = (|| {
+            if private {
+                private_parent_chain_io(parent)?;
+            }
+            if open_dir_pinned(parent, private)?.1 != pinned_key {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("parent directory inode changed: {}", parent.display()),
+                ));
+            }
+            Ok(())
+        })();
+        if let Err(e) = reverify {
+            return fail("atomic_write_shm(reverify)", e);
+        }
+        // Rename relative to the pinned fd, so no path swap after the re-check can redirect it.
+        if let Err(e) = renameat_in(&pinned_dir, &tmp_path, target) {
+            return fail("atomic_write_shm(rename)", e);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = parent;
+    #[cfg(not(unix))]
     if let Err(e) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        debug_log_cache_err("atomic_write_shm(rename)", &e);
-        return Err(e);
+        return fail("atomic_write_shm(rename)", e);
+    }
+    Ok(())
+}
+
+/// Open `dir` with `O_DIRECTORY` (plus `O_NOFOLLOW` when `nofollow`) and `fstat` its
+/// `(st_dev, st_ino)`.
+#[cfg(unix)]
+fn open_dir_pinned(dir: &Path, nofollow: bool) -> std::io::Result<(fs::File, (u64, u64))> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_DIRECTORY | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(dir)?;
+    let key = file_inode_key(&f).ok_or_else(|| std::io::Error::other("fstat failed"))?;
+    Ok((f, key))
+}
+
+#[cfg(unix)]
+fn leaf_cstr(p: &Path) -> std::io::Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    p.file_name()
+        .and_then(|n| std::ffi::CString::new(n.as_bytes()).ok())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("no file name: {}", p.display()),
+            )
+        })
+}
+
+/// `renameat(dir, from.file_name(), dir, to.file_name())`.
+#[cfg(unix)]
+fn renameat_in(dir: &fs::File, from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let (from, to) = (leaf_cstr(from)?, leaf_cstr(to)?);
+    let fd = dir.as_raw_fd();
+    if unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `unlinkat(dir, path.file_name(), 0)`.
+#[cfg(unix)]
+fn unlinkat_in(dir: &fs::File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let name = leaf_cstr(path)?;
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -708,7 +899,7 @@ fn is_safe_single_shm_segment(seg: &str) -> bool {
 
 #[cfg(unix)]
 fn verify_or_create_private_dir_one(dir: &Path, create_if_missing: bool) -> Option<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     match fs::symlink_metadata(dir) {
         Ok(sym_meta) => {
@@ -717,14 +908,7 @@ fn verify_or_create_private_dir_one(dir: &Path, create_if_missing: bool) -> Opti
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create_if_missing => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(dir).ok()?;
-            let mut opts = fs::OpenOptions::new();
-            opts.read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-            let created_f = opts.open(dir).ok()?;
-            let _ = created_f.set_permissions(fs::Permissions::from_mode(0o700));
+            create_private_dir_chain(dir).ok()?;
         }
         Err(_) => return None,
     }
@@ -772,6 +956,62 @@ pub fn ensure_verified_private_staging_dir(subdir: Option<&str>) -> Option<PathB
     Some(sub_path)
 }
 
+/// Verified-private directory for the cross-invocation declaration-identity probe caches
+/// (`decl_identities/`): the shm staging namespace when the staging root is usable, else
+/// `<persistent_cache_root>/staging/decl_identities` (the `TurboStore::fast_staging_dir`
+/// fallback layout, recognized by `is_private_staging_parent`), so launchers that hand us a
+/// non-private `TURBO_LEAN_STAGING_DIR` keep both identity caches. Fail-closed (`None`) unless
+/// the cache root is a trusted non-symlink directory with trusted ancestors up to `/` and both
+/// `staging` and `decl_identities` are `0o700` `euid`-owned non-symlink directories. There is
+/// no shared `/tmp` fallback when no cache root is configured.
+pub(crate) fn identity_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = ensure_verified_private_staging_dir(Some("decl_identities")) {
+        return Some(dir);
+    }
+    let root = persistent_cache_root()?;
+    let staging = root.join("staging");
+    let fallback = staging.join("decl_identities");
+    #[cfg(unix)]
+    {
+        ensure_trusted_cache_root(&root)?;
+        verify_or_create_private_dir_one(&staging, true)?;
+        verify_or_create_private_dir_one(&fallback, true)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(&fallback).ok()?;
+    Some(fallback)
+}
+
+/// Re-verify (without creating) the private directory chain a staging cache file lives in:
+/// `sub_path` itself, plus `staging_shm_dir()` when `sub_path` is inside it or the
+/// `<root>/staging` parent otherwise. Shared by the fail-closed reader and writer.
+#[cfg(unix)]
+fn verify_private_parent_chain(sub_path: &Path) -> Option<()> {
+    let base_shm = staging_shm_dir();
+    if sub_path.starts_with(&base_shm) {
+        verify_or_create_private_dir_one(&base_shm, false)?;
+    } else if let Some(parent_base) = sub_path
+        .parent()
+        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("staging"))
+    {
+        verify_or_create_private_dir_one(parent_base, false)?;
+    }
+    verify_or_create_private_dir_one(sub_path, false)
+}
+
+#[cfg(unix)]
+fn private_parent_chain_io(sub_path: &Path) -> std::io::Result<()> {
+    verify_private_parent_chain(sub_path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "staging directory chain is not private (0700, euid-owned, non-symlink): {}",
+                sub_path.display()
+            ),
+        )
+    })
+}
+
 /// Read a private cache file at `file_path` fail-closed WITHOUT mutating permissions:
 /// verifies `file_path.parent()` (and its parent when under `staging_shm_dir()` or `<root>/staging`)
 /// is a non-symlink directory owned by `geteuid()` with `0o700` permissions, and opens `file_path`
@@ -786,15 +1026,7 @@ pub(crate) fn read_verified_private_file_at(file_path: &Path) -> Option<Vec<u8>>
         use std::io::Read;
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-        let base_shm = staging_shm_dir();
-        if sub_path == base_shm || sub_path.starts_with(&base_shm) {
-            verify_or_create_private_dir_one(&base_shm, false)?;
-        } else if let Some(parent_base) = sub_path.parent() {
-            if parent_base.file_name().and_then(|s| s.to_str()) == Some("staging") {
-                verify_or_create_private_dir_one(parent_base, false)?;
-            }
-        }
-        verify_or_create_private_dir_one(sub_path, false)?;
+        verify_private_parent_chain(sub_path)?;
 
         let sym_meta = fs::symlink_metadata(file_path).ok()?;
         if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
@@ -1181,6 +1413,8 @@ type AfterSidecarOpenHook = std::rc::Rc<dyn Fn(&Path)>;
 #[cfg(test)]
 thread_local! {
     static AFTER_SIDECAR_OPEN_HOOK: std::cell::RefCell<Option<AfterSidecarOpenHook>> =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_ATOMIC_RENAME_HOOK: std::cell::RefCell<Option<AfterSidecarOpenHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -3417,6 +3651,359 @@ mod tests {
             Ok(r) => r,
             Err(p) => std::panic::resume_unwind(p),
         }
+    }
+
+    /// Run `f(scratch_root)` under the env lock with `TURBO_LEAN_STAGING_DIR` pointing at a
+    /// non-private (`0o755`) dir, restoring the cache-root env vars afterwards.
+    #[cfg(unix)]
+    fn with_identity_fallback_env(
+        tag: &str,
+        f: impl FnOnce(&Path) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "turbo_identity_{tag}_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        let keys = [
+            "TURBO_LEAN_STAGING_DIR",
+            "TURBO_LEAN_HOME",
+            "TURBO_LEAN_CACHE_DIR",
+        ];
+        let prev: Vec<_> = keys.iter().map(std::env::var_os).collect();
+        let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let shared_staging = root.join("staging_0755");
+            fs::create_dir_all(&shared_staging)?;
+            fs::set_permissions(&shared_staging, fs::Permissions::from_mode(0o755))?;
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &shared_staging);
+            std::env::remove_var("TURBO_LEAN_CACHE_DIR");
+            f(&root)
+        }));
+        for (k, v) in keys.iter().zip(prev) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+        if let Ok(rd) = fs::read_dir(&root) {
+            for e in rd.flatten() {
+                let _ = fs::set_permissions(e.path(), fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run_res {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_dir_prefers_staging_and_falls_back_to_cache_root() -> anyhow::Result<()>
+    {
+        use std::os::unix::fs::MetadataExt;
+        with_identity_fallback_env("cache_dir", |root| {
+            // Missing parents of the cache root are created one by one at 0o700 (not left at
+            // the umask default by `DirBuilder::recursive`).
+            let home = root.join("a/b/home");
+            std::env::set_var("TURBO_LEAN_HOME", &home);
+
+            // 1. A usable (0700) staging root stays preferred.
+            let private_staging = root.join("staging_private");
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &private_staging);
+            let staged = super::identity_cache_dir().expect("private staging usable");
+            assert_eq!(staged, private_staging.join("decl_identities"));
+            assert_eq!(fs::symlink_metadata(&staged)?.mode() & 0o777, 0o700);
+            assert!(!home.try_exists()?);
+
+            // 2. A world-readable staging root is refused and the caches fall back to
+            //    `<cache_root>/staging/decl_identities`, every created level 0o700.
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", root.join("staging_0755"));
+            let fallback = super::identity_cache_dir().expect("cache-root fallback");
+            assert_eq!(fallback, home.join("staging/decl_identities"));
+            for d in [
+                root.join("a"),
+                root.join("a/b"),
+                home.clone(),
+                home.join("staging"),
+                fallback.clone(),
+            ] {
+                assert_eq!(
+                    fs::symlink_metadata(&d)?.mode() & 0o777,
+                    0o700,
+                    "{} must be created 0o700",
+                    d.display()
+                );
+            }
+            assert!(super::is_private_staging_parent(&fallback));
+
+            // 3. Round-trip a 0o600 entry through the fail-closed reader.
+            let entry = fallback.join("coarse-x.json");
+            super::atomic_write_shm(&entry, b"{\"v\":2}")?;
+            assert_eq!(fs::symlink_metadata(&entry)?.mode() & 0o777, 0o600);
+            assert_eq!(
+                super::read_verified_private_file_at(&entry).as_deref(),
+                Some(&b"{\"v\":2}"[..])
+            );
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_dir_rejects_untrusted_cache_roots() -> anyhow::Result<()> {
+        with_identity_fallback_env("untrusted_root", |root| {
+            // No configured root and no HOME: never the shared, un-UID-scoped /tmp path
+            // (exercised purely: mutating HOME would race unlocked tests that resolve elan).
+            assert_eq!(super::persistent_cache_root_from(None, None), None);
+            assert_eq!(
+                super::persistent_cache_root_from(None, Some("/h".into())),
+                Some(PathBuf::from("/h/.cache/turbo-lean"))
+            );
+
+            // Symlinked cache root (even to a private dir we own).
+            let real = root.join("real_home");
+            fs::create_dir_all(&real)?;
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+            let link = root.join("link_home");
+            std::os::unix::fs::symlink(&real, &link)?;
+            std::env::set_var("TURBO_LEAN_HOME", &link);
+            assert_eq!(super::identity_cache_dir(), None, "symlinked cache_root");
+            assert!(!real.join("staging").try_exists()?);
+
+            // Non-sticky group/other-writable cache root.
+            for mode in [0o777, 0o775] {
+                let home = root.join(format!("home_{mode:o}"));
+                fs::create_dir_all(&home)?;
+                fs::set_permissions(&home, fs::Permissions::from_mode(mode))?;
+                std::env::set_var("TURBO_LEAN_HOME", &home);
+                assert_eq!(super::identity_cache_dir(), None, "cache_root {mode:o}");
+                assert!(!home.join("staging").try_exists()?);
+            }
+
+            // Non-sticky writable ancestor (another user could rename the subtree) vs. a
+            // sticky one (like /tmp), which is accepted.
+            for (mode, ok) in [(0o777, false), (0o1777, true)] {
+                let anc = root.join(format!("anc_{mode:o}"));
+                fs::create_dir_all(&anc)?;
+                fs::set_permissions(&anc, fs::Permissions::from_mode(mode))?;
+                let home = anc.join("home");
+                std::env::set_var("TURBO_LEAN_HOME", &home);
+                assert_eq!(
+                    super::identity_cache_dir().is_some(),
+                    ok,
+                    "ancestor {mode:o}"
+                );
+                assert_eq!(home.try_exists()?, ok);
+            }
+
+            // Relative cache root.
+            std::env::set_var("TURBO_LEAN_HOME", "relative/home");
+            assert_eq!(super::identity_cache_dir(), None, "relative cache_root");
+
+            // Read-only cache root: `staging` cannot be created, fail closed.
+            if unsafe { libc::geteuid() } != 0 {
+                let ro = root.join("home_ro");
+                fs::create_dir_all(&ro)?;
+                fs::set_permissions(&ro, fs::Permissions::from_mode(0o500))?;
+                std::env::set_var("TURBO_LEAN_HOME", &ro);
+                assert_eq!(super::identity_cache_dir(), None, "read-only cache_root");
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_dir_rejects_preexisting_untrusted_subdirs() -> anyhow::Result<()> {
+        with_identity_fallback_env("untrusted_sub", |root| {
+            let mk_home = |name: &str| -> anyhow::Result<PathBuf> {
+                let home = root.join(name);
+                fs::create_dir_all(&home)?;
+                fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+                std::env::set_var("TURBO_LEAN_HOME", &home);
+                Ok(home)
+            };
+            let elsewhere = root.join("elsewhere");
+            fs::create_dir_all(&elsewhere)?;
+            fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o700))?;
+
+            // Pre-existing 0o755 `decl_identities`.
+            let home = mk_home("h_755_leaf")?;
+            fs::create_dir_all(home.join("staging/decl_identities"))?;
+            fs::set_permissions(home.join("staging"), fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(
+                home.join("staging/decl_identities"),
+                fs::Permissions::from_mode(0o755),
+            )?;
+            assert_eq!(super::identity_cache_dir(), None, "0755 decl_identities");
+
+            // Pre-existing 0o755 `staging`.
+            let home = mk_home("h_755_staging")?;
+            fs::create_dir_all(home.join("staging"))?;
+            fs::set_permissions(home.join("staging"), fs::Permissions::from_mode(0o755))?;
+            assert_eq!(super::identity_cache_dir(), None, "0755 staging");
+            assert!(!home.join("staging/decl_identities").try_exists()?);
+
+            // Symlinked `decl_identities` (to a private dir we own).
+            let home = mk_home("h_link_leaf")?;
+            fs::create_dir_all(home.join("staging"))?;
+            fs::set_permissions(home.join("staging"), fs::Permissions::from_mode(0o700))?;
+            std::os::unix::fs::symlink(&elsewhere, home.join("staging/decl_identities"))?;
+            assert_eq!(super::identity_cache_dir(), None, "symlink decl_identities");
+
+            // Symlinked `staging`.
+            let home = mk_home("h_link_staging")?;
+            std::os::unix::fs::symlink(&elsewhere, home.join("staging"))?;
+            assert_eq!(super::identity_cache_dir(), None, "symlink staging");
+            assert!(!elsewhere.join("decl_identities").try_exists()?);
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_reader_rejects_group_readable_entries() -> anyhow::Result<()> {
+        with_identity_fallback_env("group_readable", |root| {
+            std::env::set_var("TURBO_LEAN_HOME", root.join("home"));
+            let dir = super::identity_cache_dir().expect("fallback");
+            let entry = dir.join("coarse-g.json");
+            super::atomic_write_shm(&entry, b"{}")?;
+            assert!(super::read_verified_private_file_at(&entry).is_some());
+            fs::set_permissions(&entry, fs::Permissions::from_mode(0o640))?;
+            assert!(super::read_verified_private_file_at(&entry).is_none());
+            // A loosened parent is refused too, even for a 0o600 entry.
+            fs::set_permissions(&entry, fs::Permissions::from_mode(0o600))?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o750))?;
+            assert!(super::read_verified_private_file_at(&entry).is_none());
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(dir.parent().unwrap(), fs::Permissions::from_mode(0o755))?;
+            assert!(super::read_verified_private_file_at(&entry).is_none());
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_shm_fails_closed_when_decl_identities_swapped_for_symlink(
+    ) -> anyhow::Result<()> {
+        with_identity_fallback_env("swap", |root| {
+            std::env::set_var("TURBO_LEAN_HOME", root.join("home"));
+            let dir = super::identity_cache_dir().expect("fallback");
+            let moved = root.join("moved");
+            let target = dir.join("coarse-s.json");
+
+            // Swapped before the write: the pre-open parent verification refuses it.
+            fs::rename(&dir, &moved)?;
+            std::os::unix::fs::symlink(&moved, &dir)?;
+            assert!(super::atomic_write_shm(&target, b"{}").is_err());
+            assert!(fs::read_dir(&moved)?.next().is_none());
+            fs::remove_file(&dir)?;
+            fs::rename(&moved, &dir)?;
+
+            // Swapped between temp-file creation and rename.
+            let (d, m) = (dir.clone(), moved.clone());
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::rename(&d, &m).unwrap();
+                    std::os::unix::fs::symlink(&m, &d).unwrap();
+                }))
+            });
+            let res = super::atomic_write_shm(&target, b"{}");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(
+                res.is_err(),
+                "rename through swapped symlink must fail closed"
+            );
+            assert!(!moved.join("coarse-s.json").exists());
+            assert!(
+                fs::read_dir(&moved)?.next().is_none(),
+                "temp file must be cleaned up"
+            );
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_identity_cache_dir_rejects_trailing_slash_symlink_root() -> anyhow::Result<()> {
+        with_identity_fallback_env("slash_link", |root| {
+            let real = root.join("real_home");
+            fs::create_dir_all(&real)?;
+            fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+            let link = root.join("link_home");
+            std::os::unix::fs::symlink(&real, &link)?;
+            // `lstat("link_home/")` follows the link; normalization must still see the symlink.
+            for suffix in ["/", "//", "/."] {
+                let mut s = link.clone().into_os_string();
+                s.push(suffix);
+                std::env::set_var("TURBO_LEAN_HOME", &s);
+                assert_eq!(super::identity_cache_dir(), None, "root {suffix:?}");
+                assert!(!real.join("staging").try_exists()?);
+            }
+            // A trailing slash on a genuine private root is still accepted.
+            let mut s = real.clone().into_os_string();
+            s.push("/");
+            std::env::set_var("TURBO_LEAN_HOME", &s);
+            assert!(super::identity_cache_dir().is_some());
+            Ok(())
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_atomic_write_shm_rejects_parent_inode_swap_to_fresh_private_dir() -> anyhow::Result<()>
+    {
+        with_identity_fallback_env("inode_swap", |root| {
+            std::env::set_var("TURBO_LEAN_HOME", root.join("home"));
+            let dir = super::identity_cache_dir().expect("fallback");
+            let moved = root.join("moved");
+            let target = dir.join("coarse-i.json");
+
+            // Swap for a brand-new, fully private (0o700, euid-owned, non-symlink) directory:
+            // every path-level check passes, only the pinned `(st_dev, st_ino)` differs.
+            let (d, m) = (dir.clone(), moved.clone());
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::rename(&d, &m).unwrap();
+                    fs::create_dir(&d).unwrap();
+                    fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+                }))
+            });
+            let res = super::atomic_write_shm(&target, b"{}");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(res.is_err(), "rename into a swapped parent inode must fail");
+            assert!(fs::read_dir(&dir)?.next().is_none(), "nothing in new dir");
+            assert!(fs::read_dir(&moved)?.next().is_none(), "temp cleaned up");
+
+            // Non-staging parents are pinned too.
+            let plain = root.join("plain");
+            fs::create_dir_all(&plain)?;
+            let plain_moved = root.join("plain_moved");
+            let (d, m) = (plain.clone(), plain_moved.clone());
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| {
+                *h.borrow_mut() = Some(std::rc::Rc::new(move |_: &Path| {
+                    fs::rename(&d, &m).unwrap();
+                    fs::create_dir(&d).unwrap();
+                }))
+            });
+            let res = super::atomic_write_shm(&plain.join("x.json"), b"{}");
+            super::BEFORE_ATOMIC_RENAME_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(res.is_err(), "plain parent inode swap must fail");
+            assert!(fs::read_dir(&plain)?.next().is_none());
+
+            // Unswapped writes still succeed.
+            super::atomic_write_shm(&plain.join("y.json"), b"{}")?;
+            assert_eq!(fs::read(plain.join("y.json"))?, b"{}");
+            Ok(())
+        })
     }
 
     #[cfg(unix)]

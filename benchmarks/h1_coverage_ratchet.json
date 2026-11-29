@@ -19,21 +19,21 @@
       "total_declarations": 1773
     },
     "c1": {
-      "lowered_unproved": 98,
-      "lowered_unproved_share": 0.1086,
-      "proved": 782,
-      "proved_share": 0.867,
+      "lowered_unproved": 2582,
+      "lowered_unproved_share": 0.6986,
+      "proved": 1092,
+      "proved_share": 0.2955,
       "ratchet": {
-        "max_lowered_unproved": 98,
+        "max_lowered_unproved": 2582,
         "proved_share_floor": {
-          "proved": 782,
-          "total_declarations": 902
+          "proved": 1092,
+          "total_declarations": 3696
         }
       },
       "rejected": 22,
-      "rejected_share": 0.0244,
+      "rejected_share": 0.006,
       "source": "c1_corpus",
-      "total_declarations": 902
+      "total_declarations": 3696
     },
     "c2": {
       "lowered_unproved": 19,
