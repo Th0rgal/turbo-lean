@@ -8,6 +8,14 @@
       "rejected_not_lowered_reason": "mutual_cycle",
       "total_declarations": 902
     },
+    "external_batteries": {
+      "lowered_unproved": 1060,
+      "proved": 59,
+      "rejected": 9539,
+      "rejected_not_lowered": 211,
+      "rejected_not_lowered_reason": "mutual_cycle",
+      "total_declarations": 10658
+    },
     "std_init_and_c2": {
       "lowered_unproved": 84,
       "proved": 29,
@@ -35,7 +43,36 @@
       "total_declarations": 1805
     }
   },
-  "measured_source_commit": "7a2b6db3463c3d545ef1564db2b9279aa4c41c9e",
+  "external_batteries": {
+    "commit_sha": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+    "measured_source_commit": "85e5fd679ba9b5a52cf338a02ef5168c6b064bf5",
+    "module_count": 195,
+    "rejection_blockers": {
+      "Non-borrowed slice parameter `_` in `_` requires borrow (@&)": 9,
+      "Unknown constructor `_`": 16,
+      "Unsupported cases scrutinee type `_`": 312,
+      "Unsupported constructor `_`": 367,
+      "Unsupported external or non-scalar call `_` in Stage 1B": 128,
+      "Unsupported heap field mutation in Stage 1B": 23,
+      "Unsupported non-scalar argument of type `_`": 1568,
+      "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)": 721,
+      "Unsupported non-scalar return type of `_` type `_` (lowered as `_`)": 251,
+      "Unsupported parameter `_` of `_` type `_` (runtime Nat, tagged object, or function/closure type)": 492,
+      "Unsupported partial application (`_`) in Stage 1B": 915,
+      "Unsupported payload-carrying constructor `_` in Stage 1B": 776,
+      "Unsupported return type of `_` type `_` (runtime Nat, tagged object, or function/closure type)": 5,
+      "Unsupported scalar projection on `_` in Stage 1B": 24,
+      "Unsupported signed integer type (`_` / `_`) in `_`": 326,
+      "internal bridge error: unintercepted isShared": 94,
+      "mutual_cycle": 211,
+      "unsupported erased runtime argument in pure core": 628,
+      "unsupported higher-order fvar call": 254,
+      "unsupported self-tail recursion in _: no qualified loop lowering": 574,
+      "unsupported string literal": 1845
+    },
+    "repository": "https://github.com/leanprover-community/batteries.git"
+  },
+  "measured_source_commit": "85e5fd679ba9b5a52cf338a02ef5168c6b064bf5",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
   "toolchain": "leanprover/lean4:v4.35.0"
