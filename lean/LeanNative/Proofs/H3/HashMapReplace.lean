@@ -12,12 +12,22 @@ within chains), exactly `Raw₀.insert m k b` when `m.contains k` (`replace_refi
 * the size field is `lean_box` of the **unchanged** `Std` size;
 * the same array object, untouched, represents `(m.insert k b).1.buckets` (`AssocList.replace`
   in place: only the matching cell's value slot changes);
-* ownership: the new value is moved into the cell (no `lean_inc`), the replaced value
-  `Raw₀.Const.get? m k` is released exactly once (`lean_dec`), the map cell is fresh with count `1`,
-  and every other reference count is unchanged.
+* ownership: the new value is moved into the cell (no `lean_inc`), the map cell is fresh with
+  count `1`, and the replaced value `Raw₀.Const.get? m k` is released exactly once (`lean_dec`).
 
-`replace_refines_scalar` specialises the release to non-owning (unboxed) values, where the run
-returns `.ok` exactly.
+**What is stated about which heap.** For a generic owned `β`, `replace_refines` states the
+representation, the counts and the frame on the **pre-release** heap `st₂`; the result is
+`relOut st₂ (ev bold) _`, i.e. *exactly* the semantics' `decRef (ev bold) 1` applied to `st₂`.
+It does **not** state the final heap after that release: a unique old value is freed
+*recursively* (`decRefValsFuel`, which may free any part of its sub-graph that becomes
+unreferenced), and whether it can reach the map's own cells is not excluded by `ExclRep`
+(no reachability/separation invariant on values yet). Final-state corollaries:
+* `replace_refines_scalar`: non-owning (unboxed) values — the release is the identity;
+* `replace_refines_sharedOld`: an old value that is a heap object of count `> 1` — the
+  release only lowers that one count, every other count and the representation are intact.
+A unique owned old value with an owning sub-graph is witnessed by a `#guard`
+(`Tests/H3HashMapTests.lean`, "Recursive release": `r` and its unique child freed, a shared
+grandchild lowered to `1` and kept live, the map intact), not by a theorem.
 
 On this key-present path a shared bucket array (`replace_sharedArray_failClosed`) or a shared
 cell fails closed (`unreachable`): at the head (`acSet_shared_head`) or after any exclusive prefix
@@ -174,6 +184,50 @@ theorem replace_length {β : Type} (k : UInt64) (b : β) :
       have := replace_length k b t; simp only [AssocList.length_eq] at this; omega
     · simp [AssocList.replace, h, AssocList.length_eq]
 
+/-- `hm_ac_set` environment after reading the head key `k'` of cell `p` (vars `3`..`7`). -/
+abbrev acEnv (p : Nat) (k : UInt64) (w : Val) (k' : UInt64) : VarEnv :=
+  (((((((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)).bind vv w).bind 3
+    (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5 (.bool true)).bind 6 (.u64 k')).bind 7
+    (.bool (k' == k))
+
+/-- Shared prefix of every exclusive `hm_ac_set` step: tag check, `isExclusive`, read the key. -/
+theorem acSet_enter {fuel d : Nat} {st : HeapState} {k k' : UInt64} {w vb tv : Val} {p : Nat}
+    {o : HeapObj} (ho : st.liveHeapObj p = .ok o) (htag : o.tag = 1)
+    (hf : o.objFields = [.u64 k', vb, tv]) (h1 : st.getObjRefCount p = 1)
+    {R : Except UBError (Val × HeapState)}
+    (hR : evalCode fuel (acEnv p k w k') st
+      (.ite 7 (.letBind 8 .taggedPtr (.ctorGetObj lv 1) <|
+          .letBind 9 .i64 (.scalar (.constU64 1)) <|
+          .letBind 10 .i64 (.call "lean_native_ctor_set" [lv, 9, vv] .i64) (.ret 8))
+        (.letBind 11 .taggedPtr (.ctorGetObj lv 2) <|
+          .letBind 12 .taggedPtr (.call acSetName [11, kv, vv] .taggedPtr) (.ret 12)))
+      (T fuel (d + 1)) = R) :
+    evalDeclWith fuel (T fuel (d + 1)) acSetDecl [.objPtr p, .u64 k, w] st = R := by
+  show evalCode fuel (((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)).bind vv w) st acSetBody _ = _
+  rw [acSetBody, evalCode_letBind_ok (evalExpr_ctorTag_obj rfl ho)]
+  rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
+    evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [htag]
+  rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
+  rw [evalCode_letBind_ok (evalExpr_isExcl rfl h1), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [ite_true]
+  rw [evalCode_letBind_ok (evalExpr_ctorGetObj (v := .u64 k') rfl ho (by simp [hf])),
+    evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl)]
+  exact hR
+
+/-- A miss on an exclusive cell performs no write: `hm_ac_set` only reads the key and the tail
+and returns exactly the recursive call's result (`ctor_set` is on the hit branch only). -/
+theorem acSet_excl_miss (fuel d : Nat) (st : HeapState) (k k' : UInt64) (w vb tv : Val) {p : Nat}
+    {o : HeapObj} (ho : st.liveHeapObj p = .ok o) (htag : o.tag = 1)
+    (hf : o.objFields = [.u64 k', vb, tv]) (h1 : st.getObjRefCount p = 1) (hkk : (k' == k) = false) :
+    evalDeclWith fuel (T fuel (d + 1)) acSetDecl [.objPtr p, .u64 k, w] st =
+      evalDeclWith fuel (T fuel d) acSetDecl [tv, .u64 k, w] st := by
+  refine acSet_enter ho htag hf h1 ?_
+  rw [evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [hkk, Bool.false_eq_true, ite_false]
+  rw [evalCode_letBind_ok (evalExpr_ctorGetObj (v := tv) rfl ho (by simp [hf])), evalCode_letBind_ret,
+    evalExpr_call3 (VarEnv.bind_self _ _ _) rfl rfl (by decide) (T_set fuel d)]
+
 /-- `hm_ac_set` on an exclusive chain holding `k`: returns the old value `get? k` (now owned),
 writes `ev b` into the matching cell in place, and the chain then represents `replace k b`. -/
 theorem acSet_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) (b : β)
@@ -194,46 +248,17 @@ theorem acSet_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) (b : �
     have hp1 : st.getObjRefCount p = 1 := hex p (List.mem_cons_self ..)
     have hpn : p ∉ cs' := (List.nodup_cons.mp hnd).1
     have hnd' : cs'.Nodup := (List.nodup_cons.mp hnd).2
-    let e0 : VarEnv := ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)).bind vv (ev b)
-    have hl : e0 lv = some (.objPtr p) := rfl
-    have hpre : ∀ (R : Except UBError (Val × HeapState)),
-        evalCode fuel ((((((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5
-          (.bool true)).bind 6 (.u64 k')).bind 7 (.bool (k' == k)))) st
-          (.ite 7 (.letBind 8 .taggedPtr (.ctorGetObj lv 1) <|
-            .letBind 9 .i64 (.scalar (.constU64 1)) <|
-            .letBind 10 .i64 (.call "lean_native_ctor_set" [lv, 9, vv] .i64) (.ret 8))
-          (.letBind 11 .taggedPtr (.ctorGetObj lv 2) <|
-            .letBind 12 .taggedPtr (.call acSetName [11, kv, vv] .taggedPtr) (.ret 12)))
-          (T fuel (d + 1)) = R →
-        evalDeclWith fuel (T fuel (d + 1)) acSetDecl [.objPtr p, .u64 k, ev b] st = R := by
-      intro R hR
-      show evalCode fuel e0 st acSetBody _ = _
-      rw [acSetBody, evalCode_letBind_ok (evalExpr_ctorTag_obj hl ho)]
-      rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
-        evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-      simp only [htag]
-      rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
-      rw [evalCode_letBind_ok (evalExpr_isExcl rfl hp1), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-      simp only [ite_true]
-      have h6 : evalExpr (((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5 (.bool true))
-          st (.ctorGetObj lv 0) (T fuel (d + 1)) = .ok (.u64 k', st) :=
-        evalExpr_ctorGetObj rfl ho (by simp [hf])
-      rw [evalCode_letBind_ok h6, evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl)]
-      exact hR
     by_cases hkk : (k' == k) = true
     · -- hit: the matching cell is rewritten in place
       have hk : k' = k := by simpa using hkk
       subst hk
       let o' : HeapObj := { o with objFields := o.objFields.set 1 (ev b) }
       have ho'id : o'.id = p := (live_id ho : o.id = p)
-      refine ⟨b', putObj st p o', hpre _ ?_, by simp [AssocList.get?], ?_, rfl, putObj_rc st p o',
-        fun x hx => putObj_find_ne st o' ho'id (fun h => hx (h ▸ List.mem_cons_self ..))⟩
+      refine ⟨b', putObj st p o', acSet_enter ho htag hf hp1 ?_, by simp [AssocList.get?], ?_, rfl,
+        putObj_rc st p o', fun x hx => putObj_find_ne st o' ho'id (fun h => hx (h ▸ List.mem_cons_self ..))⟩
       · rw [evalCode_ite_bool (VarEnv.bind_self _ _ _)]
         simp only [hkk, ite_true]
-        have h8 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d + 1)) (x := lv) (i := 1)
-          (v := ev b') (env := ((((((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5
-            (.bool true)).bind 6 (.u64 k')).bind 7 (.bool true)))) rfl ho (by simp [hf])
-        rw [evalCode_letBind_ok h8]
+        rw [evalCode_letBind_ok (evalExpr_ctorGetObj (v := ev b') rfl ho (by simp [hf]))]
         refine (evalCode_letBind_ok (v := .u64 1) (st' := st) ?_).trans ?_
         · simp [evalExpr, evalScalarExpr]
         refine (evalCode_letBind_ok (v := .unit) (st' := putObj st p o') ?_).trans ?_
@@ -248,19 +273,12 @@ theorem acSet_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) (b : �
       obtain ⟨bold, st₁, hrun, hget, hrep, hn₁, hrc₁, hf₁⟩ :=
         acSet_run ev fuel k b hwf t tv cs' d st ht hnd'
           (fun q hq => hex q (List.mem_cons_of_mem _ hq)) hct hlen
-      refine ⟨bold, st₁, hpre _ ?_, by simpa [AssocList.get?, hkk] using hget, ?_, hn₁, hrc₁,
+      refine ⟨bold, st₁, by rw [acSet_excl_miss fuel d st k k' _ _ tv ho htag hf hp1 hkk, hrun],
+        by simpa [AssocList.get?, hkk] using hget, ?_, hn₁, hrc₁,
         fun x hx => hf₁ x (fun h => hx (List.mem_cons_of_mem _ h))⟩
-      · rw [evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-        simp only [hkk, Bool.false_eq_true, ite_false]
-        have h11 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d + 1)) (x := lv) (i := 2)
-          (v := tv) (env := ((((((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5
-            (.bool true)).bind 6 (.u64 k')).bind 7 (.bool false)))) rfl ho (by simp [hf])
-        rw [evalCode_letBind_ok h11, evalCode_letBind_ret,
-          evalExpr_call3 (VarEnv.bind_self _ _ _) rfl rfl (by decide) (T_set fuel d), hrun]
-      · simp only [AssocList.replace, hkk, Bool.cond_false]
-        have hpl : st₁.liveHeapObj p = st.liveHeapObj p :=
-          live_congr (hrc₁ p) (hf₁ p hpn)
-        exact ⟨p, o, tv, cs', rfl, by rw [hpl]; exact ho, htag, hf, rfl, hrep⟩
+      simp only [AssocList.replace, hkk, Bool.cond_false]
+      have hpl : st₁.liveHeapObj p = st.liveHeapObj p := live_congr (hrc₁ p) (hf₁ p hpn)
+      exact ⟨p, o, tv, cs', rfl, by rw [hpl]; exact ho, htag, hf, rfl, hrep⟩
 
 /-! ### Exclusive representation of a whole bucket array -/
 
@@ -564,6 +582,37 @@ theorem replace_refines_scalar {β : Type} (arch : TargetArch) (rt : RuntimeTabl
   refine ⟨st₂, ?_, hcell, hB, hE, hra, hrc, hrcx⟩
   rw [hrun, relOut, release_nonOwning (hown bold)]
 
+/-- **Final state, shared owned old value.** If the replaced value is a heap object `q` held by
+another owner too (count `> 1`, e.g. a value also stored elsewhere), `lean_dec` only lowers its
+count: the run returns `.ok` with `st₂.setObjRc q (rc - 1)`, the representation of
+`(m.insert k b).1.buckets` is intact, and every other count is unchanged. -/
+theorem replace_refines_sharedOld {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
+    {a : Nat} {es : List Val} {css : List (List Nat)}
+    (hm : BucketsRep ev st arch m.1.buckets a D es) (hx : ExclRep ev st m.1.buckets es css)
+    (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64) (b : β)
+    (hwf : (ev b).wfField = true)
+    (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord m.1.size)))
+    (hc : m.contains k = true) {bold : β} {q : Nat} (hold : Raw₀.Const.get? m k = some bold)
+    (hq : ev bold = .objPtr q) (hsh : 1 < st.getObjRefCount q) :
+    ∃ st₂, evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 1)) =
+        .ok (.objPtr (st.nextId + 1), st₂.setObjRc q (st.getObjRefCount q - 1)) ∧
+      st₂.liveHeapObj (st.nextId + 1) =
+        .ok ⟨st.nextId + 1, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr a], []⟩ ∧
+      BucketsRep ev st₂ arch (m.insert k b).1.buckets a D es ∧
+      ExclRep ev st₂ (m.insert k b).1.buckets es css ∧
+      (∀ x, x ≤ st.nextId → x ≠ q →
+        (st₂.setObjRc q (st.getObjRefCount q - 1)).getObjRefCount x = st.getObjRefCount x) := by
+  obtain ⟨bold', st₂, hget, hrun, -, hcell, hB, hE, -, -, -, hrcx, -⟩ :=
+    replace_refines arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hc
+  obtain rfl : bold' = bold := Option.some.inj (hget.symm.trans hold)
+  have hqN : q ≤ st.nextId := rc_ne_zero_le_nextId hhb (by omega)
+  refine ⟨st₂, ?_, hcell, hB, hE, fun x hx hxq => ?_⟩
+  · have hsh₂ : 1 < st₂.getObjRefCount q := by rw [hrcx q hqN]; exact hsh
+    rw [hrun, relOut, hq, release, decRefObj_shared hsh₂, hrcx q hqN]
+  · rw [LeanNative.Proofs.H3.StringSoundness.rc_setObjRc_ne _ _ hxq, hrcx x hx]
+
 /-! ### Key / value contract
 
 Keys are fixed to `UInt64`: `Std`'s hash is the identity and its `BEq` is lawful, and the
@@ -596,34 +645,6 @@ theorem acSet_shared_head (fuel d : Nat) (st : HeapState) (k : UInt64)
     exact evalExpr_isExcl_shared rfl h2
   rw [evalCode_letBind_ok hex, evalCode_ite_bool (VarEnv.bind_self _ _ _)]
   simp [evalCode]
-
-/-- A miss on an exclusive cell performs no write: `hm_ac_set` only reads the key and the tail
-and returns exactly the recursive call's result (`ctor_set` is on the hit branch only). -/
-theorem acSet_excl_miss (fuel d : Nat) (st : HeapState) (k k' : UInt64) (w vb tv : Val) {p : Nat}
-    {o : HeapObj} (ho : st.liveHeapObj p = .ok o) (htag : o.tag = 1)
-    (hf : o.objFields = [.u64 k', vb, tv]) (h1 : st.getObjRefCount p = 1) (hkk : (k' == k) = false) :
-    evalDeclWith fuel (T fuel (d + 1)) acSetDecl [.objPtr p, .u64 k, w] st =
-      evalDeclWith fuel (T fuel d) acSetDecl [tv, .u64 k, w] st := by
-  let e0 : VarEnv := ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)).bind vv w
-  show evalCode fuel e0 st acSetBody _ = _
-  rw [acSetBody, evalCode_letBind_ok (evalExpr_ctorTag_obj (rfl : e0 lv = _) ho)]
-  rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
-    evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-  simp only [htag]
-  rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
-  rw [evalCode_letBind_ok (evalExpr_isExcl rfl h1), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-  simp only [ite_true]
-  have h6 : evalExpr (((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5 (.bool true))
-      st (.ctorGetObj lv 0) (T fuel (d + 1)) = .ok (.u64 k', st) :=
-    evalExpr_ctorGetObj rfl ho (by simp [hf])
-  rw [evalCode_letBind_ok h6, evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl),
-    evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-  simp only [hkk, Bool.false_eq_true, ite_false]
-  have h11 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d + 1)) (x := lv) (i := 2)
-    (v := tv) (env := ((((((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5
-      (.bool true)).bind 6 (.u64 k')).bind 7 (.bool false)))) rfl ho (by simp [hf])
-  rw [evalCode_letBind_ok h11, evalCode_letBind_ret,
-    evalExpr_call3 (VarEnv.bind_self _ _ _) rfl rfl (by decide) (T_set fuel d)]
 
 /-- **Shared tail after an exclusive prefix fails closed.** If the walk for `k` meets a shared
 cell (count `> 1`) at or before the cell holding `k` — every earlier cell exclusive with a key

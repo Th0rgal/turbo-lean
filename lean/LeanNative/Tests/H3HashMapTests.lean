@@ -5,7 +5,7 @@ import LeanNative.Proofs.H3.HashMapInsert
 # H3.2-A2 HashMap tests (slices 1-4: bucket selection, `contains` / `get?`, `insert`)
 
 Concrete kernel witnesses for `LeanNative.Runtime.HashMap.bucketGetCode` on an 8-bucket array
-(`Std.HashMap.emptyWithCapacity 8` has 8 buckets): empty buckets are `lean_box(0)`
+(`Std` `emptyWithCapacity 6` has 8 buckets; the default `∅` has 16): empty buckets are `lean_box(0)`
 (`AssocList.nil`), bucket `5` is the live cons cell `1`.
 -/
 
@@ -62,7 +62,20 @@ theorem no_new_entries : arrayRuntimeTable .x86_64 "lean_hashmap_mk_idx" = none 
 /-! ## Slice 2: `contains` / `get?` on a real bucket chain
 
 Bucket `5` holds `[(0x500000000, 7), (13, 42)]` (both keys hash to bucket `5` under `mkIdx 8`),
-empty buckets are `AssocList.nil` (`.tuple [.u64 0]`). -/
+empty buckets are `AssocList.nil` (`.tuple [.u64 0]`).
+
+**Capacity fixture.** This is exactly `Std`'s `(emptyWithCapacity 6).insert 13 42 |>.insert
+0x500000000 7`: `emptyWithCapacity 6` has `(6 * 4 / 3).nextPowerOfTwo = 8` buckets. (The
+default `∅ = emptyWithCapacity 8` has **16** buckets, not 8: the guards below pin both.) -/
+
+private def stdFx : Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => Nat) :=
+  ((Std.DHashMap.Internal.Raw₀.emptyWithCapacity 6).insert 13 42).insert 0x500000000 7
+
+#guard (Std.DHashMap.Internal.Raw₀.emptyWithCapacity (α := UInt64) (β := fun _ => Nat) 6).1.buckets.size == 8
+#guard (∅ : Std.HashMap UInt64 Nat).inner.1.buckets.size == 16
+#guard stdFx.1.size == 2 && stdFx.1.buckets.size == 8
+#guard stdFx.1.buckets.toList.map (·.toList.map fun p => (p.1, p.2)) ==
+  (List.replicate 8 []).set 5 [(0x500000000, 7), (13, 42)]
 
 open LeanNative.Proofs.H3.HashMapLookup (T)
 
@@ -212,6 +225,31 @@ private def insO (st : HeapState) : Except UBError (Val × HeapState) :=
     | .ok (_, st) => st.getObjRefCount ov.1 == 1 && (st.liveHeapObj ov.1).toOption.isSome
     | _ => false
   | _ => false
+/-! Recursive release: the replaced value `r` is a unique cell owning a unique child `g`, which
+owns a grandchild `gg` that is **also** held elsewhere (count `2`). `lean_dec r` frees `r` and
+`g` (both reach `0`) and lowers `gg` to `1`, where it stays live. -/
+
+private def gg : Nat × HeapState := HeapState.empty.allocHeapCtor 0 [.u64 3] []
+private def gc : Nat × HeapState := gg.2.allocHeapCtor 0 [.objPtr gg.1] []
+private def rv : Nat × HeapState := gc.2.allocHeapCtor 0 [.objPtr gc.1] []
+private def nv' : Nat × HeapState := rv.2.allocHeapCtor 0 [.u64 2] []
+private def rc' : Nat × HeapState := nv'.2.allocHeapCtor 1 [.u64 13, .objPtr rv.1, nilV] []
+private def rm : Nat × HeapState := rc'.2.allocArr ((List.replicate 8 nilV).set 5 (.objPtr rc'.1)) 8
+private def rm0 : HeapState := match rm.2.incRefObj gg.1 1 with | .ok s => s | .error _ => rm.2
+
+#guard rm0.getObjRefCount gg.1 == 2
+#guard match evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    ((((VarEnv.empty.bind bkts (.objPtr rm.1)).bind szv (.u64 (tagSmallWord 1))).bind key
+      (.u64 13)).bind val (.objPtr nv'.1)) rm0 (insertCode .x86_64) (T 8 4) with
+  | .ok (.objPtr p, st) =>
+    st.getObjRefCount rv.1 == 0 && (st.liveHeapObj rv.1).toOption.isNone &&
+      st.getObjRefCount gc.1 == 0 && (st.liveHeapObj gc.1).toOption.isNone &&
+      st.getObjRefCount gg.1 == 1 &&
+      (st.liveHeapObj gg.1).toOption.map (·.objFields) == some [.u64 3] &&
+      (st.liveHeapObj rc'.1).toOption.map (·.objFields) == some [.u64 13, .objPtr nv'.1, nilV] &&
+      st.getObjRefCount nv'.1 == 1 && st.getObjRefCount rm.1 == 1 && st.getObjRefCount p == 1
+  | _ => false
+
 -- Fail closed: a shared bucket array, or a shared cell, is never written in place.
 #guard match (om.2.incRefObj om.1 1) with
   | .ok st0 => failsClosed (insO st0)
