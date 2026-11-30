@@ -575,10 +575,7 @@ theorem mutantInsertNoBump_killed {β : Type} (arch : TargetArch) (rt : RuntimeT
     insertWith_run arch rt fuel D ev bs hpos hhb hm h1 env k b hwf size hbk hk hv hsz hsmall
       (sizeCap arch).toUInt64 0 (by decide) (by rw [sizeCap_toNat]; exact sizeCap_le arch)
       _ rfl (mkIdx bs.size hpos k).2 hn'
-      (by
-        rw [sizeCap_toNat]
-        simp at hle ⊢
-        omega)
+      (by rw [sizeCap_toNat]; simp at hle ⊢; omega)
       (by simp at hc ⊢; omega)
   have hstd := std_insert_absent size bs hpos k b hn' (by simpa using hc)
   refine ⟨_, st', _, hrun, hraw, ?_⟩
@@ -591,5 +588,15 @@ theorem mutantInsertNoBump_killed {β : Type} (arch : TargetArch) (rt : RuntimeT
     LeanNative.Proofs.H3.Nat.tagSmallWord_toNat hs1] at h2
   have h3 : 2 * size = 2 * (size + 1) := by simpa using h2
   omega
+
+/-- **`Raw.size` refinement**: on a represented map cell `⟨lean_box s, buckets⟩`, `sizeCode`
+returns the boxed size `lean_box s` (borrowed) and leaves the heap unchanged. -/
+theorem size_refines (rt : RuntimeTable) (fuel : Nat) (funcs : FuncTable) {env : VarEnv}
+    {st : HeapState} {p : Nat} {s : Nat} {bv : Val} (hmv : env mv = some (.objPtr p))
+    (ho : st.liveHeapObj p = .ok ⟨p, 0, [.u64 (tagSmallWord s), bv], []⟩) :
+    evalCodeRt rt fuel env st sizeCode funcs = .ok (.u64 (tagSmallWord s), st) := by
+  rw [sizeCode, evalCodeRt_letBind_ok (by simpa [evalExprRt] using
+    LeanNative.Proofs.H3.HashMapLookup.evalExpr_ctorGetObj (funcs := funcs) (i := 0) hmv ho rfl)]
+  simp [evalCodeRt]
 
 end LeanNative.Proofs.H3.HashMapInsert
