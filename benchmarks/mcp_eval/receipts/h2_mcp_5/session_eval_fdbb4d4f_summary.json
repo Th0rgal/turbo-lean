@@ -1,0 +1,207 @@
+{
+ "kind": "h2_mcp_5_session_eval_summary",
+ "source_sha": "fdbb4d4fc13180438d6804ba174a62bf696b7af6",
+ "result_sha256": "a984600cfc092460d3eb8e699d83f646ef068e5abb30d8a182d3f7d739a5d597",
+ "gate": {
+  "ci_low_gt_0": false,
+  "dirty_0": true,
+  "full_corpus": true,
+  "full_evidence_for_every_counted_pass": true,
+  "isolation_ok": true,
+  "no_loss": true,
+  "one_provenance_tuple": true,
+  "pass": false
+ },
+ "pass_at_1": {
+  "A_replay": 0.16666666666666666,
+  "B_sticky": 0.18333333333333332
+ },
+ "paired_delta": {
+  "bootstrap_samples": 2000,
+  "ci_high": 0.05,
+  "ci_low": 0.0,
+  "mean": 0.016666666666666666,
+  "n": 60,
+  "seed": 20260401
+ },
+ "losses": [],
+ "in_worker_solved_any_repeat": {
+  "A_replay": [
+   "mcp-eval-001",
+   "mcp-eval-007",
+   "mcp-eval-008",
+   "mcp-eval-018",
+   "mcp-eval-020",
+   "mcp-eval-021",
+   "mcp-eval-022",
+   "mcp-eval-030",
+   "mcp-eval-031",
+   "mcp-eval-036",
+   "mcp-eval-054",
+   "mcp-eval-056",
+   "mcp-eval-057",
+   "mcp-eval-058"
+  ],
+  "B_sticky": [
+   "mcp-eval-001",
+   "mcp-eval-007",
+   "mcp-eval-008",
+   "mcp-eval-018",
+   "mcp-eval-020",
+   "mcp-eval-021",
+   "mcp-eval-022",
+   "mcp-eval-030",
+   "mcp-eval-031",
+   "mcp-eval-036",
+   "mcp-eval-054",
+   "mcp-eval-056",
+   "mcp-eval-057",
+   "mcp-eval-058"
+  ]
+ },
+ "certified_solved_any_repeat": {
+  "A_replay": [
+   "mcp-eval-007",
+   "mcp-eval-008",
+   "mcp-eval-018",
+   "mcp-eval-030",
+   "mcp-eval-031",
+   "mcp-eval-036",
+   "mcp-eval-054",
+   "mcp-eval-056",
+   "mcp-eval-057",
+   "mcp-eval-058"
+  ],
+  "B_sticky": [
+   "mcp-eval-001",
+   "mcp-eval-007",
+   "mcp-eval-008",
+   "mcp-eval-018",
+   "mcp-eval-030",
+   "mcp-eval-031",
+   "mcp-eval-036",
+   "mcp-eval-054",
+   "mcp-eval-056",
+   "mcp-eval-057",
+   "mcp-eval-058"
+  ]
+ },
+ "only_paired_difference": {
+  "id": "mcp-eval-001",
+  "script": [
+   "grind"
+  ],
+  "both_arms_found_identical_script": true,
+  "spliced_sha256_A": "093a8b9cebf6f204e77c4bbbd6d1159cf33d6e429ca038afd1b7a013dbb0c959",
+  "spliced_sha256_B": "093a8b9cebf6f204e77c4bbbd6d1159cf33d6e429ca038afd1b7a013dbb0c959",
+  "A_external": "2 infra failures (300 s each: 'declaration identity unconfirmed ... timed out before the .olean declaration-identity reader was ready'); first check of the run, cold, host load avg ~28",
+  "B_external": "theorem_verified",
+  "interpretation": "verifier-infrastructure artifact on an identical proof text, not a session-state effect; not counted as lift"
+ },
+ "rejected_in_both_arms": {
+  "mcp-eval-020/021/022": "KernelGate: nested inductive LeanNative.Semantics.Val forbidden in theorem shards; prefix decls transitively depend on sorryAx (strict audit, no stub exemption)"
+ },
+ "infra_open_failures": "mcp-eval-041 all 3 repeats both arms: goals mention auxiliary match_1 constant outside the prefix env",
+ "latency_ms": {
+  "open_wall": {
+   "A_replay": {
+    "n": 177,
+    "p50": 21.176,
+    "p95": 9000.998999999989
+   },
+   "B_sticky": {
+    "n": 177,
+    "p50": 19.64,
+    "p95": 6184.101199999995
+   }
+  },
+  "search": {
+   "A_replay": {
+    "n": 177,
+    "p50": 272.662,
+    "p95": 3036.62259999999
+   },
+   "B_sticky": {
+    "n": 177,
+    "p50": 141.206,
+    "p95": 1459.9545999999991
+   }
+  },
+  "step_wall": {
+   "A_replay": {
+    "n": 2883,
+    "p50": 21.85,
+    "p95": 121.71170000000015
+   },
+   "B_sticky": {
+    "n": 2883,
+    "p50": 8.075,
+    "p95": 68.74640000000002
+   }
+  }
+ },
+ "peak_rss_kb": 1664076,
+ "search_phase_wall_s": 192.4,
+ "rejected_claim_count": 21,
+ "isolation": {
+  "dev_shm": {
+   "attributed_to_run": [],
+   "modified_entries_all_tenants": [
+    "turbo-lean-staging-995",
+    "turbo-lean-staging-995-2398d708167a0a1b",
+    "turbo_lean_shared_cas_blobs_995"
+   ],
+   "new_entries_all_tenants": [
+    "turbo-lean-staging-995-2398d708167a0a1b-oneshot-2104140-2104140_1_1796033343762165734",
+    "turbo-lean-staging-995-2398d708167a0a1b-oneshot-2104141-2104141_1_1796033343762234964",
+    "turbo-lean-staging-995-2398d708167a0a1b-oneshot-2105114-2105114_1_1796033348822509500",
+    "turbo-lean-staging-995-86a4324f50415098",
+    "turbo_lean_template_state_v10_86a4324f50415098_995.db"
+   ],
+   "run_epoch_tokens": [
+    "3237c3cac312c343",
+    "35aacd3f54a985e2",
+    "96c92aba00c8375b"
+   ]
+  },
+  "git_status_after": [],
+  "git_status_before": [],
+  "lean_files_newer_than_marker": [],
+  "new_home_cache": [],
+  "ok": true
+ },
+ "external_workspace": {
+  "deleted": true,
+  "lean_sys_rev": "077775ba387f1eeb2976cb8763b4633b8d5ce313",
+  "lean_sys_url": "https://github.com/Th0rgal/lean-sys.git",
+  "workspace": "/tmp/opencode/h2m5/extver_ws_b1vziplv"
+ },
+ "provenance": {
+  "amendment_1_sha256": "75e10b386ce3a716a9227db965f957dd3cc8d9614b68eee0a80b4184dc5f1a1a",
+  "corpus_sha256": "14c344a3fb1f3df3d41be5bcfc0e18fdca3c956fda7c3f74fdaf22f1f7b6d396",
+  "harness_sha256": "a892241bec1a8ebe5d868b7cf761d4f58f99dc7746bfb1127a29153bf06bec60",
+  "hostname": "uruk",
+  "lean_sys_rev": "077775ba387f1eeb2976cb8763b4633b8d5ce313",
+  "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+  "nproc": 8,
+  "python": "3.12.3",
+  "session_worker_sha256": "72011fe3aedf62eea821d43023880ededd3f6d12ff1c3f9a9e41630d6f608f38",
+  "session_worker_source_sha256": "933dcc09edd4d60b9eaa93412a5d42a4ac451ecf055003583c1af4ef10040d1a",
+  "source_dirty_paths": 0,
+  "source_sha": "fdbb4d4fc13180438d6804ba174a62bf696b7af6",
+  "spec_sha256": "b421cfa9482692cc37498cb2d325badf38449c82c4a842e1af4375108cbdc2bd",
+  "turbo_lean_bin_sha256": "9d2c7ab9c0c7c0486114a49c8cdd0bd8d829f051cef115094a8ea1ff8a4b1cde",
+  "verifier_git": {
+   "path": "/nix/store/xgw813vgzl2q0696sq45adpj0xd690jq-git-2.56.0/bin/git",
+   "sha256": "af952b5135fe3ddf83c49163524c22f83496aea67d9f8bad416d807a0cc799e7",
+   "version": "git version 2.56.0"
+  }
+ },
+ "trace_divergences": 0,
+ "launches": {
+  "1": "run_bgvphhay, killed with the tool session ~09:24 during search phase (25/60 workers started, no outputs, no outcomes read)",
+  "2": "run_hk452b9o, setsid-detached but killed at turn end ~09:58 after 1 external check (stdout of c0001 only; no aggregate read)",
+  "3": "run_m0ton2kg, this result; agent stayed in-turn until completion"
+ },
+ "baseline_context": "single-call certified baseline 11/60 (never credited to state retention)"
+}
