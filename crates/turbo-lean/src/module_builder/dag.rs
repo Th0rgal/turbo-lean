@@ -4826,7 +4826,8 @@ pub(super) fn strip_lake_target_attr_block(s: &str) -> Option<(&str, bool, usize
 }
 
 /// Identifier-like tokens (plus `#command`s and `;`) of each line of `src`, skipping string
-/// literals, char literals and backtick name literals. The scan runs over the whole file, so a
+/// literals, char literals and backtick name literals; a `«...»` identifier is one token. The
+/// scan runs over the whole file, so a
 /// string spanning lines (Lean string gaps) stays a string on its continuation lines.
 pub(super) fn lean_tokens_by_line(src: &str) -> Vec<Vec<&str>> {
     let mut lines = vec![Vec::new()];
@@ -4871,6 +4872,22 @@ pub(super) fn lean_tokens_by_line(src: &str) -> Vec<Vec<&str>> {
             }
         } else if c == ';' {
             line.push(";");
+        } else if c == '«' {
+            // `«...»` is one identifier, whatever words it spells.
+            let mut end = i + c.len_utf8();
+            while let Some(&(j, d)) = chars.peek() {
+                if d == '\n' {
+                    break;
+                }
+                end = j + d.len_utf8();
+                chars.next();
+                if d == '»' {
+                    break;
+                }
+            }
+            line.push(&src[i..end]);
+            prev_ident = true;
+            continue;
         } else if c.is_alphabetic()
             || c == '_'
             || (c == '#' && chars.peek().is_some_and(|(_, d)| d.is_alphabetic()))

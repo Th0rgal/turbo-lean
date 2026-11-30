@@ -3059,6 +3059,37 @@ lean_exe «demo-exe» where
     }
 
     #[test]
+    fn test_guillemet_target_names_are_identifiers_not_keywords() {
+        let dir = make_temp_test_dir("guillemet_keywords");
+        let lf = dir.join("lakefile.lean");
+        let parse = |src: &str| {
+            fs::write(&lf, src).unwrap();
+            parse_lakefile_lean(&dir, &lf, false)
+        };
+        let lakefile = |rest: &str| {
+            format!("import Lake\nopen Lake DSL\npackage demo\nlean_lib Demo where\n  leanOptions := #[⟨`autoImplicit, false⟩]\n{rest}")
+        };
+        // A `«»` target name is one identifier: keywords inside it bind nothing.
+        for name in ["«axiom-audit-controls»", "«where»", "«open-namespace-end»"] {
+            let src = lakefile(&format!("lean_exe {name} where\n  root := `Main\n"));
+            let pkg = parse(&src).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            assert_eq!(
+                pkg.libs[0].lean_options.values().next(),
+                Some(&LeanOptionValue::Bool(false)),
+                "{name}"
+            );
+        }
+        // The same keywords outside `«»` still make the lakefile non-plain.
+        for extra in [
+            "axiom bad : False\n",
+            "lean_exe audit where\n  root := `Main axiom\n",
+        ] {
+            assert!(parse(&lakefile(extra)).is_err(), "{extra}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn test_computed_lean_options_scopes_continuations_and_lexing() {
         let dir = make_temp_test_dir("lean_opts_regress");
         let lf = dir.join("lakefile.lean");
