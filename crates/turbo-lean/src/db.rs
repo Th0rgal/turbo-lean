@@ -1780,10 +1780,14 @@ impl TurboStore {
         }
 
         if let Ok(tx) = self.conn.unchecked_transaction() {
-            let _ = tx.execute(
+            if let Err(error) = tx.execute(
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                 params![action_key],
-            );
+            ) {
+                eprintln!(
+                    "Action hit-count update on cache hit for {action_key} failed: {error:#}"
+                );
+            }
             if needs_touch {
                 let _ = tx.execute(
                     "UPDATE blobs SET last_accessed = ?1
@@ -1815,10 +1819,14 @@ impl TurboStore {
                 if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                     if self.done_outputs_valid(action_key, trust_domain, &outputs) {
                         if let Ok(tx) = self.conn.unchecked_transaction() {
-                            let _ = tx.execute(
+                            if let Err(error) = tx.execute(
                                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                                 params![action_key],
-                            );
+                            ) {
+                                eprintln!(
+                                    "Action hit-count update on singleflight done marker for {action_key} failed: {error:#}"
+                                );
+                            }
                             let _ = tx.commit();
                         }
                         return Ok(SingleflightOutcome::CacheHit {
@@ -2268,7 +2276,10 @@ impl TurboStore {
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
             )?;
             for k in action_keys {
-                let _ = upd.execute(params![k]);
+                // Hit counts are best-effort statistics: report a failed row and keep going.
+                if let Err(error) = upd.execute(params![k]) {
+                    eprintln!("Action hit-count update for {k} failed: {error:#}");
+                }
             }
         }
         tx.commit()?;
@@ -6969,6 +6980,171 @@ mod tests {
         );
         assert_eq!(hit_count("shard_key_alpha")?, 3);
         let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    const HIT_FAIL_ROOT: &str = "TURBO_TEST_HIT_FAIL_ROOT";
+    const HIT_FAIL_PATH: &str = "TURBO_TEST_HIT_FAIL_PATH";
+    const HIT_FAIL_ACTION: &str = "cached_hit_action";
+
+    fn hit_row_fail_keys() -> Vec<String> {
+        ["shard_key_alpha", "shard_key_beta", "shard_key_gamma"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn hit_reports(stderr: &str) -> Vec<&str> {
+        stderr
+            .lines()
+            .filter(|l| l.contains("hit-count update"))
+            .collect()
+    }
+
+    /// libtest captures `eprintln!` in-process, so a test cannot read its own diagnostics: run one
+    /// hit-count path of the store in `dir` in a `--nocapture` child process and return its stderr.
+    #[cfg(unix)]
+    fn hit_failure_stderr(dir: &Path, path: &str) -> Result<String> {
+        use crate::worktree_test_support::TestChild;
+        let _ = fs::remove_file(dir.join("done"));
+        let out = TestChild::command("db::tests::test_hit_count_failure_child")?
+            .env(HIT_FAIL_ROOT, dir)
+            .env(HIT_FAIL_PATH, path)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success() && dir.join("done").exists(),
+            "{path} child failed: {stderr}"
+        );
+        Ok(stderr)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_batch_increment_action_hits_reports_failed_row_and_continues() -> Result<()> {
+        let (dir, mut store) = tmp_store("hit_row_failure")?;
+        let keys = hit_row_fail_keys();
+        let items: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                let receipt = format!("{{\"decl\":\"thm_{k}\"}}");
+                (k.clone(), format!("thm_{k}"), receipt.into_bytes(), 1i64)
+            })
+            .collect();
+        store.batch_publish_theorem_shards("leanprover/lean4:v4.35.0", "trusted", &items)?;
+        let counts = || -> rusqlite::Result<Vec<i64>> {
+            keys.iter()
+                .map(|k| {
+                    store.conn.query_row(
+                        "SELECT hit_count FROM actions WHERE action_key = ?1",
+                        params![k],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .collect()
+        };
+
+        // Control: with every row updatable nothing is reported and every row is bumped.
+        let before = counts()?;
+        let stderr = hit_failure_stderr(&dir, "batch")?;
+        assert!(hit_reports(&stderr).is_empty(), "{stderr}");
+        let bumped: Vec<i64> = before.iter().map(|n| n + 1).collect();
+        assert_eq!(counts()?, bumped);
+
+        // Fail only the middle row's UPDATE: BEGIN, the other rows and COMMIT still succeed.
+        let bad = &keys[1];
+        store.conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_hit_count BEFORE UPDATE OF hit_count ON actions
+             WHEN NEW.action_key = '{bad}'
+             BEGIN SELECT RAISE(ABORT, 'hit_count update rejected'); END;"
+        ))?;
+        let stderr = hit_failure_stderr(&dir, "batch")?;
+        let expected =
+            format!("Action hit-count update for {bad} failed: hit_count update rejected");
+        assert_eq!(hit_reports(&stderr), [expected], "{stderr}");
+        // The child's `batch_increment_action_hits(..)?` returned Ok, and the row after the
+        // failed one was still bumped.
+        assert_eq!(counts()?, [bumped[0] + 1, bumped[1], bumped[2] + 1]);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cached_action_hit_count_failure_is_reported_on_each_hit_path() -> Result<()> {
+        let (dir, mut store) = tmp_store("hit_cached_failure")?;
+        let payload = b"cached output".to_vec();
+        let entry = BlobEntry {
+            blob_hash: store.store_immutable_blob(&payload, "olean", "trusted", 1)?,
+            kind: "olean".to_string(),
+            size_bytes: payload.len() as u64,
+            rel_path: "A.olean".to_string(),
+        };
+        let lease = match store.acquire_singleflight(HIT_FAIL_ACTION, "tc", "olean", "trusted")? {
+            SingleflightOutcome::Leader(l) => l,
+            _ => panic!("expected leader"),
+        };
+        store.publish_action(&lease, &[entry], 5, 0, 0, "trusted")?;
+        drop(lease);
+        let hits = || {
+            store.conn.query_row(
+                "SELECT hit_count FROM actions WHERE action_key = ?1",
+                params![HIT_FAIL_ACTION],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        // `get_cached_action`, and the `.done` marker fast path of `acquire_singleflight`.
+        let paths = [
+            ("cache_hit", "cache hit"),
+            ("done_marker", "singleflight done marker"),
+        ];
+
+        // Control: with an updatable row each path bumps hit_count and reports nothing.
+        for (path, _) in paths {
+            let before = hits()?;
+            let stderr = hit_failure_stderr(&dir, path)?;
+            assert!(hit_reports(&stderr).is_empty(), "{path}: {stderr}");
+            assert_eq!(hits()?, before + 1, "{path}");
+        }
+
+        // A rejected bump is reported on its own path; the child asserts the lookup still hits.
+        store.conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_hit_count BEFORE UPDATE OF hit_count ON actions
+             WHEN NEW.action_key = '{HIT_FAIL_ACTION}'
+             BEGIN SELECT RAISE(ABORT, 'hit_count update rejected'); END;"
+        ))?;
+        for (path, label) in paths {
+            let before = hits()?;
+            let stderr = hit_failure_stderr(&dir, path)?;
+            let expected = format!(
+                "Action hit-count update on {label} for {HIT_FAIL_ACTION} failed: hit_count update rejected"
+            );
+            assert_eq!(hit_reports(&stderr), [expected], "{path}: {stderr}");
+            assert_eq!(hits()?, before, "{path}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_hit_count_failure_child() -> Result<()> {
+        let Some(root) = std::env::var_os(HIT_FAIL_ROOT).map(PathBuf::from) else {
+            return Ok(());
+        };
+        let mut store = TurboStore::open(Some(&root))?;
+        match std::env::var(HIT_FAIL_PATH)?.as_str() {
+            "batch" => store.batch_increment_action_hits(&hit_row_fail_keys())?,
+            "cache_hit" => {
+                let hit = store.get_cached_action(HIT_FAIL_ACTION, "trusted")?;
+                assert!(hit.is_some());
+            }
+            "done_marker" => {
+                let outcome =
+                    store.acquire_singleflight(HIT_FAIL_ACTION, "tc", "olean", "trusted")?;
+                assert!(matches!(outcome, SingleflightOutcome::CacheHit { .. }));
+            }
+            other => panic!("unknown hit-count path {other}"),
+        }
+        fs::write(root.join("done"), b"")?;
         Ok(())
     }
 
