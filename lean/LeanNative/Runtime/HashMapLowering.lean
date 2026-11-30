@@ -286,8 +286,9 @@ On the exclusive array `12` (`n` buckets), over the A1 entries only (no `lean_mk
    `lean_ctor_set(c, 2, _)`, `lean_array_fset(target, j, c)`); a shared cell fails closed;
 3. `lean_dec(source)` (every slot is `lean_box(0)` by then) and continue with `k` on `30 := target`.
 
-The relink reuses the visited cells (Lean's reset/reuse of the unique chain), so the only
-observable difference from `Std` is allocation identity, never the bucket contents or order. -/
+The relink reuses the visited cells (Lean's reset/reuse of the unique chain). Abstract bucket
+contents and order agree with `Std`; physical heap observations differ: allocation identity, and
+the pushed target's capacity (`expandCap` growth, e.g. 8 → 16 buckets gives capacity 30). -/
 
 /-- One relink step: accumulator `50 = (target, cell)`; `bucketThen` selects `target[mkIdx k]`. -/
 def relinkStep : LNIRCode :=

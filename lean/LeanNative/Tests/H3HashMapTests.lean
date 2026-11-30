@@ -483,7 +483,8 @@ private def ks24 : List UInt64 := (List.range 24).map (·.toUInt64 * 0x9E3779B9)
 private def m24 : SM := fromList 8 ks24
 #guard m24.1.buckets.size == 32 && (m24.insert 3 99).1.buckets.size == 64
 #guard resizeOk m24 3
--- Through the lowering, then `get?`/`contains` on the grown map return the `Std` answers.
+-- Through the lowering, then `contains` (only; `get?` is not run here) on the grown map
+-- returns the `Std` answers.
 #guard match insR m24 3 with
   | (_, .ok (.objPtr p, st)) =>
     match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields) with
