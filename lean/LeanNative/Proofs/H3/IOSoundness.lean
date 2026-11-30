@@ -43,6 +43,18 @@ Mechanized soundness proofs for Lean 4's `IO` / `EStateM` runtime lowering (`lea
      `mutantSwapBindEffectOrder_killed`, `mutantUnerasedWorldToken_abi_killed`,
      `mutantUnerasedWorldToken_killed`, `mutantCatchDropsError_killed`,
      `mutantBindNoShortCircuit_killed`, `mutantBindBorrowedUAF_killed`.
+6. **H3.3-IO2 process exit** (`main : IO Unit` / `IO UInt32`, `EST.Out.error` → exit 1 + stderr):
+   - `ioMainExit_ok_code`, `ioMainExit_error_code`, `ioMainExit_error_stderr`,
+     `ioMainOkCode_unit`, `ioMainOkCode_u32`, `evalIOMain_rejects_u64_payload`;
+   - `rtBox_uint32_sound`, `rtUnbox_uint32_sound` (`lean_box_uint32` / `lean_unbox_uint32`);
+   - `lowerIOMain_ok`, `lowerIOMain_error`, `lowerIOMain_sound : IOMainExitSound ioRuntimeTableFull`
+     (the lowered `main` returns exactly `exit.code` and leaves exactly the `IOWorld`);
+   - `mainExit3_witness` (`main : IO UInt32 := pure 3` exits `3`), `mainError_exit1_witness`
+     (exit `1`, `"uncaught exception: " ++ msg` on stderr), `mainCatchSwallows_exit0_witness`;
+   - `main`-boundary mutants refuted against `IOMainExitSound'`:
+     `mutantLowerIOMainExitZero_killed` (`Unit`-only exit model),
+     `mutantLowerIOMainNoShowError_killed` (no stderr line),
+     `mutantLowerIOMainCatchDropsError_killed` (§3.6: `catch` drops the error payload).
 
 Zero `inductive`, `structure`, or spec `def` declarations live in this file so
 `audit-spec --policy strict-proofs` passes with `0 forbidden_scope_decls`.
@@ -93,6 +105,38 @@ theorem ioBoxedBoolVal_sound (b : Bool) :
       .ok (.u64 (if b then 1 else 0), HeapState.empty) := by
   cases b <;> exact ⟨by decide, by simp [ioBoxedBoolVal, Val.owns],
     by simp [ioBoxedBoolVal, Val.wfField], rfl⟩
+
+theorem ioBoxedUInt32Val_isLeanObjVal (c : UInt32) :
+    isLeanObjVal (ioBoxedUInt32Val c) = true :=
+  isTaggedScalarWord_tagSmallWord c.toNat
+
+theorem ioBoxedUInt32Val_sound (c : UInt32) :
+    isLeanObjVal (ioBoxedUInt32Val c) = true ∧
+    (ioBoxedUInt32Val c).owns = false ∧
+    (ioBoxedUInt32Val c).wfField = true :=
+  ⟨ioBoxedUInt32Val_isLeanObjVal c, by simp [ioBoxedUInt32Val, Val.owns],
+    by simp [ioBoxedUInt32Val, Val.wfField]⟩
+
+/-- `lean_box_uint32(c)` on 64-bit is `lean_box(c)`: `UInt32` always fits the 63-bit immediate. -/
+theorem rtBox_uint32_sound (st : HeapState) (c : UInt32) :
+    rtBox [.u64 c.toUInt64] st = .ok (ioBoxedUInt32Val c, st) := by
+  have hlt := c.toNat_lt
+  simp [rtBox, ioBoxedUInt32Val] <;> omega
+
+/-- `lean_unbox_uint32(lean_box_uint32(c)) = c` (64-bit). -/
+theorem rtUnbox_uint32_sound (st : HeapState) (c : UInt32) :
+    rtUnbox [ioBoxedUInt32Val c] st = .ok (.u64 c.toUInt64, st) := by
+  have htag : (tagSmallWord c.toNat &&& 1) == 1 := isTaggedScalarWord_tagSmallWord c.toNat
+  have hle : c.toNat ≤ maxSmallNat .x86_64 := by
+    have := c.toNat_lt
+    have h : maxSmallNat .x86_64 = 2 ^ 63 - 1 := by decide
+    omega
+  have huntag := untagSmallWord_tagSmallWord hle
+  have hconv : UInt64.ofNat c.toNat = c.toUInt64 := by
+    apply UInt64.toNat_inj.mp
+    have := c.toNat_lt
+    simp <;> omega
+  simp only [rtUnbox, ioBoxedUInt32Val, htag, ite_true, huntag, hconv]
 
 /-- B1 runtime distinctness: `pure ()` (`lean_box(0) = .u64 1`) and `pure (n : UInt64)`
     (`lean_box_uint64(n) = .objPtr boxId`) are strictly distinct for every `n : UInt64`
@@ -2705,6 +2749,8 @@ theorem lowerIOActionInto_externCallsIOAbiConformant (resVar tmp : VarId) (ren :
     exact ⟨Or.inl ⟨.ioMkWorld, rfl, rfl⟩, Or.inl ⟨.ioResultMkOk, rfl, rfl⟩, hk⟩
   | pureU64 _ =>
     exact ⟨Or.inl ⟨.boxUInt64, rfl, rfl⟩, Or.inl ⟨.ioResultMkOk, rfl, rfl⟩, hk⟩
+  | pureU32 _ =>
+    exact ⟨Or.inl ⟨.box, rfl, rfl⟩, Or.inl ⟨.ioResultMkOk, rfl, rfl⟩, hk⟩
   | pureBool _ =>
     exact ⟨Or.inl ⟨.box, rfl, rfl⟩, Or.inl ⟨.ioResultMkOk, rfl, rfl⟩, hk⟩
   | pureStr s =>
@@ -2755,6 +2801,7 @@ theorem valRefinesIOSrc_mono {st st' : HeapState} (hext : HeapLiveExtends st st'
   cases sv with
   | unit => exact h
   | u64 _ => exact valRepresentsBoxedUInt64_mono hext h
+  | u32 _ => exact h
   | bool _ => exact h
   | str s =>
     obtain ⟨strId, rfl, hstr⟩ := h
@@ -2766,6 +2813,7 @@ theorem valRefinesIOSrc_isLeanObjVal {st : HeapState} {sv : IOSrcVal} {v : Val}
   cases sv with
   | unit => subst h; decide
   | u64 _ => obtain ⟨_, _, rfl, _⟩ := h; rfl
+  | u32 c => subst h; exact (ioBoxedUInt32Val_sound c).1
   | bool b => subst h; exact (ioBoxedBoolVal_sound b).1
   | str _ => obtain ⟨_, rfl, _⟩ := h; rfl
   | ioErr _ => obtain ⟨_, _, _, rfl, _⟩ := h; rfl
@@ -2775,6 +2823,7 @@ theorem valRefinesIOSrc_wfField {st : HeapState} {sv : IOSrcVal} {v : Val}
   cases sv with
   | unit => subst h; decide
   | u64 _ => obtain ⟨_, _, rfl, _⟩ := h; rfl
+  | u32 c => subst h; exact (ioBoxedUInt32Val_sound c).2.2
   | bool b => subst h; exact (ioBoxedBoolVal_sound b).2.2.1
   | str _ => obtain ⟨_, rfl, _⟩ := h; rfl
   | ioErr _ => obtain ⟨_, _, _, rfl, _⟩ := h; rfl
@@ -2820,6 +2869,7 @@ private theorem valRefinesIOResult_after_setObjRc_pos {st : HeapState} {res : IO
       ⟨hobj, keepId, o, rfl, setObjRc_liveHeapObj_pos_io hpos hlive, htag, hof, hsf⟩, ?_⟩
     cases sv with
     | unit => exact href
+    | u32 _ => exact href
     | bool _ => exact href
     | u64 u =>
       obtain ⟨bid, ob, rfl, hlb, htb, hofb, hsfb⟩ := href
@@ -2899,6 +2949,7 @@ private theorem valRefinesIOResult_after_setObjRc_zero {st : HeapState} {res : I
       ⟨hobj, keepId, o, rfl, hliveKeep', htag, hof, hsf⟩, ?_⟩
     cases sv with
     | unit => exact href
+    | u32 _ => exact href
     | bool _ => exact href
     | u64 u =>
       obtain ⟨bid, ob, rfl, hlb, htb, hofb, hsfb⟩ := href
@@ -3064,6 +3115,11 @@ private theorem decRefVal_scope_exit_io {st0 st : HeapState} {sv : IOSrcVal} {re
     subst hEq
     refine ⟨st, rfl, hkeep, hext0, ?_, hb, ha, hc⟩
     intro id; have h := hown id; simpa [ioWorldTokenVal, objPtrCount] using h
+  | u32 c =>
+    have hEq : vDrop = ioBoxedUInt32Val c := hdrop
+    subst hEq
+    refine ⟨st, rfl, hkeep, hext0, ?_, hb, ha, hc⟩
+    intro id; have h := hown id; simpa [ioBoxedUInt32Val, objPtrCount] using h
   | bool b =>
     have hEq : vDrop = ioBoxedBoolVal b := hdrop
     subst hEq
@@ -3288,6 +3344,7 @@ private theorem evalIncRef_of_valRefinesIOSrc_io {st : HeapState} {env : VarEnv}
   have hvCond : (fun v => match v with | .objPtr id => st.getObjRefCount id ≠ 0 | .u64 _ => True | _ => False) v := by
     cases sv with
     | unit => rw [hrev]; trivial
+    | u32 _ => rw [hrev]; trivial
     | bool _ => rw [hrev]; trivial
     | u64 _ =>
       obtain ⟨oid, o, rfl, hlive, _⟩ := hrev
@@ -3425,6 +3482,49 @@ theorem lowerIOActionInto_sound {fuel : Nat} {P : Val → HeapState → Prop}
     · exact hb2
     · exact ha2
     · exact hc2
+  | pureU32 c =>
+    cases heval
+    have hbox := rtBox_uint32_sound st c
+    obtain ⟨objId, st1, hmk, hok, hrc1, hworld1, hext1, hb1⟩ :=
+      rtIOResultMkOk_sound hb (a := ioBoxedUInt32Val c) (ioBoxedUInt32Val_sound c).1
+    have hst1Eq : (objId, st1) = st.allocHeapCtor ioResultOkTag [ioBoxedUInt32Val c] [] := by
+      simp [rtIOResultMkOk, allocIOResultOk, (ioBoxedUInt32Val_sound c).1] at hmk
+      exact Prod.ext hmk.1.symm hmk.2.symm
+    have ha1 : HeapAcyclic st1 := by
+      rw [show st1 = (st.allocHeapCtor ioResultOkTag [ioBoxedUInt32Val c] []).2 from congrArg Prod.snd hst1Eq]
+      exact allocHeapCtor_preserves_acyclic hb ha ioResultOkTag [ioBoxedUInt32Val c] []
+        (fun _ h => by simp [ioBoxedUInt32Val] at h)
+    have hc1 : HeapClosed st1 := by
+      rw [show st1 = (st.allocHeapCtor ioResultOkTag [ioBoxedUInt32Val c] []).2 from congrArg Prod.snd hst1Eq]
+      exact allocHeapCtor_preserves_closed hb hc ioResultOkTag [ioBoxedUInt32Val c] []
+        (fun _ h => by simp [ioBoxedUInt32Val] at h)
+    have hown1 : OwnedWithFrame st st1 (fun _ => 0) [.objPtr objId] := by
+      rw [show objId = (st.allocHeapCtor ioResultOkTag [ioBoxedUInt32Val c] []).1 from congrArg Prod.fst hst1Eq,
+          show st1 = (st.allocHeapCtor ioResultOkTag [ioBoxedUInt32Val c] []).2 from congrArg Prod.snd hst1Eq]
+      exact ownedWithFrame_allocHeapCtor_fresh_io hb ioResultOkTag [ioBoxedUInt32Val c] []
+        (fun _ => by simp [ioBoxedUInt32Val, objPtrCount])
+    have hstep :
+        evalCodeRt ioRuntimeTableFull fuel env st (lowerIOActionInto resVar tmp ren (.pureU32 c) k) =
+          evalCodeRt ioRuntimeTableFull fuel
+            (((env.bind tmp (.u64 c.toUInt64)).bind (tmp + 1) (ioBoxedUInt32Val c)).bind resVar (.objPtr objId))
+            st1 k := by
+      simp [lowerIOActionInto, evalCodeRt, evalExprRt, evalExpr, evalScalarExpr, evalVarList,
+        ioRuntimeTableFull_sym, IORtSym.entry, IORtSym.sem, hbox, hmk]
+    rw [hstep]
+    apply hk (.objPtr objId) st1
+      (((env.bind tmp (.u64 c.toUInt64)).bind (tmp + 1) (ioBoxedUInt32Val c)).bind resVar (.objPtr objId))
+    · simp
+    · intro x hlt hne
+      have h1 : (x == resVar) = false := beq_false_of_ne hne
+      have h2 : (x == tmp + 1) = false := beq_false_of_ne (by omega)
+      have h3 : (x == tmp) = false := beq_false_of_ne (by omega)
+      simp [VarEnv.bind, h1, h2, h3]
+    · exact ⟨by rw [hworld1, hw], objId, ioBoxedUInt32Val c, rfl, hrc1, hok, rfl⟩
+    · exact heapExtends_imp_heapLiveExtends hext1
+    · exact hown1
+    · exact hb1
+    · exact ha1
+    · exact hc1
   | pureBool b =>
     cases heval
     have hbox := rtBox_bool_sound st b
@@ -3544,6 +3644,7 @@ theorem lowerIOActionInto_sound {fuel : Nat} {P : Val → HeapState → Prop}
         intro id hid; simp only [List.mem_singleton] at hid
         cases sv with
         | unit => rw [hrvx1] at hid; cases hid
+        | u32 _ => rw [hrvx1] at hid; cases hid
         | bool _ => rw [hrvx1] at hid; cases hid
         | u64 _ => obtain ⟨oid, o, hEq, hlive, _⟩ := hrvx1; rw [hEq] at hid; cases hid; exact liveHeapObj_rc_ne_zero_cl hlive
         | str _ => obtain ⟨sid, hEq, hstr⟩ := hrvx1; rw [hEq] at hid; cases hid; obtain ⟨_, hl, _⟩ := readStr_liveHeapObj_io hstr; exact liveHeapObj_rc_ne_zero_cl hl
@@ -4389,6 +4490,7 @@ theorem lowerIOActionInto_sound {fuel : Nat} {P : Val → HeapState → Prop}
           have hownP := hown01'
           cases sv1 with
           | unit => exact hrefPayload
+          | u32 _ => exact hrefPayload
           | bool _ => exact hrefPayload
           | u64 u =>
             obtain ⟨bid, ob, rfl, hlb, htb, hofb, hsfb⟩ := hrefPayload
@@ -4462,6 +4564,11 @@ theorem lowerIOActionInto_sound {fuel : Nat} {P : Val → HeapState → Prop}
             subst hEq
             simp [HeapState.evalDecRef, hfresh2, ioWorldTokenVal]
             simpa [decRefVal, ioWorldTokenVal] using hdecPayload
+          | u32 c =>
+            have hEq : vPayload = ioBoxedUInt32Val c := hrefPayload
+            subst hEq
+            simp [HeapState.evalDecRef, hfresh2, ioBoxedUInt32Val]
+            simpa [decRefVal, ioBoxedUInt32Val] using hdecPayload
           | bool b =>
             have hEq : vPayload = ioBoxedBoolVal b := hrefPayload
             subst hEq
@@ -5435,6 +5542,339 @@ theorem mutantBindBorrowedUAF_killed :
       evalCodeRt, evalExprRt, evalExpr, evalScalarExpr, evalVarList, HeapState.evalIncRef,
       HeapState.evalDecRef, VarEnv.bind, IOVarRename.update, ioRuntimeTableFull_sym,
       IORtSym.entry, IORtSym.sem, hbox, hmkOk, hisOk, hgetVal, hdecBoth, st3, hincUAF]
+  rw [hmut] at hrun
+  cases hrun
+
+/-! ## 8. H3.3-IO2: `main` process exit (exit code, `lean_io_result_show_error` on stderr) -/
+
+theorem ioMainExit_ok_code (code : UInt32) : (IOMainExit.ok code).code = code := rfl
+
+theorem ioMainExit_error_code (msg : String) : (IOMainExit.error msg).code = 1 := rfl
+
+/-- The line `lean_io_result_show_error` appends is exactly the prefix plus the payload. -/
+theorem ioMainExit_error_stderr (prior : List String) (msg : String) :
+    (IOMainExit.error msg).stderrLines prior = prior ++ [ioUncaughtExceptionPrefix ++ msg] := rfl
+
+/-- `main : IO Unit` exits `0`; `main : IO UInt32` exits with the returned value. -/
+theorem ioMainOkCode_unit : ioMainOkCode? .unit = some 0 := rfl
+
+theorem ioMainOkCode_u32 (code : UInt32) : ioMainOkCode? (.u32 code) = some code := rfl
+
+theorem evalIOMain_error (env : IOSrcEnv) (w : IOWorld) (act : IOAction) (msg : String) (w1 : IOWorld)
+    (h : evalIOAction env w act = .ok (.error msg w1)) :
+    evalIOMain env w act = .ok (.error msg, w1.recordShowError msg) := by
+  simp [evalIOMain, h]
+
+theorem evalIOMain_ok (env : IOSrcEnv) (w : IOWorld) (act : IOAction) (sv : IOSrcVal) (w1 : IOWorld)
+    (code : UInt32) (h : evalIOAction env w act = .ok (.ok sv w1))
+    (hcode : ioMainOkCode? sv = some code) :
+    evalIOMain env w act = .ok (.ok code, w1) := by
+  simp [evalIOMain, h, hcode]
+
+/-- A `main` body returning neither `Unit` nor `UInt32` has no process exit: `evalIOMain` refuses
+    it rather than inventing an exit code. -/
+theorem evalIOMain_rejects_u64_payload :
+    evalIOMain IOSrcEnv.empty IOWorld.empty (.pureU64 7) =
+      .error (.typeError "evalIOMain: main must return Unit or UInt32") := rfl
+
+private theorem envRefines_to_ren (bound : VarId) {st : HeapState} {senv : IOSrcEnv} {env : VarEnv}
+    (href : EnvRefinesIOSrc bound st senv env) :
+    EnvRefinesIOSrcRen bound (bound + 2) id st senv env := by
+  intro x sv hx
+  obtain ⟨hlt, v, hv, hrel⟩ := href x sv hx
+  exact ⟨Nat.lt_trans hlt (Nat.lt_add_of_pos_right (by decide)), Nat.ne_of_lt hlt, v, hv, hrel⟩
+
+/-- Every `main` lowerer here is `lowerIOActionInto bound (bound + 2) id act epi` for some
+    epilogue `epi`: run the body with `lowerIOActionInto_sound`, then the epilogue on the
+    `EST.Out` it left in `bound`. -/
+private theorem lowerIOActionInto_main_run {fuel bound : Nat} {senv : IOSrcEnv} {env : VarEnv}
+    {st : HeapState} {w : IOWorld} {act : IOAction} {res : IOSrcResult} {epi : LNIRCode}
+    {P : Val → HeapState → Prop}
+    (hb : HeapIdsBounded st) (ha : HeapAcyclic st) (hc : HeapClosed st)
+    (hw : readIOWorld st = .ok w) (href : EnvRefinesIOSrc bound st senv env)
+    (hact : evalIOAction senv w act = .ok res)
+    (hk : ∀ vRes st1 env1, env1 bound = some vRes → ValRefinesIOResult st1 res vRes →
+      ∃ vF stF, evalCodeRt ioRuntimeTableFull fuel env1 st1 epi = .ok (vF, stF) ∧ P vF stF) :
+    ∃ vF stF,
+      evalCodeRt ioRuntimeTableFull fuel env st (lowerIOActionInto bound (bound + 2) id act epi) =
+        .ok (vF, stF) ∧ P vF stF :=
+  lowerIOActionInto_sound (by omega) hb ha hc hw (envRefines_to_ren bound href) hact
+    (fun vRes st1 env1 hres _ hrefR _ _ _ _ _ => hk vRes st1 env1 hres hrefR)
+
+/-- `lean_unbox_uint32(lean_io_result_get_value(res))` on a payload refining `sv` is the exit
+    code `ioMainOkCode? sv` (`lean_box(0)` for `Unit` unboxes to the emitted constant `0`). -/
+private theorem rtUnbox_ioMainOkCode {st : HeapState} {sv : IOSrcVal} {payload : Val} {code : UInt32}
+    (href : ValRefinesIOSrc st sv payload) (hcode : ioMainOkCode? sv = some code) :
+    rtUnbox [payload] st = .ok (.u64 code.toUInt64, st) := by
+  cases sv with
+  | unit =>
+    simp only [ioMainOkCode?, Option.some.injEq] at hcode
+    subst hcode
+    have hEq : payload = ioWorldTokenVal := href
+    subst hEq
+    rfl
+  | u32 c =>
+    simp only [ioMainOkCode?, Option.some.injEq] at hcode
+    subst hcode
+    have hEq : payload = ioBoxedUInt32Val c := href
+    subst hEq
+    exact rtUnbox_uint32_sound st _
+  | u64 _ => simp [ioMainOkCode?] at hcode
+  | bool _ => simp [ioMainOkCode?] at hcode
+  | str _ => simp [ioMainOkCode?] at hcode
+  | ioErr _ => simp [ioMainOkCode?] at hcode
+
+/-- `lowerIOMain` on an `EST.Out.ok sv` body: the lowered `main` returns `ioMainOkCode? sv`
+    (`Unit ↦ 0`, `UInt32 c ↦ c`) and leaves the world unchanged. -/
+theorem lowerIOMain_ok {fuel bound : Nat} {senv : IOSrcEnv} {env : VarEnv} {st : HeapState}
+    {w w1 : IOWorld} {act : IOAction} {sv : IOSrcVal} {code : UInt32}
+    (hb : HeapIdsBounded st) (ha : HeapAcyclic st) (hc : HeapClosed st)
+    (hw : readIOWorld st = .ok w) (href : EnvRefinesIOSrc bound st senv env)
+    (hact : evalIOAction senv w act = .ok (.ok sv w1)) (hcode : ioMainOkCode? sv = some code) :
+    ∃ st',
+      evalCodeRt ioRuntimeTableFull fuel env st (lowerIOMain bound act) = .ok (.u64 code.toUInt64, st') ∧
+      readIOWorld st' = .ok w1 := by
+  have hk : ∀ vRes st1 env1, env1 bound = some vRes → ValRefinesIOResult st1 (.ok sv w1) vRes →
+      ∃ vF stF, evalCodeRt ioRuntimeTableFull fuel env1 st1 (ioMainEpilogue bound) = .ok (vF, stF) ∧
+        (vF = .u64 code.toUInt64 ∧ readIOWorld stF = .ok w1) := by
+    intro vRes st1 env1 hres hrefR
+    obtain ⟨hw1, objId, payload, hv, _, hok, hpay⟩ := hrefR
+    subst hv
+    refine ⟨.u64 code.toUInt64, st1, ?_, rfl, hw1⟩
+    simp [ioMainEpilogue, evalCodeRt, evalExprRt, evalVarList, hres, ioRuntimeTableFull_sym,
+      IORtSym.entry, IORtSym.sem, rtIOResultIsOk_of_ok hok, rtIOResultGetValue_of_ok hok,
+      rtUnbox_ioMainOkCode hpay hcode]
+  obtain ⟨vF, stF, hrun, hv, hwF⟩ := lowerIOActionInto_main_run hb ha hc hw href hact hk
+  subst hv
+  exact ⟨stF, hrun, hwF⟩
+
+/-- `lowerIOMain` on an `EST.Out.error` body: the runtime calls `lean_io_result_show_error`,
+    which appends `"uncaught exception: " ++ msg` to stderr, and `main` returns `1`. -/
+theorem lowerIOMain_error {fuel bound : Nat} {senv : IOSrcEnv} {env : VarEnv} {st : HeapState}
+    {w w1 : IOWorld} {act : IOAction} {msg : String}
+    (hb : HeapIdsBounded st) (ha : HeapAcyclic st) (hc : HeapClosed st)
+    (hw : readIOWorld st = .ok w) (href : EnvRefinesIOSrc bound st senv env)
+    (hact : evalIOAction senv w act = .ok (.error msg w1)) :
+    ∃ st',
+      evalCodeRt ioRuntimeTableFull fuel env st (lowerIOMain bound act) =
+        .ok (.u64 (IOMainExit.error msg).code.toUInt64, st') ∧
+      readIOWorld st' = .ok (w1.recordShowError msg) := by
+  have hk : ∀ vRes st1 env1, env1 bound = some vRes → ValRefinesIOResult st1 (.error msg w1) vRes →
+      ∃ vF stF, evalCodeRt ioRuntimeTableFull fuel env1 st1 (ioMainEpilogue bound) = .ok (vF, stF) ∧
+        (vF = .u64 (IOMainExit.error msg).code.toUInt64 ∧
+          readIOWorld stF = .ok (w1.recordShowError msg)) := by
+    intro vRes st1 env1 hres hrefR
+    obtain ⟨hw1, objId, errVal, hv, _, herr, hue⟩ := hrefR
+    subst hv
+    refine ⟨.u64 1, writeIOWorld st1 (w1.recordShowError msg), ?_, rfl,
+      readIOWorld_writeIOWorld st1 _⟩
+    simp [ioMainEpilogue, evalCodeRt, evalExprRt, evalExpr, evalScalarExpr, evalVarList, hres,
+      ioRuntimeTableFull_sym, IORtSym.entry, IORtSym.sem, rtIOResultIsOk_of_error herr,
+      rtIOResultShowError_sound herr hue hw1]
+  obtain ⟨vF, stF, hrun, hv, hwF⟩ := lowerIOActionInto_main_run hb ha hc hw href hact hk
+  subst hv
+  exact ⟨stF, hrun, hwF⟩
+
+/-- `lowerIOMain` refines `evalIOMain` for every `main` body the IO1 lowerer already simulates:
+    the lowered `main` returns exactly the exit code and leaves exactly the world. -/
+theorem lowerIOMain_sound : IOMainExitSound ioRuntimeTableFull := by
+  intro fuel bound senv env st w act exit w' hb ha hc hw href heval
+  cases hact : evalIOAction senv w act with
+  | error err => simp [evalIOMain, hact] at heval
+  | ok res =>
+    cases res with
+    | ok sv w0 =>
+      cases hcode : ioMainOkCode? sv with
+      | none => simp [evalIOMain, hact, hcode] at heval
+      | some code =>
+        simp [evalIOMain, hact, hcode] at heval
+        rcases heval with ⟨rfl, rfl⟩
+        exact lowerIOMain_ok hb ha hc hw href hact hcode
+    | error msg w0 =>
+      simp [evalIOMain, hact] at heval
+      rcases heval with ⟨rfl, rfl⟩
+      exact lowerIOMain_error hb ha hc hw href hact
+
+/-- `main : IO UInt32 := pure 3` exits with code `3`, end to end through `lowerIOMain`. -/
+theorem mainExit3_witness :
+    evalIOMain IOSrcEnv.empty IOWorld.empty witnessMainExit3Action = .ok (.ok 3, IOWorld.empty) ∧
+    (IOMainExit.ok 3).code = 3 ∧
+    ∃ st', evalCodeRt ioRuntimeTableFull 8 VarEnv.empty HeapState.empty
+      (lowerIOMain 0 witnessMainExit3Action) = .ok (.u64 3, st') := by
+  refine ⟨rfl, rfl, ?_⟩
+  obtain ⟨st', hrun, _⟩ :=
+    lowerIOMain_sound 8 0 IOSrcEnv.empty VarEnv.empty HeapState.empty IOWorld.empty
+      witnessMainExit3Action (.ok 3) IOWorld.empty heapIdsBounded_empty heapAcyclic_empty
+      heapClosed_empty readIOWorld_empty (envRefinesIOSrc_empty 0 _) rfl
+  exact ⟨st', hrun⟩
+
+/-- `throw (IO.userError "boom")` as `main`: exit code 1, and stderr is exactly
+    `uncaught exception: boom`. -/
+theorem mainError_exit1_witness :
+    evalIOMain IOSrcEnv.empty IOWorld.empty witnessMainThrowAction =
+      .ok (.error "boom", IOWorld.empty.recordShowError "boom") ∧
+    (IOMainExit.error "boom").code = 1 ∧
+    (IOMainExit.error "boom").stderrLines [] = ["uncaught exception: boom"] := by
+  refine ⟨rfl, rfl, ?_⟩
+  simp [IOMainExit.stderrLines, ioUncaughtExceptionPrefix]
+
+/-- A `catch` that handles the error returns `EST.Out.ok ()`, so `main : IO Unit` exits 0 and adds
+    nothing to stderr. -/
+theorem mainCatchSwallows_exit0_witness :
+    evalIOMain IOSrcEnv.empty IOWorld.empty
+      (.tryCatch 0 (.bind 1 (.pureStr "boom") (.throwUser 1)) (.pureUnit)) =
+      .ok (.ok 0, IOWorld.empty) ∧
+    (IOMainExit.ok 0).code = 0 ∧
+    (IOMainExit.ok 0).stderrLines [] = [] := ⟨rfl, rfl, rfl⟩
+
+/-- `main`-boundary mutant A (`Unit`-only exit model: every `EST.Out.ok` exits `0`) is refuted
+    against `IOMainExitSound'`: `main : IO UInt32 := pure 3` must exit `3`, the mutant exits `0`. -/
+theorem mutantLowerIOMainExitZero_killed :
+    ¬ IOMainExitSound' ioRuntimeTableFull mutantLowerIOMainExitZero := by
+  intro hsound
+  obtain ⟨st', hrun, _⟩ :=
+    hsound 8 0 IOSrcEnv.empty VarEnv.empty HeapState.empty IOWorld.empty
+      witnessMainExit3Action (.ok 3) IOWorld.empty heapIdsBounded_empty heapAcyclic_empty
+      heapClosed_empty readIOWorld_empty (envRefinesIOSrc_empty 0 _) rfl
+  have hact : evalIOAction IOSrcEnv.empty IOWorld.empty witnessMainExit3Action =
+      .ok (.ok (.u32 3) IOWorld.empty) := rfl
+  have hk : ∀ vRes st1 env1, env1 0 = some vRes →
+      ValRefinesIOResult st1 (.ok (.u32 3) IOWorld.empty) vRes →
+      ∃ vF stF, evalCodeRt ioRuntimeTableFull 8 env1 st1 (mutantIOMainEpilogueExitZero 0) =
+        .ok (vF, stF) ∧ vF = .u64 0 := by
+    intro vRes st1 env1 hres hrefR
+    obtain ⟨_, objId, payload, hv, _, hok, _⟩ := hrefR
+    subst hv
+    refine ⟨.u64 0, st1, ?_, rfl⟩
+    simp [mutantIOMainEpilogueExitZero, evalCodeRt, evalExprRt, evalExpr, evalScalarExpr,
+      evalVarList, hres, ioRuntimeTableFull_sym, IORtSym.entry, IORtSym.sem,
+      rtIOResultIsOk_of_ok hok]
+  obtain ⟨vF, stF, hmut, hv⟩ :=
+    lowerIOActionInto_main_run heapIdsBounded_empty heapAcyclic_empty heapClosed_empty
+      readIOWorld_empty (envRefinesIOSrc_empty 0 _) hact hk
+  subst hv
+  have hlow : mutantLowerIOMainExitZero 0 witnessMainExit3Action =
+      lowerIOActionInto 0 (0 + 2) id witnessMainExit3Action (mutantIOMainEpilogueExitZero 0) := rfl
+  rw [hlow, hmut] at hrun
+  simp at hrun
+  exact absurd hrun.1 (by decide)
+
+/-- `main`-boundary mutant B (error branch skips `lean_io_result_show_error`) is refuted against
+    `IOMainExitSound'`: `throw (IO.userError "boom")` must leave `uncaught exception: boom` on
+    stderr, the mutant leaves stderr empty. -/
+theorem mutantLowerIOMainNoShowError_killed :
+    ¬ IOMainExitSound' ioRuntimeTableFull mutantLowerIOMainNoShowError := by
+  intro hsound
+  obtain ⟨st', hrun, hw'⟩ :=
+    hsound 8 1 IOSrcEnv.empty VarEnv.empty HeapState.empty IOWorld.empty
+      witnessMainThrowAction (.error "boom") (IOWorld.empty.recordShowError "boom")
+      heapIdsBounded_empty heapAcyclic_empty heapClosed_empty readIOWorld_empty
+      (envRefinesIOSrc_empty 1 _) rfl
+  have hact : evalIOAction IOSrcEnv.empty IOWorld.empty witnessMainThrowAction =
+      .ok (.error "boom" IOWorld.empty) := rfl
+  have hk : ∀ vRes st1 env1, env1 1 = some vRes →
+      ValRefinesIOResult st1 (.error "boom" IOWorld.empty) vRes →
+      ∃ vF stF, evalCodeRt ioRuntimeTableFull 8 env1 st1 (mutantIOMainEpilogueNoShowError 1) =
+        .ok (vF, stF) ∧ readIOWorld stF = .ok IOWorld.empty := by
+    intro vRes st1 env1 hres hrefR
+    obtain ⟨hw1, objId, errVal, hv, _, herr, _⟩ := hrefR
+    subst hv
+    refine ⟨.u64 1, st1, ?_, hw1⟩
+    simp [mutantIOMainEpilogueNoShowError, evalCodeRt, evalExprRt, evalExpr, evalScalarExpr,
+      evalVarList, hres, ioRuntimeTableFull_sym, IORtSym.entry, IORtSym.sem,
+      rtIOResultIsOk_of_error herr]
+  obtain ⟨vF, stF, hmut, hwF⟩ :=
+    lowerIOActionInto_main_run heapIdsBounded_empty heapAcyclic_empty heapClosed_empty
+      readIOWorld_empty (envRefinesIOSrc_empty 1 _) hact hk
+  have hlow : mutantLowerIOMainNoShowError 1 witnessMainThrowAction =
+      lowerIOActionInto 1 (1 + 2) id witnessMainThrowAction (mutantIOMainEpilogueNoShowError 1) := rfl
+  rw [hlow, hmut] at hrun
+  simp only [Except.ok.injEq, Prod.mk.injEq] at hrun
+  obtain ⟨_, rfl⟩ := hrun
+  rw [hwF] at hw'
+  have hstderr := congrArg IOWorld.stderr (Except.ok.inj hw')
+  simp [IOWorld.recordShowError, IOWorld.empty] at hstderr
+
+/-- `main`-boundary mutant C (the §3.6 IO2 mutant: `catch` drops the error payload, lowered as a
+    whole `main` with the real epilogue) is refuted against `IOMainExitSound'`. The `main`
+    catches `IO.userError "boom"` and prints the payload to stderr, so the real program exits `0`
+    with `stderr = ["boom"]`; the mutant hands the handler the world token, `errMessage` reads
+    field 0 of a scalar, and the lowered `main` faults instead of exiting. -/
+theorem mutantLowerIOMainCatchDropsError_killed :
+    ¬ IOMainExitSound' ioRuntimeTableFull mutantLowerIOMainCatchDropsError := by
+  intro hsound
+  let ps := HeapState.empty.allocStr "boom"
+  have hbS : HeapIdsBounded ps.2 :=
+    allocHeapCtor_preserves_bounded heapIdsBounded_empty strTag [] [bytesVal (utf8Layout "boom").data]
+  have haS : HeapAcyclic ps.2 :=
+    allocHeapCtor_preserves_acyclic heapIdsBounded_empty heapAcyclic_empty strTag []
+      [bytesVal (utf8Layout "boom").data] (fun _ h => by cases h)
+  have hcS : HeapClosed ps.2 :=
+    allocHeapCtor_preserves_closed heapIdsBounded_empty heapClosed_empty strTag []
+      [bytesVal (utf8Layout "boom").data] (fun _ h => by cases h)
+  have hstrS : ps.2.readStr ps.1 = .ok "boom" := (readStr_allocStr HeapState.empty "boom").1
+  have hrcS : ps.2.getObjRefCount ps.1 = 1 :=
+    (allocHeapCtor_live_cl heapIdsBounded_empty strTag [] [bytesVal (utf8Layout "boom").data]).2
+  have hleS : ps.1 ≤ ps.2.nextId := getObjRefCount_le_nextId_io hbS (by omega)
+  let pe := ps.2.allocHeapCtor ioErrorUserTag [.objPtr ps.1] []
+  let st0 := pe.2
+  have hliveE := allocHeapCtor_live_cl hbS ioErrorUserTag [.objPtr ps.1] []
+  have hb0 : HeapIdsBounded st0 := allocHeapCtor_preserves_bounded_cl hbS ioErrorUserTag [.objPtr ps.1] []
+  have ha0 : HeapAcyclic st0 :=
+    allocHeapCtor_preserves_acyclic hbS haS ioErrorUserTag [.objPtr ps.1] []
+      (fun id hid => by simp at hid; subst hid; exact hleS)
+  have hc0 : HeapClosed st0 :=
+    allocHeapCtor_preserves_closed hbS hcS ioErrorUserTag [.objPtr ps.1] []
+      (fun id hid => by simp at hid; subst hid; omega)
+  have hrepE0 : ValRepresentsIOUserError st0 (.objPtr pe.1) "boom" :=
+    ⟨pe.1, _, ps.1, rfl, hliveE.1, rfl, rfl, rfl,
+      readStr_mono (allocHeapCtor_extends hbS ioErrorUserTag [.objPtr ps.1] []) hstrS⟩
+  have hw0 : readIOWorld st0 = .ok IOWorld.empty := by
+    rw [allocHeapCtor_preserves_readIOWorld, allocStr_preserves_readIOWorld, readIOWorld_empty]
+  let senv : IOSrcEnv := fun x => if x == 0 then some (.ioErr "boom") else none
+  let env : VarEnv := VarEnv.empty.bind 0 (.objPtr pe.1)
+  have href0 : EnvRefinesIOSrc 4 st0 senv env := by
+    intro x sv hx
+    by_cases h0 : x = 0
+    · subst h0; simp [senv] at hx; subst hx
+      exact ⟨by decide, .objPtr pe.1, by simp [env], hrepE0⟩
+    · simp [senv, h0] at hx
+  let act : IOAction := .tryCatch 1 (.throwErr 0) (.bind 2 (.errMessage 1) (.putStr .stderr 2))
+  have heval : evalIOMain senv IOWorld.empty act =
+      .ok (.ok 0, IOWorld.empty.appendOut .stderr "boom") := rfl
+  obtain ⟨st', hrun, _⟩ :=
+    hsound 8 4 senv env st0 IOWorld.empty act (.ok 0) (IOWorld.empty.appendOut .stderr "boom")
+      hb0 ha0 hc0 hw0 href0 heval
+  -- Step `throwErr 0` symbolically: incRef pe.1 (rc 1 -> 2), mkError (resId, rc 1)
+  have hrcE0 : st0.getObjRefCount pe.1 = 1 := hliveE.2
+  obtain ⟨st1, hinc1, hnid1, _, _, hself1, hother1⟩ := incRefObj_ok_of_rc_ne_zero (st := st0) (objId := pe.1) (by omega)
+  have hprops1 := incRefObj_properties hb0 ha0 hinc1
+  obtain ⟨resId, st2, hmkErr, hrepRes, hrcRes, _, hext2, _⟩ :=
+    rtIOResultMkError_sound hprops1.2.1 (e := .objPtr pe.1) rfl
+  have hst2Eq : (resId, st2) = st1.allocHeapCtor ioResultErrorTag [.objPtr pe.1] [] := by
+    simp [rtIOResultMkError, allocIOResultError, isLeanObjVal] at hmkErr
+    exact Prod.ext hmkErr.1.symm hmkErr.2.symm
+  have hfst2 : resId = st1.nextId + 1 := congrArg Prod.fst hst2Eq
+  have hleE1 : pe.1 ≤ st1.nextId := getObjRefCount_le_nextId_io hprops1.2.1 (by omega)
+  have hneER : pe.1 ≠ resId := by omega
+  have hrcE2 : st2.getObjRefCount pe.1 = 2 := by
+    have h2 := hext2.2.1 pe.1 (by omega); omega
+  have hliveRes2 : st2.liveHeapObj resId = .ok ⟨resId, ioResultErrorTag, [.objPtr pe.1], []⟩ := by
+    obtain ⟨_, _, o', hEq', hl', ht', hof', hsf'⟩ := hrepRes
+    cases hEq'
+    have hoid : o'.id = resId := by
+      have hf := findHeapObj_of_live_io hl'
+      unfold HeapState.findHeapObj at hf; simpa using List.find?_some hf
+    cases o'; simp only at hoid ht' hof' hsf'; subst hoid ht' hof' hsf'; exact hl'
+  have hisErr := rtIOResultIsError_of_error hrepRes
+  have hdecRes := decRefObj_exclusive_single_shared_io hliveRes2 hrcRes rfl hneER (by omega)
+  have hmut :
+      evalCodeRt ioRuntimeTableFull 8 env st0 (mutantLowerIOMainCatchDropsError 4 act) =
+      .error (.typeError "ctorGet expects heap constructor or constructor tuple") := by
+    simp [mutantLowerIOMainCatchDropsError, mutantLowerIOActionIntoCatchDropsErr, lowerIOActionInto,
+      act, evalCodeRt, evalExprRt, evalExpr, evalCtorGet, evalVarList, HeapState.evalIncRef,
+      HeapState.evalDecRef, env, VarEnv.bind, IOVarRename.update, ioRuntimeTableFull_sym,
+      IORtSym.entry, IORtSym.sem, hinc1, hmkErr, hisErr, hdecRes, rtIOMkWorld, ioWorldTokenVal]
   rw [hmut] at hrun
   cases hrun
 

@@ -226,6 +226,7 @@ def decodeRuntimeIOSrcVal (st : HeapState) (v : Val) (expected : IOSrcVal) : Boo
   match expected, v with
   | .unit, val       => val == ioWorldTokenVal
   | .u64 w, val      => isOkEq (decodeBoxedUInt64 st val) w
+  | .u32 c, val      => val == ioBoxedUInt32Val c
   | .bool b, val     => val == ioBoxedBoolVal b
   | .str s, .objPtr sid => isOkEq (st.readStr sid) s
   | .ioErr msg, val  => isOkEq (decodeIOUserError st val) msg
@@ -251,6 +252,8 @@ def diffIOAction (bound : VarId) (w0 : IOWorld) (act : IOAction) (expected : IOS
 #guard diffIOAction 8 IOWorld.empty (.pureU64 0xdeadbeef) (.ok (.u64 0xdeadbeef) IOWorld.empty)
 #guard diffIOAction 8 IOWorld.empty (.pureBool true) (.ok (.bool true) IOWorld.empty)
 #guard diffIOAction 8 IOWorld.empty (.pureBool false) (.ok (.bool false) IOWorld.empty)
+#guard diffIOAction 8 IOWorld.empty (.pureU32 7) (.ok (.u32 7) IOWorld.empty)
+#guard diffIOAction 8 IOWorld.empty (.pureU32 4294967295) (.ok (.u32 4294967295) IOWorld.empty)
 #guard diffIOAction 8 IOWorld.empty (.pureStr "café € ⊢ 😀") (.ok (.str "café € ⊢ 😀") IOWorld.empty)
 
 -- Ordered `putStr` across `stdout` and `stderr` via `IO.FS.Stream` closures

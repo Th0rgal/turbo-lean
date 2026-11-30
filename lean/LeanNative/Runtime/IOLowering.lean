@@ -14,7 +14,8 @@ Defines:
    - `IO.RealWorld` is completely erased from every runtime call (exact `lean.h` v4.35.0 ABI
      conformance, `externCallsIOAbiConformant`);
    - Scalar payloads stored in `IO.Result` field 0 are properly boxed per Lean v4.35.0 C ABI:
-     `pureU64 n` emits `lean_box_uint64(n)`, `pureBool b` emits `lean_box(b)`, and `ite`
+     `pureU64 n` emits `lean_box_uint64(n)`, `pureBool b` emits `lean_box(b)`, `pureU32 c`
+     emits `lean_box(c)` (`lean_box_uint32` on 64-bit targets, `lean.h:3095-3105`), and `ite`
      unboxes via `lean_unbox` (so `pure ()` ≠ `pure (1 : UInt64)` at runtime);
    - `EST.Out.ok` / `EST.Out.error` lower to 1-field `lean_io_result_mk_ok` (`tag = 0`) /
      `lean_io_result_mk_error` (`tag = 1`);
@@ -32,6 +33,13 @@ Defines:
    (ok/error tag swap, dropped IO effect, swapped `bind` effect ordering, un-erased world token
    arity mismatch, dropped `tryCatch` error payload, non-short-circuiting `bind`, and borrowed
    `bind` extraction UAF) for kernel-checked refutation in `LeanNative.Proofs.H3.IOSoundness`.
+5. **H3.3-IO2 process exit** (`IOMainExit`, `evalIOMain`, `lowerIOMain`), matching the C `main`
+   Lean v4.35.0 emits (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`): `main : IO UInt32` returning
+   `EST.Out.ok c` exits with `c`; `main : IO Unit` returning `EST.Out.ok ()` exits `0`; any `main`
+   returning `EST.Out.error` (`throw (IO.userError s)`, including an error that escapes
+   `try … catch`) exits `1` and writes `lean_io_result_show_error`'s
+   `"uncaught exception: " ++ s` line to `stderr`. `IOMainExitSound'` is parameterized over
+   the `main` lowerer, so `main`-boundary mutants are refuted against the same contract.
 -/
 
 namespace LeanNative.Runtime
@@ -41,10 +49,16 @@ open LeanNative.Semantics
 
 /-! ## Pure `IO` / `EStateM` source values, results, and evaluator -/
 
+/-- Boxed `UInt32` runtime representation on 64-bit targets: `lean_box_uint32(c) = lean_box(c)`
+    (`lean.h:3095-3105`), the tagged immediate `(c << 1) | 1`. -/
+def ioBoxedUInt32Val (c : UInt32) : Val :=
+  .u64 (tagSmallWord c.toNat)
+
 /-- Source values carried inside `IO` / `EStateM IO.Error IO.RealWorld`. -/
 inductive IOSrcVal where
   | unit
   | u64   (w : UInt64)
+  | u32   (c : UInt32)
   | bool  (b : Bool)
   | str   (s : String)
   | ioErr (msg : String)
@@ -77,6 +91,7 @@ end IOSrcEnv
 inductive IOAction where
   | pureUnit
   | pureU64     (w : UInt64)
+  | pureU32     (c : UInt32)
   | pureBool    (b : Bool)
   | pureStr     (s : String)
   | pureVar     (x : VarId)
@@ -96,6 +111,7 @@ inductive IOAction where
 def evalIOAction (env : IOSrcEnv) (w : IOWorld) : IOAction → Except UBError IOSrcResult
   | .pureUnit => .ok (.ok .unit w)
   | .pureU64 n => .ok (.ok (.u64 n) w)
+  | .pureU32 c => .ok (.ok (.u32 c) w)
   | .pureBool b => .ok (.ok (.bool b) w)
   | .pureStr s => .ok (.ok (.str s) w)
   | .pureVar x =>
@@ -178,6 +194,10 @@ def lowerIOActionInto (resVar tmp : VarId) (ren : IOVarRename) :
   | .pureU64 n, k =>
     .letBind tmp .i64 (.scalar (.constU64 n))
       (.letBind (tmp + 1) .objPtr (.call IORtSym.boxUInt64.sym [tmp] .objPtr true)
+        (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp + 1] .objPtr true) k))
+  | .pureU32 c, k =>
+    .letBind tmp .i64 (.scalar (.constU64 c.toUInt64))
+      (.letBind (tmp + 1) .objPtr (.call IORtSym.box.sym [tmp] .objPtr true)
         (.letBind resVar .objPtr (.call IORtSym.ioResultMkOk.sym [tmp + 1] .objPtr true) k))
   | .pureBool b, k =>
     .letBind tmp .i64 (.scalar (.constU64 (if b then 1 else 0)))
@@ -294,12 +314,14 @@ def externCallsIOAbiConformant : LNIRCode → Prop
 /-- Value refinement between a source `IOSrcVal` and a boxed `lean_obj_arg` runtime `Val` in `st`:
     - `unit` ↦ `lean_box(0) = .u64 1`
     - `u64 w` ↦ live boxed `UInt64` heap object (`lean_box_uint64`, `tag = 0`, `scalarFields = [.u64 w]`)
+    - `u32 c` ↦ tagged scalar `lean_box(c)` (`ioBoxedUInt32Val c`; `lean_box_uint32` on 64-bit)
     - `bool b` ↦ tagged scalar `lean_box(b)` (`false ↦ 1`, `true ↦ 3`)
     - `str s` ↦ live UTF-8 string heap object
     - `ioErr msg` ↦ live `IO.Error.userError msg` heap object (`tag = 18`). -/
 def ValRefinesIOSrc (st : HeapState) : IOSrcVal → Val → Prop
   | .unit, v       => v = ioWorldTokenVal
   | .u64 w, v      => ValRepresentsBoxedUInt64 st v w
+  | .u32 c, v      => v = ioBoxedUInt32Val c
   | .bool b, v     => v = ioBoxedBoolVal b
   | .str s, v      => ∃ strId, v = .objPtr strId ∧ st.readStr strId = .ok s
   | .ioErr msg, v  => ValRepresentsIOUserError st v msg
@@ -592,5 +614,146 @@ def mutantLowerIOActionIntoBindBorrowedUAF (resVar tmp : VarId) (ren : IOVarRena
 
 def mutantLowerBindBorrowedUAF (bound : VarId) (act : IOAction) : LNIRCode :=
   mutantLowerIOActionIntoBindBorrowedUAF bound (bound + 1) id act (.ret bound)
+
+/-! ## H3.3-IO2: `main` process exit (exit code + `lean_io_result_show_error` on stderr)
+
+Lean v4.35.0 compiles `main` to a C `main` (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`) that
+finishes with
+
+```c
+if (lean_io_result_is_ok(res)) {
+  int ret = lean_unbox_uint32(lean_io_result_get_value(res)); // `main : IO UInt32`
+  // int ret = 0;                                             // `main : IO Unit`
+  lean_dec_ref(res);
+  return ret;
+} else {
+  lean_io_result_show_error(res);
+  lean_dec_ref(res);
+  return 1;
+}
+```
+
+The value modelled here is that returned C `int` (the POSIX wait status then keeps its low
+8 bits, which is outside this model). -/
+
+/-- Observed process exit of a compiled `main`. `ok code` is a returned `EST.Out.ok`: `code` is
+    the returned `UInt32` for `main : IO UInt32` and `0` for `main : IO Unit`. `error msg` is an
+    `EST.Out.error` whose `IO.Error.userError` payload is `msg`: the runtime calls
+    `lean_io_result_show_error` and returns `1`. -/
+inductive IOMainExit where
+  | ok (code : UInt32)
+  | error (msg : String)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Exit code returned by the C `main`: `ok code ↦ code`, `error _ ↦ 1`. -/
+def IOMainExit.code : IOMainExit → UInt32
+  | .ok code => code
+  | .error _ => 1
+
+/-- Stderr lines produced while finishing `main`. An error appends exactly the line
+    `lean_io_result_show_error` writes (`"uncaught exception: " ++ msg`). -/
+def IOMainExit.stderrLines (prior : List String) : IOMainExit → List String
+  | .ok _ => prior
+  | .error msg => prior ++ [ioUncaughtExceptionPrefix ++ msg]
+
+/-- Exit code of a `main` body that returned `EST.Out.ok sv`. Lean only accepts `main` returning
+    `Unit` (exit `0`) or `UInt32` (exit with that value); any other payload is refused. -/
+def ioMainOkCode? : IOSrcVal → Option UInt32
+  | .unit => some 0
+  | .u32 code => some code
+  | _ => none
+
+/-- Run `act` as `main` from world `w` and read the process exit Lean's runtime would produce:
+    the `Unit ↦ 0` / `UInt32 ↦ code` exit code on `EST.Out.ok`, and code `1` plus one
+    `lean_io_result_show_error` line on `EST.Out.error`. -/
+def evalIOMain (env : IOSrcEnv) (w : IOWorld) (act : IOAction) :
+    Except UBError (IOMainExit × IOWorld) :=
+  match evalIOAction env w act with
+  | .error err => .error err
+  | .ok (.ok sv w') =>
+    match ioMainOkCode? sv with
+    | some code => .ok (.ok code, w')
+    | none => .error (.typeError "evalIOMain: main must return Unit or UInt32")
+  | .ok (.error msg w') => .ok (.error msg, w'.recordShowError msg)
+
+/-- Epilogue `main` runs on the `EST.Out` its body returned (`bound`), mirroring the emitted C
+    `main`: `lean_io_result_is_ok`; on the ok branch return
+    `lean_unbox(lean_io_result_get_value(res))` (`lean_unbox_uint32` on 64-bit; for `IO Unit`
+    the payload is `lean_box(0)`, so this is the emitted constant `0`); on the error branch
+    call `lean_io_result_show_error` and return `1`. The final `lean_dec_ref(res)` before
+    process exit has no observable effect and is not modelled. -/
+def ioMainEpilogue (bound : VarId) : LNIRCode :=
+  .letBind (bound + 1) .i1 (.call IORtSym.ioResultIsOk.sym [bound] .i1 true)
+    (.ite (bound + 1)
+      (.letBind (bound + 2) .objPtr (.call IORtSym.ioResultGetValue.sym [bound] .objPtr true)
+        (.letBind (bound + 3) .i64 (.call IORtSym.unbox.sym [bound + 2] .i64 true)
+          (.ret (bound + 3))))
+      (.letBind (bound + 2) .unit (.call IORtSym.ioResultShowError.sym [bound] .unit true)
+        (.letBind (bound + 3) .i64 (.scalar (.constU64 1))
+          (.ret (bound + 3)))))
+
+/-- Lower `act` as `main`: the body, then `ioMainEpilogue`. -/
+def lowerIOMain (bound : VarId) (act : IOAction) : LNIRCode :=
+  lowerIOActionInto bound (bound + 2) id act (ioMainEpilogue bound)
+
+/-- H3.3-IO2 contract for a `main` lowerer `lowerMain` under runtime table `rt`: whenever
+    `evalIOMain` produces `(exit, w')`, the lowered `main` returns exactly the exit code
+    `exit.code` and leaves the world `w'` (so on `EST.Out.error`, `world.stderr` gains exactly
+    `"uncaught exception: " ++ msg`). -/
+def IOMainExitSound' (rt : RuntimeTable) (lowerMain : VarId → IOAction → LNIRCode) : Prop :=
+  ∀ (fuel : Nat) (bound : VarId) (senv : IOSrcEnv) (env : VarEnv)
+    (st : HeapState) (w : IOWorld) (act : IOAction) (exit : IOMainExit) (w' : IOWorld),
+    HeapIdsBounded st →
+    HeapAcyclic st →
+    HeapClosed st →
+    readIOWorld st = .ok w →
+    EnvRefinesIOSrc bound st senv env →
+    evalIOMain senv w act = .ok (exit, w') →
+    ∃ st',
+      evalCodeRt rt fuel env st (lowerMain bound act) = .ok (.u64 exit.code.toUInt64, st') ∧
+      readIOWorld st' = .ok w'
+
+/-- `IOMainExitSound'` for the real `main` lowerer `lowerIOMain`. -/
+def IOMainExitSound (rt : RuntimeTable) : Prop :=
+  IOMainExitSound' rt lowerIOMain
+
+/-- Witness `main : IO UInt32 := pure 3`; it must exit with code `3`. -/
+def witnessMainExit3Action : IOAction := .pureU32 3
+
+/-- Witness `main : IO Unit := throw (IO.userError "boom")`; it must exit `1` and print
+    `uncaught exception: boom` on stderr. -/
+def witnessMainThrowAction : IOAction := .bind 0 (.pureStr "boom") (.throwUser 0)
+
+/-- `main`-boundary mutant A (the pre-fix `Unit`-only exit model): every `EST.Out.ok` exits `0`,
+    ignoring the `UInt32` a `main : IO UInt32` returned. -/
+def mutantIOMainEpilogueExitZero (bound : VarId) : LNIRCode :=
+  .letBind (bound + 1) .i1 (.call IORtSym.ioResultIsOk.sym [bound] .i1 true)
+    (.ite (bound + 1)
+      (.letBind (bound + 3) .i64 (.scalar (.constU64 0)) (.ret (bound + 3)))
+      (.letBind (bound + 2) .unit (.call IORtSym.ioResultShowError.sym [bound] .unit true)
+        (.letBind (bound + 3) .i64 (.scalar (.constU64 1))
+          (.ret (bound + 3)))))
+
+def mutantLowerIOMainExitZero (bound : VarId) (act : IOAction) : LNIRCode :=
+  lowerIOActionInto bound (bound + 2) id act (mutantIOMainEpilogueExitZero bound)
+
+/-- `main`-boundary mutant B: the error branch returns `1` without calling
+    `lean_io_result_show_error`, so the uncaught exception never reaches stderr. -/
+def mutantIOMainEpilogueNoShowError (bound : VarId) : LNIRCode :=
+  .letBind (bound + 1) .i1 (.call IORtSym.ioResultIsOk.sym [bound] .i1 true)
+    (.ite (bound + 1)
+      (.letBind (bound + 2) .objPtr (.call IORtSym.ioResultGetValue.sym [bound] .objPtr true)
+        (.letBind (bound + 3) .i64 (.call IORtSym.unbox.sym [bound + 2] .i64 true)
+          (.ret (bound + 3))))
+      (.letBind (bound + 3) .i64 (.scalar (.constU64 1)) (.ret (bound + 3))))
+
+def mutantLowerIOMainNoShowError (bound : VarId) (act : IOAction) : LNIRCode :=
+  lowerIOActionInto bound (bound + 2) id act (mutantIOMainEpilogueNoShowError bound)
+
+/-- `main`-boundary mutant C (the §3.6 IO2 mutant, `catch` drops the error payload), lowered as a
+    whole `main`: a top-level `tryCatch` hands its handler the erased world token instead of the
+    caught `IO.Error`, followed by the real `ioMainEpilogue`. -/
+def mutantLowerIOMainCatchDropsError (bound : VarId) (act : IOAction) : LNIRCode :=
+  mutantLowerIOActionIntoCatchDropsErr bound (bound + 2) id act (ioMainEpilogue bound)
 
 end LeanNative.Runtime
