@@ -26,7 +26,11 @@ pre-release framing.
 * Final-state corollaries only where the release is known: `erase_refines_scalar` (non-owning
   values), `erase_absent_refines` (key absent: `Raw₀.erase m k = m`, one allocation).
 * `erase_sharedArray_failClosed`: a shared array reaches `unreachable` (no copying path).
-* `mutantEraseNoDec_killed`: keeping the size word is observable on every non-empty map.
+* `mutantEraseNoDec_separated`: keeping the size word changes the pre-release size field when the
+  stored size is positive (a premise) and small; `mutantEraseNoDec_killed_scalar`: for
+  non-owning values (release is the identity) the two final results differ observably.
+* `erase_absent_fresh`: freshness of the key-absent result cell and preservation of the old heap
+  need `HeapIdsBounded`; `erase_absent_refines` alone is only the exact `allocHeapCtor` equation.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapErase
@@ -358,6 +362,44 @@ theorem acErase_shared {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
       exact evalCode_letBind_err ((evalExpr_selfCall rfl rfl (by decide) (T_erase fuel d)).trans
         (acErase_shared ev fuel k t tv cs' d st ht hs' hlen))
 
+/-! ### Shared prefix: bucket selection and `contains` -/
+
+/-- Every `eraseWith hit` run first selects bucket `i = mkIdx k` (borrowed in `bkt`, heap
+untouched) and evaluates `hm_ac_contains` on it; the run continues at the `ite` on that Boolean. -/
+theorem eraseWith_select {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (bs : Array (AssocList UInt64 (fun _ => β))) (hpos : 0 < bs.size)
+    {st : HeapState} {a : Nat} {es : List Val} (hm : BucketsRep ev st arch bs a D es)
+    (env : VarEnv) (k : UInt64) (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hit : LNIRCode) (i : Nat) (hi_def : (mkIdx bs.size hpos k).1.toNat = i) (hi : i < bs.size)
+    (hi' : i < es.length) :
+    ∃ env' : VarEnv, (∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x) ∧
+      env' bkt = some (es[i]'hi') ∧ env' idxB = some (.u64 (tagSmallWord i)) ∧
+      evalCodeRt (withArrays arch rt) fuel env st (eraseWith hit) (T fuel (D + 1)) =
+        evalCodeRt (withArrays arch rt) fuel (env'.bind 10 (.bool ((bs[i]'hi).contains k))) st
+          (.ite 10 hit (.letBind 23 .objPtr (.allocCtor 0 [szv, bkts] []) (.ret 23))) (T fuel (D + 1)) := by
+  subst hi_def
+  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
+  have hpos' : 0 < es.length := hlen ▸ hpos
+  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
+  rw [eraseWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
+  obtain ⟨env', hfr, hbk', hrun, -, hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
+    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
+    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
+  rw [hrun]
+  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x :=
+    fun x h1 h2 h3 h4 h5 => by rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
+  have hidx : (mkIdx es.length hpos' k).1.toNat = (mkIdx bs.size hpos k).1.toNat := by
+    simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
+  have hb : env' bkt = some (es[(mkIdx bs.size hpos k).1.toNat]'hi') := by rw [hbk']; simp only [hidx]
+  have hk' : env' key = some (.u64 k) := by
+    rw [hfr' key (by decide) (by decide) (by decide) (by decide) (by decide), hk]
+  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
+      (T fuel (D + 1)) = .ok (.bool ((bs[(mkIdx bs.size hpos k).1.toNat]'hi).contains k), st) := by
+    rw [evalExprRt_localCall, evalExpr_selfCall hb hk' (by decide) (T_contains fuel D),
+      acContains_run ev st fuel k _ _ D (hel _ hi hi') (hdep _ hi)]
+  refine ⟨env', hfr', hb, by rw [hidx']; simp only [hidx], ?_⟩
+  rw [evalCodeRt_letBind_ok hcont]
+
 /-! ### The lowered key-present branch -/
 
 /-- **Pre-release** post-state of the key-present `erase` run from `st` to `st₂` (the heap just
@@ -396,31 +438,21 @@ theorem eraseHit_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D
         relOut st₂ (ev bold) (.objPtr (st.nextId + 1)) ∧
       ErasePre ev arch (bs.set i ((bs[i]'hi).erase k) hi) W st st₂ a D (es.set i v') css
         (css.set i cs') r := by
-  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  rw [eraseWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk', hrun, -, hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
+  have hi' : i < es.length := by rw [hm.len]; exact hi
+  obtain ⟨env', hfr', e5, e4, hrun⟩ := eraseWith_select arch rt fuel D ev bs hpos hm env k hbk hk
+    (eraseHitWith se) i hi_def hi hi'
+  replace e5 : env' 5 = some (es[i]'hi') := e5
+  replace e4 : env' 4 = some (.u64 (tagSmallWord i)) := e4
   rw [hrun]
-  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x := by
-    intro x h1 h2 h3 h4 h5
-    rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
+  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
   have e6 : env' 6 = some (.u64 k) := by
     show env' key = _; rw [hfr' key (by decide) (by decide) (by decide) (by decide) (by decide), hk]
   have e9 : env' 9 = some (.u64 (tagSmallWord size)) := by
     show env' szv = _; rw [hfr' szv (by decide) (by decide) (by decide) (by decide) (by decide), hsz]
   have e0 : env' 0 = some (.objPtr a) := by
     show env' bkts = _; rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
-  have hidx : (mkIdx es.length hpos' k).1.toNat = i := by
-    rw [← hi_def]; simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hi' : i < es.length := by rw [hlen]; exact hi
   have hic : i < css.length := by rw [hx.clen]; exact hi
   have hns : i ≤ maxSmallNat arch := by omega
-  have e5 : env' 5 = some (es[i]'hi') := by rw [show (5 : VarId) = bkt from rfl, hbk']; simp only [hidx]
-  have e4 : env' 4 = some (.u64 (tagSmallWord i)) := by
-    rw [show (4 : VarId) = idxB from rfl, hidx']; simp only [hidx]
   have hch : ChainRep ev st (bs[i]'hi) (es[i]'hi') (css[i]'hic) := hx.chain i hi hi' hic
   obtain ⟨p, cs₀, hesp, hcsp⟩ := chainRep_head hch hc
   have hpi : p ∈ css[i]'hic := by rw [hcsp]; exact List.mem_cons_self ..
@@ -433,13 +465,7 @@ theorem eraseHit_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D
     obtain ⟨o, ho, ht⟩ := (hx.chain j h₁ h₂ hj).live q hq
     exact cell_ne_arr hrd ho ht
   have hai : a ∉ css[i]'hic := fun h => hcells_ne_a i hic hi hi' a h rfl
-  -- `contains` is true
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool true, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall (show env' bkt = _ from e5) (show env' key = _ from e6)
-      (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D hch.toListRep (hdep _ hi), hc]
-  rw [evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  rw [hc, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
   simp only [↓reduceIte]
   rw [eraseHitWith]
   -- exclusive array
@@ -653,39 +679,40 @@ theorem eraseAbsent_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fu
       .ok (.objPtr (st.nextId + 1),
         (st.allocHeapCtor 0 [.u64 (tagSmallWord m.1.size), .objPtr a] []).2) := by
   obtain ⟨⟨size, bs⟩, hpos⟩ := m
-  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  rw [eraseWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk', hrun, -, -⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  rw [hrun]
-  have hk' : env' key = some (.u64 k) := by
-    rw [hfr key (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hk]
-  have hbk'' : env' bkts = some (.objPtr a) := by
-    rw [hfr bkts (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hbk]
-  have hsz' : env' szv = some (.u64 (tagSmallWord size)) := by
-    rw [hfr szv (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hsz]
-  have hi := (mkIdx bs.size hpos k).2
-  have hidx : (mkIdx es.length hpos' k).1.toNat = (mkIdx bs.size hpos k).1.toNat := by
-    simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hi' : (mkIdx bs.size hpos k).1.toNat < es.length := by rw [hlen]; exact hi
-  have hrep : ListRep ev st (bs[(mkIdx bs.size hpos k).1.toNat]'hi)
-      (es[(mkIdx es.length hpos' k).1.toNat]'(mkIdx es.length hpos' k).2) := by
-    have := hel _ hi hi'; simp only [hidx]; exact this
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool false, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hbk' hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D hrep (hdep _ hi)]
-    exact congrArg (fun x => Except.ok (Val.bool x, st)) hn
-  rw [evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  obtain ⟨env', hfr', -, -, hrun⟩ := eraseWith_select arch rt fuel D ev bs hpos hm env k hbk hk hit
+    _ rfl (mkIdx bs.size hpos k).2 (by rw [hm.len]; exact (mkIdx bs.size hpos k).2)
+  rw [hrun, show (bs[(mkIdx bs.size hpos k).1.toNat]'_).contains k = false from hn,
+    evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
   simp only [Bool.false_eq_true, ↓reduceIte]
+  have hbk'' : env' bkts = some (.objPtr a) := by
+    rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
+  have hsz' : env' szv = some (.u64 (tagSmallWord size)) := by
+    rw [hfr' szv (by decide) (by decide) (by decide) (by decide) (by decide), hsz]
   have hE : evalVarList (env'.bind 10 (.bool false)) [szv, bkts] =
       .ok [.u64 (tagSmallWord size), .objPtr a] := by
     simp [evalVarList, VarEnv.bind, szv, bkts, show env' 9 = _ from hsz', show env' 0 = _ from hbk'']
   rw [evalCodeRt_letBind_ok (evalExprRt_allocCtor hE (by simp) (by simp [Val.wfField])), alloc_fst]
   simp [evalCodeRt, VarEnv.bind]
+
+/-- Layer I: with ids bounded by `nextId`, the map cell allocated at `st.nextId + 1` is fresh: it
+is not the array, every object live in `st` keeps its identity and contents, and the buckets are
+still represented. (Without `HeapIdsBounded` the exact `allocHeapCtor` equation still holds, but
+`nextId + 1` may collide with an existing id, so no freshness follows.) -/
+theorem allocCell_fresh {β : Type} {ev : β → Val} {arch : TargetArch} {st : HeapState}
+    (hhb : HeapIdsBounded st) {bs : Array (AssocList UInt64 (fun _ => β))} {a D : Nat}
+    {es : List Val} (hm : BucketsRep ev st arch bs a D es) (fs : List Val) :
+    a ≠ st.nextId + 1 ∧
+      (∀ id o, st.liveHeapObj id = .ok o → (st.allocHeapCtor 0 fs []).2.liveHeapObj id = .ok o) ∧
+      BucketsRep ev (st.allocHeapCtor 0 fs []).2 arch bs a D es := by
+  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
+  have haN : a ≠ st.nextId + 1 := fun h => by
+    have := rc_ne_zero_le_nextId hhb (readArr_inv hrd).1; omega
+  have hpres : ∀ id o, st.liveHeapObj id = .ok o → (st.allocHeapCtor 0 fs []).2.liveHeapObj id = .ok o :=
+    fun id o ho => by
+      have := LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hhb ho
+      rw [alloc_live_ne _ _ _ _ (by omega)]; exact ho
+  refine ⟨haN, hpres, ⟨⟨c, by rw [alloc_readArr_ne _ _ _ _ haN]; exact hrd⟩, hlen,
+    fun i h₁ h₂ => ListRep_mono (fun id o _ => hpres id o) _ _ (hel i h₁ h₂), hdep, hs, hU⟩⟩
 
 /-- Layer I: a shared bucket array (count `> 1`) on the key-present path reaches `unreachable`
 for any hit continuation guarded by `isExclusive bkts` (the copying path is not lowered). -/
@@ -697,33 +724,14 @@ theorem eraseShared_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fu
     evalCodeRt (withArrays arch rt) fuel env st (eraseWith (eraseHitWith se)) (T fuel (D + 1)) =
       .error (.typeError "reached unreachable code") := by
   obtain ⟨⟨size, bs⟩, hpos⟩ := m
-  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  rw [eraseWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk', hrun, -, -⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  rw [hrun]
-  have hk' : env' key = some (.u64 k) := by
-    rw [hfr key (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hk]
-  have hbk'' : env' bkts = some (.objPtr a) := by
-    rw [hfr bkts (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hbk]
-  have hi := (mkIdx bs.size hpos k).2
-  have hidx : (mkIdx es.length hpos' k).1.toNat = (mkIdx bs.size hpos k).1.toNat := by
-    simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hi' : (mkIdx bs.size hpos k).1.toNat < es.length := by rw [hlen]; exact hi
-  have hrep : ListRep ev st (bs[(mkIdx bs.size hpos k).1.toNat]'hi)
-      (es[(mkIdx es.length hpos' k).1.toNat]'(mkIdx es.length hpos' k).2) := by
-    have := hel _ hi hi'; simp only [hidx]; exact this
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool true, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hbk' hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D hrep (hdep _ hi)]
-    exact congrArg (fun x => Except.ok (Val.bool x, st)) hc
-  rw [evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  obtain ⟨env', hfr', -, -, hrun⟩ := eraseWith_select arch rt fuel D ev bs hpos hm env k hbk hk _
+    _ rfl (mkIdx bs.size hpos k).2 (by rw [hm.len]; exact (mkIdx bs.size hpos k).2)
+  rw [hrun, show (bs[(mkIdx bs.size hpos k).1.toNat]'_).contains k = true from hc,
+    evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
   simp only [↓reduceIte]
   rw [eraseHitWith]
+  have hbk'' : env' bkts = some (.objPtr a) := by
+    rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
   have hb1 : (env'.bind 10 (.bool true)) bkts = some (.objPtr a) :=
     (VarEnv.bind_ne env' 10 bkts _ (by decide)).trans hbk''
   have h24 : evalExprRt (withArrays arch rt) (env'.bind 10 (.bool true)) st (.isExclusive bkts)
@@ -735,6 +743,19 @@ theorem eraseShared_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fu
 theorem box_pred_ne {arch : TargetArch} {n : Nat} (hs : n ≤ maxSmallNat arch) (hn : 0 < n) :
     tagSmallWord n ≠ tagSmallWord (n - 1) := fun h =>
   absurd (LeanNative.Proofs.H3.Nat.tagSmallWord_injective hs (by omega) h) (by omega)
+
+/-- Layer I: two `lean_dec v; return p` runs with non-owning `v` that return the cell `p`
+holding size words `W₁ ≠ W₂` succeed with observably different cells. -/
+theorem cells_differ {s₁ s₂ : HeapState} {v₁ v₂ : Val} {p a : Nat} {W₁ W₂ : UInt64}
+    {R₁ R₂ : Except UBError (Val × HeapState)} (h₁ : v₁.owns = false) (h₂ : v₂.owns = false)
+    (hr₁ : R₁ = relOut s₁ v₁ (.objPtr p)) (hr₂ : R₂ = relOut s₂ v₂ (.objPtr p))
+    (hc₁ : s₁.liveHeapObj p = .ok ⟨p, 0, [.u64 W₁, .objPtr a], []⟩)
+    (hc₂ : s₂.liveHeapObj p = .ok ⟨p, 0, [.u64 W₂, .objPtr a], []⟩) (hne : W₁ ≠ W₂) :
+    ∃ t₁ t₂ o₁ o₂, R₁ = .ok (.objPtr p, t₁) ∧ R₂ = .ok (.objPtr p, t₂) ∧
+      t₁.liveHeapObj p = .ok o₁ ∧ t₂.liveHeapObj p = .ok o₂ ∧ o₁.objFields ≠ o₂.objFields := by
+  refine ⟨s₁, s₂, _, _, by rw [hr₁, relOut, release_nonOwning h₁], by rw [hr₂, relOut,
+    release_nonOwning h₂], hc₁, hc₂, fun h => hne ?_⟩
+  simpa using (List.cons.inj h).1
 
 /-! ### Layer II: final statements (`erase` refines `Std`) -/
 
@@ -789,6 +810,18 @@ theorem erase_absent_refines {β : Type} (arch : TargetArch) (rt : RuntimeTable)
         (st.allocHeapCtor 0 [.u64 (tagSmallWord m.1.size), .objPtr a] []).2) :=
   ⟨std_erase_absent m k hn, eraseAbsent_core arch rt fuel D ev m hm env k hbk hk hsz _ hn⟩
 
+/-- **Key absent, fresh result** (needs `HeapIdsBounded`): the returned cell is fresh and
+distinct from the array, the old heap is preserved and the result still represents `m`. -/
+theorem erase_absent_fresh {β : Type} {ev : β → Val} {arch : TargetArch} {st : HeapState}
+    (hhb : HeapIdsBounded st) (m : Raw₀ UInt64 (fun _ => β)) {a D : Nat} {es : List Val}
+    (hm : BucketsRep ev st arch m.1.buckets a D es) :
+    a ≠ st.nextId + 1 ∧
+      (∀ id o, st.liveHeapObj id = .ok o →
+        (st.allocHeapCtor 0 [.u64 (tagSmallWord m.1.size), .objPtr a] []).2.liveHeapObj id = .ok o) ∧
+      BucketsRep ev (st.allocHeapCtor 0 [.u64 (tagSmallWord m.1.size), .objPtr a] []).2 arch
+        m.1.buckets a D es :=
+  allocCell_fresh hhb hm _
+
 /-- A shared bucket array on the key-present path fails closed: `eraseCode` reaches
 `unreachable` instead of mutating a shared array. -/
 theorem erase_sharedArray_failClosed {β : Type} (arch : TargetArch) (rt : RuntimeTable)
@@ -800,10 +833,13 @@ theorem erase_sharedArray_failClosed {β : Type} (arch : TargetArch) (rt : Runti
       .error (.typeError "reached unreachable code") :=
   eraseShared_core arch rt fuel D ev m hm h2 env k hbk hk predBoxExpr hc
 
-/-- **Mutant killed**: an `erase` that keeps the size word writes `lean_box(m.1.size)` into the
-fresh map cell, which differs from `lean_box((m.erase k).1.size)` whenever the map is non-empty
-(`0 < m.1.size`, implied by `WFImp` and `contains`). -/
-theorem mutantEraseNoDec_killed {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+/-- **Mutant separated (pre-release)**: an `erase` that keeps the size word writes
+`lean_box(m.1.size)` into the fresh map cell of its pre-release heap, which differs from
+`lean_box((m.erase k).1.size)` when the stored size is positive and small. `0 < m.1.size` is a
+premise (it is not derived from `contains` without `WFImp`). This is a separation of pre-release
+heaps only: for an owning payload both runs may end in the same release error, so it is not a
+statement about the observable result; see `mutantEraseNoDec_killed_scalar`. -/
+theorem mutantEraseNoDec_separated {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
     {a : Nat} {es : List Val} {css : List (List Nat)}
     (hm : BucketsRep ev st arch m.1.buckets a D es) (hx : ExclRep ev st m.1.buckets es css)
@@ -818,5 +854,29 @@ theorem mutantEraseNoDec_killed {β : Type} (arch : TargetArch) (rt : RuntimeTab
   obtain ⟨bold, st₂, es', css', r, -, hrun, hP⟩ := erase_core arch rt fuel D ev m hhb hm hx h1 env k
     hbk hk hsz (.var szv) (tagSmallWord m.1.size) (fun E hE => by simp [evalScalarExpr, hE]) hc
   exact ⟨bold, st₂, es', css', r, hrun, hP, by rw [erase_size m k hc]; exact box_pred_ne hs hne⟩
+
+/-- **Mutant killed, observably, for non-owning values**: both runs succeed (release is the
+identity) and return the cell at `st.nextId + 1`, whose size fields differ. Positive stored size
+is a premise. -/
+theorem mutantEraseNoDec_killed_scalar {β : Type} (arch : TargetArch) (rt : RuntimeTable)
+    (fuel D : Nat) (ev : β → Val) (hown : ∀ x, (ev x).owns = false)
+    (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
+    {a : Nat} {es : List Val} {css : List (List Nat)}
+    (hm : BucketsRep ev st arch m.1.buckets a D es) (hx : ExclRep ev st m.1.buckets es css)
+    (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64)
+    (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hsz : env szv = some (.u64 (tagSmallWord m.1.size))) (hs : m.1.size ≤ maxSmallNat arch)
+    (hc : m.contains k = true) (hne : 0 < m.1.size) :
+    ∃ s₁ s₂ o₁ o₂,
+      evalCodeRt (withArrays arch rt) fuel env st eraseCode (T fuel (D + 1)) =
+        .ok (.objPtr (st.nextId + 1), s₁) ∧
+      evalCodeRt (withArrays arch rt) fuel env st mutantEraseNoDec (T fuel (D + 1)) =
+        .ok (.objPtr (st.nextId + 1), s₂) ∧
+      s₁.liveHeapObj (st.nextId + 1) = .ok o₁ ∧ s₂.liveHeapObj (st.nextId + 1) = .ok o₂ ∧
+      o₁.objFields ≠ o₂.objFields := by
+  obtain ⟨b₁, s₁, _, _, _, -, hr₁, hP₁⟩ := erase_refines arch rt fuel D ev m hhb hm hx h1 env k hbk hk hsz hs hc
+  obtain ⟨b₂, s₂, _, _, _, hr₂, hP₂, hne'⟩ :=
+    mutantEraseNoDec_separated arch rt fuel D ev m hhb hm hx h1 env k hbk hk hsz hs hc hne
+  exact cells_differ (hown b₁) (hown b₂) hr₁ hr₂ hP₁.cell hP₂.cell (Ne.symm hne')
 
 end LeanNative.Proofs.H3.HashMapErase
