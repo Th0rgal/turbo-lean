@@ -220,6 +220,72 @@ private def insO (st : HeapState) : Except UBError (Val × HeapState) :=
   | .ok st0 => failsClosed (insO st0)
   | _ => false
 
+/-! ## Shared bucket array, absent key, no resize: copy-on-write (not fail-closed)
+
+`commitCode` calls the A1 `lean_array_fset`, whose `ensureExclusive` copies a shared array
+(`rt_fset_shared`). With the array of `hm` at count `2` (a second owner keeps the old map), the
+lowered insert returns a `Raw` over a **fresh** array; the old array keeps its contents and drops
+to count `1`; every chain cell referenced by both arrays has its count raised by exactly the new
+reference. This path is *not* covered by `insert_refines` (which assumes count `1`). -/
+
+private def hmS : HeapState := match hm.2.incRefObj hm.1 1 with | .ok s => s | .error _ => hm.2
+
+/-- `ins` (size `2`, value `99`) from an arbitrary pre-state. -/
+private def ins' (st : HeapState) (k : UInt64) : Except UBError (Val × HeapState) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    ((((VarEnv.empty.bind bkts (.objPtr hm.1)).bind szv (.u64 (tagSmallWord 2))).bind key
+      (.u64 k)).bind val (.u64 99)) st (insertCode .x86_64) (T 8 4)
+
+private def get (a : Nat) (st : HeapState) (k : UInt64) : Option Val :=
+  match evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+      ((VarEnv.empty.bind bkts (.objPtr a)).bind key (.u64 k)) st getCode (T 8 4) with
+  | .ok (.objPtr q, st') => (st'.liveHeapObj q).toOption.bind (·.objFields.head?)
+  | .ok _ => none
+  | .error _ => some .unit
+
+/-- COW outcome: fresh array `q ≠ hm.1` with count `1`; old array unchanged at count `1`; size
+`3`; `c₁`'s count is `rcC₁`; the new map has `k ↦ 99`, `13 ↦ 42`; the old map still lacks `k`. -/
+private def cowOk (k : UInt64) (rcC₁ : Nat) : Except UBError (Val × HeapState) → Bool
+  | .ok (.objPtr p, st) =>
+    match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields) with
+    | some [Val.u64 s, Val.objPtr q] =>
+      s == tagSmallWord 3 && q != hm.1 && st.getObjRefCount q == 1 &&
+        st.getObjRefCount hm.1 == 1 && st.getObjRefCount c₁.1 == rcC₁ &&
+        st.getObjRefCount c₂.1 == 1 &&
+        (match st.readArr hm.1 with
+          | .ok (es, _) => es == (List.replicate 8 nilV).set 5 (.objPtr c₁.1)
+          | .error _ => false) &&
+        get q st k == some (.u64 99) && get q st 13 == some (.u64 42) &&
+        get hm.1 st k == none && get hm.1 st 13 == some (.u64 42)
+    | _ => false
+  | _ => false
+
+-- Pre-state: array count `2`.
+#guard hmS.getObjRefCount hm.1 == 2
+-- Collision into the shared chain (bucket `5`): `c₁` is held by the old array and the new cell.
+#guard cowOk 21 2 (ins' hmS 21)
+-- Empty bucket `3`: `c₁` is held by both arrays.
+#guard cowOk 3 2 (ins' hmS 3)
+-- The checker discriminates: the in-place outcome (exclusive array) is not a COW outcome.
+#guard !cowOk 3 2 (ins' hm.2 3)
+
+/-! ## Shared tail after an exclusive prefix (key-present `replace`)
+
+Bucket `5` is `c₁ → c₂` with `c₁` exclusive and `c₂` at count `2`. Replacing `13` (held in the
+shared `c₂`) fails closed (`acSet_shared_suffix_failClosed`: the exclusive miss on `c₁` only
+reads, `acSet_excl_miss`). Replacing `0x500000000` (held in the exclusive `c₁`) writes only `c₁`;
+the shared `c₂` keeps its payload and count. -/
+
+private def c2S : HeapState := match hm.2.incRefObj c₂.1 1 with | .ok s => s | .error _ => hm.2
+
+#guard failsClosed (ins' c2S 13)
+#guard match ins' c2S 0x500000000 with
+  | .ok (_, st) =>
+    (st.liveHeapObj c₁.1).toOption.map (·.objFields) == some [.u64 0x500000000, .u64 99, .objPtr c₂.1] &&
+      (st.liveHeapObj c₂.1).toOption.map (·.objFields) == some [.u64 13, .u64 42, nilV] &&
+      st.getObjRefCount c₂.1 == 2 && st.getObjRefCount c₁.1 == 1
+  | _ => false
+
 /-- `sizeCap` on LP64 is `2^61` (the `s * 4` overflow guard binds before `LEAN_MAX_SMALL_NAT`). -/
 example : sizeCap .x86_64 = 2 ^ 61 := by decide
 

@@ -14,9 +14,16 @@ unchanged, the two new cells have count `1`.
 
 `mutantInsertNoBump_killed`: dropping the size increment is observably wrong on every such input.
 
-The key-present `replace` branch is proved in `HashMapReplace.lean`. Not yet covered (fail closed
-in the lowering with `unreachable`): `expand` (resize), sizes at/over `sizeCap`, and a shared
-(rc > 1) bucket array.
+The key-present `replace` branch is proved in `HashMapReplace.lean`. Fail closed in the lowering
+(`unreachable`), not refined: `expand` (resize) and sizes at/over `sizeCap`.
+
+**Shared bucket array (rc > 1), absent key, no resize: NOT fail-closed and NOT covered here.**
+`commitCode` has no exclusivity test; it calls the A1 `lean_array_fset`, whose `ensureExclusive`
+copies the shared array (`ArraySoundness.rt_fset_shared`: a fresh array with the update, the old
+array unchanged with its count decremented, every shared element's count raised for the copy).
+`insert_refines` assumes `rc a = 1` and says nothing about that path; the `#guard`s in
+`Tests/H3HashMapTests.lean` ("Shared bucket array, absent key") witness the COW behaviour
+concretely. A refinement theorem for it is still open.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapInsert

@@ -16,10 +16,15 @@ within chains), exactly `Raw₀.insert m k b` when `m.contains k` (`replace_refi
   `Raw₀.Const.get? m k` is released exactly once (`lean_dec`), the map cell is fresh with count `1`,
   and every other reference count is unchanged.
 
-`replace_refines_noRelease` specialises the release to a non-owning or shared old value, where
-the whole representation survives.
+`replace_refines_scalar` specialises the release to non-owning (unboxed) values, where the run
+returns `.ok` exactly.
 
-A shared bucket array or a shared cell fails closed (`unreachable`); the copying path is not lowered.
+On this key-present path a shared bucket array (`replace_sharedArray_failClosed`) or a shared
+cell fails closed (`unreachable`): at the head (`acSet_shared_head`) or after any exclusive prefix
+of non-matching cells (`acSet_shared_suffix_failClosed`; an exclusive miss only reads,
+`acSet_excl_miss`). The copying path is not lowered *for replace*; the key-absent insert path does
+copy a shared array (see `HashMapInsert.lean`). Keys are `UInt64` (`uint64_key_contract`), values
+an arbitrary `β` via `ev`.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapReplace
@@ -559,6 +564,17 @@ theorem replace_refines_scalar {β : Type} (arch : TargetArch) (rt : RuntimeTabl
   refine ⟨st₂, ?_, hcell, hB, hE, hra, hrc, hrcx⟩
   rw [hrun, relOut, release_nonOwning (hown bold)]
 
+/-! ### Key / value contract
+
+Keys are fixed to `UInt64`: `Std`'s hash is the identity and its `BEq` is lawful, and the
+lowered key test (`ScalarExpr.binOp .eq` on two `.u64`) is that same `==` (`eq_u64`, `rfl`).
+The value type `β` is arbitrary, encoded by any `ev : β → Val`; values are never compared. -/
+
+theorem uint64_key_contract (k k' : UInt64) :
+    hash k = k ∧ ((k' == k) = true ↔ k' = k) ∧
+      evalBinOp .eq (.u64 k') (.u64 k) = .ok (.bool (k' == k)) :=
+  ⟨rfl, beq_iff_eq, eq_u64 k' k⟩
+
 /-! ### Fail-closed: shared bucket array or shared cell -/
 
 /-- A shared cell is never written: `hm_ac_set` reaches `unreachable` on a cell whose count
@@ -580,6 +596,69 @@ theorem acSet_shared_head (fuel d : Nat) (st : HeapState) (k : UInt64)
     exact evalExpr_isExcl_shared rfl h2
   rw [evalCode_letBind_ok hex, evalCode_ite_bool (VarEnv.bind_self _ _ _)]
   simp [evalCode]
+
+/-- A miss on an exclusive cell performs no write: `hm_ac_set` only reads the key and the tail
+and returns exactly the recursive call's result (`ctor_set` is on the hit branch only). -/
+theorem acSet_excl_miss (fuel d : Nat) (st : HeapState) (k k' : UInt64) (w vb tv : Val) {p : Nat}
+    {o : HeapObj} (ho : st.liveHeapObj p = .ok o) (htag : o.tag = 1)
+    (hf : o.objFields = [.u64 k', vb, tv]) (h1 : st.getObjRefCount p = 1) (hkk : (k' == k) = false) :
+    evalDeclWith fuel (T fuel (d + 1)) acSetDecl [.objPtr p, .u64 k, w] st =
+      evalDeclWith fuel (T fuel d) acSetDecl [tv, .u64 k, w] st := by
+  let e0 : VarEnv := ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)).bind vv w
+  show evalCode fuel e0 st acSetBody _ = _
+  rw [acSetBody, evalCode_letBind_ok (evalExpr_ctorTag_obj (rfl : e0 lv = _) ho)]
+  rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
+    evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [htag]
+  rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
+  rw [evalCode_letBind_ok (evalExpr_isExcl rfl h1), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [ite_true]
+  have h6 : evalExpr (((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5 (.bool true))
+      st (.ctorGetObj lv 0) (T fuel (d + 1)) = .ok (.u64 k', st) :=
+    evalExpr_ctorGetObj rfl ho (by simp [hf])
+  rw [evalCode_letBind_ok h6, evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl),
+    evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [hkk, Bool.false_eq_true, ite_false]
+  have h11 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d + 1)) (x := lv) (i := 2)
+    (v := tv) (env := ((((((e0.bind 3 (.u64 (1 : Nat).toUInt64)).bind 4 (.bool false)).bind 5
+      (.bool true)).bind 6 (.u64 k')).bind 7 (.bool false)))) rfl ho (by simp [hf])
+  rw [evalCode_letBind_ok h11, evalCode_letBind_ret,
+    evalExpr_call3 (VarEnv.bind_self _ _ _) rfl rfl (by decide) (T_set fuel d)]
+
+/-- **Shared tail after an exclusive prefix fails closed.** If the walk for `k` meets a shared
+cell (count `> 1`) at or before the cell holding `k` — every earlier cell exclusive with a key
+`≠ k` — `hm_ac_set` reaches `unreachable`. No cell is written on the way (`acSet_excl_miss`:
+misses only read), so no in-place mutation of a shared suffix can happen; the whole run is an
+`.error`, which carries no heap. -/
+theorem acSet_shared_suffix_failClosed {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) (w : Val) :
+    ∀ (l : AssocList UInt64 (fun _ => β)) (v : Val) (cs : List Nat) (d : Nat) (st : HeapState),
+      ChainRep ev st l v cs → l.length < d →
+      (∃ (n q : Nat), cs[n]? = some q ∧ 1 < st.getObjRefCount q ∧
+        (∀ j : Nat, j < n → ∀ q' : Nat, cs[j]? = some q' → st.getObjRefCount q' = 1) ∧
+        (∀ j : Nat, j < n → ∀ e : (_ : UInt64) × β, l.toList[j]? = some e → e.1 ≠ k)) →
+      evalDeclWith fuel (T fuel d) acSetDecl [v, .u64 k, w] st =
+        .error (.typeError "reached unreachable code")
+  | .nil, _, cs, _, _, hr, _, ⟨n, q, hq, _⟩ => by rw [hr.2] at hq; simp at hq
+  | .cons k' b' t, v, cs, d, st, hr, hd, ⟨n, q, hq, hsh, hpre, hkeys⟩ => by
+    obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, ht⟩ := hr
+    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
+    obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
+    cases n with
+    | zero =>
+      simp only [List.getElem?_cons_zero, Option.some.injEq] at hq
+      subst hq
+      exact acSet_shared_head fuel d st k w ho htag hsh
+    | succ n =>
+      have hp1 : st.getObjRefCount p = 1 := hpre 0 (by omega) p rfl
+      have hkk : (k' == k) = false := by
+        have := hkeys 0 (by omega) ⟨k', b'⟩ (by simp)
+        simpa using this
+      rw [acSet_excl_miss fuel d st k k' w (ev b') tv ho htag hf hp1 hkk]
+      refine acSet_shared_suffix_failClosed ev fuel k w t tv cs' d st ht
+        (by rw [AssocList.length_eq]; omega) ⟨n, q, by simpa using hq, hsh, fun j hj q' hq' => ?_,
+          fun j hj e he => ?_⟩
+      · exact hpre (j + 1) (by omega) q' (by simpa using hq')
+      · exact hkeys (j + 1) (by omega) e (by simpa using he)
 
 /-- A shared bucket array (`count > 1`) on the key-present path fails closed: the lowered
 `insertCode` reaches `unreachable` instead of mutating a shared array (the copying path is not
