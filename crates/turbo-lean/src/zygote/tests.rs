@@ -6254,6 +6254,398 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
     }
 
+    /// Compiles `proj/<src>` into `out` with the project's own toolchain, the way the closure-swap
+    /// test above builds its fixtures. `lean_path` resolves the module's imports.
+    #[cfg(unix)]
+    fn compile_fixture_olean(
+        cfg: &crate::module_builder::ProjectConfig,
+        proj: &Path,
+        src: &str,
+        out: &Path,
+        lean_path: &str,
+    ) {
+        let ld = build_auditor_bootstrap_env(cfg)
+            .get("LD_LIBRARY_PATH")
+            .cloned()
+            .unwrap_or_default();
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        let compiled = Command::new(&cfg.lean_bin)
+            .current_dir(proj)
+            .arg("-Ddebug.skipKernelTC=false")
+            .arg("-R")
+            .arg(proj)
+            .arg("-o")
+            .arg(out)
+            .arg(proj.join(src))
+            .env("LEAN_PATH", lean_path)
+            .env("LD_LIBRARY_PATH", ld)
+            .output()
+            .unwrap();
+        assert!(
+            compiled.status.success() && out.is_file(),
+            "lean compile {src} failed: {compiled:?}"
+        );
+    }
+
+    /// Puts an argv-recording shim in front of the zygote worker cached under `store_root`: each
+    /// invocation appends its argv as one line to `log`, then `exec`s the real worker, which still
+    /// parses and runs that argv. While `kill_closure_marker` exists, a `--kernel-replay-closure`
+    /// child dies of `SIGKILL` before doing any work instead, like an OOM-killed oversized slice.
+    #[cfg(unix)]
+    fn install_worker_argv_spy(
+        store_root: &Path,
+        cfg: &crate::module_builder::ProjectConfig,
+        log: &Path,
+        kill_closure_marker: &Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let worker =
+            ensure_zygote_binary_at(store_root, &cfg.lean_bin, &build_auditor_bootstrap_env(cfg))
+                .expect("prepare zygote worker");
+        // Only the store's own link to the worker is moved: a worker served straight from the
+        // shared cache directory is never renamed.
+        assert_eq!(
+            worker.parent(),
+            Some(store_root.join("fastcheck_bins").as_path())
+        );
+        let real = worker.with_extension("real");
+        for p in [log, kill_closure_marker, real.as_path()] {
+            assert!(!p.to_string_lossy().contains('\''), "{p:?}");
+        }
+        fs::rename(&worker, &real).unwrap();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = --spy-probe ]; then exit 0; fi\nprintf '%s\\n' \"$*\" >> '{log}'\nif [ \"$1\" = --kernel-replay-closure ] && [ -e '{marker}' ]; then kill -KILL $$; fi\nexec '{real}' \"$@\"\n",
+            log = log.display(),
+            marker = kill_closure_marker.display(),
+            real = real.display()
+        );
+        fs::write(&worker, script).unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        // A fork that raced the write can hold the shim open for writing until it execs. Run one
+        // unlogged probe until it starts, so the first real invocation cannot fail with ETXTBSY.
+        for attempt in 0u32.. {
+            match Command::new(&worker).arg("--spy-probe").status() {
+                Ok(status) => {
+                    assert!(status.success(), "{status:?}");
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 100 => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("the argv shim cannot be started: {e}"),
+            }
+        }
+    }
+
+    /// `--verify-proof-irrelevant-olean-update <module> <old.olean> <new.olean>`: the argv
+    /// `verify_proof_irrelevant_olean_update_exec` sends and the worker arm that parses it
+    /// (ZygoteWorker.lean). Compiled artifacts go through the real worker twice: argv driven
+    /// directly, then through the Rust sender with the argv recorded.
+    #[cfg(unix)]
+    #[test]
+    fn test_verify_proof_irrelevant_olean_update_argv_end_to_end() {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_proof_irrelevant_argv_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Pio")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"pio_pkg\"\ndefaultTargets = [\"Pio\"]\n[[lean_lib]]\nname = \"Pio\"\nroots = [\"Pio.Mod\"]\n",
+        )
+        .unwrap();
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            eprintln!("skipped: no usable Lean toolchain for the fixture project");
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        let tc_lp = cfg.toolchain_lib_lean.to_string_lossy().to_string();
+        // Three builds of one module: the original, a proof-only rewrite of the same statement,
+        // and a rewrite that changes the statement.
+        let build = |tag: &str, body: &str| -> PathBuf {
+            fs::write(proj.join("Pio/Mod.lean"), body).unwrap();
+            let out = tmp_dir.join(tag).join("Pio/Mod.olean");
+            compile_fixture_olean(&cfg, &proj, "Pio/Mod.lean", &out, &tc_lp);
+            out
+        };
+        let old_olean = build("old", "theorem pio_t : (1 : Nat) = 1 := rfl\n");
+        let proof_olean = build("proof_only", "theorem pio_t : (1 : Nat) = 1 := Eq.refl 1\n");
+        let stmt_olean = build("statement", "theorem pio_t : (1 : Nat) + 1 = 2 := rfl\n");
+        assert_ne!(
+            fs::read(&old_olean).unwrap(),
+            fs::read(&proof_olean).unwrap(),
+            "the proof-only rewrite must be a different artifact"
+        );
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&store_root).unwrap();
+
+        // 1) The worker arm itself, argv by hand.
+        let direct = |module: &str, new: &Path| {
+            let (mut cmd, _) =
+                kernel_reader_command(&store_root, &cfg, &lean_path_env, &[], false).unwrap();
+            cmd.arg("--verify-proof-irrelevant-olean-update")
+                .arg(module)
+                .arg(&old_olean)
+                .arg(new)
+                .output()
+                .unwrap()
+        };
+        let accepted = direct("Pio.Mod", &proof_olean);
+        assert!(
+            accepted.status.success(),
+            "a proof-only rewrite of the same statement must verify: {accepted:?}"
+        );
+        let changed = direct("Pio.Mod", &stmt_olean);
+        assert!(
+            !changed.status.success()
+                && String::from_utf8_lossy(&changed.stderr)
+                    .contains("changed kernel signature/definition of `pio_t`"),
+            "a changed statement must be rejected by name: {changed:?}"
+        );
+        let anonymous = direct("", &proof_olean);
+        assert!(
+            !anonymous.status.success()
+                && String::from_utf8_lossy(&anonymous.stderr).contains("invalid empty module name"),
+            "an empty module name must fail closed in the worker: {anonymous:?}"
+        );
+
+        // 2) The Rust sender, with the argv it really sends recorded in front of the same worker.
+        let argv_log = tmp_dir.join("worker-argv.log");
+        fs::write(&argv_log, "").unwrap();
+        install_worker_argv_spy(&store_root, &cfg, &argv_log, &tmp_dir.join("no-kill"));
+        let exec = |module: &str, old: &Path, new: &Path| {
+            verify_proof_irrelevant_olean_update_exec(
+                &store_root,
+                &cfg,
+                module,
+                old,
+                new,
+                &lean_path_env,
+                &[],
+            )
+        };
+        assert!(
+            exec("Pio.Mod", &old_olean, &proof_olean).unwrap(),
+            "the sender must report a verified proof-only update"
+        );
+        assert!(
+            !exec("Pio.Mod", &old_olean, &stmt_olean).unwrap(),
+            "the sender must report a changed statement as not verified"
+        );
+        // Inputs the sender refuses before spawning anything read as plain `false`, never as an
+        // error and never as verified.
+        let absent = tmp_dir.join("absent/Pio/Mod.olean");
+        for (module, old, new) in [
+            ("", &old_olean, &proof_olean),
+            ("  ", &old_olean, &proof_olean),
+            ("Pio.Mod", &absent, &proof_olean),
+            ("Pio.Mod", &old_olean, &absent),
+        ] {
+            assert!(
+                !exec(module, old, new).unwrap(),
+                "{module:?} {old:?} {new:?} must read as not verified"
+            );
+        }
+        let argv: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let expected: Vec<String> = [&proof_olean, &stmt_olean]
+            .iter()
+            .map(|new| {
+                format!(
+                    "--verify-proof-irrelevant-olean-update Pio.Mod {} {}",
+                    old_olean.display(),
+                    new.display()
+                )
+            })
+            .collect();
+        assert_eq!(
+            argv, expected,
+            "one worker per accepted request, `<module> <old> <new>` in that order, none for refused inputs"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// `--kernel-replay-closure <module>...` and the per-module retry ladder of
+    /// `kernel_replay_modules_exec_pinned`, end to end against compiled artifacts: the argv the
+    /// Rust side sends for a multi-module slice (recorded in front of the real worker), the
+    /// worker's verdict on it, the fallback to one `--kernel-replay-module` child per member when
+    /// the slice fails, and the recovery of a slice child that was killed.
+    #[cfg(unix)]
+    #[test]
+    fn test_kernel_replay_closure_argv_and_per_module_retry_ladder_end_to_end() {
+        use std::os::unix::process::ExitStatusExt;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_replay_closure_argv_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Rc")).unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"rc_pkg\"\ndefaultTargets = [\"Rc\"]\n[[lean_lib]]\nname = \"Rc\"\nroots = [\"Rc.Base\", \"Rc.Good\", \"Rc.Bad\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("Rc/Base.lean"),
+            "theorem rc_base : True := trivial\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("Rc/Good.lean"),
+            "import Rc.Base\ntheorem rc_good : True := rc_base\n",
+        )
+        .unwrap();
+        // `Rc.Bad` declares `False` by a proof of `True`: the elaborator accepts it because kernel
+        // checking is skipped at compile time, so only an independent kernel replay rejects it.
+        let bad = include_str!("../../tests/fixtures/weakening-options/Bad.lean").replace(
+            "import Lean\n",
+            "import Lean\nimport Rc.Base\nset_option debug.skipKernelTC true\n",
+        );
+        fs::write(proj.join("Rc/Bad.lean"), bad).unwrap();
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&proj) else {
+            eprintln!("skipped: no usable Lean toolchain for the fixture project");
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return;
+        };
+        let olean_dir = proj.join(".lake/build/lib/lean/Rc");
+        fs::create_dir_all(&olean_dir).unwrap();
+        compile_fixture_olean(
+            &cfg,
+            &proj,
+            "Rc/Base.lean",
+            &olean_dir.join("Base.olean"),
+            &cfg.toolchain_lib_lean.to_string_lossy(),
+        );
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        for module in ["Good", "Bad"] {
+            compile_fixture_olean(
+                &cfg,
+                &proj,
+                &format!("Rc/{module}.lean"),
+                &olean_dir.join(format!("{module}.olean")),
+                &lean_path_env,
+            );
+        }
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&store_root).unwrap();
+
+        // 1) The worker arm itself: a slice must name at least one module. The Rust sender never
+        //    sends an empty one, so only a hand-made argv reaches this branch.
+        let (mut cmd, _) =
+            kernel_reader_command(&store_root, &cfg, &lean_path_env, &[], false).unwrap();
+        let empty = cmd.arg("--kernel-replay-closure").output().unwrap();
+        assert!(
+            !empty.status.success()
+                && String::from_utf8_lossy(&empty.stderr).contains("requires at least one module"),
+            "an empty replay closure must fail closed in the worker: {empty:?}"
+        );
+
+        // 2) The Rust sender, with the argv it really sends recorded in front of the same worker.
+        let argv_log = tmp_dir.join("worker-argv.log");
+        let kill_marker = tmp_dir.join("kill-closure-child");
+        fs::write(&argv_log, "").unwrap();
+        install_worker_argv_spy(&store_root, &cfg, &argv_log, &kill_marker);
+        let replay = |modules: &[&str]| {
+            let modules: Vec<String> = modules.iter().map(|m| m.to_string()).collect();
+            kernel_replay_modules_exec_pinned(
+                &store_root,
+                &cfg,
+                &modules,
+                &lean_path_env,
+                &[],
+                false,
+                None,
+            )
+        };
+        let take_argv = || -> Vec<String> {
+            let lines = fs::read_to_string(&argv_log)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            fs::write(&argv_log, "").unwrap();
+            lines
+        };
+        crate::shm_cache::reset_recorded_child_exit_status();
+
+        // 2a) A sound slice replays in one `--kernel-replay-closure` child, dependencies first.
+        replay(&["Rc.Base", "Rc.Good"]).expect("a sound slice must replay");
+        assert_eq!(
+            take_argv(),
+            ["--kernel-replay-closure Rc.Base Rc.Good"],
+            "a two-module slice is one closure child"
+        );
+
+        // 2b) An unsound member fails the slice child; every member is then replayed alone, in
+        //     order, and the first that fails is named in the error, with the kernel's own reason.
+        let err = replay(&["Rc.Base", "Rc.Bad"])
+            .expect_err("an ill-typed member must fail the replay closed");
+        let err = format!("{err:#}");
+        for needle in [
+            "independent kernel re-check of `Rc.Bad`",
+            "while replaying declaration 'bad'",
+            "(kernel) declaration type mismatch",
+        ] {
+            assert!(err.contains(needle), "missing {needle:?} in: {err}");
+        }
+        assert_eq!(
+            take_argv(),
+            [
+                "--kernel-replay-closure Rc.Base Rc.Bad",
+                "--kernel-replay-module Rc.Base",
+                "--kernel-replay-module Rc.Bad",
+            ],
+            "a failed slice falls back to one child per member"
+        );
+
+        // 2c) A slice child that dies (an OOM kill) while every member replays soundly alone is a
+        //     recovered failure: the replay passes and the kill is withdrawn from the ledger.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        fs::write(&kill_marker, "").unwrap();
+        replay(&["Rc.Base", "Rc.Good"])
+            .expect("members that replay alone recover a killed slice child");
+        assert_eq!(
+            take_argv(),
+            [
+                "--kernel-replay-closure Rc.Base Rc.Good",
+                "--kernel-replay-module Rc.Base",
+                "--kernel-replay-module Rc.Good",
+            ],
+            "a killed slice child falls back to one child per member"
+        );
+        assert_ne!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
+            Some(libc::SIGKILL),
+            "the recovered slice child's SIGKILL must not stay in the failed-child ledger"
+        );
+
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_audit_compiled_modules_ancestor_aba_swap_fails_closed_without_poisoning_store() {
