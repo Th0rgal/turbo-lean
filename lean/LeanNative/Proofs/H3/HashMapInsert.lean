@@ -371,6 +371,45 @@ theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Runti
 
 /-! ### Full insert path (key absent, no resize), generic in the size increment -/
 
+/-- Instantiate a bucket-selection frame at a concrete variable outside the scratch set. -/
+theorem scratch_frame {env env' : VarEnv} (h : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh →
+    env' x = env x) (x : VarId) (hx : x ∉ [sz, idx, idxB, bkt, hsh] := by decide) : env' x = env x := by
+  simp only [List.mem_cons, List.not_mem_nil, not_or] at hx; exact h x hx.1 hx.2.1 hx.2.2.1 hx.2.2.2.1 hx.2.2.2.2.1
+
+/-- Layer I: the shared prefix of `insertWith` / `eraseWith` (hash, bucket `i = mkIdx k` borrowed in
+`bkt`, `hm_ac_contains` on it), for any continuation `kc`; the heap is untouched. -/
+theorem selectThen_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (bs : Array (AssocList UInt64 (fun _ => β))) (hpos : 0 < bs.size)
+    {st : HeapState} {a : Nat} {es : List Val} (hm : BucketsRep ev st arch bs a D es)
+    (env : VarEnv) (k : UInt64) (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (kc : LNIRCode) (i : Nat) (hi_def : (mkIdx bs.size hpos k).1.toNat = i) (hi : i < bs.size)
+    (hi' : i < es.length) :
+    ∃ env' : VarEnv, (∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x) ∧
+      env' bkt = some (es[i]'hi') ∧ env' idxB = some (.u64 (tagSmallWord i)) ∧
+      env' sz = some (.u64 (tagSmallWord bs.size)) ∧
+      evalCodeRt (withArrays arch rt) fuel env st (.letBind hsh .i64 (.scalar (.var key)) <| bucketThen idxExpr <|
+          .letBind 10 .i1 (.call acContainsName [bkt, key] .i1) kc) (T fuel (D + 1)) =
+        evalCodeRt (withArrays arch rt) fuel (env'.bind 10 (.bool ((bs[i]'hi).contains k))) st kc (T fuel (D + 1)) := by
+  subst hi_def
+  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
+  have hpos' : 0 < es.length := hlen ▸ hpos
+  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok (by simp [evalScalarExpr, hk] : evalScalarExpr env
+    (.var key) = .ok (.u64 k)))]
+  obtain ⟨env', hfr, hbk', hrun, hsz', hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
+    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
+    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
+  rw [hrun]
+  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x :=
+    fun x h1 h2 h3 h4 h5 => by rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
+  have hidx : (mkIdx es.length hpos' k).1.toNat = (mkIdx bs.size hpos k).1.toNat := by simp only [mkIdx_toNat
+    hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
+  have hb : env' bkt = some (es[(mkIdx bs.size hpos k).1.toNat]'hi') := by rw [hbk']; simp only [hidx]
+  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
+      (T fuel (D + 1)) = .ok (.bool ((bs[(mkIdx bs.size hpos k).1.toNat]'hi).contains k), st) := by
+    rw [evalExprRt_localCall, evalExpr_selfCall hb (scratch_frame hfr' key |>.trans hk) (by decide) (T_contains fuel D),
+      acContains_run ev st fuel k _ _ D (hel _ hi hi') (hdep _ hi)]
+  exact ⟨env', hfr', hb, hidx'.trans (by simp only [hidx]), hsz'.trans (by rw [hlen]), by rw [evalCodeRt_letBind_ok hcont]⟩
+
 /-- The shared prefix of `insertWith` on an absent key below `cap`: bucket selection, `contains`,
 the size and load-factor scalars; the run continues with the commit or the resize branch. -/
 theorem insertWith_pre {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
@@ -388,37 +427,9 @@ theorem insertWith_pre {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel
       evalCodeRt (withArrays arch rt) fuel env st (insertWith cap bump) (T fuel (D + 1)) =
         evalCodeRt (withArrays arch rt) fuel E st
           (if (size + bump.toNat) * 4 / 3 ≤ bs.size then commitCode else resizeCode) (T fuel (D + 1)) := by
-  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  obtain ⟨env', hfr, hbk', hrun, hsz', hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k)
-    (.letBind 10 .i1 (.call acContainsName [bkt, key] .i1) <| .ite 10 replaceCode <|
-      .letBind 13 .i64 (.scalar (.binOp .add (.binOp .shr (.var szv) (.constU64 1)) (.constU64 bump))) <|
-      .letBind 15 .i1 (.scalar (.binOp .le (.var 13) (.constU64 cap))) <|
-      .ite 15 (.letBind 18 .i64 (.scalar (.binOp .div (.binOp .mul (.var 13) (.constU64 4)) (.constU64 3))) <|
-        .letBind 19 .i1 (.scalar (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1)))) <|
-        .ite 19 commitCode resizeCode) .unreachable)
-    hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x := by
-    intro x h1 h2 h3 h4 h5
-    rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
-  have hk' : env' key = some (.u64 k) := by rw [hfr' key (by decide) (by decide) (by decide) (by decide) (by decide), hk]
-  have hv' : env' val = some (ev b) := by rw [hfr' val (by decide) (by decide) (by decide) (by decide) (by decide), hv]
-  have hszv' : env' szv = some (.u64 (tagSmallWord size)) := by
-    rw [hfr' szv (by decide) (by decide) (by decide) (by decide) (by decide), hsz]
-  have hbk'' : env' bkts = some (.objPtr a) := by
-    rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
-  have hidx : (mkIdx es.length hpos' k).1.toNat = i := by
-    rw [← hi_def]; simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hi' : i < es.length := by rw [hlen]; exact hi
-  have hbkt : env' bkt = some (es[i]'hi') := by rw [hbk']; simp only [hidx]
-  have hidxB : env' idxB = some (.u64 (tagSmallWord i)) := by rw [hidx']; simp only [hidx]
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool false, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hbkt hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D (hel _ hi hi') (hdep _ hi), hn]
+  obtain ⟨env', hfr, hbkt, hidxB, hsz', hsel⟩ := selectThen_run arch rt fuel D ev bs hpos hm env k hbk hk _ i hi_def hi
+    (by rw [hm.len]; exact hi)
+  have hszv' : env' szv = some (.u64 (tagSmallWord size)) := (scratch_frame hfr szv).trans hsz
   -- size arithmetic
   let E₁ := env'.bind 10 (.bool false)
   have hU1 : (tagSmallWord size >>> 1).toNat = size := unbox_tag hsmall
@@ -450,29 +461,22 @@ theorem insertWith_pre {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel
   let E₄ := E₃.bind 18 (.u64 q)
   have h19 : evalScalarExpr E₄ (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1))) =
       .ok (.bool (decide ((size + bump.toNat) * 4 / 3 ≤ bs.size))) := by
-    have hs2 : E₄ sz = some (.u64 (tagSmallWord es.length)) := by
-      refine ((VarEnv.bind_ne _ 18 sz _ (by decide)).trans ?_)
-      refine ((VarEnv.bind_ne _ 15 sz _ (by decide)).trans ?_)
-      refine ((VarEnv.bind_ne _ 13 sz _ (by decide)).trans ?_)
-      exact ((VarEnv.bind_ne _ 10 sz _ (by decide)).trans hsz')
+    have hs2 : E₄ sz = some (.u64 (tagSmallWord bs.size)) := by
+      simpa [E₄, E₃, E₂, E₁, VarEnv.bind, sz] using hsz'
     have h18' : E₄ 18 = some (.u64 q) := VarEnv.bind_self _ _ _
-    simp only [evalScalarExpr, hs2, h18', bop_shr, bop_le]
-    have := unbox_tag (arch := arch) (n := es.length) (hlen ▸ hs)
-    rw [hlen] at this
-    simp only [UInt64.le_iff_toNat_le, hq, this, hlen]
+    simp only [evalScalarExpr, hs2, h18', bop_shr, bop_le, UInt64.le_iff_toNat_le, hq, unbox_tag hm.small]
   let E₅ := E₄.bind 19 (.bool (decide ((size + bump.toNat) * 4 / 3 ≤ bs.size)))
   have nb : ∀ x, x ≠ 10 → x ≠ 13 → x ≠ 15 → x ≠ 18 → x ≠ 19 → E₅ x = env' x := by
     intro x h1 h2 h3 h4 h5
     simp [E₅, E₄, E₃, E₂, E₁, VarEnv.bind, h1, h2, h3, h4, h5]
-  have h13' : E₅ 13 = some (.u64 w) := by simp [E₅, E₄, E₃, E₂, VarEnv.bind]
+  have h13' : E₅ 13 = some (.u64 w) := by simp [E₅, E₄, E₃, E₂, E₁, VarEnv.bind]
   refine ⟨E₅, w, hw, h13', ?_, ?_, ?_, ?_, ?_, ?_⟩
   · rw [nb bkt (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hbkt
   · rw [nb idxB (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hidxB
-  · rw [nb key (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hk'
-  · rw [nb val (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hv'
-  · rw [nb bkts (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hbk''
-  rw [insertWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke), bucketThen, ← bucketThen, hrun,
-    evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  · rw [nb key (by decide) (by decide) (by decide) (by decide) (by decide)]; exact (scratch_frame hfr key).trans hk
+  · rw [nb val (by decide) (by decide) (by decide) (by decide) (by decide)]; exact (scratch_frame hfr val).trans hv
+  · rw [nb bkts (by decide) (by decide) (by decide) (by decide) (by decide)]; exact (scratch_frame hfr bkts).trans hbk
+  rw [insertWith, hsel, hn, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
   simp only [Bool.false_eq_true, ↓reduceIte]
   rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h13), evalCodeRt_letBind_ok (evalExprRt_scalar_ok h15),
     evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]

@@ -298,11 +298,6 @@ theorem evalCode_letBind_err {fuel : Nat} {env : VarEnv} {st : HeapState} {funcs
 
 /-! ### Shared prefix: bucket selection and `contains` -/
 
-/-- Instantiate the `eraseWith_select` frame at a concrete variable outside the scratch set. -/
-theorem scratch_frame {env env' : VarEnv} (h : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh →
-    env' x = env x) (x : VarId) (hx : x ∉ [sz, idx, idxB, bkt, hsh] := by decide) : env' x = env x := by
-  simp only [List.mem_cons, List.not_mem_nil, not_or] at hx; exact h x hx.1 hx.2.1 hx.2.2.1 hx.2.2.2.1 hx.2.2.2.2.1
-
 /-- Every `eraseWith hit` run first selects bucket `i = mkIdx k` (borrowed in `bkt`, heap
 untouched) and evaluates `hm_ac_contains` on it; the run continues at the `ite` on that Boolean. -/
 theorem eraseWith_select {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
@@ -316,27 +311,8 @@ theorem eraseWith_select {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fu
       evalCodeRt (withArrays arch rt) fuel env st (eraseWith hit) (T fuel (D + 1)) =
         evalCodeRt (withArrays arch rt) fuel (env'.bind 10 (.bool ((bs[i]'hi).contains k))) st
           (.ite 10 hit (.letBind 23 .objPtr (.allocCtor 0 [szv, bkts] []) (.ret 23))) (T fuel (D + 1)) := by
-  subst hi_def
-  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  rw [eraseWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok (by simp [evalScalarExpr, hk] : evalScalarExpr env
-    (.var key) = .ok (.u64 k)))]
-  obtain ⟨env', hfr, hbk', hrun, -, hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  rw [hrun]
-  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x :=
-    fun x h1 h2 h3 h4 h5 => by rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
-  have hidx : (mkIdx es.length hpos' k).1.toNat = (mkIdx bs.size hpos k).1.toNat := by simp only [mkIdx_toNat
-    hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hb : env' bkt = some (es[(mkIdx bs.size hpos k).1.toNat]'hi') := by rw [hbk']; simp only [hidx]
-  have hk' : env' key = some (.u64 k) := (scratch_frame hfr' key).trans hk
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool ((bs[(mkIdx bs.size hpos k).1.toNat]'hi).contains k), st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hb hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D (hel _ hi hi') (hdep _ hi)]
-  refine ⟨env', hfr', hb, hidx'.trans (by simp only [hidx]), ?_⟩
-  rw [evalCodeRt_letBind_ok hcont]
+  obtain ⟨env', hfr, hb, hi, -, h⟩ := selectThen_run arch rt fuel D ev bs hpos hm env k hbk hk _ i hi_def hi hi'
+  exact ⟨env', hfr, hb, hi, h⟩
 
 /-! ### The lowered key-present branch -/
 

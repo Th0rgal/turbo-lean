@@ -393,36 +393,16 @@ theorem replace_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D 
       st₂.nextId = st.nextId + 1 ∧
       (∀ x, x ≤ st.nextId → st₂.getObjRefCount x = st.getObjRefCount x) ∧
       (∀ id o, id ∉ css.flatten → st.liveHeapObj id = .ok o → st₂.liveHeapObj id = .ok o) := by
+  have hi' : i < es.length := by rw [hm.len]; exact hi
+  obtain ⟨env', hfr', hbkt, -, -, hsel⟩ := selectThen_run arch rt fuel D ev bs hpos hm env k hbk hk _ i hi_def hi hi'
   obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  rw [insertWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk', hrun, -, -⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  rw [hrun]
-  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x := by
-    intro x h1 h2 h3 h4 h5
-    rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
-  have hk' : env' key = some (.u64 k) := by rw [hfr' key (by decide) (by decide) (by decide) (by decide) (by decide), hk]
-  have hv' : env' val = some (ev b) := by rw [hfr' val (by decide) (by decide) (by decide) (by decide) (by decide), hv]
-  have hszv' : env' szv = some (.u64 (tagSmallWord size)) := by
-    rw [hfr' szv (by decide) (by decide) (by decide) (by decide) (by decide), hsz]
-  have hbk'' : env' bkts = some (.objPtr a) := by
-    rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
-  have hidx : (mkIdx es.length hpos' k).1.toNat = i := by
-    rw [← hi_def]; simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hi' : i < es.length := by rw [hlen]; exact hi
+  have hk' := (scratch_frame hfr' key).trans hk
+  have hv' := (scratch_frame hfr' val).trans hv
+  have hszv' := (scratch_frame hfr' szv).trans hsz
+  have hbk'' := (scratch_frame hfr' bkts).trans hbk
   have hic : i < css.length := by rw [hx.clen]; exact hi
-  have hbkt : env' bkt = some (es[i]'hi') := by rw [hbk']; simp only [hidx]
   have hch : ChainRep ev st (bs[i]'hi) (es[i]'hi') (css[i]'hic) := hx.chain i hi hi' hic
-  have hrep : ListRep ev st (bs[i]'hi) (es[i]'hi') := hch.toListRep
-  -- `contains` is true
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool true, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hbkt hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D hrep (hdep _ hi), hc]
-  rw [evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  rw [insertWith, hsel, hc, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
   simp only [↓reduceIte]
   rw [replaceCode]
   -- the bucket array is exclusive
@@ -724,31 +704,11 @@ theorem replace_sharedArray_failClosed {β : Type} (arch : TargetArch) (rt : Run
     evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 1)) =
       .error (.typeError "reached unreachable code") := by
   obtain ⟨⟨size, bs⟩, hpos⟩ := m
-  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  rw [insertCode, insertWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk', hrun, -, -⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  rw [hrun]
-  have hk' : env' key = some (.u64 k) := by
-    rw [hfr key (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hk]
-  have hbk'' : env' bkts = some (.objPtr a) := by
-    rw [hfr bkts (by decide) (by decide) (by decide) (by decide), VarEnv.bind_ne _ _ _ _ rfl, hbk]
-  have hi := (mkIdx bs.size hpos k).2
-  have hidx : (mkIdx es.length hpos' k).1.toNat = (mkIdx bs.size hpos k).1.toNat := by
-    simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
-  have hi' : (mkIdx bs.size hpos k).1.toNat < es.length := by rw [hlen]; exact hi
-  have hrep : ListRep ev st (bs[(mkIdx bs.size hpos k).1.toNat]'hi)
-      (es[(mkIdx es.length hpos' k).1.toNat]'(mkIdx es.length hpos' k).2) := by
-    have := hel _ hi hi'; simp only [hidx]; exact this
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool true, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hbk' hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D hrep (hdep _ hi)]
-    exact congrArg (fun x => Except.ok (Val.bool x, st)) hc
-  rw [evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  obtain ⟨env', hfr, -, -, -, hsel⟩ := selectThen_run arch rt fuel D ev bs hpos hm env k hbk hk _ _ rfl
+    (mkIdx bs.size hpos k).2 (by rw [hm.len]; exact (mkIdx bs.size hpos k).2)
+  have hbk'' := (scratch_frame hfr bkts).trans hbk
+  rw [insertCode, insertWith, hsel, show (bs[(mkIdx bs.size hpos k).1.toNat]'_).contains k = true from hc,
+    evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
   simp only [↓reduceIte]
   rw [replaceCode]
   have hb1 : (env'.bind 10 (.bool true)) bkts = some (.objPtr a) :=
