@@ -378,6 +378,17 @@ def mutantInsertNoBump (arch : TargetArch) : LNIRCode := insertWith (sizeCap arc
 def mv : VarId := 20
 def sizeCode : LNIRCode := .letBind 21 .taggedPtr (.ctorGetObj mv 0) (.ret 21)
 
+/-- Consume the owned `Raw` cell `mv`, then run `k` on its fields: when exclusive, its size and
+bucket array are *moved* into `szv` / `bkts` (no `lean_inc`) and only the shell is freed
+(`lean_del_object`), so `k` owns the array. A shared cell fails closed. -/
+def takeThen (k : LNIRCode) : LNIRCode :=
+  .letBind 60 .i1 (.isExclusive mv) <|
+  .ite 60 (
+    .letBind szv .taggedPtr (.ctorGetObj mv 0) <|
+    .letBind bkts .objPtr (.ctorGetObj mv 1) <|
+    .letBind 61 .i64 (.call "lean_native_del_obj" [mv] .i64) k)
+  .unreachable
+
 /-! ## `Raw₀.erase` on `UInt64` keys
 
 Inputs as for `insert` (owned `bkts`, boxed size `szv`, `key`); output a fresh `Raw` cell.

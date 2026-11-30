@@ -518,6 +518,33 @@ private def modelOk (m : SM) : Bool :=
       | _ => false
     | .error _ => false
 
+-- Handoff (`takeThen`, proved: `insert_grow_take_insert`): a growing insert, then the caller consumes
+-- the returned cell and inserts again. The result is `Std`'s double insert, its array is the grown
+-- array `q` (moved, still count `1`), and the first cell is freed. A shared cell fails closed.
+private def takeIns (st : HeapState) (p : Nat) (k : UInt64) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 64
+    (((VarEnv.empty.bind mv (.objPtr p)).bind key (.u64 k)).bind val (.u64 99)) st (takeThen (insertCode .x86_64)) (T 64 64)
+private def handoffOk (m : SM) (k k₂ : UInt64) : Bool :=
+  match insR m k with
+  | (_, .ok (.objPtr p, st)) =>
+    match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields), takeIns st p k₂ with
+    | some [_, Val.objPtr q], .ok (.objPtr p₂, st₂) =>
+      let m₂ := (m.insert k 99).insert k₂ 99
+      st₂.getObjRefCount p == 0 && st₂.getObjRefCount q == 1 && st₂.getObjRefCount p₂ == 1 &&
+        (match (st₂.liveHeapObj p₂).toOption.map (fun o : HeapObj => o.objFields), st₂.readArr q with
+          | some [Val.u64 s, Val.objPtr q₂], .ok (es, _) => s == tagSmallWord m₂.1.size && q₂ == q &&
+              es.mapM (decL st₂ 64) == some (stdBuckets m₂)
+          | _, _ => false)
+    | _, _ => false
+  | _ => false
+#guard (m6.insert 21 99).1.buckets.size == ((m6.insert 21 99).insert 22 99).1.buckets.size
+#guard handoffOk m6 21 22 && handoffOk mC 45 53 && handoffOk m12 7 8
+#guard match insR m6 21 with
+  | (_, .ok (.objPtr p, st)) => match st.incRefObj p 1 with
+    | .ok st0 => failsClosed (takeIns st0 p 22)
+    | .error _ => false
+  | _ => false
+
 /-- Why every size theorem carries `size ≤ maxSmallNat`: `lean_box` wraps on `UInt64`, so an
 unbounded size word does not determine the size (`2^63` and `0` box to the same word). -/
 example : tagSmallWord (2 ^ 63) = tagSmallWord 0 := by decide
