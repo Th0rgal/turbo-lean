@@ -497,11 +497,16 @@ pub(super) fn check_directory(
                 match pack::try_local_zygote_check_shard_detailed(store, &env_vars, &zreq) {
                     Ok(Some(_)) => cross_ok = true,
                     Ok(None) => {
-                        cross_ok = crate::zygote::run_audited_lean_shard(
+                        let cross_files: Vec<&Path> = uncached_files
+                            .iter()
+                            .map(|(lf, _, _, _)| lf.as_path())
+                            .collect();
+                        cross_ok = crate::zygote::run_audited_lean_shard_from_files(
                             store,
                             Path::new(&lean_bin),
                             &env_vars,
                             Some(canon_dir),
+                            &crate::zygote::shard_origin_label(&cross_files),
                             &cross_src,
                             &cross_names,
                             &cross_args,
@@ -619,11 +624,12 @@ pub(super) fn check_directory(
                                     }
                                 }
                                 if !batch_ok && fast_unavailable {
-                                    batch_ok = crate::zygote::run_audited_lean_shard(
+                                    batch_ok = crate::zygote::run_audited_lean_shard_from_files(
                                         &worker_store,
                                         Path::new(lean_bin_ref),
                                         env_ref,
                                         Some(canon_ref),
+                                        &crate::zygote::shard_origin_label(&[lf.as_path()]),
                                         &fast_src,
                                         &uncached_names,
                                         file_lean_args,
@@ -672,11 +678,12 @@ pub(super) fn check_directory(
                                 }
                             }
                             if !batch_ok {
-                                let out = crate::zygote::run_audited_lean_shard(
+                                let out = crate::zygote::run_audited_lean_shard_from_files(
                                     &worker_store,
                                     Path::new(lean_bin_ref),
                                     env_ref,
                                     Some(canon_ref),
+                                    &crate::zygote::shard_origin_label(&[lf.as_path()]),
                                     &coal_src,
                                     &uncached_names,
                                     file_lean_args,

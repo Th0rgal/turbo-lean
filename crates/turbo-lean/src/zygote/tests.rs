@@ -5432,6 +5432,103 @@ use super::*;
     }
 
     #[test]
+    fn test_exhausted_shard_fallback_budget_names_the_shard_file() {
+        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("budget_shard_name")
+        else {
+            return;
+        };
+        let live_file = tmp_dir.join("SlowShard.lean");
+        let src = "theorem target : True := trivial\n";
+        fs::write(&live_file, src).unwrap();
+        let audit_targets: std::collections::HashSet<String> =
+            ["_root_.target".to_string()].into_iter().collect();
+        let err = run_audited_lean_shard_at(
+            &store.root,
+            &store.fast_staging_dir(),
+            &lean_bin,
+            &env_vars,
+            Some(&tmp_dir),
+            Some(&live_file),
+            src,
+            &audit_targets,
+            false,
+            &[],
+            Some(0),
+        )
+        .expect_err("an exhausted budget must not run `lean`");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timed out before fallback"), "{msg}");
+        assert!(msg.contains("SlowShard.lean"), "{msg}");
+        assert!(msg.contains("budget 0 ms"), "{msg}");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A directory check compiles shards it synthesized from a file (fast-import, coalesced,
+    /// cross-file batch) from scratch, not from the live file; a fallback timeout must still
+    /// name that file, for both an exhausted (zero) and a positive budget.
+    #[test]
+    #[cfg(unix)]
+    fn test_directory_shard_fallback_timeout_names_the_source_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir =
+            std::env::temp_dir().join(format!("turbo_dir_shard_timeout_{}", next_tmp_id()));
+        let bin = tmp_dir.join("toolchain").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("lean", "#!/bin/sh\nexec sleep 30\n"),
+            ("lake", "#!/bin/sh\nexit 0\n"),
+            ("leanc", "#!/bin/sh\nexit 0\n"),
+        ] {
+            let p = bin.join(name);
+            fs::write(&p, body).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
+        let project = tmp_dir.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("Pkg").join("SlowShard.lean");
+        let origin = shard_origin_label(&[file.as_path()]);
+        let audit: std::collections::HashSet<String> =
+            ["_root_.target".to_string()].into_iter().collect();
+        for (budget, why) in [(0, "timed out before fallback"), (200, "timed out after 200ms")] {
+            let err = run_audited_lean_shard_from_files(
+                &store,
+                &bin.join("lean"),
+                &std::collections::HashMap::new(),
+                Some(&project),
+                &origin,
+                "theorem target : True := trivial\n",
+                &audit,
+                &[],
+                Some(budget),
+            )
+            .expect_err("the shard fallback must time out");
+            let msg = format!("{err:#}");
+            assert!(msg.contains(why), "{msg}");
+            assert!(msg.contains(&format!("`{}`", file.display())), "{msg}");
+            assert!(msg.contains(&format!("budget {budget} ms")), "{msg}");
+            assert!(!msg.contains("an inline source"), "{msg}");
+        }
+
+        let (a, b) = (project.join("A.lean"), project.join("B.lean"));
+        let cross = shard_origin_label(&[a.as_path(), b.as_path()]);
+        assert!(cross.contains(&format!("`{}`", a.display())), "{cross}");
+        assert!(cross.contains(&format!("`{}`", b.display())), "{cross}");
+        let many: Vec<PathBuf> = (0..5).map(|i| project.join(format!("F{i}.lean"))).collect();
+        let many_refs: Vec<&Path> = many.iter().map(PathBuf::as_path).collect();
+        let many_label = shard_origin_label(&many_refs);
+        assert!(many_label.contains("5 files") && many_label.contains("+2 more"), "{many_label}");
+
+        // Every directory-check fallback must go through the path-naming entry point.
+        let directory_rs = include_str!("../check/directory.rs");
+        assert!(
+            !directory_rs.contains("zygote::run_audited_lean_shard("),
+            "directory.rs calls the unnamed shard fallback"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_daemon_eval_with_lake_input_dir_needs_tracks_edits_without_identity_mismatch() {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
