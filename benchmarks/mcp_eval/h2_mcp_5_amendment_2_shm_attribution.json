@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "h2_mcp_5_spec_amendment",
+  "amendment_id": 2,
+  "amends": "benchmarks/mcp_eval/h2_mcp_5_amendment_1_external_verifier.json",
+  "pre_outcome": true,
+  "scope": "replacement_external: (1) the /dev/shm isolation clause and (2) the verifier request budget. Corpus, arms, policy, search budgets, schedule, in-worker certification, acceptance, analysis and gate are unchanged; every other isolation check is unchanged.",
+  "reason": "/dev/shm on this host is shared by other tenants under the same uid (concurrent turbo-lean test suites and daemons from other worktrees, MacBook tether key dirs). A pre-outcome smoke saw new entries turbo-lean-staging-995-d3e612205e59a1ef, turbo_lean_template_state_v10_{d3e612205e59a1ef,6d5d0b6996420b65}_995.db and orb-mac-tether-* that belong to other processes (other build epochs; live `turbo-lean serve` daemons from other worktrees), so 'nothing new in /dev/shm' cannot distinguish this run's writes from a neighbour's. Neither user namespaces (unshare -rm, bwrap) nor a private /dev/shm are available to sandbox the run.",
+  "replacement": "Record before/after name+mtime of every /dev/shm entry and report all new and modified entries. A violation is any new or modified entry whose name carries a build-epoch token of the verifier binary (16-hex prefixes of the 64-hex TURBO_LEAN_BUILD_EPOCH constants compiled into it, which is how turbo-lean names its /dev/shm staging dir and template-state db: shm_cache.rs staging_shm_dir, db.rs template_shm_path). The token set is extracted over-inclusively from the binary and recorded in the result. TURBO_LEAN_STAGING_DIR / FAST_STAGING_DIR stay inside the disposable workspace as in amendment 1.",
+  "also_clarified": "Amendment 1 already names 'Zygote evaluation timed out after 0 ms' as infrastructure. The turbo-lean CLI wraps it in 'lean check failed …', so the harness classifies that marker (and a killed/timed-out process) as infrastructure, giving the single fresh-cache retry; every other wrapped error remains a rejection.",
+  "unchanged": "If isolation cannot be shown, record a blocker; certification is never weakened.",
+  "verifier_request_budget": {
+    "change": "TURBO_LEAN_TIMEOUT_MS=600000 in the external verifier env, identical for every check in both arms.",
+    "reason": "With the CLI default request budget (90 s, crates/turbo-lean/src/zygote/budget.rs remaining_timeout_ms), a cold fresh-cache check of a LeanNative-importing file exhausts the budget during import/materialization and the zygote eval is dispatched with 0 ms remaining: 'Zygote evaluation timed out after 0 ms' (pre-outcome smoke, mcp-eval-001 `grind`, both arms, 124-172 s). The same check with TURBO_LEAN_TIMEOUT_MS=600000 returns exit 0 theorem_verified in 163 s. This is a wall-clock allowance for the verifier only; it does not alter what is checked (still fresh cache, theorem_verified only, strict audit).",
+    "pre_outcome_note": "Fixed after a 3-obligation operational smoke (001, 019, 056) on a dirty tree; that smoke is never counted."
+  }
+}
