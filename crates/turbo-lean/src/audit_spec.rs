@@ -4078,16 +4078,16 @@ impl KernelAuditOutcome {
     }
 }
 
-/// Kernel-backed witness for one source file: map it to its Lake module, classify the compiled
-/// `.olean` (missing / tampered: artifact bytes disagree with `.hash` sidecars or trace outputs /
-/// stale: trace source hash differs from the current source / fresh), and only for a fresh
-/// `.olean` replay it through the in-kernel `--audit-modules` reader (axioms incl. `sorryAx`,
-/// `Lean.ofReduceBool`/`Lean.trustCompiler`, `implemented_by`/`extern`, `unsafe`, `csimp`).
 #[cfg(test)]
 pub(crate) fn kernel_audit_olean_state_label_for_test(file: &Path) -> &'static str {
     kernel_olean_state_label(kernel_audit_compiled_file(file).state)
 }
 
+/// Kernel-backed witness for one source file: map it to its Lake module, classify the compiled
+/// `.olean` (missing / tampered: artifact bytes disagree with `.hash` sidecars or trace outputs /
+/// stale: trace source hash differs from the current source / fresh), and only for a fresh
+/// `.olean` replay it through the in-kernel `--audit-modules` reader (axioms incl. `sorryAx`,
+/// `Lean.ofReduceBool`/`Lean.trustCompiler`, `implemented_by`/`extern`, `unsafe`, `csimp`).
 fn kernel_audit_compiled_file(file: &Path) -> KernelAuditOutcome {
     use crate::c_abi::KernelAuditOleanState as S;
     let Ok(src_raw) = fs::read_to_string(file) else {
