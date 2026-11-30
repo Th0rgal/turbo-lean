@@ -9340,6 +9340,12 @@ pub(super) fn build_module_dag_inner(
         let build_lib_lean_dir = build_base.join(&target_pkg.lean_lib_dir);
         let build_native_lib_dir = build_base.join(&target_pkg.native_lib_dir);
         let build_ir_dir = build_base.join(&target_pkg.ir_dir);
+        // A library target compiles the modules its globs expand under that library's own
+        // settings, even when another library globs the same module, and the first request of a
+        // module keeps it (Lake 5.0.0 on Lean 4.35.0). Only a module request or an import goes
+        // to the last library that can build the module (`findModule?`, which
+        // `resolve_module_in_package` mirrors), so these settings are not routed through that
+        // resolution here.
         let (lean_options, strong_args, weak_args) = compose_effective_args(
             target_pkg,
             &lib.lean_options,

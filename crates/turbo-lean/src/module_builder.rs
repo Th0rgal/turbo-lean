@@ -928,6 +928,61 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// L299 (#299, module resolution): a library target compiles the modules its globs expand
+    /// under that library's `leanOptions`, and only a module target goes through module
+    /// resolution to the last library that can build the module.
+    ///
+    /// Measured against Lake 5.0.0 (Lean 4.35.0) with libraries `First` and `Second` in one
+    /// package that both glob `Shared.+`, each with its own option. `lake build First` compiled
+    /// `Shared.M` with First's option and `lake build Second` with Second's. `lake build First
+    /// Second` gave First's and `lake build Second First` gave Second's, so the first request
+    /// wins. `lake build +Shared.M` gave Second's, Lake's `findModule?`.
+    #[test]
+    fn test_l299_glob_expansion_routes_options_through_module_resolution() -> Result<()> {
+        let dir = make_temp_test_dir("l299_glob_options");
+        fs::write(
+            dir.join("lean-toolchain"),
+            include_str!("../../../lean/lean-toolchain"),
+        )?;
+        fs::create_dir_all(dir.join("Shared"))?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib First where\n  globs := #[.submodules `Shared]\n  leanOptions := #[⟨`linter.first, true⟩]\nlean_lib Second where\n  globs := #[.submodules `Shared]\n  leanOptions := #[⟨`linter.second, true⟩]\n",
+        )?;
+        fs::write(dir.join("Shared/M.lean"), "def m : Nat := 1\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let first = LeanName::from_str_to_name("linter.first")?;
+        let second = LeanName::from_str_to_name("linter.second")?;
+        // (targets requested, the library whose options Lake used)
+        let cases = [
+            (vec!["First"], "First"),
+            (vec!["Second"], "Second"),
+            (vec!["First", "Second"], "First"),
+            (vec!["Second", "First"], "Second"),
+            (vec!["+Shared.M"], "Second"),
+        ];
+        for (targets, lake_lib) in cases {
+            let targets: Vec<String> = targets.into_iter().map(String::from).collect();
+            let dag = build_module_dag(&cfg, &targets)?;
+            let node = &dag.nodes["Shared.M"];
+            let (used, other) = if lake_lib == "First" {
+                (&first, &second)
+            } else {
+                (&second, &first)
+            };
+            // The options and the needs-trace attribution are the same library's.
+            assert_eq!(node.target_name, lake_lib, "{targets:?}");
+            assert_eq!(
+                node.lean_options.get(used),
+                Some(&LeanOptionValue::Bool(true)),
+                "{targets:?}"
+            );
+            assert!(!node.lean_options.contains_key(other), "{targets:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// `#299`: a module two globbing libraries can build takes the options of the library it is
     /// routed through. Requested target libraries enqueue all of their configured modules first in
     /// target order (BFS worklist), while import-only edges resolve via Lake's `findModule?` (the
