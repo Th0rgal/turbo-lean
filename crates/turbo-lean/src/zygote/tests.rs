@@ -9,10 +9,180 @@ use std::process::Command;
 
 use super::*;
 
+    /// Restores an env var on drop, so a failing assert cannot leak a test's override into
+    /// later tests (the env lock's poison is ignored via `into_inner`).
+    struct EnvVarGuard {
+        key: String,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl EnvVarGuard {
+        /// Record the variable's current value without changing it, so a test that mutates
+        /// it itself (more than once, or under a name only known at run time) still restores
+        /// it on every exit path, a failed assert included.
+        fn capture(key: &str) -> Self {
+            Self {
+                key: key.to_string(),
+                prev: std::env::var_os(key),
+            }
+        }
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(&self.key, v),
+                None => std::env::remove_var(&self.key),
+            }
+        }
+    }
+
+    /// Run `attempt` (a spawn of an executable the test, or a helper it called, has just
+    /// written), retrying while the kernel answers `ETXTBSY` ("Text file busy", errno 26).
+    ///
+    /// Under parallel test threads, another thread's `fork` can copy this thread's still-open
+    /// write descriptor into a child that has not reached its own `exec` yet. Until that child
+    /// execs or exits, the file counts as open for writing, and `exec`ing it fails with
+    /// `ETXTBSY` although the fixture is fine. The window is microseconds wide, so the retry
+    /// is short and bounded: at most `MAX_RETRIES` extra attempts, `BACKOFF_MS` apart (one
+    /// second in all); the error after that, and every other error, is returned to the caller
+    /// unchanged. This mirrors the product's own bounded `ETXTBSY` retry in
+    /// `pack::fastcheck_bin`.
+    #[cfg(unix)]
+    fn retry_on_etxtbsy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+        const MAX_RETRIES: u32 = 50;
+        const BACKOFF_MS: u64 = 20;
+        let mut retries = 0;
+        loop {
+            match attempt() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && retries < MAX_RETRIES => {
+                    retries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS));
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// `Command::spawn` under `retry_on_etxtbsy`; `build` makes a fresh `Command` per attempt.
+    #[cfg(unix)]
+    fn spawn_fixture_exe(
+        mut build: impl FnMut() -> Command,
+    ) -> std::io::Result<std::process::Child> {
+        retry_on_etxtbsy(|| build().spawn())
+    }
+
+    /// `Command::output` under `retry_on_etxtbsy`; `build` makes a fresh `Command` per attempt.
+    #[cfg(unix)]
+    fn output_fixture_exe(
+        mut build: impl FnMut() -> Command,
+    ) -> std::io::Result<std::process::Output> {
+        retry_on_etxtbsy(|| build().output())
+    }
+
+    /// A private staging directory for one isolated child, short enough for its clone sockets.
+    ///
+    /// A zygote master hands out clones over unix sockets bound under
+    /// `<staging>/fork-sockets/` (`clone-<pid>-<n>` and a `.err` socket beside it), and
+    /// `fork_clone` refuses an `.err` path of 104 bytes or more (`sun_path` holds 108 with its
+    /// NUL). The eval treats that refusal as a miss, not an error: it drops the master from
+    /// `ZYGOTE_MASTERS` and runs on a plain worker. A directory named for the test and
+    /// `next_tmp_id()` was about 140 bytes under a 45-byte `TMPDIR`, so no isolated child could
+    /// clone: a test that looks its master up after the first eval found none, and a test that
+    /// waits for the cloned-worker hook never saw it fire. This path is about 30 bytes: the
+    /// base the product's default staging uses (`/dev/shm` when it exists), then the parent's
+    /// pid and a per-process counter, which are unique among live test processes.
+    #[cfg(unix)]
+    fn isolated_staging_dir() -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = if Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        base.join(format!(
+            "turbo-iso-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    }
+
+    /// Run the calling test alone, in a fresh copy of this test binary, for tests that need
+    /// exclusive ownership of process-wide state no lock can cover: the `ZYGOTE_MASTERS`
+    /// registry (capacity-bounded, so a concurrent eval can evict a master a test is about to
+    /// look up) and the `ZYGOTE_POOL` (a wholesale `clear()` drops every other test's pooled
+    /// workers). Returns `true` in the parent, after the child ran the test and passed: the
+    /// caller returns. Returns `false` in the child (`marker` set): the caller runs the real
+    /// body. Same shape as `test_zygote_master_rss_cap` and
+    /// `test_zygote_cow_fork_concurrent_pool_miss`, plus three guards: the child gets its own
+    /// staging directory (the machine-wide LRU registry lives there; `isolated_staging_dir`
+    /// keeps its path short for the clone sockets); its environment is read
+    /// at spawn, so both env locks are held for the spawn alone and no other test's override
+    /// can reach it; and the parent checks the child really ran one test (a mistyped
+    /// `--exact` name would otherwise run nothing and exit 0).
+    #[cfg(unix)]
+    fn run_in_isolated_child(test_name: &str, marker: &str) -> bool {
+        if std::env::var_os(marker).is_some() {
+            crate::shm_cache::ensure_verified_private_staging_dir(None).expect("private staging");
+            return false;
+        }
+        let staging = isolated_staging_dir();
+        let filter = format!("zygote::tests::{test_name}");
+        let child = {
+            let _env_guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", filter.as_str(), "--nocapture"])
+                .env(marker, "1")
+                .env("TURBO_LEAN_STAGING_DIR", &staging)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let output = child.wait_with_output().unwrap();
+        let _ = fs::remove_dir_all(&staging);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the isolated child did not run {test_name}: {stdout}\n{stderr}"
+        );
+        true
+    }
+
+    /// A scratch directory private to this test run. `private_temp_subdir(prefix)` is a fixed
+    /// path (`<tmp>/<prefix>_<uid>`) shared by every process of this user, so two concurrent test
+    /// runs (or a crashed earlier one) would create into it and delete it under each other; the
+    /// subdirectory named for this process is not shared, and it is created `0700` like its
+    /// parent. It stays short because unix sockets are bound inside it (`sun_path` is about 108
+    /// bytes).
+    fn private_run_dir(prefix: &str) -> Result<PathBuf> {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = private_temp_subdir(prefix)
+            .context("private directory")?
+            .join(format!("p{}", std::process::id()));
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
+        Ok(dir)
+    }
 
     #[test]
     #[cfg(unix)]
     fn parallel_cross_file_stale_workers_are_retried() {
+        // This test counts and corrupts the pooled workers of the process-wide `ZYGOTE_POOL`
+        // (filtered by its own policy tag). Another test's idle-worker eviction or wholesale
+        // `clear()` can empty its view before it looks, and a poisoned pool lock panics its
+        // `unwrap`s. The body runs alone, in its own process (the env lock below is then
+        // uncontended).
+        if run_in_isolated_child(
+            "parallel_cross_file_stale_workers_are_retried",
+            "TURBO_LEAN_TEST_STALE_RETRY_CHILD",
+        ) {
+            return;
+        }
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -86,6 +256,11 @@ use super::*;
 
     #[test]
     fn mcp_explicit_kernel_and_relative_audit_policy() {
+        // Both process-wide env locks, `env_test_lock` first like every other holder: this test
+        // rewrites policy keys other tests read, and it held only the second one before.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -95,10 +270,9 @@ use super::*;
             "TURBO_LEAN_AUDIT_SPEC_CONFIG",
             "TURBO_LEAN_AUDIT_SPEC_CONFIG_FROM_CONFIG",
         ];
-        let saved: Vec<_> = keys
-            .iter()
-            .map(|key| (*key, std::env::var_os(key)))
-            .collect();
+        // Snapshot first; the guards restore every key on any exit, a failed assert included.
+        let env_restore: Vec<EnvVarGuard> =
+            keys.into_iter().map(EnvVarGuard::capture).collect();
         clear_inbound_policy();
         std::env::set_var(keys[0], "explicit-engine");
         std::env::remove_var(keys[1]);
@@ -124,12 +298,7 @@ use super::*;
             assert!(child.get_envs().any(|(k, v)| k == *key && v.is_none()));
         }
         clear_inbound_policy();
-        for (key, value) in saved {
-            match value {
-                Some(v) => std::env::set_var(key, v),
-                None => std::env::remove_var(key),
-            }
-        }
+        drop(env_restore);
         for inline in [
             "{\"enabled\":true}",
             "enabled=true",
@@ -193,17 +362,21 @@ use super::*;
 
     #[test]
     fn mcp_policy_preserves_only_explicit_cross_project_overrides() {
+        // Both process-wide env locks, `env_test_lock` first like every other holder: this test
+        // sets every policy key (the allowed-axioms one included) to `*`, and it held only the
+        // second lock before, so a test under the first one could read the `*`.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let saved: Vec<_> = REQUEST_POLICY_KEYS
+        // Snapshot first; the guards restore every key on any exit, a failed assert included.
+        let _env_restore: Vec<EnvVarGuard> = REQUEST_POLICY_KEYS
             .into_iter()
             .chain(MCP_RUNTIME_POLICY_KEYS)
             .flat_map(|key| [key.to_string(), format!("{key}_FROM_CONFIG")])
-            .map(|key| {
-                let value = std::env::var_os(&key);
-                (key, value)
-            })
+            .map(|key| EnvVarGuard::capture(&key))
             .collect();
         for key in REQUEST_POLICY_KEYS
             .into_iter()
@@ -253,22 +426,31 @@ use super::*;
                 )))));
         }
         INBOUND_POLICY.with(|p| *p.borrow_mut() = None);
-        for (key, value) in saved {
-            match value { Some(value) => std::env::set_var(key, value), None => std::env::remove_var(key) }
-        }
     }
 
     #[test]
     #[cfg(unix)]
     fn caller_staging_dir_preserves_0755_and_rejects_symlinks() -> Result<()> {
         use std::os::unix::fs::{symlink, PermissionsExt};
+        // This test points `TURBO_LEAN_STAGING_DIR` at a symlink and at a dangling link for a few
+        // statements, and every eval validates that variable in `lifecycle_lock(false)`: a test
+        // that is running meanwhile in the same process fails on the poisoned value, or loses its
+        // staging when this one deletes `root`. The env locks below only exclude other lock
+        // holders, never those unlocked readers, so the body runs in its own process.
+        if run_in_isolated_child(
+            "caller_staging_dir_preserves_0755_and_rejects_symlinks",
+            "TURBO_LEAN_TEST_CALLER_STAGING_CHILD",
+        ) {
+            return Ok(());
+        }
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        // Restores the variable on any exit, a failed assert included.
+        let _staging_restore = EnvVarGuard::capture("TURBO_LEAN_STAGING_DIR");
         let root = private_temp_subdir("staging-mode-test")
             .context("private directory")?
             .join(format!("run-{}", next_tmp_id()));
@@ -308,10 +490,6 @@ use super::*;
         assert!(ensure_staging_namespace_dir(true).is_err());
         assert!(!root.join("missing_target").exists());
 
-        match prev {
-            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
-            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
-        }
         fs::remove_dir_all(&root)?;
         Ok(())
     }
@@ -319,6 +497,17 @@ use super::*;
     #[test]
     #[cfg(target_os = "linux")]
     fn dead_zygote_master_is_replaced_with_fresh_master() {
+        // `ZYGOTE_MASTERS` is process-wide and capacity-bounded (`TURBO_LEAN_MAX_ZYGOTE_MASTERS`,
+        // least recently used first): another test's eval can evict this test's master between the
+        // first eval and the registry lookup below (the `unwrap` on `find`), and the wholesale
+        // `pool.clear()` further down drops every other test's pooled workers. No lock covers
+        // either, so the body runs alone, in its own process.
+        if run_in_isolated_child(
+            "dead_zygote_master_is_replaced_with_fresh_master",
+            "TURBO_LEAN_TEST_DEAD_MASTER_CHILD",
+        ) {
+            return;
+        }
         let Some((dir, store, mut env, lean)) = open_test_zygote_env("dead_master") else {
             return;
         };
@@ -403,7 +592,7 @@ use super::*;
     #[test]
     fn long_unix_socket_paths_roundtrip() -> Result<()> {
         use std::io::{Read, Write};
-        let dir = private_temp_subdir("long-socket-test").context("private directory")?;
+        let dir = private_run_dir("long-socket-test")?;
         let nested = dir.join("nested-directory-name-that-exceeds-the-unix-socket-address-limit".repeat(2));
         fs::create_dir(&nested)?;
         let path = nested.join("daemon.sock");
@@ -444,7 +633,7 @@ use super::*;
     #[test]
     fn local_transport_rejects_oversized_response_lines() -> Result<()> {
         use std::io::Write;
-        let dir = private_temp_subdir("transport-flood-test").context("private directory")?;
+        let dir = private_run_dir("transport-flood-test")?;
         let socket = dir.join(format!("{}.sock", std::process::id()));
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         let url = format!("http://transport-flood-{}", next_tmp_id());
@@ -482,7 +671,7 @@ use super::*;
     #[test]
     fn local_transport_rejects_garbage_response_status_line() -> Result<()> {
         use std::io::Write;
-        let dir = private_temp_subdir("transport-garbage-test").context("private directory")?;
+        let dir = private_run_dir("transport-garbage-test")?;
         let socket = dir.join(format!("{}.sock", std::process::id()));
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         let url = format!("http://transport-garbage-{}", next_tmp_id());
@@ -520,7 +709,7 @@ use super::*;
     #[test]
     fn local_transport_large_payload_roundtrip() -> Result<()> {
     use std::io::{Read, Write};
-        let dir = private_temp_subdir("transport-test").context("private directory")?;
+        let dir = private_run_dir("transport-test")?;
         let socket = dir.join(format!("{}.sock", std::process::id()));
         let listener = std::os::unix::net::UnixListener::bind(&socket)?;
         let url = format!("http://transport-test-{}", next_tmp_id());
@@ -568,7 +757,7 @@ use super::*;
 
     #[test]
     fn daemon_discovery_ignores_request_policy_but_workers_do_not() -> Result<()> {
-        let dir = private_temp_subdir("policy-identity-test").context("private directory")?;
+        let dir = private_run_dir("policy-identity-test")?;
         let store = TurboStore::open(Some(&dir))?;
         let daemon = current_exe_daemon_paths(&store).context("daemon paths")?.4;
         let mut env: std::collections::HashMap<String, String> = REQUEST_POLICY_KEYS.into_iter().map(|k| (k.into(), String::new())).collect();
@@ -590,7 +779,7 @@ use super::*;
     #[test]
     fn readonly_mode_does_not_authorize_live_source_hardlinks() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
-        let dir = private_temp_subdir("immutable-link-test").context("private directory")?;
+        let dir = private_run_dir("immutable-link-test")?;
         let src = dir.join("source.olean");
         let dst = dir.join("snapshot.olean");
         fs::write(&src, b"immutable only by mode")?;
@@ -814,12 +1003,18 @@ use super::*;
                     .contains("does not depend on any axioms"));
             }
             for shard in [false, true] {
-                let mut command = Command::new(&auditor);
-                command.envs(&env).arg("--audit-modules");
-                if shard {
-                    command.arg("--shard");
-                }
-                let audited = command.arg(module).output()?;
+                // The auditor binary was linked or copied into the cache moments ago, so its
+                // first exec may answer ETXTBSY under parallel test threads; see
+                // `retry_on_etxtbsy`.
+                let audited = output_fixture_exe(|| {
+                    let mut command = Command::new(&auditor);
+                    command.envs(&env).arg("--audit-modules");
+                    if shard {
+                        command.arg("--shard");
+                    }
+                    command.arg(module);
+                    command
+                })?;
                 let verdict = parse_audit_modules_reply(&audited, &[module.to_string()]);
                 assert_eq!(
                     verdict.is_ok(),
@@ -865,6 +1060,15 @@ use super::*;
 
     #[test]
     fn test_audited_lean_shard_exempts_only_named_explicit_stubs() -> Result<()> {
+        // `run_audited_lean_shard` stages in the process's staging directory, which other tests
+        // repoint under these locks and then delete. Both env locks, `env_test_lock` first like
+        // every other holder.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "turbo_audited_shard_{}_{}",
             std::process::id(),
@@ -1036,12 +1240,17 @@ use super::*;
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("turbo_zygote_pidfd_test");
         fs::copy("/bin/bash", &exe).unwrap();
-        let mut child = std::process::Command::new(&exe)
-            .args(["-c", "read -t 30"])
-            .env("TURBO_LEAN_STAGING_DIR", &dir)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // The copy's write descriptor can leak into another test thread's forked child, so the
+        // first `exec` of the fresh file may answer ETXTBSY; see `spawn_fixture_exe`.
+        let mut child = spawn_fixture_exe(|| {
+            let mut command = std::process::Command::new(&exe);
+            command
+                .args(["-c", "read -t 30"])
+                .env("TURBO_LEAN_STAGING_DIR", &dir)
+                .stdin(std::process::Stdio::piped());
+            command
+        })
+        .unwrap();
         let mut process = open_test_lifecycle_process(&mut child, Some(&dir));
         process.start_time += 1;
         assert!(
@@ -1082,12 +1291,16 @@ use super::*;
             fs::create_dir_all(&dir).unwrap();
             let exe = dir.join("turbo_zygote_stop_test");
             fs::copy("/bin/bash", &exe).unwrap();
-            let mut child = Command::new(exe)
-                .args(["-c", "read -t 30"])
-                .env("TURBO_LEAN_STAGING_DIR", &dir)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
+            // ETXTBSY on the fresh copy is a parallel-run artifact; see `spawn_fixture_exe`.
+            let mut child = spawn_fixture_exe(|| {
+                let mut command = Command::new(&exe);
+                command
+                    .args(["-c", "read -t 30"])
+                    .env("TURBO_LEAN_STAGING_DIR", &dir)
+                    .stdin(std::process::Stdio::piped());
+                command
+            })
+            .unwrap();
             // Same user-wide (staging=None) identity path, with an explicit candidate set
             // so this test cannot affect any developer's live daemons.
             processes.push(open_test_lifecycle_process(&mut child, None));
@@ -1116,14 +1329,20 @@ use super::*;
         let exe = dir.join("turbo-lean");
         fs::copy("/bin/bash", &exe).unwrap();
         fs::write(dir.join("serve"), "read -t 30\n").unwrap();
-        let mut child = Command::new(&exe)
-            .arg("serve")
-            .current_dir(&dir)
-            .env("TURBO_LEAN_DAEMON", "1")
-            .stdin(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        // The copy's write descriptor can leak into another test thread's forked child, so the
+        // first `exec` of the fresh file may answer ETXTBSY; `spawn_fixture_exe` retries that one
+        // error, boundedly.
+        let mut child = spawn_fixture_exe(|| {
+            let mut command = Command::new(&exe);
+            command
+                .arg("serve")
+                .current_dir(&dir)
+                .env("TURBO_LEAN_DAEMON", "1")
+                .stdin(std::process::Stdio::piped())
+                .process_group(0);
+            command
+        })
+        .unwrap();
         let state = dir.join("zygote_daemon.json");
         let info = LocalZygoteDaemonInfo {
             addr: String::new(),
@@ -1271,8 +1490,11 @@ use super::*;
             );
         }
         let store = TurboStore::open(Some(&tree.root.join("cache")))?;
-        let previous = std::env::var_os("TURBO_LEAN_NO_DAEMON");
-        std::env::set_var("TURBO_LEAN_NO_DAEMON", "1");
+        // This thread only. The process-wide `TURBO_LEAN_NO_DAEMON` made every other test in the
+        // process drop its workers instead of pooling them for as long as this one ran; the
+        // per-test-thread `TEST_NO_DAEMON` is the switch `daemon_disabled` reads first, and the
+        // other local-eval tests here already use it.
+        TEST_NO_DAEMON.with(|c| c.set(true));
         let result = (|| -> Result<()> {
             let source = "import Dep\n#eval Dep.value\n";
             let file = tree.project.join("Eval.lean").to_string_lossy().to_string();
@@ -1322,17 +1544,19 @@ use super::*;
             assert_eq!(reply.messages.concat().trim(), "17", "{reply:?}");
             Ok(())
         })();
-        if let Some(value) = previous {
-            std::env::set_var("TURBO_LEAN_NO_DAEMON", value);
-        } else {
-            std::env::remove_var("TURBO_LEAN_NO_DAEMON");
-        }
+        TEST_NO_DAEMON.with(|c| c.set(false));
         result
     }
 
     #[test]
     fn local_eval_rejects_invalid_args_before_empty_option_cache_hit() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Second lock, same order as every other dual-lock test: the cache file planted below is
+        // keyed on the process's current directory and lives in its staging directory, which the
+        // policy and staging tests repoint under `BWRAP_TEST_ENV_LOCK`.
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir =
@@ -1753,6 +1977,19 @@ use super::*;
 
     #[test]
     fn test_zygote_multiple_import_sets_in_same_worker() {
+        // This test asserts that one worker keeps two import sets across four requests
+        // (`env_cache_hit`). The machine-wide zygote registry in the staging directory
+        // (`govern_machine_wide_zygote_rss`) terminates least recently used workers that have been
+        // idle for 15 s once more than `max_zygote_processes` are alive (8 to 16 by default) or the
+        // RSS budget is spent, so with many tests running at once this worker can be gone between
+        // two requests. The body runs alone, in its own process with its own staging directory.
+        #[cfg(unix)]
+        if run_in_isolated_child(
+            "test_zygote_multiple_import_sets_in_same_worker",
+            "TURBO_LEAN_TEST_MULTI_IMPORT_CHILD",
+        ) {
+            return;
+        }
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("multi_imp") else {
             return;
         };
@@ -2778,8 +3015,20 @@ use super::*;
 
     #[test]
     fn test_lean_native_core_worker_nonexistent_bin_fallback() {
+        // This test repoints `LEAN_NATIVE_CORE_BIN` process-wide, and it held only the
+        // native-core lock before, which no other module's test takes: a certification test
+        // running meanwhile could get the fallback worker. Both env locks first
+        // (`env_test_lock`, then `BWRAP_TEST_ENV_LOCK`, like every other holder), the native-core
+        // lock last.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = std::env::var("LEAN_NATIVE_CORE_BIN").ok();
+        // Restores the variable on any exit, a failed assert included.
+        let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
         std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
         for method in [
             "ping",
@@ -2801,10 +3050,6 @@ use super::*;
                     assert_eq!(res["certified"].as_bool(), Some(false));
                 }
             }
-        }
-        match prev {
-            Some(v) => std::env::set_var("LEAN_NATIVE_CORE_BIN", v),
-            None => std::env::remove_var("LEAN_NATIVE_CORE_BIN"),
         }
     }
 
@@ -3318,6 +3563,23 @@ use super::*;
     #[test]
     fn test_audit_compiled_modules_respects_axiom_allowlist_and_never_allows_sorry_or_trust_compiler(
     ) {
+        // `*` stays in `TURBO_LEAN_ALLOWED_AXIOMS` for the whole of three audits (many seconds),
+        // and every eval folds that variable into its worker policy and pool key: an unlocked
+        // test evaluating meanwhile runs under a wildcard policy. The locks below only exclude
+        // other lock holders, so the body runs in its own process.
+        #[cfg(unix)]
+        if run_in_isolated_child(
+            "test_audit_compiled_modules_respects_axiom_allowlist_and_never_allows_sorry_or_trust_compiler",
+            "TURBO_LEAN_TEST_AXIOM_ALLOWLIST_CHILD",
+        ) {
+            return;
+        }
+        // Lock order: env_test_lock first, then BWRAP_TEST_ENV_LOCK, like every other dual-lock
+        // test (the opposite order is an ABBA deadlock). This test rewrites the allowed-axioms
+        // policy, which tests under the first lock read, and it held only the second one before.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -3381,7 +3643,9 @@ use super::*;
         }
         let store = TurboStore::open(Some(&tmp_dir.join("store"))).unwrap();
         let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, true);
-        let prev_allow = std::env::var(crate::splitter::ALLOWED_AXIOMS_ENV).ok();
+        // Restores the policy on any exit; a failed assert used to leave `*` (or nothing) in
+        // the process for every later test.
+        let _allow_restore = EnvVarGuard::capture(crate::splitter::ALLOWED_AXIOMS_ENV);
         let has_bwrap =
             crate::module_builder::probe_bwrap_sandbox(std::path::Path::new(".")).is_some();
 
@@ -3471,10 +3735,6 @@ use super::*;
             }
         }
 
-        match prev_allow {
-            Some(v) => std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, v),
-            None => std::env::remove_var(crate::splitter::ALLOWED_AXIOMS_ENV),
-        }
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -3574,6 +3834,19 @@ use super::*;
     /// stderr-only tactic panic followed by a successful theorem (`ok=true`) are never replayed.
     #[test]
     fn test_pre_scanner_eval_cache_entry_is_never_replayed() {
+        // The cache keys and the cache directory planted below are computed from the process's
+        // current directory and staging directory, and the eval recomputes both when it runs. A
+        // `set_current_dir` or a `TURBO_LEAN_STAGING_DIR` override in another test between the
+        // two reads moves the key, and the planted entries are then never the ones the eval reads
+        // or drops, so "unversioned entry must be dropped" can fail when other tests run in
+        // parallel and pass serially. Both env locks, `env_test_lock` first, as in
+        // `test_lake_input_digest_reaches_module_and_project_keys`.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.35.0 toolchain required");
@@ -3690,6 +3963,14 @@ use super::*;
     /// current `scanner_version` — is never replayed: the worker re-runs and rejects it.
     #[test]
     fn test_pre_replay_eval_cache_entry_is_never_replayed() {
+        // Same hazard as `test_pre_scanner_eval_cache_entry_is_never_replayed`: the planted keys
+        // and cache directory depend on the current and staging directories the eval re-reads.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_replay_upgrade")
@@ -3842,15 +4123,20 @@ use super::*;
             }
         };
         let session = |lines: &[String]| -> Vec<serde_json::Value> {
-            let mut child = Command::new(&bin)
-                .env("LEAN", &lean_bin)
-                .env("LEAN_PATH", &tc_lib)
-                .env("LEAN_NUM_THREADS", "4")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn zygote worker");
+            // The worker binary was linked or copied into the cache moments ago: a parallel
+            // thread's fork can still hold its write descriptor (ETXTBSY), see `spawn_fixture_exe`.
+            let mut child = spawn_fixture_exe(|| {
+                let mut command = Command::new(&bin);
+                command
+                    .env("LEAN", &lean_bin)
+                    .env("LEAN_PATH", &tc_lib)
+                    .env("LEAN_NUM_THREADS", "4")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null());
+                command
+            })
+            .expect("spawn zygote worker");
             let mut stdin = child.stdin.take().unwrap();
             let mut out = BufReader::new(child.stdout.take().unwrap());
             let replies = lines
@@ -4218,14 +4504,18 @@ use super::*;
         let (dir, store, env_vars, lean_bin) =
             open_test_zygote_env("raw_options").expect("Lean toolchain");
         let bin = ensure_zygote_binary(&store, &lean_bin, &env_vars).unwrap();
-        let mut child = Command::new(bin)
-            .envs(&env_vars)
-            .env("LEAN", &lean_bin)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        // See `spawn_fixture_exe`: the cached worker binary may still look open for writing.
+        let mut child = spawn_fixture_exe(|| {
+            let mut command = Command::new(&bin);
+            command
+                .envs(&env_vars)
+                .env("LEAN", &lean_bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            command
+        })
+        .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let src = include_str!("../../tests/fixtures/weakening-options/Bad.lean")
@@ -4284,14 +4574,18 @@ use super::*;
         let (dir, store, env_vars, lean_bin) =
             open_test_zygote_env("source_options").expect("Lean toolchain");
         let bin = ensure_zygote_binary(&store, &lean_bin, &env_vars).unwrap();
-        let mut child = Command::new(bin)
-            .envs(&env_vars)
-            .env("LEAN", &lean_bin)
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        // See `spawn_fixture_exe`: the cached worker binary may still look open for writing.
+        let mut child = spawn_fixture_exe(|| {
+            let mut command = Command::new(&bin);
+            command
+                .envs(&env_vars)
+                .env("LEAN", &lean_bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            command
+        })
+        .unwrap();
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut ask = |body: &str, mode: &str, key: &str, prefix: &str| -> serde_json::Value {
@@ -4637,6 +4931,15 @@ use super::*;
 
     #[test]
     fn test_local_zygote_eval_aba_swap_never_poisons_eval_shm_cache() {
+        // The cache key and cache directory this test reads back derive from the process's
+        // current and staging directories, which other tests rewrite under these locks (`mcp`,
+        // the staging tests). Both env locks, `env_test_lock` first like every other holder.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_aba_cache")
         else {
             return;
@@ -4819,6 +5122,15 @@ use super::*;
     fn test_materialized_closure_directory_aba_swap_is_detected_and_never_poisons_cache() {
         use std::os::unix::fs::PermissionsExt;
 
+        // Same hazard as `test_local_zygote_eval_aba_swap_never_poisons_eval_shm_cache`: the
+        // cache key and directory derive from the current and staging directories other tests
+        // rewrite. Both env locks, `env_test_lock` first.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("dir_aba") else {
             return;
         };
@@ -5068,6 +5380,15 @@ use super::*;
     fn test_materialized_closure_ancestor_directory_aba_swap_never_poisons_caches() {
         use std::os::unix::fs::PermissionsExt;
 
+        // Same hazard as `test_local_zygote_eval_aba_swap_never_poisons_eval_shm_cache`: the
+        // cache key and directory derive from the current and staging directories other tests
+        // rewrite. Both env locks, `env_test_lock` first.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("ancestor_dir_aba")
         else {
             return;
@@ -5354,6 +5675,15 @@ use super::*;
 
     #[test]
     fn test_run_audited_lean_shard_at_rejects_live_source_toctou_and_aba_swap() {
+        // The audited shard runs in the process's staging directory (`fast_staging_dir`), which
+        // other tests repoint under these locks and then delete. Both env locks,
+        // `env_test_lock` first like every other holder.
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("audited_toctou")
         else {
             return;
@@ -5434,6 +5764,12 @@ use super::*;
     #[test]
     fn test_daemon_eval_with_lake_input_dir_needs_tracks_edits_without_identity_mismatch() {
         let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Second lock, same order as every other dual-lock test: this test reads and plants
+        // eval cache files in the process's staging directory, which the policy and staging
+        // tests repoint under `BWRAP_TEST_ENV_LOCK`.
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let Some((tmp_dir, store, mut env_vars, lean_bin)) =
@@ -5973,6 +6309,17 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     #[cfg(unix)]
     #[test]
     fn test_audit_compiled_modules_parallel_multichunk_persists_kernel_audited_authority() {
+        // `TURBO_LEAN_AUDIT_BATCH_SIZE=1` and `TURBO_LEAN_JOBS=2` stay set for the whole of a
+        // 34-module audit (minutes), and the audit tests that hold no lock read both while it
+        // runs: the batch size decides how an audit is chunked, the job count how wide it fans
+        // out. The locks below only exclude other lock holders, so the body runs in its own
+        // process.
+        if run_in_isolated_child(
+            "test_audit_compiled_modules_parallel_multichunk_persists_kernel_audited_authority",
+            "TURBO_LEAN_TEST_MULTICHUNK_CHILD",
+        ) {
+            return;
+        }
         let _env_guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -6409,7 +6756,23 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     #[cfg(unix)]
     #[test]
     fn test_cold_turbo_lean_home_audit_does_not_self_invalidate_snapshot_binding() {
+        // `TURBO_LEAN_HOME` (the default store and closure-snapshot root) points into this
+        // test's scratch directory for the whole audit, and the end of the test purges that
+        // directory: an unlocked test that materializes a closure meanwhile would have its
+        // snapshots created there and deleted under it. The locks below only exclude other lock
+        // holders, so the body runs in its own process.
+        if run_in_isolated_child(
+            "test_cold_turbo_lean_home_audit_does_not_self_invalidate_snapshot_binding",
+            "TURBO_LEAN_TEST_COLD_HOME_CHILD",
+        ) {
+            return;
+        }
+        // Both process-wide env locks, `env_test_lock` first like every other holder: this test
+        // repoints `TURBO_LEAN_HOME` (the default store root) for the whole audit.
         let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -6542,6 +6905,16 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     #[test]
     #[cfg(target_os = "linux")]
     fn test_zygote_master_eviction_preserves_checked_out_clone() {
+        // The hook below walks the whole process-wide `ZYGOTE_MASTERS` (locking, and unwrapping
+        // the poison of, every other test's master) and reads the machine-wide LRU registry in the
+        // shared staging directory; a concurrent eval can also evict this test's master before the
+        // lookup. The body runs alone, in its own process with its own staging directory.
+        if run_in_isolated_child(
+            "test_zygote_master_eviction_preserves_checked_out_clone",
+            "TURBO_LEAN_TEST_MASTER_EVICTION_CHILD",
+        ) {
+            return;
+        }
         let (dir, store, mut env, lean) = open_test_zygote_env("master_eviction").expect("Lean toolchain");
         fs::write(dir.join("EvictionSeed.olean"), compile_test_olean(&lean, &dir,
             "EvictionSeed", "def evictionSeed : Nat := 7\n")).unwrap();
