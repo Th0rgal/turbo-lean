@@ -428,6 +428,23 @@ gate template that every leaf instantiates is in §4.
     constant reachable from `con-leche` `exe_closure`, with no entry missing (schema check).
 - Mutant: `initClass` returns `leanBody` for an `@[implemented_by]` constant (must be killed by a
   differential vector where the two bodies differ, e.g. `Array.foldl` / `implemented_by` loop).
+- Status (H3.2-X landed):
+  - Classifier: `lean/LeanNative/Runtime/InitCalls.lean`. `readInitCallFact` is the only
+    `Environment` reader (`Lean.isExtern`, `getExternAttrData?`, `implementedByAttr`); `hasExtern` and
+    `externSym?` are separate, so an `@[extern]` without a plain C symbol is never `leanBody`
+    (`initClassify_extern_ne_leanBody`). `initClassify_leanBody_iff` / `_tableEntry_iff` state the
+    contract; `initClassOf_leanBody_noForeign` lifts it to the real environment.
+  - Bridge: `buildRealBridgeCtxM` admits a local callee only when `initClassOf = leanBody`;
+    `LCNFDeclMetadata` carries `hasForeignImpl` / `initReason`, and a declaration with
+    `@[implemented_by]` is rejected like an `@[extern]` one.
+  - Mutant: `Proofs/H3/InitCallSoundness.mutantImplLeanBody_killed` (on the environment-checked fact of
+    `Array.foldlM`), plus the differential vector `fxSpec 5` (kernel `0`, compiled `6`) in
+    `Tests/H3InitClassTests.lean`.
+  - Gate 1: `tests/h3/init_calls.lean` gives `mismatch_count == 0` (4 decls compared; the other 9 are
+    refused by the proved path, never miscompiled).
+  - Gate 2: `benchmarks/h3_init_call_classes.json` (`scripts/h3_init_call_classes.{lean,py}`, checked by
+    contract step 3c) walks the LCNF call graph from every `con-leche` declaration with LCNF in the
+    `Main` closure and classifies each reached non-`con-leche` constant with the bridge's classifier.
 
 ### 3.5 Closures and partial application (38.3%)
 
