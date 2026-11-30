@@ -2,10 +2,12 @@ import LeanNative.Proofs.H3.HashMapLookup
 import LeanNative.Proofs.H3.HashMapInsert
 
 /-!
-# H3.2-A2 HashMap tests (slices 1-4: bucket selection, `contains` / `get?`, `insert`)
+# H3.2-A2 HashMap tests (slices 1-5: bucket selection, `contains` / `get?`, `insert`, `erase`)
 
-Concrete kernel witnesses for `LeanNative.Runtime.HashMap.bucketGetCode` on an 8-bucket array
-(`Std` `emptyWithCapacity 6` has 8 buckets; the default `∅` has 16): empty buckets are `lean_box(0)`
+Kernel-checked `#guard` evaluator examples (LNIR `evalCodeRt` on concrete heaps; none of them is
+a G2 / native-run result). Bucket selection first uses an 8-bucket array: `Std`'s
+`emptyWithCapacity 6` has 8 buckets, while `emptyWithCapacity 8` and the default `∅` have **16**
+(`(8 * 4 / 3).nextPowerOfTwo`; pinned by `#guard`s below). Empty buckets are `lean_box(0)`
 (`AssocList.nil`), bucket `5` is the live cons cell `1`.
 -/
 
@@ -225,7 +227,7 @@ private def insO (st : HeapState) : Except UBError (Val × HeapState) :=
     | .ok (_, st) => st.getObjRefCount ov.1 == 1 && (st.liveHeapObj ov.1).toOption.isSome
     | _ => false
   | _ => false
-/-! Recursive release: the replaced value `r` is a unique cell owning a unique child `g`, which
+/-! Recursive release (evaluator example, not a theorem): the replaced value `r` is a unique cell owning a unique child `g`, which
 owns a grandchild `gg` that is **also** held elsewhere (count `2`). `lean_dec r` frees `r` and
 `g` (both reach `0`) and lowers `gg` to `1`, where it stays live. -/
 
@@ -250,6 +252,32 @@ private def rm0 : HeapState := match rm.2.incRefObj gg.1 1 with | .ok s => s | .
       st.getObjRefCount nv'.1 == 1 && st.getObjRefCount rm.1 == 1 && st.getObjRefCount p == 1
   | _ => false
 
+/-! Self-replacement `insert 13 ov` where `ov` is the value already stored under `13`.
+
+* **Under-owned probe (missing premise, not a valid call):** `ov` passed with count `1`, i.e. the
+  caller hands over a reference it does not own beyond the map's. The release of the old value
+  frees `ov`, and the map cell now stores a dangling pointer. No theorem claims otherwise:
+  `replace_refines` states the heap *before* the release only.
+* **Valid caller:** owning `ov` besides the map means count `2`; the release lowers it to `1`,
+  `ov` stays live and is stored under `13` (`replace_refines_sharedOld`). -/
+
+private def selfIns (st : HeapState) : Except UBError (Val × HeapState) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    ((((VarEnv.empty.bind bkts (.objPtr om.1)).bind szv (.u64 (tagSmallWord 1))).bind key
+      (.u64 13)).bind val (.objPtr ov.1)) st (insertCode .x86_64) (T 8 4)
+
+#guard match selfIns om.2 with
+  | .ok (_, st) => st.getObjRefCount ov.1 == 0 && (st.liveHeapObj ov.1).toOption.isNone &&
+      (st.liveHeapObj oc.1).toOption.map (·.objFields) == some [.u64 13, .objPtr ov.1, nilV]
+  | _ => false
+#guard match (om.2.incRefObj ov.1 1) with
+  | .ok st0 => match selfIns st0 with
+    | .ok (_, st) => st.getObjRefCount ov.1 == 1 &&
+        (st.liveHeapObj ov.1).toOption.map (·.objFields) == some [.u64 1] &&
+        (st.liveHeapObj oc.1).toOption.map (·.objFields) == some [.u64 13, .objPtr ov.1, nilV]
+    | _ => false
+  | _ => false
+
 -- Fail closed: a shared bucket array, or a shared cell, is never written in place.
 #guard match (om.2.incRefObj om.1 1) with
   | .ok st0 => failsClosed (insO st0)
@@ -259,6 +287,9 @@ private def rm0 : HeapState := match rm.2.incRefObj gg.1 1 with | .ok s => s | .
   | _ => false
 
 /-! ## Shared bucket array, absent key, no resize: copy-on-write (not fail-closed)
+
+*Evaluator examples on one fixture* (LNIR `evalCodeRt`), not a G2 / native-run result and not a
+theorem.
 
 `commitCode` calls the A1 `lean_array_fset`, whose `ensureExclusive` copies a shared array
 (`rt_fset_shared`). With the array of `hm` at count `2` (a second owner keeps the old map), the

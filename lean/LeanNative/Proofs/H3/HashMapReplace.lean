@@ -4,30 +4,36 @@ import LeanNative.Proofs.H3.HashMapInsert
 # H3.2-A2 slice 4: key-present `insert` (`replace`) refines `Std` (`docs/H3_RUNTIME_OBJECTS.md` §3.3)
 
 The key-present branch of the lowered `insertCode` (`replaceCode`: `lean_is_exclusive(buckets)`,
-the in-place `hm_ac_set` walk, `Raw.mk szv buckets`, `lean_dec` of the replaced value) computes,
-for every `Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => β)` whose bucket array and bucket cells are
-exclusively represented (`ExclRep`: every cell has count `1` and no cell is shared between or
-within chains), exactly `Raw₀.insert m k b` when `m.contains k` (`replace_refines`):
+the in-place `hm_ac_set` walk, `Raw.mk szv buckets`, `lean_dec` of the replaced value) computes
+`Raw₀.insert m k b` when `m.contains k` (`replace_refines`).
 
-* the size field is `lean_box` of the **unchanged** `Std` size;
-* the same array object, untouched, represents `(m.insert k b).1.buckets` (`AssocList.replace`
-  in place: only the matching cell's value slot changes);
-* ownership: the new value is moved into the cell (no `lean_inc`), the map cell is fresh with
-  count `1`, and the replaced value `Raw₀.Const.get? m k` is released exactly once (`lean_dec`).
+**Premises.** The bucket array has count `1` **and every represented chain cell of every bucket**
+(not only the cells the walk visits) has count `1`, with no cell shared within or across chains
+(`ExclRep`). This is stronger than what the code checks (it tests only the array and the visited
+cells) and stronger than the key-absent `insert_refines`, which needs only an exclusive array.
 
-**What is stated about which heap.** For a generic owned `β`, `replace_refines` states the
-representation, the counts and the frame on the **pre-release** heap `st₂`; the result is
-`relOut st₂ (ev bold) _`, i.e. *exactly* the semantics' `decRef (ev bold) 1` applied to `st₂`.
-It does **not** state the final heap after that release: a unique old value is freed
-*recursively* (`decRefValsFuel`, which may free any part of its sub-graph that becomes
-unreferenced), and whether it can reach the map's own cells is not excluded by `ExclRep`
-(no reachability/separation invariant on values yet). Final-state corollaries:
-* `replace_refines_scalar`: non-owning (unboxed) values — the release is the identity;
-* `replace_refines_sharedOld`: an old value that is a heap object of count `> 1` — the
-  release only lowers that one count, every other count and the representation are intact.
-A unique owned old value with an owning sub-graph is witnessed by a `#guard`
-(`Tests/H3HashMapTests.lean`, "Recursive release": `r` and its unique child freed, a shared
-grandchild lowered to `1` and kept live, the map intact), not by a theorem.
+**What is proved, and on which heap (`ReplacePre`).** The run returns
+`relOut st₂ (ev bold) _` with `bold = Raw₀.Const.get? m k`, i.e. *exactly* the semantics'
+`lean_dec (ev bold)` applied to a heap `st₂` taken **before** that release, and `st₂` satisfies
+`ReplacePre`: the `Std` size is unchanged, the fresh map cell (count `1`) holds `lean_box` of it
+and the same array, which represents `(m.insert k b).1.buckets` with all cells still exclusive;
+the new value is moved into the cell (no `lean_inc`); every pre-existing count is unchanged and
+every object outside the buckets' cells is kept. **All map / RC framing is pre-release only.**
+
+**No unconditional final-heap claim.** For a generic owned `β` the final heap is not stated: a
+unique old value is freed *recursively* (`decRefValsFuel`, children whose count reaches `0` are
+freed too), and nothing here relates the old value's sub-graph to the map or to the new value.
+In particular a **self-replacement** `insert k v` where `v` is the very object already stored,
+passed without a second owned reference (count `1`), lets that release free the payload the map
+now stores. That is a *missing premise* (an under-owned caller: a valid caller that passes `v`
+owned while the map also owns it holds count `≥ 2`), not a bug for valid callers; the `#guard`s
+"Self-replacement" in `Tests/H3HashMapTests.lean` show both sides. Final-state theorems:
+* `replace_refines_scalar`: non-owning (unboxed) values — the release is the identity and the
+  final heap *is* the `ReplacePre` heap;
+* `replace_refines_sharedOld`: the old value is a heap object of count `> 1` (this covers the valid
+  self-replacement) — the release only lowers that one count.
+The "Recursive release" `#guard` witnesses a unique old value with an owning sub-graph (evaluator
+example only, not a theorem and not a G2 result).
 
 On this key-present path a shared bucket array (`replace_sharedArray_failClosed`) or a shared
 cell fails closed (`unreachable`): at the head (`acSet_shared_head`) or after any exclusive prefix
@@ -517,13 +523,73 @@ theorem get?_of_bucket {β : Type} (size : Nat) (bs : Array (AssocList UInt64 (f
     Raw₀.Const.get? ⟨⟨size, bs⟩, hpos⟩ k =
       (bs[(mkIdx bs.size hpos (hash k)).1.toNat]'(mkIdx bs.size hpos (hash k)).2).get? k := rfl
 
-/-- **`Raw₀.insert` refinement, key present** (`UInt64` keys): on an exclusively represented
-map, the lowered `insertCode` reuses the bucket array in place, returns a fresh `Raw` cell whose
-size field is `lean_box((Raw₀.insert m k b).1.size)` (= the unchanged `m.1.size`) and whose
-array represents `(Raw₀.insert m k b).1.buckets`, and releases exactly the replaced value
-`Raw₀.Const.get? m k` (`lean_dec`, modelled by `relOut`). Before that release: the array and
-every cell keep count `1`, every pre-existing count is unchanged (the new value is *moved* into
-the cell), and every object outside the buckets' cells is kept. -/
+/-- **Pre-release** post-state of the key-present `insert` run from `st` to `st₂` (the heap just
+before `lean_dec` of the replaced value): the `Std` size is unchanged, the fresh map cell holds
+`lean_box` of it and the same array `a`, which represents `(m.insert k b).1.buckets` with every
+represented cell still exclusive; pre-existing counts are unchanged and every object outside the
+buckets' cells is kept. Nothing here is about the heap *after* the release. -/
+structure ReplacePre {β : Type} (ev : β → Val) (arch : TargetArch) (m : Raw₀ UInt64 (fun _ => β))
+    (k : UInt64) (b : β) (st st₂ : HeapState) (a D : Nat) (es : List Val) (css : List (List Nat)) :
+    Prop where
+  size : (m.insert k b).1.size = m.1.size
+  cell : st₂.liveHeapObj (st.nextId + 1) =
+    .ok ⟨st.nextId + 1, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr a], []⟩
+  buckets : BucketsRep ev st₂ arch (m.insert k b).1.buckets a D es
+  excl : ExclRep ev st₂ (m.insert k b).1.buckets es css
+  arrRc : st₂.getObjRefCount a = 1
+  cellRc : st₂.getObjRefCount (st.nextId + 1) = 1
+  nextId : st₂.nextId = st.nextId + 1
+  rc : ∀ x, x ≤ st.nextId → st₂.getObjRefCount x = st.getObjRefCount x
+  live : ∀ id o, id ∉ css.flatten → st.liveHeapObj id = .ok o → st₂.liveHeapObj id = .ok o
+
+/-- Layer I: the key-present branch of `insertWith cap bump` on a whole `Raw₀` (any `cap`/`bump`:
+the branch never reads them) ends in `lean_dec` of `Raw₀.Const.get? m k` from a `ReplacePre`
+heap. -/
+theorem replace_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
+    {a : Nat} {es : List Val} {css : List (List Nat)}
+    (hm : BucketsRep ev st arch m.1.buckets a D es) (hx : ExclRep ev st m.1.buckets es css)
+    (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64) (b : β)
+    (hwf : (ev b).wfField = true)
+    (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord m.1.size)))
+    (cap bump : UInt64) (hc : m.contains k = true) :
+    ∃ bold st₂, Raw₀.Const.get? m k = some bold ∧
+      evalCodeRt (withArrays arch rt) fuel env st (insertWith cap bump) (T fuel (D + 1)) =
+        relOut st₂ (ev bold) (.objPtr (st.nextId + 1)) ∧
+      ReplacePre ev arch m k b st st₂ a D es css := by
+  obtain ⟨⟨size, bs⟩, hpos⟩ := m
+  have hc' : (bs[(mkIdx bs.size hpos k).1.toNat]'(mkIdx bs.size hpos k).2).contains k = true := hc
+  obtain ⟨bold, st₂, hget, hrun, hcell, hB, hE, hra, hrc, hnx, hrcx, hlive⟩ :=
+    replace_run arch rt fuel D ev bs hpos hhb hm hx h1 env k b hwf size hbk hk hv hsz
+      cap bump _ rfl (mkIdx bs.size hpos k).2 hc'
+  have hstd := std_insert_present size bs hpos k b hc'
+  refine ⟨bold, st₂, by rw [get?_of_bucket]; exact hget, hrun,
+    ⟨by rw [hstd], ?_, ?_, ?_, hra, hrc, hnx, hrcx, hlive⟩⟩
+  · rw [hstd]; exact hcell
+  · rw [hstd]; exact hB
+  · rw [hstd]; exact hE
+
+theorem wfField_of_owns_false {v : Val} (h : v.owns = false) : v.wfField = true := by
+  cases v <;> simp_all [Val.wfField]
+
+/-- Layer I: `lean_dec` of a heap object of count `> 1` (count read in `st`, preserved to `st₂`)
+only lowers that count; every other count `≤ st.nextId` keeps its `st` value. -/
+theorem relOut_sharedObj {st st₂ : HeapState} (hhb : HeapIdsBounded st) {q : Nat}
+    (hsh : 1 < st.getObjRefCount q)
+    (hrc : ∀ x, x ≤ st.nextId → st₂.getObjRefCount x = st.getObjRefCount x) (w : Val) :
+    relOut st₂ (.objPtr q) w = .ok (w, st₂.setObjRc q (st.getObjRefCount q - 1)) ∧
+      ∀ x, x ≤ st.nextId → x ≠ q →
+        (st₂.setObjRc q (st.getObjRefCount q - 1)).getObjRefCount x = st.getObjRefCount x := by
+  have hq := hrc q (rc_ne_zero_le_nextId hhb (by omega))
+  refine ⟨by rw [relOut, release, decRefObj_shared (by omega), hq], fun x hx hxq => ?_⟩
+  rw [LeanNative.Proofs.H3.StringSoundness.rc_setObjRc_ne _ _ hxq, hrc x hx]
+
+/-- **`Raw₀.insert` refinement, key present** (`UInt64` keys), **pre-release**: on a map whose
+array **and every represented chain cell** (all buckets, not only the walked one) are exclusive
+(`ExclRep`), the lowered `insertCode` returns `lean_dec (Raw₀.Const.get? m k)` applied to a
+`ReplacePre` heap: the representation of `(m.insert k b).1.buckets` and the RC frame are stated
+*before* that release only (it may recursively free the old value's children). -/
 theorem replace_refines {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
     {a : Nat} {es : List Val} {css : List (List Nat)}
@@ -536,28 +602,11 @@ theorem replace_refines {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fue
     ∃ bold st₂, Raw₀.Const.get? m k = some bold ∧
       evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 1)) =
         relOut st₂ (ev bold) (.objPtr (st.nextId + 1)) ∧
-      (m.insert k b).1.size = m.1.size ∧
-      st₂.liveHeapObj (st.nextId + 1) =
-        .ok ⟨st.nextId + 1, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr a], []⟩ ∧
-      BucketsRep ev st₂ arch (m.insert k b).1.buckets a D es ∧
-      ExclRep ev st₂ (m.insert k b).1.buckets es css ∧
-      st₂.getObjRefCount a = 1 ∧ st₂.getObjRefCount (st.nextId + 1) = 1 ∧
-      st₂.nextId = st.nextId + 1 ∧
-      (∀ x, x ≤ st.nextId → st₂.getObjRefCount x = st.getObjRefCount x) ∧
-      (∀ id o, id ∉ css.flatten → st.liveHeapObj id = .ok o → st₂.liveHeapObj id = .ok o) := by
-  obtain ⟨⟨size, bs⟩, hpos⟩ := m
-  have hc' : (bs[(mkIdx bs.size hpos k).1.toNat]'(mkIdx bs.size hpos k).2).contains k = true := hc
-  obtain ⟨bold, st₂, hget, hrun, hcell, hB, hE, hra, hrc, hnx, hrcx, hlive⟩ :=
-    replace_run arch rt fuel D ev bs hpos hhb hm hx h1 env k b hwf size hbk hk hv hsz
-      (sizeCap arch).toUInt64 1 _ rfl (mkIdx bs.size hpos k).2 hc'
-  have hstd := std_insert_present size bs hpos k b hc'
-  refine ⟨bold, st₂, by rw [get?_of_bucket]; exact hget, hrun, by rw [hstd], ?_, ?_, ?_,
-    hra, hrc, hnx, hrcx, hlive⟩
-  · rw [hstd]; exact hcell
-  · rw [hstd]; exact hB
-  · rw [hstd]; exact hE
+      ReplacePre ev arch m k b st st₂ a D es css :=
+  replace_core arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz _ 1 hc
 
-/-- Unboxed (non-owning) values: the release is a no-op and the run returns `.ok` exactly. -/
+/-- **Final state, unboxed (non-owning) values**: the release is the identity, so the run
+returns `.ok` with exactly the `ReplacePre` heap. -/
 theorem replace_refines_scalar {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (hown : ∀ x, (ev x).owns = false)
     (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
@@ -568,24 +617,15 @@ theorem replace_refines_scalar {β : Type} (arch : TargetArch) (rt : RuntimeTabl
     (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord m.1.size)))
     (hc : m.contains k = true) :
     ∃ st₂, evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 1)) =
-        .ok (.objPtr (st.nextId + 1), st₂) ∧
-      st₂.liveHeapObj (st.nextId + 1) =
-        .ok ⟨st.nextId + 1, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr a], []⟩ ∧
-      BucketsRep ev st₂ arch (m.insert k b).1.buckets a D es ∧
-      ExclRep ev st₂ (m.insert k b).1.buckets es css ∧
-      st₂.getObjRefCount a = 1 ∧ st₂.getObjRefCount (st.nextId + 1) = 1 ∧
-      (∀ x, x ≤ st.nextId → st₂.getObjRefCount x = st.getObjRefCount x) := by
-  have hwf : (ev b).wfField = true := by
-    have := hown b; cases h : ev b <;> simp_all [Val.wfField]
-  obtain ⟨bold, st₂, -, hrun, -, hcell, hB, hE, hra, hrc, -, hrcx, -⟩ :=
-    replace_refines arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hc
-  refine ⟨st₂, ?_, hcell, hB, hE, hra, hrc, hrcx⟩
-  rw [hrun, relOut, release_nonOwning (hown bold)]
+        .ok (.objPtr (st.nextId + 1), st₂) ∧ ReplacePre ev arch m k b st st₂ a D es css := by
+  obtain ⟨bold, st₂, -, hrun, hP⟩ := replace_refines arch rt fuel D ev m hhb hm hx h1 env k b
+    (wfField_of_owns_false (hown b)) hbk hk hv hsz hc
+  exact ⟨st₂, by rw [hrun, relOut, release_nonOwning (hown bold)], hP⟩
 
-/-- **Final state, shared owned old value.** If the replaced value is a heap object `q` held by
-another owner too (count `> 1`, e.g. a value also stored elsewhere), `lean_dec` only lowers its
-count: the run returns `.ok` with `st₂.setObjRc q (rc - 1)`, the representation of
-`(m.insert k b).1.buckets` is intact, and every other count is unchanged. -/
+/-- **Final state, shared owned old value**: if the replaced value is a heap object `q` of count
+`> 1` (another owner holds it), `lean_dec` only lowers `q`'s count; the run returns `.ok` with
+`st₂.setObjRc q (rc - 1)` over a `ReplacePre` heap `st₂`, and every other pre-existing count is
+unchanged. -/
 theorem replace_refines_sharedOld {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
     {a : Nat} {es : List Val} {css : List (List Nat)}
@@ -598,20 +638,12 @@ theorem replace_refines_sharedOld {β : Type} (arch : TargetArch) (rt : RuntimeT
     (hq : ev bold = .objPtr q) (hsh : 1 < st.getObjRefCount q) :
     ∃ st₂, evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 1)) =
         .ok (.objPtr (st.nextId + 1), st₂.setObjRc q (st.getObjRefCount q - 1)) ∧
-      st₂.liveHeapObj (st.nextId + 1) =
-        .ok ⟨st.nextId + 1, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr a], []⟩ ∧
-      BucketsRep ev st₂ arch (m.insert k b).1.buckets a D es ∧
-      ExclRep ev st₂ (m.insert k b).1.buckets es css ∧
+      ReplacePre ev arch m k b st st₂ a D es css ∧
       (∀ x, x ≤ st.nextId → x ≠ q →
         (st₂.setObjRc q (st.getObjRefCount q - 1)).getObjRefCount x = st.getObjRefCount x) := by
-  obtain ⟨bold', st₂, hget, hrun, -, hcell, hB, hE, -, -, -, hrcx, -⟩ :=
-    replace_refines arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hc
-  obtain rfl : bold' = bold := Option.some.inj (hget.symm.trans hold)
-  have hqN : q ≤ st.nextId := rc_ne_zero_le_nextId hhb (by omega)
-  refine ⟨st₂, ?_, hcell, hB, hE, fun x hx hxq => ?_⟩
-  · have hsh₂ : 1 < st₂.getObjRefCount q := by rw [hrcx q hqN]; exact hsh
-    rw [hrun, relOut, hq, release, decRefObj_shared hsh₂, hrcx q hqN]
-  · rw [LeanNative.Proofs.H3.StringSoundness.rc_setObjRc_ne _ _ hxq, hrcx x hx]
+  obtain ⟨bold', st₂, hget, hrun, hP⟩ := replace_refines arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hc
+  obtain ⟨hr, hfr⟩ := relOut_sharedObj hhb hsh hP.rc (.objPtr (st.nextId + 1))
+  exact ⟨st₂, by rw [hrun, Option.some.inj (hget.symm.trans hold), hq, hr], hP, hfr⟩
 
 /-! ### Key / value contract
 

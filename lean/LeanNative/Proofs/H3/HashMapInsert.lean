@@ -6,8 +6,10 @@ import Std.Data.DHashMap.Internal.Defs
 
 The lowered `insertCode` (bucket selection, borrowed `contains` walk, fail-closed size guard,
 load-factor test, `lean_inc` + `cons` + `lean_array_fset`, `Raw.mk`) computes, for **every**
-`Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => β)` with an exclusive represented bucket array,
-an absent key and a size below both `sizeCap` and the resize threshold, exactly
+`Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => β)` with an exclusive represented bucket array
+(count `1`; the chain cells may be shared: the new cell only takes one more reference to the old
+bucket, which the `fset`'s release of the slot cancels), an absent key and a size below both
+`sizeCap` and the resize threshold, exactly
 `Raw₀.insert m k b` (`insert_refines`): the size field is `lean_box` of the `Std` size and the
 bucket array (updated in place) represents the `Std` buckets. RC framing: pre-existing counts are
 unchanged, the two new cells have count `1`.
@@ -22,8 +24,9 @@ The key-present `replace` branch is proved in `HashMapReplace.lean`. Fail closed
 copies the shared array (`ArraySoundness.rt_fset_shared`: a fresh array with the update, the old
 array unchanged with its count decremented, every shared element's count raised for the copy).
 `insert_refines` assumes `rc a = 1` and says nothing about that path; the `#guard`s in
-`Tests/H3HashMapTests.lean` ("Shared bucket array, absent key") witness the COW behaviour
-concretely. A refinement theorem for it is still open.
+`Tests/H3HashMapTests.lean` ("Shared bucket array, absent key") are **evaluator examples** of the
+COW behaviour on one fixture (not a G2 / native result, not a theorem). A refinement theorem for
+it is still open.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapInsert
