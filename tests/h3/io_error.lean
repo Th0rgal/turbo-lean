@@ -4,13 +4,15 @@ import LeanNative.Proofs.H3.IOSoundness
 /-!
 # H3.3-IO2 corpus (`tests/h3/io_error.lean`)
 
-Twelve `main` bodies covering `EST.Out.error`, `throw (IO.userError s)`, `try … catch`,
-and the process exit Lean's runtime actually produces (`src/runtime/io.cpp`, probed on
-`v4.35.0`): an `EST.Out.ok` exits `0`; an `EST.Out.error` exits `1` and appends exactly
-one `lean_io_result_show_error` line, `"uncaught exception: " ++ s`, to stderr.
+Fourteen `main` bodies covering `EST.Out.error`, `throw (IO.userError s)`, `try … catch`,
+and the process exit of the C `main` Lean v4.35.0 emits (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`):
+`EST.Out.ok ()` from `main : IO Unit` exits `0`; `EST.Out.ok c` from `main : IO UInt32` exits `c`;
+`EST.Out.error` exits `1` after `lean_io_result_show_error` appends exactly one line,
+`"uncaught exception: " ++ s`, to stderr.
 
-Each `def` is one declaration. `diffIOMain` checks the lowered `main` (`lowerIOMain`)
-against that exit: code, stderr line, and the `EST.Out` tag left in the result.
+Each `def` is one declaration. `isMainExit` checks a body twice: the reference `evalIOMain`
+must give the expected `IOMainExit` and stderr, and the lowered `main` (`lowerIOMain`) must
+return the same exit code (`IOMainExit.code`) and leave the same `IOWorld`.
 -/
 
 namespace LeanNative.Tests.H3.IOError
@@ -22,34 +24,19 @@ def worldEq (got : Except UBError IOWorld) (expect : IOWorld) : Bool :=
   | .ok w => w == expect
   | .error _ => false
 
-def resultTag (st : HeapState) (v : Val) (wantError : Bool) : Bool :=
-  match decodeIOResult st v, wantError with
-  | .ok (.ok _ _), false => true
-  | .ok (.error _ _), true => true
-  | _, _ => false
-
+/-- `act` run as `main` from `w` exits with `exit`, and stderr ends as `exit.stderrLines prior`
+    (`prior` = lines the body itself wrote to stderr), in both `evalIOMain` and the lowered `main`. -/
 def isMainExit (bound : Nat) (w : IOWorld) (act : IOAction) (exit : IOMainExit)
-    (prior : List String := []) (okStderr : List String := []) : Bool :=
+    (prior : List String := []) : Bool :=
   match evalIOMain IOSrcEnv.empty w act with
-  | .ok (.ok, w') =>
-    match exit with
-    | .ok =>
-      w'.stderr == okStderr &&
-        match evalCodeRt ioRuntimeTableFull 32 VarEnv.empty (heapWithIOWorld w) (lowerIOMain bound act) with
-        | .ok (v, st') => worldEq (readIOWorld st') w' && resultTag st' v false
-        | .error _ => false
-    | .error _ => false
-  | .ok (.error msg, w') =>
-    match exit with
-    | .error msg' =>
-      msg == msg' && w'.stderr == exit.stderrLines prior && exit.code == 1 &&
-        match evalCodeRt ioRuntimeTableFull 32 VarEnv.empty (heapWithIOWorld w) (lowerIOMain bound act) with
-        | .ok (v, st') => worldEq (readIOWorld st') w' && resultTag st' v true
-        | .error _ => false
-    | .ok => false
+  | .ok (exit', w') =>
+    exit' == exit && w'.stderr == exit.stderrLines prior &&
+      match evalCodeRt ioRuntimeTableFull 32 VarEnv.empty (heapWithIOWorld w) (lowerIOMain bound act) with
+      | .ok (v, st') => v == .u64 exit.code.toUInt64 && worldEq (readIOWorld st') w'
+      | .error _ => false
   | .error _ => false
 
-/-! ## The twelve declarations. -/
+/-! ## The fourteen declarations. -/
 
 def throwBare : IOAction := .bind 0 (.pureStr "boom") (.throwUser 0)
 
@@ -86,7 +73,7 @@ def nestedCatch : IOAction :=
     (.tryCatch 1
       (.bind 2 (.pureStr "inner") (.throwUser 2))
       (.bind 3 (.pureStr "outer") (.throwUser 3)))
-    (.pureU64 7)
+    (.pureU32 7)
 
 def iteThrows : IOAction :=
   .bind 0 (.pureBool false)
@@ -96,7 +83,7 @@ def iteCaught : IOAction :=
   .tryCatch 0
     (.bind 1 (.pureBool false)
       (.ite 1 (.pureUnit) (.bind 2 (.pureStr "no") (.throwUser 2))))
-    (.bind 3 (.errMessage 0) (.pureStr "recovered"))
+    (.bind 3 (.errMessage 0) (.bind 4 (.pureStr "recovered") (.putStr .stdout 4)))
 
 def bindShortCircuit : IOAction :=
   .bind 0 (.pureStr "before")
@@ -106,11 +93,17 @@ def bindShortCircuit : IOAction :=
 
 def uncaughtNonAscii : IOAction := .bind 0 (.pureStr "err: café ☕") (.throwUser 0)
 
+def exitCodeThree : IOAction := .pureU32 3
+
+def caughtExitCode : IOAction :=
+  .tryCatch 0
+    (.bind 1 (.pureStr "boom") (.throwUser 1))
+    (.bind 2 (.errMessage 0) (.bind 3 (.putStr .stderr 2) (.pureU32 42)))
+
 /-! ## Exit code 1, message on stderr. -/
 
 #guard isMainExit 8 IOWorld.empty throwBare (.error "boom")
 #guard isMainExit 8 IOWorld.empty throwAfterStdout (.error "nope")
-
 #guard isMainExit 8 IOWorld.empty throwStderrThenError (.error "fail") ["warn"]
 #guard isMainExit 8 IOWorld.empty catchThenRethrow (.error "disk full")
   ["uncaught exception: disk full"]
@@ -119,18 +112,52 @@ def uncaughtNonAscii : IOAction := .bind 0 (.pureStr "err: café ☕") (.throwUs
 #guard isMainExit 8 IOWorld.empty bindShortCircuit (.error "fatal")
 #guard isMainExit 8 IOWorld.empty uncaughtNonAscii (.error "err: café ☕")
 
-/-! ## Exit code 0: the `catch` consumed the error. -/
+/-! ## `main : IO Unit` exits 0: the `catch` consumed the error. -/
 
-#guard isMainExit 8 IOWorld.empty caughtAndPrinted .ok [] ["boom"]
-#guard isMainExit 8 IOWorld.empty caughtAndSwallowed .ok
-#guard isMainExit 8 IOWorld.empty nestedCatch .ok
-#guard isMainExit 8 IOWorld.empty iteCaught .ok
+#guard isMainExit 8 IOWorld.empty caughtAndPrinted (.ok 0) ["boom"]
+#guard isMainExit 8 IOWorld.empty caughtAndSwallowed (.ok 0)
+#guard isMainExit 8 IOWorld.empty iteCaught (.ok 0)
 
-/-! ## The mutant named in §3.6: `catch` drops the error payload. -/
+/-! ## `main : IO UInt32` exits with the returned code, not 0. -/
+
+#guard isMainExit 8 IOWorld.empty nestedCatch (.ok 7)
+#guard isMainExit 8 IOWorld.empty exitCodeThree (.ok 3)
+#guard isMainExit 8 IOWorld.empty caughtExitCode (.ok 42) ["boom"]
+#guard !isMainExit 8 IOWorld.empty exitCodeThree (.ok 0)
+#guard !isMainExit 8 IOWorld.empty nestedCatch (.ok 0)
+
+/-! ## A `main` whose payload is neither `Unit` nor `UInt32` has no exit. -/
+
+#guard match evalIOMain IOSrcEnv.empty IOWorld.empty (.pureU64 7) with
+  | .error _ => true
+  | .ok _ => false
+
+/-! ## Exit-code and stderr arithmetic. -/
 
 #guard (IOMainExit.error "boom").code = 1
+#guard (IOMainExit.ok 0).code = 0
+#guard (IOMainExit.ok 4294967295).code = 4294967295
 #guard (IOMainExit.error "boom").stderrLines [] = ["uncaught exception: boom"]
 #guard (IOMainExit.error "disk full").stderrLines ["warn"] =
   ["warn", "uncaught exception: disk full"]
+
+/-! ## `main`-boundary mutants refuted against `IOMainExitSound'`, including the §3.6 mutant
+    (`catch` drops the error payload). The lowered mutants also disagree on the corpus. -/
+
+#check (mutantLowerIOMainExitZero_killed : ¬ IOMainExitSound' ioRuntimeTableFull mutantLowerIOMainExitZero)
+#check (mutantLowerIOMainNoShowError_killed :
+  ¬ IOMainExitSound' ioRuntimeTableFull mutantLowerIOMainNoShowError)
+#check (mutantLowerIOMainCatchDropsError_killed :
+  ¬ IOMainExitSound' ioRuntimeTableFull mutantLowerIOMainCatchDropsError)
+
+def mutantExit (lowerMain : Nat → IOAction → LeanNative.IR.LNIRCode) (act : IOAction) : Option Val :=
+  match evalCodeRt ioRuntimeTableFull 32 VarEnv.empty (heapWithIOWorld IOWorld.empty) (lowerMain 8 act) with
+  | .ok (v, _) => some v
+  | .error _ => none
+
+#guard mutantExit lowerIOMain exitCodeThree == some (.u64 3)
+#guard mutantExit mutantLowerIOMainExitZero exitCodeThree == some (.u64 0)
+#guard mutantExit lowerIOMain caughtAndPrinted == some (.u64 0)
+#guard mutantExit mutantLowerIOMainCatchDropsError caughtAndPrinted == none
 
 end LeanNative.Tests.H3.IOError
