@@ -2652,6 +2652,146 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
 }
 
 #[test]
+fn test_speed3_import_names_the_replay_attestations_it_skips() -> Result<()> {
+    let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("turbo_lean_speed3_skip_note_{}", next_tmp_id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+
+    let sk_hex = "7777777777777777777777777777777777777777777777777777777777777777";
+    let pk_hex = crate::receipt::ed25519_verifying_key_hex(&[0x77u8; 32]);
+    let installed_ghs = crate::module_builder::discover_host_installed_lean_githashes();
+    let real_gh = installed_ghs
+        .iter()
+        .next()
+        .cloned()
+        .unwrap_or_else(|| "real_githash_fallback".to_string());
+    let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+
+    let payload = b"speed3-skip-note-blob";
+    let bh = blake3::hash(payload).to_hex().to_string();
+    let mut manifest = PackManifest {
+        format_version: 2,
+        host_arch: std::env::consts::ARCH.into(),
+        created_at: 3000,
+        ed25519_pubkey: None,
+        ed25519_signature: None,
+        actions: vec![ActionRecord {
+            action_key: "speed3-skip-note-act".into(),
+            toolchain_githash: "v4.35.0".into(),
+            kind: "module_unit".into(),
+            status: "done".into(),
+            fencing_token: 1,
+            output_manifest_hash: "00".repeat(32),
+            duration_ms: 5,
+            peak_pss_bytes: 0,
+            heartbeats: 1,
+            trust_domain: "trusted".into(),
+            outputs: vec![BlobEntry {
+                blob_hash: bh.clone(),
+                kind: "olean".into(),
+                size_bytes: payload.len() as u64,
+                rel_path: "build/lib/lean/SkipNote.olean".into(),
+            }],
+        }],
+        blobs: vec![PackedBlob {
+            blob_hash: bh,
+            kind: "olean".into(),
+            size_bytes: payload.len() as u64,
+            portable: true,
+            data_hex_or_base64: Vec::new(),
+        }],
+        replayed_oleans: vec![
+            AttestedOleanReplay {
+                artifact_digest: "33".repeat(32),
+                environment_digest: "44".repeat(32),
+                replay_version: current,
+                toolchain_hash: "nonexistent_foreign_toolchain_githash_0000".into(),
+                module_name: "Dep.ForeignTc".into(),
+            },
+            AttestedOleanReplay {
+                artifact_digest: "55".repeat(32),
+                environment_digest: "66".repeat(32),
+                replay_version: current - 1,
+                toolchain_hash: real_gh.clone(),
+                module_name: "Dep.OlderVer".into(),
+            },
+            AttestedOleanReplay {
+                artifact_digest: "77".repeat(32),
+                environment_digest: "88".repeat(32),
+                replay_version: current + 99,
+                toolchain_hash: real_gh,
+                module_name: "Dep.NewerVer".into(),
+            },
+        ],
+    };
+    sign_pack_manifest_ed25519(&mut manifest, sk_hex)?;
+    let hdr = serde_json::to_vec(&manifest)?;
+    let mut stream = Vec::with_capacity(16 + hdr.len() + payload.len());
+    stream.extend_from_slice(b"TLPK\x00\x00\x00\x02");
+    stream.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    stream.extend_from_slice(&hdr);
+    stream.extend_from_slice(payload);
+
+    let mut dst = TurboStore::open(Some(&dir.join("dst")))?;
+    let _ = crate::db::take_replay_skip_notes_for_test();
+    let counts =
+        import_pack_bytes_with_policy(&mut dst, &stream, Some("trusted"), Some(&pk_hex), false)?;
+
+    // Skipping is unchanged: the pack's action and blob import, no attestation does.
+    assert_eq!(counts, (1, 1));
+    let replay_rows: i64 = dst.conn.query_row(
+        "SELECT COUNT(*) FROM kernel_replayed_oleans_auth",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(replay_rows, 0);
+
+    // What is new: the import says what it skipped and why, once, on one line.
+    let notes = crate::db::take_replay_skip_notes_for_test();
+    assert_eq!(
+        notes.len(),
+        1,
+        "an import that skips attestations must say so exactly once: {notes:?}"
+    );
+    let note = &notes[0];
+    assert!(!note.contains('\n'), "{note}");
+    assert!(note.contains("WARNING"), "{note}");
+    assert!(
+        note.contains("skipped 3 of 3 kernel-replay attestation(s)"),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("replay_version {}, {}", current - 1, current + 99)),
+        "{note}"
+    );
+    assert!(
+        note.contains(&format!("this build accepts {current}")),
+        "{note}"
+    );
+    assert!(note.contains("nonexistent_"), "{note}");
+    assert!(note.contains("not installed on this host"), "{note}");
+
+    // The first import above staged the blob itself. With the blob stored, the same pack also
+    // imports through the prestaged shared-CAS path, the other attested-import call site in
+    // archive.rs, and that path says the same thing once.
+    let prestaged = crate::pack::archive::try_import_from_shared_cas_with_domain_and_pubkey(
+        &mut dst,
+        &manifest,
+        "trusted",
+        Some(&pk_hex),
+    )?;
+    assert!(
+        prestaged.is_some(),
+        "a stored blob must allow the prestaged path"
+    );
+    assert_eq!(crate::db::take_replay_skip_notes_for_test(), notes);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn test_uver7_migration_purges_locks_sidecars_and_pending_deferred_spools() -> Result<()> {
     let dir = std::env::temp_dir().join(format!("turbo_lean_uver7_locks_purge_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);

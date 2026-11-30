@@ -644,6 +644,116 @@ fn get_or_create_verified_replay_hmac_key(
     read_verified_replay_hmac_key_file(&key_path, disallowed_roots)
 }
 
+#[cfg(test)]
+thread_local! {
+    static REPLAY_SKIP_NOTES_FOR_TEST: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes `emit_replay_skip_note` has printed on this thread since the last call. Thread-local so
+/// that parallel tests which also skip attestations never see each other's notes.
+#[cfg(test)]
+pub(crate) fn take_replay_skip_notes_for_test() -> Vec<String> {
+    REPLAY_SKIP_NOTES_FOR_TEST.with(|notes| std::mem::take(&mut *notes.borrow_mut()))
+}
+
+/// Says on stderr that `import_attested_replayed_oleans` skipped attestations. Tests also record
+/// the line per thread, see `take_replay_skip_notes_for_test`.
+fn emit_replay_skip_note(note: &str) {
+    eprintln!("{note}");
+    #[cfg(test)]
+    REPLAY_SKIP_NOTES_FOR_TEST.with(|notes| notes.borrow_mut().push(note.to_owned()));
+}
+
+/// Comma-joins the first four items and counts the rest, so the note stays one short line.
+fn join_capped<T: std::fmt::Display>(items: &std::collections::BTreeSet<T>) -> String {
+    const SHOWN: usize = 4;
+    let mut joined = items
+        .iter()
+        .take(SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > SHOWN {
+        joined.push_str(&format!(", and {} more", items.len() - SHOWN));
+    }
+    joined
+}
+
+/// One-line explanation of the attestations `import_attested_replayed_oleans` skips, or `None`
+/// when it skips none. It restates that function's eligibility rule to say which check each
+/// skipped entry fails: an entry can fail several, and each failure is counted on its own.
+/// `allowed_toolchain_hashes` is the set of Lean toolchains installed on this host.
+fn skipped_replay_attestations_note(
+    replayed_oleans: &[crate::pack::AttestedOleanReplay],
+    allowed_toolchain_hashes: &std::collections::HashSet<String>,
+) -> Option<String> {
+    use std::collections::BTreeSet;
+    let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+    let mut skipped = 0usize;
+    let mut empty_field = 0usize;
+    let mut other_version = 0usize;
+    let mut versions_seen: BTreeSet<u32> = BTreeSet::new();
+    let mut unknown_toolchain = 0usize;
+    let mut toolchains_seen: BTreeSet<String> = BTreeSet::new();
+    for r in replayed_oleans {
+        let has_empty_field = r.artifact_digest.is_empty()
+            || r.environment_digest.is_empty()
+            || r.toolchain_hash.is_empty();
+        let has_other_version = r.replay_version != current;
+        let has_unknown_toolchain =
+            !r.toolchain_hash.is_empty() && !allowed_toolchain_hashes.contains(&r.toolchain_hash);
+        if !(has_empty_field || has_other_version || has_unknown_toolchain) {
+            continue;
+        }
+        skipped += 1;
+        if has_empty_field {
+            empty_field += 1;
+        }
+        if has_other_version {
+            other_version += 1;
+            versions_seen.insert(r.replay_version);
+        }
+        if has_unknown_toolchain {
+            unknown_toolchain += 1;
+            // The pack supplies this text: escape control characters, keep a short prefix.
+            toolchains_seen.insert(
+                r.toolchain_hash
+                    .chars()
+                    .take(12)
+                    .flat_map(char::escape_debug)
+                    .collect(),
+            );
+        }
+    }
+    if skipped == 0 {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if other_version > 0 {
+        reasons.push(format!(
+            "{other_version} with replay_version {} (this build accepts {current})",
+            join_capped(&versions_seen)
+        ));
+    }
+    if unknown_toolchain > 0 {
+        reasons.push(format!(
+            "{unknown_toolchain} with toolchain {} (not installed on this host)",
+            join_capped(&toolchains_seen)
+        ));
+    }
+    if empty_field > 0 {
+        reasons.push(format!(
+            "{empty_field} with an empty digest or toolchain field"
+        ));
+    }
+    Some(format!(
+        "[turbo-lean] WARNING: skipped {skipped} of {} kernel-replay attestation(s) in the imported pack, so they are not installed: {}",
+        replayed_oleans.len(),
+        reasons.join("; ")
+    ))
+}
+
 fn template_shm_path() -> (PathBuf, u32) {
     let shm_base = if Path::new("/dev/shm").is_dir() {
         PathBuf::from("/dev/shm")
@@ -3163,7 +3273,6 @@ impl TurboStore {
     ) -> Result<usize> {
         if trust_domain != "trusted"
             || replayed_oleans.is_empty()
-            || allowed_toolchain_hashes.is_empty()
             || !self.is_store_outside_disallowed_roots(disallowed_roots)
         {
             return Ok(0);
@@ -3178,6 +3287,13 @@ impl TurboStore {
                     && allowed_toolchain_hashes.contains(&r.toolchain_hash)
             })
             .collect();
+        // An empty allowlist (no Lean toolchain on this host) rejects every entry in the filter
+        // above, so it needs no guard of its own and the skip is named like any other.
+        if let Some(note) =
+            skipped_replay_attestations_note(replayed_oleans, allowed_toolchain_hashes)
+        {
+            emit_replay_skip_note(&note);
+        }
         if eligible.is_empty() {
             return Ok(0);
         }
@@ -9297,6 +9413,203 @@ mod tests {
             .to_string_lossy()
             .contains(crate::build_epoch_short()));
         drop(migrated);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_attested_replayed_oleans_names_the_entries_it_skips() -> Result<()> {
+        use crate::pack::AttestedOleanReplay;
+        use std::collections::HashSet;
+
+        let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_db_replay_skip_note_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cache_dir = tmp_dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let mut store = TurboStore::open(Some(&cache_dir))?;
+        let allowed: HashSet<String> = HashSet::from(["tc_ok".to_string()]);
+        let entry = |digest: &str, version: u32, toolchain: &str| AttestedOleanReplay {
+            artifact_digest: digest.into(),
+            environment_digest: "env".into(),
+            replay_version: version,
+            toolchain_hash: toolchain.into(),
+            module_name: format!("Dep.{digest}"),
+        };
+        let _ = take_replay_skip_notes_for_test();
+
+        // Every entry eligible: all install and there is nothing to say.
+        let good = entry("good", current, "tc_ok");
+        assert_eq!(
+            store.import_attested_replayed_oleans(
+                std::slice::from_ref(&good),
+                "trusted",
+                &allowed,
+                &[]
+            )?,
+            1
+        );
+        assert!(store.has_kernel_replayed_olean("good", "env", current, "tc_ok", &[]));
+        assert!(take_replay_skip_notes_for_test().is_empty());
+
+        // A mixed list: the eligible entry still installs, every other entry is named by reason.
+        let empty_artifact = AttestedOleanReplay {
+            artifact_digest: String::new(),
+            ..entry("unused", current, "tc_ok")
+        };
+        let mixed = vec![
+            good,
+            entry("older", current - 1, "tc_ok"),
+            entry("newer", current + 1, "tc_ok"),
+            entry("foreign", current, "tc_foreign_0123456789abcdef"),
+            entry("both", current + 1, "tc_foreign_fedcba9876543210"),
+            empty_artifact,
+        ];
+        assert_eq!(
+            store.import_attested_replayed_oleans(&mixed, "trusted", &allowed, &[])?,
+            1
+        );
+        for (digest, version, toolchain) in [
+            ("older", current - 1, "tc_ok"),
+            ("newer", current + 1, "tc_ok"),
+            ("foreign", current, "tc_foreign_0123456789abcdef"),
+            ("both", current + 1, "tc_foreign_fedcba9876543210"),
+            ("", current, "tc_ok"),
+        ] {
+            assert!(
+                !store.has_kernel_replayed_olean(digest, "env", version, toolchain, &[]),
+                "`{digest}` must not be installed"
+            );
+        }
+        let notes = take_replay_skip_notes_for_test();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
+        assert!(!note.contains('\n'), "{note}");
+        assert!(
+            note.contains("skipped 5 of 6 kernel-replay attestation(s)"),
+            "{note}"
+        );
+        assert!(
+            note.contains(&format!(
+                "3 with replay_version {}, {} (this build accepts {current})",
+                current - 1,
+                current + 1
+            )),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "2 with toolchain tc_foreign_0, tc_foreign_f (not installed on this host)"
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("1 with an empty digest or toolchain field"),
+            "{note}"
+        );
+
+        // No Lean toolchain on the host: every entry is skipped through the same toolchain check.
+        let none_installed: HashSet<String> = HashSet::new();
+        assert_eq!(
+            store.import_attested_replayed_oleans(&mixed[..1], "trusted", &none_installed, &[])?,
+            0
+        );
+        let notes = take_replay_skip_notes_for_test();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("skipped 1 of 1 kernel-replay attestation(s)"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("1 with toolchain tc_ok (not installed on this host)"),
+            "{}",
+            notes[0]
+        );
+
+        // The note stays one line of printable text even when an attestation field is hostile.
+        let hostile = entry("hostile", current, "evil\n\u{1b}[31mforged");
+        assert_eq!(
+            store.import_attested_replayed_oleans(
+                std::slice::from_ref(&hostile),
+                "trusted",
+                &allowed,
+                &[]
+            )?,
+            0
+        );
+        let notes = take_replay_skip_notes_for_test();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(!notes[0].contains(['\n', '\u{1b}']), "{:?}", notes[0]);
+        assert!(notes[0].contains("evil\\n\\u{1b}[31mfo"), "{:?}", notes[0]);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_attested_replayed_oleans_note_fires_exactly_for_skipped_entries() -> Result<()> {
+        use crate::pack::AttestedOleanReplay;
+        use std::collections::HashSet;
+
+        let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_db_replay_skip_grid_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cache_dir = tmp_dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let mut store = TurboStore::open(Some(&cache_dir))?;
+        let installed: HashSet<String> = HashSet::from(["tc_ok".to_string()]);
+        let none_installed: HashSet<String> = HashSet::new();
+        let _ = take_replay_skip_notes_for_test();
+
+        // One entry at a time over every combination of the fields the eligibility rule reads:
+        // what installs must match the rule this import has always applied, and a note must be
+        // printed for exactly the entries that do not install.
+        let mut cases = 0usize;
+        for allowed in [&installed, &none_installed] {
+            for artifact_digest in ["", "art"] {
+                for environment_digest in ["", "env"] {
+                    for toolchain_hash in ["", "tc_ok", "tc_other"] {
+                        for replay_version in [0, current - 1, current, current + 1] {
+                            let entry = AttestedOleanReplay {
+                                artifact_digest: artifact_digest.into(),
+                                environment_digest: environment_digest.into(),
+                                replay_version,
+                                toolchain_hash: toolchain_hash.into(),
+                                module_name: "Dep.Grid".into(),
+                            };
+                            let eligible = !entry.artifact_digest.is_empty()
+                                && !entry.environment_digest.is_empty()
+                                && entry.replay_version == current
+                                && !entry.toolchain_hash.is_empty()
+                                && allowed.contains(&entry.toolchain_hash);
+                            let installed_count = store.import_attested_replayed_oleans(
+                                std::slice::from_ref(&entry),
+                                "trusted",
+                                allowed,
+                                &[],
+                            )?;
+                            let notes = take_replay_skip_notes_for_test();
+                            assert_eq!(installed_count, usize::from(eligible), "{entry:?}");
+                            assert_eq!(notes.len(), usize::from(!eligible), "{entry:?}: {notes:?}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 2 * 2 * 3 * 4);
+
+        drop(store);
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
