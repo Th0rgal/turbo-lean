@@ -107,8 +107,16 @@ structure Node where
   ngen  : NameGenerator
   goals : List MVarId
 
+/-- One printing context shared by both arms, so equal goals give equal `goals_pp` and fingerprints. -/
+structure PrintCtx where
+  env           : Environment
+  opts          : Options
+  currNamespace : Name
+  openDecls     : List OpenDecl
+
 structure Session where
   prefixState : Command.State
+  printCtx    : PrintCtx
   declCode    : String
   name        : Name
   stubHash    : String
@@ -206,9 +214,21 @@ def findMarker (st : Command.State) : Option (ContextInfo × TacticInfo) := Id.r
       | _ => acc
   return best
 
-def ppGoals (ci : ContextInfo) (mctx : MetavarContext) (opts : Options) (goals : List MVarId) : IO (List String) :=
-  ({ ci with mctx := mctx, options := opts } : ContextInfo).runMetaM {} do
+def ppGoals (pc : PrintCtx) (mctx : MetavarContext) (ngen : NameGenerator) (goals : List MVarId) : IO (List String) :=
+  ({ env := pc.env, fileMap := default, mctx := mctx, options := pc.opts, currNamespace := pc.currNamespace,
+     openDecls := pc.openDecls, ngen := ngen } : ContextInfo).runMetaM {} do
     goals.mapM fun g => return toString (← Meta.ppGoal g)
+
+/-- Constants that the goals (targets and local contexts) mention but `env` lacks. -/
+def foreignConsts (env : Environment) (mctx : MetavarContext) (goals : List MVarId) : List Name := Id.run do
+  let mut out : List Name := []
+  for g in goals do
+    if let some d := mctx.findDecl? g then
+      let es := d.lctx.foldl (init := [d.type]) fun acc ld => ld.type :: (ld.value?.toList ++ acc)
+      for e in es do
+        for c in (instantiateMVarsCore mctx e).1.getUsedConstants do
+          if !env.contains c && !out.contains c then out := c :: out
+  return out
 
 def findNewThm (before after : Environment) (name : Name) : Option ConstantInfo :=
   let beforeMap := before.constants.map₂
@@ -228,7 +248,7 @@ def goalsJson (pp : List String) : List (String × Json) :=
 
 /-- Arm A observation / node 0: elaborate the marker command and read its goals. -/
 def observeMarker (prefixSt : Command.State) (decl : String) (tactics : Array String) (timeoutMs : Nat) :
-    IO (Except String (ContextInfo × TacticInfo × List String × Command.State) × Bool × Nat) := do
+    IO (Except String (ContextInfo × TacticInfo × Command.State) × Bool × Nat) := do
   let opts := searchOpts prefixSt.scopes.head!.opts
   let (st, timedOut, ms) ← elabDecl prefixSt (markerCode decl tactics) timeoutMs (some opts) true
   let (errs, _) ← errorTexts st.messages
@@ -236,9 +256,7 @@ def observeMarker (prefixSt : Command.State) (decl : String) (tactics : Array St
   if !errs.isEmpty then return (.error (errs.head!), false, ms)
   match findMarker st with
   | none => return (.error "marker TacticInfo not found", false, ms)
-  | some (ci, ti) =>
-    let pp ← ppGoals ci ti.mctxBefore opts ti.goalsBefore
-    return (.ok (ci, ti, pp, st), false, ms)
+  | some (ci, ti) => return (.ok (ci, ti, st), false, ms)
 
 /-- Arm B step: one tactic from an immutable node. -/
 def runStep (sess : Session) (node : Node) (tacText : String) (timeoutMs : Nat) :
@@ -277,10 +295,7 @@ def runStep (sess : Session) (node : Node) (tacText : String) (timeoutMs : Nat) 
       if timedOut then return (.error "timeout", true, ms)
       if !errs.isEmpty then return (.error errs.head!, false, ms)
       let n : Node := { env := coreS.env, mctx := mctx, ngen := coreS.ngen, goals := gs }
-      let ci : ContextInfo := {
-        env := coreS.env, fileMap := default, mctx := mctx, options := opts,
-        currNamespace := scope.currNamespace, openDecls := scope.openDecls, ngen := coreS.ngen }
-      let pp ← ppGoals ci mctx opts gs
+      let pp ← ppGoals sess.printCtx mctx coreS.ngen gs
       return (.ok (n, pp), false, ms)
 
 def forbiddenScriptToken (script : Array String) : Option String :=
@@ -368,15 +383,34 @@ def handle (ws : IO.Ref WState) (j : Json) : IO (List (String × Json)) := do
       let (r, _, openMs) ← observeMarker pst decl #[] 120000
       match r with
       | .error e => return [("error", toJson s!"open: {e}"), ("open_ms", toJson openMs)]
-      | .ok (ci, ti, pp, st) =>
+      | .ok (ci, ti, st) =>
         let some stub := findNewThm pst.env st.env name
           | return [("error", toJson s!"open: no new theorem named {name}")]
         let ngen : NameGenerator := { namePrefix := ci.ngen.namePrefix.str "h2m5s", idx := 1 }
-        let node0 : Node := { env := ci.env, mctx := ti.mctxBefore, ngen := ngen, goals := ti.goalsBefore }
+        -- Node 0 runs in the PREFIX environment: the marker's saved context environment already
+        -- holds the stubbed declaration itself (and its attributes), which must never be visible.
+        let foreign := foreignConsts pst.env ti.mctxBefore ti.goalsBefore
+        if !foreign.isEmpty then
+          return [("error", toJson s!"open: goals mention constants outside the prefix env: {foreign}")]
+        let pcOpts := searchOpts pst.scopes.head!.opts
+        let pc : PrintCtx := {
+          env := pst.env, opts := pcOpts, currNamespace := ci.currNamespace, openDecls := ci.openDecls }
+        -- Drop the recursive auxDecl `name` from the goal contexts: arm A can never use it (the
+        -- replayed declaration fails its termination check), so arm B must not either.
+        let ci0 : ContextInfo := {
+          env := pst.env, fileMap := default, mctx := ti.mctxBefore, options := pc.opts,
+          currNamespace := pc.currNamespace, openDecls := pc.openDecls, ngen := ci.ngen }
+        let (goals0, mctx0) ← ci0.runMetaM {} do
+          let gs ← ti.goalsBefore.mapM fun g => do
+            let aux := (← g.getDecl).lctx.foldl (init := #[]) fun acc d => if d.isAuxDecl then acc.push d.fvarId else acc
+            aux.foldlM (init := g) fun g fv => g.clear fv
+          return (gs, ← getMCtx)
+        let pp ← ppGoals pc mctx0 ci.ngen goals0
+        let node0 : Node := { env := pst.env, mctx := mctx0, ngen := ngen, goals := goals0 }
         let s ← ws.get
         let sid := s.nextSess
         let sess : Session := {
-          prefixState := pst, declCode := decl, name := name, stubHash := stmtHash st.env stub,
+          prefixState := pst, printCtx := pc, declCode := decl, name := name, stubHash := stmtHash st.env stub,
           nodes := ({} : Std.HashMap Nat Node).insert 0 node0, nextNode := 1 }
         ws.set { s with sessions := s.sessions.insert sid sess, nextSess := sid + 1 }
         return [("ok", toJson true), ("session", toJson sid), ("node", toJson 0), ("prefix_ms", toJson prefixMs),
@@ -406,7 +440,9 @@ def handle (ws : IO.Ref WState) (j : Json) : IO (List (String × Json)) := do
     let (r, timedOut, ms) ← observeMarker sess.prefixState sess.declCode tacs timeout
     match r with
     | .error e => return [("ok", toJson true), ("step_ok", toJson false), ("timed_out", toJson timedOut), ("ms", toJson ms), ("step_error", toJson e)]
-    | .ok (_, _, pp, _) => return [("ok", toJson true), ("step_ok", toJson true), ("ms", toJson ms)] ++ goalsJson pp
+    | .ok (ci, ti, _) =>
+      let pp ← ppGoals sess.printCtx ti.mctxBefore ci.ngen ti.goalsBefore
+      return [("ok", toJson true), ("step_ok", toJson true), ("ms", toJson ms)] ++ goalsJson pp
   | "certify" =>
     let .ok sid := getNat j "session" | return [("error", toJson "missing session")]
     let .ok script := j.getObjValAs? (Array String) "script" | return [("error", toJson "missing script")]
@@ -440,6 +476,11 @@ def main (_args : List String) : IO Unit := do
       IO.sleep 1000
       if (← IO.monoMsNow) - (← lastActive.get) > ttlMs then
         IO.eprintln "[turbo-session] idle TTL expired"
+        -- `IO.Process.exit` deadlocks while the main thread is blocked in `getLine` (stdio lock
+        -- taken at exit), so the watchdog terminates the process with SIGTERM instead.
+        let pid ← IO.Process.getPID
+        let _ ← IO.Process.spawn { cmd := "kill", args := #["-TERM", toString pid] }
+        IO.sleep 10000
         IO.Process.exit 4
   let ws ← IO.mkRef ({} : WState)
   let stdin ← IO.getStdin

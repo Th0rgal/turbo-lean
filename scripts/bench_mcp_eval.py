@@ -922,8 +922,9 @@ _TOPLEVEL_DECL_START_RE = re.compile(
 )
 
 
-def _stub_decl_proof_with_sorry(source_text: str, start_line: int) -> str:
-    """Replace the proof body of the declaration starting at 1-indexed ``start_line`` with ``:= by\\n  sorry``.
+def _stub_decl_proof_with_sorry(source_text: str, start_line: int, body: tuple[str, ...] = ("sorry",)) -> str:
+    """Replace the proof body of the declaration starting at 1-indexed ``start_line`` with
+    ``:= by`` followed by ``body`` (default ``sorry``), one tactic per line.
 
     Operates strictly in memory on a copy of the source text so tracked repo files are never modified.
     """
@@ -967,7 +968,7 @@ def _stub_decl_proof_with_sorry(source_text: str, start_line: int) -> str:
         end_idx -= 1
 
     indent_prefix = " " * base_indent
-    stubbed_decl = f"{header.rstrip()} := by\n{indent_prefix}  sorry"
+    stubbed_decl = f"{header.rstrip()} := by\n" + "\n".join(f"{indent_prefix}  {t}" for t in body)
     rebuilt = lines[: start_line - 1] + stubbed_decl.splitlines() + lines[end_idx:]
     out = "\n".join(rebuilt)
     if source_text.endswith("\n"):
@@ -1880,6 +1881,874 @@ def cmd_compare(args) -> int:
     return 0 if report["verdict"] == "pass" else 1
 
 
+# ------------------------------------------- H2-MCP-5 matched session runner
+#
+# Frozen spec: benchmarks/mcp_eval/h2_mcp_5_session_policy.json (+ amendment 1, external verifier).
+# The policy is implemented ONCE (``_session_policy_solve``) and drives either backend; it sees only
+# (step_ok, goal_count, goal_fingerprint).
+
+H2M5_SPEC = "benchmarks/mcp_eval/h2_mcp_5_session_policy.json"
+H2M5_SPEC_SHA256 = "b421cfa9482692cc37498cb2d325badf38449c82c4a842e1af4375108cbdc2bd"
+H2M5_AMENDMENT = "benchmarks/mcp_eval/h2_mcp_5_amendment_1_external_verifier.json"
+H2M5_BASELINE = "benchmarks/h2_mcp_5_certified_baseline.json"
+H2M5_TURBO_LEAN_SHA256 = "9d2c7ab9c0c7c0486114a49c8cdd0bd8d829f051cef115094a8ea1ff8a4b1cde"
+H2M5_VERIFIER_TIMEOUT_MS = "600000"
+H2M5_AMENDMENT_2 = "benchmarks/mcp_eval/h2_mcp_5_amendment_2_shm_attribution.json"
+H2M5_GIT = "/nix/store/xgw813vgzl2q0696sq45adpj0xd690jq-git-2.56.0/bin/git"
+H2M5_GIT_SHA256 = "af952b5135fe3ddf83c49163524c22f83496aea67d9f8bad416d807a0cc799e7"
+H2M5_LEAN_SYS_URL = "https://github.com/Th0rgal/lean-sys.git"
+H2M5_LEAN_SYS_REV = "077775ba387f1eeb2976cb8763b4633b8d5ce313"
+H2M5_CLOSERS = ("rfl", "simp", "omega", "grind", "decide", "simp_all", "trivial", "ac_rfl", "bv_omega",
+                "(simp; omega)", "(simp_all; omega)", "(simp_all; grind)")
+H2M5_OPENERS = ("intros", "constructor", "split")
+H2M5_MAX_DEPTH = 2
+H2M5_MAX_STEPS = 120
+H2M5_SEARCH_WALL_MS = 30000
+H2M5_STEP_TIMEOUT_MS = 5000
+H2M5_REPEATS = 3
+H2M5_PARALLEL = 4
+H2M5_STANDARD_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+H2M5_EVIDENCE_KEYS = (
+    "certified", "certify_ms", "timed_out", "strict_standard_axioms", "errors", "sorry_warnings", "new_thm",
+    "statement_hash", "stub_statement_hash", "statement_pin_ok", "kernel_replay_errors", "audit_flag",
+    "audit_errors", "audit_sorry_decls", "axioms", "nonstandard_axiom_count", "forbidden_script_token",
+)
+
+
+def _sha256_file(p: Path) -> str | None:
+    return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+
+
+def goal_fingerprint(goals_pp: list[str]) -> str:
+    """The policy's only view of the goal state: sha256 over the ppGoal text of all goals."""
+    return hashlib.sha256(_json_dumps_strict(list(goals_pp)).encode("utf-8")).hexdigest()
+
+
+def h2m5_arm_order(index: int, repeat: int) -> tuple[str, str]:
+    """Frozen schedule: A then B when (index_in_sorted_order + repeat) is even, else B then A."""
+    return ("A_replay", "B_sticky") if (index + repeat) % 2 == 0 else ("B_sticky", "A_replay")
+
+
+class SessionBudget:
+    """Per (obligation, arm) search budget: steps and wall clock; step limit = min(per-step, remaining)."""
+
+    def __init__(self, max_steps: int = H2M5_MAX_STEPS, wall_ms: int = H2M5_SEARCH_WALL_MS,
+                 step_ms: int = H2M5_STEP_TIMEOUT_MS, clock=time.monotonic) -> None:
+        self.max_steps, self.wall_ms, self.step_ms, self.clock = max_steps, wall_ms, step_ms, clock
+        self.steps = 0
+        self.t0 = clock()
+
+    def elapsed_ms(self) -> float:
+        return (self.clock() - self.t0) * 1000.0
+
+    def next_timeout(self) -> int | str:
+        """Timeout for the next step in ms, or the name of the exhausted budget."""
+        if self.steps >= self.max_steps:
+            return "max_steps"
+        remaining = self.wall_ms - self.elapsed_ms()
+        if remaining < 1:
+            return "search_wall_ms"
+        return int(min(self.step_ms, remaining))
+
+
+class _PolicyStop(Exception):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _session_policy_solve(backend, budget: SessionBudget, trace: list) -> dict:
+    """dfs-closers-then-openers-v1. ``backend.root()`` / ``backend.step(handle, tactic, timeout_ms)``
+    return ``(step_ok, goal_count, fingerprint, handle)``; the handle is opaque to the policy.
+    Returns ``{"outcome": SOLVED|FAIL|STOP, "script": [...], "stop_reason": ...}``."""
+
+    def step(node, path, tactic, depth):
+        lim = budget.next_timeout()
+        if isinstance(lim, str):
+            raise _PolicyStop(lim)
+        budget.steps += 1
+        ok, gc, fp, handle, info = backend.step(node["handle"], path, tactic, lim)
+        trace.append({"tactic": tactic, "depth": depth, "path_len": len(path), "timeout_ms": lim, "step_ok": ok,
+                      "goal_count": gc, "fingerprint": fp, **info})
+        if info.get("stop"):
+            raise _PolicyStop(info["stop"])
+        return ok, {"goal_count": gc, "fingerprint": fp, "handle": handle}
+
+    def solve(node, path, depth):
+        if node["goal_count"] == 0:
+            return list(path)
+        for c in H2M5_CLOSERS:
+            ok, child = step(node, path, c, depth)
+            if ok and child["goal_count"] == node["goal_count"] - 1:
+                return solve(child, path + [c], depth)
+        if depth < H2M5_MAX_DEPTH:
+            for o in H2M5_OPENERS:
+                ok, child = step(node, path, o, depth)
+                if ok and child["fingerprint"] != node["fingerprint"]:
+                    r = solve(child, path + [o], depth + 1)
+                    if r is not None:
+                        return r
+        return None
+
+    gc, fp, handle = backend.root()
+    try:
+        script = solve({"goal_count": gc, "fingerprint": fp, "handle": handle}, [], 0)
+    except _PolicyStop as stop:
+        return {"outcome": "STOP", "script": None, "stop_reason": stop.reason}
+    return {"outcome": "SOLVED" if script is not None else "FAIL", "script": script, "stop_reason": None}
+
+
+class SessionWorkerDead(Exception):
+    pass
+
+
+class _SessionWorkerClient:
+    """JSON-lines client for ``turbo-session`` with a hard reply deadline (kill on hang)."""
+
+    def __init__(self, bin_path: str, env: dict, cwd: Path, stderr_path: Path) -> None:
+        import queue
+        import threading
+        self._stderr = open(stderr_path, "w", encoding="utf-8")
+        self.proc = subprocess.Popen([bin_path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=self._stderr, text=True, env=env, cwd=str(cwd))
+        self._q: "queue.Queue[str | None]" = queue.Queue()
+        self._queue_mod = queue
+
+        def pump() -> None:
+            for line in self.proc.stdout:
+                self._q.put(line)
+            self._q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        self.peak_rss_kb = 0
+        self.hard_kills = 0
+
+    def request(self, deadline_s: float, **req) -> dict:
+        if self.proc.poll() is not None:
+            raise SessionWorkerDead(f"worker exited rc={self.proc.returncode}")
+        self.proc.stdin.write(_json_dumps_strict(req) + "\n")
+        self.proc.stdin.flush()
+        try:
+            line = self._q.get(timeout=deadline_s)
+        except self._queue_mod.Empty:
+            self.hard_kills += 1
+            self.proc.kill()
+            raise SessionWorkerDead(f"no reply within {deadline_s:.0f}s to {req.get('op')}; killed")
+        if line is None:
+            raise SessionWorkerDead(f"worker exited rc={self.proc.wait()}")
+        resp = _json_loads_strict(line)
+        if _is_strict_int(resp.get("peak_rss_kb")):
+            self.peak_rss_kb = max(self.peak_rss_kb, resp["peak_rss_kb"])
+        return resp
+
+    def close(self) -> int | None:
+        try:
+            if self.proc.poll() is None:
+                self.request(30, op="shutdown")
+            rc = self.proc.wait(timeout=30)
+        except Exception:
+            self.proc.kill()
+            rc = self.proc.wait()
+        self._stderr.close()
+        return rc
+
+
+def _session_worker_env(root: Path) -> dict:
+    env = os.environ.copy()
+    for k in ("TURBO_LEAN_SESSION_IDLE_TTL_S", "TURBO_LEAN_REPLAY_WORKER_RSS_MB"):
+        env.pop(k, None)
+    lean_bin = shutil.which("lean", path=env.get("PATH"))
+    prefix = subprocess.run([lean_bin or "lean", "--print-prefix"], cwd=root / "lean",
+                            capture_output=True, text=True, check=True).stdout.strip()
+    env["LEAN"] = str(Path(prefix) / "bin" / "lean")
+    env["TURBO_LEAN_STRICT_STANDARD_AXIOMS"] = "1"
+    env["LEAN_PATH"] = ":".join([
+        str(root / "lean" / ".lake" / "packages" / "lean-sys" / ".lake" / "build" / "lib" / "lean"),
+        str(root / "lean" / ".lake" / "build" / "lib" / "lean"),
+    ])
+    return env
+
+
+class _ArmBackend:
+    """A_replay: re-elaborate ``<decl> := by <path> all_goals sorry``; B_sticky: evalTactic from a node."""
+
+    def __init__(self, arm: str, client: _SessionWorkerClient, session: int, open_resp: dict,
+                 step_ms_log: list) -> None:
+        self.arm, self.client, self.session, self.open_resp = arm, client, session, open_resp
+        self.step_ms_log = step_ms_log
+
+    def root(self):
+        pp = self.open_resp["goals_pp"]
+        return len(pp), goal_fingerprint(pp), 0
+
+    def step(self, handle, path, tactic, timeout_ms):
+        t0 = time.perf_counter()
+        if self.arm == "A_replay":
+            r = self.client.request(timeout_ms / 1000 + 60, op="replay", session=self.session,
+                                    tactics=list(path) + [tactic], timeout_ms=timeout_ms)
+        else:
+            r = self.client.request(timeout_ms / 1000 + 60, op="step", session=self.session, node=handle,
+                                    tactic=tactic, timeout_ms=timeout_ms)
+        wall = (time.perf_counter() - t0) * 1000.0
+        info = {"worker_ms": r.get("ms"), "wall_ms": round(wall, 3), "timed_out": r.get("timed_out", False)}
+        self.step_ms_log.append(wall)
+        if "error" in r:
+            info["stop"] = "node_limit" if r["error"] == "node_limit" else f"worker_error: {r['error'][:200]}"
+            return False, None, None, None, info
+        if not r.get("step_ok"):
+            info["error"] = str(r.get("step_error", ""))[:300]
+            return False, None, None, None, info
+        pp = r["goals_pp"]
+        return True, len(pp), goal_fingerprint(pp), r.get("node"), info
+
+
+def h2m5_split_obligation(ob: dict, root: Path) -> dict:
+    """File prefix, declaration (attributes + docstring + header), full name, original text."""
+    src = ob["source"]
+    full = _resolve_full_decl_name(ob.get("namespace") or "", ob["name"])
+    if src["kind"] == "minif2f_style":
+        return {"prefix": "import Init\n\n", "decl": ob["statement"].rstrip(), "name": full,
+                "orig_text": None, "rel_path": None, "line": None}
+    rel = src["path"]
+    disk = root / rel
+    if disk.is_file():
+        text = disk.read_text(encoding="utf-8")
+    else:
+        text = _git_show_batch(root, [(src["commit"], rel)]).get((src["commit"], rel))
+        if text is None:
+            raise CorpusError(f"{ob['id']}: missing source {rel}")
+    lines = text.splitlines()
+    line = src["line"]
+    header = _extract_lean_theorem_header(lines, line)
+    if header is None:
+        raise CorpusError(f"{ob['id']}: no theorem header at line {line}")
+    k = line - 1
+    j = k - 1
+    while j >= 0:
+        s = lines[j].strip()
+        if re.fullmatch(r"@\[[^\]]*\]", s):
+            k = j
+            j -= 1
+            continue
+        if s.endswith("-/"):
+            m = j
+            while m >= 0 and "/-" not in lines[m]:
+                m -= 1
+            if m >= 0 and lines[m].lstrip().startswith("/--"):
+                k = m
+                j = m - 1
+                continue
+        break
+    decl = "\n".join(lines[k:line - 1] + [header])
+    return {"prefix": "\n".join(lines[:k]) + "\n", "decl": decl, "name": full, "orig_text": text,
+            "rel_path": rel, "line": line}
+
+
+def _h2m5_run_obligation(ob: dict, index: int, split: dict, root: Path, worker_bin: str, run_dir: Path) -> dict:
+    """All repeats and both arms of one obligation in ONE worker process (frozen schedule)."""
+    wdir = run_dir / "workers" / ob["id"]
+    wdir.mkdir(parents=True, exist_ok=True)
+    out = {"id": ob["id"], "index": index, "name": split["name"], "repeats": [], "worker_restarts": 0}
+    client = _SessionWorkerClient(worker_bin, _session_worker_env(root), wdir, wdir / "stderr.txt")
+
+    def fresh_open():
+        r = client.request(900, op="open", prefix=split["prefix"], decl=split["decl"], name=split["name"])
+        if "error" in r:
+            raise SessionWorkerDead(f"open failed: {r['error'][:500]}")
+        return r
+
+    try:
+        for rep in range(H2M5_REPEATS):
+            order = h2m5_arm_order(index, rep)
+            rec = {"repeat": rep, "order": list(order), "arms": {}}
+            for arm in order:
+                arm_rec: dict = {"arm": arm}
+                try:
+                    if client.proc.poll() is not None:
+                        out["worker_restarts"] += 1
+                        client = _SessionWorkerClient(worker_bin, _session_worker_env(root), wdir,
+                                                      wdir / f"stderr_restart{out['worker_restarts']}.txt")
+                    t0 = time.perf_counter()
+                    o = fresh_open()
+                    arm_rec.update(open_wall_ms=round((time.perf_counter() - t0) * 1000, 3),
+                                   prefix_ms=o.get("prefix_ms"), open_ms=o.get("open_ms"),
+                                   root_goal_count=o.get("goal_count"),
+                                   root_fingerprint=goal_fingerprint(o.get("goals_pp", [])),
+                                   stub_statement_hash=o.get("stub_statement_hash"))
+                    trace: list = []
+                    steps_ms: list = []
+                    budget = SessionBudget()
+                    res = _session_policy_solve(_ArmBackend(arm, client, o["session"], o, steps_ms), budget, trace)
+                    arm_rec.update(res, search_ms=round(budget.elapsed_ms(), 3), steps=budget.steps, trace=trace)
+                    if res["outcome"] == "SOLVED":
+                        c = client.request(400, op="certify", session=o["session"], script=res["script"])
+                        arm_rec["evidence"] = c.get("evidence")
+                        arm_rec["certify_error"] = c.get("error")
+                    client.request(60, op="close", session=o["session"])
+                except SessionWorkerDead as exc:
+                    arm_rec.setdefault("outcome", "STOP")
+                    arm_rec["stop_reason"] = arm_rec.get("stop_reason") or f"worker_dead: {exc}"
+                    arm_rec["worker_dead"] = str(exc)
+                arm_rec["peak_rss_kb"] = client.peak_rss_kb
+                rec["arms"][arm] = arm_rec
+            out["repeats"].append(rec)
+    finally:
+        out["worker_rc"] = client.close()
+        out["peak_rss_kb"] = client.peak_rss_kb
+        out["hard_kills"] = client.hard_kills
+    return out
+
+
+def h2m5_evidence_ok(ev) -> tuple[bool, list[str]]:
+    """Every field of the frozen in-worker certification, re-checked by the harness."""
+    why: list[str] = []
+    if not isinstance(ev, dict):
+        return False, ["no evidence"]
+    missing = [k for k in H2M5_EVIDENCE_KEYS if k not in ev]
+    if missing:
+        return False, [f"missing evidence keys {missing}"]
+    checks = {
+        "certified": ev["certified"] is True, "strict_standard_axioms": ev["strict_standard_axioms"] is True,
+        "not_timed_out": ev["timed_out"] is False, "no_errors": ev["errors"] == [],
+        "no_sorry_warning": ev["sorry_warnings"] == 0, "new_thm": isinstance(ev["new_thm"], str),
+        "statement_pin": ev["statement_pin_ok"] is True and ev["statement_hash"] == ev["stub_statement_hash"]
+                         and isinstance(ev["statement_hash"], str),
+        "kernel_replay": ev["kernel_replay_errors"] == [], "audit": ev["audit_errors"] == []
+                         and ev["audit_sorry_decls"] == [],
+        "standard_axioms_only": isinstance(ev["axioms"], list) and set(ev["axioms"]) <= H2M5_STANDARD_AXIOMS
+                                and ev["nonstandard_axiom_count"] == 0,
+        "script_tokens": ev["forbidden_script_token"] is None,
+    }
+    why = [k for k, v in checks.items() if not v]
+    return not why, why
+
+
+def h2m5_axiom_counts(axioms: list) -> dict:
+    return {"sorryAx": axioms.count("sorryAx"), "Lean.ofReduceBool": axioms.count("Lean.ofReduceBool"),
+            "Lean.ofReduceNat": axioms.count("Lean.ofReduceNat"),
+            "Lean.trustCompiler": axioms.count("Lean.trustCompiler"),
+            "custom": len([a for a in axioms if a not in H2M5_STANDARD_AXIOMS and a not in (
+                "sorryAx", "Lean.ofReduceBool", "Lean.ofReduceNat", "Lean.trustCompiler")])}
+
+
+def _h2m5_rmtree(p: Path) -> bool:
+    """Delete a disposable tree; turbo-lean writes closure snapshots read-only, so restore u+w first."""
+    if p.exists():
+        subprocess.run(["chmod", "-R", "u+w", str(p)], capture_output=True)
+        shutil.rmtree(p, ignore_errors=True)
+    return not p.exists()
+
+
+class H2M5ExternalVerifier:
+    """Amendment 1: disposable workspace, fresh cache per check, ``theorem_verified`` only."""
+
+    def __init__(self, root: Path, base: Path, turbo_lean_bin: str, log_dir: Path) -> None:
+        self.root, self.turbo_lean_bin, self.log_dir = root, turbo_lean_bin, log_dir
+        self.ws = Path(tempfile.mkdtemp(prefix="extver_ws_", dir=str(base)))
+        self.n = 0
+
+    def build_workspace(self) -> dict:
+        lean = self.root / "lean"
+        for name in ("LeanNative", "LeanNative.lean", "ShadowFixtures", "ShadowFixtures.lean", "TurboLean",
+                     "TurboLean.lean", "lakefile.lean", "lake-manifest.json", "lean-toolchain"):
+            subprocess.run(["cp", "-a", str(lean / name), str(self.ws / name)], check=True)
+        (self.ws / ".lake" / "packages").mkdir(parents=True)
+        subprocess.run(["cp", "-a", str(lean / ".lake" / "build"), str(self.ws / ".lake" / "build")], check=True)
+        pkg = self.ws / ".lake" / "packages" / "lean-sys"
+        subprocess.run([H2M5_GIT, "clone", "-q", "--no-checkout", H2M5_LEAN_SYS_URL, str(pkg)], check=True,
+                       env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+        subprocess.run([H2M5_GIT, "-C", str(pkg), "checkout", "-q", "--detach", H2M5_LEAN_SYS_REV], check=True)
+        (pkg / ".lake").mkdir()
+        subprocess.run(["cp", "-a", str(lean / ".lake" / "packages" / "lean-sys" / ".lake" / "build"),
+                        str(pkg / ".lake" / "build")], check=True)
+        rev = subprocess.run([H2M5_GIT, "-C", str(pkg), "rev-parse", "HEAD"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+        if rev != H2M5_LEAN_SYS_REV:
+            raise CorpusError(f"lean-sys clone at {rev}, expected {H2M5_LEAN_SYS_REV}")
+        return {"workspace": str(self.ws), "lean_sys_rev": rev, "lean_sys_url": H2M5_LEAN_SYS_URL}
+
+    def _env(self, d: Path) -> dict:
+        env = os.environ.copy()
+        for k in ("TURBO_LEAN_REMOTE_CACHE", "TURBO_LEAN_DAEMON", "TURBO_LEAN_NO_WORKTREE_LINK"):
+            env.pop(k, None)
+        for k, sub in (("HOME", "home"), ("TMPDIR", "tmp"), ("TURBO_LEAN_HOME", "cache"),
+                       ("TURBO_LEAN_CACHE_DIR", "cache"), ("TURBO_LEAN_STAGING_DIR", "stage"),
+                       ("TURBO_LEAN_FAST_STAGING_DIR", "fstage"), ("TURBO_LEAN_TELEMETRY_DIR", "tel")):
+            (d / sub).mkdir(parents=True, exist_ok=True)
+            env[k] = str(d / sub)
+        env["TURBO_LEAN_NO_DAEMON"] = "1"
+        env["TURBO_LEAN_GIT"] = H2M5_GIT
+        env["TURBO_LEAN_TIMEOUT_MS"] = H2M5_VERIFIER_TIMEOUT_MS  # amendment 2
+        return env
+
+    @staticmethod
+    def splice(split: dict, script: list[str]) -> str:
+        if split["orig_text"] is None:
+            return split["decl"] + " := by\n" + "".join(f"  {t}\n" for t in script)
+        return _stub_decl_proof_with_sorry(split["orig_text"], split["line"], tuple(script))
+
+    def check(self, key: str, split: dict, script: list[str]) -> dict:
+        attempts = []
+        for attempt in range(2):
+            self.n += 1
+            uid = f"c{self.n:04d}"
+            d = self.ws / "chk_env" / uid
+            fdir = self.ws / ".lake" / "h2m5chk" / uid
+            fdir.mkdir(parents=True)
+            stem = Path(split["rel_path"]).stem if split["rel_path"] else "Minif2f"
+            f = fdir / f"{stem}.lean"
+            f.write_text(self.splice(split, script), encoding="utf-8")
+            env = self._env(d)
+            cmd = [self.turbo_lean_bin, "--json", "check", str(f.relative_to(self.ws)), "--decl", split["name"],
+                   "--project-dir", str(self.ws), "--no-daemon", "--max-memory-mb", "6144",
+                   "--cache-dir", env["TURBO_LEAN_CACHE_DIR"]]
+            t0 = time.perf_counter()
+            try:
+                p = subprocess.run(cmd, cwd=str(self.ws), env=env, capture_output=True, text=True, timeout=900)
+                rc, so, se = p.returncode, p.stdout, p.stderr
+            except subprocess.TimeoutExpired as exc:
+                rc, so, se = None, exc.stdout or "", f"timeout after 900s"
+                so = so.decode() if isinstance(so, bytes) else so
+            wall = (time.perf_counter() - t0) * 1000
+            (self.log_dir / f"{uid}.stdout.json").write_text(so or "", encoding="utf-8")
+            (self.log_dir / f"{uid}.stderr.txt").write_text((se or "")[-20000:], encoding="utf-8")
+            try:
+                verdict = _json_loads_strict(so)
+            except (ValueError, TypeError):
+                verdict = None
+            status = verdict.get("status") if isinstance(verdict, dict) else None
+            rec = {"uid": uid, "key": key, "rc": rc, "status": status, "wall_ms": round(wall, 1),
+                   "decl": verdict.get("decl") if isinstance(verdict, dict) else None,
+                   "peak_rss_mb": verdict.get("peak_rss_mb") if isinstance(verdict, dict) else None,
+                   "stdout_sha256": hashlib.sha256((so or "").encode()).hexdigest(),
+                   "stderr_tail": (se or "")[-600:], "spliced_sha256": _sha256_file(f),
+                   "argv": [Path(cmd[0]).name] + cmd[1:]}
+            rec["fresh_cache_deleted"] = _h2m5_rmtree(d)  # the fresh cache never outlives its check
+            # Infrastructure failure: no JSON verdict and no proof-level rejection (e.g. cold-start
+            # "Zygote evaluation timed out after 0 ms", a killed process). Retried once, fresh cache.
+            # Amendment 1 names the cold-start zygote timeout as infrastructure even though the CLI wraps it
+            # in "lean check failed"; any other wrapped error is a proof-level rejection.
+            infra_marker = "Zygote evaluation timed out after 0 ms" in (se or "") or rc is None
+            rejection = any(m in (se or "") for m in ("lean check failed", "Soundness hygiene violation"))
+            rec["infra_failure"] = verdict is None and (infra_marker or not rejection)
+            attempts.append(rec)
+            if not rec["infra_failure"]:
+                break
+        last = attempts[-1]
+        passed = last["rc"] == 0 and last["status"] == "theorem_verified" and last["decl"] == split["name"]
+        return {"passed": passed, "attempts": attempts}
+
+    def cleanup(self) -> None:
+        _h2m5_rmtree(self.ws)
+
+
+def h2m5_binary_epoch_tokens(binary: str) -> list[str]:
+    """16-hex build-epoch prefixes compiled into turbo-lean (TURBO_LEAN_BUILD_EPOCH); the binary names
+    its /dev/shm staging and template-state entries with them. Over-inclusive on purpose (amendment 2)."""
+    data = Path(binary).read_bytes()
+    return sorted({m.group(0)[:16].decode() for m in re.finditer(rb"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", data)
+                   if len(set(m.group(0))) > 8})
+
+
+def _h2m5_isolation_snapshot(root: Path) -> dict:
+    def entries(p: Path) -> dict[str, float]:
+        out = {}
+        try:
+            for n in os.listdir(p):
+                try:
+                    out[n] = (p / n).lstat().st_mtime
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return out
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=root, capture_output=True, text=True).stdout
+    return {"git_status_porcelain": status.splitlines(), "dev_shm": entries(Path("/dev/shm")),
+            "home_cache": entries(Path.home() / ".cache")}
+
+
+def h2m5_shm_attribution(before: dict, after: dict, tokens: list[str]) -> dict:
+    """Amendment 2: /dev/shm is shared with other tenants. Every new entry is recorded; a violation is a
+    new or modified entry carrying one of this run's turbo-lean build-epoch tokens."""
+    new = sorted(set(after) - set(before))
+    modified = sorted(n for n in set(after) & set(before) if after[n] != before[n])
+    ours = lambda n: any(t in n for t in tokens)
+    return {"new_entries_all_tenants": new, "modified_entries_all_tenants": modified,
+            "run_epoch_tokens": tokens, "attributed_to_run": sorted(n for n in new + modified if ours(n))}
+
+
+def _h2m5_newer_than(root: Path, marker: Path) -> list[str]:
+    m = marker.stat().st_mtime
+    hits = []
+    for dp, dns, fns in os.walk(root / "lean"):
+        for n in fns + dns:
+            p = Path(dp) / n
+            try:
+                if p.lstat().st_mtime > m:
+                    hits.append(str(p.relative_to(root)))
+            except OSError:
+                pass
+    return sorted(hits)
+
+
+def _h2m5_provenance(root: Path, worker_bin: str, turbo_lean_bin: str) -> dict:
+    git = lambda *a: subprocess.run(["git", *a], cwd=root, capture_output=True, text=True).stdout.strip()
+    lean_v = subprocess.run(["lean", "--version"], cwd=root / "lean", capture_output=True, text=True).stdout.strip()
+    git_v = subprocess.run([H2M5_GIT, "--version"], capture_output=True, text=True).stdout.strip()
+    return {
+        "source_sha": git("rev-parse", "HEAD"),
+        "source_dirty_paths": len([l for l in git("status", "--porcelain").splitlines() if l.strip()]),
+        "harness_sha256": _sha256_file(Path(__file__).resolve()),
+        "corpus_sha256": _sha256_file(root / "benchmarks" / "mcp_eval" / "obligations.json"),
+        "spec_sha256": _sha256_file(root / H2M5_SPEC),
+        "amendment_1_sha256": _sha256_file(root / H2M5_AMENDMENT),
+        "session_worker_sha256": _sha256_file(Path(worker_bin)),
+        "session_worker_source_sha256": _sha256_file(root / "lean" / "TurboLean" / "SessionWorker.lean"),
+        "turbo_lean_bin_sha256": _sha256_file(Path(turbo_lean_bin)),
+        "verifier_git": {"path": H2M5_GIT, "version": git_v, "sha256": _sha256_file(Path(H2M5_GIT))},
+        "lean_version": lean_v,
+        "lean_sys_rev": H2M5_LEAN_SYS_REV,
+        "hostname": platform.node(), "nproc": os.cpu_count(), "python": platform.python_version(),
+    }
+
+
+def h2m5_analyze(obligations: list[dict], ext: dict) -> dict:
+    """Per-obligation p_arm over repeats, paired bootstrap, frozen gate and diagnostics."""
+    deltas, per_ob, losses, unsupported, rejected = [], [], [], [], []
+    step_ms = {"A_replay": [], "B_sticky": []}
+    search_ms = {"A_replay": [], "B_sticky": []}
+    open_ms = {"A_replay": [], "B_sticky": []}
+    divergences = []
+    infra = []
+    for ob in obligations:
+        solved = {"A_replay": 0, "B_sticky": 0}
+        for rep in ob["repeats"]:
+            for arm, a in rep["arms"].items():
+                if a.get("worker_dead"):
+                    infra.append({"id": ob["id"], "repeat": rep["repeat"], "arm": arm, "why": a["worker_dead"]})
+                for t in a.get("trace", []):
+                    step_ms[arm].append(t["wall_ms"])
+                if "search_ms" in a:
+                    search_ms[arm].append(a["search_ms"])
+                if a.get("open_wall_ms") is not None:
+                    open_ms[arm].append(a["open_wall_ms"])
+                a["counted_pass"] = False
+                if a.get("outcome") != "SOLVED":
+                    continue
+                ok, why = h2m5_evidence_ok(a.get("evidence"))
+                key = f"{arm}|{ob['id']}|{_json_dumps_strict(a['script'])}"
+                xv = ext.get(key)
+                a["external_check"] = key
+                if not ok:
+                    rejected.append({"id": ob["id"], "repeat": rep["repeat"], "arm": arm, "why": why})
+                    continue
+                if not (xv and xv["passed"]):
+                    rejected.append({"id": ob["id"], "repeat": rep["repeat"], "arm": arm,
+                                     "why": ["external_verifier"], "attempts": (xv or {}).get("attempts")})
+                    continue
+                a["counted_pass"] = True
+                a["axiom_counts"] = h2m5_axiom_counts(a["evidence"]["axioms"])
+                solved[arm] += 1
+            ta = [(t["tactic"], t["step_ok"], t["goal_count"], t["fingerprint"])
+                  for t in rep["arms"].get("A_replay", {}).get("trace", [])]
+            tb = [(t["tactic"], t["step_ok"], t["goal_count"], t["fingerprint"])
+                  for t in rep["arms"].get("B_sticky", {}).get("trace", [])]
+            first = next((i for i, (x, y) in enumerate(zip(ta, tb)) if x != y), None)
+            if first is None and len(ta) != len(tb):
+                first = min(len(ta), len(tb))
+            if first is not None:
+                divergences.append({"id": ob["id"], "repeat": rep["repeat"], "first_step": first,
+                                    "A": list(ta[first]) if first < len(ta) else None,
+                                    "B": list(tb[first]) if first < len(tb) else None})
+        pa, pb = solved["A_replay"] / H2M5_REPEATS, solved["B_sticky"] / H2M5_REPEATS
+        deltas.append(pb - pa)
+        if pa > pb:
+            losses.append(ob["id"])
+        per_ob.append({"id": ob["id"], "p_A": pa, "p_B": pb, "delta": pb - pa})
+    mean, lo, hi = paired_bootstrap_ci(deltas)
+
+    def lat(xs):
+        return {"n": len(xs), "p50": percentile(xs, 50) if xs else None, "p95": percentile(xs, 95) if xs else None}
+    return {
+        "per_obligation": per_ob,
+        "solved_any_repeat": {arm: sorted({ob["id"] for ob in obligations for r in ob["repeats"]
+                                           if r["arms"].get(arm, {}).get("counted_pass")})
+                              for arm in ("A_replay", "B_sticky")},
+        "pass_at_1": {"A_replay": sum(p["p_A"] for p in per_ob) / len(per_ob),
+                      "B_sticky": sum(p["p_B"] for p in per_ob) / len(per_ob)},
+        "paired_delta": {"mean": mean, "ci_low": lo, "ci_high": hi, "n": len(deltas),
+                         "bootstrap_samples": BOOTSTRAP_SAMPLES, "seed": BOOTSTRAP_SEED},
+        "losses": losses, "rejected_claims": rejected, "infra_events": infra,
+        "latency_ms": {"step_wall": {a: lat(v) for a, v in step_ms.items()},
+                       "search": {a: lat(v) for a, v in search_ms.items()},
+                       "open_wall": {a: lat(v) for a, v in open_ms.items()}},
+        "peak_rss_kb": max((ob.get("peak_rss_kb") or 0) for ob in obligations),
+        "trace_divergences": divergences,
+    }
+
+
+def cmd_session_run(args) -> int:
+    root = repo_root()
+    spec = _json_loads_strict((root / H2M5_SPEC).read_text(encoding="utf-8"))
+    if _sha256_file(root / H2M5_SPEC) != H2M5_SPEC_SHA256:
+        print("frozen spec sha256 mismatch", file=sys.stderr)
+        return 2
+    pol, bud = spec["policy"], spec["budgets_per_obligation_per_arm"]
+    frozen_ok = (tuple(pol["closers_in_order"]) == H2M5_CLOSERS and tuple(pol["openers_in_order"]) == H2M5_OPENERS
+                 and pol["max_depth"] == H2M5_MAX_DEPTH and bud["max_steps"] == H2M5_MAX_STEPS
+                 and bud["search_wall_ms"] == H2M5_SEARCH_WALL_MS and bud["per_step_timeout_ms"] == H2M5_STEP_TIMEOUT_MS
+                 and bud["parallel_workers"] == H2M5_PARALLEL and spec["schedule"]["repeats"] == H2M5_REPEATS)
+    if not frozen_ok:
+        print("harness constants differ from the frozen spec", file=sys.stderr)
+        return 2
+    doc = load_corpus(corpus_path(args.corpus))
+    baseline = _json_loads_strict((root / H2M5_BASELINE).read_text(encoding="utf-8"))
+    worker_bin = str(root / "lean" / ".lake" / "build" / "bin" / "turbo-session")
+    tl_bin = str(Path(_resolve_turbo_lean_bin(args.turbo_lean_bin)).resolve())
+    prov = _h2m5_provenance(root, worker_bin, tl_bin)
+    problems = []
+    if prov["corpus_sha256"] != baseline["provenance"]["corpus_sha256"]:
+        problems.append("corpus sha256 differs from the baseline corpus")
+    if prov["turbo_lean_bin_sha256"] != H2M5_TURBO_LEAN_SHA256:
+        problems.append("turbo-lean binary sha256 differs from amendment 1")
+    if prov["verifier_git"]["sha256"] != H2M5_GIT_SHA256:
+        problems.append("pinned git sha256 mismatch")
+    if prov["source_dirty_paths"] != 0 and not args.allow_dirty_smoke:
+        problems.append("worktree dirty")
+    if problems:
+        print("refusing to run: " + "; ".join(problems), file=sys.stderr)
+        return 2
+    obs = sorted(doc["obligations"], key=lambda o: o["id"])
+    if args.ids:
+        want = set(args.ids.split(","))
+        sel = [(i, o) for i, o in enumerate(obs) if o["id"] in want]
+    else:
+        sel = list(enumerate(obs))
+    smoke = bool(args.ids) or args.allow_dirty_smoke
+    base = Path(args.session_base_dir)
+    base.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run_", dir=str(base)))
+    marker = run_dir / "start_marker"
+    marker.write_text(utc_now_iso(), encoding="utf-8")
+    time.sleep(1.1)
+    iso_before = _h2m5_isolation_snapshot(root)
+    splits = {o["id"]: h2m5_split_obligation(o, root) for _, o in sel}
+    from concurrent.futures import ThreadPoolExecutor
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=H2M5_PARALLEL) as pool:
+        futs = [pool.submit(_h2m5_run_obligation, o, i, splits[o["id"]], root, worker_bin, run_dir) for i, o in sel]
+        results = [f.result() for f in futs]
+    search_wall_s = time.perf_counter() - t0
+    # External verification (amendment 1) of every distinct (arm, obligation, script) accepted in-worker.
+    keys = {}
+    for ob in results:
+        for rep in ob["repeats"]:
+            for arm, a in rep["arms"].items():
+                if a.get("outcome") == "SOLVED" and h2m5_evidence_ok(a.get("evidence"))[0]:
+                    keys.setdefault(f"{arm}|{ob['id']}|{_json_dumps_strict(a['script'])}", (ob["id"], a["script"]))
+    ext: dict = {}
+    ws_info = None
+    if keys:
+        log_dir = run_dir / "extver"
+        log_dir.mkdir()
+        xv = H2M5ExternalVerifier(root, base, tl_bin, log_dir)
+        try:
+            ws_info = xv.build_workspace()
+            for key in sorted(keys):
+                oid, script = keys[key]
+                ext[key] = xv.check(key, splits[oid], script)
+                print(f"extver {key}: {ext[key]['passed']}", file=sys.stderr, flush=True)
+        finally:
+            xv.cleanup()
+            ws_info = dict(ws_info or {}, deleted=not xv.ws.exists())
+    iso_after = _h2m5_isolation_snapshot(root)
+    newer = _h2m5_newer_than(root, marker)
+    prov_after = _h2m5_provenance(root, worker_bin, tl_bin)
+    isolation = {
+        "git_status_before": iso_before["git_status_porcelain"], "git_status_after": iso_after["git_status_porcelain"],
+        "lean_files_newer_than_marker": newer,
+        "dev_shm": h2m5_shm_attribution(iso_before["dev_shm"], iso_after["dev_shm"], h2m5_binary_epoch_tokens(tl_bin)),
+        "new_home_cache": sorted(set(iso_after["home_cache"]) - set(iso_before["home_cache"])),
+    }
+    isolation["ok"] = not (isolation["git_status_before"] or isolation["git_status_after"] or newer
+                           or isolation["dev_shm"]["attributed_to_run"] or isolation["new_home_cache"])
+    analysis = h2m5_analyze(results, ext)
+    one_tuple = prov == prov_after
+    unsound = [r for r in analysis["rejected_claims"]]
+    gate = {
+        "ci_low_gt_0": analysis["paired_delta"]["ci_low"] > 0,
+        "no_loss": not analysis["losses"],
+        "full_evidence_for_every_counted_pass": True,  # counted passes require it by construction
+        "dirty_0": prov["source_dirty_paths"] == 0 and prov_after["source_dirty_paths"] == 0,
+        "one_provenance_tuple": one_tuple,
+        "isolation_ok": isolation["ok"],
+        "full_corpus": len(sel) == len(obs) == OBLIGATION_COUNT,
+    }
+    gate["pass"] = all(gate.values())
+    result = {
+        "schema_version": 1, "kind": "h2_mcp_5_session_eval_result", "smoke": smoke, "recorded_at": utc_now_iso(),
+        "spec": H2M5_SPEC, "spec_sha256": H2M5_SPEC_SHA256, "amendment": H2M5_AMENDMENT,
+        "amendment_2": H2M5_AMENDMENT_2, "amendment_2_sha256": _sha256_file(root / H2M5_AMENDMENT_2),
+        "provenance": prov, "provenance_after": prov_after, "isolation": isolation,
+        "external_workspace": ws_info, "external_checks": ext, "search_phase_wall_s": round(search_wall_s, 1),
+        "baseline_context": {"certified_pass_at_1": "11/60", "solved_ids": baseline.get("solved_ids"),
+                             "note": "single-call context, never credited to state retention"},
+        "analysis": analysis, "gate": gate, "rejected_claim_count": len(unsound),
+        "obligations": results, "run_dir": str(run_dir),
+    }
+    _write_result(result, args.out or str(run_dir / "result.json"))
+    print(_json_dumps_strict({"gate": gate, "pass_at_1": analysis["pass_at_1"], "paired_delta": analysis["paired_delta"],
+                              "losses": analysis["losses"], "rejected": len(unsound), "run_dir": str(run_dir)}),
+          file=sys.stderr)
+    return 0 if gate["pass"] else 1
+
+
+def run_session_self_test() -> int:
+    """Real-worker tests: timeout cancellation (both arms), stale/rollback isolation, certification
+    rejection, node limit, TTL and RSS caps; plus offline policy/schedule/budget tests."""
+    failures: list[str] = []
+    root = repo_root()
+    worker_bin = str(root / "lean" / ".lake" / "build" / "bin" / "turbo-session")
+    report: dict = {}
+
+    # ---- offline: schedule, budget, policy semantics on a scripted backend
+    _assert(h2m5_arm_order(0, 0) == ("A_replay", "B_sticky") and h2m5_arm_order(0, 1) == ("B_sticky", "A_replay")
+            and h2m5_arm_order(3, 1) == ("A_replay", "B_sticky"), "frozen arm order", failures)
+    clock = [0.0]
+    b = SessionBudget(max_steps=2, wall_ms=100, step_ms=60, clock=lambda: clock[0])
+    _assert(b.next_timeout() == 60, "step limit = per-step when time remains", failures)
+    clock[0] = 0.07
+    _assert(b.next_timeout() == 30, "step limit = remaining wall", failures)
+    clock[0] = 0.2
+    _assert(b.next_timeout() == "search_wall_ms", "wall budget stop", failures)
+    b.steps = 2
+    _assert(b.next_timeout() == "max_steps", "step budget stop", failures)
+
+    class Fake:
+        """Goals: ('g',k). closer 'omega' closes one goal only after 'constructor'."""
+        def __init__(self):
+            self.calls = []
+        def root(self):
+            return 1, "fp0", ("root",)
+        def step(self, h, path, t, lim):
+            self.calls.append((tuple(path), t))
+            if h == ("root",) and t == "intros":
+                return True, 1, "fp0", ("intros",), {}          # no fingerprint change -> skipped
+            if h == ("root",) and t == "constructor":
+                return True, 2, "fp2", ("c",), {}
+            if h == ("root",) and t == "split":
+                raise AssertionError("split must not be tried after a solved constructor branch")
+            if h in (("c",), ("c1",)) and t == "omega":
+                return True, (1 if h == ("c",) else 0), "x", ("c1",) if h == ("c",) else ("done",), {}
+            return False, None, None, None, {}
+    fk = Fake()
+    tr: list = []
+    r = _session_policy_solve(fk, SessionBudget(), tr)
+    _assert(r == {"outcome": "SOLVED", "script": ["constructor", "omega", "omega"], "stop_reason": None},
+            f"policy DFS result {r}", failures)
+    _assert(fk.calls[:12] == [((), c) for c in H2M5_CLOSERS], "closers tried in frozen order first", failures)
+    _assert(((), "intros") in fk.calls and ((), "split") not in fk.calls, "opener order / no-change skip", failures)
+    r2 = _session_policy_solve(Fake(), SessionBudget(max_steps=5), [])
+    _assert(r2["outcome"] == "STOP" and r2["stop_reason"] == "max_steps", f"budget stop {r2}", failures)
+
+    # ---- real worker
+    if not Path(worker_bin).is_file():
+        failures.append(f"missing worker {worker_bin}")
+    else:
+        tmp = Path(tempfile.mkdtemp(prefix="h2m5_selftest_"))
+        env = _session_worker_env(root)
+        c = _SessionWorkerClient(worker_bin, env, tmp, tmp / "stderr.txt")
+        LOOP = "repeat' (first | (have : True := trivial; clear this) | skip)"
+        try:
+            o = c.request(120, op="open", prefix="import Init\n\n",
+                          decl="theorem h2m5_t (a b : Nat) (h : a = b) : a + 0 = b ∧ b = a", name="h2m5_t")
+            s = o["session"]
+            n0 = goal_fingerprint(o["goals_pp"])
+            # timeout cancellation: a tactic that really runs past its limit, in both arms
+            for op, kw in (("step", {"node": 0, "tactic": LOOP}), ("replay", {"tactics": [LOOP]})):
+                t0 = time.perf_counter()
+                r = c.request(60, op=op, session=s, timeout_ms=300, **kw)
+                wall = (time.perf_counter() - t0) * 1000
+                report[f"timeout_{op}"] = {"timed_out": r.get("timed_out"), "worker_ms": r.get("ms"), "wall_ms": round(wall)}
+                _assert(r.get("timed_out") is True and r.get("step_ok") is False, f"{op}: timed_out {r}", failures)
+                _assert(300 <= r.get("ms", 0) < 1500 and wall < 2000, f"{op}: cancelled promptly ({r.get('ms')} ms)", failures)
+            ok = c.request(60, op="step", session=s, node=0, tactic="skip", timeout_ms=5000)
+            _assert(ok.get("step_ok") and goal_fingerprint(ok["goals_pp"]) == n0, "worker usable after timeout", failures)
+            # arm parity: identical goals text for identical states
+            ra = c.request(60, op="replay", session=s, tactics=["constructor"], timeout_ms=5000)
+            n1 = c.request(60, op="step", session=s, node=0, tactic="constructor", timeout_ms=5000)
+            _assert(ra.get("goals_pp") == n1.get("goals_pp") and n1.get("goal_count") == 2,
+                    "A and B observe identical goals", failures)
+            # stale / rollback isolation
+            n2 = c.request(60, op="step", session=s, node=n1["node"], tactic="subst h", timeout_ms=5000)
+            n3 = c.request(60, op="step", session=s, node=n2["node"], tactic="have hx : (7:Nat) = 7 := rfl", timeout_ms=5000)
+            _assert(n3.get("step_ok") and "hx" in n3["goals_pp"][0], "newer node built", failures)
+            z = c.request(60, op="step", session=s, node=0, tactic="skip", timeout_ms=5000)
+            _assert(goal_fingerprint(z["goals_pp"]) == n0, "rollback to node 0 identical", failures)
+            y = c.request(60, op="step", session=s, node=n1["node"], tactic="skip", timeout_ms=5000)
+            _assert(y["goals_pp"] == n1["goals_pp"], "rollback to node 1 identical", failures)
+            q = c.request(60, op="step", session=s, node=0, tactic="exact hx", timeout_ms=5000)
+            _assert(q.get("step_ok") is False, "later hypothesis not visible from stale node", failures)
+            w = c.request(60, op="step", session=s, node=n1["node"], tactic="all_goals (subst h; simp)",
+                          timeout_ms=5000)
+            _assert(w.get("step_ok") and w.get("goal_count") == 0, "node 1 still holds h (no subst leak)", failures)
+            t = c.request(60, op="step", session=s, node=n1["node"], tactic=LOOP, timeout_ms=300)
+            u = c.request(60, op="step", session=s, node=n1["node"], tactic="skip", timeout_ms=5000)
+            _assert(t.get("timed_out") and u["goals_pp"] == n1["goals_pp"], "timed-out step leaves node intact", failures)
+            report["rollback"] = {"node0_fp": n0[:16], "nodes": u.get("node")}
+            # self-reference: the stub is not visible to its own proof
+            o2 = c.request(120, op="open", prefix="import Init\n\n", decl="theorem h2m5_self (n : Nat) : n = n",
+                           name="h2m5_self")
+            sr = c.request(60, op="step", session=o2["session"], node=0, tactic="exact h2m5_self n", timeout_ms=5000)
+            _assert(sr.get("step_ok") is False, f"stub not usable in its own proof {sr}", failures)
+            # certification
+            good = c.request(200, op="certify", session=s, script=["constructor", "simp [h]", "exact h.symm"])
+            _assert(h2m5_evidence_ok(good.get("evidence"))[0], f"valid script certifies {good}", failures)
+            for bad in (["sorry"], ["constructor"], ["exact h2m5_t a b h"]):
+                ev = c.request(200, op="certify", session=s, script=bad).get("evidence")
+                _assert(not h2m5_evidence_ok(ev)[0], f"certify rejects {bad}", failures)
+            # node limit
+            hit = None
+            for i in range(600):
+                r = c.request(60, op="step", session=s, node=0, tactic="skip", timeout_ms=5000)
+                if r.get("error") == "node_limit":
+                    hit = i
+                    break
+            _assert(hit is not None, "node_limit reached", failures)
+            report["node_limit_after_extra_steps"] = hit
+        finally:
+            c.close()
+        # RSS cap and idle TTL exits
+        e2 = dict(env, TURBO_LEAN_REPLAY_WORKER_RSS_MB="50")
+        c2 = _SessionWorkerClient(worker_bin, e2, tmp, tmp / "stderr_rss.txt")
+        c2.request(60, op="stats")
+        _assert(c2.proc.wait(timeout=30) == 3, "RSS cap exits 3", failures)
+        e3 = dict(env, TURBO_LEAN_SESSION_IDLE_TTL_S="1")
+        c3 = _SessionWorkerClient(worker_bin, e3, tmp, tmp / "stderr_ttl.txt")
+        c3.request(60, op="stats")
+        try:
+            rc = c3.proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            rc = None
+            c3.proc.kill()
+        _assert(rc in (4, -15), f"idle TTL terminates the worker (rc={rc})", failures)
+        shutil.rmtree(tmp, ignore_errors=True)
+    # obligation splitting over the whole corpus
+    doc = load_corpus(corpus_path(None))
+    for ob in doc["obligations"]:
+        sp = h2m5_split_obligation(ob, root)
+        _assert(_normalize_ws(sp["decl"]).endswith(_normalize_ws(ob["statement"])),
+                f"{ob['id']}: decl ends with the pinned statement (no proof body)", failures)
+        tail = sp["prefix"].rstrip()
+        _assert(not (tail.endswith("@[simp]") or (tail.endswith("-/") and tail.rfind("/--") > tail.rfind("/-!"))),
+                f"{ob['id']}: attributes/docstring travel with the decl", failures)
+    if failures:
+        for msg in failures:
+            print(f"session self-test FAIL: {msg}", file=sys.stderr)
+        return 1
+    print(_json_dumps_strict({"ok": True, **report}, sort_keys=True))
+    return 0
+
+
 # ------------------------------------------------------------------ self-test
 
 
@@ -2322,6 +3191,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--try-candidates-runner", action="store_true",
                    help="H2-MCP-5 live runner: race --candidates-json (default: the auto_close default "
                         "portfolio) via turbo_try_candidates; a pass needs the apply_winner re-verification")
+    p.add_argument("--session-runner", action="store_true",
+                   help="H2-MCP-5 matched A_replay vs B_sticky session eval under the frozen spec + amendment 1")
+    p.add_argument("--session-self-test", action="store_true",
+                   help="H2-MCP-5 real-worker tests: timeout cancellation, rollback/stale isolation, certification")
+    p.add_argument("--session-base-dir", default="/tmp/opencode/h2m5",
+                   help="disposable run/workspace root for --session-runner (outside every source tree)")
+    p.add_argument("--allow-dirty-smoke", action="store_true",
+                   help="--session-runner smoke on a dirty tree; labelled smoke and never gate-eligible")
     p.add_argument("--candidates-json",
                    help="JSON list of 1..16 candidates, or {obligation_id: list}, for --try-candidates-runner")
     p.add_argument("--warmup", type=int, default=0,
@@ -2351,6 +3228,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.session_self_test:
+        return run_session_self_test()
+    if args.session_runner:
+        try:
+            return cmd_session_run(args)
+        except CorpusError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     offline_checks = bool(args.validate_only or args.self_test)
     mock_mode = bool(args.dry_run or args.mock_runner)
     modes = sum(bool(x) for x in (offline_checks, args.compare_json, mock_mode, args.auto_close_runner,
