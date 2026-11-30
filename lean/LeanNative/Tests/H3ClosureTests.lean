@@ -15,8 +15,9 @@ LNIR execution (`evalCodeRt ∘ lowerClosureCode`) across:
 * exclusive (`rc = 1`) vs shared (`rc > 1`) closure release and nested closure RC preservation;
 * under-application (`1+1+1`, `2+1`, `1+2`, PAP-of-PAP), exact-application, and 2- and 3-stage
   over-application (`mkAdder`, `mkCurried3`);
-* direct `lean_apply_16` (`sum16`), staged `16+2` `sum18`, and fail-closed `Unsupported`
-  rejection of `n > 16` (`lean_apply_m`) with C ABI operand-count conformance;
+* direct `lean_apply_16` (`sum16`), staged `16+2` `sum18`, direct `n > 16` `lean_apply_m`
+  (`sum18`), range-guarded `lean_apply_n`/`lean_apply_m` rejection, and fail-closed
+  `n > leanClosureMaxArity` lowering rejection;
 * heap-capturing & heap-consuming closures (`demoSrcFnTable`/`demoRtFnTable`, `mkCaptureApp`,
   `applyCaptured`, `nestedCaptureReuseCode`, `witnessCaptureAndApplyCode`);
 * known-closure direct call (`directCall`), `ite` closure branching, and `let x := pap f [x]`
@@ -146,13 +147,16 @@ theorem closure_all_applyK_owned :
     | .error _ => false
   | .error _ => false
 
--- lean_apply_m and lean_apply_n are fail-closed Unsupported per docs/H3_RUNTIME_OBJECTS.md §3.5
+-- H3.3-C2: lean_apply_n is admitted for 1 ≤ n ≤ 16 and refused outside that range;
+-- lean_apply_m is admitted only for n > 16.
 #guard
   match allocClosureWithFixed HeapState.empty 8 16 [] with
   | .ok (id, st1) =>
-    isErrEq (rtApplyM 8 coreRtFnTable (.objPtr id :: List.replicate 16 (.u64 1)) st1)
+    isErrEq (rtApplyM 8 coreRtFnTable [.objPtr id, .u64 16, .tuple (List.replicate 16 (.u64 1))] st1)
       (.unsupportedCall "lean_apply_m") &&
-    isErrEq (rtApplyN 8 coreRtFnTable [.objPtr id, .u64 1] st1)
+    isErrEq (rtApplyN 8 coreRtFnTable [.objPtr id, .u64 0, .tuple []] st1)
+      (.unsupportedCall "lean_apply_n") &&
+    isErrEq (rtApplyN 8 coreRtFnTable [.objPtr id, .u64 17, .tuple (List.replicate 17 (.u64 1))] st1)
       (.unsupportedCall "lean_apply_n")
   | .error _ => false
 
@@ -289,7 +293,8 @@ def iteClosureCode (flag : Bool) : ClosureCode :=
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 16 (iteClosureCode true) 14
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 16 (iteClosureCode false) 6
 
--- Arity 16 (`lean_apply_16`), staged `16+2` application for arity 18, and fail-closed `n > 16`
+-- Arity 16 (`lean_apply_16`), staged `16+2` and direct `lean_apply_m` application for arity 18,
+-- and fail-closed `n > leanClosureMaxArity` lowering rejection
 def mkSumArgsCode (funId arity n : Nat) : ClosureCode :=
   let rec bindLits : Nat → ClosureCode → ClosureCode
     | 0, k => k
@@ -311,11 +316,13 @@ def sum18StagedCode : ClosureCode :=
         (.letBind 20 (.app 19 [16, 17])
           (.ret 20))))
 
--- sum(1..16) = 136 via lean_apply_16; sum(1..18) = 171 via staged lean_apply_16 + lean_apply_2;
--- single-call n = 18 > 16 is rejected fail-closed as Unsupported (`lean_apply_m`)
+-- sum(1..16) = 136 via lean_apply_16; sum(1..18) = 171 via staged lean_apply_16 + lean_apply_2
+-- and, since H3.3-C2, also via one lean_apply_m of 18 arguments.
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 32 (mkSumArgsCode 8 16 16) 136
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 32 sum18StagedCode 171
-#guard isErrEq (lowerClosureCode 32 (mkSumArgsCode 9 18 18)) (.unsupportedCall "lean_apply_m")
+#guard diffClosureU64 coreSrcFnTable coreRtFnTable 40 (mkSumArgsCode 9 18 18) 171
+#guard isErrEq (lowerClosureCode 8 (.letBind 0 (.app 0 (List.range (leanClosureMaxArity + 1))) (.ret 0)))
+  (.unsupportedCall "lean_apply_n")
 
 /-! ## 4. Kernel-checked end-to-end theorems via `lowerClosureCode_sound` -/
 
@@ -355,9 +362,9 @@ theorem overApp3_curried_sound_witness :
     subst hv
     simp [runLoweredU64, hlc, he]
 
-theorem apply16_sound_and_applyM_unsupported_witness :
+theorem apply16_sound_and_applyM_witness :
     runLoweredU64 coreSrcFnTable coreRtFnTable 32 (mkSumArgsCode 8 16 16) = .ok 136 ∧
-    lowerClosureCode 32 (mkSumArgsCode 9 18 18) = .error (.unsupportedCall "lean_apply_m") ∧
+    runLoweredU64 coreSrcFnTable coreRtFnTable 40 (mkSumArgsCode 9 18 18) = .ok 171 ∧
     runLoweredU64 coreSrcFnTable coreRtFnTable 32 sum18StagedCode = .ok 171 := by
   refine ⟨?_, ?_, ?_⟩
   · have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty (mkSumArgsCode 8 16 16) =
@@ -376,7 +383,22 @@ theorem apply16_sound_and_applyM_unsupported_witness :
       have hv : v = .u64 136 := hr
       subst hv
       simp [runLoweredU64, hlc, he]
-  · rfl
+  · have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty (mkSumArgsCode 9 18 18) =
+        .ok (.u64 171) := rfl
+    have hvars : (mkSumArgsCode 9 18 18).varsLt 40 := by
+      simp [mkSumArgsCode, mkSumArgsCode.bindLits, ClosureCode.varsLt, ClosureExpr.varsLt,
+            varsAllLt, List.range, List.range.loop]
+    cases hlc : lowerClosureCode 40 (mkSumArgsCode 9 18 18) with
+    | error _ => cases hlc
+    | ok lc =>
+      obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
+        lowerClosureCode_sound (fuel := 8) (bound := 40) coreFnTableRefines
+          ClosureSrcEnv.empty VarEnv.empty HeapState.empty (mkSumArgsCode 9 18 18) lc (.u64 171)
+          hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+          (envRefinesClosureSrc_empty 40 HeapState.empty) heval
+      have hv : v = .u64 171 := hr
+      subst hv
+      simp [runLoweredU64, hlc, he]
   · have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty sum18StagedCode =
         .ok (.u64 171) := rfl
     have hvars : sum18StagedCode.varsLt 32 := by

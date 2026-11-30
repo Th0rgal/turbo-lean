@@ -26,7 +26,8 @@ Mechanized soundness proofs for Lean 4's closure & partial application runtime (
    heap-consuming closures), positive non-vacuity witnesses (`closureLowering_posWitness`,
    `demoClosureLowering_posWitness`, `demoNestedShared_posWitness`), and 5 kernel-refuted mutants
    (`mutantArityOffByOne_killed`, `mutantWrongArgOrder_killed`, `mutantDropOverAppArgs_killed`,
-   `mutantNoIncFixedOnShared_killed`, `mutantLowerSkipIncRef_killed`).
+   `mutantNoIncFixedOnShared_killed`, `mutantLowerSkipIncRef_killed`) plus the H3.3-C2
+   under-application order mutant (`mutantUnderArgsBeforeFixed_killed`).
 
 Zero `inductive`, `structure`, or spec `def` declarations live in this file so
 `audit-spec --policy strict-proofs` passes with `0 forbidden_scope_decls`.
@@ -175,6 +176,14 @@ theorem applyOfArity?_fixedApplyArity? {k : Nat} (h1 : 1 ≤ k) (h16 : k ≤ 16)
   | 0 => omega
   | _ + 17 => omega
 
+/-- `applyOfArity?` is `none` exactly outside `1..16`. -/
+theorem applyOfArity?_eq_none_of_not_le16 {k : Nat} (h : ¬ (1 ≤ k ∧ k ≤ 16)) :
+    ClosureRtSym.applyOfArity? k = none := by
+  match k with
+  | 0 => rfl
+  | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 => omega
+  | _ + 17 => rfl
+
 /-- Inverse direction of `applyOfArity?`: `some r` implies `1 ≤ k ≤ 16` and `r.sig.args.length = k + 1`. -/
 theorem applyOfArity?_eq_some_spec {k : Nat} {r : ClosureRtSym}
     (h : ClosureRtSym.applyOfArity? k = some r) :
@@ -188,15 +197,32 @@ theorem applyOfArity?_eq_some_spec {k : Nat} {r : ClosureRtSym}
   | 0 => cases h
   | _ + 17 => cases h
 
-/-- `lean_apply_n` is fail-closed (`Unsupported`) in H3.3 Step 1 per `docs/H3_RUNTIME_OBJECTS.md` §3.5. -/
-theorem rtApplyN_failClosed (fuel : Nat) (fns : ClosureFnTable) (args : List Val) (st : HeapState) :
-    rtApplyN fuel fns args st = .error (.unsupportedCall ClosureRtSym.applyN.sym) :=
-  rfl
+/-- H3.3-C2: `lean_apply_n` with a zero count stays `Unsupported`. -/
+theorem rtApplyN_zero_failClosed (fuel : Nat) (fns : ClosureFnTable)
+    (cl arr : Val) (st : HeapState) :
+    rtApplyN fuel fns [cl, .u64 0, arr] st =
+      .error (.unsupportedCall ClosureRtSym.applyN.sym) := by
+  simp [rtApplyN, leanClosureMaxArgs, ClosureRtSym.sym, ClosureRtSym.stem]
 
-/-- `lean_apply_m` is fail-closed (`Unsupported`) in H3.3 Step 1 per `docs/H3_RUNTIME_OBJECTS.md` §3.5. -/
-theorem rtApplyM_failClosed (fuel : Nat) (fns : ClosureFnTable) (args : List Val) (st : HeapState) :
-    rtApplyM fuel fns args st = .error (.unsupportedCall ClosureRtSym.applyM.sym) :=
-  rfl
+/-- H3.3-C2: `lean_apply_m` at the `lean_apply_16` boundary stays `Unsupported`. -/
+theorem rtApplyM_sixteen_failClosed (fuel : Nat) (fns : ClosureFnTable)
+    (cl arr : Val) (st : HeapState) :
+    rtApplyM fuel fns [cl, .u64 16, arr] st =
+      .error (.unsupportedCall ClosureRtSym.applyM.sym) := by
+  simp [rtApplyM, leanClosureMaxArgs, ClosureRtSym.sym, ClosureRtSym.stem]
+
+/-- In range, `lean_apply_m` is exactly `applyClosure` on the unpacked argument array.
+    `nW` is the runtime `unsigned`, so the comparison is on `nW.toNat`. -/
+theorem rtApplyM_eq_applyClosure (fuel : Nat) (fns : ClosureFnTable)
+    (cl : Val) (nW : UInt64) (callArgs : List Val) (st : HeapState)
+    (hlo : leanClosureMaxArgs < nW.toNat) (hhi : nW.toNat ≤ leanClosureMaxArity)
+    (hn : callArgs.length = nW.toNat) (hwf : callArgs.all Val.wfField = true) :
+    rtApplyM fuel fns [cl, .u64 nW, .tuple callArgs] st =
+      applyClosure fuel fns st cl callArgs := by
+  have hnot : ¬ (nW.toNat ≤ leanClosureMaxArgs ∨ nW.toNat > leanClosureMaxArity) := by
+    unfold leanClosureMaxArgs leanClosureMaxArity at *; omega
+  unfold rtApplyM unpackApplyArgs?
+  simp [hnot, hwf, hn]
 
 /-- Runtime operand-count ABI conformance: every `ClosureRtSym` semantics only succeeds when
     the runtime argument list length equals its declared `lean.h` `AbiSig.args.length`. -/
@@ -225,8 +251,66 @@ theorem closureRtSym_sem_ok_args_length {fuel : Nat} {fns : ClosureFnTable}
     · simp [ClosureRtSym.sem, rtClosureGet] at hok
     · rfl
     · simp [ClosureRtSym.sem, rtClosureGet] at hok
-  | applyN => cases hok
-  | applyM => cases hok
+  | applyN =>
+    unfold ClosureRtSym.sem rtApplyN at hok
+    cases args with
+    | nil => cases hok
+    | cons a1 rest =>
+      cases rest with
+      | nil => cases hok
+      | cons a2 rest2 =>
+        cases a2 with
+        | u64 nW =>
+          cases rest2 with
+          | nil => cases hok
+          | cons a3 rest3 =>
+            cases rest3 with
+            | nil =>
+              by_cases hr : nW.toNat = 0 ∨ nW.toNat > leanClosureMaxArgs
+              · simp [hr] at hok
+              · simp only [hr] at hok
+                cases hu : unpackApplyArgs? a3 <;> rw [hu] at hok
+                · cases hok
+                · next callArgs =>
+                  by_cases hl : callArgs.length = nW.toNat
+                  · rfl
+                  · simp [hl] at hok
+            | cons _ _ => cases hok
+        | _ =>
+          cases rest2 with
+          | nil => cases hok
+          | cons _ rest3 =>
+            cases rest3 <;> cases hok
+  | applyM =>
+    unfold ClosureRtSym.sem rtApplyM at hok
+    cases args with
+    | nil => cases hok
+    | cons a1 rest =>
+      cases rest with
+      | nil => cases hok
+      | cons a2 rest2 =>
+        cases a2 with
+        | u64 nW =>
+          cases rest2 with
+          | nil => cases hok
+          | cons a3 rest3 =>
+            cases rest3 with
+            | nil =>
+              by_cases hr : nW.toNat ≤ leanClosureMaxArgs ∨ nW.toNat > leanClosureMaxArity
+              · simp [hr] at hok
+              · simp only [hr] at hok
+                cases hu : unpackApplyArgs? a3 <;> rw [hu] at hok
+                · cases hok
+                · next callArgs =>
+                  by_cases hl : callArgs.length = nW.toNat
+                  · rfl
+                  · simp [hl] at hok
+            | cons _ _ => cases hok
+        | _ =>
+          cases rest2 with
+          | nil => cases hok
+          | cons _ rest3 =>
+            cases rest3 <;> cases hok
   | apply1 | apply2 | apply3 | apply4 | apply5 | apply6 | apply7 | apply8
   | apply9 | apply10 | apply11 | apply12 | apply13 | apply14 | apply15 | apply16 =>
     simp only [ClosureRtSym.sem, rtApplyK] at hok
@@ -240,32 +324,79 @@ theorem closureRtSym_sem_ok_args_length {fuel : Nat} {fns : ClosureFnTable}
         simp [ClosureRtSym.sig, hlen]
       · cases hok
 
-/-- Fail-closed lowering for `n > 16` call-site arguments (`docs/H3_RUNTIME_OBJECTS.md` §3.5):
-    `lowerClosureLet` refuses `argVars.length > 16` with `.unsupportedCall "lean_apply_m"`. -/
-theorem lowerClosureLet_app_gt16_unsupported (bound dst fnVar : VarId)
-    (argVars : List VarId) (k : LNIRCode) (hgt : argVars.length > leanClosureMaxArgs) :
+/-- H3.3-C2: `16 < n ≤ leanClosureMaxArity` lowers to the 3-operand `lean_apply_m` ABI,
+    packing the argument array with `.mkTuple`. -/
+theorem lowerClosureLet_app_applyM (bound dst fnVar : VarId)
+    (argVars : List VarId) (k : LNIRCode)
+    (hlo : leanClosureMaxArgs < argVars.length) (hhi : argVars.length ≤ leanClosureMaxArity) :
     lowerClosureLet bound dst (.app fnVar argVars) k =
-      .error (.unsupportedCall ClosureRtSym.applyM.sym) := by
-  have hnone : ClosureRtSym.applyOfArity? argVars.length = none := by
-    cases hn : argVars.length with
-    | zero => unfold leanClosureMaxArgs at hgt; omega
-    | succ m =>
-      match m with
-      | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 =>
-        unfold leanClosureMaxArgs at hgt; omega
-      | _ + 16 => rfl
-  simp [lowerClosureLet, applySymForArgCount?, hnone, hgt]
+      .ok (incRefVars (fnVar :: argVars)
+        (.letBind bound .i64 (.scalar (.constU64 argVars.length.toUInt64))
+          (packApplyArray (bound + 1) argVars
+            (.letBind dst .objPtr
+              (.call ClosureRtSym.applyM.sym [fnVar, bound, bound + 1] .objPtr true) k)))) := by
+  have hnot : ¬ (1 ≤ argVars.length ∧ argVars.length ≤ 16) := by
+    unfold leanClosureMaxArgs at hlo; omega
+  have hnone := applyOfArity?_eq_none_of_not_le16 hnot
+  cases hempty : argVars with
+  | nil => simp [hempty] at hlo
+  | cons hd tl =>
+    have hin : ¬ leanClosureMaxArity < tl.length + 1 := by
+      rw [hempty, List.length_cons] at hhi
+      omega
+    have hfun : lowerClosureLet bound dst (.app fnVar (hd :: tl)) k =
+        (match applySymForArgCount? (hd :: tl).length with
+         | some r =>
+           .ok (incRefVars (fnVar :: hd :: tl)
+             (.letBind dst .objPtr (.call r.sym (fnVar :: hd :: tl) .objPtr true) k))
+         | none =>
+           if h : (hd :: tl).length = 0 ∨ (hd :: tl).length > leanClosureMaxArity then
+             .error (.unsupportedCall ClosureRtSym.applyN.sym)
+           else
+             .ok (incRefVars (fnVar :: hd :: tl)
+               (.letBind bound .i64 (.scalar (.constU64 (hd :: tl).length.toUInt64))
+                 (packApplyArray (bound + 1) (hd :: tl)
+                   (.letBind dst .objPtr
+                     (.call ClosureRtSym.applyM.sym [fnVar, bound, bound + 1] .objPtr true) k))))) := rfl
+    simp [hempty, List.length_cons] at hnone
+    rw [hfun]
+    simp [applySymForArgCount?, hnone, hin, packApplyArray, List.length_cons]
 
-/-- Fail-closed lowering for `n > 16` at the `ClosureCode` level. -/
-theorem lowerClosureCode_app_gt16_unsupported (bound dst fnVar : VarId)
-    (argVars : List VarId) (k : ClosureCode) {lk : LNIRCode}
-    (hk : lowerClosureCode bound k = .ok lk)
-    (hgt : argVars.length > leanClosureMaxArgs) :
-    lowerClosureCode bound (.letBind dst (.app fnVar argVars) k) =
-      .error (.unsupportedCall ClosureRtSym.applyM.sym) := by
-  simp [lowerClosureCode, hk, lowerClosureLet_app_gt16_unsupported bound dst fnVar argVars lk hgt]
+/-- Fail-closed lowering above `leanClosureMaxArity` (`docs/H3_RUNTIME_OBJECTS.md` §3.5). -/
+theorem lowerClosureLet_app_aboveMaxArity_unsupported (bound dst fnVar : VarId)
+    (argVars : List VarId) (k : LNIRCode) (hgt : argVars.length > leanClosureMaxArity) :
+    lowerClosureLet bound dst (.app fnVar argVars) k =
+      .error (.unsupportedCall ClosureRtSym.applyN.sym) := by
+  have hnot : ¬ (1 ≤ argVars.length ∧ argVars.length ≤ 16) := by
+    unfold leanClosureMaxArity at hgt
+    have : (16 : Nat) < 65535 := by decide
+    omega
+  have hnone := applyOfArity?_eq_none_of_not_le16 hnot
+  cases hempty : argVars with
+  | nil => unfold leanClosureMaxArity at hgt; simp [hempty] at hgt
+  | cons hd tl =>
+    have hout : leanClosureMaxArity < tl.length + 1 := by
+      rw [hempty, List.length_cons] at hgt
+      omega
+    have hfun : lowerClosureLet bound dst (.app fnVar (hd :: tl)) k =
+        (match applySymForArgCount? (hd :: tl).length with
+         | some r =>
+           .ok (incRefVars (fnVar :: hd :: tl)
+             (.letBind dst .objPtr (.call r.sym (fnVar :: hd :: tl) .objPtr true) k))
+         | none =>
+           if h : (hd :: tl).length = 0 ∨ (hd :: tl).length > leanClosureMaxArity then
+             .error (.unsupportedCall ClosureRtSym.applyN.sym)
+            else
+              .ok (incRefVars (fnVar :: hd :: tl)
+                (.letBind bound .i64 (.scalar (.constU64 (hd :: tl).length.toUInt64))
+                  (packApplyArray (bound + 1) (hd :: tl)
+                    (.letBind dst .objPtr
+                      (.call ClosureRtSym.applyM.sym [fnVar, bound, bound + 1] .objPtr true) k))))) := rfl
+    simp [hempty, List.length_cons] at hnone
+    rw [hfun]
+    simp [applySymForArgCount?, hnone, hout, List.length_cons]
 
-/-- Fail-closed lowering for `n = 0` call-site arguments (`lean_apply_n`). -/
+/-- Fail-closed lowering for `n = 0` call-site arguments. -/
 theorem lowerClosureLet_app_zero_unsupported (bound dst fnVar : VarId) (k : LNIRCode) :
     lowerClosureLet bound dst (.app fnVar []) k =
       .error (.unsupportedCall ClosureRtSym.applyN.sym) := by
@@ -325,7 +456,11 @@ theorem lowerClosureCode_externCallsAbiConformant {bound : VarId} {c : ClosureCo
         | none =>
           rw [hr] at hlow
           dsimp only at hlow
-          split at hlow <;> cases hlow
+          split at hlow
+          · cases hlow
+          · cases hlow
+            exact externCallsAbiConformant_incRefVars (fnVar :: argVars)
+              ⟨⟨.applyM, rfl, by simp [ClosureRtSym.sig]⟩, hlk⟩
         | some r =>
           rw [hr] at hlow; cases hlow
           have hspec := applyOfArity?_eq_some_spec hr
@@ -336,7 +471,7 @@ theorem lowerClosureCode_externCallsAbiConformant {bound : VarId} {c : ClosureCo
         exact externCallsAbiConformant_incRefVars argVars hlk
 
 /-- Exact domain characterization of `lowerClosureCode`: lowering succeeds if and only if
-    every `.app` in `c` has `1 ≤ argVars.length ≤ 16`. -/
+    every `.app` in `c` has `1 ≤ argVars.length ≤ leanClosureMaxArity` (H3.3-C2). -/
 theorem lowerClosureCode_isOk_iff_applyAritiesSupported (bound : VarId) (c : ClosureCode) :
     (∃ lc, lowerClosureCode bound c = .ok lc) ↔ c.applyAritiesSupported := by
   induction c with
@@ -373,19 +508,60 @@ theorem lowerClosureCode_isOk_iff_applyAritiesSupported (bound : VarId) (c : Clo
           | none =>
             rw [hr] at hlow
             dsimp only at hlow
-            split at hlow <;> cases hlow
+            split at hlow
+            · cases hlow
+            · next hnot =>
+              cases hlow
+              have hnz : argVars.length ≠ 0 := by
+                intro hz; exact hnot (Or.inl hz)
+              refine ⟨Nat.pos_of_ne_zero hnz, ?_⟩
+              suffices ¬ argVars.length > leanClosureMaxArity by omega
+              intro hgt
+              exact hnot (Or.inr hgt)
           | some r =>
             have hspec := applyOfArity?_eq_some_spec hr
-            exact ⟨hspec.1, hspec.2.1⟩
+            exact ⟨hspec.1, Nat.le_trans hspec.2.1 (by unfold leanClosureMaxArgs leanClosureMaxArity; omega)⟩
     · rintro ⟨hrhs, hk⟩
       obtain ⟨lk, hlk⟩ := ih.mpr hk
       cases rhs with
       | u64Lit _ | boolLit _ | var _ | pap _ _ _ | directCall _ _ =>
         exact ⟨_, by simp only [lowerClosureCode, hlk, lowerClosureLet]; rfl⟩
       | app fnVar argVars =>
-        obtain ⟨h1, h16⟩ := hrhs
-        obtain ⟨r, hr, _⟩ := applyOfArity?_fixedApplyArity? h1 h16
-        exact ⟨_, by simp only [lowerClosureCode, hlk, lowerClosureLet, applySymForArgCount?, hr]; rfl⟩
+        obtain ⟨h1, hhi⟩ := hrhs
+        by_cases h16 : argVars.length ≤ leanClosureMaxArgs
+        · obtain ⟨r, hr, _⟩ := applyOfArity?_fixedApplyArity? h1 h16
+          exact ⟨_, by simp only [lowerClosureCode, hlk, lowerClosureLet, applySymForArgCount?, hr]; rfl⟩
+        · have hnot : ¬ (1 ≤ argVars.length ∧ argVars.length ≤ 16) := by
+            unfold leanClosureMaxArgs at h16; omega
+          have hnone := applyOfArity?_eq_none_of_not_le16 hnot
+          cases hempty : argVars with
+          | nil => simp [hempty] at h1
+          | cons hd tl =>
+            have hin : ¬ leanClosureMaxArity < tl.length + 1 := by
+              rw [hempty, List.length_cons] at hhi
+              omega
+            refine ⟨incRefVars (fnVar :: hd :: tl)
+                (.letBind bound .i64 (.scalar (.constU64 (hd :: tl).length.toUInt64))
+                  (packApplyArray (bound + 1) (hd :: tl)
+                    (.letBind dst .objPtr
+                      (.call ClosureRtSym.applyM.sym [fnVar, bound, bound + 1] .objPtr true) lk))), ?_⟩
+            · simp only [lowerClosureCode, hlk]
+              rw [show lowerClosureLet bound dst (.app fnVar (hd :: tl)) lk =
+                  (match applySymForArgCount? (hd :: tl).length with
+                   | some r =>
+                     .ok (incRefVars (fnVar :: hd :: tl)
+                       (.letBind dst .objPtr (.call r.sym (fnVar :: hd :: tl) .objPtr true) lk))
+                   | none =>
+                     if h : (hd :: tl).length = 0 ∨ (hd :: tl).length > leanClosureMaxArity then
+                       .error (.unsupportedCall ClosureRtSym.applyN.sym)
+                     else .ok (incRefVars (fnVar :: hd :: tl)
+                       (.letBind bound .i64 (.scalar (.constU64 (hd :: tl).length.toUInt64))
+                         (packApplyArray (bound + 1) (hd :: tl)
+                           (.letBind dst .objPtr
+                             (.call ClosureRtSym.applyM.sym [fnVar, bound, bound + 1] .objPtr true) lk))))) from rfl]
+              simp [hempty, List.length_cons] at hnone
+              rw [show applySymForArgCount? (hd :: tl).length = none from hnone]
+              simp [hin, packApplyArray]
 
 /-! ## 2. Heap framing (`HeapExtends`, `HeapLiveExtends`, `HeapPreservesOther`) & RC lemmas -/
 
@@ -3281,9 +3457,19 @@ theorem lowerClosureCode_sound {fuel : Nat} {bound : VarId}
                     have hb2 : env3 (bound + 2) = some (.u64 fixedVars.length.toUInt64) := by
                       simp [env3]
                     simp only [evalExprRt, evalVarList, hb0, hb1, hb2, closureRuntimeTableFull_sym,
-                               ClosureRtSym.entry, ClosureRtSym.sem, rtAllocClosure,
+                               ClosureRtSym.entry, ClosureRtSym.sem, rtAllocClosure, allocClosureRaw,
                                hfunNat, harNat, hnfNat]
-                    rw [← hlenF, hraw]
+                    have harity0 : (arity == 0) = false := beq_eq_false_iff_ne.mpr (Nat.ne_of_gt hpos)
+                    have harityMax : decide (arity > leanClosureMaxArity) = false := by
+                      simp [hmax]
+                    have hguard : (arity == 0 || decide (arity > leanClosureMaxArity)) = false := by
+                      simp [harity0, harityMax]
+                    have hfixed : ¬ arity ≤ fixedVars.length := by omega
+                    have hfunGuard : ¬ 2 ^ 64 ≤ funId := by omega
+                    simp [hguard, hfixed, hfunGuard]
+                    unfold allocClosureRaw at hraw
+                    simp [hguard, hfixed, hfunGuard, hlenF] at hraw
+                    exact hraw
                   have hagree4 : ∀ x, x < bound → env4 x = env x := by
                     intro x hx
                     have hne5 : (x == bound + 5) = false :=
@@ -3360,7 +3546,172 @@ theorem lowerClosureCode_sound {fuel : Nat} {bound : VarId}
           cases hrSym : ClosureRtSym.applyOfArity? argVars.length with
           | none =>
             rw [hrSym] at hlow; dsimp only at hlow
-            split at hlow <;> cases hlow
+            split at hlow
+            · cases hlow
+            · next hnot =>
+              cases hlow
+              have hnz : argVars.length ≠ 0 := by
+                intro hz; exact hnot (Or.inl hz)
+              have hna : ¬ argVars.length > leanClosureMaxArity := by
+                intro hgt; exact hnot (Or.inr (by omega))
+              simp only [evalClosureExpr, packApplyArray] at hrhs ⊢
+              cases hfn : senv fnVar with
+              | none => rw [hfn] at hrhs; cases hrhs
+              | some sfnVal =>
+                rw [hfn] at hrhs
+                cases hargs : evalClosureSrcVarList senv argVars with
+                | error err => rw [hargs] at hrhs; cases hrhs
+                | ok sargs =>
+                  rw [hargs] at hrhs
+                  obtain ⟨rfnVal, hrfnEv, hrfn⟩ := href fnVar sfnVal hfnLt hfn
+                  obtain ⟨rargs, hrargsEv, hrargs⟩ := evalVarList_of_refines href hargsLt hargs
+                  have hvarsAll : varsAllLt bound (fnVar :: argVars) := ⟨hfnLt, hargsLt⟩
+                  have hsrcAll : evalClosureSrcVarList senv (fnVar :: argVars) =
+                      .ok (sfnVal :: sargs) := by simp [evalClosureSrcVarList, hfn, hargs]
+                  have hrtAll : evalVarList env (fnVar :: argVars) =
+                      .ok (rfnVal :: rargs) := by simp [evalVarList, hrfnEv, hrargsEv]
+                  obtain ⟨stInc, hincAll, _, _, _, hextInc, hbInc, haInc, hcInc, hownInc⟩ :=
+                    evalCodeRt_incRefVars hvarsAll hb ha hc href hsrcAll hrtAll
+                  obtain ⟨vres, stApp, happR, hrv, _, hextApp, _, hbApp, haApp, hcApp⟩ :=
+                    applyClosure_sound hft hb hc hbInc haInc hcInc hextInc hownInc
+                      (valRefinesClosureSrc_mono hextInc hrfn)
+                      (valListRefinesClosureSrc_mono hextInc hrargs) hrhs
+                  have hlenR : rargs.length = argVars.length := evalVarList_length hrargsEv
+                  have hwfR : rargs.all Val.wfField = true :=
+                    valListRefinesClosureSrc_all_wfField hrargs
+                  have hlo : leanClosureMaxArgs < argVars.length := by
+                    cases Nat.lt_or_ge argVars.length (leanClosureMaxArgs + 1) with
+                    | inl hle =>
+                      have hle' : argVars.length ≤ leanClosureMaxArgs := by
+                        unfold leanClosureMaxArgs at *; omega
+                      obtain ⟨r', hr', _⟩ := applyOfArity?_fixedApplyArity?
+                        (Nat.pos_of_ne_zero hnz) hle'
+                      simp [hrSym] at hr'
+                    | inr hge =>
+                      unfold leanClosureMaxArgs at *; omega
+                  have hsmall : argVars.length ≤ leanClosureMaxArity := by
+                    suffices ¬ argVars.length > leanClosureMaxArity by omega
+                    exact hna
+                  have hnW : argVars.length.toUInt64.toNat = argVars.length := by
+                    unfold leanClosureMaxArity at hsmall
+                    exact UInt64.toNat_ofNat_of_lt (Nat.lt_of_le_of_lt hsmall (by decide : 65535 < UInt64.size))
+                  have hfnFresh : fnVar < bound := hfnLt
+                  have hargsFresh : varsAllLt bound argVars := hargsLt
+                  have hfnLookup :
+                      ((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)) fnVar =
+                        some rfnVal := by
+                    have h1 : (fnVar == bound) = false := by
+                      apply beq_eq_false_iff_ne.mpr
+                      exact Nat.ne_of_lt hfnLt
+                    have h2 : (fnVar == (bound + 1)) = false := by
+                      apply beq_eq_false_iff_ne.mpr
+                      exact Nat.ne_of_lt (Nat.lt_trans hfnLt (Nat.lt_succ_self _))
+                    simp [VarEnv.bind, h1, h2, hrfnEv]
+                  have hargsLookup :
+                      evalVarList
+                        ((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs))
+                        argVars = .ok rargs := by
+                    let freshEnv :=
+                      (env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)
+                    have hpres : ∀ xs rxs, evalVarList env xs = .ok rxs → varsAllLt bound xs →
+                        evalVarList freshEnv xs = .ok rxs := by
+                      intro xs
+                      induction xs with
+                      | nil =>
+                        intro rxs hok _
+                        simp [evalVarList] at hok
+                        simp [hok, evalVarList]
+                      | cons x xs ihx =>
+                        intro rxs hok hlt
+                        cases hxv : env x with
+                        | none => simp [evalVarList, hxv] at hok
+                        | some vx =>
+                          cases hxs : evalVarList env xs with
+                          | error err => simp [evalVarList, hxv, hxs] at hok
+                          | ok xs' =>
+                            simp [evalVarList, hxv, hxs] at hok
+                            subst hok
+                            have hxB : x ≠ bound := Nat.ne_of_lt hlt.1
+                            have hxA : x ≠ bound + 1 :=
+                              Nat.ne_of_lt (Nat.lt_trans hlt.1 (Nat.lt_succ_self _))
+                            simp [freshEnv, evalVarList, VarEnv.bind, hxB, hxA, hxv,
+                                  ihx xs' hxs hlt.2]
+                    exact hpres argVars rargs hrargsEv hargsFresh
+                  have hargsBeforeArr :
+                      evalVarList (env.bind bound (.u64 argVars.length.toUInt64)) argVars = .ok rargs := by
+                    let freshEnv :=
+                      (env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)
+                    have hdrop : ∀ xs rxs, evalVarList freshEnv xs = .ok rxs → varsAllLt bound xs →
+                        evalVarList (env.bind bound (.u64 argVars.length.toUInt64)) xs = .ok rxs := by
+                      intro xs
+                      induction xs with
+                      | nil => intro rxs hok _; simp [evalVarList] at hok; simp [hok, evalVarList]
+                      | cons x xs ihx =>
+                        intro rxs hok hlt
+                        have hxB : x ≠ bound := Nat.ne_of_lt hlt.1
+                        have hxA : x ≠ bound + 1 :=
+                          Nat.ne_of_lt (Nat.lt_trans hlt.1 (Nat.lt_succ_self _))
+                        unfold freshEnv at hok
+                        have hxArr : ((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)) x = env x := by
+                          simp [VarEnv.bind, hxB, hxA]
+                        have hxBound : (env.bind bound (.u64 argVars.length.toUInt64)) x = env x := by
+                          simp [VarEnv.bind, hxB]
+                        simp only [evalVarList, hxArr] at hok
+                        simp only [evalVarList, hxBound]
+                        cases hsplit : env x with
+                        | none => simp [hsplit] at hok
+                        | some vx =>
+                          cases htail0 : evalVarList
+                              ((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)) xs with
+                          | error err => simp [hsplit, htail0] at hok
+                          | ok xs' =>
+                            simp [hsplit, htail0] at hok
+                            cases hok
+                            have htail := ihx xs' htail0 hlt.2
+                            simp [htail]
+                    exact hdrop argVars rargs hargsLookup hargsFresh
+                  have hcallApp : evalExprRt (closureRuntimeTableFull fuel rfns)
+                      ((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs))
+                      stInc
+                      (.call ClosureRtSym.applyM.sym [fnVar, bound, bound + 1] .objPtr true)
+                      (closureDirectFuncs rfns) = .ok (vres, stApp) := by
+                    unfold evalExprRt
+                    simp only [evalVarList]
+                    have hfnAfterArr :
+                        ((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)) fnVar =
+                          some rfnVal := by
+                      have hfnA : fnVar ≠ bound + 1 :=
+                        Nat.ne_of_lt (Nat.lt_trans hfnLt (Nat.lt_succ_self _))
+                      have hfnB : fnVar ≠ bound := Nat.ne_of_lt hfnLt
+                      simp [VarEnv.bind, hfnA, hfnB, hrfnEv]
+                    rw [hfnAfterArr]
+                    simp [closureRuntimeTableFull_sym, ClosureRtSym.entry,
+                          ClosureRtSym.sem, rtApplyM, unpackApplyArgs?, hwfR, hlenR, hnW, hlo,
+                          hna, happR]
+                  have henvApp :=
+                    envRefinesClosureSrc_bind_temp (t := bound + 1) (v := .tuple rargs)
+                      (Nat.le_succ bound)
+                      (envRefinesClosureSrc_bind_temp (t := bound) (v := .u64 argVars.length.toUInt64)
+                        (Nat.le_refl bound) (envRefinesClosureSrc_mono hextApp href))
+                  have hrefApp := envRefinesClosureSrc_bind_user (x := dst) henvApp hrv
+                  obtain ⟨v2, st2, he2, hr2, hext3, hb3, ha3, hc3⟩ :=
+                    ih (senv.bind dst sv1)
+                      (((env.bind bound (.u64 argVars.length.toUInt64)).bind (bound + 1) (.tuple rargs)).bind dst vres)
+                      stApp lk hkLt hlowK hbApp haApp hcApp hrefApp heval
+                  refine ⟨v2, st2, ?_, hr2, heapLiveExtends_trans hextApp hext3, hb3, ha3, hc3⟩
+                  rw [hincAll]
+                  dsimp only [evalCodeRt, packApplyArray]
+                  have hstepN : evalExprRt (closureRuntimeTableFull fuel rfns) env stInc
+                      (.scalar (.constU64 argVars.length.toUInt64)) (closureDirectFuncs rfns) =
+                      .ok (.u64 argVars.length.toUInt64, stInc) := rfl
+                  rw [hstepN]; dsimp only [evalCodeRt]
+                  have hstepArr : evalExprRt (closureRuntimeTableFull fuel rfns)
+                      (env.bind bound (.u64 argVars.length.toUInt64)) stInc
+                      (.mkTuple argVars) (closureDirectFuncs rfns) = .ok (.tuple rargs, stInc) := by
+                    simp [evalExprRt, evalExpr, hargsBeforeArr]
+                  rw [hstepArr]; dsimp only [evalCodeRt]
+                  rw [hcallApp]
+                  exact he2
           | some r =>
             rw [hrSym] at hlow; cases hlow
             simp only [evalClosureExpr] at hrhs
@@ -3898,7 +4249,7 @@ theorem closureLowering_posWitness :
   have hlow : ∃ lc, lowerClosureCode 16 witnessClosureFullCode = .ok lc :=
     (lowerClosureCode_isOk_iff_applyAritiesSupported 16 witnessClosureFullCode).mpr
       (by simp [witnessClosureFullCode, ClosureCode.applyAritiesSupported,
-                ClosureExpr.applyAritiesSupported, leanClosureMaxArgs])
+                ClosureExpr.applyAritiesSupported, leanClosureMaxArity])
   obtain ⟨lc, hlc⟩ := hlow
   obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
     lowerClosureCode_sound (fuel := 8) (bound := 16) coreFnTableRefines
@@ -3927,7 +4278,7 @@ theorem demoClosureLowering_posWitness :
   have hlow : ∃ lc, lowerClosureCode 16 witnessCaptureAndApplyCode = .ok lc :=
     (lowerClosureCode_isOk_iff_applyAritiesSupported 16 witnessCaptureAndApplyCode).mpr
       (by simp [witnessCaptureAndApplyCode, ClosureCode.applyAritiesSupported,
-                ClosureExpr.applyAritiesSupported, leanClosureMaxArgs])
+                ClosureExpr.applyAritiesSupported, leanClosureMaxArity])
   obtain ⟨lc, hlc⟩ := hlow
   obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
     lowerClosureCode_sound (fuel := 8) (bound := 16) (demoFnTableRefines 8)
@@ -4016,7 +4367,7 @@ theorem demoNestedShared_posWitness :
   have hlow : ∃ lc, lowerClosureCode 16 witnessNestedSharedCode = .ok lc :=
     (lowerClosureCode_isOk_iff_applyAritiesSupported 16 witnessNestedSharedCode).mpr
       (by simp [witnessNestedSharedCode, ClosureCode.applyAritiesSupported,
-                ClosureExpr.applyAritiesSupported, leanClosureMaxArgs])
+                ClosureExpr.applyAritiesSupported, leanClosureMaxArity])
   obtain ⟨lc, hlc⟩ := hlow
   obtain ⟨hb0, ha0, hc0, href0⟩ := witnessNestedInitHeap_wf
   obtain ⟨v, st', he, hr, _, _, _, _⟩ :=
@@ -4078,6 +4429,35 @@ theorem mutantWrongArgOrder_killed :
     rw [hlc] at hmut
     simp only [Except.bind, hrun, Except.map, Except.ok.injEq] at hmut
     have hveq : v = .u64 7 := href
+    rw [hveq] at hmut
+    cases hmut
+
+/-- H3.3-C2 mutant (under-application appends `args` before `fixed`) is kernel-refuted:
+    on `witnessUnderOrderCode` (`poly3` PAP of a PAP, fixed `[1]`, then `2`, then `3`) the
+    source returns `123` while the mutant stores `[2, 1]` and returns `213`. -/
+theorem mutantUnderArgsBeforeFixed_killed :
+    ¬ ClosureLoweringSoundSpec 8 16 coreSrcFnTable coreRtFnTable
+        (mutantTableUnderArgsBeforeFixed 8 coreRtFnTable) lowerClosureCode := by
+  intro hsound
+  have heval : evalClosureCode 8 coreSrcFnTable ClosureSrcEnv.empty witnessUnderOrderCode =
+      .ok (.u64 123) := rfl
+  have hvars : witnessUnderOrderCode.varsLt 16 := by
+    simp [witnessUnderOrderCode, ClosureCode.varsLt, ClosureExpr.varsLt, varsAllLt]
+  cases hlc : lowerClosureCode 16 witnessUnderOrderCode with
+  | error _ => cases hlc
+  | ok lc =>
+    obtain ⟨v, st', hrun, href, _, _, _, _⟩ :=
+      hsound ClosureSrcEnv.empty VarEnv.empty HeapState.empty witnessUnderOrderCode lc
+        (.u64 123) hvars hlc heapIdsBounded_empty_cl heapAcyclic_empty heapClosed_empty
+        (envRefinesClosureSrc_empty 16 HeapState.empty) heval
+    have hmut :
+        ((lowerClosureCode 16 witnessUnderOrderCode).bind
+          (fun c => evalCodeRt (mutantTableUnderArgsBeforeFixed 8 coreRtFnTable) 8
+            VarEnv.empty HeapState.empty c (closureDirectFuncs coreRtFnTable))).map Prod.fst =
+        .ok (.u64 213) := rfl
+    rw [hlc] at hmut
+    simp only [Except.bind, hrun, Except.map, Except.ok.injEq] at hmut
+    have hveq : v = .u64 123 := href
     rw [hveq] at hmut
     cases hmut
 
