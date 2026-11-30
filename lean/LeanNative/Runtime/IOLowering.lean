@@ -31,7 +31,11 @@ Defines:
 4. Positive non-vacuity witness (`witnessIOFullAction`) and 7 semantic/ABI/RC mutants
    (ok/error tag swap, dropped IO effect, swapped `bind` effect ordering, un-erased world token
    arity mismatch, dropped `tryCatch` error payload, non-short-circuiting `bind`, and borrowed
-   `bind` extraction UAF) for kernel-checked refutation in `LeanNative.Proofs.H3.IOSoundness`.
+    `bind` extraction UAF) for kernel-checked refutation in `LeanNative.Proofs.H3.IOSoundness`.
+5. **H3.3-IO2 process exit** (`IOMainExit`): `main` returning `EST.Out.ok` exits `0`;
+   `main` returning `EST.Out.error` (`throw (IO.userError s)`, including an error that escapes
+   `try … catch`) exits `1` and writes `lean_io_result_show_error`'s
+   `"uncaught exception: " ++ s` line to `stderr`.
 -/
 
 namespace LeanNative.Runtime
@@ -592,5 +596,77 @@ def mutantLowerIOActionIntoBindBorrowedUAF (resVar tmp : VarId) (ren : IOVarRena
 
 def mutantLowerBindBorrowedUAF (bound : VarId) (act : IOAction) : LNIRCode :=
   mutantLowerIOActionIntoBindBorrowedUAF bound (bound + 1) id act (.ret bound)
+
+/-! ## H3.3-IO2: `main` process exit (`EST.Out.error` → exit code 1 + stderr) -/
+
+/-- Observed process exit of a compiled `main : IO _`. `0` is a returned `EST.Out.ok`
+    (Lean's runtime ignores a returned `UInt32` payload and exits 0). `1 msg` is an
+    `EST.Out.error` whose `IO.Error.userError` payload is `msg`: the runtime calls
+    `lean_io_result_show_error` and `exit(1)` (`src/runtime/io.cpp`). -/
+inductive IOMainExit where
+  | ok
+  | error (msg : String)
+  deriving Repr, DecidableEq, Inhabited
+
+/-- Exit status of `IOMainExit`: `ok ↦ 0`, `error _ ↦ 1`. -/
+def IOMainExit.code : IOMainExit → Nat
+  | .ok => 0
+  | .error _ => 1
+
+/-- Stderr lines produced while finishing `main`. An error appends exactly the line
+    `lean_io_result_show_error` writes (`"uncaught exception: " ++ msg`). -/
+def IOMainExit.stderrLines (prior : List String) : IOMainExit → List String
+  | .ok => prior
+  | .error msg => prior ++ [ioUncaughtExceptionPrefix ++ msg]
+
+/-- Classify the `EST.Out` a `main` body returned. Anything other than `ok` / `userError`
+    is refused: IO2 does not invent an exit for `IO.Error` constructors outside `userError`. -/
+def ioMainExitOf : IOSrcResult → Except UBError IOMainExit
+  | .ok _ _ => .ok .ok
+  | .error msg _ => .ok (.error msg)
+
+/-- Run `act` as `main` from world `w` and read the process exit Lean's runtime would
+    produce: code `0` on `EST.Out.ok`, code `1` plus one `lean_io_result_show_error` line on
+    `EST.Out.error`. -/
+def evalIOMain (env : IOSrcEnv) (w : IOWorld) (act : IOAction) :
+    Except UBError (IOMainExit × IOWorld) :=
+  match evalIOAction env w act with
+  | .error err => .error err
+  | .ok (.ok _ w') => .ok (.ok, w')
+  | .ok (.error msg w') => .ok (.error msg, w'.recordShowError msg)
+
+/-- Epilogue `main` runs on the `EST.Out` its body returned: `lean_io_result_is_error`,
+    then `lean_io_result_show_error` on the error branch (exit code 1) and a plain return
+    on the ok branch (exit code 0). -/
+def ioMainEpilogue (bound : VarId) : LNIRCode :=
+  .letBind (bound + 1) .i1 (.call IORtSym.ioResultIsError.sym [bound] .i1 true)
+    (.ite (bound + 1)
+      (.letBind (bound + 2) .unit (.call IORtSym.ioResultShowError.sym [bound] .unit true)
+        (.ret bound))
+      (.ret bound))
+
+/-- Lower `act` as `main`: the body, then `ioMainEpilogue`. -/
+def lowerIOMain (bound : VarId) (act : IOAction) : LNIRCode :=
+  lowerIOActionInto bound (bound + 2) id act (ioMainEpilogue bound)
+
+/-- H3.3-IO2 contract. The lowered `main` agrees with `evalIOMain`:
+    the returned value is still the exclusively owned `EST.Out`, and on `EST.Out.error`
+    `world.stderr` gains exactly `"uncaught exception: " ++ msg` (exit code 1). -/
+def IOMainExitSound (rt : RuntimeTable) : Prop :=
+  ∀ (fuel : Nat) (bound : VarId) (senv : IOSrcEnv) (env : VarEnv)
+    (st : HeapState) (w : IOWorld) (act : IOAction) (exit : IOMainExit) (w' : IOWorld),
+    HeapIdsBounded st →
+    HeapAcyclic st →
+    HeapClosed st →
+    readIOWorld st = .ok w →
+    EnvRefinesIOSrc bound st senv env →
+    evalIOMain senv w act = .ok (exit, w') →
+    ∃ v st',
+      evalCodeRt rt fuel env st (lowerIOMain bound act) = .ok (v, st') ∧
+      readIOWorld st' = .ok w' ∧
+      match exit with
+      | .ok => ∃ payload, ValRepresentsIOResultOk st' v payload
+      | .error msg => ∃ errVal, ValRepresentsIOResultError st' v errVal ∧
+          ValRepresentsIOUserError st' errVal msg
 
 end LeanNative.Runtime

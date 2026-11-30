@@ -43,6 +43,13 @@ Mechanized soundness proofs for Lean 4's `IO` / `EStateM` runtime lowering (`lea
      `mutantSwapBindEffectOrder_killed`, `mutantUnerasedWorldToken_abi_killed`,
      `mutantUnerasedWorldToken_killed`, `mutantCatchDropsError_killed`,
      `mutantBindNoShortCircuit_killed`, `mutantBindBorrowedUAF_killed`.
+6. **H3.3-IO2 process exit** (`main` returning `EST.Out.error`):
+   - `ioMainExit_ok_code`, `ioMainExit_error_code`, `ioMainExit_error_stderr`;
+   - `lowerIOMain_ok`, `lowerIOMain_error`, `lowerIOMain_sound : IOMainExitSound ioRuntimeTableFull`;
+   - `mainError_exit1_witness` (exit code 1, `"uncaught exception: " ++ msg` on stderr);
+   - `mainCatchSwallows_exit0_witness`;
+   - `mutantCatchDropsError_main_killed` (the IO2 `catch`-drops-payload mutant, killed on a `main`
+     whose handler prints the caught payload).
 
 Zero `inductive`, `structure`, or spec `def` declarations live in this file so
 `audit-spec --policy strict-proofs` passes with `0 forbidden_scope_decls`.
@@ -5437,5 +5444,135 @@ theorem mutantBindBorrowedUAF_killed :
       IORtSym.entry, IORtSym.sem, hbox, hmkOk, hisOk, hgetVal, hdecBoth, st3, hincUAF]
   rw [hmut] at hrun
   cases hrun
+
+/-! ## 8. H3.3-IO2: `main` returning `EST.Out.error` (exit code 1, message on stderr) -/
+
+theorem ioMainExit_ok_code : IOMainExit.ok.code = 0 := rfl
+
+theorem ioMainExit_error_code (msg : String) : (IOMainExit.error msg).code = 1 := rfl
+
+/-- The line `lean_io_result_show_error` appends is exactly the prefix plus the payload. -/
+theorem ioMainExit_error_stderr (prior : List String) (msg : String) :
+    (IOMainExit.error msg).stderrLines prior = prior ++ [ioUncaughtExceptionPrefix ++ msg] := rfl
+
+theorem evalIOMain_error (env : IOSrcEnv) (w : IOWorld) (act : IOAction) (msg : String)
+    (h : evalIOAction env w act = .ok (.error msg w)) :
+    evalIOMain env w act = .ok (.error msg, w.recordShowError msg) := by
+  simp [evalIOMain, h]
+
+theorem evalIOMain_ok (env : IOSrcEnv) (w : IOWorld) (act : IOAction) (sv : IOSrcVal)
+    (h : evalIOAction env w act = .ok (.ok sv w)) :
+    evalIOMain env w act = .ok (.ok, w) := by
+  simp [evalIOMain, h]
+
+private theorem envRefines_to_ren (bound : VarId) {st : HeapState} {senv : IOSrcEnv} {env : VarEnv}
+    (href : EnvRefinesIOSrc bound st senv env) :
+    EnvRefinesIOSrcRen bound (bound + 2) id st senv env := by
+  intro x sv hx
+  obtain ⟨hlt, v, hv, hrel⟩ := href x sv hx
+  exact ⟨Nat.lt_trans hlt (Nat.lt_add_of_pos_right (by decide)), Nat.ne_of_lt hlt, v, hv, hrel⟩
+
+/-- `lowerIOMain` on an `EST.Out.ok` body: exit `.ok` (code 0), world unchanged, and the
+    returned value is still that `EST.Out.ok`. -/
+theorem lowerIOMain_ok {fuel bound : Nat} {senv : IOSrcEnv} {env : VarEnv} {st : HeapState}
+    {w w1 : IOWorld} {act : IOAction} {sv : IOSrcVal}
+    (hb : HeapIdsBounded st) (ha : HeapAcyclic st) (hc : HeapClosed st)
+    (hw : readIOWorld st = .ok w) (href : EnvRefinesIOSrc bound st senv env)
+    (hact : evalIOAction senv w act = .ok (.ok sv w1)) :
+    ∃ v st',
+      evalCodeRt ioRuntimeTableFull fuel env st (lowerIOMain bound act) = .ok (v, st') ∧
+      readIOWorld st' = .ok w1 ∧
+      ∃ payload, ValRepresentsIOResultOk st' v payload := by
+  refine lowerIOActionInto_sound (fuel := fuel) (resVar := bound) (tmp := bound + 2)
+    (ren := id) (k := ioMainEpilogue bound) (res := .ok sv w1)
+    (by omega) hb ha hc hw (envRefines_to_ren bound href) hact ?_
+  intro vRes st1 env1 hres hbelow hrefR hext hown hb1 ha1 hc1
+  obtain ⟨hw1, objId, payload, hv, _, hok, _⟩ := hrefR
+  cases hv
+  have his := rtIOResultIsError_of_ok hok
+  refine ⟨.objPtr objId, st1, ?_, hw1, payload, hok⟩
+  have henv : env1 bound = some (.objPtr objId) := hres
+  simp [ioMainEpilogue, evalCodeRt, evalExprRt, evalVarList, henv, ioRuntimeTableFull_sym,
+    IORtSym.entry, IORtSym.sem, his]
+
+/-- `lowerIOMain` on an `EST.Out.error` body: the runtime calls `lean_io_result_show_error`,
+    which appends `"uncaught exception: " ++ msg` to stderr (exit code 1) and keeps the
+    error result. -/
+theorem lowerIOMain_error {fuel bound : Nat} {senv : IOSrcEnv} {env : VarEnv} {st : HeapState}
+    {w w1 : IOWorld} {act : IOAction} {msg : String}
+    (hb : HeapIdsBounded st) (ha : HeapAcyclic st) (hc : HeapClosed st)
+    (hw : readIOWorld st = .ok w) (href : EnvRefinesIOSrc bound st senv env)
+    (hact : evalIOAction senv w act = .ok (.error msg w1)) :
+    ∃ v st',
+      evalCodeRt ioRuntimeTableFull fuel env st (lowerIOMain bound act) = .ok (v, st') ∧
+      readIOWorld st' = .ok (w1.recordShowError msg) ∧
+      ∃ errVal, ValRepresentsIOResultError st' v errVal ∧ ValRepresentsIOUserError st' errVal msg := by
+  refine lowerIOActionInto_sound (fuel := fuel) (resVar := bound) (tmp := bound + 2)
+    (ren := id) (k := ioMainEpilogue bound) (res := .error msg w1)
+    (by omega) hb ha hc hw (envRefines_to_ren bound href) hact ?_
+  intro vRes st1 env1 hres _ hrefR _ _ _ _ _
+  obtain ⟨hw1, objId, errVal, hv, _, herr, hue⟩ := hrefR
+  cases hv
+  have his := rtIOResultIsError_of_error herr
+  have hshow := rtIOResultShowError_sound herr hue hw1
+  let stF := writeIOWorld st1 (w1.recordShowError msg)
+  have hmono :=
+    heapExtends_imp_heapLiveExtends (writeIOWorld_preserves_heapExtends st1 (w1.recordShowError msg))
+  refine ⟨.objPtr objId, stF, ?_, readIOWorld_writeIOWorld st1 _, errVal,
+    valRepresentsIOResultError_mono hmono herr, valRepresentsIOUserError_mono hmono hue⟩
+  have henv : env1 bound = some (.objPtr objId) := hres
+  simp [ioMainEpilogue, stF, evalCodeRt, evalExprRt, evalVarList, henv, ioRuntimeTableFull_sym,
+    IORtSym.entry, IORtSym.sem, his, hshow]
+
+/-- `lowerIOMain` refines `evalIOMain` for every `main` body the IO1 lowerer already simulates. -/
+theorem lowerIOMain_sound : IOMainExitSound ioRuntimeTableFull := by
+  intro fuel bound senv env st w act exit w' hb ha hc hw href heval
+  cases hact : evalIOAction senv w act with
+  | error err => simp [evalIOMain, hact] at heval
+  | ok res =>
+    cases res with
+    | ok sv w0 =>
+      simp [evalIOMain, hact] at heval
+      rcases heval with ⟨rfl, rfl⟩
+      obtain ⟨v, st', hrun, hw', payload, hok⟩ :=
+        lowerIOMain_ok (w1 := w0) hb ha hc hw href hact
+      exact ⟨v, st', hrun, hw', payload, hok⟩
+    | error msg w0 =>
+      simp [evalIOMain, hact] at heval
+      rcases heval with ⟨rfl, rfl⟩
+      obtain ⟨v, st', hrun, hw', errVal, herr, hue⟩ :=
+        lowerIOMain_error (w1 := w0) hb ha hc hw href hact
+      exact ⟨v, st', hrun, hw', errVal, herr, hue⟩
+
+/-- `throw (IO.userError "boom")` as `main`: exit code 1, and stderr is exactly
+    `uncaught exception: boom`. -/
+theorem mainError_exit1_witness :
+    evalIOMain IOSrcEnv.empty IOWorld.empty
+      (.bind 0 (.pureStr "boom") (.throwUser 0)) =
+      .ok (.error "boom", IOWorld.empty.recordShowError "boom") ∧
+    (IOMainExit.error "boom").code = 1 ∧
+    (IOMainExit.error "boom").stderrLines [] = ["uncaught exception: boom"] := by
+  refine ⟨rfl, rfl, ?_⟩
+  simp [IOMainExit.stderrLines, ioUncaughtExceptionPrefix]
+
+/-- A `catch` that handles the error returns `EST.Out.ok`, so `main` exits 0 and adds
+    nothing to stderr. -/
+theorem mainCatchSwallows_exit0_witness :
+    evalIOMain IOSrcEnv.empty IOWorld.empty
+      (.tryCatch 0 (.bind 1 (.pureStr "boom") (.throwUser 1)) (.pureUnit)) =
+      .ok (.ok, IOWorld.empty) ∧
+    IOMainExit.ok.code = 0 ∧
+    IOMainExit.ok.stderrLines [] = [] := ⟨rfl, rfl, rfl⟩
+
+/-- The IO2 mutant (`catch` drops the error payload) is killed at the `main` boundary.
+    `witnessCatchMsgAction` is a `main` body: it catches `IO.userError "boom"` and prints the
+    payload, so the real program exits 0 with `stderr = ["boom"]`. The mutant does not refine
+    that run (`mutantCatchDropsError_killed`), so it cannot be the lowerer of such a `main`. -/
+theorem mutantCatchDropsError_main_killed :
+    evalIOMain IOSrcEnv.empty IOWorld.empty witnessCatchMsgAction =
+      .ok (.ok, IOWorld.empty.appendOut .stderr "boom") ∧
+    (IOMainExit.ok).code = 0 ∧
+    ¬ IOLoweringSoundSpec ioRuntimeTableFull mutantLowerCatchDropsError :=
+  ⟨rfl, rfl, mutantCatchDropsError_killed⟩
 
 end LeanNative.Proofs.H3.IO
