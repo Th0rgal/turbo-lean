@@ -528,6 +528,44 @@ use super::*;
         for (rel, src) in sources {
             fs::write(tree.project.join(rel), src)?;
         }
+        let a_olean = tree.project.join(".lake/build/lib/lean/P/A.olean");
+        let ir_dir = tree.project.join(".lake/build/ir");
+        let sidecars = |src: &str, recomputed: bool| {
+            let f = if recomputed {
+                crate::module_builder::verify_module_lake_sidecars_dep_hash_recomputed_ext
+            } else {
+                crate::module_builder::verify_module_lake_sidecars_inner_opts_ext
+            };
+            f(&a_olean, Some(&ir_dir), "P/A", src, false, false, false, true, true)
+        };
+        for src in [sources[0].1, "def a : Nat := 2\n"] {
+            assert!(
+                sidecars(src, false).is_err(),
+                "a synthetic trace never passes the sidecar check alone"
+            );
+            assert!(
+                sidecars(src, true).is_ok(),
+                "a caller that recomputes depHash judges the source itself"
+            );
+        }
+
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        let mut dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], false)?;
+        let requester = dag.nodes.get("P.M").expect("P.M in DAG").clone();
+        dag.nodes.remove("P.A");
+        assert!(
+            crate::module_builder::compute_lake_export_info(
+                &cfg,
+                &dag,
+                &requester,
+                "P.A",
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+            )
+            .is_err(),
+            "outside the DAG nothing recomputes a synthetic trace's depHash"
+        );
+
         let targets = [tree.project.join("P/B.lean")];
         let gate = || ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true);
         assert_eq!(gate()?, 0, "matching synthetic traces are fresh");

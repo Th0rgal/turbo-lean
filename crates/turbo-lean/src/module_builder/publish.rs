@@ -147,7 +147,7 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
             }
             let rel_slash = module_name_to_rel_slash(mod_name);
             let src_olean = src_root_lib.join(format!("{}.olean", rel_slash));
-            let sidecars_ok = verify_module_lake_sidecars_inner_opts_ext(
+            let sidecars_ok = verify_module_lake_sidecars_dep_hash_recomputed_ext(
                 &src_olean,
                 node.needs_c.then_some(src_root_ir.as_path()),
                 &rel_slash,
@@ -1000,6 +1000,13 @@ pub(super) fn compute_lake_export_info_opts(
     )?;
     let (arts_trace, meta_arts_trace, all_arts_trace) =
         compute_module_arts_traces(&olean_path, is_mod, true)?;
+    if !is_in_dag && dep_src_info.is_some() && lake_trace_is_synthetic(&tv) {
+        visiting.remove(mod_name);
+        anyhow::bail!(
+            "Dependency trace `{}` was restored from Lake's artifact cache; its `depHash` is not recomputed outside the module DAG",
+            olean_path.with_extension("trace").display()
+        );
+    }
     if !(allow_stale_src_in_dag && is_in_dag) {
         if let Some((_, ref src_raw, _)) = dep_src_info {
             if lake_trace_inputs(&tv).is_some() {

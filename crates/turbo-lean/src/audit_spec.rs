@@ -4124,7 +4124,7 @@ fn kernel_audit_compiled_file(file: &Path) -> KernelAuditOutcome {
     let header = crate::module_builder::parse_header_info(&src_raw);
     let needs_c = spec.emit_c_default || crate::module_builder::global_emit_c_enabled();
     let check = |src_hash: bool| {
-        crate::module_builder::verify_module_lake_sidecars_inner_opts_ext(
+        crate::module_builder::verify_module_lake_sidecars_dep_hash_recomputed_ext(
             &olean_path,
             needs_c.then_some(spec.build_ir_dir.as_path()),
             &rel_slash,

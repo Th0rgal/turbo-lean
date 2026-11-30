@@ -789,6 +789,9 @@ pub(crate) fn forget_refreshed_dep_module(cfg: &ProjectConfig, imp: &str) {
     }
 }
 
+/// Sidecar coherence only. A cache-restored trace passes here; callers pair this with the
+/// manifest's `src_blake3` and import pins or with `root_pkg_lake_module_stale`, which recomputes
+/// its `depHash`.
 pub(crate) fn root_module_lake_sidecars_current(cfg: &ProjectConfig, imp: &str) -> bool {
     let Some(spec) = resolve_module_in_package(&cfg.root_pkg, true, imp) else {
         return false;
@@ -803,7 +806,7 @@ pub(crate) fn root_module_lake_sidecars_current(cfg: &ProjectConfig, imp: &str) 
         || hdr.has_c_export
         || global_emit_c_enabled();
     hdr.header_error.is_none()
-        && verify_module_lake_sidecars_inner_opts_ext(
+        && verify_module_lake_sidecars_dep_hash_recomputed_ext(
             &spec_olean_path(&spec),
             Some(&spec.build_ir_dir),
             &module_name_to_rel_slash(imp),
@@ -2051,7 +2054,7 @@ pub(super) fn lake_closure_export_info_inner(
             }
         }
         let needs_c = spec.precompile_modules || spec.is_exe_target;
-        verify_module_lake_sidecars_inner_opts_ext(
+        verify_module_lake_sidecars_dep_hash_recomputed_ext(
             &olean_path,
             Some(&spec.build_ir_dir),
             &rel_slash,
@@ -3261,6 +3264,63 @@ pub(crate) fn verify_module_lake_sidecars_inner_opts_ext(
     check_src_hash: bool,
     allow_stock_missing_c_outputs: bool,
 ) -> Result<()> {
+    verify_module_lake_sidecars_impl(
+        olean_path,
+        ir_dir_opt,
+        rel_slash,
+        src_raw,
+        is_module,
+        needs_c,
+        require_inputs,
+        check_src_hash,
+        allow_stock_missing_c_outputs,
+        false,
+    )
+}
+
+/// `verify_module_lake_sidecars_inner_opts_ext` that also accepts a trace restored from Lake's
+/// artifact cache (`lake_trace_is_synthetic`). Only for callers that then compare its `depHash`
+/// with `compute_expected_lake_module_dep_hash` (or a manifest source pin): the sidecar check
+/// alone validates only that hash's format.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_module_lake_sidecars_dep_hash_recomputed_ext(
+    olean_path: &Path,
+    ir_dir_opt: Option<&Path>,
+    rel_slash: &str,
+    src_raw: &str,
+    is_module: bool,
+    needs_c: bool,
+    require_inputs: bool,
+    check_src_hash: bool,
+    allow_stock_missing_c_outputs: bool,
+) -> Result<()> {
+    verify_module_lake_sidecars_impl(
+        olean_path,
+        ir_dir_opt,
+        rel_slash,
+        src_raw,
+        is_module,
+        needs_c,
+        require_inputs,
+        check_src_hash,
+        allow_stock_missing_c_outputs,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_module_lake_sidecars_impl(
+    olean_path: &Path,
+    ir_dir_opt: Option<&Path>,
+    rel_slash: &str,
+    src_raw: &str,
+    is_module: bool,
+    needs_c: bool,
+    require_inputs: bool,
+    check_src_hash: bool,
+    allow_stock_missing_c_outputs: bool,
+    allow_synthetic: bool,
+) -> Result<()> {
     let c_path = ir_dir_opt.map(|d| d.join(format!("{}.c", rel_slash)));
     let tv = verify_trace_outputs_against_artifacts_ext(
         olean_path,
@@ -3268,6 +3328,12 @@ pub(crate) fn verify_module_lake_sidecars_inner_opts_ext(
         c_path.as_deref().map(|p| (p, needs_c)),
         allow_stock_missing_c_outputs,
     )?;
+    if !allow_synthetic && lake_trace_is_synthetic(&tv) {
+        anyhow::bail!(
+            "Lake module trace `{}` was restored from Lake's artifact cache and its `depHash` is not recomputed here",
+            olean_path.with_extension("trace").display()
+        );
+    }
     if require_inputs && lake_trace_inputs(&tv).is_none() {
         anyhow::bail!(
             "Lake module trace `{}` lacks full `inputs` array",
@@ -3348,7 +3414,7 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                 .pkg_root
                 .join(&cfg.root_pkg.build_dir)
                 .join(&cfg.root_pkg.ir_dir);
-            let sidecars_ok = verify_module_lake_sidecars_inner_opts_ext(
+            let sidecars_ok = verify_module_lake_sidecars_dep_hash_recomputed_ext(
                 &node.olean_path,
                 node.needs_c.then_some(ir_dir.as_path()),
                 &rel_slash,
@@ -7063,7 +7129,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
         .to_string_lossy()
         .strip_suffix(&format!("{rel_slash}.c"))
         .map(|s| PathBuf::from(s.trim_end_matches('/')));
-    verify_module_lake_sidecars_inner_opts_ext(
+    verify_module_lake_sidecars_dep_hash_recomputed_ext(
         &node.olean_path,
         ir_dir.as_deref(),
         &rel_slash,

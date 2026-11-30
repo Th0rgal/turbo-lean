@@ -1402,9 +1402,18 @@ pub(crate) fn lake_trace_uses_nested_mod_deps(toolchain: &str) -> bool {
 /// source, options and imports (`compute_expected_lake_module_dep_hash`).
 pub(crate) fn lake_trace_inputs(tv: &serde_json::Value) -> Option<&serde_json::Value> {
     let inputs = tv.get("inputs")?;
-    let synthetic_empty = tv.get("synthetic").and_then(|v| v.as_bool()) == Some(true)
-        && inputs.as_array().is_some_and(|a| a.is_empty());
-    (!synthetic_empty).then_some(inputs)
+    (!lake_trace_is_synthetic(tv)).then_some(inputs)
+}
+
+/// Whether a Lake `.trace` was restored from Lake's artifact cache (`"synthetic": true`,
+/// `"inputs": []`). Only its `depHash` binds it to source, options and imports, so a caller that
+/// does not recompute that hash must not accept it.
+pub(crate) fn lake_trace_is_synthetic(tv: &serde_json::Value) -> bool {
+    tv.get("synthetic").and_then(|v| v.as_bool()) == Some(true)
+        && tv
+            .get("inputs")
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.is_empty())
 }
 
 pub(super) fn trace_recorded_src_hash(tv: &serde_json::Value) -> Option<&str> {
