@@ -38,7 +38,7 @@ open Std.DHashMap.Internal
 
 /-! ### Heap framing for `allocHeapCtor` and `incRefObj` (no boundedness needed for `id ≠ new`). -/
 
-private theorem find_filter_ne {refs : List (Bool × Nat × Nat)} {t id : Nat} (h : id ≠ t) :
+theorem find_filter_ne {refs : List (Bool × Nat × Nat)} {t id : Nat} (h : id ≠ t) :
     (refs.filter (fun (isObj, x, _) => !isObj || x != t)).find? (fun (isObj, x, _) => isObj && x == id) =
       refs.find? (fun (isObj, x, _) => isObj && x == id) := by
   induction refs with
@@ -54,7 +54,7 @@ private theorem find_filter_ne {refs : List (Bool × Nat × Nat)} {t id : Nat} (
       simp only [List.filter, hp, List.find?]
       split <;> simp_all
 
-private theorem find_objs_filter_ne {objs : List HeapObj} {t id : Nat} (h : id ≠ t) :
+theorem find_objs_filter_ne {objs : List HeapObj} {t id : Nat} (h : id ≠ t) :
     (objs.filter (fun o => o.id != t)).find? (fun o => o.id == id) = objs.find? (fun o => o.id == id) := by
   induction objs with
   | nil => rfl
