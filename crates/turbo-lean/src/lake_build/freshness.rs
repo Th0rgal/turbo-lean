@@ -3823,9 +3823,26 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 .map(|l| l.name.clone())
                 .collect();
             let mut skipped_libs = missing_root_libs.clone();
+            // A lib whose sources all lie under `[project] exclude` is out of scope, so it is not
+            // a re-check seed. Seeding it would put its (possibly deliberately unsound) modules in
+            // the module DAG, whose hygiene refusal falls back to re-checking every library.
+            let excluded_libs: Vec<String> = cfg
+                .root_pkg
+                .libs
+                .iter()
+                .filter(|l| crate::module_builder::lib_sources_all_excluded(&cfg.root_pkg, l))
+                .map(|l| l.name.clone())
+                .collect();
+            if !excluded_libs.is_empty() {
+                eprintln!(
+                    "[turbo-lean] Lake file inputs changed: skipping libraries excluded by `[project] exclude` ({})",
+                    excluded_libs.join(", ")
+                );
+            }
             let keep_root_lib = |lib: &crate::module_builder::LeanLibConfig| -> bool {
                 (target_in_assurance || !assurance.lib_names.contains(&lib.name))
                     && !missing_root_libs.contains(&lib.name)
+                    && !excluded_libs.contains(&lib.name)
             };
             let keep_root_exe = |exe: &crate::module_builder::LeanExeConfig| -> bool {
                 target_in_assurance || !assurance.exe_names.contains(&exe.name)
