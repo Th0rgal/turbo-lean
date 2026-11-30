@@ -1029,6 +1029,29 @@ use super::*;
         }
     }
 
+    /// Spawn `cmd`, retrying while the kernel answers `ETXTBSY` ("Text file busy").
+    ///
+    /// The tests that call this copy `/bin/bash` to a fresh path and execute the copy. A fork in
+    /// any other test thread while the copy is still open for writing gives its child a duplicate
+    /// of that write descriptor, which the child keeps until its own exec. An exec of the copy
+    /// inside that window fails with `ETXTBSY` even though the writer already closed it. The
+    /// window ends as soon as the other child execs, so a short retry is enough. Any other error
+    /// is returned at once, and so is `ETXTBSY` once the deadline passes.
+    #[cfg(unix)]
+    fn spawn_retrying_text_file_busy(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let busy = match cmd.spawn() {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => e,
+                other => return other,
+            };
+            if std::time::Instant::now() >= deadline {
+                return Err(busy);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn test_pidfd_revalidates_start_time_and_identity_before_signaling() {
@@ -1036,12 +1059,13 @@ use super::*;
         fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("turbo_zygote_pidfd_test");
         fs::copy("/bin/bash", &exe).unwrap();
-        let mut child = std::process::Command::new(&exe)
-            .args(["-c", "read -t 30"])
-            .env("TURBO_LEAN_STAGING_DIR", &dir)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = spawn_retrying_text_file_busy(
+            std::process::Command::new(&exe)
+                .args(["-c", "read -t 30"])
+                .env("TURBO_LEAN_STAGING_DIR", &dir)
+                .stdin(std::process::Stdio::piped()),
+        )
+        .unwrap();
         let mut process = open_test_lifecycle_process(&mut child, Some(&dir));
         process.start_time += 1;
         assert!(
@@ -1082,12 +1106,13 @@ use super::*;
             fs::create_dir_all(&dir).unwrap();
             let exe = dir.join("turbo_zygote_stop_test");
             fs::copy("/bin/bash", &exe).unwrap();
-            let mut child = Command::new(exe)
-                .args(["-c", "read -t 30"])
-                .env("TURBO_LEAN_STAGING_DIR", &dir)
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
+            let mut child = spawn_retrying_text_file_busy(
+                Command::new(exe)
+                    .args(["-c", "read -t 30"])
+                    .env("TURBO_LEAN_STAGING_DIR", &dir)
+                    .stdin(std::process::Stdio::piped()),
+            )
+            .unwrap();
             // Same user-wide (staging=None) identity path, with an explicit candidate set
             // so this test cannot affect any developer's live daemons.
             processes.push(open_test_lifecycle_process(&mut child, None));
@@ -1116,14 +1141,15 @@ use super::*;
         let exe = dir.join("turbo-lean");
         fs::copy("/bin/bash", &exe).unwrap();
         fs::write(dir.join("serve"), "read -t 30\n").unwrap();
-        let mut child = Command::new(&exe)
-            .arg("serve")
-            .current_dir(&dir)
-            .env("TURBO_LEAN_DAEMON", "1")
-            .stdin(std::process::Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap();
+        let mut child = spawn_retrying_text_file_busy(
+            Command::new(&exe)
+                .arg("serve")
+                .current_dir(&dir)
+                .env("TURBO_LEAN_DAEMON", "1")
+                .stdin(std::process::Stdio::piped())
+                .process_group(0),
+        )
+        .unwrap();
         let state = dir.join("zygote_daemon.json");
         let info = LocalZygoteDaemonInfo {
             addr: String::new(),
