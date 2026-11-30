@@ -510,6 +510,32 @@ def trial_failed(r) -> bool:
     return False
 
 
+def phase_deltas(base_phases, new_phases):
+    """Per-phase baseline -> new medians of one cell, for the phases both sides measured.
+
+    `phases_ms_median` holds the median of each phase of the check's
+    `phase_timings.phases_ms`. Only that median is recorded per phase, so a phase
+    has no measured band and no verdict word: like the M1b noise verdict this is
+    reported next to the mode gate, which decides. A phase on one side only, or
+    without a finite non-negative median on both, has nothing to compare.
+    """
+    if not isinstance(base_phases, dict) or not isinstance(new_phases, dict):
+        return {}
+
+    def usable(x):
+        return (isinstance(x, (int, float)) and not isinstance(x, bool)
+                and math.isfinite(x) and x >= 0)
+
+    out = {}
+    for name in sorted(base_phases, key=str):
+        b, n = base_phases[name], new_phases.get(name)
+        if usable(b) and usable(n):
+            out[name] = {"baseline_median_ms": b, "new_median_ms": n,
+                         "delta_ms": round(n - b, 1),
+                         "delta_pct": round(100.0 * (n - b) / b, 2) if b else None}
+    return out
+
+
 def compare_run(baseline, res):
     """Gate `res` against `baseline`. Never passes a comparison it skipped."""
     verdict = {
@@ -647,6 +673,9 @@ def compare_run(baseline, res):
                 nc = noise_cell(b_runs, r_runs)
                 gate["noise"] = {k: nc[k] for k in ("verdict", "noise_floor_pct",
                                                     "exceeds_noise_floor")}
+            phases = phase_deltas(b.get("phases_ms_median"), r.get("phases_ms_median"))
+            if phases:  # informational: a phase regression the mode median hides
+                gate["phases"] = phases
             if cls == "regressed":
                 gate["over_by_ms"] = round(new - tol, 1)
                 verdict["regressions"].append(f"{wid}/{mode}")
