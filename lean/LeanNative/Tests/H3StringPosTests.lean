@@ -171,9 +171,9 @@ reference count untouched. -/
 theorem extract_fresh_object :
     resultStr (PosSym.utf8Extract.sem .x86_64 [.objPtr srcId, .u64 (tagSmallWord 0),
         .u64 (tagSmallWord 4)] srcHeap) = some "L∃" ∧
-      rcAfter (PosSym.utf8Extract.sem .x86_64 [.objPtr srcId, .u64 (tagSmallWord 0),
+      PosSym.rcAfter (PosSym.utf8Extract.sem .x86_64 [.objPtr srcId, .u64 (tagSmallWord 0),
         .u64 (tagSmallWord 4)] srcHeap) freshId = some 1 ∧
-      rcAfter (PosSym.utf8Extract.sem .x86_64 [.objPtr srcId, .u64 (tagSmallWord 0),
+      PosSym.rcAfter (PosSym.utf8Extract.sem .x86_64 [.objPtr srcId, .u64 (tagSmallWord 0),
         .u64 (tagSmallWord 4)] srcHeap) srcId = some 1 := by
   decide
 

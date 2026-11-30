@@ -205,7 +205,7 @@ def strAfter (r : Except UBError (Val × HeapState)) (id : Nat) : Option String 
   | .error _ => none
 
 /-- The reference count of `id` after a runtime step, for differential checks. -/
-def rcAfter (r : Except UBError (Val × HeapState)) (id : Nat) : Option Nat :=
+def PosSym.rcAfter (r : Except UBError (Val × HeapState)) (id : Nat) : Option Nat :=
   match r with
   | .ok (_, st) => some (st.getObjRefCount id)
   | .error _ => none
