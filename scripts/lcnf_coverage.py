@@ -23,9 +23,13 @@ Methodology & Honesty Rules:
   to another local user function (`LetValue.fap`) to an `LNIR` `.call`. Rung **L2** gives both
   semantics a call table (`LEnv.funcs`, `evalCode`'s `FuncTable`) and proves the call case
   (`lowerLocalCall_sound`, module theorem `H1.callRefinement`) for callees with a scalar or tuple
-  result. The per-declaration `lowerRealLCNFDecl_sound` that the driver measures runs with empty
-  tables, where a local call still evaluates to `unsupportedCall`; its conclusion stays vacuous for
-  such declarations, so they remain classified `lowered_vacuous_local_call` under `lowered_unproved`.
+  result. The empty-table `lowerRealLCNFDecl_sound` is vacuous on such declarations (a local call
+  evaluates to `unsupportedCall`). H3.1 adds `lowerRealLCNFDecl_sound_rt`, the same theorem
+  quantified over every related pair of call tables (`FuncsRel`); the driver counts a declaration
+  whose only local calls are self calls as `proved` (`H1.recRefinement` on the one-entry module,
+  lowered under the same context and fuel). Calls to other in-group declarations stay
+  `lowered_vacuous_local_call` under `lowered_unproved`: the driver lowers each declaration under
+  its own context, while `recRefinement` needs one shared module context.
 - H1.0b: the external `leanprover-community/batteries` library pinned by
   `verification/c2-lake-packages/batteries` (`PINNED_BATTERIES_REV`) is the `external_batteries`
   corpus. With its `lake build Batteries` tree present it is measured live, with a breakdown of
@@ -66,14 +70,14 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `lowerPureCode`. `batteries` is the in-toolchain `Init.Data` / `Std.Data` subcorpus;
 # `external_batteries` is the pinned external Batteries library (H1.0b).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
-    "matrix": {"min_proved": 32, "max_lowered_unproved": 2},
+    "matrix": {"min_proved": 33, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (16, 1773),
             "max_lowered_unproved": 65,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1092, 3696), "max_lowered_unproved": 2582},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1093, 3696), "max_lowered_unproved": 2582},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -141,16 +145,16 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "f98f5151cf00d80221840d04950c21ab3cf7c1aadd232e42b3c521a55f8b5985",
-    "lean/LeanNative/IR/RealLCNFSemantics.lean": "8ec9cdb5af0fe534a457e20e7397c7ef2bab76ccb1f4a1825e0633c5759ab1a3",
-    "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "be428a80da2953ec4d55c472df4f50c6f1c36b19031886f88debb9ccb594eab4",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "17804c0a723e03ebab7173691487273ed57847aa83df579bae367049e33c16b1",
+    "lean/LeanNative/IR/RealLCNFSemantics.lean": "ea87d5a8d1964993cd6548ba397a9457cc1cd65f2bdfffb1c7944ba047aeef8a",
+    "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "3eeb8a341844083c6e947ae1f58e6d5d2c1d290aed5b01cc90d54807e116df07",
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "746f87bf370c95dfc10ccb9b330140220e4291474f1c94290dba48f0c4a9a980",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "2b93e9817d5f2990dc4855e5216a472c654a2ad4ccfc1d9f59501ac1b1446f84",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "a33fd43557bd23a1477ce0cfefde64d529adc298662c4dbe7604f13034d00840",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "1fc073b76ebe47880b48dffc7b6f9a6b3c222a5a764158d2bcd028511da92783",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "981dc3542d6bfbb037a58cd4fa6dcb604376e3538e33b53ecc32ae43b508d7a3",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -369,10 +373,10 @@ LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
         "id": "LetValue.fap.local_call",
         "category": "LetValue",
         "construct": "Lean.Compiler.LCNF.LetValue.fap (call to local user declaration in ctx.localCallees)",
-        "status": "lowered_unproved",
-        "evidence_file": "lean/LeanNative/IR/RealLCNFSemantics.lean",
-        "evidence_symbol": "if (ctx.findLocalCallee? fn).isSome then",
-        "notes": "Lowered to LNIRExpr.call; proved under call tables (lowerLocalCall_sound, H1.callRefinement) for callees with scalar or tuple results. Heap-result callees and the empty-table lowerRealLCNFDecl_sound remain vacuous (evalLetValue returns .error (.unsupportedCall fn.toString)).",
+        "status": "proved",
+        "evidence_file": "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean",
+        "evidence_symbol": "lowerRealLCNFDecl_sound_rt",
+        "notes": "Lowered to LNIRExpr.call; proved under every related pair of call tables (lowerLocalCall_sound, lowerRealLCNFDecl_sound_rt, H1.callRefinement, H1.recRefinement) for callees with scalar, tuple or (H3.1, Stage 1D) heap-pointer results. The per-declaration driver counts a declaration as proved when its only local calls are self calls (one-entry module, same context and fuel); calls to other in-group declarations stay lowered_unproved until the driver lowers whole modules under one shared context.",
     },
     {
         "id": "LetValue.fap.gf_simd",
@@ -711,6 +715,9 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
       callGraph := callGraph.insert d.name
         ((collectLocalCalleesInto localSet {} c).toList.filter (· != d.name))
   let mut tot := 0; let mut prv := 0; let mut unp := 0; let mut rej := 0; let mut cyc := 0
+  -- Pass 1: lower every declaration; record which lowered and which call in-group functions.
+  let mut lowered : Std.HashSet Name := {}
+  let mut callers : Array Name := #[]
   for (_, d) in corpusDecls do
     tot := tot + 1
     if declInMutualCycle callGraph d.name then
@@ -727,13 +734,23 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
       let r ← runCoreOnEnv env (ingestLCNFImpureDecl d localCallees .x86_64 true)
       match r with
       | .ok _ =>
+        lowered := lowered.insert d.name
         let hasCall := match d.value with | .code c => codeHasLocalCall localSet c | .extern _ => false
-        if hasCall then unp := unp + 1 else prv := prv + 1
+        if hasCall then callers := callers.push d.name else prv := prv + 1
       | .error e =>
         rej := rej + 1
         if emitReasons then
           let firstLine := (e.splitOn "\n").headD ""
           IO.println s!"AUDIT_REJECT:lowerer:{firstLine}"
+  -- Pass 2 (H3.1, `lowerRealLCNFDecl_sound_rt` + `H1.recRefinement`): a lowered declaration whose
+  -- only local calls are to itself is proved: the one-entry module `[(d, sym)]` is lowered under
+  -- the very context and fuel the bridge used for `d`, so `recRefinement` supplies related tables
+  -- at every depth and the theorem's conclusion is not vacuous. A call to another in-group
+  -- declaration stays `lowered_unproved` (vacuous): this driver lowers each declaration under its
+  -- own context, while `recRefinement` needs the whole module lowered under one shared context.
+  -- (`callGraph` drops self-edges, so "self calls only" is an empty in-group callee list.)
+  for n in callers do
+    if (callGraph.getD n []).isEmpty && lowered.contains n then prv := prv + 1 else unp := unp + 1
   return (tot, prv, unp, rej, cyc)
 """
 

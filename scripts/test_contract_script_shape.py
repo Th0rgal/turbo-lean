@@ -26,8 +26,9 @@ CONTRACT_SH = SCRIPTS_DIR / "verify_roadmap_contract.sh"
 CONTRACT_D = SCRIPTS_DIR / "contract.d"
 
 # The gate headers exactly as the unmodified script prints them, in order.
-# Ten numbered gates plus the "[2b/10]" sub-gate of gate 2 and the "[3b/10]"
-# and "[3c/10]" sub-gates of gate 3 (W2-H1.4, H3.2-0).
+# Ten numbered gates plus the "[2b/10]" sub-gate of gate 2, the "[3b/10]"
+# and "[3c/10]" sub-gates of gate 3 (W2-H1.4, H3.2-0), and the H3.1 native
+# differential sub-header of gate 10.
 EXPECTED_GATE_HEADERS = [
     "=== [1/10] Spec & Documentation Pinning Ratchet (Contract V1) ===",
     "=== [2/10] Multi-Hop Vacuity, Tightness & Packing Audit (audit-spec v2) ===",
@@ -43,6 +44,7 @@ EXPECTED_GATE_HEADERS = [
     "=== [8/10] Stage 3 GPU/TPU Differential (ptxas, OpenXLA StableHLO, Metal MSL 3.0) & LNSym / Sail-RISC-V / ConLeche Bridge Gates ===",
     "=== [9/10] Stage 4 Target-IR 4-Backend Differential & Sanitizer/UB Fuzzing Gate ===",
     "=== [10/10] Stage 5 Unwrapped libleanrt.a HeapObj/ABI ASan/LSan/UBSan & TSan Stress Gate ===",
+    "=== [10/10] H3.1 recursive heap ADTs: native LLVM vs stock Lean under ASan/UBSan/LSan (+ seeded mutants) ===",
 ]
 
 # The one summary line printed after the last gate, on success only.
@@ -87,7 +89,7 @@ EXPECTED_FRAGMENT_HASHES = {
     "70_llvm_alive2_leanmlir.sh": "78bdb696aa1e89b2300de270d9284902a58dd5a5aeb5bee78ed79cb1b89e0ca2",
     "80_gpu_tpu_bridges.sh": "c9887ba4b3fa22d0fb6e2c10d4de9fc952a4ca47895c5fff570003e08863b798",
     "90_target_ir_fuzz.sh": "d547e8e891d7443383ce86f125718c6b2c69439b850f36303584297e88b8c278",
-    "99_heapobj_sanitizers.sh": "e38b638d6d2cba43b8939e90afef0c860b666e7faa91b1198bbb3fa0105e36e2",
+    "99_heapobj_sanitizers.sh": "e07708b3ec4bab7a30e67b4ec28069b1c87d2cc5262413fa0287620d7911572e",
 }
 
 ECHO_HEADER_RE = re.compile(r'^echo "(=== .* ===)"\s*$', re.MULTILINE)

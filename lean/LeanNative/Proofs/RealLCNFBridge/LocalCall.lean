@@ -115,7 +115,7 @@ theorem evalLocalCall_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (hst 
   | none => rw [hf] at h_eval; exact nomatch h_eval
   | some f =>
     rw [hf] at h_eval
-    cases hsc : isUnboxedScalarOrTuple (lowerGroundImpureTypeWith ctx declTy) <;>
+    cases hsc : localCallRetOk ctx (lowerGroundImpureTypeWith ctx declTy) <;>
       simp only [hsc, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte] at h_eval
     · exact nomatch h_eval
     cases hj : evalJpArgs lenv.vals args.toList with
@@ -124,7 +124,10 @@ theorem evalLocalCall_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (hst 
       rw [hj] at h_eval; dsimp only at h_eval
       cases hc : f vs hst with
       | error _ => rw [hc] at h_eval; exact nomatch h_eval
-      | ok p => rw [hc] at h_eval; dsimp only [Except.map] at h_eval; exact ⟨f, vs, p.1, p.2, rfl, rfl, hc, h_eval⟩
+      | ok p =>
+        rw [hc] at h_eval; dsimp only [Except.map] at h_eval
+        simp only [Bool.and_self, ite_true, ite_self] at h_eval
+        exact ⟨f, vs, p.1, p.2, rfl, rfl, hc, h_eval⟩
 
 /-- The `.fap` arm of `lowerImpureStepPure` for `let x : declTy := fn args` with `fn ↦ sym` in `ctx.localCallees`. -/
 def lowerLocalCallStep (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState) (fvarId : Lean.FVarId)

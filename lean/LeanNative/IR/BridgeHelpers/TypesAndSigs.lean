@@ -275,7 +275,15 @@ def isStage1DHeapFieldExpr (env : Lean.Environment) (arch : TargetArch) (e : Lea
     if tyContainsUSize ty && !archSupportsUSize arch then false
     else isSupportedStage1BScalarOrTuple ty arch
 
-def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (e : Lean.Expr) : Bool :=
+/-- Fuel-bounded H3.1 recogniser of a Stage 1D heap ADT. `fuel` bounds how many distinct
+    inductives a field chain may visit; `seen` holds the inductives under inspection, so a
+    recursive field (`MyList.cons _ (t : MyList)`) or a field of a sibling in the same mutual
+    block is accepted as a boxed `objPtr` slot instead of looping. Nested inductives (`List Expr`
+    fields) and indexed families stay rejected. -/
+def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch) :
+    Nat → List Lean.Name → Lean.Expr → Bool
+  | 0, _, _ => false
+  | fuel + 1, seen, e =>
   if isClosureOrRuntimeNatExpr e || isSignedScalarTypeExpr e then false
   else
     let fn := e.getAppFn
@@ -290,10 +298,18 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
       else
         match env.find? declName with
         | some (.inductInfo ival) =>
-          if ival.isRec || ival.numIndices != 0 || ival.ctors.length < 2 || ival.ctors.length > 255 ||
-             args.length != ival.numParams then
+          if ival.numNested != 0 || ival.numIndices != 0 ||
+             ival.ctors.length < 2 || ival.ctors.length > 255 || args.length != ival.numParams then
             false
           else
+            let seen' := ival.all ++ declName :: seen
+            -- A boxed heap-ADT field: a sibling of the mutual block / an enclosing inductive, or
+            -- (within fuel) another supported heap ADT.
+            let heapAdtField (dom : Lean.Expr) : Bool :=
+              match dom.getAppFn with
+              | .const fName _ =>
+                seen'.contains fName || isSupportedStage1DHeapAdtExprAux env arch fuel seen' dom
+              | _ => false
             let rec checkCtorFields (k : Nat) (t : Lean.Expr) : Bool :=
               match k, t with
               | 0, _ => true
@@ -302,7 +318,8 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
                   (isStage1DHeapObjectFieldExpr env arch dom ||
                    -- C1.2: direct `UIntN`/`USize` fields live in `scalarFields` (`getCtorLayout` usize/scalar slots)
                    (isStage1DHeapFieldExpr env arch dom &&
-                    [LNIRType.i8, .i16, .i32, .i64, .usize].contains (lowerImpureType dom (some env))))
+                    [LNIRType.i8, .i16, .i32, .i64, .usize].contains (lowerImpureType dom (some env))) ||
+                   heapAdtField dom)
               | _, _ => false
             let hasPayload := ival.ctors.any fun cName =>
               match env.find? cName with
@@ -316,6 +333,9 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
               | _ => false
         | _ => false
     | _ => false
+
+def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (e : Lean.Expr) : Bool :=
+  isSupportedStage1DHeapAdtExprAux env arch 4 [] e
 
 def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch) : Bool :=
   if (Lean.getExportNameFor? env declName).isSome || LeanNative.Runtime.hasForeignImpl env declName then false

@@ -31,6 +31,11 @@ open LeanNative.Semantics
 inductive TestOnlyFaultHook where
   | none
   | flipUInt64AddToSub
+  /-- H3.1 heap mutants (first site only): drop an `inc`, double a `dec`, write tag `0` for `cidx > 0`
+      (a ctor allocation or a `setTag`). -/
+  | droppedInc
+  | doubleDec
+  | wrongCtorTag
   deriving Repr, DecidableEq, Inhabited
 
 /-- Failure classes so both-side failures can be classified into `agreed_failure` vs `mismatch`. -/
@@ -289,9 +294,21 @@ inductive GroundDomType where
   | enumInduct (indName : Name) (ctors : List (Name × Nat))
   | tupleStruct (indName : Name) (ctorName : Name) (fields : List GroundDomType)
   | rcAdt (indName : Name) (ctors : List (Name × Nat × List GroundDomType))
+  /-- H3.1: a field whose type is an enclosing (self or mutual-sibling) `rcAdt`, resolved through a
+      `DomScope` so recursive inductives have a finite description. -/
+  | recRef (indName : Name)
   deriving Repr, Inhabited
 
+/-- The enclosing `rcAdt`s a `recRef` may name, innermost first. -/
+abbrev DomScope := List (Name × GroundDomType)
+
 namespace GroundDomType
+
+/-- Every constructor name of an `rcAdt`/`tupleStruct` reachable through field domains. -/
+partial def allCtorNames : GroundDomType → List Name
+  | .rcAdt _ ctors => ctors.flatMap fun (cn, _, fs) => cn :: fs.flatMap allCtorNames
+  | .tupleStruct _ cn fs => cn :: fs.flatMap allCtorNames
+  | _ => []
 
 partial def toLNIRType : GroundDomType → LNIRType
   | .bool => .i1
@@ -305,10 +322,10 @@ partial def toLNIRType : GroundDomType → LNIRType
   -- LCNF represents a single-field structure by its field (`hasTrivialStructure?`).
   | .tupleStruct _ _ [f] => toLNIRType f
   | .tupleStruct _ _ fs => .tuple (fs.map toLNIRType)
-  | .rcAdt _ _ => .objPtr
+  | .rcAdt _ _ | .recRef _ => .objPtr
 
 partial def usesRcAdt : GroundDomType → Bool
-  | .rcAdt _ _ => true
+  | .rcAdt _ _ | .recRef _ => true
   | .tupleStruct _ _ fs => fs.any usesRcAdt
   | _ => false
 
@@ -322,12 +339,51 @@ def toExprType : GroundDomType → Expr
   | .unit => mkConst ``Unit
   | .enumInduct nm _ => mkConst nm
   | .tupleStruct nm _ _ => mkConst nm
-  | .rcAdt nm _ => mkConst nm
+  | .rcAdt nm _ | .recRef nm => mkConst nm
+
+/-- Resolve a `recRef` against the enclosing `rcAdt`s. -/
+def resolve (scope : DomScope) : GroundDomType → GroundDomType
+  | .recRef n => ((scope.find? (·.1 == n)).map Prod.snd).getD (.recRef n)
+  | d => d
+
+/-- The scope of `d`'s fields: `d` itself is enclosing when it is an `rcAdt`. -/
+def enter (scope : DomScope) : GroundDomType → DomScope
+  | d@(.rcAdt n _) => (n, d) :: scope
+  | _ => scope
+
+/-- Byte size of a constructor scalar field (`getCtorLayout`'s `.scalar sz`), `none` for an object
+    field; `usize` fields have their own slots (`some 0`). -/
+def scalarSize? : GroundDomType → Option Nat
+  | .bool | .uint8 => some 1
+  | .uint16 => some 2
+  | .uint32 => some 4
+  | .uint64 => some 8
+  | .usize => some 0
+  | .enumInduct _ ctors => if ctors.length ≤ 256 then some 1 else none
+  | .tupleStruct _ _ [f] => scalarSize? f
+  | _ => none
+
+/-- Stock Lean's constructor layout (`Lean.Compiler.LCNF.getCtorLayout`) for fields `fs`: each field's
+    slot as `(isObject, index)` into `HeapObj.objFields` / `HeapObj.scalarFields`. Objects keep their
+    order; `usize` slots come first among the scalars, then the sized scalars by decreasing size
+    (declaration order within one size), as `RcCtorLayoutSpec.scalarSlots` orders them by offset. -/
+def fieldPlacement (fs : List GroundDomType) : List (Bool × Nat) :=
+  let sizes := fs.map scalarSize?
+  let numUsize := (sizes.filter (· == some 0)).length
+  let rank (i : Nat) (sz : Nat) : Nat :=
+    if sz == 0 then ((sizes.take i).filter (· == some 0)).length
+    else numUsize + (sizes.zipIdx.filter fun (s?, j) => match s? with
+      | some s => s != 0 && (s > sz || (s == sz && j < i))
+      | none => false).length
+  sizes.zipIdx.map fun (s?, i) => match s? with
+    | some sz => (false, rank i sz)
+    | none => (true, ((sizes.take i).filter (·.isNone)).length)
 
 end GroundDomType
 
 /-- Classify an elaborated Lean `Expr` type into a `GroundDomType` if supported. -/
-partial def classifyGroundDomType (env : Environment) (depth : Nat) (tyExpr : Expr) : Option GroundDomType := do
+partial def classifyGroundDomType (env : Environment) (depth : Nat) (tyExpr : Expr)
+    (visiting : List Name := []) : Option GroundDomType := do
   guard (depth > 0)
   let e := tyExpr.consumeMData
   let fn := e.getAppFn.consumeMData
@@ -342,14 +398,18 @@ partial def classifyGroundDomType (env : Environment) (depth : Nat) (tyExpr : Ex
     else if nm == ``USize && args.isEmpty then some .usize
     else if (nm == ``Unit || nm == ``PUnit) && args.isEmpty then some .unit
     else if nm == ``Prod && args.size == 2 then
-      let tA ← classifyGroundDomType env (depth - 1) args[0]!
-      let tB ← classifyGroundDomType env (depth - 1) args[1]!
+      let tA ← classifyGroundDomType env (depth - 1) args[0]! visiting
+      let tB ← classifyGroundDomType env (depth - 1) args[1]! visiting
       guard (!tA.usesRcAdt && !tB.usesRcAdt)
       some (.tupleStruct ``Prod ``Prod.mk [tA, tB])
+    else if args.isEmpty && visiting.contains nm then some (.recRef nm)
     else if args.isEmpty then
       match env.find? nm with
       | some (.inductInfo ival) =>
-        if ival.isRec || ival.numParams > 0 || ival.numIndices > 0 || ival.ctors.isEmpty then
+        -- H3.1: recursive and mutual inductives are admitted (fields naming an enclosing type
+        -- become `recRef`); nested, indexed, parametric and unsafe ones are not.
+        if ival.numNested > 0 || ival.isUnsafe || ival.numParams > 0 || ival.numIndices > 0 ||
+            ival.ctors.isEmpty then
           none
         else
           let ctorInfos ← ival.ctors.mapM fun cn =>
@@ -358,10 +418,10 @@ partial def classifyGroundDomType (env : Environment) (depth : Nat) (tyExpr : Ex
             | _ => none
           if ctorInfos.all (fun (_, cv) => cv.numFields == 0) then
             some (.enumInduct nm (ctorInfos.map fun (cn, cv) => (cn, cv.cidx)))
-          else if ctorInfos.length == 1 then
+          else if ctorInfos.length == 1 && !ival.isRec then
             let (cn, cv) := ctorInfos.head!
             if cv.numFields ≥ 1 && cv.numFields ≤ 8 then
-              let fieldTys ← extractForallFieldTypes env (depth - 1) cv.type
+              let fieldTys ← extractForallFieldTypes env (depth - 1) cv.type visiting
               if fieldTys.all (fun ft => !ft.usesRcAdt) then
                 some (.tupleStruct nm cn fieldTys)
               else
@@ -370,19 +430,22 @@ partial def classifyGroundDomType (env : Environment) (depth : Nat) (tyExpr : Ex
           else
             let specs ← ctorInfos.mapM fun (cn, cv) => do
               guard (cv.numFields ≤ 8)
-              let fieldTys ← extractForallFieldTypes env (depth - 1) cv.type
-              guard (!fieldTys.any GroundDomType.usesRcAdt)
+              let fieldTys ← extractForallFieldTypes env (depth - 1) cv.type (nm :: visiting)
+              -- A heap-ADT field is either free of heap ADTs or is itself one (a pointer slot,
+              -- possibly a `recRef` to an enclosing type); heap ADTs buried in tuples are not modeled.
+              guard (fieldTys.all fun f => !f.usesRcAdt || f matches .rcAdt .. | .recRef _)
               return (cn, cv.cidx, fieldTys)
             some (.rcAdt nm specs)
       | _ => none
     else none
   | _ => none
 where
-  extractForallFieldTypes (env : Environment) (d : Nat) (e : Expr) : Option (List GroundDomType) :=
+  extractForallFieldTypes (env : Environment) (d : Nat) (e : Expr) (vis : List Name) :
+      Option (List GroundDomType) :=
     match e.consumeMData with
     | .forallE _ dom body _ => do
-      let ft ← classifyGroundDomType env d dom
-      let rest ← extractForallFieldTypes env d body
+      let ft ← classifyGroundDomType env d dom vis
+      let rest ← extractForallFieldTypes env d body vis
       some (ft :: rest)
     | _ => some []
 
@@ -475,9 +538,13 @@ partial def toString : CanonicalVal → String
 
 end CanonicalVal
 
-/-- Generate sample `BridgedVal` values for a `GroundDomType`. -/
-partial def sampleValuesForDom (ctx : RealBridgeCtx) (dom : GroundDomType) : List BridgedVal :=
-  match dom with
+/-- Generate sample `BridgedVal` values for a `GroundDomType`. `scope` resolves `recRef` fields and
+    `depth` bounds the nesting of recursive values (H3.1); at depth `0` a recursive type only offers its
+    nullary constructors. Top-level heap values (`top`) are also offered shared (`rc = 2`), so the
+    `isShared` slow paths of stock Lean's reset/reuse expansion are exercised. -/
+partial def sampleValuesForDom (ctx : RealBridgeCtx) (dom : GroundDomType) (scope : DomScope := [])
+    (depth : Nat := 3) (top : Bool := true) : List BridgedVal :=
+  match dom.resolve scope with
   | .bool =>
     [ { expr := mkConst ``Bool.false
       , reprStr := "false"
@@ -528,8 +595,9 @@ partial def sampleValuesForDom (ctx : RealBridgeCtx) (dom : GroundDomType) : Lis
       , reprStr := cn.toString
       , leanArgText := cn.toString
       , mkVal := fun st => .ok (.u64 cidx.toUInt64, st) }
+  | .recRef _ => []
   | .tupleStruct indName ctorName fields =>
-    let perField := fields.map (sampleValuesForDom ctx)
+    let perField := fields.map (sampleValuesForDom ctx · scope depth false)
     let combos := buildFieldCombos perField 4
     combos.map fun fvals =>
       let appExpr :=
@@ -557,16 +625,20 @@ partial def sampleValuesForDom (ctx : RealBridgeCtx) (dom : GroundDomType) : Lis
           match vs with
           | [v] => return (v, curSt)
           | _ => return (.tuple vs, curSt) }
-  | .rcAdt indName ctors =>
-    ctors.flatMap fun (cn, cidx, fields) =>
+  | dom'@(.rcAdt indName ctors) =>
+    let inner := dom'.enter scope
+    let isRecField (f : GroundDomType) := f matches .recRef _
+    let vals := ctors.flatMap fun (cn, cidx, fields) =>
       if fields.isEmpty then
         [ { expr := mkConst cn
           , reprStr := cn.toString
           , leanArgText := cn.toString
           , mkVal := fun st => .ok (.u64 cidx.toUInt64, st) } ]
+      else if depth == 0 && fields.any isRecField then []
       else
-        let perField := fields.map (sampleValuesForDom ctx)
-        let combos := buildFieldCombos perField 2
+        let perField := fields.map fun f =>
+          sampleValuesForDom ctx f inner (if isRecField f then depth - 1 else depth) false
+        let combos := buildFieldCombos perField (if top then 3 else 2)
         combos.map fun fvals =>
           let appExpr :=
             if indName == ``Prod && fvals.length == 2 then
@@ -586,22 +658,23 @@ partial def sampleValuesForDom (ctx : RealBridgeCtx) (dom : GroundDomType) : Lis
                 let (v, st') ← fv.mkVal curSt
                 curSt := st'
                 fvs := fvs ++ [v]
-              -- Place object fields and scalar fields according to `spec`
+              -- Place each field in stock Lean's slot (`getCtorLayout`, see `fieldPlacement`).
               let mut objFields : List Val := List.replicate spec.objSlots (.u64 0)
               let mut scalarFields : List Val := List.replicate spec.scalarSlots.length (.u64 0)
-              let mut objIdx := 0
-              let mut scalarIdx := 0
-              for (_, fv) in fields.zip fvals.zipIdx do
-                let (_, fieldPos) := fv
-                let val := fvs[fieldPos]!
-                if objIdx < spec.objSlots then
-                  objFields := objFields.set objIdx val
-                  objIdx := objIdx + 1
-                else if scalarIdx < scalarFields.length then
-                  scalarFields := scalarFields.set scalarIdx val
-                  scalarIdx := scalarIdx + 1
+              for ((isObj, slot), val) in (GroundDomType.fieldPlacement fields).zip fvs do
+                if isObj then objFields := objFields.set slot val
+                else scalarFields := scalarFields.set slot val
               let (objId, st') := curSt.allocHeapCtor cidx objFields scalarFields
               return (.objPtr objId, st') }
+    -- Shared variants: the caller keeps a second reference to the root object.
+    let shared := if !top then [] else (vals.filter (·.reprStr.endsWith ")")).take 3 |>.map fun bv =>
+      { bv with reprStr := bv.reprStr ++ "^shared"
+                mkVal := fun st => do
+                  let (v, st') ← bv.mkVal st
+                  match v with
+                  | .objPtr objId => return (v, ← (st'.incRefObj objId 1).mapError reprStr)
+                  | _ => return (v, st') }
+    vals ++ shared
 where
   buildFieldCombos (lists : List (List BridgedVal)) (maxCount : Nat) : List (List BridgedVal) :=
     match lists with
@@ -616,9 +689,11 @@ where
         | _, _ => none
 
 /-- Decode a `RealLCNFSemantics` `(Val, HeapState)` into a `CanonicalVal` according to `GroundDomType`. -/
-partial def decodeLCNFVal (ctx : RealBridgeCtx) (dom : GroundDomType) (v : Val) (st : HeapState) :
-    Except String CanonicalVal :=
-  match dom with
+partial def decodeLCNFVal (ctx : RealBridgeCtx) (dom : GroundDomType) (v : Val) (st : HeapState)
+    (scope : DomScope := []) (fuel : Nat := 4096) : Except String CanonicalVal :=
+  if fuel == 0 then .error "decode depth exhausted (cyclic heap value?)" else
+  match dom.resolve scope with
+  | .recRef n => .error s!"unresolved recursive reference {n}"
   | .bool =>
     match v with
     | .bool b => .ok (.bool b)
@@ -691,7 +766,7 @@ partial def decodeLCNFVal (ctx : RealBridgeCtx) (dom : GroundDomType) (v : Val) 
               out := out ++ [c]
             .ok (.tuple out)
       | other => .error s!"expected tuple from LCNF, got {reprStr other}"
-  | .rcAdt indName ctors =>
+  | dom'@(.rcAdt indName ctors) =>
     match v with
     | .u64 n =>
       match ctors.find? (fun (_, cidx, fs) => cidx == n.toNat && fs.isEmpty) with
@@ -705,9 +780,9 @@ partial def decodeLCNFVal (ctx : RealBridgeCtx) (dom : GroundDomType) (v : Val) 
         | none => .error s!"unknown heap ctor tag {obj.tag} for {indName}"
         | some (cn, cidx, fieldDoms) => do
           let mut out : List CanonicalVal := []
-          for (fdom, idx) in fieldDoms.zipIdx do
-            let rawFieldVal := (obj.objFields ++ obj.scalarFields)[idx]?.getD (.u64 0)
-            let cv ← decodeLCNFVal ctx fdom rawFieldVal st
+          for (fdom, (isObj, slot)) in fieldDoms.zip (GroundDomType.fieldPlacement fieldDoms) do
+            let rawFieldVal := (if isObj then obj.objFields else obj.scalarFields)[slot]?.getD (.u64 0)
+            let cv ← decodeLCNFVal ctx fdom rawFieldVal st (dom'.enter scope) (fuel - 1)
             out := out ++ [cv]
           .ok (.adtCtor indName cn cidx out)
     | other => .error s!"expected ADT value from LCNF, got {reprStr other}"
@@ -761,6 +836,10 @@ private structure RefProbeDef where
   nsPrefix : String
   defName : String
   rhs : String
+  /-- Probe result type: `UInt64` (flat probes) or `Nat` (H3.1 packed encodings of heap ADTs). -/
+  ty : String := "UInt64"
+  /-- Generated helper definitions `(name, text)` the probe needs (deduplicated by name). -/
+  helpers : List (String × String) := []
 
 /-- One generated skip-probe definition: probes whether Lean's compiled evaluator accepts a full
     application of a declaration the project interpreter refused (result used as a boolean). -/
@@ -769,6 +848,59 @@ private structure SkipProbeDef where
   nsPrefix : String
   defName : String
   defText : String
+
+/-- Whether every constructor field of a heap ADT is a flat scalar, so per-field `UInt64` probes
+    reassemble it. Other heap ADTs (recursive, mutual, or with heap fields) use a packed encoding. -/
+private def flatAdtProbeable (ctors : List (Name × Nat × List GroundDomType)) : Bool :=
+  ctors.all fun (_, _, fs) => fs.all fun
+    | .bool | .uint8 | .uint16 | .uint32 | .uint64 | .usize | .unit => true
+    | _ => false
+
+/-- Name of the generated `List UInt64` encoder of heap ADT `ind` in a reference snippet. -/
+private def encoderName (ind : Name) : String :=
+  "__enc_" ++ ind.toString.replace "." "_"
+
+/-- H3.1: text of a `List UInt64` pre-order encoding of `var : dom` (constructor tags then fields;
+    scalars widened to `UInt64`), plus the encoder definitions of every heap ADT it reaches.
+    `decodeEncoded` reads the same order back. -/
+private partial def encodeText (scope : DomScope) (dom : GroundDomType) (var : String) (fresh : Nat)
+    (seen : List Name) : Option (String × List (String × String)) :=
+  match dom.resolve scope with
+  | .bool => some (s!"[if {var} then 1 else 0]", [])
+  | .uint8 | .uint16 | .uint32 | .usize => some (s!"[{var}.toUInt64]", [])
+  | .uint64 => some (s!"[{var}]", [])
+  | .unit => some ("[0]", [])
+  | .enumInduct _ ctors =>
+    some ("[(match " ++ var ++ " with " ++
+      String.intercalate " " (ctors.map fun (cn, cidx) => s!"| {cn} => {cidx}") ++ " : UInt64)]", [])
+  | .tupleStruct _ ctorName fs => do
+    let vs := (List.range fs.length).map fun i => s!"t{fresh}_{i}"
+    let parts ← (fs.zip vs).mapM fun (f, v) => encodeText scope f v (fresh + 1) seen
+    some (s!"(match {var} with | {ctorName} {String.intercalate " " vs} => " ++
+      String.intercalate " ++ " (parts.map (·.1) ++ ["[]"]) ++ ")", parts.flatMap (·.2))
+  | .recRef n => some (s!"({encoderName n} {var})", [])
+  | d@(.rcAdt ind ctors) =>
+    let call := s!"({encoderName ind} {var})"
+    if seen.contains ind then some (call, []) else do
+      let inner := d.enter scope
+      let alts ← ctors.mapM fun (cn, cidx, fs) => do
+        let vs := (List.range fs.length).map fun i => s!"b_{i}"
+        let parts ← (fs.zip vs).mapM fun (f, v) => encodeText inner f v 0 (ind :: seen)
+        some (s!"  | {cn} {String.intercalate " " vs} => [{cidx}] ++ " ++
+          String.intercalate " ++ " (parts.map (·.1) ++ ["[]"]), parts.flatMap (·.2))
+      let defText := s!"partial def {encoderName ind} (x : {ind}) : List UInt64 := match x with\n" ++
+        String.intercalate "\n" (alts.map (·.1))
+      some (call, alts.flatMap (·.2) ++ [(encoderName ind, defText)])
+
+/-- Pack a `List UInt64` into one `Nat` (base `2^64`, leading sentinel `1`). -/
+private def packHelper : String × String :=
+  ("__pack_u64s", "def __pack_u64s (xs : List UInt64) : Nat := xs.foldl (fun acc x => acc * 18446744073709551616 + x.toNat) 1")
+
+/-- Inverse of `packHelper`. -/
+private partial def unpackU64s (n : Nat) (acc : List UInt64 := []) : Except String (List UInt64) :=
+  if n == 1 then .ok acc
+  else if n < 1 then .error "malformed packed encoding"
+  else unpackU64s (n / 18446744073709551616) (UInt64.ofNat (n % 18446744073709551616) :: acc)
 
 /-- Collect the probe definitions needed to reassemble a compiled-reference result of type `dom`
     from `UInt64`-valued probe definitions. `appText` is the fully applied declaration call and
@@ -837,7 +969,14 @@ private partial def collectReferenceProbes (nsPrefix : String) (dom : GroundDomT
                                        , rhs := s!"(match ({appText}) with | {ctorName} {binders} => {rhs})" }]
         | none => ok := false
       if ok then some fieldDefs else none
-  | .rcAdt _ ctors => fieldedAdtProbes ctors
+  | d@(.rcAdt _ ctors) =>
+    if flatAdtProbeable ctors then fieldedAdtProbes ctors
+    else do
+      let (encText, helpers) ← encodeText [] d "__r" 0 []
+      some [{ key := s!"{keyRoot}_enc", nsPrefix := nsPrefix, defName := s!"__ref_{keyRoot}_enc"
+            , ty := "Nat", rhs := s!"(let __r := {appText}; __pack_u64s {encText})"
+            , helpers := helpers ++ [packHelper] }]
+  | .recRef _ => none
 
 /-- Why a compiled-reference value could not be reassembled. A missing probe result means the probe
     never ran or the key layout drifted from `collectReferenceProbes`; it is a driver failure, never a
@@ -849,6 +988,40 @@ private inductive ReassembleError where
 private def ReassembleError.toString : ReassembleError → String
   | .missingProbe k => s!"missing reference probe result '{k}'"
   | .reference msg => msg
+
+/-- Read a canonical value of type `dom` from a pre-order `List UInt64` encoding (`encodeText`),
+    returning the unread suffix. Canonical shapes mirror `decodeLCNFVal`. -/
+private partial def decodeEncoded (arch : TargetArch) (scope : DomScope) (dom : GroundDomType) :
+    List UInt64 → Except String (CanonicalVal × List UInt64)
+  | [] => .error "truncated packed encoding"
+  | x :: rest =>
+    match dom.resolve scope with
+    | .bool => if x ≤ 1 then .ok (.bool (x == 1), rest) else .error s!"bad Bool {x}"
+    | .uint8 => .ok (.uint8 x.toUInt8, rest)
+    | .uint16 => .ok (.uint16 x.toUInt16, rest)
+    | .uint32 => .ok (.uint32 x.toUInt32, rest)
+    | .uint64 => .ok (.uint64 x, rest)
+    | .usize => .ok (.usize (if arch.isILP32 then x &&& 0xFFFFFFFF else x), rest)
+    | .unit => .ok (.unit, rest)
+    | .enumInduct ind _ => .ok (.enumTag ind x.toNat, rest)
+    | .recRef n => .error s!"unresolved recursive reference {n}"
+    | .tupleStruct _ _ fs => do
+      let mut cur := x :: rest
+      let mut out : List CanonicalVal := []
+      for f in fs do
+        let (c, cur') ← decodeEncoded arch scope f cur
+        out := out ++ [c]; cur := cur'
+      .ok (.tuple out, cur)
+    | d@(.rcAdt ind ctors) =>
+      match ctors.find? (fun (_, cidx, _) => cidx == x.toNat) with
+      | none => .error s!"reference ADT encoding has unknown tag {x} for {ind}"
+      | some (cn, cidx, fs) => do
+        let mut cur := rest
+        let mut out : List CanonicalVal := []
+        for f in fs do
+          let (c, cur') ← decodeEncoded arch (d.enter scope) f cur
+          out := out ++ [c]; cur := cur'
+        .ok (.adtCtor ind cn cidx out, cur)
 
 /-- Reassemble a `CanonicalVal` of type `dom` from compiled-reference probe results
     (mirroring `collectReferenceProbes`'s key layout and `decodeLCNFVal`'s canonical shapes). -/
@@ -890,8 +1063,18 @@ private partial def reassembleCanonicalFromE (ctx : RealBridgeCtx) (dom : Ground
         let cv ← reassembleCanonicalFromE ctx fdom lookup s!"{keyRoot}_f{j}"
         out := out ++ [cv]
       .ok (.tuple out)
-  | .rcAdt indName ctors =>
-    do
+  | .recRef n => .error (.reference s!"unresolved recursive reference {n}")
+  | d@(.rcAdt _ ctors) =>
+    if !flatAdtProbeable ctors then do
+      let n ← atKey s!"{keyRoot}_enc"
+      let xs ← (unpackU64s n).mapError .reference
+      match decodeEncoded ctx.arch [] d xs with
+      | .ok (c, []) => .ok c
+      | .ok (_, extra) => .error (.reference s!"packed encoding has {extra.length} trailing words")
+      | .error e => .error (.reference e)
+    else
+    match d with
+    | .rcAdt indName ctors => do
       let nT ← atKey s!"{keyRoot}_t"
       match ctors.find? (fun (_, cidx, _) => cidx == nT) with
       | none => .error (.reference s!"reference ADT probe returned unknown tag {nT} for {indName}")
@@ -901,6 +1084,7 @@ private partial def reassembleCanonicalFromE (ctx : RealBridgeCtx) (dom : Ground
           let cv ← reassembleCanonicalFromE ctx fdom lookup s!"{keyRoot}_c{nT}f{j}"
           out := out ++ [cv]
         .ok (.adtCtor indName cn cidx out)
+    | _ => .error (.reference "unreachable")
 
 private def reassembleCanonicalFrom (ctx : RealBridgeCtx) (dom : GroundDomType)
     (lookup : String → Option (Except String Nat)) (keyRoot : String) : Except String CanonicalVal :=
@@ -942,9 +1126,14 @@ private def runReferenceProbesIO (baseText : String) (refDefs : List RefProbeDef
   let items : List (String × String × String) :=
     (refDefs.map fun d => (d.key, fullName d.nsPrefix d.defName, d.defName)) ++
     (skipDefs.map fun d => (d.key, fullName d.nsPrefix d.defName, d.defName))
+  let natKeys := (refDefs.filter (·.ty == "Nat")).map (·.key)
   let callLines := items.map fun (key, full, bare) =>
-    s!"  lines := lines ++ [← tryOne \"{key}\" \"{full}\" \"{bare}\"]"
-  let evalBlock := String.intercalate "\n" (
+    let fn := if natKeys.contains key then "tryNat" else "tryOne"
+    s!"  lines := lines ++ [← {fn} \"{key}\" \"{full}\" \"{bare}\"]"
+  -- One `#eval` per 32 probes: a single `do` block over hundreds of probes (recursive-ADT corpora)
+  -- exceeds `maxRecDepth`. Each block appends its lines to the results file.
+  let chunks := (List.range ((callLines.length + 31) / 32)).map fun i => (callLines.drop (32 * i)).take 32
+  let evalBlockOf (calls : List String) : String := String.intercalate "\n" (
     "open Lean in" ::
     "#eval show Lean.MetaM Unit from do" ::
     "  let mkN (s : String) : Lean.Name := (s.splitOn \".\").foldl (fun n p => Lean.Name.str n p) Lean.Name.anonymous" ::
@@ -957,11 +1146,29 @@ private def runReferenceProbesIO (baseText : String) (refDefs : List RefProbeDef
     "    catch ex =>" ::
     "      let msg := (← ex.toMessageData.toString).replace \"\\n\" \" \"" ::
     "      pure s!\"{key} err {msg}\"" ::
+    "  let tryNat (key : String) (nmFull : String) (nmBare : String) : Lean.MetaM String := do" ::
+    "    let env ← Lean.getEnv" ::
+    "    let nm := if env.constants.map₂.contains (mkN nmFull) then mkN nmFull else mkN nmBare" ::
+    "    try" ::
+    "      let v ← Lean.Meta.evalExpr Nat (Lean.mkConst ``Nat) (Lean.mkConst nm)" ::
+    "      pure s!\"{key} ok {v}\"" ::
+    "    catch ex =>" ::
+    "      let msg := (← ex.toMessageData.toString).replace \"\\n\" \" \"" ::
+    "      pure s!\"{key} err {msg}\"" ::
     "  let mut lines : List String := []" ::
-    callLines ++
-    [s!"  IO.FS.writeFile \"{pathStr}\" (String.intercalate \"\\n\" lines ++ \"\\n\")"])
-  let defLines :=
-    (refDefs.map fun d => s!"def {d.defName} : UInt64 := {d.rhs}") ++
+    calls ++
+    [s!"  let h ← IO.FS.Handle.mk \"{pathStr}\" .append",
+     "  h.putStr (String.intercalate \"\\n\" lines ++ \"\\n\")"])
+  let evalBlock := String.intercalate "\n\n" ((if chunks.isEmpty then [[]] else chunks).map evalBlockOf)
+  let helperDefs := (refDefs.flatMap (·.helpers)).foldl
+    (fun acc (n, t) => if acc.any (·.1 == n) then acc else acc ++ [(n, t)]) ([] : List (String × String))
+  -- Encoders of mutual heap ADTs reference each other: one `mutual` block holds every `partial` one.
+  let encDefs := helperDefs.filter (·.1.startsWith "__enc_")
+  let otherDefs := helperDefs.filter (!·.1.startsWith "__enc_")
+  let helperLines :=
+    (if encDefs.isEmpty then [] else ["mutual"] ++ encDefs.map (·.2) ++ ["end"]) ++ otherDefs.map (·.2)
+  let defLines := helperLines ++
+    (refDefs.map fun d => s!"def {d.defName} : {d.ty} := {d.rhs}") ++
     (skipDefs.map fun d => d.defText)
   let snippet := "import Lean\n" ++ baseText ++ "\n" ++ String.intercalate "\n" defLines ++ "\n\n" ++ evalBlock ++ "\n"
   -- Elaborated by a child `lean` process: re-importing `Lean` and running a nested `#eval` a
@@ -989,8 +1196,8 @@ private def runReferenceProbesIO (baseText : String) (refDefs : List RefProbeDef
 
 /-- Secondary reference evaluator: evaluates an expression using Lean kernel reduction
     (`Meta.whnf` / `Meta.reduce`) and decodes into `CanonicalVal`. -/
-partial def evalAndDecodeKernelReductionM (arch : TargetArch) (dom : GroundDomType) (e : Expr) :
-    MetaM (Except String CanonicalVal) := do
+partial def evalAndDecodeKernelReductionM (arch : TargetArch) (dom : GroundDomType) (e : Expr)
+    (scope : DomScope := []) : MetaM (Except String CanonicalVal) := do
   let decodeNatExpr (t : Expr) : MetaM (Option Nat) := do
     let t' ← Meta.whnf t
     if let some n := t'.rawNatLit? then return some n
@@ -998,7 +1205,8 @@ partial def evalAndDecodeKernelReductionM (arch : TargetArch) (dom : GroundDomTy
     let tRed ← Meta.reduce t' (explicitOnly := false)
     if let some n := tRed.rawNatLit? then return some n
     return evalClosedNatExpr? tRed
-  match dom with
+  match dom.resolve scope with
+  | .recRef n => return .error s!"unresolved recursive reference {n}"
   | .bool =>
     let e' ← Meta.whnf e
     if e'.isConstOf ``Bool.true then return .ok (.bool true)
@@ -1058,11 +1266,11 @@ partial def evalAndDecodeKernelReductionM (arch : TargetArch) (dom : GroundDomTy
       let fieldArgs := args.drop (args.length - fieldDoms.length)
       let mut out : List CanonicalVal := []
       for (fdom, fexpr) in fieldDoms.zip fieldArgs do
-        match ← evalAndDecodeKernelReductionM arch fdom fexpr with
+        match ← evalAndDecodeKernelReductionM arch fdom fexpr scope with
         | .ok cv => out := out ++ [cv]
         | .error err => return .error err
       return .ok (.tuple out)
-  | .rcAdt indName ctors =>
+  | d@(.rcAdt indName ctors) =>
     let e' ← Meta.whnf e
     let fn := e'.getAppFn.consumeMData
     let args := e'.getAppArgs.toList
@@ -1076,7 +1284,7 @@ partial def evalAndDecodeKernelReductionM (arch : TargetArch) (dom : GroundDomTy
         let fieldArgs := args.drop (args.length - fieldDoms.length)
         let mut out : List CanonicalVal := []
         for (fdom, fexpr) in fieldDoms.zip fieldArgs do
-          match ← evalAndDecodeKernelReductionM arch fdom fexpr with
+          match ← evalAndDecodeKernelReductionM arch fdom fexpr (d.enter scope) with
           | .ok cv => out := out ++ [cv]
           | .error err => return .error err
         return .ok (.adtCtor indName cn cidx out)
@@ -1132,7 +1340,7 @@ partial def findUnsupportedImpureConstruct? (ctx : RealBridgeCtx) (selfName : Na
   | .fun decl _ _ =>
     some (.higherOrderOrClosures, s!"local function declaration `{decl.binderName}`")
   | .cases c =>
-    if c.typeName == ``Bool && isSharedVars.contains c.discr then
+    if c.typeName == ``Bool && isSharedVars.contains c.discr && !ctx.allowStage1DHeap then
       some (.unsupportedConstruct, "reset/reuse cases on UInt8 isShared with Bool typeName")
     else
       c.alts.foldl (fun acc alt =>
@@ -1168,10 +1376,9 @@ where
     | .oproj _ _ _ | .uproj _ _ _ | .sproj _ _ _ _ => none
     | .isShared _ _ | .box _ _ _ | .unbox _ _ | .reset _ _ _ => none
     | .fap fn args _ =>
-      if fn == selfName then
-        some (.unsupportedConstruct, s!"recursive call to `{fn}`")
-      else if (ctx.findLocalCallee? fn).isSome then
-        some (.unsupportedConstruct, s!"inter-procedural call to local declaration `{fn}`")
+      -- H3.1: self and in-group calls are evaluated through the bridge's local-callee table.
+      if fn == selfName || (ctx.findLocalCallee? fn).isSome then
+        none
       else if isSupportedFapIntrinsic ctx fn args.size then
         none
       else
@@ -1283,8 +1490,9 @@ def buildEvalBridgeCtxM (decl : Decl .impure) (paramDoms : List GroundDomType)
       useHeap := true
       adjustedParamDoms := adjustedParamDoms ++ [dom]
       paramTypeMap := paramTypeMap ++ [(p.fvarId, .objPtr)]
-      for (cn, _, _) in ctors do
-        extraCtorSeeds := extraCtorSeeds ++ [cn]
+      -- Seed every ctor reachable through field domains: mutual siblings appear only nested.
+      for cn in dom.allCtorNames do
+        if !extraCtorSeeds.contains cn then extraCtorSeeds := extraCtorSeeds ++ [cn]
       if ctors.length == 1 then
         extraKnownCtors := extraKnownCtors ++ [(p.fvarId, ctors[0]!.1)]
     | _, _ =>
@@ -1331,12 +1539,60 @@ def buildInputVectors (ctx : RealBridgeCtx) (paramDoms : List GroundDomType) (ma
       | some h, some t => some (h :: t)
       | _, _ => none
 
+/-- One-site rewrite for a heap mutant: the first `inc` (dropped), the first `dec` (doubled: a
+    double release / use-after-free), or the first constructor tag `cidx > 0` written to the heap
+    (tag `0`): either a `setTag` (reset/reuse path) or a ctor allocation. A mutated allocation is
+    followed by `setTag x 0`, because the Stage-1D heap path takes the header tag from the
+    constructor's layout (by name), not from `CtorInfo.cidx`; the explicit `setTag` makes the wrong
+    tag land in the object header (and the tracked constructor) on every evaluation path. -/
+private partial def mutateFirstHeapSite (fault : TestOnlyFaultHook) : Code .impure → Option (Code .impure)
+  | .let decl k =>
+    match fault, decl.value with
+    | .wrongCtorTag, .ctor info args h =>
+      if info.cidx > 0 then
+        some (.let { decl with value := .ctor { info with cidx := 0 } args h } (.setTag decl.fvarId 0 k))
+      else (mutateFirstHeapSite fault k).map (.let decl ·)
+    | _, _ => (mutateFirstHeapSite fault k).map (.let decl ·)
+  | .inc x n c p k b =>
+    if fault == .droppedInc then some k else (mutateFirstHeapSite fault k).map (.inc x n c p · b)
+  | .dec x n c p u k b =>
+    if fault == .doubleDec then some (.dec x n c p u (.dec x n c p u k b) b)
+    else (mutateFirstHeapSite fault k).map (.dec x n c p u · b)
+  | .jp decl k =>
+    match mutateFirstHeapSite fault decl.value with
+    | some v => some (.jp (FunDecl.mk decl.fvarId decl.binderName decl.params decl.type v) k)
+    | none => (mutateFirstHeapSite fault k).map (.jp decl ·)
+  | .cases c => Id.run do
+    let alts := c.alts
+    for i in [:alts.size] do
+      let alt := alts[i]!
+      let body? := match alt with
+        | .ctorAlt _ body _ | .default body => mutateFirstHeapSite fault body
+        | .alt _ _ _ h => nomatch h
+      if let some body := body? then
+        let alt' : Alt .impure := match alt with
+          | .ctorAlt info _ h => .ctorAlt info body h
+          | .default _ => .default body
+          | .alt _ _ _ h => nomatch h
+        return some (.cases (c.updateAlts (alts.set! i alt')))
+    return none
+  | .del x k b => (mutateFirstHeapSite fault k).map (.del x · b)
+  | .oset x i y k b => (mutateFirstHeapSite fault k).map (.oset x i y · b)
+  | .uset x i y k b => (mutateFirstHeapSite fault k).map (.uset x i y · b)
+  | .sset x i o y ty k b => (mutateFirstHeapSite fault k).map (.sset x i o y ty · b)
+  | .setTag x cidx k b =>
+    if fault == .wrongCtorTag && cidx > 0 then some (.setTag x 0 k b)
+    else (mutateFirstHeapSite fault k).map (.setTag x cidx · b)
+  | .fun decl k b => (mutateFirstHeapSite fault k).map (.fun decl · b)
+  | .jmp _ _ | .return _ | .unreach _ => none
+
 /-- Apply a test-only mutation to an impure LCNF declaration body.
-    Used exclusively by `runBuiltinCorpusWithFaultForTesting` to verify that a flipped
-    `UInt64` binary operation on the project side produces `mismatch_count > 0` and exit code `1`. -/
+    Used exclusively by the `*WithFaultForTesting` entrypoints to verify that a mutated project
+    interpreter produces `mismatch_count > 0` and exit code `1`. -/
 private partial def applyTestFaultToCode (fault : TestOnlyFaultHook) (code : Code .impure) : Code .impure :=
   match fault with
   | .none => code
+  | .droppedInc | .doubleDec | .wrongCtorTag => (mutateFirstHeapSite fault code).getD code
   | .flipUInt64AddToSub =>
     match code with
     | .let decl k =>
@@ -1502,6 +1758,56 @@ private inductive PreparedDeclOrSkip where
       (probeSpec : Option SkipProbeSpec)
   | prepared (p : PreparedDecl)
 
+/-- H3.1 call table for self and in-group calls: every callee runs under the caller's bridge context
+    (the driver's per-decl context; see `lcnf_coverage.py` Option 1) and `depth` bounds the call
+    nesting, so non-terminating recursion fails with `fuelExhausted` instead of diverging. -/
+def recursiveFuncEnv (fuel : Nat) (ctx : RealBridgeCtx) (decls : List (Decl .impure)) :
+    Nat → Lean.Name → Option FnSem
+  | 0 => fun n => if decls.any (·.name == n) then some (fun _ _ => .error .fuelExhausted) else none
+  | depth + 1 => fun n =>
+    (decls.find? (·.name == n)).map fun d args st =>
+      evalRealLCNFDecl fuel ctx d args st (recursiveFuncEnv fuel ctx decls depth)
+
+/-- Impure bodies of the in-group callees `code` reaches (transitively, through `localDeclNames`). -/
+partial def collectLocalCalleeDeclsM (localDeclNames : Array Name) (selfDecl : Decl .impure) :
+    CoreM (List (Decl .impure)) := do
+  let rec callees (c : Code .impure) : List Name :=
+    match c with
+    | .let d k =>
+      (match d.value with | .fap fn _ _ => [fn] | _ => []) ++ callees k
+    | .jp d k => callees d.value ++ callees k
+    | .cases cs => cs.alts.toList.flatMap (callees ·.getCode)
+    | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _ | .oset _ _ _ k _
+    | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callees k
+    | _ => []
+  let mut out : List (Decl .impure) := [selfDecl]
+  let mut work : List (Decl .impure) := [selfDecl]
+  while !work.isEmpty do
+    let d := work.head!
+    work := work.tail!
+    let .code c := d.value | continue
+    for fn in callees c do
+      if out.any (·.name == fn) || !localDeclNames.contains fn then continue
+      if let some cd ← getLocalImpureDecl? fn then
+        out := out ++ [cd]; work := work ++ [cd]
+  return out
+
+/-- H3.1 caller-side ownership balance: after a heap call, the caller releases what it still owns
+    (borrowed arguments, the extra reference of a `^shared` argument, and the owned result) and every
+    heap object must then be freed. A missing `inc` surfaces as `useAfterFree`, a missing `dec` as a
+    leak (`typeError "ownership leak"`). The successful result keeps its pre-release heap for decoding. -/
+def checkOwnershipBalance (res : Except UBError (Val × HeapState)) (callerRefs : List Val) :
+    Except UBError (Val × HeapState) := do
+  let (v, st) ← res
+  let release (st : HeapState) (x : Val) : Except UBError HeapState :=
+    match x with
+    | .objPtr o => st.decRefObj o 1
+    | _ => .ok st
+  let st' ← (v :: callerRefs).foldlM release st
+  let live := st'.refCounts.filter fun (isObj, _, rc) => isObj && rc != 0
+  if live.isEmpty then return (v, st)
+  else throw (.typeError s!"ownership leak: {live.length} live object(s)")
+
 /-- Phase 1: per-declaration preparation (signature classification, vector generation, project-side
     and kernel-side evaluation, and compiled-reference probe-plan generation). -/
 private def prepareDeclDifferentialM (declIdx : Nat) (decl : Decl .impure) (localDeclNames : Array Name)
@@ -1513,8 +1819,10 @@ private def prepareDeclDifferentialM (declIdx : Nat) (decl : Decl .impure) (loca
   let metaInfo := getLCNFDeclMetadata env decl.name
   if metaInfo.isExtern then
     return .skipped decl.name.toString .externOrOpaque "@[extern] declaration" none
-  -- H3.2-X: an `@[implemented_by]` declaration's compiled behaviour is not its Lean body; skip it
-  -- (as `ingestImpureDeclViaReal` refuses it) rather than compare its Lean body against itself.
+  -- H3.2-X: a declaration with an `implemented_by` attribute compiles to its foreign implementation,
+  -- not its Lean body; skip it (as `ingestImpureDeclViaReal` refuses it) rather than compare its
+  -- Lean body against itself. (No `@`-attribute spelling here: the B1 hygiene scan in
+  -- `EvalLCNFCLITests` refuses that literal anywhere in this file.)
   if metaInfo.hasForeignImpl then
     return .skipped decl.name.toString .externOrOpaque
       s!"foreign implementation ({metaInfo.initReason.tag})" none
@@ -1537,6 +1845,8 @@ private def prepareDeclDifferentialM (declIdx : Nat) (decl : Decl .impure) (loca
         return ← mkSkipped reason detail
       let evalCodeBody := applyTestFaultToCode fault origCode
       let evalDecl : Decl .impure := { decl with value := .code evalCodeBody }
+      -- Self calls run the (possibly fault-injected) body under test; other callees their own body.
+      let calleeDecls := evalDecl :: (← collectLocalCalleeDeclsM localDeclNames decl).tail
       let constructs := collectCodeConstructs [] origCode
       let vectors := buildInputVectors ctx effParamDoms 12
       if vectors.isEmpty then
@@ -1574,7 +1884,10 @@ private def prepareDeclDifferentialM (declIdx : Nat) (decl : Decl .impure) (loca
           lcnfResults := lcnfResults ++ [none]
           kernelResults := kernelResults ++ [none]
         | none =>
-          lcnfResults := lcnfResults ++ [some (evalRealLCNFDecl fuel ctx evalDecl argVals initSt)]
+          let res := evalRealLCNFDecl fuel ctx evalDecl argVals initSt (recursiveFuncEnv fuel ctx calleeDecls 256)
+          let callerRefs := (argVals.zip (decl.params.toList.zip vec)).flatMap fun (v, p, bv) =>
+            (if p.borrow then [v] else []) ++ (if bv.reprStr.endsWith "^shared" then [v] else [])
+          lcnfResults := lcnfResults ++ [some (if needHeap then checkOwnershipBalance res callerRefs else res)]
           let appExpr := vec.foldl (fun acc bv => mkApp acc bv.expr) (mkConst decl.name)
           let kernRes ← Prod.fst <$> (evalAndDecodeKernelReductionM arch retDom appExpr).run {} {}
           kernelResults := kernelResults ++ [some kernRes]
@@ -2021,9 +2334,11 @@ private def finishDifferentialIO (sourceDesc : String) (baseText : String)
   for p in prepared do
     outcomes := outcomes ++ [classifyPreparedDecl p lookup]
   return summarizeOutcomes sourceDesc outcomes
-/-- Run differential evaluation on a `.lean` source file by elaborating it through the Lean frontend. -/
-def runDifferentialOnSourceFile (sourcePath : String) (onlyDecl? : Option String := none)
-    (arch : TargetArch := .x86_64) (fuel : Nat := 4096) : IO DiffReport := do
+
+/-- Differential run on a source file with a test-only `fault` on the project side. The public
+    `runDifferentialOnSourceFile` passes `.none`; CLI flags never reach another hook. -/
+def runDifferentialOnSourceFileWithFault (sourcePath : String) (onlyDecl? : Option String)
+    (arch : TargetArch) (fuel : Nat) (fault : TestOnlyFaultHook) : IO DiffReport := do
   let sourceText ← IO.FS.readFile sourcePath
   let (prepared, pendingSkips) ← withElaboratedSnippet sourcePath sourceText `EvalLCNFInput do
     let impureNames ← getLocalImpureDecls
@@ -2037,8 +2352,13 @@ def runDifferentialOnSourceFile (sourcePath : String) (onlyDecl? : Option String
       match onlyDecl? with
       | none => true
       | some target => nm.toString == target || nm.toString.endsWith ("." ++ target)
-    runDifferentialPhase1M allNames arch fuel
+    runDifferentialPhase1M allNames arch fuel fault
   finishDifferentialIO sourcePath sourceText prepared pendingSkips
+
+/-- Run differential evaluation on a `.lean` source file by elaborating it through the Lean frontend. -/
+def runDifferentialOnSourceFile (sourcePath : String) (onlyDecl? : Option String := none)
+    (arch : TargetArch := .x86_64) (fuel : Nat := 4096) : IO DiffReport :=
+  runDifferentialOnSourceFileWithFault sourcePath onlyDecl? arch fuel .none
 
 /-- Run the built-in differential corpus inside `CoreM` by elaborating a self-contained Lean 4 source module. -/
 def builtinCorpusLeanSource : String :=

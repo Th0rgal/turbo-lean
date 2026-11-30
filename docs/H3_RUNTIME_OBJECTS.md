@@ -586,6 +586,21 @@ every leaf merged so far. It is added by H3.2-0 and extended one line per leaf.
 
 ---
 
+### H3.1 Slice 1 (landed)
+
+The prerequisite named in §1 is in place for the first slice: recursive and mutual heap ADTs on the real
+expanded path. Stock Lean v4.35 runs `expandResetReuse`, so the bridge sees `isShared` (passed through a
+`UInt8` join-point parameter), `oset`/`sset`/`setTag` and `del`, never raw `reset`/`reuse`. These lower to
+`isExclusive`, `lean_native_ctor_set`/`ctor_set_scalar`/`ctor_set_tag` and `lean_native_del_obj`; a `dec` of a
+constructor object lowers to `lean_native_dec_obj`, which frees the shell and releases object fields
+recursively (HEAPOBJ_CONTRACT C3.2/C5). The default LLVM gate is unchanged; only `--allow-rc-adt-llvm`
+admits these helpers, heap parameters/returns, and local calls returning a constructor object.
+
+Gates: `LeanNative.Tests.H31RecursiveCorpusTests` (eval-lcnf parity, ownership balance, mutants
+`droppedInc`/`doubleDec`/`wrongCtorTag`), `H3RcAdtLlvmTests` (opt-in admits, default stays strict,
+malformed helper calls fail closed), and `scripts/h31_native_differential.py --self-test` in
+`99_heapobj_sanitizers.sh`. Slice 2: whole-module shared context, raw `reset`/`reuse`, atomic RC release.
+
 ## 5. Order and dependencies
 
 ```

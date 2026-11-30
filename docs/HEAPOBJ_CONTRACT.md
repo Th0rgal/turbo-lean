@@ -238,6 +238,19 @@ No change to `Semantics/Value.lean`, `Semantics/Eval.lean`, the bridge, the emit
 5b owns all model and emitter work: the switch to `HeapObj { objFields, scalarFields }`, the `--allow-rc-adt`
 fail-closed gates (C4/C5 of P-cert), the `getCtorLayout` scalar-slot lowering, and `del`/`setTag`/`ctor_set`.
 
+## H3.1 native release (opt-in LLVM, single-threaded)
+
+Under `--allow-rc-adt-llvm`, a `decRef` of a constructor object emits `lean_native_dec_obj(o, k)`: an
+immediate (`o & 1`) or null is a no-op, as is a sticky/persistent header (`rc <= 0`); otherwise the
+comparison is unsigned and fail-closed, exactly as `HeapState.decRefObjFuel`: `k < rc` stores `rc - k`;
+`k == rc` releases every object field (`m_other` slots at `8 + 8·i`) through the same function before the
+shell is freed (C3.2, C5); `k > rc` (an over-release, including a `k` wider than 32 bits) calls `abort()`.
+`lean_native_del_obj` frees a shell whose fields were already transferred (`del` after `expandResetReuse`).
+`lean_native_ctor_tag` reads byte 7 or `o >> 1` for a boxed immediate (C2). The release is non-atomic:
+the atomic RC mode keeps the pre-H3.1 `lean_native_dec` and does not release children (Slice 2).
+`scripts/h31_native_differential.py` checks all of it against stock Lean under ASan/UBSan/LSan,
+with a dropped increment, a doubled release and a wrong constructor tag as seeded mutants that must fail.
+
 ## 8. Clause → regression table
 
 All names refer to `-- REGRESSION(<name>)` markers in `lean/LeanNative/Tests/HeapObjContract.lean`.

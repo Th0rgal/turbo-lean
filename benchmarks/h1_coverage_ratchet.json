@@ -21,17 +21,17 @@
     "c1": {
       "lowered_unproved": 2582,
       "lowered_unproved_share": 0.6986,
-      "proved": 1092,
-      "proved_share": 0.2955,
+      "proved": 1093,
+      "proved_share": 0.2957,
       "ratchet": {
         "max_lowered_unproved": 2582,
         "proved_share_floor": {
-          "proved": 1092,
+          "proved": 1093,
           "total_declarations": 3696
         }
       },
-      "rejected": 22,
-      "rejected_share": 0.006,
+      "rejected": 21,
+      "rejected_share": 0.0057,
       "source": "c1_corpus",
       "total_declarations": 3696
     },
@@ -131,11 +131,11 @@
     ]
   },
   "lcnf_constructor_matrix": {
-    "lowered_unproved": 2,
-    "proved": 32,
+    "lowered_unproved": 1,
+    "proved": 33,
     "ratchet": {
-      "max_lowered_unproved": 2,
-      "min_proved": 32
+      "max_lowered_unproved": 1,
+      "min_proved": 33
     },
     "rejected": 12,
     "total": 46

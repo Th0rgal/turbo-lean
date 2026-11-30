@@ -121,8 +121,10 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
         else .i1
       | .lit _ | .erased =>
         if isUnboxedScalarOrTuple rawTy then rawTy else .i64
-      | .fap _ _ _ =>
-        if isUnboxedScalarOrTuple rawTy then rawTy else .i64
+      | .fap fn _ _ =>
+        if isUnboxedScalarOrTuple rawTy then rawTy
+        else if (ctx.findLocalCallee? fn).isSome && localCallRetOk ctx rawTy then rawTy
+        else .i64
       | .pap _ _ _ => rawTy
     let isBox := match lv with | .box _ _ _ => true | _ => false
     (∀ info args h, lv = .ctor info args h →
@@ -382,9 +384,15 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
       rcases lowerSliceCallPure_sound ctx st lenv venv hst hst' fn args h rawTy sliceExpr v ctor?
           hinv hslice h_eval with
         ⟨heval, rfl, rfl, hdisj⟩
+      have hnloc : (ctx.findLocalCallee? fn).isSome = false := by
+        cases hl : (ctx.findLocalCallee? fn).isSome
+        · rfl
+        · rw [hl] at hslice
+          simp [lowerSliceCallPure?, lowerSliceIntrinsicPure?] at hslice
+          split at hslice <;> simp_all
       rcases hdisj with ⟨arrVar, rfl⟩ | ⟨arrVar, idxVar, elemTy, rfl⟩
-      · exact ⟨rfl, heval, rfl, fun _ _ _ hc => nomatch hc⟩
-      · exact ⟨rfl, heval, rfl, fun _ _ _ hc => nomatch hc⟩
+      · exact ⟨rfl, heval, by simp only [hnloc]; rfl, fun _ _ _ hc => nomatch hc⟩
+      · exact ⟨rfl, heval, by simp only [hnloc]; rfl, fun _ _ _ hc => nomatch hc⟩
     | none =>
       rw [hslice] at h_lower; dsimp only at h_lower
       cases hargL : lowerRealArgList ctx st false args.toList with
@@ -397,10 +405,15 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
         | none => rw [hintr] at h_lower; exact nomatch h_lower
         | some e0 =>
           rw [hintr] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+          have hnloc : (ctx.findLocalCallee? fn).isSome = false := by
+            cases hl : (ctx.findLocalCallee? fn).isSome
+            · rfl
+            · rw [hl] at hintr; simp [lowerCanonicalIntrinsicPure?] at hintr
           rcases lowerCanonicalIntrinsicPure_sound ctx st lenv venv hst hst' fn args h argVars stA
               rawTy e0 v ctor? hinv hargL hintr h_eval with
             ⟨heval, rfl, rfl, rfl, se, rfl, hnv⟩
-          exact ⟨rfl, heval, inferRhs_scalar_nonVar stA se rawTy hnv, fun _ _ _ hc => nomatch hc⟩
+          refine ⟨rfl, heval, ?_, fun _ _ _ hc => nomatch hc⟩
+          rw [inferRhs_scalar_nonVar stA se rawTy hnv]; simp only [hnloc]; rfl
   | pap fn _ _ =>
     dsimp only [evalLetValue] at h_eval; exact nomatch h_eval
   | proj _ _ _ h | const _ _ _ h => cases h
