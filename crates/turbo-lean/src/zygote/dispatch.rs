@@ -1343,11 +1343,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
             if let Some(entry) = entry {
                 entry.touch();
                 let mut master = entry.worker.lock().map_err(|_| anyhow::anyhow!("Zygote master poisoned"))?;
-                if let Ok(mut worker) = master.fork_clone(deadline) {
-                    mark_closure_snapshot_used(host_closure_digest);
-                    worker.cold_import_us = master.cold_import_us.take();
-                    worker._master = Some(entry.clone());
-                    return Ok(worker);
+                match master.fork_clone(deadline) {
+                    Ok(mut worker) => {
+                        mark_closure_snapshot_used(host_closure_digest);
+                        worker.cold_import_us = master.cold_import_us.take();
+                        worker._master = Some(entry.clone());
+                        return Ok(worker);
+                    }
+                    Err(e) => eprintln!("Zygote clone failed: {e:#}; evicting the master and starting a plain worker"),
                 }
                 drop(master);
                 let mut map = masters.lock().unwrap_or_else(|e| e.into_inner());

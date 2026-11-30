@@ -6670,6 +6670,55 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn test_zygote_fork_clone_uses_short_socket_dir_under_long_staging_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(long) = std::env::var_os("TURBO_LEAN_TEST_LONG_STAGING_ROOT").map(PathBuf::from) else {
+            // The staging override and the master registry are process-wide, so run in a child.
+            let id = std::process::id();
+            let short = PathBuf::from(format!("/dev/shm/turbo-clone-short-{id}"));
+            let scratch = std::env::temp_dir().join(format!("turbo-clone-long-{id}"));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "zygote::tests::test_zygote_fork_clone_uses_short_socket_dir_under_long_staging_root", "--nocapture"])
+                .env("TURBO_LEAN_STAGING_DIR", &short)
+                .env("TURBO_LEAN_TEST_LONG_STAGING_ROOT", scratch.join("s".repeat(90)))
+                .output().unwrap();
+            let _ = fs::remove_dir_all(short);
+            let _ = fs::remove_dir_all(scratch);
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        // Even the shortest `<root>/fork-sockets/clone-<pid>-<n>.err` must overflow the old 104-byte limit.
+        assert!(long.join("fork-sockets").join("clone-1-0.err").as_os_str().as_bytes().len() >= 104);
+        let (dir, store, mut env, lean) = open_test_zygote_env("clone_long_staging").expect("Lean toolchain");
+        crate::shm_cache::ensure_verified_private_staging_dir(None).expect("private staging");
+        fs::write(dir.join("LongSock.olean"), compile_test_olean(&lean, &dir, "LongSock", "def longSockSeed : Nat := 7\n")).unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let eval = |name: &str| {
+            let cloned = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = cloned.clone();
+            digest_test_hooks::set("cloned_worker_request", move || seen.set(true));
+            let code = format!("import LongSock\ntheorem {name} : longSockSeed = 7 := rfl\n");
+            let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], &env, &lean, &code, &[name.to_string()], None, &[]).unwrap();
+            digest_test_hooks::clear();
+            assert!(reply.ok, "{:?}", reply.errors);
+            cloned.get()
+        };
+        assert!(eval("long_sock_warm"), "control: a short staging root must serve the request from a clone");
+        let master = ZYGOTE_MASTERS.get().unwrap().lock().unwrap().values().next().cloned().expect("warm master");
+        std::env::set_var("TURBO_LEAN_STAGING_DIR", &long);
+        let clone = master.worker.lock().unwrap()
+            .fork_clone(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            .expect("fork_clone under a long staging root");
+        drop(clone);
+        assert!(eval("long_sock_request"), "request must execute in a fork clone under a long staging root");
+        assert!(!ZYGOTE_MASTERS.get().unwrap().lock().unwrap().is_empty(), "the master must stay cached");
+        clear_zygote_pool();
+        drop(master);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn test_zygote_cow_fork_race_candidates_and_sorry_rejection() {
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("cow_fork_race")
         else {
