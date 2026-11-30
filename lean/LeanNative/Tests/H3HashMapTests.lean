@@ -496,12 +496,14 @@ private def m24 : SM := fromList 8 ks24
     | _ => false
   | _ => false
 -- 6c bridge sanity: `expandModel` (the public model of `Std`'s private `expand.go`) equals
--- `Raw₀.expand` bucket-for-bucket on the resized maps above (proved: `expand_eq_model`).
+-- `Raw₀.expand` bucket-for-bucket, as ordered (key, value) pairs, on the resized maps above
+-- (proved: `expand_eq_model`).
 private def modelOk (m : SM) : Bool :=
   let e := (Std.DHashMap.Internal.Raw₀.expand ⟨m.1.buckets, m.2⟩).1
   let r := (LeanNative.Proofs.H3.HashMapResize.expandModel m.1.buckets.toList
     ⟨Array.replicate (m.1.buckets.size * 2) .nil, by simp; exact m.2⟩).1
-  e.size == r.size && (e.toList.zip r.toList).all fun (x, y) => x.toList.map (·.1) == y.toList.map (·.1)
+  e.size == r.size && (e.toList.zip r.toList).all fun (x, y) =>
+    x.toList.map (fun p => (p.1, p.2)) == y.toList.map (fun p => (p.1, p.2))
 #guard [m6, mC, m12, m24].all modelOk
 -- Fail closed on the resize path: a shared chain cell is never relinked in place.
 #guard match insR m6 21 with

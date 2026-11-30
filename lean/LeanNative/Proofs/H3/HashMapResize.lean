@@ -121,7 +121,7 @@ theorem fillStep_inv (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat) (funcs
 
 /-- **The `fill` prefix of `expandThen` builds `Array.replicate m .nil`** (encoded): from
 `lean_mk_empty_array`, `m < 2^61` pushes of `lean_box(0)` give a fresh exclusive array `id` bound
-to `37`, with every object of the input heap (counts and payloads) preserved. -/
+to `37`; every previously live object keeps its payload and reference count (`HeapExtends`). -/
 theorem fill_then (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat) (funcs : FuncTable) {env : VarEnv}
     {st : HeapState} (hb : HeapIdsBounded st) {m : Nat} (hm : m < 2 ^ 61) (h33 : env 33 = some (.u64 m.toUInt64))
     (h34 : env 34 = some (.u64 0)) (k : LNIRCode) :
@@ -454,7 +454,7 @@ theorem relinkLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
     ∀ (l : AssocList UInt64 (fun _ => β)) {st : HeapState} {t : Bkts β} {A : Nat} {ets : List Val}
       {css : List (List Nat)} {v : Val} {cs : List Nat} (lo : Nat), TgtRep ev arch st t.1 A ets css →
       ChainRep ev st l v cs → (cs ++ css.flatten).Nodup → (∀ q ∈ cs ++ css.flatten, st.getObjRefCount q = 1) →
-      ∃ st' ets' css', evalSeqLoop l.length lo 48 50 (.tuple [.objPtr A, v]) env st
+      ∃ st' ets' css', evalSeqLoop l.length lo 49 50 (.tuple [.objPtr A, v]) env st
         (fun e s => evalCodeRt (withArrays arch rt) fuel e s relinkStep funcs) =
           .ok (.tuple [.objPtr A, .tuple [.u64 0]], st') ∧
         TgtRep ev arch st' (l.foldl (Raw₀.reinsertAux hash) t).1 A ets' css' ∧
@@ -482,5 +482,251 @@ theorem relinkLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
     · exact List.Perm.refl _
     · have hxp : x ≠ p := fun h => hx (h ▸ List.mem_cons_self ..)
       rw [hf' x (fun h => hx (List.mem_cons_of_mem _ h)) hxA, hf₁ x hxp hxA]
+
+/-! ### The move loop (`moveStep` `seqFor` = `expandModel`) -/
+
+/-- A `seqFor` whose bounded loop succeeds continues with the final accumulator. -/
+theorem evalCodeRt_seqFor {rt : RuntimeTable} {fuel : Nat} {env : VarEnv} {st st' : HeapState}
+    {funcs : FuncTable} {i lo hi acc a : VarId} {ty : LNIRType} {body k : LNIRCode} {l h : UInt64} {v v' : Val}
+    (hlo : env lo = some (.u64 l)) (hhi : env hi = some (.u64 h)) (ha : env a = some v)
+    (hl : evalSeqLoop (h.toNat - l.toNat) l.toNat i acc v env st
+      (fun e s => evalCodeRt rt fuel e s body funcs) = .ok (v', st')) :
+    evalCodeRt rt fuel env st (.seqFor i lo hi acc a ty body k) funcs =
+      evalCodeRt rt fuel (env.bind acc v') st' k funcs := by
+  simp only [evalCodeRt, hlo, hhi, ha, hl]
+
+theorem TgtRep.cell {β : Type} {ev : β → Val} {arch : TargetArch} {st : HeapState}
+    {t : Array (AssocList UInt64 (fun _ => β))} {A : Nat} {ets : List Val} {css : List (List Nat)}
+    (h : TgtRep ev arch st t A ets css) {p : Nat} (hp : p ∈ css.flatten) :
+    ∃ o, st.liveHeapObj p = .ok o ∧ o.tag = 1 := by
+  obtain ⟨l, hl, hpl⟩ := List.mem_flatten.mp hp
+  obtain ⟨i, hi, rfl⟩ := List.mem_iff_getElem.mp hl
+  have hit : i < t.size := h.clen ▸ hi
+  exact (h.chain i hit (h.len ▸ hit) hi).live p hpl
+
+/-- A target survives a step that keeps every count and every object except a non-member `X`. -/
+theorem TgtRep.congr {β : Type} {ev : β → Val} {arch : TargetArch} {st st' : HeapState}
+    {t : Array (AssocList UInt64 (fun _ => β))} {A : Nat} {ets : List Val} {css : List (List Nat)}
+    (h : TgtRep ev arch st t A ets css) {X : Nat} (hr : ∀ y, st'.getObjRefCount y = st.getObjRefCount y)
+    (hf : ∀ x, x ≠ X → st'.findHeapObj x = st.findHeapObj x) (hXA : X ≠ A) (hX : X ∉ css.flatten) :
+    TgtRep ev arch st' t A ets css := by
+  obtain ⟨⟨c, hrd⟩, h1, hl, hcl, hch, hs, hU⟩ := h
+  refine ⟨⟨c, by rw [readArr_congr (hr A) (hf A (Ne.symm hXA))]; exact hrd⟩, by rw [hr]; exact h1, hl, hcl,
+    fun i h₁ h₂ h₃ => (hch i h₁ h₂ h₃).mono fun p hp => live_congr (hr p) (hf p ?_), hs, hU⟩
+  rintro rfl; exact hX (mem_flatten_of h₃ hp)
+
+/-- **One move step** (`moveStep` on source bucket `i`): the slot is detached (`lean_box(0)`), its
+exclusive chain relinked in place into target `A` (now `src[i].foldl reinsertAux t`); counts unchanged. -/
+theorem moveStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {st : HeapState} {S A : Nat} {cS : UInt64} {ses ets : List Val} {css : List (List Nat)} {t : Bkts β}
+    {l : AssocList UInt64 (fun _ => β)} {cs : List Nat} {i : Nat}
+    (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hi : i < ses.length)
+    (hsm : ses.length ≤ maxSmallNat arch) (hc : ChainRep ev st l (ses[i]'hi) cs) (hD : l.length < D)
+    (hU : D ≤ UInt64.size) (hT : TgtRep ev arch st t.1 A ets css) (hSA : S ≠ A)
+    (hnd : (cs ++ css.flatten).Nodup) (hex : ∀ q ∈ cs ++ css.flatten, st.getObjRefCount q = 1)
+    (E : VarEnv) (h39 : E 39 = some (.u64 i.toUInt64)) (h40 : E 40 = some (.tuple [.objPtr S, .objPtr A]))
+    (h34 : E 34 = some (.u64 0)) :
+    ∃ st' ets' css', evalCodeRt (withArrays arch rt) fuel E st moveStep (T fuel (D + 1)) =
+        .ok (.tuple [.objPtr S, .objPtr A], st') ∧ st'.readArr S = .ok (ses.set i (.tuple [.u64 0]), cS) ∧
+      TgtRep ev arch st' (l.foldl (Raw₀.reinsertAux hash) t).1 A ets' css' ∧
+      css'.flatten.Perm (cs ++ css.flatten) ∧ st'.nextId = st.nextId ∧
+      (∀ y, st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ x, x ∉ cs → x ≠ A → x ≠ S → st'.findHeapObj x = st.findHeapObj x) := by
+  have hi64 : i.toUInt64.toNat = i := UInt64.toNat_ofNat_of_lt' (by
+    have := LeanNative.Proofs.H3.Nat.maxSmallNat_le_lp64 arch; unfold UInt64.size; omega)
+  have hism : i ≤ maxSmallNat arch := by omega
+  generalize hv : ses[i]'hi = v at hc
+  have hcS : ∀ q ∈ cs, q ≠ S := fun q hq => cell_ne_arr hrd (hc.live q hq).choose_spec.1 (hc.live q hq).choose_spec.2
+  have hhead : v = .tuple [.u64 0] ∨ ∃ q, v = .objPtr q ∧ st.getObjRefCount q ≠ 0 := by
+    rcases chainRep_head hc with h | ⟨q, h, -, h'⟩
+    · exact .inl h
+    · exact .inr ⟨q, h, h'⟩
+  let E5 := ((((E.bind bkts (.objPtr S)).bind 44 (.objPtr A)).bind idx (.u64 i.toUInt64)).bind idxB
+    (.u64 (tagSmallWord i))).bind bkt v
+  obtain ⟨st₀, hinc, hn₀, hf₀, hrc₀, hdec₀⟩ := inc_dec_bucket (E := E5) (x := bkt) rfl hhead
+  obtain ⟨σ, hdec, hnσ, hrcσ, hfσ⟩ := hdec₀ st₀ (fun _ => rfl)
+  have hqS : ∀ q, v = .objPtr q → S ≠ q := by
+    rintro q hq rfl
+    rcases chainRep_head hc with h | ⟨q', h, hm, -⟩
+    · rw [hq] at h; cases h
+    · rw [hq] at h; cases h; exact hcS _ hm rfl
+  have hrd₀ : st₀.readArr S = .ok (ses, cS) := by rw [readArr_congr (hrc₀ S hqS) (hf₀ S)]; exact hrd
+  have hS₀ : st₀.getObjRefCount S = 1 := by rw [hrc₀ S hqS]; exact hS1
+  have hgetD : ses.getD i .unit = v := by simp [← hv, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
+  let st₁ := σ.writeArr S (ses.set i (.tuple [.u64 0])) cS
+  let E6 := E5.bind 45 (.tuple [.u64 0])
+  have hfs : evalExprRt (withArrays arch rt) E6 st₀ (lowerArrCall .fset [bkts, idxB, 45]) (T fuel (D + 1)) =
+      .ok (.objPtr S, st₁) := by
+    rw [evalExprRt_lowerArrCall arch rt .fset _ st₀ _ [.objPtr S, .u64 (tagSmallWord i), .tuple [.u64 0]]
+      (by simp [evalVarList, E6, E5, VarEnv.bind, bkts, idx, idxB, bkt])]
+    exact fset_excl_explicit hrd₀ hS₀ (idxOf_box arch hism) hi (by rw [hgetD]; exact hdec)
+  have hr₁ : ∀ y, st₁.getObjRefCount y = st.getObjRefCount y := fun y => hrcσ y
+  have hf₁ : ∀ x, x ≠ S → st₁.findHeapObj x = st.findHeapObj x := fun x hx => by
+    rw [writeArr_find_ne _ _ _ hx, hfσ, hf₀]
+  have hc₁ : ChainRep ev st₁ l v cs := hc.mono fun q hq => live_congr (hr₁ q) (hf₁ q (hcS q hq))
+  have hT₁ : TgtRep ev arch st₁ t.1 A ets css := hT.congr hr₁ hf₁ hSA fun h => by
+    obtain ⟨o, ho, ht⟩ := hT.cell h; exact cell_ne_arr hrd ho ht rfl
+  have hex₁ : ∀ q ∈ cs ++ css.flatten, st₁.getObjRefCount q = 1 := fun q hq => (hr₁ q).trans (hex q hq)
+  obtain ⟨st₂, ets', css', hl, hT₂, hperm, hn₂, hrc₂, hf₂⟩ :=
+    relinkLoop_run ev arch rt fuel (T fuel (D + 1))
+      (((E6.bind 46 (.objPtr S)).bind 47 (.u64 l.length.toUInt64)).bind 48 (.tuple [.objPtr A, v]))
+      l 0 hT₁ hc₁ hnd hex₁
+  have hlen64 : l.length.toUInt64.toNat = l.length := UInt64.toNat_ofNat_of_lt' (by omega)
+  have hlenc : evalExprRt (withArrays arch rt) (E6.bind 46 (.objPtr S)) st₁ (.call acLenName [bkt] .i64)
+      (T fuel (D + 1)) = .ok (.u64 l.length.toUInt64, st₁) := by
+    rw [evalExprRt_localCall, evalExpr_call1 (a := v) (by simp [E6, E5, VarEnv.bind, bkt]) (by decide) (T_len fuel D),
+      acLen_run ev st₁ fuel l v D hc₁.toListRep hD]
+  refine ⟨st₂, ets', css', ?_, ?_, hT₂, hperm, hn₂.trans (hnσ.trans hn₀), fun y => (hrc₂ y).trans (hr₁ y),
+    fun x hx hxA hxS => (hf₂ x hx hxA).trans (hf₁ x hxS)⟩
+  · have e1 : evalExprRt (withArrays arch rt) E st (.projTuple 40 0) (T fuel (D + 1)) = .ok (.objPtr S, st) := by
+      simp only [evalExprRt]; exact evalExpr_proj (i := 0) h40 rfl
+    have e2 : evalExprRt (withArrays arch rt) (E.bind bkts (.objPtr S)) st (.projTuple 40 1) (T fuel (D + 1)) =
+        .ok (.objPtr A, st) := by
+      simp only [evalExprRt]
+      exact evalExpr_proj (i := 1) (vs := [.objPtr S, .objPtr A]) (by simp [VarEnv.bind, h40, bkts]) rfl
+    have e3 : evalScalarExpr ((E.bind bkts (.objPtr S)).bind 44 (.objPtr A)) (.var 39) = .ok (.u64 i.toUInt64) := by
+      simp [evalScalarExpr, VarEnv.bind, h39, bkts]
+    have e4 := eval_boxIdxExpr (env := (((E.bind bkts (.objPtr S)).bind 44 (.objPtr A)).bind idx
+      (.u64 i.toUInt64))) (VarEnv.bind_self _ _ _)
+    rw [hi64] at e4
+    have e5 : evalExprRt (withArrays arch rt) ((((E.bind bkts (.objPtr S)).bind 44 (.objPtr A)).bind idx
+        (.u64 i.toUInt64)).bind idxB (.u64 (tagSmallWord i))) st (lowerArrCall .fgetBorrowed [bkts, idxB])
+        (T fuel (D + 1)) = .ok (v, st) := by
+      rw [evalExprRt_lowerArrCall arch rt .fgetBorrowed _ st _ [.objPtr S, .u64 (tagSmallWord i)]
+        (by simp [evalVarList, VarEnv.bind, bkts, idx, idxB]), rt_fgetBorrowed arch hrd (idxOf_box arch hism) hi,
+        hgetD]
+    have e6 : evalExprRt (withArrays arch rt) E5 st₀ (.allocCtor 0 [] []) (T fuel (D + 1)) =
+        .ok (.tuple [.u64 0], st₀) := by simp [evalExprRt, evalExpr, evalVarList]
+    have e8 : evalExprRt (withArrays arch rt) ((E6.bind 46 (.objPtr S)).bind 47 (.u64 l.length.toUInt64)) st₁
+        (.mkTuple [44, bkt]) (T fuel (D + 1)) = .ok (.tuple [.objPtr A, v], st₁) := by
+      simp only [evalExprRt]; exact evalExpr_mkTuple2 (by simp [E6, E5, VarEnv.bind, bkts, idx, idxB, bkt])
+        (by simp [E6, E5, VarEnv.bind, bkt])
+    rw [moveStep, evalCodeRt_letBind_ok e1, evalCodeRt_letBind_ok e2,
+      evalCodeRt_letBind_ok (evalExprRt_scalar_ok e3), evalCodeRt_letBind_ok (evalExprRt_scalar_ok e4),
+      evalCodeRt_letBind_ok e5, evalCodeRt_incRef hinc, evalCodeRt_letBind_ok e6, evalCodeRt_letBind_ok hfs,
+      evalCodeRt_letBind_ok hlenc, evalCodeRt_letBind_ok e8,
+      evalCodeRt_seqFor (l := 0) (h := l.length.toUInt64) (by simp [E6, E5, VarEnv.bind, bkts, idx, idxB, bkt, h34])
+        (VarEnv.bind_ne _ _ _ _ rfl |>.trans (VarEnv.bind_self _ _ _)) (VarEnv.bind_self _ _ _)
+        (by simp only [hlen64, UInt64.toNat_zero, Nat.sub_zero]; exact hl)]
+    simp [evalCodeRt, evalExprRt, evalExpr, evalVarList, VarEnv.bind]
+  · have hσS : σ.readArr S = .ok (ses, cS) := by
+      rw [readArr_congr (st := st) (hrcσ S) (by rw [hfσ, hf₀])]; exact hrd
+    have hle : (ses.set i (.tuple [.u64 0])).length ≤ cS.toNat := by
+      obtain ⟨-, o₁, -, ho₁⟩ := readArr_inv hrd; simpa using (arr?_tag ho₁).2.2.2
+    rw [readArr_congr (hrc₂ S) (hf₂ S (fun h => hcS S h rfl) hSA)]
+    exact writeArr_read hσS hle
+
+theorem expandModel_take_succ {β : Type} (src : List (AssocList UInt64 (fun _ => β))) (t : Bkts β) {i : Nat}
+    (hi : i < src.length) :
+    expandModel (src.take (i + 1)) t = src[i].foldl (Raw₀.reinsertAux hash) (expandModel (src.take i) t) := by
+  rw [expandModel, expandModel, List.take_add_one, List.getElem?_eq_getElem hi, List.foldl_append]; rfl
+
+/-- Bucket `i` against the detached prefix: `scs[i] ++ (take i)` is a duplicate-free part of `scs`. -/
+theorem flatten_split_perm {scs : List (List Nat)} {i : Nat} (hi : i < scs.length) :
+    ((scs[i] ++ (scs.take i).flatten) ++ (scs.drop (i + 1)).flatten).Perm scs.flatten := by
+  have h : scs.flatten = (scs.take i).flatten ++ (scs[i] ++ (scs.drop (i + 1)).flatten) := by
+    have hc : scs = scs.take i ++ scs[i] :: scs.drop (i + 1) := by simp
+    conv => lhs; rw [hc]
+    simp only [List.flatten_append, List.flatten_cons]
+  rw [h, List.append_assoc]; exact List.perm_append_comm_assoc _ _ _
+
+/-- Move-loop invariant after `i` source buckets: slots `< i` detached, chains `≥ i` intact, target
+`A` represents `expandModel (src.take i) t0` with exactly the detached cells; counts unchanged. -/
+structure MoveInv {β : Type} (ev : β → Val) (arch : TargetArch) (s0 : HeapState) (S A : Nat) (cS : UInt64)
+    (src : Array (AssocList UInt64 (fun _ => β))) (ses : List Val) (scs : List (List Nat)) (t0 : Bkts β)
+    (i : Nat) (st : HeapState) : Prop where
+  arr : ∃ ses', st.readArr S = .ok (ses', cS) ∧ ∃ hl : ses'.length = ses.length,
+    ∀ j (h : j < ses'.length), ses'[j] = if j < i then .tuple [.u64 0] else ses[j]'(hl ▸ h)
+  srcRc : st.getObjRefCount S = 1
+  rest : ∀ j (h₁ : j < src.size) (h₂ : j < ses.length) (h₃ : j < scs.length), i ≤ j →
+    ChainRep ev st src[j] ses[j] scs[j]
+  tgt : ∃ ets css, TgtRep ev arch st (expandModel (src.toList.take i) t0).1 A ets css ∧
+    css.flatten.Perm (scs.take i).flatten
+  nextId : st.nextId = s0.nextId
+  rc : ∀ y, st.getObjRefCount y = s0.getObjRefCount y
+  find : ∀ x, x ∉ scs.flatten → x ≠ A → x ≠ S → st.findHeapObj x = s0.findHeapObj x
+
+theorem moveStep_inv {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {s0 : HeapState} {S A : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))} {ses : List Val}
+    {scs : List (List Nat)} {t0 : Bkts β} (hl : ses.length = src.size) (hcl : scs.length = src.size)
+    (hsm : src.size ≤ maxSmallNat arch) (hD : ∀ j (h : j < src.size), src[j].length < D) (hU : D ≤ UInt64.size)
+    (hSA : S ≠ A) (hnd : scs.flatten.Nodup) (hex : ∀ q ∈ scs.flatten, s0.getObjRefCount q = 1)
+    (E : VarEnv) (h34 : E 34 = some (.u64 0)) {i : Nat} (hi : i < src.size) {st : HeapState}
+    (h : MoveInv ev arch s0 S A cS src ses scs t0 i st) :
+    ∃ st', evalCodeRt (withArrays arch rt) fuel ((E.bind 39 (.u64 i.toUInt64)).bind 40
+        (.tuple [.objPtr S, .objPtr A])) st moveStep (T fuel (D + 1)) = .ok (.tuple [.objPtr S, .objPtr A], st') ∧
+      MoveInv ev arch s0 S A cS src ses scs t0 (i + 1) st' := by
+  obtain ⟨⟨ses', hrd, hl', hel⟩, hS1, hrest, ⟨ets, css, hT, hperm⟩, hn, hrc, hf⟩ := h
+  have hi' : i < ses'.length := by omega
+  have hic : i < scs.length := by omega
+  have hsi : ses'[i] = ses[i]'(by omega) := by rw [hel i hi']; simp
+  have hc : ChainRep ev st src[i] (ses'[i]'hi') scs[i] := hsi ▸ hrest i hi (by omega) hic (Nat.le_refl _)
+  have hsplit := flatten_split_perm hic
+  have hnd₁ : (scs[i] ++ css.flatten).Nodup :=
+    ((List.perm_append_left_iff _).mpr hperm).nodup_iff.mpr (List.nodup_append.mp (hsplit.nodup_iff.mpr hnd)).1
+  have hex₁ : ∀ q ∈ scs[i] ++ css.flatten, st.getObjRefCount q = 1 := fun q hq => by
+    rw [hrc]
+    exact hex q (hsplit.subset (List.mem_append_left _ (((List.perm_append_left_iff _).mpr hperm).subset hq)))
+  obtain ⟨st', ets', css', hrun, hrd', hT', hperm', hn', hrc', hf'⟩ :=
+    moveStep_run ev arch rt fuel D hrd hS1 hi' (by omega) hc (hD i hi) hU hT hSA hnd₁ hex₁
+      ((E.bind 39 (.u64 i.toUInt64)).bind 40 (.tuple [.objPtr S, .objPtr A]))
+      (by simp [VarEnv.bind]) (VarEnv.bind_self _ _ _) (by simp [VarEnv.bind, h34])
+  have hmem : ∀ {j}, (hj : j < scs.length) → i < j → ∀ q ∈ scs[j], q ∉ scs[i] := fun hj hij q hq hq' => by
+    exact disjoint_of_nodup hnd hic hj (by omega) hq' hq
+  refine ⟨st', hrun, ⟨_, hrd', by simpa using hl', fun j hj => ?_⟩, by rw [hrc']; exact hS1,
+    fun j h₁ h₂ h₃ hj => ?_, ⟨ets', css', ?_, ?_⟩, hn'.trans hn, fun y => (hrc' y).trans (hrc y), fun x hx hxA hxS => ?_⟩
+  · simp only [List.getElem_set]
+    by_cases hij : i = j
+    · subst hij; simp
+    · rw [hel j (by simpa using hj)]; simp only [hij, ↓reduceIte]
+      by_cases hji : j < i
+      · simp [hji, show j < i + 1 by omega]
+      · simp [hji, show ¬ j < i + 1 by omega]
+  · refine (hrest j h₁ h₂ h₃ (by omega)).mono fun q hq => ?_
+    obtain ⟨o, ho, ht⟩ := (hrest j h₁ h₂ h₃ (by omega)).live q hq
+    obtain ⟨cA, hrdA⟩ := hT.read
+    exact live_congr (hrc' q) (hf' q (hmem h₃ (by omega) q hq) (cell_ne_arr hrdA ho ht) (cell_ne_arr hrd ho ht))
+  · rw [expandModel_take_succ _ _ (by simpa using hi)]; simpa using hT'
+  · refine hperm'.trans ?_
+    rw [List.take_add_one, List.getElem?_eq_getElem hic]
+    simp only [Option.toList_some, List.flatten_append, List.flatten_cons, List.flatten_nil, List.append_nil]
+    exact ((List.perm_append_left_iff _).mpr hperm).trans List.perm_append_comm
+  · have hxi : x ∉ scs[i] := fun h => hx (mem_flatten_of hic h)
+    rw [hf' x hxi hxA hxS, hf x hx hxA hxS]
+
+/-- **The move loop is `expandModel`**: on an exclusive source array `S` (exclusive, distinct chain
+cells `scs`) and an exclusive all-nil target `A` representing `t0`, the `moveStep` `seqFor` over all
+`src.size` buckets ends with every source slot detached and `A` representing `expandModel src t0`. -/
+theorem moveLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {st : HeapState} {S A : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))} {ses : List Val}
+    {scs : List (List Nat)} {t0 : Bkts β} {ets : List Val}
+    (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hl : ses.length = src.size)
+    (hx : ExclRep ev st src ses scs) (hsm : src.size ≤ maxSmallNat arch)
+    (hD : ∀ j (h : j < src.size), src[j].length < D) (hU : D ≤ UInt64.size) (hSA : S ≠ A)
+    (hT : TgtRep ev arch st t0.1 A ets (ets.map fun _ => [])) (E : VarEnv) (h34 : E 34 = some (.u64 0)) :
+    ∃ st' ets' css', evalSeqLoop src.size 0 39 40 (.tuple [.objPtr S, .objPtr A]) E st
+        (fun e s => evalCodeRt (withArrays arch rt) fuel e s moveStep (T fuel (D + 1))) =
+          .ok (.tuple [.objPtr S, .objPtr A], st') ∧
+      st'.readArr S = .ok (List.replicate ses.length (.tuple [.u64 0]), cS) ∧ st'.getObjRefCount S = 1 ∧
+      TgtRep ev arch st' (expandModel src.toList t0).1 A ets' css' ∧ css'.flatten.Perm scs.flatten ∧
+      st'.nextId = st.nextId ∧ (∀ y, st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ x, x ∉ scs.flatten → x ≠ A → x ≠ S → st'.findHeapObj x = st.findHeapObj x) := by
+  obtain ⟨hcl, hch, hnd, hex⟩ := hx
+  have h0 : MoveInv ev arch st S A cS src ses scs t0 0 st :=
+    ⟨⟨ses, hrd, rfl, fun j _ => by simp⟩, hS1, fun j h₁ h₂ h₃ _ => hch j h₁ h₂ h₃,
+      ⟨ets, _, by simpa [expandModel] using hT, by simp⟩, rfl, fun _ => rfl, fun _ _ _ _ => rfl⟩
+  obtain ⟨a, st', hrun, rfl, ⟨⟨ses', hrd', hl', hel⟩, hS', -, ⟨ets', css', hT', hperm⟩, hn, hrc, hf⟩⟩ :=
+    evalSeqLoop_inv (fun i a s => a = .tuple [.objPtr S, .objPtr A] ∧ MoveInv ev arch st S A cS src ses scs t0 i s)
+      src.size 39 40 E 0 (fun e s => evalCodeRt (withArrays arch rt) fuel e s moveStep (T fuel (D + 1)))
+      (fun i a s hi ⟨ha, h⟩ => by
+        subst ha
+        obtain ⟨st', hr, h'⟩ := moveStep_inv ev arch rt fuel D hl hcl hsm hD hU hSA hnd hex E h34 hi h
+        exact ⟨_, st', by simpa using hr, rfl, h'⟩) src.size 0 _ st (by omega) ⟨rfl, h0⟩
+  refine ⟨st', ets', css', by simpa using hrun, ?_, hS', by simpa [List.take_of_length_le] using hT', ?_, hn, hrc, hf⟩
+  · have : ses' = List.replicate ses.length (.tuple [.u64 0]) := by
+      apply List.ext_getElem (by simp [hl'])
+      intro j h₁ _; rw [hel j h₁]; simp [show j < src.size by omega]
+    rw [← this]; exact hrd'
+  · simpa [List.take_of_length_le (show scs.length ≤ src.size by omega)] using hperm
 
 end LeanNative.Proofs.H3.HashMapResize
