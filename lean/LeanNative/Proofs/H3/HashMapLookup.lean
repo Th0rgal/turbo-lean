@@ -15,7 +15,7 @@ on the heap (`BucketsRep`), exactly
 
 Statements quantify over the actual `Std` definitions (not a toy map); the representation is
 abstract in the element encoding `ev`. Keys are `UInt64` (`hash k = k`). `Nat` / `String` keys,
-`insert` / `erase` / `size`, bucket COW and resize are later A2 slices.
+`insert` / `erase` / `size` / resize are later A2 slices (`HashMapInsert`, `HashMapErase`).
 -/
 
 namespace LeanNative.Proofs.H3.HashMapLookup

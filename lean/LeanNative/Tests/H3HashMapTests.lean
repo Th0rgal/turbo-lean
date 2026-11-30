@@ -2,7 +2,7 @@ import LeanNative.Proofs.H3.HashMapLookup
 import LeanNative.Proofs.H3.HashMapInsert
 
 /-!
-# H3.2-A2 HashMap tests (slices 1-5: bucket selection, `contains` / `get?`, `insert`, `erase`)
+# H3.2-A2 HashMap tests (slices 1-5: bucket selection, `contains` / `get?`, `insert`, `erase`; 6b resize)
 
 Kernel-checked `#guard` evaluator examples (LNIR `evalCodeRt` on concrete heaps; none of them is
 a G2 / native-run result). Bucket selection first uses an 8-bucket array: `Std`'s
@@ -160,8 +160,7 @@ private def failsClosed : Except UBError (Val × HeapState) → Bool
 #guard headIs 21 5 (.objPtr c₁.1) (ins (insertCode .x86_64) 21 2)
 #guard insOk 3 3 nilV (ins (insertCode .x86_64) 3 2)
 #guard headIs 3 3 nilV (ins (insertCode .x86_64) 3 2)
--- Fail closed (not yet lowered): resize (`(6+1)*4/3 > 8`), size cap.
-#guard failsClosed (ins (insertCode .x86_64) 3 6)
+-- Fail closed: size cap. (Resize at size `6` on a size-`2` heap is slice 6b, below.)
 #guard failsClosed (ins (insertCode .x86_64) 3 (sizeCap .x86_64))
 -- Below the threshold: `(5+1)*4/3 = 8 ≤ 8` still inserts in place.
 #guard insOk 6 3 nilV (ins (insertCode .x86_64) 3 5)
@@ -416,6 +415,96 @@ private def stdBuckets (m : Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => Nat)) 
   | .ok (_, st) => st.getObjRefCount c₂.1 == 2 &&
       (st.liveHeapObj c₂.1).toOption.map (·.objFields) == some [.u64 13, .u64 42, nilV]
   | _ => false
+
+/-! ## Slice 6b: `insert` past the load factor (`expand`)
+
+Generic fixtures: `enc` lays out any `Std` map `Raw₀ UInt64 (fun _ => Nat)` on the heap (one
+cell per entry, values as scalars, all counts `1`), `dec` reads a bucket array back. The lowered
+`insert` on a map at the threshold returns a `Raw` whose bucket array is **exactly** `Std`'s
+`Raw₀.insert` (same bucket count, same per-bucket order), every cell count `1`, the old array
+freed. Evaluator examples, not a theorem. -/
+
+private abbrev SM := Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => Nat)
+
+private def encL (st : HeapState) : List ((_ : UInt64) × Nat) → Val × HeapState
+  | [] => (nilV, st)
+  | ⟨k, v⟩ :: t => let (tv, st) := encL st t; let (p, st) := st.allocHeapCtor 1 [.u64 k, .u64 v.toUInt64, tv] []
+    (.objPtr p, st)
+
+private def enc (m : SM) : Nat × HeapState :=
+  let (vs, st) := m.1.buckets.toList.foldl (fun (acc : List Val × HeapState) b =>
+    let (v, st) := encL acc.2 b.toList; (acc.1 ++ [v], st)) ([], HeapState.empty)
+  st.allocArr vs vs.length.toUInt64
+
+private def decL (st : HeapState) : Nat → Val → Option (List (UInt64 × Nat))
+  | _, .tuple [.u64 0] => some []
+  | n + 1, .objPtr p => match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields) with
+    | some [Val.u64 k, Val.u64 v, t] => if st.getObjRefCount p == 1 then (decL st n t).map ((k, v.toNat) :: ·) else none
+    | _ => none
+  | _, _ => none
+
+private def insR (m : SM) (k : UInt64) (code : LNIRCode := insertCode .x86_64) :=
+  let (a, st) := enc m
+  (a, evalCodeRt (withArrays .x86_64 leanRuntimeTable) 64
+    ((((VarEnv.empty.bind bkts (.objPtr a)).bind szv (.u64 (tagSmallWord m.1.size))).bind key
+      (.u64 k)).bind val (.u64 99)) st code (T 64 64))
+
+/-- Lowered `insert m k 99` agrees with `Std` bucket-for-bucket; the old array is freed. -/
+private def resizeOk (m : SM) (k : UInt64) : Bool :=
+  match insR m k with
+  | (a, .ok (.objPtr p, st)) =>
+    match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields) with
+    | some [Val.u64 s, Val.objPtr q] =>
+      s == tagSmallWord (m.insert k 99).1.size && q != a && st.getObjRefCount a == 0 &&
+        st.getObjRefCount q == 1 && st.getObjRefCount p == 1 &&
+        (match st.readArr q with
+          | .ok (es, _) => es.mapM (decL st 64) == some (stdBuckets (m.insert k 99))
+          | .error _ => false)
+    | _ => false
+  | _ => false
+
+private def fromList (n : Nat) (ks : List UInt64) : SM :=
+  ks.foldl (fun m k => m.insert k k.toNat) (Std.DHashMap.Internal.Raw₀.emptyWithCapacity n)
+
+-- `stdFx` grown to size `6` (8 buckets, `7 * 4 / 3 = 9 > 8`): the 7th insert doubles to 16.
+private def m6 : SM := fromList 6 [13, 0x500000000, 1, 2, 3, 4]
+#guard m6.1.size == 6 && m6.1.buckets.size == 8 && (m6.insert 21 99).1.buckets.size == 16
+#guard resizeOk m6 21
+#guard resizeOk m6 0x700000005
+-- Chains of length `> 1` that split across the doubled table (keys `≡ 5 mod 8`, high bits differ).
+private def mC : SM := fromList 6 [5, 13, 21, 29, 37, 0x500000000]
+#guard mC.1.buckets.toList.any (·.length == 6)
+#guard resizeOk mC 45
+-- Default `∅` (16 buckets): 12 inserts fit, the 13th resizes to 32, then 25th to 64 (chained).
+private def m12 : SM := fromList 8 ((List.range 12).map (·.toUInt64 * 0x10000001))
+#guard m12.1.buckets.size == 16 && (m12.insert 7 99).1.buckets.size == 32
+#guard resizeOk m12 7
+private def ks24 : List UInt64 := (List.range 24).map (·.toUInt64 * 0x9E3779B9)
+private def m24 : SM := fromList 8 ks24
+#guard m24.1.buckets.size == 32 && (m24.insert 3 99).1.buckets.size == 64
+#guard resizeOk m24 3
+-- Through the lowering, then `get?`/`contains` on the grown map return the `Std` answers.
+#guard match insR m24 3 with
+  | (_, .ok (.objPtr p, st)) =>
+    match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields) with
+    | some [_, Val.objPtr q] => (ks24 ++ [3, 4]).all fun k =>
+        let r := evalCodeRt (withArrays .x86_64 leanRuntimeTable) 64
+          ((VarEnv.empty.bind bkts (.objPtr q)).bind key (.u64 k)) st containsCode (T 64 64)
+        (match r with | .ok (.bool b, _) => b == (m24.insert 3 99).contains k | _ => false)
+    | _ => false
+  | _ => false
+-- Fail closed on the resize path: a shared chain cell is never relinked in place.
+#guard match insR m6 21 with
+  | _ => let (a, st) := enc m6
+    match st.readArr a with
+    | .ok (es, _) => match es.find? (· != nilV) with
+      | some (.objPtr c) => match st.incRefObj c 1 with
+        | .ok st0 => failsClosed (evalCodeRt (withArrays .x86_64 leanRuntimeTable) 64
+            ((((VarEnv.empty.bind bkts (.objPtr a)).bind szv (.u64 (tagSmallWord 6))).bind key
+              (.u64 21)).bind val (.u64 99)) st0 (insertCode .x86_64) (T 64 64))
+        | .error _ => false
+      | _ => false
+    | .error _ => false
 
 /-- Why every size theorem carries `size ≤ maxSmallNat`: `lean_box` wraps on `UInt64`, so an
 unbounded size word does not determine the size (`2^63` and `0` box to the same word). -/

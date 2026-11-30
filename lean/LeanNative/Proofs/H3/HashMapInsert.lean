@@ -16,8 +16,9 @@ unchanged, the two new cells have count `1`.
 
 `mutantInsertNoBump_killed`: dropping the size increment is observably wrong on every such input.
 
-The key-present `replace` branch is proved in `HashMapReplace.lean`. Fail closed in the lowering
-(`unreachable`), not refined: `expand` (resize) and sizes at/over `sizeCap`.
+The key-present `replace` branch is proved in `HashMapReplace.lean`. Not refined here: the resize
+branch (`resizeCode`, lowered in slice 6b; `#guard`s vs `Std` only) and sizes at/over `sizeCap`
+(fail closed, `unreachable`).
 
 **Shared bucket array (rc > 1), absent key, no resize: NOT fail-closed and NOT covered here.**
 `commitCode` has no exclusivity test; it calls the A1 `lean_array_fset`, whose `ensureExclusive`
@@ -316,7 +317,7 @@ theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Runti
   have hid₄ : (st₃.allocHeapCtor 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []).1 = st.nextId + 2 := by
     rw [alloc_fst, hn₃]
   refine ⟨st₄, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · rw [commitCode, evalCodeRt_incRef hinc,
+  · rw [commitCode, commitThen, rawMk, evalCodeRt_incRef hinc,
       evalCodeRt_letBind_ok (evalExprRt_allocCtor hvals₁ (by simp) hwf₁), hid₁,
       evalCodeRt_letBind_ok hfs, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hbox),
       evalCodeRt_letBind_ok (evalExprRt_allocCtor hvals₂ (by simp) (by simp [Val.wfField])), hid₄]

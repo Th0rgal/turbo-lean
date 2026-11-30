@@ -30,8 +30,8 @@ still always in bounds, so a map built and queried with it is still correct: the
 must **agree**. No `*_killed` theorem is stated for it.
 
 Slices: (1) bucket selection; (2) borrowed recursive `AssocList` walks `hmDecls` and the
-`contains` / `get?` lookups (`LeanNative.Proofs.H3.HashMapLookup`). `insert` / `erase` / `size`,
-bucket COW and resize are later A2 slices.
+`contains` / `get?` lookups (`LeanNative.Proofs.H3.HashMapLookup`); (3-5) `insert` / `erase` /
+`size`; (6b) the `insert` resize branch (`expandThen`).
 -/
 
 namespace LeanNative.Runtime.HashMap
@@ -200,8 +200,23 @@ def acEraseDecl : LNIRDecl :=
     params := [⟨lv, "l", .taggedPtr, false⟩, ⟨kv, "k", .i64, false⟩]
     retTy := .taggedPtr, body := acEraseBody }
 
-/-- The (self-recursive) HashMap helper module. -/
-def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl, acSetDecl, acEraseDecl]
+/-! ## Borrowed `AssocList.length` (the trip count of the `expand` relink loop) -/
+
+def acLenName : String := "hm_ac_len"
+
+def acLenBody : LNIRCode :=
+  .letBind 2 .i64 (.call "lean_native_ctor_tag" [lv] .i64) <|
+  .letBind 3 .i1 (.scalar (.binOp .eq (.var 2) (.constU64 0))) <|
+  .ite 3 (.letBind 4 .i64 (.scalar (.constU64 0)) (.ret 4)) <|
+  .letBind 5 .taggedPtr (.ctorGetObj lv 2) <|
+  .letBind 6 .i64 (.call acLenName [5] .i64) <|
+  .letBind 7 .i64 (.scalar (.binOp .add (.var 6) (.constU64 1))) (.ret 7)
+
+def acLenDecl : LNIRDecl :=
+  { name := acLenName, params := [⟨lv, "l", .taggedPtr, true⟩], retTy := .i64, body := acLenBody }
+
+/-- The (self-recursive) HashMap helper module (`hm_ac_len` last: earlier lookups are unchanged). -/
+def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl, acSetDecl, acEraseDecl, acLenDecl]
 
 /-! ## `Raw₀.contains` / `Raw₀.Const.get?` on `UInt64` keys
 
@@ -236,8 +251,8 @@ Key present (`replace`, `replaceCode`): `lean_is_exclusive(buckets)` (else fail 
 in-place `hm_ac_set` walk, `Raw.mk szv buckets` (the size is unchanged), then `lean_dec` of the
 replaced value.
 
-The resize (`expand`) and over-cap branches are **not lowered yet**: they fail closed
-(`unreachable`, an `.error`, never a wrong map). -/
+Resize (`expandIfNecessary`, test failed): the same commit, then `expandThen` on the stored
+array (below). The over-cap branch is **not lowered**: it fails closed (`unreachable`). -/
 
 def val : VarId := 8
 def szv : VarId := 9
@@ -245,14 +260,88 @@ def szv : VarId := 9
 /-- Largest size the scalar path accepts: `min LEAN_MAX_SMALL_NAT 2^61`. -/
 def sizeCap (arch : TargetArch) : Nat := min (maxSmallNat arch) (2 ^ 61)
 
-/-- Step 4-5: cons the new cell onto the bucket, store it, and wrap `Raw.mk (lean_box s') _`. -/
-def commitCode : LNIRCode :=
+/-- Step 4: cons the new cell onto the bucket, store it (array `12`), box `s'` (`16`), then `k`. -/
+def commitThen (k : LNIRCode) : LNIRCode :=
   .incRef bkt 1 <|
   .letBind 11 .objPtr (.allocCtor 1 [key, val, bkt] []) <|
   .letBind 12 .objPtr (lowerArrCall .fset [bkts, idxB, 11]) <|
   .letBind 16 .taggedPtr (.scalar (.binOp .bitOr (.binOp .shl (.var 13) (.constU64 1))
-    (.constU64 1))) <|
-  .letBind 17 .objPtr (.allocCtor 0 [16, 12] []) (.ret 17)
+    (.constU64 1))) k
+
+/-- Step 5: `Raw.mk (lean_box s') b`. -/
+def rawMk (b : VarId) : LNIRCode := .letBind 17 .objPtr (.allocCtor 0 [16, b] []) (.ret 17)
+
+def commitCode : LNIRCode := commitThen (rawMk 12)
+
+/-! ## `expand` (`Std.DHashMap.Internal.expand`, pinned `Defs.lean:182-203`)
+
+On the exclusive array `12` (`n` buckets), over the A1 entries only (no `lean_mk_array`):
+
+1. `fill`: `lean_mk_empty_array`, then `2n` × `lean_array_push(_, lean_box(0))`
+   (`Array.replicate (n * 2) .nil`; `propagateMark` is the identity on the heap);
+2. `go`: for `i < n` (`seqFor`, accumulator the pair `(source, target)`): detach
+   `source[i]` (`lean_inc`, `lean_array_fset(source, i, lean_box(0))`), then `es.foldl reinsertAux`
+   as a `seqFor` over `hm_ac_len es` cells: each exclusive cell `c = cons k v t` is relinked
+   **in place** onto `target[mkIdx (2n) k]` (`lean_inc` of the old target bucket,
+   `lean_ctor_set(c, 2, _)`, `lean_array_fset(target, j, c)`); a shared cell fails closed;
+3. `lean_dec(source)` (every slot is `lean_box(0)` by then) and continue with `k` on `30 := target`.
+
+The relink reuses the visited cells (Lean's reset/reuse of the unique chain), so the only
+observable difference from `Std` is allocation identity, never the bucket contents or order. -/
+
+/-- One relink step: accumulator `50 = (target, cell)`; `bucketThen` selects `target[mkIdx k]`. -/
+def relinkStep : LNIRCode :=
+  .letBind bkts .objPtr (.projTuple 50 0) <|
+  .letBind 53 .taggedPtr (.projTuple 50 1) <|
+  .letBind 54 .i1 (.isExclusive 53) <|
+  .ite 54 (
+    .letBind hsh .i64 (.ctorGetObj 53 0) <|
+    bucketThen idxExpr <|
+    .incRef bkt 1 <|
+    .letBind 55 .taggedPtr (.ctorGetObj 53 2) <|
+    .letBind 56 .i64 (.scalar (.constU64 2)) <|
+    .letBind 57 .i64 (.call "lean_native_ctor_set" [53, 56, bkt] .i64) <|
+    .letBind 58 .objPtr (lowerArrCall .fset [bkts, idxB, 53]) <|
+    .letBind 59 .taggedPtr (.mkTuple [58, 55]) (.ret 59))
+  .unreachable
+
+/-- One `go` step on source bucket `39`: accumulator `40 = (source, target)`. -/
+def moveStep : LNIRCode :=
+  .letBind bkts .objPtr (.projTuple 40 0) <|
+  .letBind 44 .objPtr (.projTuple 40 1) <|
+  .letBind idx .usize (.scalar (.var 39)) <|
+  .letBind idxB .taggedPtr (.scalar boxIdxExpr) <|
+  .letBind bkt .taggedPtr (lowerArrCall .fgetBorrowed [bkts, idxB]) <|
+  .incRef bkt 1 <|
+  .letBind 45 .taggedPtr (.allocCtor 0 [] []) <|
+  .letBind 46 .objPtr (lowerArrCall .fset [bkts, idxB, 45]) <|
+  .letBind 47 .i64 (.call acLenName [bkt] .i64) <|
+  .letBind 48 .taggedPtr (.mkTuple [44, bkt]) <|
+  .seqFor 49 34 47 50 48 .taggedPtr relinkStep <|
+  .letBind 51 .objPtr (.projTuple 50 0) <|
+  .letBind 52 .taggedPtr (.mkTuple [46, 51]) (.ret 52)
+
+/-- `fill` step: push one `AssocList.nil` onto the accumulator array `37`. -/
+def fillStep : LNIRCode :=
+  .letBind 42 .taggedPtr (.allocCtor 0 [] []) <|
+  .letBind 43 .objPtr (lowerArrCall .push [37, 42]) (.ret 43)
+
+/-- `expand` of the exclusive array `12` into `30`, then `k`. -/
+def expandThen (k : LNIRCode) : LNIRCode :=
+  .letBind 31 .taggedPtr (lowerArrCall .getSize [12]) <|
+  .letBind 32 .i64 (.scalar (.binOp .shr (.var 31) (.constU64 1))) <|
+  .letBind 33 .i64 (.scalar (.binOp .shl (.var 32) (.constU64 1))) <|
+  .letBind 34 .i64 (.scalar (.constU64 0)) <|
+  .letBind 35 .objPtr (lowerArrCall .mkEmpty []) <|
+  .seqFor 36 34 33 37 35 .objPtr fillStep <|
+  .letBind 38 .taggedPtr (.mkTuple [12, 37]) <|
+  .seqFor 39 34 32 40 38 .taggedPtr moveStep <|
+  .letBind 41 .objPtr (.projTuple 40 0) <|
+  .letBind 30 .objPtr (.projTuple 40 1) <|
+  .decRef 41 1 k
+
+/-- Resize branch: commit, then `expand`, then `Raw.mk (lean_box s') buckets'`. -/
+def resizeCode : LNIRCode := commitThen (expandThen (rawMk 30))
 
 /-- Key-present branch: exclusive array check, in-place replace, `Raw.mk szv buckets`, release
 of the old value (`22`). -/
@@ -276,7 +365,7 @@ def insertWith (cap bump : UInt64) : LNIRCode :=
   .ite 15 (
     .letBind 18 .i64 (.scalar (.binOp .div (.binOp .mul (.var 13) (.constU64 4)) (.constU64 3))) <|
     .letBind 19 .i1 (.scalar (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1)))) <|
-    .ite 19 commitCode .unreachable)
+    .ite 19 commitCode resizeCode)
   .unreachable
 
 def insertCode (arch : TargetArch) : LNIRCode := insertWith (sizeCap arch).toUInt64 1
