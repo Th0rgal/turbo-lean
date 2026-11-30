@@ -547,7 +547,16 @@ use super::*;
                 sidecars(src, true).is_ok(),
                 "a caller that recomputes depHash judges the source itself"
             );
+            fs::write(tree.project.join("P/A.lean"), src)?;
+            assert_eq!(
+                crate::gpu_fastcheck::kernel_audit_olean_state_label_for_test(
+                    &tree.project.join("P/A.lean")
+                ),
+                "stale",
+                "`audit-spec --kernel` never reads a synthetic trace as fresh"
+            );
         }
+        fs::write(tree.project.join("P/A.lean"), sources[0].1)?;
 
         let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
         let mut dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], false)?;
