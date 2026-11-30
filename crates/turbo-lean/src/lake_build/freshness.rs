@@ -3794,13 +3794,14 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 .canon_paths
                 .iter()
                 .any(|ap| ap == &target_canon || ap.starts_with(&target_canon));
-            // A lib whose root file is missing (generated, gitignored) cannot be built by Lake
-            // and cannot be imported, so it is not a re-check seed.
+            // A lib whose declared roots are all missing (generated, gitignored) and has no
+            // other globs cannot be built by Lake and has no existing root modules to check,
+            // so it is not a re-check seed. Mixed-root libraries are kept to fail closed.
             let missing_root_libs: Vec<String> = cfg
                 .root_pkg
                 .libs
                 .iter()
-                .filter(|l| crate::module_builder::lib_has_missing_root(&cfg.root_pkg, l))
+                .filter(|l| crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l))
                 .map(|l| l.name.clone())
                 .collect();
             let mut skipped_libs = missing_root_libs.clone();
@@ -3837,7 +3838,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                     let dp_base = crate::module_builder::pkg_target_base_name(dp);
                     for l in dp.libs.iter().filter(|l| !l.needs.is_empty()) {
                         let name = format!("{}/{}", dp_base, l.name);
-                        if crate::module_builder::lib_has_missing_root(dp, l) {
+                        if crate::module_builder::lib_all_roots_missing(dp, l) {
                             skipped_libs.push(name);
                         } else {
                             input_libs.push(name);
@@ -3857,7 +3858,7 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
             input_exe_dag_seeds.dedup();
             if !skipped_libs.is_empty() {
                 eprintln!(
-                    "[turbo-lean] Lake file inputs changed: skipping libraries whose root source file is missing ({})",
+                    "[turbo-lean] Lake file inputs changed: skipping libraries whose root source files are all missing ({})",
                     skipped_libs.join(", ")
                 );
             }
