@@ -2876,6 +2876,12 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
 }
 /// A lakefile or manifest directory field, which must stay relative to its package: an absolute
 /// path or `..` would point builds (and their writes) outside it.
+///
+/// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
+/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.35.0
+/// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
+/// artifacts under the expanding package. A dependency checked out below the package directory
+/// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
     let p = PathBuf::from(raw);
     if p.components().any(|c| {
