@@ -3794,8 +3794,20 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
                 .canon_paths
                 .iter()
                 .any(|ap| ap == &target_canon || ap.starts_with(&target_canon));
+            // A lib whose declared roots are all missing (generated, gitignored) and has no
+            // other globs cannot be built by Lake and has no existing root modules to check,
+            // so it is not a re-check seed. Mixed-root libraries are kept to fail closed.
+            let missing_root_libs: Vec<String> = cfg
+                .root_pkg
+                .libs
+                .iter()
+                .filter(|l| crate::module_builder::lib_all_roots_missing(&cfg.root_pkg, l))
+                .map(|l| l.name.clone())
+                .collect();
+            let mut skipped_libs = missing_root_libs.clone();
             let keep_root_lib = |lib: &crate::module_builder::LeanLibConfig| -> bool {
-                target_in_assurance || !assurance.lib_names.contains(&lib.name)
+                (target_in_assurance || !assurance.lib_names.contains(&lib.name))
+                    && !missing_root_libs.contains(&lib.name)
             };
             let keep_root_exe = |exe: &crate::module_builder::LeanExeConfig| -> bool {
                 target_in_assurance || !assurance.exe_names.contains(&exe.name)
@@ -3824,12 +3836,14 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
             for dp in &cfg.dep_pkgs {
                 if !dp.inputs.is_empty() {
                     let dp_base = crate::module_builder::pkg_target_base_name(dp);
-                    input_libs.extend(
-                        dp.libs
-                            .iter()
-                            .filter(|l| !l.needs.is_empty())
-                            .map(|l| format!("{}/{}", dp_base, l.name)),
-                    );
+                    for l in dp.libs.iter().filter(|l| !l.needs.is_empty()) {
+                        let name = format!("{}/{}", dp_base, l.name);
+                        if crate::module_builder::lib_all_roots_missing(dp, l) {
+                            skipped_libs.push(name);
+                        } else {
+                            input_libs.push(name);
+                        }
+                    }
                     for e in dp.exes.iter().filter(|e| !e.needs.is_empty()) {
                         input_exes.push(format!("@{}/{}:exe", dp_base, e.name));
                         input_exe_dag_seeds.push(format!("@{}/{}:default", dp_base, e.name));
@@ -3842,6 +3856,12 @@ pub(crate) fn recheck_dependents_if_nonlocal_for_check(
             input_exes.dedup();
             input_exe_dag_seeds.sort();
             input_exe_dag_seeds.dedup();
+            if !skipped_libs.is_empty() {
+                eprintln!(
+                    "[turbo-lean] Lake file inputs changed: skipping libraries whose root source files are all missing ({})",
+                    skipped_libs.join(", ")
+                );
+            }
             let has_pkg_inputs = !cfg.root_pkg.inputs.is_empty()
                 || cfg.dep_pkgs.iter().any(|dp| !dp.inputs.is_empty());
             if has_pkg_inputs && has_lake_config(&dir) {
