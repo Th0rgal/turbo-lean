@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "kind": "h2_mcp_5_spec_amendment",
+  "amendment_id": 1,
+  "amends": "benchmarks/mcp_eval/h2_mcp_5_session_policy.json",
+  "amends_sha256": "b421cfa9482692cc37498cb2d325badf38449c82c4a842e1af4375108cbdc2bd",
+  "amends_commit": "92ba6743f67f995222ec9f8eea7f520d0893e293",
+  "pre_outcome": true,
+  "scope": "certification_of_every_counted_pass.external ONLY. Corpus, arms, policy, candidates, budgets, schedule, in_worker certification, analysis and gate are unchanged.",
+  "reason": "The frozen external command `turbo-lean --json check <file> --decl <name> --no-auto-worktree-link ...` cannot run on this corpus: --no-auto-worktree-link sets TURBO_LEAN_NO_WORKTREE_LINK=1 (crates/turbo-lean/src/main.rs:845) and materialize_lake_recipes refuses it for any package with a dynamic Lake recipe (module_builder/dag.rs:9110-9114); lean-sys declares `extern_lib liblean_sys_shim pkg := do ...`. A disposable writable fresh lean-sys checkout with the flag retained fails identically (receipt). Host git 2.43 additionally fails closed (needs >= 2.46).",
+  "receipts": {
+    "spec_command_failure": "benchmarks/mcp_eval/receipts/h2_mcp_5/ext_verifier_spec_cmd.txt",
+    "disposable_writable_attempt_failure": "benchmarks/mcp_eval/receipts/h2_mcp_5/ext_verifier_try1_disposable_writable.txt",
+    "protection_demo": "benchmarks/mcp_eval/receipts/h2_mcp_5/ext_verifier_protection_demo.txt",
+    "verifier_env": "benchmarks/mcp_eval/receipts/h2_mcp_5/extver_env.sh"
+  },
+  "replacement_external": {
+    "workspace": "one disposable directory per run outside every source/shared tree (under /tmp/opencode/h2m5/), populated by copying lean/ sources, lakefile, manifest and lean/.lake/build and by a fresh `git clone` of lean-sys at the manifest rev 077775ba387f1eeb2976cb8763b4633b8d5ce313; deleted after the run",
+    "splice": "each distinct accepted (obligation, script) is spliced into a scratch copy of its file under <workspace>/.lake/h2m5chk/<uid>/",
+    "command": "turbo-lean --json check <file> --decl <name> --project-dir <workspace> --no-daemon --max-memory-mb 6144 --cache-dir <fresh_cache>",
+    "worktree_linking": "permitted only inside the disposable workspace (the flag --no-auto-worktree-link is dropped because it blocks materialization)",
+    "cache": "a FRESH, empty --cache-dir / TURBO_LEAN_HOME / TURBO_LEAN_CACHE_DIR per check, deleted afterwards. No cache directory is shared between checks, arms or runs, so no cached theorem verdict can stand in for a check (receipt section A shows a shared cache returns stage=cache_hit; section B shows fresh caches always give theorem_verified, and a deliberately invalid proof of the same statement is rejected in between)",
+    "environment": "HOME, TMPDIR, TURBO_LEAN_HOME, TURBO_LEAN_CACHE_DIR, TURBO_LEAN_STAGING_DIR, TURBO_LEAN_FAST_STAGING_DIR, TURBO_LEAN_TELEMETRY_DIR inside the workspace; TURBO_LEAN_NO_DAEMON=1; TURBO_LEAN_REMOTE_CACHE, TURBO_LEAN_DAEMON, TURBO_LEAN_NO_WORKTREE_LINK unset",
+    "git": "TURBO_LEAN_GIT pinned to /nix/store/xgw813vgzl2q0696sq45adpj0xd690jq-git-2.56.0/bin/git (git 2.56.0, sha256 af952b5135fe3ddf83c49163524c22f83496aea67d9f8bad416d807a0cc799e7); path, version and sha256 are recorded in every run's provenance",
+    "acceptance": "exit 0 and status == theorem_verified (theorem_cache_hit is a failure). An infrastructure failure (no JSON verdict, e.g. cold-start 'Zygote evaluation timed out after 0 ms') gets at most one retry in a new fresh cache. Both attempts are recorded, and a second infrastructure failure is a failed certification",
+    "isolation_checks_per_run": "before and after the run: `git status --porcelain` of the worktree is empty, no file under the worktree lean/ is newer than a run-start marker, and nothing new appears in /dev/shm or ~/.cache. Any violation fails the run",
+    "identical_treatment": "both arms' accepts go through the same function, workspace template, binary, flags and env. Checks are keyed by (arm, obligation, script): each arm's distinct accepted script is verified independently, even when the other arm found the same script, so no arm inherits the other's verdict. A script repeated across repeats within one arm is verified once, because it is the identical proof text for the identical statement and every repeat records the same check id"
+  },
+  "unchanged": "If equivalent independent certification cannot be retained, record a blocker; certification is never weakened."
+}

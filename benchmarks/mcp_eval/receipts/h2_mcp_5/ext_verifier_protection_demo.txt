@@ -1,0 +1,39 @@
+date: 2026-11-30T00:28:13Z
+turbo-lean sha256: 9d2c7ab9c0c7c0486114a49c8cdd0bd8d829f051cef115094a8ea1ff8a4b1cde
+TURBO_LEAN_GIT=/nix/store/xgw813vgzl2q0696sq45adpj0xd690jq-git-2.56.0/bin/git version=git version 2.56.0 sha256=af952b5135fe3ddf83c49163524c22f83496aea67d9f8bad416d807a0cc799e7
+workspace: /tmp/opencode/h2m5/extver_try2 (disposable copy of lean/ sources + .lake/build, fresh clone lean-sys@077775ba)
+env: see extver_env.sh (HOME/TMPDIR/TURBO_LEAN_HOME/CACHE_DIR/STAGING/FAST_STAGING/TELEMETRY inside workspace; NO_DAEMON=1; REMOTE_CACHE/DAEMON/NO_WORKTREE_LINK unset)
+
+## A. shared cache across checks (REJECTED design): verdict reuse observed
+valid2: theorem_verified | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=57337 hbs=1801 stage=zygote
+
+valid3: theorem_cache_hit | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=56030 stage=cache_hit
+
+invalid2: Error: lean check failed for `LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil` in .lake/h2m5chk/MetalLowerSpec.lean (lines 64..=66): .lake/h2m5chk/MetalLowerSpec.lean:42:84: error: Tactic `decide` proved th
+invalid3_altproof: theorem_verified | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=56822 hbs=2467 hint=simp only [LeanNa
+
+valid4: theorem_cache_hit | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=54480 stage=cache_hit
+
+=> valid proof re-check returned stage=cache_hit (cached verdict substituted). Invalid proof never received success (failed elaboration+KernelGate sorryAx). Because a cached verdict can stand in for re-verification, shared cache is NOT used.
+
+## B. fresh private cache per check (ADOPTED): every check independently verified
+fv1: theorem_verified | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=56973 hbs=1801 stage=zygote
+
+fv2: theorem_verified | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=55846 hbs=1801 stage=zygote
+
+fi1: Error: lean check failed for `LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil` in .lake/h2m5chk/MetalLowerSpec.lean (lines 64..=66): .lake/h2m5chk/MetalLowerSpec.lean:42:84: error: Tactic `decide` proved that the proposition   ¬0 = 0 is false [TurboLean.KernelGate] declaration `LeanNa
+fv3: theorem_verified | OK decl=LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil ms=55703 hbs=1801 stage=zygote
+
+=> same statement: valid -> theorem_verified (hbs=1801, never cache_hit), deliberately invalid -> rejected, valid again -> theorem_verified. No shared result.
+
+## C. sorry hygiene
+sorry1: Error: Soundness hygiene violation in declaration cone: L42: sorry/admit token
+
+
+## D. source/shared-tree isolation
+git status --short (worktree): []
+files under worktree lean/ newer than demo start marker (excluding pre-directive lean/.lake/h2m5chk scratch): []
+/dev/shm, ~/.cache entries newer than marker: []
+writes inside disposable workspace (allowed): .lake/build/.turbo_verified_sources.json .lake/config/0/lakefile.olean.trace .lake/config/0/lakefile.olean .lake/config/1/lakefile.olean.trace .lake/config/1/lakefile.olean .lake/packages/lean-sys/.git/index 
+note: valid1 failed with 'Zygote evaluation timed out after 0 ms' on the first cold run in a new workspace (startup, not a verdict); treated as an infra failure -> retried once; recorded.
+note: pre-directive exploratory run at 01:00 used lean/.lake/h2m5chk in the shared tree; no file writes under lean/.lake/build or packages resulted (dir mtimes only).

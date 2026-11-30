@@ -1,0 +1,7 @@
+date: 2026-11-30T00:12:17Z
+head: 92ba6743f67f995222ec9f8eea7f520d0893e293
+turbo-lean sha256: 9d2c7ab9c0c7c0486114a49c8cdd0bd8d829f051cef115094a8ea1ff8a4b1cde
+git: git version 2.43.0
+cmd: ../target/release/turbo-lean --json check .lake/h2m5chk/MetalLowerSpec.lean --decl LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil --project-dir . --no-auto-worktree-link --no-daemon --max-memory-mb 6144 --cache-dir /tmp/opencode/h2m5/chkcache_spec
+Error: Lake materialization requires a writable package `lean-sys`
+exit: 1

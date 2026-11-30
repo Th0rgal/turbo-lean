@@ -1,0 +1,14 @@
+date: 2026-11-30T00:13:10Z
+workspace: disposable copy, fresh git clone lean-sys @077775ba (writable: yes)
+cmd: /var/lib/sandboxed-node/work/83724274-4162-4b27-93a9-e728c9cb6908/turbo-lean/target/release/turbo-lean --json check .lake/h2m5chk/MetalLowerSpec.lean --decl LeanNative.Proofs.MetalLowerSpec.packInputDeviceBuffersGo_nil --project-dir . --no-auto-worktree-link --no-daemon --max-memory-mb 6144 --cache-dir /tmp/opencode/h2m5/extver_try1/cache
+--- default git
+Error: Lake materialization requires a writable package `lean-sys`
+exit: 1
+--- TURBO_LEAN_GIT=git-2.56
+Error: Lake materialization requires a writable package `lean-sys`
+exit: 1
+--- root cause (source reading, turbo-lean @9d2c7ab9 binary / crates at HEAD)
+crates/turbo-lean/src/main.rs:845  --no-auto-worktree-link => env TURBO_LEAN_NO_WORKTREE_LINK=1
+crates/turbo-lean/src/module_builder/dag.rs:9110-9114  materialize_lake_recipes: ensure!(!worktree_auto_link_disabled(pkg_root), "Lake materialization requires a writable package")
+lean-sys lakefile: `extern_lib liblean_sys_shim pkg := do ...` => is_dynamic_recipe=true (dag.rs:6401) => required_lake_recipe_names non-empty.
+Therefore the flag itself (not filesystem permissions) blocks materialization; a writable disposable checkout cannot satisfy it. Conclusion: spec's external-check command is not runnable as written on this corpus.
