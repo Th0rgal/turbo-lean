@@ -156,7 +156,9 @@ enum Commands {
         /// Offload uncached theorem shard verification to a remote `turbo-lean serve` HTTP endpoint (e.g. http://127.0.0.1:9400)
         #[arg(long)]
         remote_http: Option<String>,
-        /// Optional verification timeout in seconds (0 = unlimited)
+        /// Wall-clock budget in seconds for the whole check, shared by its Lean requests
+        /// (0 = no extra limit: the requests keep the `[zygote] timeout_secs` /
+        /// `TURBO_LEAN_TIMEOUT_MS` budget, 90 s by default)
         #[arg(long, default_value_t = 0)]
         timeout: u64,
         /// Kernel verification engine (`auto`, `standard`, `con-leche`, or `both`)
