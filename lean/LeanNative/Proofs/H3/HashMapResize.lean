@@ -18,10 +18,10 @@ starts from `B ≥ 3` (the `emptyWithCapacity 0` trace, buckets `1, 1, 2, 4, 8` 
 twice in a row only from `B = 1, 2`): no double growth is claimed for ordinary maps. The handoff
 `takeThen` consumes an exclusive returned cell, moving its fields into `szv` / `bkts` and freeing only
 the shell (`takeThen_run`), after a growing insert with a second insert that fits
-(`insert_grow_take_insert`). Not covered: the handoff before a second growing insert, more than
-two successive inserts, a closed full heap-premise witness, shared-map (non-exclusive) success,
-native / G2 and the G5 mutant. Mutation evidence for this slice is limited to the `#guard`
-discrimination noted in the PR; no mutant theorem is stated here.
+(`insert_grow_take_insert`) or grows again from the moved array, releasing it (`insert_grow_take_grow`,
+same `hc₂` caveat). Not covered: more than two successive inserts, a closed full heap-premise
+witness, shared-map (non-exclusive) success, native / G2 and the G5 mutant. Mutation evidence for this
+slice is limited to the `#guard` discrimination noted in the PR; no mutant theorem is stated here.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapResize
@@ -1150,6 +1150,58 @@ theorem insert_grow_take_insert {β : Type} (arch : TargetArch) (rt : RuntimeTab
   refine ⟨st₂, es₂, by rw [takeThen_run _ hmv hp hp1]; exact hrun₂.trans (by rw [delState_nextId]), hraw, hrep, hA1, ?_,
     delState_heapIdsBounded hb₁ p⟩
   rw [hrcx p hple, delState_rc_self]
+
+/-- Exclusive chains survive freeing a non-member object `p`. -/
+theorem _root_.LeanNative.Proofs.H3.HashMapReplace.ExclRep.del {β : Type} {ev : β → Val} {st : HeapState}
+    {bs : Array (AssocList UInt64 (fun _ => β))}
+    {es : List Val} {css : List (List Nat)} (h : ExclRep ev st bs es css) {p : Nat} (hp : p ∉ css.flatten) :
+    ExclRep ev (delState st p) bs es css :=
+  ⟨h.clen, fun i h₁ h₂ h₃ => (h.chain i h₁ h₂ h₃).mono fun q hq =>
+    delState_live_ne st fun e => hp (e ▸ mem_flatten_of h₃ hq), h.nodup,
+    fun q hq => by rw [delState_rc_ne st fun (e : q = p) => hp (e ▸ hq)]; exact h.excl q hq⟩
+
+/-- **Handoff, then a second growing insert.** After a growing insert, `takeThen` consumes the returned
+cell `p` (freed, fields moved) and the second insert grows again from the moved array `A`, which is
+released (count `0`). The result is `Std`'s double insert, with `HeapIdsBounded` and `ExclRep`. -/
+theorem insert_grow_take_grow {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
+    {a : Nat} {es : List Val} {css : List (List Nat)} (hm : BucketsRep ev st arch m.1.buckets a D es)
+    (hx : ExclRep ev st m.1.buckets es css) (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64) (b : β)
+    (hwf : (ev b).wfField = true) (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord m.1.size)))
+    (hn : m.contains k = false) (hle : m.1.size + 1 ≤ sizeCap arch)
+    (hc : ¬ (m.1.size + 1) * 4 / 3 ≤ m.1.buckets.size) (hsm : m.1.buckets.size * 2 ≤ maxSmallNat arch)
+    (h61 : m.1.buckets.size * 2 < 2 ^ 61) (hU2 : m.1.buckets.size * 2 < USize.size) (hU : D + 1 ≤ UInt64.size)
+    (k₂ : UInt64) (b₂ : β) (hwf₂ : (ev b₂).wfField = true) (hn₂ : (m.insert k b).contains k₂ = false)
+    (hle₂ : (m.insert k b).1.size + 1 ≤ sizeCap arch)
+    (hc₂ : ¬ ((m.insert k b).1.size + 1) * 4 / 3 ≤ (m.insert k b).1.buckets.size)
+    (hsm₂ : (m.insert k b).1.buckets.size * 2 ≤ maxSmallNat arch) (h61₂ : (m.insert k b).1.buckets.size * 2 < 2 ^ 61)
+    (hU2₂ : (m.insert k b).1.buckets.size * 2 < USize.size) (hU₂ : css.flatten.length + 3 ≤ UInt64.size) :
+    ∃ p A st₁, evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 2)) = .ok (.objPtr p, st₁) ∧
+      st₁.liveHeapObj p = .ok ⟨p, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr A], []⟩ ∧
+      ∀ env₂, env₂ mv = some (.objPtr p) → env₂ key = some (.u64 k₂) → env₂ val = some (ev b₂) →
+        ∃ p₂ A₂ st₂ ets₂ css₂, evalCodeRt (withArrays arch rt) fuel env₂ st₁ (takeThen (insertCode arch))
+            (T fuel (css.flatten.length + 2 + 2)) = .ok (.objPtr p₂, st₂) ∧
+          st₂.liveHeapObj p₂ = .ok ⟨p₂, 0, [.u64 (tagSmallWord ((m.insert k b).insert k₂ b₂).1.size), .objPtr A₂], []⟩ ∧
+          st₂.getObjRefCount p₂ = 1 ∧ TgtRep ev arch st₂ ((m.insert k b).insert k₂ b₂).1.buckets A₂ ets₂ css₂ ∧
+          css₂.flatten.Perm ((st₁.nextId + 1) :: (st.nextId + 1) :: css.flatten) ∧ st₂.getObjRefCount A = 0 ∧
+          (delState st₁ p).getObjRefCount p = 0 ∧ HeapIdsBounded st₂ ∧
+          ExclRep ev st₂ ((m.insert k b).insert k₂ b₂).1.buckets ets₂ css₂ := by
+  obtain ⟨p, A, st₁, ets, css', hrun, hp, hp1, hT, hperm, -, -, -, hb₁, hx₁⟩ :=
+    insert_refines_grow_bnd arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hn hle hc hsm h61 hU2 hU
+  have hlen : css'.flatten.length = css.flatten.length + 1 := by simpa using hperm.length_eq
+  obtain ⟨hpA, hpc⟩ := hT.not_cell hp rfl
+  have hT' := hT.congr (fun y hy => delState_rc_ne st₁ hy) (fun x hx => delState_find_ne st₁ hx) hpA hpc
+  refine ⟨p, A, st₁, hrun, hp, fun env₂ hmv hk₂ hv₂ => ?_⟩
+  obtain ⟨p₂, A₂, st₂, ets₂, css₂, hrun₂, hp₂, hp₂1, hT₂, hperm₂, hA0, -, -, hb₂, hx₂⟩ :=
+    insert_refines_grow_bnd arch rt fuel (css.flatten.length + 2) ev (m.insert k b) (delState_heapIdsBounded hb₁ p)
+      (hT'.toBuckets (by omega)) (hx₁.del hpc) hT'.arrRc
+      ((((env₂.bind 60 (.bool true)).bind szv (.u64 (tagSmallWord (m.insert k b).1.size))).bind bkts
+        (.objPtr A)).bind 61 .unit) k₂ b₂ hwf₂ (by simp [VarEnv.bind, bkts])
+      (by simpa [VarEnv.bind, key, bkts, szv] using hk₂) (by simpa [VarEnv.bind, val, bkts, szv] using hv₂)
+      (by simp [VarEnv.bind, bkts, szv]) hn₂ hle₂ hc₂ hsm₂ h61₂ hU2₂ (by omega)
+  refine ⟨p₂, A₂, st₂, ets₂, css₂, by rw [takeThen_run _ hmv hp hp1]; exact hrun₂, hp₂, hp₂1, hT₂,
+    hperm₂.trans (.cons _ hperm), hA0, delState_rc_self st₁ p, hb₂, hx₂⟩
 
 /-! ### Base API (`89f88b56`): exact original statements, derived from the `_bnd` versions -/
 

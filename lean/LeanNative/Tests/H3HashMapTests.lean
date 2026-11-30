@@ -539,6 +539,30 @@ private def handoffOk (m : SM) (k k₂ : UInt64) : Bool :=
   | _ => false
 #guard (m6.insert 21 99).1.buckets.size == ((m6.insert 21 99).insert 22 99).1.buckets.size
 #guard handoffOk m6 21 22 && handoffOk mC 45 53 && handoffOk m12 7 8
+-- Handoff before a second *growing* insert (proved: `insert_grow_take_grow`), on the reachable
+-- `emptyWithCapacity 0` trace: size 1 / 1 bucket → 2 / 2 → 3 / 4; both arrays `a`, `q` are released.
+private def handoffGrowOk (m : SM) (k k₂ : UInt64) : Bool :=
+  match insR m k with
+  | (a, .ok (.objPtr p, st)) =>
+    match (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields), takeIns st p k₂ with
+    | some [_, Val.objPtr q], .ok (.objPtr p₂, st₂) =>
+      let m₂ := (m.insert k 99).insert k₂ 99
+      st₂.getObjRefCount a == 0 && st₂.getObjRefCount p == 0 && st₂.getObjRefCount q == 0 &&
+        st₂.getObjRefCount p₂ == 1 &&
+        (match (st₂.liveHeapObj p₂).toOption.map (fun o : HeapObj => o.objFields) with
+          | some [Val.u64 s, Val.objPtr q₂] => s == tagSmallWord m₂.1.size && st₂.getObjRefCount q₂ == 1 &&
+              (match st₂.readArr q₂ with
+                | .ok (es, _) => es.mapM (decL st₂ 64) == some (stdBuckets m₂)
+                | .error _ => false)
+          | _ => false)
+    | _, _ => false
+  | _ => false
+private def m1 : SM := fromList 0 [1]
+#guard m1.1.buckets.size == 1 && (m1.insert 2 99).1.buckets.size == 2 &&
+  ((m1.insert 2 99).insert 3 99).1.buckets.size == 4
+#guard handoffGrowOk m1 2 3 && handoffGrowOk (fromList 0 [1, 2]) 3 4
+#guard !handoffGrowOk m6 21 22
+
 #guard match insR m6 21 with
   | (_, .ok (.objPtr p, st)) => match st.incRefObj p 1 with
     | .ok st0 => failsClosed (takeIns st0 p 22)
