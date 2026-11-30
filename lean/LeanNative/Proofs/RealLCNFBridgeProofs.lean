@@ -322,17 +322,17 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
               have hsideSc : condVar < st.nextVarId ∧
                   (∀ dx, (none : Option Lean.FVarId) = some dx → (st.lookupFVar? dx).isSome = true) ∧
                   (lnirTypeEq (st.getVarType condVar) .i1 = true →
-                    (cs.typeName == ``Bool || lnirTypeEq (st.getVarType condVar) .i1) = true) ∧
+                    (casesOnBool cs || lnirTypeEq (st.getVarType condVar) .i1) = true) ∧
                   ∃ cond, venv condVar = some cond ∧
                     evalStep fuel ctx lenv hst
-                      (.inr (cond, cs.typeName == ``Bool || lnirTypeEq (st.getVarType condVar) .i1, 0, none,
+                      (.inr (cond, casesOnBool cs || lnirTypeEq (st.getVarType condVar) .i1, 0, none,
                         orderAltsPure cs.alts.toList)) = .ok (v, hst') := by
                 refine ⟨hcondLt, ?_, ?_, discrVal, hvalV, h_eval⟩
                 · intro _ h; cases h
                 · intro hi1; rw [hi1, Bool.or_true]
               exact evalCode_fuel_mono_step fuel code venv hst v hst'
                 (ih st st' lenv venv hst hst' v
-                  (.inr (condVar, cs.typeName == ``Bool || lnirTypeEq (st.getVarType condVar) .i1, 0, none, orderAltsPure cs.alts.toList))
+                  (.inr (condVar, casesOnBool cs || lnirTypeEq (st.getVarType condVar) .i1, 0, none, orderAltsPure cs.alts.toList))
                   code hinv h_lower hsideSc hrel)
             · exact nomatch h_lower
           · cases htag : tagOf discrVal hst with
@@ -512,5 +512,20 @@ theorem lowerRealLCNFDecl_sound (fuel : Nat) (ctx : RealBridgeCtx)
     evalCode fuel ((d.params.zip args).foldl (fun acc (p, val) => acc.bind p.id val) VarEnv.empty) hst d.body =
       .ok (v, hst') :=
   lowerRealLCNFDecl_sound_with fuel ctx decl args hst hst' v d mangled _ _ (funcsRel_empty ctx _) h_lower h_eval
+
+/-- H3.1: the declaration theorem quantified over every pair of related call tables. Once a
+    declaration lowers, each successful source run under a call table `sf` is reproduced by the
+    lowered declaration under any `LNIR` table `tf` refining it — in particular under the
+    depth-indexed tables of `H1.recRefinement` when its in-group (self, mutual or acyclic) callees
+    lower too. Unlike `lowerRealLCNFDecl_sound` (empty tables), this is not vacuous on local calls. -/
+theorem lowerRealLCNFDecl_sound_rt (fuel : Nat) (ctx : RealBridgeCtx)
+    (decl : Lean.Compiler.LCNF.Decl .impure) (d : LNIRDecl) (mangled : String)
+    (h_lower : lowerRealLCNFDecl fuel ctx decl mangled = .ok d) :
+    ∀ (sf : Lean.Name → Option FnSem) (tf : FuncTable), FuncsRel ctx sf tf →
+      ∀ (args : List Val) (hst hst' : HeapState) (v : Val),
+        evalRealLCNFDecl fuel ctx decl args hst sf = .ok (v, hst') →
+        evalDeclWith fuel tf d args hst = .ok (v, hst') :=
+  fun sf tf hrel args hst hst' v h_eval =>
+    lowerRealLCNFDecl_sound_with fuel ctx decl args hst hst' v d mangled sf tf hrel h_lower h_eval
 
 end LeanNative.Proofs

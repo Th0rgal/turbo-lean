@@ -14,9 +14,8 @@ call depth. Each run below goes through elaboration, the compiler's LCNF pipelin
 the `LNIR` call table `recFuncTable`. The optimized module must also emit mutually calling
 LLVM functions.
 
-Direct self-recursion is still refused per declaration by `codeHasSelfTailCall` in
-`ingestImpureDeclViaReal` (`BridgeHelpers/RealBridgeCtxAndSlices.lean`). `checkSelfRecGate` pins
-that refusal, so lifting it flips this test.
+Direct self-recursion (H3.1) ingests the same way: the declaration is its own `localCallees` entry.
+`checkSelfRecGate` runs it.
 -/
 
 namespace LeanNative.Tests.H1RecursionDriver
@@ -76,9 +75,16 @@ def checkRecursiveDriver : CoreM Unit := do
     unless hasSubstr body s!"call i64 @{callee}(" do
       throwError s!"LLVM module lacks `{caller}` calling `{callee}`"
 
+/-- H3.1: direct self-recursion ingests and runs through the depth-indexed call table. -/
 def checkSelfRecGate : CoreM Unit := do
-  let r ← tryCatch (some <$> ingestModuleDecls #[``w1dSumDown] "H1SelfRec") fun _ => pure none
-  if r.isSome then throwError "self-recursion now ingests: replace this pin with a run"
+  let m ← ingestModuleDecls #[``w1dSumDown] "H1SelfRec"
+  let runs := [
+    (runIngested m "w1dSumDown" 16 [.u64 4], some (Val.u64 10)),
+    (runIngested m "w1dSumDown" 16 [.u64 0], some (Val.u64 0)),
+    (runIngested m "w1dSumDown" 2 [.u64 64], none)]
+  for (got, want) in runs do
+    unless got == want do
+      throwError s!"self-recursive driver run: got {repr got}, expected {repr want}"
 
 #eval checkSelfRecGate
 

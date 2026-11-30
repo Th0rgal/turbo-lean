@@ -480,6 +480,12 @@ def evalSliceCall? (arch : TargetArch) (fn : Lean.Name) (env : LEnv) (st : HeapS
     else none
   | _ => none
 
+/-- Return types a local `.fap` may bind: unboxed scalars/tuples always; H3.1 adds boxed heap
+    pointers (`objPtr`/`taggedPtr`) under the Stage 1D heap opt-in, where the callee owns its
+    result and the caller receives it with one reference. -/
+def localCallRetOk (ctx : RealBridgeCtx) (ty : LNIRType) : Bool :=
+  isUnboxedScalarOrTuple ty || (ctx.allowStage1DHeap && isHeapPtrType ty)
+
 def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     (lv : Lean.Compiler.LCNF.LetValue .impure) (ty : LNIRType) :
     Except UBError (Val × HeapState × Option Lean.Name) :=
@@ -577,7 +583,7 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
       match env.funcs fn with
       | none => .error (.unsupportedCall fn.toString)
       | some f =>
-        if !isUnboxedScalarOrTuple ty then .error (.unsupportedCall fn.toString)
+        if !localCallRetOk ctx ty then .error (.unsupportedCall fn.toString)
         else match evalJpArgs env.vals args.toList with
           | .error e => .error e
           | .ok vs => (f vs st).map fun (v, st') => (v, st', none)
@@ -749,8 +755,10 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
               else .i1
             | .lit _ | .erased =>
               if isUnboxedScalarOrTuple rawTy then rawTy else .i64
-            | .fap _ _ _ =>
-              if isUnboxedScalarOrTuple rawTy then rawTy else .i64
+            | .fap fn _ _ =>
+              if isUnboxedScalarOrTuple rawTy then rawTy
+              else if (ctx.findLocalCallee? fn).isSome && localCallRetOk ctx rawTy then rawTy
+              else .i64
             | .pap _ _ _ => rawTy
           let storedCtor := match decl.value with
             | .ctor _ _ _ => if lnirTypeEq storedTy .objPtr then ctor? else none
@@ -850,7 +858,7 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
             | .ok tag => evalStep fuel ctx env st (.inr (tag, false, 0, some c.discr, ordered))
             | .error e => .error e
           else
-            let isBool := c.typeName == ``Bool || lnirTypeEq ((env.tys c.discr).getD .objPtr) .i1
+            let isBool := casesOnBool c || lnirTypeEq ((env.tys c.discr).getD .objPtr) .i1
             evalStep fuel ctx env st (.inr (v, isBool, 0, none, ordered))
       | .return x =>
         match env.vals x with | some v => .ok (v, st) | none => .error (.unboundVar 0)

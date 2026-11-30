@@ -137,10 +137,22 @@ def bigTag : LNIRDecl :=
     name := "h3_big_tag"
     body := .letBind 2 .objPtr (.allocCtor 245 [] [0]) (.decRef 2 1 (.ret 0)) }
 
-#guard optInRejects heapParam == some "rc_adt_signature"
-#guard optInRejects heapRet == some "rc_adt_signature"
-#guard optInRejects withIsx == some "isExclusive"
-#guard optInRejects withCtorSet == some "lean_native_ctor_set_scalar"
+-- H3.1 Slice 1: heap params/returns, `isShared` and the ctor mutation helpers are admitted by the opt-in gate.
+#guard optInRejects heapParam == none
+#guard optInRejects heapRet == none
+#guard optInRejects withIsx == none
+#guard optInRejects withCtorSet == none
+
+/-- A ctor helper call with the wrong arity, or an unknown `lean_native_ctor_*` helper, still fails closed. -/
+def ctorCall (nm fn : String) (args : List VarId) : LNIRDecl :=
+  { ctorScalar with
+    name := nm
+    body := .letBind 2 .objPtr (.allocCtor 0 [] [0]) (.letBind 3 .unit (.call fn args .unit) (.ret 0)) }
+
+#guard (optInRejects (ctorCall "h31_bad_arity" "lean_native_ctor_set_scalar" [2, 0])).isSome
+#guard (optInRejects (ctorCall "h31_unknown" "lean_native_ctor_frobnicate" [2])).isSome
+-- The default gate stays strict on every Slice 1 addition.
+#guard [heapParam, heapRet, withIsx, withCtorSet].all fun d => (findUnsupportedLLVMCall? (modOf d)).isSome
 #guard optInRejects wideScalarGet == some "ctorGetScalar"
 #guard optInRejects bigTag == some "allocCtor"
 #guard optInRejects ctorScalar .wasm32 == some "rc_adt_target"

@@ -509,8 +509,9 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
           name := metaInfo.mangledSymbol, params := lnirParams, retTy := retTy,
           body := .letBind retVar retTy intrExpr (.ret retVar), assurance := .tested,
           isGpuCand := lnirParams.all (fun p => p.ty.isGpuCompatible) && retTy.isGpuCompatible }
-      if codeHasSelfTailCall decl.name c then
-        Lean.throwError s!"[lean-native] unsupported self-tail recursion in {decl.name}: no qualified loop lowering"
+      -- H3.1: direct self-recursion lowers to an `LNIR` `.call` of the declaration's own symbol
+      -- (`selfDeclName` is a `localCallees` entry); `H1.recRefinement` covers self cycles exactly
+      -- like mutual ones, since `ModuleCallees` only requires the callee be a module symbol.
       checkImpureLetTypesM c
       let knownCtors := collectFVarCtors c
       let typeExprs := decl.type :: (decl.params.toList.map (·.type) ++ collectCodeTypeExprs [] c)
