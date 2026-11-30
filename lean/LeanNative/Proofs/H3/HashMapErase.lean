@@ -567,8 +567,8 @@ theorem erase_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D :
     css.set (mkIdx bs.size hpos k).1.toNat cs', r, by rw [get?_of_bucket]; exact hget, hrun, ?_⟩
   rw [std_erase_present size bs hpos k hc']; exact hP
 
-/-- Layer I: on the key-absent path `eraseWith` only allocates a fresh map cell holding the same
-size word and the same array; nothing else changes. -/
+/-- Layer I: on the key-absent path `eraseWith` only allocates a map cell (`allocHeapCtor`) holding
+the same size word and array. Freshness needs `HeapIdsBounded` (`allocCell_fresh`). -/
 theorem eraseAbsent_core {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} {a : Nat} {es : List Val}
     (hm : BucketsRep ev st arch m.1.buckets a D es) (env : VarEnv) (k : UInt64)
@@ -643,8 +643,8 @@ theorem cells_differ {s₁ s₂ : HeapState} {v₁ v₂ : Val} {p a : Nat} {W₁
 
 /-! ### Layer II: final statements (`erase` refines `Std`) -/
 
-/-- **Key absent**: `erase` returns a fresh map cell with the same size word and the same array
-(`Raw₀.erase m k = m`); the only heap change is that allocation. -/
+/-- **Key absent**: `erase` allocates a map cell with the same size word and array (`Raw₀.erase m k
+= m`), exact `allocHeapCtor` equation. Bounded freshness: `erase_absent_fresh`. -/
 theorem erase_absent_refines {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} {a : Nat} {es : List Val}
     (hm : BucketsRep ev st arch m.1.buckets a D es) (env : VarEnv) (k : UInt64)
