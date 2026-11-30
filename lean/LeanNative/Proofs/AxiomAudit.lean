@@ -58,6 +58,7 @@ import LeanNative.Proofs.SliceBridgeStandaloneProofs
 import LeanNative.Proofs.TargetIRFuzzProofs
 import LeanNative.Proofs.LedgerEmbedded32Proofs
 import LeanNative.Proofs.H3.AccelCertSoundness
+import LeanNative.Proofs.H3.InitCallSoundness
 
 namespace LeanNative.Proofs
 
@@ -886,9 +887,20 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_tgt
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
+  -- H3.2-X `Init` call classification (`Runtime/InitCalls.lean`, `Proofs/H3/InitCallSoundness.lean`)
+  , ``LeanNative.Runtime.initClassify_leanBody_iff
+  , ``LeanNative.Runtime.initClassify_tableEntry_iff
+  , ``LeanNative.Runtime.initClassify_extern_ne_leanBody
+  , ``LeanNative.Runtime.initClassify_extern_noSym
+  , ``LeanNative.Runtime.initClassify_implementedBy
+  , ``LeanNative.Runtime.initClassify_tableEntry_mem
+  , ``LeanNative.Runtime.initClassOf_leanBody
+  , ``LeanNative.Runtime.initClassOf_leanBody_noForeign
+  , ``LeanNative.Proofs.H3.InitCallSoundness.initClassWith_sound
+  , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 939
+#guard auditedTheoremNames.length == 949
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

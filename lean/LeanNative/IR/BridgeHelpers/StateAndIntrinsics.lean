@@ -255,7 +255,7 @@ def trustedGfSimdIntrinsicOp (env : Lean.Environment) (fnName : Lean.Name) : Opt
   let .defnInfo decl ← env.find? fnName | none
   let u64 := Lean.mkConst ``UInt64
   let sig := Lean.Expr.forallE `a u64 (Lean.Expr.forallE `b u64 u64 .default) .default
-  guard (decl.levelParams.isEmpty && decl.safety == .safe && decl.type.eqv sig && !Lean.isExtern env fnName)
+  guard (decl.levelParams.isEmpty && decl.safety == .safe && decl.type.eqv sig && !LeanNative.Runtime.hasForeignImpl env fnName)
   guard (normalizeIntrinsicDecl fnName decl.value == expBody)
   if let some expGo := expGoOpt then
     let .defnInfo goDecl ← env.find? (fnName ++ `go._unary) | none

@@ -345,7 +345,8 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         gfSimdIntrinsics := gfSimdIntrinsics ++ [(fn, op)]
   let mut localCallees : List (Lean.Name × String) := []
   for fn in localNames do
-    if !Lean.isExtern env fn &&
+    -- H3.2-X: only a `leanBody` constant is compiled from its Lean body as a local callee.
+    if LeanNative.Runtime.initClassOf env fn == .leanBody &&
        (RealLCNFBridge.lowerCanonicalIntrinsicPure? fn [0, 1] .i64 [.i64, .i64] true st.arch gfSimdIntrinsics).isNone &&
        (trustedGfSimdIntrinsicOp env fn).isNone then
       if !localCallees.any (fun (n, _) => n == fn) then
@@ -451,6 +452,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
   let metaInfo := getLCNFDeclMetadata env decl.name
   if metaInfo.isExtern then
     Lean.throwError s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
+  if metaInfo.hasForeignImpl then
+    Lean.throwError s!"[lean-native] Unsupported declaration `{decl.name}` with a foreign implementation ({metaInfo.initReason.tag}) in Stage 1B"
   let isExported := (Lean.getExportNameFor? env decl.name).isSome
   checkEnvConstSignatureM env decl.name arch isExported
   let isStage1DHeap := allowRcAdt && !isExported && declQualifiesForStage1DHeap env decl.name arch

@@ -1513,6 +1513,11 @@ private def prepareDeclDifferentialM (declIdx : Nat) (decl : Decl .impure) (loca
   let metaInfo := getLCNFDeclMetadata env decl.name
   if metaInfo.isExtern then
     return .skipped decl.name.toString .externOrOpaque "@[extern] declaration" none
+  -- H3.2-X: an `@[implemented_by]` declaration's compiled behaviour is not its Lean body; skip it
+  -- (as `ingestImpureDeclViaReal` refuses it) rather than compare its Lean body against itself.
+  if metaInfo.hasForeignImpl then
+    return .skipped decl.name.toString .externOrOpaque
+      s!"foreign implementation ({metaInfo.initReason.tag})" none
   match decl.value with
   | .extern _ =>
     return .skipped decl.name.toString .externOrOpaque "extern LCNF declaration body" none

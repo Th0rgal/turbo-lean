@@ -15,6 +15,7 @@ import LeanNative.IR.LCNF
 import LeanNative.IR.RealLCNFBridge
 import LeanNative.Transform.EqSat
 import LeanNative.Frontend.ProofRetention
+import LeanNative.Runtime.InitCalls
 
 set_option autoImplicit true
 
@@ -39,6 +40,10 @@ structure LCNFDeclMetadata where
   mangledSymbol  : String
   isSimpleGround : Bool
   isExtern       : Bool
+  /-- H3.2-X: `@[extern]` or `@[implemented_by]` (`LeanNative.Runtime.hasForeignImpl`). -/
+  hasForeignImpl : Bool
+  /-- H3.2-X classification of the declaration as a callee (`LeanNative.Runtime.initReasonOf`). -/
+  initReason     : LeanNative.Runtime.InitReason
   deriving Repr, DecidableEq, Inhabited, BEq
 
 def getLCNFDeclMetadata (env : Lean.Environment) (declName : Lean.Name) : LCNFDeclMetadata := {
@@ -46,6 +51,8 @@ def getLCNFDeclMetadata (env : Lean.Environment) (declName : Lean.Name) : LCNFDe
   mangledSymbol  := mangleDeclNameInEnv env declName
   isSimpleGround := hasSimpleGroundDecl env declName
   isExtern       := Lean.isExtern env declName
+  hasForeignImpl := LeanNative.Runtime.hasForeignImpl env declName
+  initReason     := LeanNative.Runtime.initReasonOf env declName
 }
 
 partial def isSignedScalarTypeExpr (e : Lean.Expr) : Bool :=
@@ -311,7 +318,7 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
     | _ => false
 
 def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch) : Bool :=
-  if (Lean.getExportNameFor? env declName).isSome || Lean.isExtern env declName then false
+  if (Lean.getExportNameFor? env declName).isSome || LeanNative.Runtime.hasForeignImpl env declName then false
   else
     match env.find? declName with
     | none => false

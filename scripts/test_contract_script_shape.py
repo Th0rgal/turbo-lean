@@ -80,7 +80,7 @@ EXPECTED_FRAGMENT_HASHES = {
     "21_audit_spec_strict_proofs.sh": "d0c073cae6410d0092a388ff404b2cacaea2e112f1639fe93796af0c066fd15f",
     "30_axiom_gate.sh": "d82c6602e0f45dc2907f66d9d500dd9d979f6e9053f5f4a8e5ead3f1f205d296",
     "35_h1_mutant_matrix.sh": "9d22f8f021379c5631df454d847a8f616feaebf7a1d3efa08162daca4ddee279",
-    "36_h3_runtime_table.sh": "0349e800f134b0d20ca16caaf04535e3b483e227aa9d8c69917626d8a01c5439",
+    "36_h3_runtime_table.sh": "5549961ee1664f0d8d51307b16ec08df161d59f20aa1a8a2d1dac7c6705bc1f0",
     "40_verified_pass_hygiene.sh": "7cbb8ca4782a952d9a2e31466de6d6677273a9f7a49e9386cb3be086d1d997e0",
     "50_plugin_mutant_gate.sh": "d7463ec4943426b4e235e6706eac9e49f4def2e2eec02437c8b510948763ea43",
     "60_conformance_fuzz_trust.sh": "fdb3048842442b9a5a3b2f7ee69bcf743afbef69e7f921470c28cfcc688ec10f",
