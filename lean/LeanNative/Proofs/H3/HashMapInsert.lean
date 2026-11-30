@@ -43,51 +43,30 @@ open Std.DHashMap.Internal
 theorem find_filter_ne {refs : List (Bool × Nat × Nat)} {t id : Nat} (h : id ≠ t) :
     (refs.filter (fun (isObj, x, _) => !isObj || x != t)).find? (fun (isObj, x, _) => isObj && x == id) =
       refs.find? (fun (isObj, x, _) => isObj && x == id) := by
-  induction refs with
-  | nil => rfl
-  | cons e rs ih =>
-    obtain ⟨o, x, r⟩ := e
-    by_cases hx : o = true ∧ x = t
-    · obtain ⟨rfl, rfl⟩ := hx
-      have : (x == id) = false := beq_false_of_ne (Ne.symm h)
-      simp [List.filter, List.find?, this, ih]
-    · have hp : (!o || x != t) = true := by
-        cases o <;> simp_all
-      simp only [List.filter, hp, List.find?]
-      split <;> simp_all
+  rw [List.find?_filter]; congr 1; funext ⟨o, x, r⟩; by_cases hx : x = id <;> cases o <;> simp_all
 
 theorem find_objs_filter_ne {objs : List HeapObj} {t id : Nat} (h : id ≠ t) :
     (objs.filter (fun o => o.id != t)).find? (fun o => o.id == id) = objs.find? (fun o => o.id == id) := by
-  induction objs with
-  | nil => rfl
-  | cons o os ih =>
-    have hp : (o.id != t) = !(o.id == t) := rfl
-    by_cases hx : o.id = t
-    · have : (o.id == id) = false := beq_false_of_ne (by omega)
-      rw [List.filter_cons_of_neg (by simp [hx]), ih, List.find?_cons_of_neg (by simp [this])]
-    · rw [List.filter_cons_of_pos (by simp [hx])]
-      by_cases hi : o.id = id
-      · rw [List.find?_cons_of_pos (by simp [hi]), List.find?_cons_of_pos (by simp [hi])]
-      · rw [List.find?_cons_of_neg (by simp [hi]), List.find?_cons_of_neg (by simp [hi]), ih]
+  rw [List.find?_filter]; congr 1; funext o; by_cases hx : o.id = id <;> simp_all
 
 theorem alloc_rc_ne (st : HeapState) (t : Nat) (os ss : List Val) {id : Nat}
     (h : id ≠ st.nextId + 1) :
-    (st.allocHeapCtor t os ss).2.getObjRefCount id = st.getObjRefCount id := by
-  have hb : (st.nextId + 1 == id) = false := beq_false_of_ne (Ne.symm h)
-  simp only [HeapState.allocHeapCtor, HeapState.getObjRefCount, List.find?, Bool.true_and, hb]
-  rw [find_filter_ne h]
+    (st.allocHeapCtor t os ss).2.getObjRefCount id = st.getObjRefCount id :=
+  LeanNative.Proofs.H3.StringSoundness.rc_alloc_ne st t os ss h
 
 theorem alloc_find_ne (st : HeapState) (t : Nat) (os ss : List Val) {id : Nat}
     (h : id ≠ st.nextId + 1) :
-    (st.allocHeapCtor t os ss).2.findHeapObj id = st.findHeapObj id := by
-  have hb : (st.nextId + 1 == id) = false := beq_false_of_ne (Ne.symm h)
-  simp only [HeapState.allocHeapCtor, HeapState.findHeapObj, List.find?, hb]
-  exact find_objs_filter_ne h
+    (st.allocHeapCtor t os ss).2.findHeapObj id = st.findHeapObj id :=
+  LeanNative.Proofs.H3.StringSoundness.find_alloc_ne st t os ss h
 
 theorem alloc_live_ne (st : HeapState) (t : Nat) (os ss : List Val) {id : Nat}
     (h : id ≠ st.nextId + 1) :
     (st.allocHeapCtor t os ss).2.liveHeapObj id = st.liveHeapObj id := by
   simp only [HeapState.liveHeapObj, alloc_rc_ne st t os ss h, alloc_find_ne st t os ss h]
+
+theorem alloc_rc_next (st : HeapState) (t : Nat) (os ss : List Val) :
+    (st.allocHeapCtor t os ss).2.getObjRefCount (st.nextId + 1) = 1 :=
+  LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st t os ss
 
 theorem alloc_live_self (st : HeapState) (t : Nat) (os ss : List Val) :
     (st.allocHeapCtor t os ss).2.liveHeapObj (st.nextId + 1) = .ok ⟨st.nextId + 1, t, os, ss⟩ := by
@@ -320,8 +299,7 @@ theorem commitThen_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
       have := alloc_live_self st₀ 1 [.u64 k, vb, v] []; rw [hn₀] at this; exact this
     rw [writeArr_liveHeapObj_ne _ _ _ (by omega), live_congr (hrc₂' _ (by omega)) (hf₂ _)]; exact hl₁
   · rw [writeArr_rc, hrc₂' _ (by omega)]
-    have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₀ 1 [.u64 k, vb, v] []
-    rw [alloc_fst, hn₀] at this; exact this
+    rw [← hn₀]; exact alloc_rc_next st₀ 1 [.u64 k, vb, v] []
   · intro x hx; rw [writeArr_rc, hrc₂ x hx]
   · intro id o hid hida ho
     rw [writeArr_liveHeapObj_ne _ _ _ hida,
@@ -363,8 +341,7 @@ theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Runti
   · rw [alloc_readArr_ne _ _ _ _ (hne a (by have := rc_ne_zero_le_nextId hb (id := a) (by omega); omega))]
     exact hrd₃
   · rw [alloc_rc_ne _ _ _ _ (hne _ (Nat.le_refl _))]; exact hrc₃
-  · have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₃ 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []
-    rw [alloc_fst, hn₃] at this; exact this
+  · rw [show st.nextId + 2 = st₃.nextId + 1 by omega]; exact alloc_rc_next st₃ 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []
   · rw [alloc_nextId, hn₃]
   · rw [alloc_rc_ne _ _ _ _ (hne x (by omega)), hrcx x hx]
   · rw [alloc_live_ne _ _ _ _ (hne id (by omega))]; exact hlive id o hid hida ho
@@ -532,13 +509,8 @@ theorem insertWith_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel
       exact ⟨st.nextId + 1, _, _, rfl, hcell, rfl, rfl, ListRep_mono hmono _ _ hrep⟩
     · rw [Array.getElem_set_ne hi (by simpa using hj₁) (Ne.symm hj)]; simp only [List.getElem_set_ne (Ne.symm hj)]
       exact ListRep_mono hmono _ _ (hel j (by simpa using hj₁) (by simpa using hj₂))
-  · intro j hj
-    by_cases hji : j = i
-    · subst hji
-      simp only [Array.getElem_set_self, AssocList.length_eq, AssocList.toList_cons, List.length_cons]
-      have := hdep j hi; rw [AssocList.length_eq] at this; omega
-    · rw [Array.getElem_set_ne hi (by simpa using hj) (Ne.symm hji)]
-      have := hdep j (by simpa using hj); omega
+  · exact depth_set (fun j h => Nat.lt_succ_of_lt (hdep j h)) (by
+      have := hdep i hi; simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at this ⊢; omega)
   · simpa using hs
   · simpa using hU
 

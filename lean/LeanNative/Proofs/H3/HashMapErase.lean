@@ -166,8 +166,7 @@ theorem acErase_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
   | .nil, _, _, _, _, _, _, _, hc, _ => by simp [AssocList.contains] at hc
   | .cons k' b' t, v, cs, d, st, hr, hnd, hex, hc, hd => by
     obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, ht⟩ := hr
-    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
-    obtain ⟨d, rfl, hlen⟩ : ∃ d', d = d' + 1 ∧ t.length < d' := ⟨d - 1, by omega, by rw [AssocList.length_eq]; omega⟩
+    obtain ⟨d, rfl, hlen⟩ := depth_pred hd
     have hp1 : st.getObjRefCount p = 1 := hex.1
     obtain ⟨hpn, hnd'⟩ := List.nodup_cons.mp hnd
     by_cases hkk : (k' == k) = true
@@ -281,8 +280,7 @@ theorem acErase_shared {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
   | .nil, _, _, _, _, _, hs, _ => by cases hs
   | .cons k' b' t, v, cs, d, st, hr, hs, hd => by
     obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, ht⟩ := hr
-    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
-    obtain ⟨d, rfl, hlen⟩ : ∃ d', d = d' + 1 ∧ t.length < d' := ⟨d - 1, by omega, by rw [AssocList.length_eq]; omega⟩
+    obtain ⟨d, rfl, hlen⟩ := depth_pred hd
     rcases hs with h2 | ⟨hp1, hkk, hs'⟩
     · refine acErase_tag ho htag ?_
       rw [evalCode_letBind_ok (evalExpr_isExcl_shared rfl h2), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
@@ -491,14 +489,11 @@ theorem eraseHit_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D
     fun id o hid hida ho => ?_⟩
   · exact hn₅ ▸ alloc_live_self st₅ 0 [.u64 W, .objPtr a] []
   · exact (hchain' j h₁ h₂ (by simp [hx.clen]; exact hsz' ▸ h₁)).toListRep
-  · by_cases hji : j = i
-    · subst hji; simpa only [Array.getElem_set_self] using Nat.lt_of_le_of_lt (erase_length_le k _) (hdep j hi)
-    · simp only [Array.getElem_set_ne hi (hsz' ▸ hj) (Ne.symm hji)]; exact hdep j (hsz' ▸ hj)
+  · exact depth_set hdep (Nat.lt_of_le_of_lt (erase_length_le k _) (hdep i hi)) j hj
   · have hqF := hsubF.subset hq
     rw [hrc₆ q (hcellN q hqF) (fun h => hrF (h ▸ hq))]; exact hx.excl q hqF
   · rw [hrc₆ a haN har, h1]
-  · have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₅ 0 [.u64 W, .objPtr a] []
-    rwa [alloc_fst, hn₅] at this
+  · rw [← hn₅]; exact alloc_rc_next st₅ 0 [.u64 W, .objPtr a] []
   · rw [alloc_rc_ne _ _ _ _ (hne r (hcellN r (mem_flatten_of hic hr))), writeArr_rc]; exact hr0
   · rw [hframe id (LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hhb ho) hida
       (fun h => hid (h ▸ mem_flatten_of hic hr)) (fun h => hid (mem_flatten_of hic h))]; exact ho

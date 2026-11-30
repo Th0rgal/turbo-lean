@@ -89,6 +89,35 @@ theorem evalExpr_selfCall {env : VarEnv} {st : HeapState} {funcs : FuncTable} {f
   obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, -⟩ := hnb
   simp [evalExpr, evalVarList, hx, hy, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hf]
 
+/-- Peel one level of call depth off a walk on `cons k b t`. -/
+theorem depth_pred {β : Type} {k : UInt64} {b : β} {t : AssocList UInt64 (fun _ => β)} {d : Nat}
+    (hd : (AssocList.cons k b t).length < d) : ∃ d', d = d' + 1 ∧ t.length < d' :=
+  ⟨d - 1, by simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd; omega,
+    by simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd ⊢; omega⟩
+
+/-- Walk environment after the tag test and the key load of one cons cell. -/
+abbrev acEnv (p : Nat) (k k' : UInt64) : VarEnv :=
+  ((((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)).bind 2 (.u64 (1 : Nat).toUInt64)).bind 3
+    (.bool false)).bind 4 (.u64 k')
+
+/-- One cons step of the shared walk `acWalk` on a live tag-1 cell `[k', x, tv]`: a hit runs `onHit`
+with the comparison slots bound; a miss loads the tail into slot `6` before the self call. -/
+theorem acWalk_cons {fuel : Nat} {funcs : FuncTable} {st : HeapState} {self : String} {retTy : LNIRType}
+    {onNil onHit : LNIRCode} {p : Nat} {o : HeapObj} {k k' : UInt64} {x tv : Val}
+    (ho : st.liveHeapObj p = .ok o) (htag : o.tag = 1) (hf : o.objFields = [.u64 k', x, tv]) :
+    evalCode fuel ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)) st (acWalk self retTy onNil onHit) funcs =
+      if k' == k then evalCode fuel (acEnv p k k' |>.bind 5 (.bool true)) st onHit funcs
+      else evalCode fuel (((acEnv p k k').bind 5 (.bool false)).bind 6 tv) st
+        (.letBind 7 retTy (.call self [6, kv] retTy) (.ret 7)) funcs := by
+  rw [acWalk, evalCode_letBind_ok (evalExpr_ctorTag_obj rfl ho), evalCode_letBind_ok
+    (evalExpr_eqConst (VarEnv.bind_self _ _ _)), evalCode_ite_bool (VarEnv.bind_self _ _ _), htag]
+  rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
+  rw [evalCode_letBind_ok (evalExpr_ctorGetObj (i := 0) (v := .u64 k') rfl ho (by simp [hf])), evalCode_letBind_ok
+    (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+  cases hkk : k' == k
+  · simp only [Bool.false_eq_true, ite_false]; exact evalCode_letBind_ok (evalExpr_ctorGetObj (i := 2) (v := tv) rfl ho (by simp [hf]))
+  · rfl
+
 theorem acContains_run {β : Type} (ev : β → Val) (st : HeapState) (fuel : Nat) (k : UInt64) :
     ∀ (l : AssocList UInt64 (fun _ => β)) (v : Val) (d : Nat), ListRep ev st l v → l.length < d →
       evalDeclWith fuel (T fuel d) acContainsDecl [v, .u64 k] st = .ok (.bool (l.contains k), st)
@@ -97,34 +126,15 @@ theorem acContains_run {β : Type} (ev : β → Val) (st : HeapState) (fuel : Na
     rfl
   | .cons k' b t, v, d, hv, hd => by
     obtain ⟨p, o, tv, rfl, ho, htag, hf, ht⟩ := hv
-    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
-    obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
-    have hlen : t.length < d := by rw [AssocList.length_eq]; omega
+    obtain ⟨d, rfl, hlen⟩ := depth_pred hd
     have ih := acContains_run ev st fuel k t tv d ht hlen
-    let e0 : VarEnv := (VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)
-    have hl : e0 lv = some (.objPtr p) := rfl
-    have hk : e0 kv = some (.u64 k) := rfl
-    show evalCode fuel e0 st acContainsBody _ = _
-    rw [acContainsBody, acWalk, evalCode_letBind_ok (evalExpr_ctorTag_obj hl ho)]
-    rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
-      evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-    simp only [htag]
-    rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
-    have h4 : evalExpr ((e0.bind 2 (.u64 (1 : Nat).toUInt64)).bind 3 (.bool false)) st
-        (.ctorGetObj lv 0) (T fuel (d+1)) = .ok (.u64 k', st) :=
-      evalExpr_ctorGetObj rfl ho (by simp [hf])
-    rw [evalCode_letBind_ok h4, evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl),
-      evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-    by_cases hkk : (k' == k) = true
-    · simp only [hkk, ite_true]; simp [evalCode, evalExpr, evalScalarExpr, VarEnv.bind, AssocList.contains, hkk]
-    · simp only [Bool.not_eq_true] at hkk
-      simp only [hkk, Bool.false_eq_true, ite_false]
-      have h6 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d+1)) (x := lv) (i := 2) (v := tv)
-        (env := ((((e0.bind 2 (.u64 (1 : Nat).toUInt64)).bind 3 (.bool false)).bind 4 (.u64 k')).bind 5
-          (.bool false))) rfl ho (by simp [hf])
-      rw [evalCode_letBind_ok h6, evalCode_letBind_ok ((evalExpr_selfCall (VarEnv.bind_self _ _ _) rfl
-        (by decide) (T_contains fuel d)).trans ih)]
+    show evalCode fuel ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)) st acContainsBody _ = _
+    rw [acContainsBody, acWalk_cons ho htag hf]
+    cases hkk : k' == k
+    · simp only [Bool.false_eq_true, ite_false]
+      rw [evalCode_letBind_ok ((evalExpr_selfCall (VarEnv.bind_self _ _ _) rfl (by decide) (T_contains fuel d)).trans ih)]
       simp [evalCode, VarEnv.bind, AssocList.contains, hkk]
+    · simp [evalCode, evalExpr, evalScalarExpr, VarEnv.bind, AssocList.contains, hkk]
 
 /-- `Option β` result of `get?`: `none` is `lean_box(0)`; `some b` is `lean_inc(v)` then a fresh
 `Option.some` cell (tag `1`, one owning field), exactly the compiled hit path. -/
@@ -152,29 +162,13 @@ theorem acGet_run {β : Type} (ev : β → Val) (st : HeapState) (fuel : Nat) (k
     rfl
   | .cons k' b t, v, d, hv, hd => by
     obtain ⟨p, o, tv, rfl, ho, htag, hf, ht⟩ := hv
-    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
-    obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
-    have hlen : t.length < d := by rw [AssocList.length_eq]; omega
+    obtain ⟨d, rfl, hlen⟩ := depth_pred hd
     have ih := acGet_run ev st fuel k t tv d ht hlen
-    let e0 : VarEnv := (VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)
-    have hl : e0 lv = some (.objPtr p) := rfl
-    show evalCode fuel e0 st acGetBody _ = _
-    rw [acGetBody, acWalk, evalCode_letBind_ok (evalExpr_ctorTag_obj hl ho)]
-    rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
-      evalCode_ite_bool (VarEnv.bind_self _ _ _)]
-    simp only [htag]
-    rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
-    have h4 : evalExpr ((e0.bind 2 (.u64 (1 : Nat).toUInt64)).bind 3 (.bool false)) st
-        (.ctorGetObj lv 0) (T fuel (d+1)) = .ok (.u64 k', st) :=
-      evalExpr_ctorGetObj rfl ho (by simp [hf])
-    rw [evalCode_letBind_ok h4, evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl),
-      evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+    show evalCode fuel ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)) st acGetBody _ = _
+    rw [acGetBody, acWalk_cons ho htag hf]
     by_cases hkk : (k' == k) = true
     · simp only [hkk, ite_true]
-      have h9 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d+1)) (x := lv) (i := 1) (v := ev b)
-        (env := ((((e0.bind 2 (.u64 (1 : Nat).toUInt64)).bind 3 (.bool false)).bind 4 (.u64 k')).bind 5
-          (.bool true))) rfl ho (by simp [hf])
-      rw [evalCode_letBind_ok h9]
+      rw [evalCode_letBind_ok (evalExpr_ctorGetObj (i := 1) (v := ev b) rfl ho (by simp [hf]))]
       simp only [AssocList.get?, hkk, Bool.cond_true, optOut]
       rw [evalCode]
       have hinc : ∀ (e₁ e₂ : VarEnv) (v : Val), e₁ 9 = some v → e₂ 0 = some v →
@@ -191,12 +185,7 @@ theorem acGet_run {β : Type} (ev : β → Val) (st : HeapState) (fuel : Nat) (k
         simp only [evalExpr, evalVarList, VarEnv.bind_self]
         cases hw : (ev b).wfField <;> simp [hw]
     · simp only [Bool.not_eq_true] at hkk
-      simp only [hkk, Bool.false_eq_true, ite_false]
-      have h6 := evalExpr_ctorGetObj (st := st) (funcs := T fuel (d+1)) (x := lv) (i := 2) (v := tv)
-        (env := ((((e0.bind 2 (.u64 (1 : Nat).toUInt64)).bind 3 (.bool false)).bind 4 (.u64 k')).bind 5
-          (.bool false))) rfl ho (by simp [hf])
-      rw [evalCode_letBind_ok h6]
-      simp only [AssocList.get?, hkk, Bool.cond_false]
+      simp only [hkk, Bool.false_eq_true, ite_false, AssocList.get?, Bool.cond_false]
       rw [evalCode_letBind_ret, evalExpr_selfCall (VarEnv.bind_self _ _ _) rfl (by decide) (T_get fuel d), ih]
 /-- Bucket selection, for any continuation: the bucket `es[mkIdx]` is bound to `bkt` (borrowed),
 the heap is untouched and only the scratch slots `sz idx idxB bkt` are written. -/
@@ -252,6 +241,14 @@ structure BucketsRep {β : Type} (ev : β → Val) (st : HeapState) (arch : Targ
   depth : ∀ i (h : i < bs.size), bs[i].length < D
   small : bs.size ≤ maxSmallNat arch
   usize : bs.size < USize.size
+
+/-- Updating one bucket by a list no longer than `D` keeps every chain under the depth bound `D`. -/
+theorem depth_set {β : Type} {bs : Array (AssocList UInt64 (fun _ => β))} {D i : Nat} {hi : i < bs.size}
+    {l : AssocList UInt64 (fun _ => β)} (hD : ∀ j (h : j < bs.size), bs[j].length < D) (hl : l.length < D) :
+    ∀ j (h : j < (bs.set i l hi).size), (bs.set i l hi)[j].length < D := fun j hj => by
+  by_cases hji : i = j
+  · subst hji; simpa using hl
+  · simpa [Array.getElem_set, hji] using hD j (by simpa using hj)
 
 /-- Lowered lookup on represented buckets: the walk named `fn` is run on the `Std` bucket
 `bs[mkIdx bs.size _ k]` (borrowed) — the common core of `contains` and `get?`. -/

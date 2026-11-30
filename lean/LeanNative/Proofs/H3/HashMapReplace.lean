@@ -248,9 +248,7 @@ theorem acSet_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) (b : �
   | .nil, _, _, _, _, _, _, _, hc, _ => by simp [AssocList.contains] at hc
   | .cons k' b' t, v, cs, d, st, hr, hnd, hex, hc, hd => by
     obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, ht⟩ := hr
-    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
-    obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
-    have hlen : t.length < d := by rw [AssocList.length_eq]; omega
+    obtain ⟨d, rfl, hlen⟩ := depth_pred hd
     have hp1 : st.getObjRefCount p = 1 := hex p (List.mem_cons_self ..)
     have hpn : p ∉ cs' := (List.nodup_cons.mp hnd).1
     have hnd' : cs'.Nodup := (List.nodup_cons.mp hnd).2
@@ -483,16 +481,8 @@ theorem replace_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D 
       rw [hrc₂ p (hcellN p hp)]; exact hx.excl p hp⟩,
     by rw [hrc₂ a haN, h1], ?_, by rw [alloc_nextId, hn₁], hrc₂, fun id o hid ho => ?_⟩
   · exact (hchain' j h₁ h₂ (by rw [hx.clen]; exact hsz' ▸ h₁)).toListRep
-  · by_cases hji : j = i
-    · subst hji; show (bs.set j _ hi)[j].length < D
-      simp only [Array.getElem_set_self]
-      rw [replace_length]; exact hdep j hi
-    · show (bs.set i _ hi)[j].length < D
-      rw [Array.getElem_set_ne hi (hsz' ▸ hj) (Ne.symm hji)]
-      exact hdep j (hsz' ▸ hj)
-  · have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₁ 0
-      [.u64 (tagSmallWord size), .objPtr a] []
-    rw [alloc_fst, hn₁] at this; exact this
+  · exact depth_set hdep (by rw [replace_length]; exact hdep i hi) j hj
+  · rw [← hn₁]; exact alloc_rc_next st₁ 0 [.u64 (tagSmallWord size), .objPtr a] []
   · have hidN := LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hhb ho
     rw [hother id (fun h => hid (mem_flatten_of hic h)) hidN]; exact ho
 
@@ -674,8 +664,7 @@ theorem acSet_shared_suffix_failClosed {β : Type} (ev : β → Val) (fuel : Nat
   | .nil, _, cs, _, _, hr, _, ⟨n, q, hq, _⟩ => by rw [hr.2] at hq; simp at hq
   | .cons k' b' t, v, cs, d, st, hr, hd, ⟨n, q, hq, hsh, hpre, hkeys⟩ => by
     obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, ht⟩ := hr
-    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
-    obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
+    obtain ⟨d, rfl, hlen⟩ := depth_pred hd
     cases n with
     | zero =>
       simp only [List.getElem?_cons_zero, Option.some.injEq] at hq
@@ -688,7 +677,7 @@ theorem acSet_shared_suffix_failClosed {β : Type} (ev : β → Val) (fuel : Nat
         simpa using this
       rw [acSet_excl_miss fuel d st k k' w (ev b') tv ho htag hf hp1 hkk]
       refine acSet_shared_suffix_failClosed ev fuel k w t tv cs' d st ht
-        (by rw [AssocList.length_eq]; omega) ⟨n, q, by simpa using hq, hsh, fun j hj q' hq' => ?_,
+        hlen ⟨n, q, by simpa using hq, hsh, fun j hj q' hq' => ?_,
           fun j hj e he => ?_⟩
       · exact hpre (j + 1) (by omega) q' (by simpa using hq')
       · exact hkeys (j + 1) (by omega) e (by simpa using he)
