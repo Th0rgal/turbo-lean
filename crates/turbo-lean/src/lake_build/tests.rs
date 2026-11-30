@@ -486,6 +486,112 @@ use super::*;
         Ok(())
     }
 
+    /// Lake's artifact cache (`LAKE_ARTIFACT_CACHE` + `LAKE_RESTORE_ARTIFACTS`) restores modules
+    /// with synthetic traces (`"synthetic": true`, `"inputs": []`, the real `depHash`) and
+    /// hardlinked artifacts older than their sources. The post-`lake build` gate accepts them
+    /// exactly when `depHash` matches the one recomputed from source, options and imports.
+    #[test]
+    fn test_lake_artifact_cache_synthetic_traces_verify_by_dep_hash() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sources = [
+            ("P/A.lean", "def a : Nat := 1\n"),
+            ("P/M.lean", "import P.A\ntheorem m : a = 1 := rfl\n"),
+            ("P/B.lean", "import P.M\ntheorem b : a = 1 := rfl\n"),
+        ];
+        let tree = crate::worktree_test_support::LakeTree::new("synthetic_traces", &sources)?;
+        let lake_cache = tree.root.join("lake-cache");
+        // The first build fills Lake's cache, the second restores every module from it.
+        for _ in 0..2 {
+            fs::remove_dir_all(tree.project.join(".lake/build"))?;
+            let out = Command::new("lake")
+                .args(["build", "P"])
+                .current_dir(&tree.project)
+                .env("LAKE_ARTIFACT_CACHE", "true")
+                .env("LAKE_RESTORE_ARTIFACTS", "true")
+                .env("LAKE_CACHE_DIR", &lake_cache)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let trace = |m: &str| tree.project.join(format!(".lake/build/lib/lean/P/{m}.trace"));
+        for m in ["A", "M"] {
+            let tv: serde_json::Value = serde_json::from_slice(&fs::read(trace(m))?)?;
+            assert_eq!(tv["synthetic"], true, "{m}: fixture must be cache-restored");
+            assert_eq!(tv["inputs"], serde_json::json!([]), "{m}");
+        }
+        // Rewritten sources are newer than the cache's hardlinked artifacts.
+        for (rel, src) in sources {
+            fs::write(tree.project.join(rel), src)?;
+        }
+        let a_olean = tree.project.join(".lake/build/lib/lean/P/A.olean");
+        let ir_dir = tree.project.join(".lake/build/ir");
+        let sidecars = |src: &str, recomputed: bool| {
+            let f = if recomputed {
+                crate::module_builder::verify_module_lake_sidecars_dep_hash_recomputed_ext
+            } else {
+                crate::module_builder::verify_module_lake_sidecars_inner_opts_ext
+            };
+            f(&a_olean, Some(&ir_dir), "P/A", src, false, false, false, true, true)
+        };
+        for src in [sources[0].1, "def a : Nat := 2\n"] {
+            assert!(
+                sidecars(src, false).is_err(),
+                "a synthetic trace never passes the sidecar check alone"
+            );
+            assert!(
+                sidecars(src, true).is_ok(),
+                "a caller that recomputes depHash judges the source itself"
+            );
+            fs::write(tree.project.join("P/A.lean"), src)?;
+            assert_eq!(
+                crate::gpu_fastcheck::kernel_audit_olean_state_label_for_test(
+                    &tree.project.join("P/A.lean")
+                ),
+                "stale",
+                "`audit-spec --kernel` never reads a synthetic trace as fresh"
+            );
+        }
+        fs::write(tree.project.join("P/A.lean"), sources[0].1)?;
+
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        let mut dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], false)?;
+        let requester = dag.nodes.get("P.M").expect("P.M in DAG").clone();
+        dag.nodes.remove("P.A");
+        assert!(
+            crate::module_builder::compute_lake_export_info(
+                &cfg,
+                &dag,
+                &requester,
+                "P.A",
+                &mut HashMap::new(),
+                &mut HashSet::new(),
+            )
+            .is_err(),
+            "outside the DAG nothing recomputes a synthetic trace's depHash"
+        );
+
+        let targets = [tree.project.join("P/B.lean")];
+        let gate = || ensure_project_imports_fresh_inner(&tree.project, &targets, None, true, true);
+        assert_eq!(gate()?, 0, "matching synthetic traces are fresh");
+
+        let original = fs::read(trace("A"))?;
+        let mut forged: serde_json::Value = serde_json::from_slice(&original)?;
+        forged["depHash"] = serde_json::json!("0123456789abcdef");
+        fs::write(trace("A"), serde_json::to_vec(&forged)?)?;
+        assert!(gate().is_err(), "a synthetic trace with a foreign depHash");
+        fs::write(trace("A"), &original)?;
+        assert_eq!(gate()?, 0);
+
+        fs::write(tree.project.join("P/A.lean"), "def a : Nat := 1\ndef a2 := 2\n")?;
+        assert!(gate().is_err(), "a source edit after the restore");
+        Ok(())
+    }
+
     #[test]
     fn test_local_host_reads_remain_ineligible_for_stamp_reuse() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()

@@ -4078,6 +4078,11 @@ impl KernelAuditOutcome {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn kernel_audit_olean_state_label_for_test(file: &Path) -> &'static str {
+    kernel_olean_state_label(kernel_audit_compiled_file(file).state)
+}
+
 /// Kernel-backed witness for one source file: map it to its Lake module, classify the compiled
 /// `.olean` (missing / tampered: artifact bytes disagree with `.hash` sidecars or trace outputs /
 /// stale: trace source hash differs from the current source / fresh), and only for a fresh
@@ -4123,8 +4128,16 @@ fn kernel_audit_compiled_file(file: &Path) -> KernelAuditOutcome {
     }
     let header = crate::module_builder::parse_header_info(&src_raw);
     let needs_c = spec.emit_c_default || crate::module_builder::global_emit_c_enabled();
+    // Tamper probe (`src_hash == false`) admits a Lake artifact-cache trace, whose artifacts
+    // still bind to their outputs; freshness (`src_hash == true`) never does, because nothing
+    // here recomputes its `depHash` from the source, so such an `.olean` is `stale`.
     let check = |src_hash: bool| {
-        crate::module_builder::verify_module_lake_sidecars_inner_opts_ext(
+        let verify = if src_hash {
+            crate::module_builder::verify_module_lake_sidecars_inner_opts_ext
+        } else {
+            crate::module_builder::verify_module_lake_sidecars_dep_hash_recomputed_ext
+        };
+        verify(
             &olean_path,
             needs_c.then_some(spec.build_ir_dir.as_path()),
             &rel_slash,
