@@ -1955,6 +1955,69 @@ pub(crate) fn run_audited_lean_shard_at_with_types_report(
     .map(|(out, rep)| (out, rep.decl_types))
 }
 
+/// Names the file(s) a directory check synthesized a shard from, for fallback diagnostics:
+/// one file is its path; several (a cross-file batch) list the first few and count the rest.
+pub(crate) fn shard_origin_label(files: &[&Path]) -> String {
+    const SHOWN: usize = 3;
+    match files {
+        [] => "an inline source".to_string(),
+        [one] => format!("`{}`", one.display()),
+        many => {
+            let shown: Vec<String> = many
+                .iter()
+                .take(SHOWN)
+                .map(|p| format!("`{}`", p.display()))
+                .collect();
+            let rest = many.len().saturating_sub(SHOWN);
+            let more = if rest > 0 {
+                format!(", +{rest} more")
+            } else {
+                String::new()
+            };
+            format!(
+                "a cross-file batch of {} files ({}{more})",
+                many.len(),
+                shown.join(", ")
+            )
+        }
+    }
+}
+
+/// [`run_audited_lean_shard`] for a shard a directory check synthesized from on-disk file(s)
+/// (fast-import, coalesced or cross-file batch source). `source` is still compiled from private
+/// scratch, never the live file; `origin` (see [`shard_origin_label`]) only names the file(s) in
+/// a fallback failure, so a timed-out directory check says which file ran out of budget.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_audited_lean_shard_from_files(
+    store: &TurboStore,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    cwd: Option<&Path>,
+    origin: &str,
+    source: &str,
+    audit: &std::collections::HashSet<String>,
+    lean_args: &[String],
+    timeout_ms: Option<u64>,
+) -> Result<std::process::Output> {
+    run_audited_lean_shard_impl(
+        &store.root,
+        &store.fast_staging_dir(),
+        lean_bin,
+        env_vars,
+        cwd,
+        None,
+        Some(origin),
+        source,
+        audit,
+        true,
+        false,
+        &[],
+        lean_args,
+        timeout_ms,
+    )
+    .map(|(out, _)| out)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_audited_lean_shard_at_with_full_report(
     store_root: &Path,
@@ -1963,6 +2026,43 @@ pub(crate) fn run_audited_lean_shard_at_with_full_report(
     env_vars: &std::collections::HashMap<String, String>,
     cwd: Option<&Path>,
     source_path: Option<&Path>,
+    source: &str,
+    audit: &std::collections::HashSet<String>,
+    allow_prefix_stubs: bool,
+    allow_sorry: bool,
+    expected_types: &[(String, String)],
+    lean_args: &[String],
+    timeout_ms: Option<u64>,
+) -> Result<(std::process::Output, AuditedShardReport)> {
+    run_audited_lean_shard_impl(
+        store_root,
+        staging_dir,
+        lean_bin,
+        env_vars,
+        cwd,
+        source_path,
+        None,
+        source,
+        audit,
+        allow_prefix_stubs,
+        allow_sorry,
+        expected_types,
+        lean_args,
+        timeout_ms,
+    )
+}
+
+/// `source_path` compiles that live file in place (after verifying it matches `source`);
+/// `origin` names the file(s) an inline `source` was synthesized from, for diagnostics only.
+#[allow(clippy::too_many_arguments)]
+fn run_audited_lean_shard_impl(
+    store_root: &Path,
+    staging_dir: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    cwd: Option<&Path>,
+    source_path: Option<&Path>,
+    origin: Option<&str>,
     source: &str,
     audit: &std::collections::HashSet<String>,
     allow_prefix_stubs: bool,
@@ -2081,10 +2181,11 @@ pub(crate) fn run_audited_lean_shard_at_with_full_report(
     let out = out_res.with_context(|| {
         format!(
             "Failed to execute `lean` on shard fallback for {} (budget {}, {} ms into this shard)",
-            source_path.map_or_else(
-                || "an inline source".to_string(),
-                |p| format!("`{}`", p.display())
-            ),
+            match (source_path, origin) {
+                (Some(p), _) => format!("`{}`", p.display()),
+                (None, Some(o)) => o.to_string(),
+                (None, None) => "an inline source".to_string(),
+            },
             timeout_ms.map_or_else(|| "default".to_string(), |ms| format!("{ms} ms")),
             started.elapsed().as_millis()
         )
