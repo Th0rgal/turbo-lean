@@ -359,7 +359,7 @@ pub(crate) fn eval_request_timeout_ms(timeout_ms: u64) -> Option<u64> {
 }
 
 /// Knobs that govern per-module compile and audit/replay timeouts, named in timeout errors.
-pub(crate) const MODULE_TIMEOUT_KNOB_HINT: &str = "raise the per-module budget with `[build] module_timeout_secs` in turbo-lean.toml or `TURBO_LEAN_MODULE_TIMEOUT_SECS` (audit / kernel-replay readers: `TURBO_LEAN_AUDIT_TIMEOUT_SECS`; requests: `--timeout-ms` / `TURBO_LEAN_TIMEOUT_MS`)";
+pub(crate) const MODULE_TIMEOUT_KNOB_HINT: &str = "raise the per-module budget with `[build] module_timeout_secs` in turbo-lean.toml or `TURBO_LEAN_MODULE_TIMEOUT_SECS` (audit / kernel-replay readers: `TURBO_LEAN_AUDIT_TIMEOUT_SECS`; Lean requests: `[zygote] timeout_secs` in turbo-lean.toml or `TURBO_LEAN_TIMEOUT_MS`, set per run by `check --timeout` / `eval --timeout-ms`)";
 
 /// Attach `MODULE_TIMEOUT_KNOB_HINT` to any error whose chain reports a timeout (idempotent).
 pub(crate) fn with_timeout_knob_hint(err: anyhow::Error) -> anyhow::Error {
@@ -683,7 +683,7 @@ pub(crate) fn run_lean_command(
 ) -> Result<std::process::Output> {
     anyhow::ensure!(
         timeout_ms != Some(0),
-        "Lean request timed out before fallback (request budget exhausted; raise `--timeout-ms` / `TURBO_LEAN_TIMEOUT_MS`, or pass `--timeout-ms 0` for no artificial timeout)"
+        "Lean request timed out before fallback (request budget exhausted; raise `[zygote] timeout_secs` in turbo-lean.toml or `TURBO_LEAN_TIMEOUT_MS`; 0 means the 90 s default, not unlimited)"
     );
     crate::module_builder::run_command_with_timeout(
         cmd,
@@ -875,6 +875,7 @@ mod tests {
             "{hinted}"
         );
         assert!(hinted.contains("Big"), "{hinted}");
+        assert!(hinted.contains("[zygote] timeout_secs"), "{hinted}");
         // Idempotent.
         let twice = format!(
             "{:#}",
@@ -884,6 +885,16 @@ mod tests {
         // Non-timeout errors are untouched.
         let plain = format!("{:#}", with_timeout_knob_hint(anyhow::anyhow!("boom")));
         assert_eq!(plain, "boom");
+    }
+
+    #[test]
+    fn test_exhausted_request_budget_names_working_knobs() {
+        let mut cmd = Command::new("/bin/sh");
+        let err = format!("{:#}", run_lean_command(&mut cmd, Some(0)).unwrap_err());
+        assert!(err.contains("[zygote] timeout_secs"), "{err}");
+        assert!(err.contains("TURBO_LEAN_TIMEOUT_MS"), "{err}");
+        // `check` has no `--timeout-ms`, and a zero budget is the default, never unlimited.
+        assert!(!err.contains("--timeout-ms"), "{err}");
     }
 
     #[test]
