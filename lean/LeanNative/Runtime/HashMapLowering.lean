@@ -161,8 +161,47 @@ def acSetDecl : LNIRDecl :=
     params := [⟨lv, "l", .taggedPtr, true⟩, ⟨kv, "k", .i64, false⟩, ⟨vv, "v", .taggedPtr, false⟩]
     retTy := .taggedPtr, body := acSetBody }
 
+/-! ## In-place `AssocList.erase` on an exclusive chain (the key-present `erase` branch)
+
+`AssocList.erase a (cons k v l) = bif k == a then l else cons k v (l.erase a)`. On a unique
+chain the compiled code reuses every visited cell and frees the matching one. `acEraseBody` walks
+the chain (each cell `lean_is_exclusive`, else fail closed) and returns the pair
+`(chain', v₀)`: at the hit, `t := lean_ctor_get(l, 2)`, `v₀ := lean_ctor_get(l, 1)`,
+`lean_del_object(l)` (the shell only: `t` and `v₀` are now owned by the caller); on a miss
+`lean_ctor_set(l, 2, erase t)` and the cell `l` itself is returned. The old value `v₀` is released
+once by the caller, after the bucket is stored back. -/
+
+def acEraseName : String := "hm_ac_erase"
+
+def acEraseBody : LNIRCode :=
+  .letBind 3 .i64 (.call "lean_native_ctor_tag" [lv] .i64) <|
+  .letBind 4 .i1 (.scalar (.binOp .eq (.var 3) (.constU64 0))) <|
+  .ite 4 .unreachable <|
+  .letBind 5 .i1 (.isExclusive lv) <|
+  .ite 5 (
+    .letBind 6 .i64 (.ctorGetObj lv 0) <|
+    .letBind 7 .i1 (.scalar (.binOp .eq (.var 6) (.var kv))) <|
+    .ite 7 (
+      .letBind 8 .taggedPtr (.ctorGetObj lv 1) <|
+      .letBind 9 .taggedPtr (.ctorGetObj lv 2) <|
+      .letBind 10 .i64 (.call "lean_native_del_obj" [lv] .i64) <|
+      .letBind 11 .taggedPtr (.mkTuple [9, 8]) (.ret 11))
+    (.letBind 12 .taggedPtr (.ctorGetObj lv 2) <|
+      .letBind 13 .taggedPtr (.call acEraseName [12, kv] .taggedPtr) <|
+      .letBind 14 .taggedPtr (.projTuple 13 0) <|
+      .letBind 15 .taggedPtr (.projTuple 13 1) <|
+      .letBind 16 .i64 (.scalar (.constU64 2)) <|
+      .letBind 17 .i64 (.call "lean_native_ctor_set" [lv, 16, 14] .i64) <|
+      .letBind 18 .taggedPtr (.mkTuple [lv, 15]) (.ret 18)))
+  .unreachable
+
+def acEraseDecl : LNIRDecl :=
+  { name := acEraseName
+    params := [⟨lv, "l", .taggedPtr, false⟩, ⟨kv, "k", .i64, false⟩]
+    retTy := .taggedPtr, body := acEraseBody }
+
 /-- The (self-recursive) HashMap helper module. -/
-def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl, acSetDecl]
+def hmDecls : List LNIRDecl := [acContainsDecl, acGetDecl, acSetDecl, acEraseDecl]
 
 /-! ## `Raw₀.contains` / `Raw₀.Const.get?` on `UInt64` keys
 
@@ -248,5 +287,49 @@ def mutantInsertNoBump (arch : TargetArch) : LNIRCode := insertWith (sizeCap arc
 /-- `Raw.size` (field `0`, borrowed boxed `Nat`) of the map cell `mv`. -/
 def mv : VarId := 20
 def sizeCode : LNIRCode := .letBind 21 .taggedPtr (.ctorGetObj mv 0) (.ret 21)
+
+/-! ## `Raw₀.erase` on `UInt64` keys
+
+Inputs as for `insert` (owned `bkts`, boxed size `szv`, `key`); output a fresh `Raw` cell.
+Mirroring `Std.DHashMap.Internal.Raw₀.erase`:
+
+* key absent: `Raw.mk szv buckets` (the map is unchanged);
+* key present: `lean_is_exclusive(buckets)` (else fail closed), then `Std`'s detach
+  `buckets.uset i .nil` (`lean_inc(bkt)`; `lean_array_fset(bkts, i, lean_box(0))`, whose
+  `lean_dec` of the old slot cancels the inc, so the chain is unique), the in-place `hm_ac_erase`
+  walk, `lean_array_fset(_, i, chain')`, the size `lean_box(size - 1)` (`Nat` truncated: `szv`
+  itself when `size = 0`, else `szv - 2`), `Raw.mk`, and finally `lean_dec` of the removed value. -/
+
+/-- `lean_box(lean_unbox(szv) - 1)` with `Nat` truncation, on the boxed word. -/
+def predBoxExpr : ScalarExpr :=
+  .select (.binOp .eq (.var szv) (.constU64 1)) (.var szv) (.binOp .sub (.var szv) (.constU64 2))
+
+/-- Key-present branch of `erase`, parameterised by the new boxed size expression `se`. -/
+def eraseHitWith (se : ScalarExpr) : LNIRCode :=
+  .letBind 24 .i1 (.isExclusive bkts) <|
+  .ite 24 (
+    .incRef bkt 1 <|
+    .letBind 25 .taggedPtr (.allocCtor 0 [] []) <|
+    .letBind 26 .objPtr (lowerArrCall .fset [bkts, idxB, 25]) <|
+    .letBind 27 .taggedPtr (.call acEraseName [bkt, key] .taggedPtr) <|
+    .letBind 28 .taggedPtr (.projTuple 27 0) <|
+    .letBind 22 .taggedPtr (.projTuple 27 1) <|
+    .letBind 29 .objPtr (lowerArrCall .fset [26, idxB, 28]) <|
+    .letBind 16 .taggedPtr (.scalar se) <|
+    .letBind 23 .objPtr (.allocCtor 0 [16, 29] []) <|
+    .decRef 22 1 (.ret 23))
+  .unreachable
+
+def eraseWith (hit : LNIRCode) : LNIRCode :=
+  .letBind hsh .i64 (.scalar (.var key)) <|
+  bucketThen idxExpr <|
+  .letBind 10 .i1 (.call acContainsName [bkt, key] .i1) <|
+  .ite 10 hit <|
+  .letBind 23 .objPtr (.allocCtor 0 [szv, bkts] []) (.ret 23)
+
+def eraseCode : LNIRCode := eraseWith (eraseHitWith predBoxExpr)
+
+/-- Mutant: `erase` keeps the size (`size' := size`). Must be killed. -/
+def mutantEraseNoDec : LNIRCode := eraseWith (eraseHitWith (.var szv))
 
 end LeanNative.Runtime.HashMap

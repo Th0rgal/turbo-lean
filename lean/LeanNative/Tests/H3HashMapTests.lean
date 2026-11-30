@@ -324,6 +324,61 @@ private def c2S : HeapState := match hm.2.incRefObj c₂.1 1 with | .ok s => s |
       st.getObjRefCount c₂.1 == 2 && st.getObjRefCount c₁.1 == 1
   | _ => false
 
+/-! ## Slice 5: `erase` (`AssocList.erase` in place on the detached bucket)
+
+On the fixture (size `2`, bucket `5` = `c₁ → c₂`): erasing a present key frees exactly the
+matching cell's shell, relinks the chain in place, stores it back into the same array and boxes
+`size - 1`; the removed (scalar) value needs no release. `Std`'s `Raw₀.erase` on `stdFx` gives
+the same buckets. A miss returns `Raw.mk szv buckets` unchanged. -/
+
+private def er (code : LNIRCode) (st : HeapState) (k : UInt64) : Except UBError (Val × HeapState) :=
+  evalCodeRt (withArrays .x86_64 leanRuntimeTable) 8
+    (((VarEnv.empty.bind bkts (.objPtr hm.1)).bind szv (.u64 (tagSmallWord 2))).bind key (.u64 k))
+    st code (T 8 4)
+
+/-- Size field `n`, the same array with bucket 5 = `b5`, the freed cell `dead` (if any). -/
+private def erOk (n : Nat) (b5 : Val) (dead : Option Nat) : Except UBError (Val × HeapState) → Bool
+  | .ok (.objPtr p, st) =>
+    (st.liveHeapObj p).toOption.map (fun o : HeapObj => o.objFields) ==
+        some [.u64 (tagSmallWord n), .objPtr hm.1] &&
+      (match st.readArr hm.1 with
+        | .ok (es, _) => es == (List.replicate 8 nilV).set 5 b5
+        | .error _ => false) &&
+      st.getObjRefCount hm.1 == 1 &&
+      (match dead with
+        | some d => st.getObjRefCount d == 0 && (st.liveHeapObj d).toOption.isNone
+        | none => true)
+  | _ => false
+
+private def stdBuckets (m : Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => Nat)) :=
+  m.1.buckets.toList.map (·.toList.map fun p => (p.1, p.2))
+
+-- Tail hit `13`: `c₂` freed, `c₁`'s tail relinked to `nil`, size `1`.
+#guard erOk 1 (.objPtr c₁.1) (some c₂.1) (er eraseCode hm.2 13)
+#guard match er eraseCode hm.2 13 with
+  | .ok (_, st) => (st.liveHeapObj c₁.1).toOption.map (·.objFields) == some [.u64 0x500000000, .u64 7, nilV] &&
+      st.getObjRefCount c₁.1 == 1
+  | _ => false
+#guard stdBuckets (stdFx.erase 13) == (List.replicate 8 []).set 5 [(0x500000000, 7)] &&
+  (stdFx.erase 13).1.size == 1
+-- Head hit `0x500000000`: `c₁` freed, bucket 5 is now `c₂` (unchanged, count `1`).
+#guard erOk 1 (.objPtr c₂.1) (some c₁.1) (er eraseCode hm.2 0x500000000)
+#guard match er eraseCode hm.2 0x500000000 with
+  | .ok (_, st) => (st.liveHeapObj c₂.1).toOption.map (·.objFields) == some [.u64 13, .u64 42, nilV] &&
+      st.getObjRefCount c₂.1 == 1
+  | _ => false
+#guard stdBuckets (stdFx.erase 0x500000000) == (List.replicate 8 []).set 5 [(13, 42)]
+-- Misses (collision `21`, empty bucket `3`): the map is unchanged, size `2`.
+#guard erOk 2 (.objPtr c₁.1) none (er eraseCode hm.2 21)
+#guard erOk 2 (.objPtr c₁.1) none (er eraseCode hm.2 3)
+#guard stdBuckets (stdFx.erase 21) == stdBuckets stdFx && (stdFx.erase 21).1.size == 2
+-- Mutant `erase` without the size decrement: same buckets, wrong size field (killed).
+#guard erOk 2 (.objPtr c₁.1) (some c₂.1) (er mutantEraseNoDec hm.2 13)
+#guard !erOk 1 (.objPtr c₁.1) (some c₂.1) (er mutantEraseNoDec hm.2 13)
+-- Fail closed: a shared bucket array, or a shared cell on the walk, is never written.
+#guard failsClosed (er eraseCode hmS 13)
+#guard failsClosed (er eraseCode c2S 13)
+
 /-- `sizeCap` on LP64 is `2^61` (the `s * 4` overflow guard binds before `LEAN_MAX_SMALL_NAT`). -/
 example : sizeCap .x86_64 = 2 ^ 61 := by decide
 
