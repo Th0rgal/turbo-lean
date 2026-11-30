@@ -5,9 +5,10 @@ import LeanNative.Proofs.H3.HashMapErase
 
 Layer I pieces of the `resizeCode` refinement (slice 6b lowering), under explicit ownership
 premises only: `hm_ac_len` computes `AssocList.length` (`acLen_run`, heap unchanged), and a
-generic `seqFor` invariant (`evalSeqLoop_inv`). Not yet covered here: the relink / move loops
-against `Std`'s `expand.go`, successive resizes of the same returned heap, shared-map success,
-native / G2 and the G5 mutant.
+generic `seqFor` invariant (`evalSeqLoop_inv`), the `fill` prefix (`fill_then`), and the exact
+`Std` bridge `expand_eq_model` / `expandIfNecessary_grow` (bucket-for-bucket, not up to
+permutation). Not yet covered here: the relink / move loops against `expandModel`, successive
+resizes of the same returned heap, shared-map success, native / G2 and the G5 mutant.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapResize
@@ -145,5 +146,89 @@ theorem fill_then (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat) (funcs : 
   have hl' := hl
   simp only [e1, HeapState.allocArr, HeapState.allocHeapCtor] at hl' ⊢
   rw [hl']
+
+/-! ### Exact `Std` bridge for `Raw₀.expand`
+
+`Raw₀.expand.go` and its equations are `private` in `Std` (Lean v4.35.0,
+`Std/Data/DHashMap/Internal/Defs.lean`); the public `Raw₀.expand.eq_1` already mentions it and the
+only public `expand` lemma (`toListModel_expand`) is up to permutation. The two `local` macros
+below are the **only** references to it: they name the kernel constant
+`_private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go` (and its
+`eq_def`), so they are **pinned to the v4.35.0 toolchain** (`lean-toolchain`); a Std change of the
+private-name mangling fails `go_initial` / `go_step` at compile time, never silently. No axiom or
+unchecked code is involved; the adapter theorems are `private` and every public statement uses only
+public `Std` names (`Raw₀.expand`, `Raw₀.reinsertAux`, `AssocList.foldl`). -/
+
+open Lean in
+/-- Pinned (v4.35.0) kernel name of `Std`'s private `Raw₀.expand.go`, extended by `sfx`. -/
+private def stdGoName (sfx : List String) : Name :=
+  (["Std", "DHashMap", "Internal", "Raw₀", "expand", "go"] ++ sfx).foldl Name.mkStr
+    (Name.mkNum `_private.Std.Data.DHashMap.Internal.Defs 0)
+
+/-- `Std`'s private `Raw₀.expand.go` (pinned to v4.35.0). -/
+local macro "stdExpandGo%" : term => return Lean.mkIdent (stdGoName [])
+
+/-- The `eq_def` equation of `Std`'s private `Raw₀.expand.go` (pinned to v4.35.0). -/
+local macro "stdExpandGoEq%" : term => return Lean.mkIdent (stdGoName ["eq_def"])
+
+/-- A `Std` bucket array with at least one bucket. -/
+abbrev Bkts (β : Type) := { d : Array (AssocList UInt64 (fun _ => β)) // 0 < d.size }
+
+/-- Public model of `expand.go`: reinsert every source bucket, in index order (`reinsertAux` per cell). -/
+def expandModel {β : Type} (src : List (AssocList UInt64 (fun _ => β))) (t : Bkts β) : Bkts β :=
+  src.foldl (fun t es => es.foldl (Raw₀.reinsertAux hash) t) t
+
+/-- Adapter, initial equation: `expand` is `go 0` on `replicate (2 * size) nil`. -/
+private theorem go_initial {β : Type} (d : Array (AssocList UInt64 (fun _ => β))) (hd : 0 < d.size) :
+    Raw₀.expand ⟨d, hd⟩ = stdExpandGo% 0 d ⟨Array.replicate (d.size * 2) .nil, by simp; omega⟩ := by
+  simp [Raw₀.expand, Array.propagateMark]
+
+/-- Adapter, step equation of `go`. -/
+private theorem go_step {β : Type} (i : Nat) (s : Array (AssocList UInt64 (fun _ => β))) (t : Bkts β) :
+    stdExpandGo% i s t = if h : i < s.size then
+      stdExpandGo% (i + 1) (s.set i .nil) (s[i].foldl (Raw₀.reinsertAux hash) t) else t := by
+  rw [stdExpandGoEq%]
+
+private theorem go_model {β : Type} : ∀ (n i : Nat) (s : Array (AssocList UInt64 (fun _ => β))) (t : Bkts β),
+    s.size - i = n → stdExpandGo% i s t = expandModel (s.toList.drop i) t
+  | 0, i, s, t, hn => by
+    rw [go_step, dite_eq_right (by omega), List.drop_eq_nil_of_le (by simp; omega)]
+    rfl
+  | n + 1, i, s, t, hn => by
+    have hi : i < s.size := by omega
+    rw [go_step, dite_eq_left hi, go_model n (i + 1) _ _ (by simp; omega), Array.toList_set,
+      List.drop_set_of_lt (by omega), List.drop_eq_getElem_cons (i := i) (by simpa using hi)]
+    simp [expandModel]
+
+/-- **Exact `Raw₀.expand`** (bucket-for-bucket): it reinserts the source buckets, in index order,
+into `replicate (2 * size) nil`. -/
+theorem expand_eq_model {β : Type} (d : Array (AssocList UInt64 (fun _ => β))) (hd : 0 < d.size) :
+    Raw₀.expand ⟨d, hd⟩ = expandModel d.toList ⟨Array.replicate (d.size * 2) .nil, by simp; omega⟩ := by
+  rw [go_initial, go_model _ 0 _ _ rfl, List.drop_zero]
+
+/-- **Resize branch of `expandIfNecessary`**: past the `4/3` load bound the size is kept and the
+buckets are exactly `expandModel` of the old ones. -/
+theorem expandIfNecessary_grow {β : Type} (size : Nat) (bs : Array (AssocList UInt64 (fun _ => β)))
+    (hpos : 0 < bs.size) (hc : ¬ size * 4 / 3 ≤ bs.size) :
+    (Raw₀.expandIfNecessary ⟨⟨size, bs⟩, hpos⟩).1 =
+      ⟨size, (expandModel bs.toList ⟨Array.replicate (bs.size * 2) .nil, by simp; omega⟩).1⟩ := by
+  rw [Raw₀.expandIfNecessary.eq_1]
+  split
+  · next h => exact absurd h hc
+  · rw [expand_eq_model]
+
+/-- **`Raw₀.insert` with resize** (key absent, past the load bound): the `Std` result is the
+cons onto `bs[mkIdx k]`, then exactly `expandModel` of that array (the resize-case counterpart of
+`std_insert_absent`). -/
+theorem std_insert_grow {β : Type} (size : Nat) (bs : Array (AssocList UInt64 (fun _ => β))) (hpos : 0 < bs.size)
+    (k : UInt64) (b : β)
+    (hn : (bs[(mkIdx bs.size hpos (hash k)).1.toNat]'(mkIdx bs.size hpos (hash k)).2).contains k = false)
+    (hc : ¬ (size + 1) * 4 / 3 ≤ bs.size) :
+    (Raw₀.insert ⟨⟨size, bs⟩, hpos⟩ k b).1 = ⟨size + 1, (expandModel (bs.set (mkIdx bs.size hpos (hash k)).1.toNat
+        (AssocList.cons k b (bs[(mkIdx bs.size hpos (hash k)).1.toNat]'(mkIdx bs.size hpos (hash k)).2))
+        (mkIdx bs.size hpos (hash k)).2).toList ⟨Array.replicate (bs.size * 2) .nil, by simp; omega⟩).1⟩ := by
+  simp only [Raw₀.insert, Array.uset, Array.ugetElem_eq_getElem, hn, Bool.false_eq_true, ite_false]
+  rw [expandIfNecessary_grow _ _ _ (by simpa using hc)]
+  simp
 
 end LeanNative.Proofs.H3.HashMapResize
