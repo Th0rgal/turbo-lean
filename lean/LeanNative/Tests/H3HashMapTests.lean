@@ -409,6 +409,17 @@ private def stdBuckets (m : Std.DHashMap.Internal.Raw₀ UInt64 (fun _ => Nat)) 
 -- Fail closed: a shared bucket array, or a shared cell on the walk, is never written.
 #guard failsClosed (er eraseCode hmS 13)
 #guard failsClosed (er eraseCode c2S 13)
+-- Only *visited* cells must be exclusive: a shared tail `c₂` beyond the head hit survives,
+-- moved into the bucket untouched (count still `2`), while `c₁`'s shell is freed.
+#guard erOk 1 (.objPtr c₂.1) (some c₁.1) (er eraseCode c2S 0x500000000)
+#guard match er eraseCode c2S 0x500000000 with
+  | .ok (_, st) => st.getObjRefCount c₂.1 == 2 &&
+      (st.liveHeapObj c₂.1).toOption.map (·.objFields) == some [.u64 13, .u64 42, nilV]
+  | _ => false
+
+/-- Why every size theorem carries `size ≤ maxSmallNat`: `lean_box` wraps on `UInt64`, so an
+unbounded size word does not determine the size (`2^63` and `0` box to the same word). -/
+example : tagSmallWord (2 ^ 63) = tagSmallWord 0 := by decide
 
 /-- `sizeCap` on LP64 is `2^61` (the `s * 4` overflow guard binds before `LEAN_MAX_SMALL_NAT`). -/
 example : sizeCap .x86_64 = 2 ^ 61 := by decide

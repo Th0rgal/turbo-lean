@@ -8,10 +8,17 @@ on `UInt64` keys. Mirrors slice 4 (`HashMapReplace`): the same exclusive premise
 array **and every represented chain cell** (`ExclRep`) have count `1` — and the same
 pre-release framing.
 
-* `acErase_run`: the in-place `hm_ac_erase` walk returns `(chain', v₀)` where `chain'` represents
-  `AssocList.erase k` and `v₀ = ev (get? k)`; exactly the cell holding `k` is freed with
-  `lean_del_object` (shell only: its value and tail are moved out, never released), every other
-  count is unchanged.
+* `acErase_run`: the in-place `hm_ac_erase` walk, assuming only that the cells it **visits** (up to
+  and including the hit, `VisitExcl`) are exclusive, returns `(chain', v₀)` where `chain'`
+  represents `AssocList.erase k` and `v₀ = ev (get? k)`; exactly the cell holding `k` is freed
+  with `lean_del_object` (shell only: its value and tail are moved out, never released), every
+  other count is unchanged; a shared tail beyond the hit is moved, not touched.
+* `acErase_shared`: a shared visited cell (`VisitShared`) makes the walk reach `unreachable`.
+  This is fail-stop only: in `eraseCode` the bucket slot is already detached by then, so it is
+  not a no-write statement about the map.
+* The whole-map theorems keep the stronger `ExclRep` (all represented cells exclusive); a size
+  premise `m.1.size ≤ maxSmallNat arch` is explicit wherever the boxed size is decoded
+  (`lean_box` wraps: `tagSmallWord (2^63) = tagSmallWord 0`, pinned in the tests).
 * `erase_core` / `erase_refines` (**pre-release**): the run ends in `lean_dec` of the removed
   value applied to an `ErasePre` heap — a fresh map cell `[lean_box((m.erase k).1.size), a]`, the
   same array `a` representing `(m.erase k).1.buckets` with all surviving cells still exclusive.
@@ -147,13 +154,37 @@ theorem acErase_enter {fuel d : Nat} {st : HeapState} {k k' : UInt64} {vb tv : V
     evalCode_letBind_ok (evalExpr_eqVars (VarEnv.bind_self _ _ _) rfl)]
   exact hR
 
-/-- `hm_ac_erase` on an exclusive chain holding `k`: returns the pair `(chain', get? k)`, where
-`chain'` represents `erase k` over the surviving cells `cs'` (a sublist of `cs`); exactly one cell
-`r ∈ cs` (the one holding `k`) is freed (shell only: its tail and value move to the caller);
-every other count is unchanged and every object outside `cs` is untouched. -/
+/-- The cells `hm_ac_erase` *visits* looking for `k` (every cell up to and including the first
+one holding `k`) are exclusive. Cells beyond the hit are unconstrained: they may be shared. -/
+def VisitExcl (st : HeapState) (k : UInt64) {β : Type} :
+    AssocList UInt64 (fun _ => β) → List Nat → Prop
+  | .nil, _ => True
+  | .cons k' _ t, p :: cs => st.getObjRefCount p = 1 ∧ ((k' == k) = false → VisitExcl st k t cs)
+  | .cons .., [] => False
+
+/-- Some visited cell is shared: the cells before it are exclusive misses. -/
+def VisitShared (st : HeapState) (k : UInt64) {β : Type} :
+    AssocList UInt64 (fun _ => β) → List Nat → Prop
+  | .cons k' _ t, p :: cs =>
+      1 < st.getObjRefCount p ∨ (st.getObjRefCount p = 1 ∧ (k' == k) = false ∧ VisitShared st k t cs)
+  | _, _ => False
+
+theorem VisitExcl.of_all {β : Type} {ev : β → Val} {st : HeapState} (k : UInt64) :
+    ∀ {l : AssocList UInt64 (fun _ => β)} {v : Val} {cs : List Nat}, ChainRep ev st l v cs →
+      (∀ p ∈ cs, st.getObjRefCount p = 1) → VisitExcl st k l cs
+  | .nil, _, _, _, _ => trivial
+  | .cons .., _, _, ⟨p, _, _, _, _, _, _, _, hcs, hr⟩, h => by
+    subst hcs
+    exact ⟨h p (List.mem_cons_self ..), fun _ => of_all k hr fun q hq => h q (List.mem_cons_of_mem _ hq)⟩
+
+/-- `hm_ac_erase` on a chain holding `k` whose **visited** cells are exclusive (`VisitExcl`):
+returns the pair `(chain', get? k)`, where `chain'` represents `erase k` over the surviving cells
+`cs'` (a sublist of `cs`); exactly one cell `r ∈ cs` (the one holding `k`) is freed (shell only:
+its tail and value move to the caller); every other count is unchanged and every object outside
+`cs` is untouched. A (possibly shared) tail beyond the hit is moved, not touched. -/
 theorem acErase_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
     ∀ (l : AssocList UInt64 (fun _ => β)) (v : Val) (cs : List Nat) (d : Nat) (st : HeapState),
-      ChainRep ev st l v cs → cs.Nodup → (∀ p ∈ cs, st.getObjRefCount p = 1) →
+      ChainRep ev st l v cs → cs.Nodup → VisitExcl st k l cs →
       l.contains k = true → l.length < d →
       ∃ bold v' st₁ r cs', evalDeclWith fuel (T fuel d) acEraseDecl [v, .u64 k] st =
           .ok (.tuple [v', ev bold], st₁) ∧
@@ -167,7 +198,7 @@ theorem acErase_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
     simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
     obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
     have hlen : t.length < d := by rw [AssocList.length_eq]; omega
-    have hp1 : st.getObjRefCount p = 1 := hex p (List.mem_cons_self ..)
+    have hp1 : st.getObjRefCount p = 1 := hex.1
     have hpn : p ∉ cs' := (List.nodup_cons.mp hnd).1
     have hnd' : cs'.Nodup := (List.nodup_cons.mp hnd).2
     by_cases hkk : (k' == k) = true
@@ -190,8 +221,7 @@ theorem acErase_run {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
       simp only [Bool.not_eq_true] at hkk
       have hct : t.contains k = true := by simpa [AssocList.contains, hkk] using hc
       obtain ⟨bold, v', st₁, r, cs₁, hrun, hget, hrep, hsub, hr, hrn, hn₁, hr0, hrc₁, hf₁⟩ :=
-        acErase_run ev fuel k t tv cs' d st ht hnd'
-          (fun q hq => hex q (List.mem_cons_of_mem _ hq)) hct hlen
+        acErase_run ev fuel k t tv cs' d st ht hnd' (hex.2 hkk) hct hlen
       have hpr : p ≠ r := fun h => hpn (h ▸ hr)
       have hpl : st₁.liveHeapObj p = .ok o := by
         rw [live_congr (hrc₁ p hpr) (hf₁ p hpn)]; exact ho
@@ -259,7 +289,10 @@ theorem eval_predBox {arch : TargetArch} {E : VarEnv} {n : Nat} (hs : n ≤ maxS
   · have h1 : tagSmallWord 0 = 1 := rfl
     simp only [predBoxExpr, evalScalarExpr, hE, eq_u64, h1]; rfl
   · have hne : (tagSmallWord n == 1) = false := by
-      rw [beq_eq_false_iff_ne]; intro h; have := congrArg UInt64.toNat h; simp [ht] at this; omega
+      rw [beq_eq_false_iff_ne]
+      intro h
+      have := congrArg UInt64.toNat h
+      simp [ht] at this; omega
     have hs' : n - 1 ≤ maxSmallNat arch := by omega
     have hsub : tagSmallWord n - 2 = tagSmallWord (n - 1) := by
       apply UInt64.toNat.inj
@@ -287,6 +320,43 @@ theorem std_erase_absent {β : Type} (m : Raw₀ UInt64 (fun _ => β)) (k : UInt
   have hn' : (bs[(mkIdx bs.size hpos (hash k)).1.toNat]'(mkIdx bs.size hpos (hash k)).2).contains k
     = false := hn
   simp only [Raw₀.erase, Array.ugetElem_eq_getElem, hn', Bool.false_eq_true, ite_false]
+
+theorem evalCode_letBind_err {fuel : Nat} {env : VarEnv} {st : HeapState} {funcs : FuncTable}
+    {d : VarId} {ty : LNIRType} {e : LNIRExpr} {k : LNIRCode} {err : UBError}
+    (h : evalExpr env st e funcs = .error err) :
+    evalCode fuel env st (.letBind d ty e k) funcs = .error err := by
+  rw [evalCode, h]
+
+/-- **Rejection of a shared visited cell**: if a cell `hm_ac_erase` visits is shared, the walk
+reaches `unreachable`. The walk itself writes nothing before that point (relinks happen only
+after the recursive call returns); in the whole `eraseCode` run the bucket slot was already
+detached, so this is fail-stop, not a no-write guarantee for the map. -/
+theorem acErase_shared {β : Type} (ev : β → Val) (fuel : Nat) (k : UInt64) :
+    ∀ (l : AssocList UInt64 (fun _ => β)) (v : Val) (cs : List Nat) (d : Nat) (st : HeapState),
+      ChainRep ev st l v cs → VisitShared st k l cs → l.length < d →
+      evalDeclWith fuel (T fuel d) acEraseDecl [v, .u64 k] st =
+        .error (.typeError "reached unreachable code")
+  | .nil, _, _, _, _, _, hs, _ => by cases hs
+  | .cons k' b' t, v, cs, d, st, hr, hs, hd => by
+    obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, ht⟩ := hr
+    simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hd
+    obtain ⟨d, rfl⟩ : ∃ d', d = d' + 1 := ⟨d - 1, by omega⟩
+    have hlen : t.length < d := by rw [AssocList.length_eq]; omega
+    rcases hs with h2 | ⟨hp1, hkk, hs'⟩
+    · show evalCode fuel ((VarEnv.empty.bind lv (.objPtr p)).bind kv (.u64 k)) st acEraseBody _ = _
+      rw [acEraseBody, evalCode_letBind_ok (evalExpr_ctorTag_obj rfl ho)]
+      rw [evalCode_letBind_ok (evalExpr_eqConst (VarEnv.bind_self _ _ _)),
+        evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+      simp only [htag]
+      rw [show ((1 : Nat).toUInt64 == 0) = false from rfl]; simp only [Bool.false_eq_true, ite_false]
+      rw [evalCode_letBind_ok (evalExpr_isExcl_shared rfl h2), evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+      simp [evalCode]
+    · refine acErase_enter ho htag hf hp1 ?_
+      rw [evalCode_ite_bool (VarEnv.bind_self _ _ _)]
+      simp only [hkk, Bool.false_eq_true, ite_false]
+      rw [evalCode_letBind_ok (evalExpr_ctorGetObj (v := tv) rfl ho (by simp [hf]))]
+      exact evalCode_letBind_err ((evalExpr_selfCall rfl rfl (by decide) (T_erase fuel d)).trans
+        (acErase_shared ev fuel k t tv cs' d st ht hs' hlen))
 
 /-! ### The lowered key-present branch -/
 
@@ -423,7 +493,8 @@ theorem eraseHit_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D
     live_congr (hrc₃ q) (hf₃ q (fun h => hai (h ▸ hq)))
   obtain ⟨bold, v', st₄, r, cs', hwalk, hget, hrep₄, hsub, hr, hrn, hn₄, hr0, hrc₄, hf₄⟩ :=
     acErase_run ev fuel k (bs[i]'hi) _ _ D st₃ hch₃ (nodup_of_flatten hx.nodup hic)
-      (fun q hq => by rw [hrc₃]; exact hx.excl q (mem_flatten_of hic hq)) hc (hdep _ hi)
+      (VisitExcl.of_all k hch₃ fun q hq => by rw [hrc₃]; exact hx.excl q (mem_flatten_of hic hq))
+      hc (hdep _ hi)
   let E₄ := E₃.bind 26 (.objPtr a)
   have h27 : evalExprRt (withArrays arch rt) E₄ st₃ (.call acEraseName [bkt, key] .taggedPtr)
       (T fuel (D + 1)) = .ok (.tuple [v', ev bold], st₄) := by
@@ -465,7 +536,8 @@ theorem eraseHit_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D
     simp [evalVarList, E₉, E₈, VarEnv.bind]
   rw [evalCodeRt_letBind_ok (evalExprRt_allocCtor hE9 (by simp) (by simp [Val.wfField]))]
   have hn₅ : st₅.nextId = st.nextId := by
-    show st₄.nextId = _; rw [hn₄]; show st₀.nextId = _; exact hn₀
+    show st₄.nextId = _
+    rw [hn₄]; exact hn₀
   let st₆ := (st₅.allocHeapCtor 0 [.u64 W, .objPtr a] []).2
   have hfst : (st₅.allocHeapCtor 0 [.u64 W, .objPtr a] []).1 = st.nextId + 1 := by
     rw [alloc_fst, hn₅]
