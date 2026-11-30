@@ -46,3 +46,8 @@ lean_exe «lean-native-core» where
 lean_exe «lean-native» where
   root := `LeanNative.Driver.Main
   supportInterpreter := true
+
+-- H2-MCP-5 prototype sticky tactic-state session worker (not a default target).
+lean_exe «turbo-session» where
+  root := `TurboLean.SessionWorker
+  supportInterpreter := true
