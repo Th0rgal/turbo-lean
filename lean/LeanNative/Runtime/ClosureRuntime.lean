@@ -30,13 +30,15 @@ directly over `LeanNative.Semantics.Val` and `LeanNative.Semantics.HeapState`:
   - **Over-application** (`m_num_fixed + n > m_arity`): saturates `m_fun` with the first
     `m_arity - m_num_fixed` arguments, then recursively applies the returned closure to the
     remaining arguments (fuel-bounded, total-or-error).
-* **Closed `ClosureRtSym` enumeration**:
-  - Covers `lean_alloc_closure`, `lean_closure_set`, `lean_closure_get`, `lean_apply_1`..`16`,
-    `lean_apply_n`, and `lean_apply_m`, with `lean.h` ABI signatures, C shim helpers, and
-    `RuntimeTable` integration. Per `docs/H3_RUNTIME_OBJECTS.md` §3.5, `lean_apply_n` and
-    `lean_apply_m` (whose C ABI takes a 3-argument `(f, n, void*)` argument array) remain
-    fail-closed (`Unsupported`) in H3.3 Step 1, while `lean_apply_1`..`16` execute exact-arity
-    direct calls.
+ * **Closed `ClosureRtSym` enumeration**:
+    - Covers `lean_alloc_closure`, `lean_closure_set`, `lean_closure_get`, `lean_apply_1`..`16`,
+      `lean_apply_n`, and `lean_apply_m`, with `lean.h` ABI signatures, C shim helpers, and
+      `RuntimeTable` integration. H3.3-C1 (`#528`) restricted lowering to `k + n = a` and left
+      `lean_apply_n` / `lean_apply_m` fail-closed. H3.3-C2 removes that restriction:
+      `lean_apply_1`..`16` run the full `applyClosure` model (under, exact, and over), and
+      `lean_apply_n` (`n ≤ 16`) / `lean_apply_m` (`n > 16`) unpack a `lean_object**` argument
+      array (`lean.h:1000-1002`) into the same model. Arity above `leanClosureMaxArity` stays
+      `Unsupported`.
 
 All proofs live in `LeanNative.Proofs.H3.ClosureSoundness` so `audit-spec --policy strict-proofs`
 sees zero `inductive` or spec declarations inside `Proofs/`.
@@ -486,15 +488,50 @@ def rtApplyK (k : Nat) (fuel : Nat) (fns : ClosureFnTable) : FnSem := fun args s
       .error (.typeError s!"lean_apply_{k} expects {k} arguments after closure")
   | [] => .error (.typeError s!"lean_apply_{k} expects a closure argument")
 
-/-- `lean_apply_n(f, n, args)` (`lean.h:999`): 3-argument `(f, n, void*)` C array ABI is
-    fail-closed (`Unsupported`) in H3.3 Step 1 per `docs/H3_RUNTIME_OBJECTS.md` §3.5. -/
-def rtApplyN (_fuel : Nat) (_fns : ClosureFnTable) : FnSem := fun _ _ =>
-  .error (.unsupportedCall "lean_apply_n")
+/-- Unpack a `lean_object**` argument array. The LNIR model carries the array as
+    `.tuple` of owning field values (no edge of its own, so `Val.wfField` holds and the
+    tuple is not an extra RC root). Anything else is a type error. -/
+def unpackApplyArgs? : Val → Option (List Val)
+  | .tuple vs => if vs.all Val.wfField then some vs else none
+  | _ => none
 
-/-- `lean_apply_m(f, n, args)` (`lean.h:1000-1001`, `Pre: n > 16`): 3-argument `(f, n, void*)`
-    C array ABI is fail-closed (`Unsupported`) in H3.3 Step 1 per `docs/H3_RUNTIME_OBJECTS.md` §3.5. -/
-def rtApplyM (_fuel : Nat) (_fns : ClosureFnTable) : FnSem := fun _ _ =>
-  .error (.unsupportedCall "lean_apply_m")
+/-- `lean_apply_n(f, n, args)` (`lean.h:1000`): `(lean_object*, unsigned, lean_object**)`.
+    H3.3-C2 admits it for `1 ≤ n ≤ 16` and dispatches through `applyClosure`. `n = 0` and
+    `n > 16` stay `Unsupported` (`lean_apply_m` owns the `n > 16` ABI). -/
+def rtApplyN (fuel : Nat) (fns : ClosureFnTable) : FnSem := fun args st =>
+  match args with
+  | [clVal, .u64 nW, arr] =>
+    let n := nW.toNat
+    if _h : n = 0 ∨ n > leanClosureMaxArgs then
+      .error (.unsupportedCall "lean_apply_n")
+    else
+      match unpackApplyArgs? arr with
+      | none => .error (.typeError "lean_apply_n: args is not a lean_object** array")
+      | some callArgs =>
+        if _hlen : callArgs.length = n then
+          applyClosure fuel fns st clVal callArgs
+        else
+          .error (.typeError "lean_apply_n: array length disagrees with n")
+  | _ => .error (.typeError "lean_apply_n expects (closure, u64 n, arg array)")
+
+/-- `lean_apply_m(f, n, args)` (`lean.h:1002`, `Pre: n > 16`): same 3-argument ABI.
+    H3.3-C2 admits it only for `n > 16` (and `n ≤ leanClosureMaxArity`) and dispatches
+    through `applyClosure`. `n ≤ 16` stays `Unsupported`. -/
+def rtApplyM (fuel : Nat) (fns : ClosureFnTable) : FnSem := fun args st =>
+  match args with
+  | [clVal, .u64 nW, arr] =>
+    let n := nW.toNat
+    if _h : n ≤ leanClosureMaxArgs ∨ n > leanClosureMaxArity then
+      .error (.unsupportedCall "lean_apply_m")
+    else
+      match unpackApplyArgs? arr with
+      | none => .error (.typeError "lean_apply_m: args is not a lean_object** array")
+      | some callArgs =>
+        if _hlen : callArgs.length = n then
+          applyClosure fuel fns st clVal callArgs
+        else
+          .error (.typeError "lean_apply_m: array length disagrees with n")
+  | _ => .error (.typeError "lean_apply_m expects (closure, u64 n, arg array)")
 
 /-! ## Closed H3.3 `ClosureRtSym` enumeration & `RuntimeTable` integration -/
 
