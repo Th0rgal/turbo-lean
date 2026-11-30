@@ -1028,6 +1028,15 @@ def parse_check_json(stdout: str):
     return None
 
 
+def _decode_partial(v) -> str:
+    """Text of the partial output a TimeoutExpired carries (bytes, str or None)."""
+    if v is None:
+        return ""
+    if isinstance(v, bytes):
+        return v.decode("utf-8", "replace")
+    return v
+
+
 def diff_olean_inventory(before, after):
     """Return (deleted, created) path sets between two .olean inventories.
 
@@ -1156,7 +1165,9 @@ class Runner:
                                   timeout=timeout_s)
             rc, out, err = proc.returncode, proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as e:
-            rc, out, err = -1, e.stdout or "", (e.stderr or "") + f"\ntimeout after {timeout_s}s"
+            # TimeoutExpired carries bytes (or None) whatever `text=True` said.
+            rc, out = -1, _decode_partial(e.stdout)
+            err = _decode_partial(e.stderr) + f"\ntimeout after {timeout_s}s"
         wall_ms = (time.perf_counter_ns() - t0) / 1e6
         psi_after = sample_psi()
         parsed = parse_check_json(out or "")

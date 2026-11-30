@@ -12,12 +12,14 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "bench_check_loop.py"
 
@@ -1133,6 +1135,49 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
             data3 = json.loads((root / "run3.json").read_text())
             self.assertEqual(data3["verdict"]["verdict"], "comparison_skipped_host_mismatch")
+
+
+class TimedOutCheck(unittest.TestCase):
+    """A check that outlives its timeout still reports what it wrote before the kill.
+
+    subprocess.run(text=True, timeout=...) raises TimeoutExpired whose stdout and
+    stderr are bytes (or None), never str. The stubs are shell scripts that print
+    and then exec into a sleep, so no child outlives the kill.
+    """
+
+    TIMEOUT_S = 3
+
+    def timed_out_call(self, stub_body: str):
+        """The result dict of one run_check call that runs out its budget."""
+        mod = load_script()
+        with tempfile.TemporaryDirectory(prefix="m1-timeout-test-") as td:
+            root = Path(td)
+            stub = root / "slow-turbo-lean"
+            stub.write_text("#!/bin/sh\n" + stub_body)
+            stub.chmod(0o755)
+            args = type("A", (), {"turbo_lean_bin": str(stub), "batteries_dir": str(root / "b"),
+                                  "pfr_dir": str(root / "p"), "trials": 1, "warmup": 0})()
+            # Runner reads TURBO_LEAN_GIT once, when it is built; this call never runs git.
+            with mock.patch.dict(os.environ, {"TURBO_LEAN_GIT": "/usr/bin/git"}):
+                runner = mod.Runner(args)
+            self.addCleanup(shutil.rmtree, runner.scratch, ignore_errors=True)
+            return runner.run_check(mod.WORKLOADS[0], root, root, root, True,
+                                    timeout_s=self.TIMEOUT_S)
+
+    def test_a_timed_out_check_keeps_the_stderr_it_wrote_first(self):
+        r = self.timed_out_call("printf '%s\\n' 'partial stderr' >&2\nexec sleep 30\n")
+        self.assertEqual(r["exit_code"], -1)
+        self.assertIn("partial stderr", r["stderr"])
+        self.assertIn(f"timeout after {self.TIMEOUT_S}s", r["stderr"])
+
+    def test_a_timed_out_check_keeps_the_stdout_it_wrote_first(self):
+        # The partial stdout is not JSON as a whole; the object inside it is still
+        # found, as it is for a call that ended.
+        r = self.timed_out_call("printf '%s\\n' 'noise {\"status\": \"theorem_verified\"} tail'\n"
+                                "exec sleep 30\n")
+        self.assertEqual(r["exit_code"], -1)
+        self.assertEqual(r["json"], {"status": "theorem_verified"})
+        self.assertIn(f"timeout after {self.TIMEOUT_S}s", r["stderr"])
 
 
 class ComparabilityAndProvenance(unittest.TestCase):
