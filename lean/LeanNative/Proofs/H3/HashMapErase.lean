@@ -711,4 +711,9 @@ theorem mutantEraseNoDec_killed_scalar (hne : 0 < m.1.size) :
 
 end Present
 
+/-- Base-API alias (`89f88b56`): `scratch_frame` now lives in `HashMapInsert`. -/
+theorem scratch_frame {env env' : VarEnv} (h : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh →
+    env' x = env x) (x : VarId) (hx : x ∉ [sz, idx, idxB, bkt, hsh] := by decide) : env' x = env x :=
+  HashMapInsert.scratch_frame h x hx
+
 end LeanNative.Proofs.H3.HashMapErase

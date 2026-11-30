@@ -9,15 +9,19 @@ Proved here, under explicit ownership premises only (exclusive array and exclusi
 `expandIfNecessary_grow` / `std_insert_grow` (bucket-for-bucket, not up to permutation); the relink
 and move loops against `expandModel` (`relinkLoop_run`, `moveLoop_run`); their composition into the
 whole `expandThen` block, including the release of the old all-nil source (`expandThen_run`); and the
-growing `insert` (`insert_refines_grow`: commit, `expandThen`, `Raw.mk`, against `Raw₀.insert`), whose
-postcondition also gives `HeapIdsBounded` and `ExclRep` of the result; and two successive growing
-inserts on the returned heap (`insert_grow_grow`), when the second receives the returned cell's
-fields as `szv` / `bkts`. The handoff `takeThen` consumes an exclusive returned cell, moving its fields
-into `szv` / `bkts` and freeing only the shell (`takeThen_run`); composed after a growing insert with a
-second insert that fits (`insert_grow_take_insert`). Not covered: the handoff before a second *growing*
-insert (`insert_grow_grow` still takes the fields as premises), more than two successive inserts,
-shared-map (non-exclusive) success, native / G2 and the G5 mutant. Mutation evidence for this slice
-is limited to the `#guard` discrimination noted in the PR; no mutant theorem is stated here.
+growing `insert` (`insert_refines_grow`: commit, `expandThen`, `Raw.mk`, against `Raw₀.insert`).
+The `_bnd` versions add `HeapIdsBounded` (and, for the insert, `ExclRep`) of the result; the base
+`89f88b56` names and statements (and `MoveInv`'s constructor, `HashMapErase.scratch_frame`) are kept
+as derived wrappers. Two successive growing inserts on the returned heap (`insert_grow_grow`) take the
+second call's load premise `hc₂`, which the ordinary pre-load invariant excludes when the first growth
+starts from `B ≥ 3` (the `emptyWithCapacity 0` trace, buckets `1, 1, 2, 4, 8` at sizes `0..4`, grows
+twice in a row only from `B = 1, 2`): no double growth is claimed for ordinary maps. The handoff
+`takeThen` consumes an exclusive returned cell, moving its fields into `szv` / `bkts` and freeing only
+the shell (`takeThen_run`), after a growing insert with a second insert that fits
+(`insert_grow_take_insert`). Not covered: the handoff before a second growing insert, more than
+two successive inserts, a closed full heap-premise witness, shared-map (non-exclusive) success,
+native / G2 and the G5 mutant. Mutation evidence for this slice is limited to the `#guard`
+discrimination noted in the PR; no mutant theorem is stated here.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapResize
@@ -253,7 +257,7 @@ theorem reinsertAux_size {β : Type} (t : Bkts β) (k : UInt64) (b : β) :
   rw [reinsertAux_eq]; simp
 
 /-- `lean_inc` of a bucket value, then (after any rc-preserving step) `lean_dec` of it: counts restored. -/
-theorem inc_dec_bucket {st : HeapState} {E : VarEnv} {x : VarId} {v : Val} (hx : E x = some v)
+theorem inc_dec_bucket_bnd {st : HeapState} {E : VarEnv} {x : VarId} {v : Val} (hx : E x = some v)
     (hv : v = .tuple [.u64 0] ∨ ∃ q, v = .objPtr q ∧ st.getObjRefCount q ≠ 0) :
     ∃ st₀, st.evalIncRef E x 1 = .ok st₀ ∧ st₀.nextId = st.nextId ∧
       (∀ id, st₀.findHeapObj id = st.findHeapObj id) ∧
@@ -347,7 +351,7 @@ theorem putObj_heapIdsBounded {st : HeapState} (hb : HeapIdsBounded st) {p : Nat
 /-- **One relink step** (`relinkStep`) on an exclusive head cell `p = cons k b rest`: the cell is
 relinked in place onto target bucket `mkIdx k`, i.e. the target now represents `reinsertAux t k b`
 and the accumulator carries `rest`. Counts unchanged; only `p` and `A` are rewritten. -/
-theorem relinkStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
+theorem relinkStep_run_bnd {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
     (funcs : FuncTable) {st : HeapState} {t : Bkts β} {A : Nat} {ets : List Val} {css : List (List Nat)}
     (hT : TgtRep ev arch st t.1 A ets css) {k : UInt64} {b : β} {rest : AssocList UInt64 (fun _ => β)}
     {p : Nat} {cs : List Nat} (hc : ChainRep ev st (.cons k b rest) (.objPtr p) (p :: cs))
@@ -389,7 +393,7 @@ theorem relinkStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
   have hidxB : env' idxB = some (.u64 (tagSmallWord j)) := by rw [hidx']; simp only [hidx]
   have h53 : env' 53 = some (.objPtr p) := by rw [hfr 53 (by decide) (by decide) (by decide) (by decide)]; rfl
   have h0 : env' bkts = some (.objPtr A) := by rw [hfr bkts (by decide) (by decide) (by decide) (by decide)]; rfl
-  obtain ⟨st₀, hinc, hn₀, hf₀, hrc₀, hb₀, hdec₀⟩ := inc_dec_bucket hbkt hhead
+  obtain ⟨st₀, hinc, hn₀, hf₀, hrc₀, hb₀, hdec₀⟩ := inc_dec_bucket_bnd hbkt hhead
   have hp0 : st₀.getObjRefCount p = 1 := by rw [hrc₀ p (fun q hq => hqp q hq)]; exact hp1
   have ho₀ : st₀.liveHeapObj p = .ok o := by rw [live_congr (hrc₀ p (fun q hq => hqp q hq)) (hf₀ p)]; exact ho
   let o' : HeapObj := { o with objFields := o.objFields.set 2 ets[j] }
@@ -474,7 +478,7 @@ theorem relinkStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
 /-- **The relink loop is `AssocList.foldl (reinsertAux hash)`**: `n = l.length` relink steps on an
 exclusive source chain `l` (cells `cs`) relink every cell in place into target `A`, which then
 represents `l.foldl reinsertAux t`; the accumulator ends at nil. Counts are unchanged. -/
-theorem relinkLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
+theorem relinkLoop_run_bnd {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
     (funcs : FuncTable) (env : VarEnv) :
     ∀ (l : AssocList UInt64 (fun _ => β)) {st : HeapState} {t : Bkts β} {A : Nat} {ets : List Val}
       {css : List (List Nat)} {v : Val} {cs : List Nat} (lo : Nat), TgtRep ev arch st t.1 A ets css →
@@ -492,13 +496,13 @@ theorem relinkLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
   | .cons k b rest, st, t, A, ets, css, v, cs, lo, hT, hc, hnd, hex => by
     obtain ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, hr⟩ := hc
     obtain ⟨st₁, tv₁, ets₁, css₁, hrun, hc₁, hT₁, hperm, hn₁, hrc₁, hf₁, hb₁⟩ :=
-      relinkStep_run ev arch rt fuel funcs hT ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, hr⟩ hnd hex _
+      relinkStep_run_bnd ev arch rt fuel funcs hT ⟨p, o, tv, cs', rfl, ho, htag, hf, rfl, hr⟩ hnd hex _
         (VarEnv.bind_self _ _ _)
     have hnd₁ : (cs' ++ css₁.flatten).Nodup := hperm.nodup_iff.mpr hnd
     have hex₁ : ∀ q ∈ cs' ++ css₁.flatten, st₁.getObjRefCount q = 1 := fun q hq => by
       rw [hrc₁]; exact hex q (hperm.subset hq)
     obtain ⟨st', ets', css', hl, hT', hperm', hn', hrc', hf', hb'⟩ :=
-      relinkLoop_run ev arch rt fuel funcs env rest (lo + 1) hT₁ hc₁ hnd₁ hex₁
+      relinkLoop_run_bnd ev arch rt fuel funcs env rest (lo + 1) hT₁ hc₁ hnd₁ hex₁
     refine ⟨st', ets', css', ?_, hT', hperm'.trans ((List.perm_append_left_iff _).mpr ?_ |>.trans hperm),
       hn'.trans hn₁, fun y => (hrc' y).trans (hrc₁ y), fun x hx hxA => ?_, fun hb => hb' (hb₁ hb)⟩
     · simp only [AssocList.length_eq, AssocList.toList_cons, List.length_cons] at hl ⊢
@@ -578,7 +582,7 @@ theorem TgtRep.congr {β : Type} {ev : β → Val} {arch : TargetArch} {st st' :
 
 /-- **One move step** (`moveStep` on source bucket `i`): the slot is detached (`lean_box(0)`), its
 exclusive chain relinked in place into target `A` (now `src[i].foldl reinsertAux t`); counts unchanged. -/
-theorem moveStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+theorem moveStep_run_bnd {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     {st : HeapState} {S A : Nat} {cS : UInt64} {ses ets : List Val} {css : List (List Nat)} {t : Bkts β}
     {l : AssocList UInt64 (fun _ => β)} {cs : List Nat} {i : Nat}
     (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hi : i < ses.length)
@@ -602,7 +606,7 @@ theorem moveStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Run
   obtain ⟨hhead, hne⟩ := chainRep_head_ne hc
   let E5 := ((((E.bind bkts (.objPtr S)).bind 44 (.objPtr A)).bind idx (.u64 i.toUInt64)).bind idxB
     (.u64 (tagSmallWord i))).bind bkt v
-  obtain ⟨st₀, hinc, hn₀, hf₀, hrc₀, hb₀, hdec₀⟩ := inc_dec_bucket (E := E5) (x := bkt) rfl hhead
+  obtain ⟨st₀, hinc, hn₀, hf₀, hrc₀, hb₀, hdec₀⟩ := inc_dec_bucket_bnd (E := E5) (x := bkt) rfl hhead
   obtain ⟨σ, hdec, hnσ, hrcσ, hfσ, hbσ⟩ := hdec₀ st₀ (fun _ => rfl)
   have hqS := hne S fun h => hcS S h rfl
   have hrd₀ : st₀.readArr S = .ok (ses, cS) := by rw [readArr_congr (hrc₀ S hqS) (hf₀ S)]; exact hrd
@@ -623,7 +627,7 @@ theorem moveStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Run
     obtain ⟨o, ho, ht⟩ := hT.cell h; exact cell_ne_arr hrd ho ht rfl
   have hex₁ : ∀ q ∈ cs ++ css.flatten, st₁.getObjRefCount q = 1 := fun q hq => (hr₁ q).trans (hex q hq)
   obtain ⟨st₂, ets', css', hl, hT₂, hperm, hn₂, hrc₂, hf₂, hb₂⟩ :=
-    relinkLoop_run ev arch rt fuel (T fuel (D + 1))
+    relinkLoop_run_bnd ev arch rt fuel (T fuel (D + 1))
       (((E6.bind 46 (.objPtr S)).bind 47 (.u64 l.length.toUInt64)).bind 48 (.tuple [.objPtr A, v]))
       l 0 hT₁ hc₁ hnd hex₁
   have hlen64 : l.length.toUInt64.toNat = l.length := UInt64.toNat_ofNat_of_lt' (by omega)
@@ -694,9 +698,8 @@ structure MoveInv {β : Type} (ev : β → Val) (arch : TargetArch) (s0 : HeapSt
   nextId : st.nextId = s0.nextId
   rc : ∀ y, st.getObjRefCount y = s0.getObjRefCount y
   find : ∀ x, x ∉ scs.flatten → x ≠ A → x ≠ S → st.findHeapObj x = s0.findHeapObj x
-  bnd : HeapIdsBounded s0 → HeapIdsBounded st
 
-theorem moveStep_inv {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+theorem moveStep_inv_bnd {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     {s0 : HeapState} {S A : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))} {ses : List Val}
     {scs : List (List Nat)} {t0 : Bkts β} (hl : ses.length = src.size) (hcl : scs.length = src.size)
     (hsm : src.size ≤ maxSmallNat arch) (hD : ∀ j (h : j < src.size), src[j].length < D) (hU : D ≤ UInt64.size)
@@ -705,8 +708,8 @@ theorem moveStep_inv {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Run
     (h : MoveInv ev arch s0 S A cS src ses scs t0 i st) :
     ∃ st', evalCodeRt (withArrays arch rt) fuel ((E.bind 39 (.u64 i.toUInt64)).bind 40
         (.tuple [.objPtr S, .objPtr A])) st moveStep (T fuel (D + 1)) = .ok (.tuple [.objPtr S, .objPtr A], st') ∧
-      MoveInv ev arch s0 S A cS src ses scs t0 (i + 1) st' := by
-  obtain ⟨⟨ses', hrd, hl', hel⟩, hS1, hrest, ⟨ets, css, hT, hperm⟩, hn, hrc, hf, hbd⟩ := h
+      MoveInv ev arch s0 S A cS src ses scs t0 (i + 1) st' ∧ (HeapIdsBounded st → HeapIdsBounded st') := by
+  obtain ⟨⟨ses', hrd, hl', hel⟩, hS1, hrest, ⟨ets, css, hT, hperm⟩, hn, hrc, hf⟩ := h
   have hi' : i < ses'.length := by omega
   have hic : i < scs.length := by omega
   have hsi : ses'[i] = ses[i]'(by omega) := by rw [hel i hi']; simp
@@ -718,14 +721,14 @@ theorem moveStep_inv {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Run
     rw [hrc]
     exact hex q (hsplit.subset (List.mem_append_left _ (((List.perm_append_left_iff _).mpr hperm).subset hq)))
   obtain ⟨st', ets', css', hrun, hrd', hT', hperm', hn', hrc', hf', hb'⟩ :=
-    moveStep_run ev arch rt fuel D hrd hS1 hi' (by omega) hc (hD i hi) hU hT hSA hnd₁ hex₁
+    moveStep_run_bnd ev arch rt fuel D hrd hS1 hi' (by omega) hc (hD i hi) hU hT hSA hnd₁ hex₁
       ((E.bind 39 (.u64 i.toUInt64)).bind 40 (.tuple [.objPtr S, .objPtr A]))
       (by simp [VarEnv.bind]) (VarEnv.bind_self _ _ _) (by simp [VarEnv.bind, h34])
   have hmem : ∀ {j}, (hj : j < scs.length) → i < j → ∀ q ∈ scs[j], q ∉ scs[i] := fun hj hij q hq hq' => by
     exact disjoint_of_nodup hnd hic hj (by omega) hq' hq
-  refine ⟨st', hrun, ⟨_, hrd', by simpa using hl', fun j hj => ?_⟩, by rw [hrc']; exact hS1,
-    fun j h₁ h₂ h₃ hj => ?_, ⟨ets', css', ?_, ?_⟩, hn'.trans hn, fun y => (hrc' y).trans (hrc y), fun x hx hxA hxS => ?_,
-    fun h0 => hb' (hbd h0)⟩
+  refine ⟨st', hrun, ⟨⟨_, hrd', by simpa using hl', fun j hj => ?_⟩, by rw [hrc']; exact hS1,
+    fun j h₁ h₂ h₃ hj => ?_, ⟨ets', css', ?_, ?_⟩, hn'.trans hn, fun y => (hrc' y).trans (hrc y), fun x hx hxA hxS => ?_⟩,
+    hb'⟩
   · simp only [List.getElem_set]
     by_cases hij : i = j
     · subst hij; simp
@@ -748,7 +751,7 @@ theorem moveStep_inv {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Run
 /-- **The move loop is `expandModel`**: on an exclusive source array `S` (exclusive, distinct chain
 cells `scs`) and an exclusive all-nil target `A` representing `t0`, the `moveStep` `seqFor` over all
 `src.size` buckets ends with every source slot detached and `A` representing `expandModel src t0`. -/
-theorem moveLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+theorem moveLoop_run_bnd {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     {st : HeapState} {S A : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))} {ses : List Val}
     {scs : List (List Nat)} {t0 : Bkts β} {ets : List Val}
     (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hl : ses.length = src.size)
@@ -766,14 +769,15 @@ theorem moveLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Run
   obtain ⟨hcl, hch, hnd, hex⟩ := hx
   have h0 : MoveInv ev arch st S A cS src ses scs t0 0 st :=
     ⟨⟨ses, hrd, rfl, fun j _ => by simp⟩, hS1, fun j h₁ h₂ h₃ _ => hch j h₁ h₂ h₃,
-      ⟨ets, _, by simpa [expandModel] using hT, by simp⟩, rfl, fun _ => rfl, fun _ _ _ _ => rfl, id⟩
-  obtain ⟨a, st', hrun, rfl, ⟨⟨ses', hrd', hl', hel⟩, hS', -, ⟨ets', css', hT', hperm⟩, hn, hrc, hf, hbd⟩⟩ :=
-    evalSeqLoop_inv (fun i a s => a = .tuple [.objPtr S, .objPtr A] ∧ MoveInv ev arch st S A cS src ses scs t0 i s)
+      ⟨ets, _, by simpa [expandModel] using hT, by simp⟩, rfl, fun _ => rfl, fun _ _ _ _ => rfl⟩
+  obtain ⟨a, st', hrun, rfl, ⟨⟨ses', hrd', hl', hel⟩, hS', -, ⟨ets', css', hT', hperm⟩, hn, hrc, hf⟩, hbd⟩ :=
+    evalSeqLoop_inv (fun i a s => a = .tuple [.objPtr S, .objPtr A] ∧ MoveInv ev arch st S A cS src ses scs t0 i s ∧
+        (HeapIdsBounded st → HeapIdsBounded s))
       src.size 39 40 E 0 (fun e s => evalCodeRt (withArrays arch rt) fuel e s moveStep (T fuel (D + 1)))
-      (fun i a s hi ⟨ha, h⟩ => by
+      (fun i a s hi ⟨ha, h, hb⟩ => by
         subst ha
-        obtain ⟨st', hr, h'⟩ := moveStep_inv ev arch rt fuel D hl hcl hsm hD hU hSA hnd hex E h34 hi h
-        exact ⟨_, st', by simpa using hr, rfl, h'⟩) src.size 0 _ st (by omega) ⟨rfl, h0⟩
+        obtain ⟨st', hr, h', hb'⟩ := moveStep_inv_bnd ev arch rt fuel D hl hcl hsm hD hU hSA hnd hex E h34 hi h
+        exact ⟨_, st', by simpa using hr, rfl, h', hb' ∘ hb⟩) src.size 0 _ st (by omega) ⟨rfl, h0, id⟩
   refine ⟨st', ets', css', by simpa using hrun, ?_, hS', by simpa [List.take_of_length_le] using hT', ?_, hn, hrc, hf, hbd⟩
   · have : ses' = List.replicate ses.length (.tuple [.u64 0]) := by
       apply List.ext_getElem (by simp [hl'])
@@ -814,7 +818,7 @@ theorem readArr_ext {st st' : HeapState} {a : Nat} {r : List Val × UInt64} (hx 
 `2n`-nil target `A`, the move loop relinks every chain into it, and the all-nil source is freed;
 `k` continues with `30 := A`. Every other pre-existing count and live object (outside the source
 cells, which now belong to `A`) is kept. -/
-theorem expandThen_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+theorem expandThen_run_bnd {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     {st : HeapState} (hb : HeapIdsBounded st) {S : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))}
     (hpos : 0 < src.size) {ses : List Val} {scs : List (List Nat)}
     (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hl : ses.length = src.size)
@@ -862,7 +866,7 @@ theorem expandThen_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
     exact evalExpr_mkTuple2 (by simp [E5, E4, E3, E2, E1, VarEnv.bind, h12]) (VarEnv.bind_self _ _ _)
   let E6 := E5.bind 38 (.tuple [.objPtr S, .objPtr A])
   obtain ⟨st₂, ets, css, hloop, hrS, hS2, hT, hperm, hn₂, hrc₂, hf₂, hbl⟩ :=
-    moveLoop_run ev arch rt fuel D (t0 := ⟨Array.replicate (src.size * 2) .nil, by simp; omega⟩)
+    moveLoop_run_bnd ev arch rt fuel D (t0 := ⟨Array.replicate (src.size * 2) .nil, by simp; omega⟩)
       (readArr_ext hx₁ hrd) (by rw [hx₁.2.1 S (by omega), hS1]) hl (exclRep_ext hx hx₁) (by omega) hD hU hSA
       (TgtRep.nil ev hrA hA1 hsm hU2) E6 (by simp [E6, E5, E4, VarEnv.bind])
   let E8 := ((E6.bind 40 (.tuple [.objPtr S, .objPtr A])).bind 41 (.objPtr S)).bind 30 (.objPtr A)
@@ -930,7 +934,7 @@ past the `4/3` load bound): on an exclusive array whose represented cells are al
 `(Raw₀.insert m k b).1.buckets` (`Raw₀.expand` of the committed buckets, bucket-for-bucket). The
 cells are the old ones plus the new one (count `1` each, relinked in place), the old array is
 freed, every other count and every other live object is kept. -/
-theorem insert_refines_grow {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+theorem insert_refines_grow_bnd {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
     {a : Nat} {es : List Val} {css : List (List Nat)} (hm : BucketsRep ev st arch m.1.buckets a D es)
     (hx : ExclRep ev st m.1.buckets es css) (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64) (b : β)
@@ -987,7 +991,7 @@ theorem insert_refines_grow {β : Type} (arch : TargetArch) (rt : RuntimeTable) 
       have := hdep i hi; rw [AssocList.length_eq] at this; omega
     · simp only [Array.getElem_set, hji, ↓reduceIte]; have := hdep j (by simpa using hj); omega
   obtain ⟨A, E', st', ets, css', hrunE, hE30, hEx, hA1, hA2, hT, hperm, hS0, hrcF, hliveF, hbE⟩ :=
-    expandThen_run ev arch rt fuel (D + 1) hb₃ (by simpa using hpos) hrd₃ (by rw [hrcx a haN, h1])
+    expandThen_run_bnd ev arch rt fuel (D + 1) hb₃ (by simpa using hpos) hrd₃ (by rw [hrcx a haN, h1])
       (by simp [hlen]) hx₃ (by simpa using hsm) (by simpa using h61) (by simpa using hU2) hD hU
       (((E.bind 11 (.objPtr (st.nextId + 1))).bind 12 (.objPtr a)).bind 16 (.u64 (tagSmallWord w.toNat)))
       (by simp [VarEnv.bind]) (rawMk 30)
@@ -1067,11 +1071,11 @@ theorem insert_grow_grow {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fu
           st₂.liveHeapObj p = st₁.liveHeapObj p ∧ HeapIdsBounded st₂ ∧
           ExclRep ev st₂ ((m.insert k b).insert k₂ b₂).1.buckets ets₂ css₂ := by
   obtain ⟨p, A, st₁, ets, css', hrun, hp, hp1, hT, hperm, -, -, -, hb₁, hx₁⟩ :=
-    insert_refines_grow arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hn hle hc hsm h61 hU2 hU
+    insert_refines_grow_bnd arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hn hle hc hsm h61 hU2 hU
   have hlen : css'.flatten.length = css.flatten.length + 1 := by simpa using hperm.length_eq
   refine ⟨p, A, st₁, hrun, hp, fun env₂ hbk₂ hsz₂ hk₂ hv₂ => ?_⟩
   obtain ⟨p₂, A₂, st₂, ets₂, css₂, hrun₂, hp₂, hp₂1, hT₂, hperm₂, hA0, hrcF, hliveF, hb₂, hx₂⟩ :=
-    insert_refines_grow arch rt fuel (css.flatten.length + 2) ev (m.insert k b) hb₁ (hT.toBuckets (by omega)) hx₁
+    insert_refines_grow_bnd arch rt fuel (css.flatten.length + 2) ev (m.insert k b) hb₁ (hT.toBuckets (by omega)) hx₁
       hT.arrRc env₂ k₂ b₂ hwf₂ hbk₂ hk₂ hv₂ hsz₂ hn₂ hle₂ hc₂ hsm₂ h61₂ hU2₂ (by omega)
   obtain ⟨hpA, hpc⟩ := hT.not_cell hp rfl
   refine ⟨p₂, A₂, st₂, ets₂, css₂, hrun₂, hp₂, hp₂1, hT₂, hperm₂.trans (.cons _ hperm), hA0, ?_, hb₂, hx₂⟩
@@ -1130,7 +1134,7 @@ theorem insert_grow_take_insert {β : Type} (arch : TargetArch) (rt : RuntimeTab
           BucketsRep ev st₂ arch ((m.insert k b).insert k₂ b₂).1.buckets A (css.flatten.length + 2 + 1) es₂ ∧
           st₂.getObjRefCount A = 1 ∧ st₂.getObjRefCount p = 0 ∧ HeapIdsBounded (delState st₁ p) := by
   obtain ⟨p, A, st₁, ets, css', hrun, hp, hp1, hT, hperm, -, -, -, hb₁, -⟩ :=
-    insert_refines_grow arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hn hle hc hsm h61 hU2 hU
+    insert_refines_grow_bnd arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hn hle hc hsm h61 hU2 hU
   have hlen : css'.flatten.length = css.flatten.length + 1 := by simpa using hperm.length_eq
   obtain ⟨hpA, hpc⟩ := hT.not_cell hp rfl
   have hT' := hT.congr (fun y hy => delState_rc_ne st₁ hy) (fun x hx => delState_find_ne st₁ hx) hpA hpc
@@ -1146,5 +1150,145 @@ theorem insert_grow_take_insert {β : Type} (arch : TargetArch) (rt : RuntimeTab
   refine ⟨st₂, es₂, by rw [takeThen_run _ hmv hp hp1]; exact hrun₂.trans (by rw [delState_nextId]), hraw, hrep, hA1, ?_,
     delState_heapIdsBounded hb₁ p⟩
   rw [hrcx p hple, delState_rc_self]
+
+/-! ### Base API (`89f88b56`): exact original statements, derived from the `_bnd` versions -/
+
+/-- Original statement of `inc_dec_bucket` (without the `HeapIdsBounded` conjunct of `inc_dec_bucket_bnd`). -/
+theorem inc_dec_bucket {st : HeapState} {E : VarEnv} {x : VarId} {v : Val} (hx : E x = some v)
+    (hv : v = .tuple [.u64 0] ∨ ∃ q, v = .objPtr q ∧ st.getObjRefCount q ≠ 0) :
+    ∃ st₀, st.evalIncRef E x 1 = .ok st₀ ∧ st₀.nextId = st.nextId ∧
+      (∀ id, st₀.findHeapObj id = st.findHeapObj id) ∧
+      (∀ y, (∀ q, v = .objPtr q → y ≠ q) → st₀.getObjRefCount y = st.getObjRefCount y) ∧
+      ∀ σ : HeapState, (∀ y, σ.getObjRefCount y = st₀.getObjRefCount y) →
+        ∃ σ', decRefVal σ v = .ok σ' ∧ σ'.nextId = σ.nextId ∧
+          (∀ y, σ'.getObjRefCount y = st.getObjRefCount y) ∧ (∀ id, σ'.findHeapObj id = σ.findHeapObj id) := by
+  obtain ⟨st₀, h₁, h₂, h₃, h₄, -, h₅⟩ := inc_dec_bucket_bnd hx hv
+  exact ⟨st₀, h₁, h₂, h₃, h₄, fun σ hσ => (h₅ σ hσ).imp fun _ ⟨a, b, c, d, _⟩ => ⟨a, b, c, d⟩⟩
+
+/-- Original statement of `relinkStep_run` (without the `HeapIdsBounded` conjunct of `relinkStep_run_bnd`). -/
+theorem relinkStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
+    (funcs : FuncTable) {st : HeapState} {t : Bkts β} {A : Nat} {ets : List Val} {css : List (List Nat)}
+    (hT : TgtRep ev arch st t.1 A ets css) {k : UInt64} {b : β} {rest : AssocList UInt64 (fun _ => β)}
+    {p : Nat} {cs : List Nat} (hc : ChainRep ev st (.cons k b rest) (.objPtr p) (p :: cs))
+    (hnd : (p :: cs ++ css.flatten).Nodup) (hex : ∀ q ∈ p :: cs ++ css.flatten, st.getObjRefCount q = 1)
+    (E : VarEnv) (h50 : E 50 = some (.tuple [.objPtr A, .objPtr p])) :
+    ∃ st' tv ets' css', evalCodeRt (withArrays arch rt) fuel E st relinkStep funcs = .ok (.tuple [.objPtr A, tv], st') ∧
+      ChainRep ev st' rest tv cs ∧ TgtRep ev arch st' (Raw₀.reinsertAux hash t k b).1 A ets' css' ∧
+      (cs ++ css'.flatten).Perm (p :: cs ++ css.flatten) ∧ st'.nextId = st.nextId ∧
+      (∀ y, st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ x, x ≠ p → x ≠ A → st'.findHeapObj x = st.findHeapObj x) := by
+  obtain ⟨st', tv, ets', css', h₁, h₂, h₃, h₄, h₅, h₆, h₇, -⟩ := relinkStep_run_bnd ev arch rt fuel funcs hT hc hnd hex E h50
+  exact ⟨st', tv, ets', css', h₁, h₂, h₃, h₄, h₅, h₆, h₇⟩
+
+/-- Original statement of `relinkLoop_run` (without the `HeapIdsBounded` conjunct of `relinkLoop_run_bnd`). -/
+theorem relinkLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
+    (funcs : FuncTable) (env : VarEnv) :
+    ∀ (l : AssocList UInt64 (fun _ => β)) {st : HeapState} {t : Bkts β} {A : Nat} {ets : List Val}
+      {css : List (List Nat)} {v : Val} {cs : List Nat} (lo : Nat), TgtRep ev arch st t.1 A ets css →
+      ChainRep ev st l v cs → (cs ++ css.flatten).Nodup → (∀ q ∈ cs ++ css.flatten, st.getObjRefCount q = 1) →
+      ∃ st' ets' css', evalSeqLoop l.length lo 49 50 (.tuple [.objPtr A, v]) env st
+        (fun e s => evalCodeRt (withArrays arch rt) fuel e s relinkStep funcs) =
+          .ok (.tuple [.objPtr A, .tuple [.u64 0]], st') ∧
+        TgtRep ev arch st' (l.foldl (Raw₀.reinsertAux hash) t).1 A ets' css' ∧
+        css'.flatten.Perm (cs ++ css.flatten) ∧ st'.nextId = st.nextId ∧
+        (∀ y, st'.getObjRefCount y = st.getObjRefCount y) ∧
+        (∀ x, x ∉ cs → x ≠ A → st'.findHeapObj x = st.findHeapObj x) := by
+  intro l _ _ _ _ _ _ _ lo hT hc hnd hex
+  obtain ⟨st', ets', css', h₁, h₂, h₃, h₄, h₅, h₆, -⟩ := relinkLoop_run_bnd ev arch rt fuel funcs env l lo hT hc hnd hex
+  exact ⟨st', ets', css', h₁, h₂, h₃, h₄, h₅, h₆⟩
+
+/-- Original statement of `moveStep_run` (without the `HeapIdsBounded` conjunct of `moveStep_run_bnd`). -/
+theorem moveStep_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {st : HeapState} {S A : Nat} {cS : UInt64} {ses ets : List Val} {css : List (List Nat)} {t : Bkts β}
+    {l : AssocList UInt64 (fun _ => β)} {cs : List Nat} {i : Nat}
+    (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hi : i < ses.length)
+    (hsm : ses.length ≤ maxSmallNat arch) (hc : ChainRep ev st l (ses[i]'hi) cs) (hD : l.length < D)
+    (hU : D ≤ UInt64.size) (hT : TgtRep ev arch st t.1 A ets css) (hSA : S ≠ A)
+    (hnd : (cs ++ css.flatten).Nodup) (hex : ∀ q ∈ cs ++ css.flatten, st.getObjRefCount q = 1)
+    (E : VarEnv) (h39 : E 39 = some (.u64 i.toUInt64)) (h40 : E 40 = some (.tuple [.objPtr S, .objPtr A]))
+    (h34 : E 34 = some (.u64 0)) :
+    ∃ st' ets' css', evalCodeRt (withArrays arch rt) fuel E st moveStep (T fuel (D + 1)) =
+        .ok (.tuple [.objPtr S, .objPtr A], st') ∧ st'.readArr S = .ok (ses.set i (.tuple [.u64 0]), cS) ∧
+      TgtRep ev arch st' (l.foldl (Raw₀.reinsertAux hash) t).1 A ets' css' ∧
+      css'.flatten.Perm (cs ++ css.flatten) ∧ st'.nextId = st.nextId ∧
+      (∀ y, st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ x, x ∉ cs → x ≠ A → x ≠ S → st'.findHeapObj x = st.findHeapObj x) := by
+  obtain ⟨st', ets', css', h₁, h₂, h₃, h₄, h₅, h₆, h₇, -⟩ :=
+    moveStep_run_bnd ev arch rt fuel D hrd hS1 hi hsm hc hD hU hT hSA hnd hex E h39 h40 h34
+  exact ⟨st', ets', css', h₁, h₂, h₃, h₄, h₅, h₆, h₇⟩
+
+/-- Original statement of `moveStep_inv` (without the `HeapIdsBounded` conjunct of `moveStep_inv_bnd`). -/
+theorem moveStep_inv {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {s0 : HeapState} {S A : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))} {ses : List Val}
+    {scs : List (List Nat)} {t0 : Bkts β} (hl : ses.length = src.size) (hcl : scs.length = src.size)
+    (hsm : src.size ≤ maxSmallNat arch) (hD : ∀ j (h : j < src.size), src[j].length < D) (hU : D ≤ UInt64.size)
+    (hSA : S ≠ A) (hnd : scs.flatten.Nodup) (hex : ∀ q ∈ scs.flatten, s0.getObjRefCount q = 1)
+    (E : VarEnv) (h34 : E 34 = some (.u64 0)) {i : Nat} (hi : i < src.size) {st : HeapState}
+    (h : MoveInv ev arch s0 S A cS src ses scs t0 i st) :
+    ∃ st', evalCodeRt (withArrays arch rt) fuel ((E.bind 39 (.u64 i.toUInt64)).bind 40
+        (.tuple [.objPtr S, .objPtr A])) st moveStep (T fuel (D + 1)) = .ok (.tuple [.objPtr S, .objPtr A], st') ∧
+      MoveInv ev arch s0 S A cS src ses scs t0 (i + 1) st' := by
+  obtain ⟨st', h₁, h₂, -⟩ := moveStep_inv_bnd ev arch rt fuel D hl hcl hsm hD hU hSA hnd hex E h34 hi h
+  exact ⟨st', h₁, h₂⟩
+
+/-- Original statement of `moveLoop_run` (without the `HeapIdsBounded` conjunct of `moveLoop_run_bnd`). -/
+theorem moveLoop_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {st : HeapState} {S A : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))} {ses : List Val}
+    {scs : List (List Nat)} {t0 : Bkts β} {ets : List Val}
+    (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hl : ses.length = src.size)
+    (hx : ExclRep ev st src ses scs) (hsm : src.size ≤ maxSmallNat arch)
+    (hD : ∀ j (h : j < src.size), src[j].length < D) (hU : D ≤ UInt64.size) (hSA : S ≠ A)
+    (hT : TgtRep ev arch st t0.1 A ets (ets.map fun _ => [])) (E : VarEnv) (h34 : E 34 = some (.u64 0)) :
+    ∃ st' ets' css', evalSeqLoop src.size 0 39 40 (.tuple [.objPtr S, .objPtr A]) E st
+        (fun e s => evalCodeRt (withArrays arch rt) fuel e s moveStep (T fuel (D + 1))) =
+          .ok (.tuple [.objPtr S, .objPtr A], st') ∧
+      st'.readArr S = .ok (List.replicate ses.length (.tuple [.u64 0]), cS) ∧ st'.getObjRefCount S = 1 ∧
+      TgtRep ev arch st' (expandModel src.toList t0).1 A ets' css' ∧ css'.flatten.Perm scs.flatten ∧
+      st'.nextId = st.nextId ∧ (∀ y, st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ x, x ∉ scs.flatten → x ≠ A → x ≠ S → st'.findHeapObj x = st.findHeapObj x) := by
+  obtain ⟨st', ets', css', h₁, h₂, h₃, h₄, h₅, h₆, h₇, h₈, -⟩ :=
+    moveLoop_run_bnd ev arch rt fuel D hrd hS1 hl hx hsm hD hU hSA hT E h34
+  exact ⟨st', ets', css', h₁, h₂, h₃, h₄, h₅, h₆, h₇, h₈⟩
+
+/-- Original statement of `expandThen_run` (without the `HeapIdsBounded` conjunct of `expandThen_run_bnd`). -/
+theorem expandThen_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    {st : HeapState} (hb : HeapIdsBounded st) {S : Nat} {cS : UInt64} {src : Array (AssocList UInt64 (fun _ => β))}
+    (hpos : 0 < src.size) {ses : List Val} {scs : List (List Nat)}
+    (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1) (hl : ses.length = src.size)
+    (hx : ExclRep ev st src ses scs) (hsm : src.size * 2 ≤ maxSmallNat arch) (h61 : src.size * 2 < 2 ^ 61)
+    (hU2 : src.size * 2 < USize.size)
+    (hD : ∀ j (h : j < src.size), src[j].length < D) (hU : D ≤ UInt64.size)
+    (E : VarEnv) (h12 : E 12 = some (.objPtr S)) (k : LNIRCode) :
+    ∃ A E' st' ets css, evalCodeRt (withArrays arch rt) fuel E st (expandThen k) (T fuel (D + 1)) =
+        evalCodeRt (withArrays arch rt) fuel E' st' k (T fuel (D + 1)) ∧
+      E' 30 = some (.objPtr A) ∧ (∀ x : Nat, x < 30 → E' x = E x) ∧ st.nextId < A ∧ A ≤ st'.nextId ∧
+      TgtRep ev arch st' (expandModel src.toList ⟨Array.replicate (src.size * 2) .nil, by simp; omega⟩).1
+        A ets css ∧ css.flatten.Perm scs.flatten ∧ st'.getObjRefCount S = 0 ∧
+      (∀ y, y ≠ S → st.getObjRefCount y ≠ 0 → st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ id o, id ≠ S → id ∉ scs.flatten → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o) := by
+  obtain ⟨A, E', st', ets, css, h₁, h₂, h₃, h₄, h₅, h₆, h₇, h₈, h₉, h₁₀, -⟩ :=
+    expandThen_run_bnd ev arch rt fuel D hb hpos hrd hS1 hl hx hsm h61 hU2 hD hU E h12 k
+  exact ⟨A, E', st', ets, css, h₁, h₂, h₃, h₄, h₅, h₆, h₇, h₈, h₉, h₁₀⟩
+
+/-- Original statement of `insert_refines_grow` (without the `HeapIdsBounded` conjunct of `insert_refines_grow_bnd`). -/
+theorem insert_refines_grow {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
+    {a : Nat} {es : List Val} {css : List (List Nat)} (hm : BucketsRep ev st arch m.1.buckets a D es)
+    (hx : ExclRep ev st m.1.buckets es css) (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64) (b : β)
+    (hwf : (ev b).wfField = true) (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord m.1.size)))
+    (hn : m.contains k = false) (hle : m.1.size + 1 ≤ sizeCap arch)
+    (hc : ¬ (m.1.size + 1) * 4 / 3 ≤ m.1.buckets.size) (hsm : m.1.buckets.size * 2 ≤ maxSmallNat arch)
+    (h61 : m.1.buckets.size * 2 < 2 ^ 61) (hU2 : m.1.buckets.size * 2 < USize.size) (hU : D + 1 ≤ UInt64.size) :
+    ∃ p A st' ets css', evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 2)) =
+        .ok (.objPtr p, st') ∧
+      st'.liveHeapObj p = .ok ⟨p, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr A], []⟩ ∧
+      st'.getObjRefCount p = 1 ∧ TgtRep ev arch st' (m.insert k b).1.buckets A ets css' ∧
+      css'.flatten.Perm ((st.nextId + 1) :: css.flatten) ∧ st'.getObjRefCount a = 0 ∧
+      (∀ y, y ≠ a → st.getObjRefCount y ≠ 0 → st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ id o, id ≠ a → id ∉ css.flatten → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o) := by
+  obtain ⟨p, A, st', ets, css', h₁, h₂, h₃, h₄, h₅, h₆, h₇, h₈, -⟩ :=
+    insert_refines_grow_bnd arch rt fuel D ev m hhb hm hx h1 env k b hwf hbk hk hv hsz hn hle hc hsm h61 hU2 hU
+  exact ⟨p, A, st', ets, css', h₁, h₂, h₃, h₄, h₅, h₆, h₇, h₈⟩
 
 end LeanNative.Proofs.H3.HashMapResize

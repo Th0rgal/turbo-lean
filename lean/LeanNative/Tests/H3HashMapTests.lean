@@ -552,4 +552,29 @@ example : tagSmallWord (2 ^ 63) = tagSmallWord 0 := by decide
 /-- `sizeCap` on LP64 is `2^61` (the `s * 4` overflow guard binds before `LEAN_MAX_SMALL_NAT`). -/
 example : sizeCap .x86_64 = 2 ^ 61 := by decide
 
+/-! Base-API clients (`89f88b56`): the original `inc_dec_bucket` destructuring, `MoveInv` constructor
+and qualified `HashMapErase.scratch_frame` still typecheck (they fail at `735db288`..`f1dc39cd`). -/
+section BaseApi
+open LeanNative.Proofs.H3.HashMapResize LeanNative.Proofs.H3.HashMapReplace
+
+example {st : HeapState} {E : VarEnv} {x : VarId} {v : Val} (hx : E x = some v)
+    (hv : v = .tuple [.u64 0] ∨ ∃ q, v = .objPtr q ∧ st.getObjRefCount q ≠ 0) :
+    ∃ st₀, st.evalIncRef E x 1 = .ok st₀ ∧ ∃ σ', decRefVal st₀ v = .ok σ' ∧ σ'.nextId = st₀.nextId := by
+  obtain ⟨st₀, hinc, -, -, -, hdec₀⟩ := inc_dec_bucket hx hv
+  obtain ⟨σ, hdec, hnσ, -, -⟩ := hdec₀ st₀ (fun _ => rfl)
+  exact ⟨st₀, hinc, σ, hdec, hnσ⟩
+
+example {β : Type} (ev : β → Val) (arch : TargetArch) {st : HeapState} {S A : Nat} {cS : UInt64}
+    {src : Array (Std.DHashMap.Internal.AssocList UInt64 (fun _ => β))} {ses ets : List Val} {scs : List (List Nat)}
+    {t0 : Bkts β} (hrd : st.readArr S = .ok (ses, cS)) (hS1 : st.getObjRefCount S = 1)
+    (hch : ∀ j (h₁ : j < src.size) (h₂ : j < ses.length) (h₃ : j < scs.length), ChainRep ev st src[j] ses[j] scs[j])
+    (hT : TgtRep ev arch st t0.1 A ets (ets.map fun _ => [])) : MoveInv ev arch st S A cS src ses scs t0 0 st :=
+  ⟨⟨ses, hrd, rfl, fun j _ => by simp⟩, hS1, fun j h₁ h₂ h₃ _ => hch j h₁ h₂ h₃,
+    ⟨ets, _, by simpa [expandModel] using hT, by simp⟩, rfl, fun _ => rfl, fun _ _ _ _ => rfl⟩
+
+example {env env' : VarEnv} (h : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x) :
+    env' key = env key := LeanNative.Proofs.H3.HashMapErase.scratch_frame h key
+
+end BaseApi
+
 end LeanNative.Tests.H3HashMapTests
