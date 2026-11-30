@@ -15,8 +15,9 @@ LNIR execution (`evalCodeRt ∘ lowerClosureCode`) across:
 * exclusive (`rc = 1`) vs shared (`rc > 1`) closure release and nested closure RC preservation;
 * under-application (`1+1+1`, `2+1`, `1+2`, PAP-of-PAP), exact-application, and 2- and 3-stage
   over-application (`mkAdder`, `mkCurried3`);
-* direct `lean_apply_16` (`sum16`), staged `16+2` `sum18`, and fail-closed `Unsupported`
-  rejection of `n > 16` (`lean_apply_m`) with C ABI operand-count conformance;
+* direct `lean_apply_16` (`sum16`), staged `16+2` `sum18`, direct `n > 16` `lean_apply_m`
+  (`sum18`), range-guarded `lean_apply_n`/`lean_apply_m` rejection, and fail-closed
+  `n > leanClosureMaxArity` lowering rejection;
 * heap-capturing & heap-consuming closures (`demoSrcFnTable`/`demoRtFnTable`, `mkCaptureApp`,
   `applyCaptured`, `nestedCaptureReuseCode`, `witnessCaptureAndApplyCode`);
 * known-closure direct call (`directCall`), `ite` closure branching, and `let x := pap f [x]`
@@ -292,7 +293,8 @@ def iteClosureCode (flag : Bool) : ClosureCode :=
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 16 (iteClosureCode true) 14
 #guard diffClosureU64 coreSrcFnTable coreRtFnTable 16 (iteClosureCode false) 6
 
--- Arity 16 (`lean_apply_16`), staged `16+2` application for arity 18, and fail-closed `n > 16`
+-- Arity 16 (`lean_apply_16`), staged `16+2` and direct `lean_apply_m` application for arity 18,
+-- and fail-closed `n > leanClosureMaxArity` lowering rejection
 def mkSumArgsCode (funId arity n : Nat) : ClosureCode :=
   let rec bindLits : Nat → ClosureCode → ClosureCode
     | 0, k => k
