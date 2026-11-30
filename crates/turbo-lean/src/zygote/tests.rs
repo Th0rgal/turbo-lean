@@ -5432,6 +5432,38 @@ use super::*;
     }
 
     #[test]
+    fn test_exhausted_shard_fallback_budget_names_the_shard_file() {
+        let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("budget_shard_name")
+        else {
+            return;
+        };
+        let live_file = tmp_dir.join("SlowShard.lean");
+        let src = "theorem target : True := trivial\n";
+        fs::write(&live_file, src).unwrap();
+        let audit_targets: std::collections::HashSet<String> =
+            ["_root_.target".to_string()].into_iter().collect();
+        let err = run_audited_lean_shard_at(
+            &store.root,
+            &store.fast_staging_dir(),
+            &lean_bin,
+            &env_vars,
+            Some(&tmp_dir),
+            Some(&live_file),
+            src,
+            &audit_targets,
+            false,
+            &[],
+            Some(0),
+        )
+        .expect_err("an exhausted budget must not run `lean`");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("timed out before fallback"), "{msg}");
+        assert!(msg.contains("SlowShard.lean"), "{msg}");
+        assert!(msg.contains("budget 0 ms"), "{msg}");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
     fn test_daemon_eval_with_lake_input_dir_needs_tracks_edits_without_identity_mismatch() {
         let _guard = crate::pack::tests::env_test_lock()
             .lock()

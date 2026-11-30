@@ -2078,7 +2078,17 @@ pub(crate) fn run_audited_lean_shard_at_with_full_report(
     run_digest_test_hook("audited_shard_before_lean");
     let out_res = run_lean_command(&mut cmd, timeout_ms);
     reap_processes_with_nonce(&nonce_env_val);
-    let out = out_res.context("Failed to execute `lean` on shard fallback")?;
+    let out = out_res.with_context(|| {
+        format!(
+            "Failed to execute `lean` on shard fallback for {} (budget {}, {} ms into this shard)",
+            source_path.map_or_else(
+                || "an inline source".to_string(),
+                |p| format!("`{}`", p.display())
+            ),
+            timeout_ms.map_or_else(|| "default".to_string(), |ms| format!("{ms} ms")),
+            started.elapsed().as_millis()
+        )
+    })?;
     run_digest_test_hook("audited_shard_after_lean");
     if let (Some(orig), Some(pre_sig)) = (source_path, live_source_pre_sig.as_ref()) {
         let (post_compile_sig, _) = read_verified_live_source(orig)?;
