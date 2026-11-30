@@ -8967,14 +8967,23 @@ mod tests {
 
                 // Force `install_verified_blob_to_path` (stage-copy fallback from unstamped `ext_src`)
                 // to seal `tmp_dst` and fail rename onto a directory, verifying `tmp_dst` is also unsealed.
+                // The registry is process-global and tests run in parallel, so its total length moves
+                // whenever another test seals or unseals an inode. Compare only the keys sealed for
+                // `orig_hash`, a payload no other test uses.
                 let blocking_install_dir =
                     dir.join("wt_pkg/.lake/packages/dep/.lake/build/lib/lean/Dep/DirDest.olean");
                 fs::create_dir_all(&blocking_install_dir)?;
-                let reg_len_before = exclusively_created_cas_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entries
-                    .len();
+                let sealed_keys_for_orig_hash = || -> std::collections::HashSet<(u64, u64)> {
+                    exclusively_created_cas_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.expected_hash == orig_hash)
+                        .map(|(k, _)| *k)
+                        .collect()
+                };
+                let sealed_before = sealed_keys_for_orig_hash();
                 {
                     let mut f = retained_fd.lock().unwrap();
                     f.seek(std::io::SeekFrom::Start(0))?;
@@ -8990,14 +8999,13 @@ mod tests {
                     .is_err(),
                     "install onto directory must fail"
                 );
-                let reg_len_after = exclusively_created_cas_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entries
-                    .len();
-                assert_eq!(
-                    reg_len_after, reg_len_before,
-                    "failed install_blob_to_path_checked must unseal its temporary staged inode"
+                let leaked: Vec<(u64, u64)> = sealed_keys_for_orig_hash()
+                    .difference(&sealed_before)
+                    .copied()
+                    .collect();
+                assert!(
+                    leaked.is_empty(),
+                    "failed install_blob_to_path_checked must unseal its temporary staged inode (leaked {leaked:?})"
                 );
 
                 // Attempt to recycle `old_meta.ino()` in the same filesystem (`fail_stage_dir`), or
