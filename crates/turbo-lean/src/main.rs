@@ -1118,6 +1118,8 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY_FROM_CONFIG",
             "TURBO_LEAN_ALLOWED_FFI",
             "TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG",
+            splitter::TRUSTED_HOST_EFFECTS_ENV,
+            "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
         ] {
             std::env::remove_var(key);
         }
@@ -1148,6 +1150,12 @@ fn run(cli: Cli) -> Result<()> {
     if ffi_from_config && dir.is_none() {
         std::env::remove_var("TURBO_LEAN_ALLOWED_FFI");
         std::env::remove_var("TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG");
+    }
+    let host_effects_from_config =
+        std::env::var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG").as_deref() == Ok("1");
+    if host_effects_from_config && dir.is_none() {
+        std::env::remove_var(splitter::TRUSTED_HOST_EFFECTS_ENV);
+        std::env::remove_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG");
     }
     if impl_by_from_config && dir.is_none() {
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
@@ -1219,6 +1227,19 @@ fn run(cli: Cli) -> Result<()> {
             let allow = accelerators::toml_string_array(&config, "ffi", "allow");
             std::env::set_var("TURBO_LEAN_ALLOWED_FFI", allow.unwrap_or_default().join(","));
             std::env::set_var("TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG", "1");
+        }
+        if rev.is_some()
+            || std::env::var_os(splitter::TRUSTED_HOST_EFFECTS_ENV).is_none()
+            || host_effects_from_config
+        {
+            // `[host_effects] trust = ["Mathlib.Tactic.Says", ...]`: clean git-pinned dependency
+            // modules whose host reads the project declares harmless to their `.olean`.
+            let trust = accelerators::toml_string_array(&config, "host_effects", "trust");
+            std::env::set_var(
+                splitter::TRUSTED_HOST_EFFECTS_ENV,
+                trust.unwrap_or_default().join(","),
+            );
+            std::env::set_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG", "1");
         }
         if rev.is_some() || std::env::var_os(splitter::ALLOWED_AXIOMS_ENV).is_none() || from_cfg_env
         {

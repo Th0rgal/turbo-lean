@@ -313,6 +313,18 @@ pub(crate) fn normalized_policy_env_vec(key: &str) -> Vec<String> {
     out
 }
 
+/// `[host_effects] trust` in `turbo-lean.toml`, exported by the CLI like the other allowlists:
+/// module-name `*`-globs of clean git-pinned dependency modules whose host reads the project
+/// declares harmless to their `.olean` (see `source_ineligible_for_stamp_reuse`).
+pub(crate) const TRUSTED_HOST_EFFECTS_ENV: &str = "TURBO_LEAN_TRUSTED_HOST_EFFECTS";
+
+/// Whether `[host_effects] trust` covers dependency module `module`.
+pub(crate) fn host_effects_trusted(module: &str) -> bool {
+    normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV)
+        .iter()
+        .any(|p| glob_match(p, module))
+}
+
 pub(crate) fn current_kernel_policy_digest() -> String {
     let mut axioms = extra_allowed_axiom_patterns();
     axioms.retain(|a| !STANDARD_AXIOMS.contains(&a.as_str()));
@@ -322,12 +334,14 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     let unsafe_decls = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_UNSAFE");
     let impl_by = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
+    let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let excludes = active_exclude_patterns();
     if axioms.is_empty()
         && csimp.is_empty()
         && unsafe_decls.is_empty()
         && impl_by.is_empty()
         && ffi.is_empty()
+        && host_effects.is_empty()
         && excludes.is_empty()
     {
         return String::new();
@@ -352,6 +366,14 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     if !excludes.is_empty() {
         h.update(b"exclude:");
         for item in &excludes {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+        h.update(b"\n");
+    }
+    if !host_effects.is_empty() {
+        h.update(b"host_effects:");
+        for item in &host_effects {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
@@ -16326,6 +16348,123 @@ public def api := by
             extract_include_relative_paths("def dyn (p : System.FilePath) := include_str p\n"),
             None
         );
+    }
+
+    #[test]
+    fn test_kernel_policy_digest_host_effects_backward_compatible() {
+        let _env_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        const POLICY_KEYS: [&str; 8] = [
+            ALLOWED_AXIOMS_ENV,
+            "TURBO_LEAN_ALLOWED_CSIMP",
+            "TURBO_LEAN_ALLOWED_UNSAFE",
+            "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY",
+            "TURBO_LEAN_ALLOWED_FFI",
+            EXCLUDE_ENV,
+            CLI_EXCLUDE_ENV,
+            TRUSTED_HOST_EFFECTS_ENV,
+        ];
+        struct RestoreEnv(Vec<(&'static str, Option<String>)>);
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                for (k, v) in &self.0 {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+        let _restore = RestoreEnv(
+            POLICY_KEYS
+                .iter()
+                .map(|&k| (k, std::env::var(k).ok()))
+                .collect(),
+        );
+        for k in POLICY_KEYS {
+            std::env::remove_var(k);
+        }
+
+        // Helper computing the exact pre-`host_effects` baseline digest format.
+        let baseline_digest = |axioms: &[&str], excludes: &[&str]| -> String {
+            let mut h = blake3::Hasher::new();
+            h.update(b"turbo-lean-kernel-policy-v1\n");
+            for (tag, list) in [
+                ("axioms", axioms),
+                ("csimp", &[][..]),
+                ("unsafe", &[][..]),
+                ("implemented_by", &[][..]),
+                ("ffi", &[][..]),
+            ] {
+                h.update(tag.as_bytes());
+                h.update(b":");
+                for item in list {
+                    h.update(&(item.len() as u64).to_le_bytes());
+                    h.update(item.as_bytes());
+                }
+                h.update(b"\n");
+            }
+            if !excludes.is_empty() {
+                h.update(b"exclude:");
+                for item in excludes {
+                    h.update(&(item.len() as u64).to_le_bytes());
+                    h.update(item.as_bytes());
+                }
+                h.update(b"\n");
+            }
+            h.finalize().to_hex().to_string()
+        };
+
+        assert_eq!(current_kernel_policy_digest(), "");
+
+        // Non-empty other policy (`axioms`) with empty `host_effects` (unset, empty, or blank)
+        // must produce the exact pre-PR baseline digest.
+        std::env::set_var(ALLOWED_AXIOMS_ENV, "My.CustomAx");
+        let expected_axioms_only = baseline_digest(&["My.CustomAx"], &[]);
+        assert_eq!(current_kernel_policy_digest(), expected_axioms_only);
+
+        std::env::set_var(TRUSTED_HOST_EFFECTS_ENV, "");
+        assert_eq!(current_kernel_policy_digest(), expected_axioms_only);
+
+        std::env::set_var(TRUSTED_HOST_EFFECTS_ENV, " , ");
+        assert_eq!(current_kernel_policy_digest(), expected_axioms_only);
+
+        // Same compatibility guarantee when `exclude` is also non-empty.
+        std::env::set_var(EXCLUDE_ENV, "Gen/**");
+        let expected_with_exclude = baseline_digest(&["My.CustomAx"], &["Gen/**"]);
+        assert_eq!(current_kernel_policy_digest(), expected_with_exclude);
+
+        // Non-empty `host_effects` must change the digest when another policy is active.
+        std::env::set_var(TRUSTED_HOST_EFFECTS_ENV, "Mathlib.Tactic.Says");
+        let with_host_effects = current_kernel_policy_digest();
+        assert_ne!(with_host_effects, expected_with_exclude);
+        assert!(!with_host_effects.is_empty());
+
+        // Canonicalization: order and duplicates in `host_effects` normalize identically.
+        std::env::set_var(
+            TRUSTED_HOST_EFFECTS_ENV,
+            "LeanSearchClient.*, Mathlib.Tactic.Says",
+        );
+        let canonical = current_kernel_policy_digest();
+        std::env::set_var(
+            TRUSTED_HOST_EFFECTS_ENV,
+            "Mathlib.Tactic.Says, LeanSearchClient.*, Mathlib.Tactic.Says",
+        );
+        assert_eq!(current_kernel_policy_digest(), canonical);
+
+        // Clearing `host_effects` restores the exact baseline digest.
+        std::env::remove_var(TRUSTED_HOST_EFFECTS_ENV);
+        assert_eq!(current_kernel_policy_digest(), expected_with_exclude);
+
+        // Non-empty `host_effects` alone (all other policies empty) still produces a non-empty digest.
+        std::env::remove_var(ALLOWED_AXIOMS_ENV);
+        std::env::remove_var(EXCLUDE_ENV);
+        assert_eq!(current_kernel_policy_digest(), "");
+        std::env::set_var(TRUSTED_HOST_EFFECTS_ENV, "Mathlib.Tactic.Says");
+        let host_effects_only = current_kernel_policy_digest();
+        assert!(!host_effects_only.is_empty());
+        assert_ne!(host_effects_only, with_host_effects);
     }
 }
 

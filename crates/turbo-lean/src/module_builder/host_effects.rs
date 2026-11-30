@@ -173,7 +173,15 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     let Ok(pkg_root) = fs::canonicalize(pkg_root) else {
         return true;
     };
-    let reads_host = if pkg_root_is_clean_git_pinned_dep(cfg, &pkg_root) {
+    let clean_pinned = pkg_root_is_clean_git_pinned_dep(cfg, &pkg_root);
+    // `[host_effects] trust`: the project vouches that this module of a clean git-pinned
+    // dependency builds an `.olean` independent of host state (e.g. its host reads run only in
+    // elaborators that emit messages). The pin fixes its source; the trust list is part of the
+    // kernel policy digest, so verdicts reached under it are never reused without it.
+    if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
+        return false;
+    }
+    let reads_host = if clean_pinned {
         crate::splitter::pinned_dep_source_may_read_host_state(src_raw)
     } else {
         crate::splitter::source_may_read_host_state(src_raw)
