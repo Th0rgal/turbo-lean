@@ -16,9 +16,10 @@ unchanged, the two new cells have count `1`.
 
 `mutantInsertNoBump_killed`: dropping the size increment is observably wrong on every such input.
 
-The key-present `replace` branch is proved in `HashMapReplace.lean`. Not refined here: the resize
-branch (`resizeCode`, lowered in slice 6b; `#guard`s vs `Std` only) and sizes at/over `sizeCap`
-(fail closed, `unreachable`).
+The key-present `replace` branch is proved in `HashMapReplace.lean`; the resize branch
+(`resizeCode`) in `HashMapResize.lean` (`insert_refines_grow`, from the shared prefix
+`insertWith_pre` and `commitThen_run` here). Not refined: sizes at/over `sizeCap` (fail closed,
+`unreachable`).
 
 **Shared bucket array (rc > 1), absent key, no resize: NOT fail-closed and NOT covered here.**
 `commitCode` has no exclusivity test; it calls the A1 `lean_array_fset`, whose `ensureExclusive`
@@ -215,46 +216,45 @@ theorem box_eval {env : VarEnv} {w : UInt64} (hw : env 13 = some (.u64 w)) :
   rw [tagSmallWord, hw']; rfl
 
 /-- The heap effect of `lean_inc(bkt)` followed by the `fset`'s `lean_dec` of the same slot:
-net zero on every pre-existing count. Stated for both bucket shapes. -/
-theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
+net zero on every pre-existing count; `k` continues with `11` the cell, `12` the array, `16` the
+boxed size. Stated for both bucket shapes and any continuation (commit and resize branches). -/
+theorem commitThen_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
     (funcs : FuncTable) {E : VarEnv} {st : HeapState} (hb : HeapIdsBounded st)
     {l : AssocList UInt64 (fun _ => β)} {v vb : Val} {k w : UInt64} {a n : Nat} {es : List Val}
     {c : UInt64} (hv : E bkt = some v) (hl : ListRep ev st l v) (hk : E key = some (.u64 k))
     (hvb : E val = some vb) (hwf : vb.wfField = true) (ha : E bkts = some (.objPtr a))
     (hrd : st.readArr a = .ok (es, c)) (h1 : st.getObjRefCount a = 1)
     (hi : E idxB = some (.u64 (tagSmallWord n))) (hn : n < es.length) (hns : n ≤ maxSmallNat arch)
-    (hes : es[n] = v) (hw : E 13 = some (.u64 w)) :
-    ∃ st', evalCodeRt (withArrays arch rt) fuel E st commitCode funcs =
-        .ok (.objPtr (st.nextId + 2), st') ∧
-      st'.liveHeapObj (st.nextId + 1) = .ok ⟨st.nextId + 1, 1, [.u64 k, vb, v], []⟩ ∧
-      st'.liveHeapObj (st.nextId + 2) =
-        .ok ⟨st.nextId + 2, 0, [.u64 (tagSmallWord w.toNat), .objPtr a], []⟩ ∧
-      st'.readArr a = .ok (es.set n (.objPtr (st.nextId + 1)), c) ∧
-      st'.getObjRefCount (st.nextId + 1) = 1 ∧ st'.getObjRefCount (st.nextId + 2) = 1 ∧
-      st'.nextId = st.nextId + 2 ∧
-      (∀ x, x ≤ st.nextId → st'.getObjRefCount x = st.getObjRefCount x) ∧
-      (∀ id o, id ≤ st.nextId → id ≠ a → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o) := by
+    (hes : es[n] = v) (hw : E 13 = some (.u64 w)) (kc : LNIRCode) :
+    ∃ st₃, evalCodeRt (withArrays arch rt) fuel E st (commitThen kc) funcs =
+        evalCodeRt (withArrays arch rt) fuel (((E.bind 11 (.objPtr (st.nextId + 1))).bind 12 (.objPtr a)).bind
+          16 (.u64 (tagSmallWord w.toNat))) st₃ kc funcs ∧ HeapIdsBounded st₃ ∧
+      st₃.liveHeapObj (st.nextId + 1) = .ok ⟨st.nextId + 1, 1, [.u64 k, vb, v], []⟩ ∧
+      st₃.readArr a = .ok (es.set n (.objPtr (st.nextId + 1)), c) ∧
+      st₃.getObjRefCount (st.nextId + 1) = 1 ∧ st₃.nextId = st.nextId + 1 ∧
+      (∀ x, x ≤ st.nextId → st₃.getObjRefCount x = st.getObjRefCount x) ∧
+      (∀ id o, id ≤ st.nextId → id ≠ a → st.liveHeapObj id = .ok o → st₃.liveHeapObj id = .ok o) := by
   have hc := (arr?_tag (readArr_inv hrd).2.choose_spec.2).2.2.2
   have haN : a ≤ st.nextId := rc_ne_zero_le_nextId hb (by omega)
   have hgetD : es.getD n .unit = v := by simp [List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hn, hes]
   -- the incRef step, uniformly: `st₀` with the same objects and `nextId`, `rc p` bumped if any
-  obtain ⟨st₀, hinc, hn₀, hrc₀, hfind₀, hdec₀⟩ : ∃ st₀, st.evalIncRef E bkt 1 = .ok st₀ ∧
-      st₀.nextId = st.nextId ∧
+  obtain ⟨st₀, hinc, hn₀, hb₀, hrc₀, hfind₀, hdec₀⟩ : ∃ st₀, st.evalIncRef E bkt 1 = .ok st₀ ∧
+      st₀.nextId = st.nextId ∧ HeapIdsBounded st₀ ∧
       (∀ x, (∀ p, v = .objPtr p → x ≠ p) → st₀.getObjRefCount x = st.getObjRefCount x) ∧
       (∀ id, st₀.findHeapObj id = st.findHeapObj id) ∧
-      (∀ st₁ : HeapState, st₁.nextId = st₀.nextId + 1 →
+      (∀ st₁ : HeapState, st₁.nextId = st₀.nextId + 1 → HeapIdsBounded st₁ →
         (∀ x, x ≤ st.nextId → st₁.getObjRefCount x = st₀.getObjRefCount x) →
         (∀ id, id ≤ st.nextId → st₁.findHeapObj id = st₀.findHeapObj id) →
-        ∃ st₂, decRefVal st₁ v = .ok st₂ ∧ st₂.nextId = st₁.nextId ∧
+        ∃ st₂, decRefVal st₁ v = .ok st₂ ∧ st₂.nextId = st₁.nextId ∧ HeapIdsBounded st₂ ∧
           (∀ x, x ≤ st.nextId → st₂.getObjRefCount x = st.getObjRefCount x) ∧
           (∀ x, st.nextId < x → st₂.getObjRefCount x = st₁.getObjRefCount x) ∧
           (∀ id, st₂.findHeapObj id = st₁.findHeapObj id)) := by
     cases l with
     | nil =>
       simp only [ListRep] at hl; subst hl
-      refine ⟨st, by simp [HeapState.evalIncRef, hv], rfl, fun _ _ => rfl, fun _ => rfl, ?_⟩
-      intro st₁ _ hrc₁ _
-      refine ⟨st₁, by simp [decRefVal, Val.owns], rfl, fun x hx => ?_, fun _ _ => rfl, fun _ => rfl⟩
+      refine ⟨st, by simp [HeapState.evalIncRef, hv], rfl, hb, fun _ _ => rfl, fun _ => rfl, ?_⟩
+      intro st₁ _ hb₁ hrc₁ _
+      refine ⟨st₁, by simp [decRefVal, Val.owns], rfl, hb₁, fun x hx => ?_, fun _ _ => rfl, fun _ => rfl⟩
       rw [hrc₁ x hx]
     | cons k' b' t =>
       obtain ⟨p, o, tv, rfl, ho, _, _, _⟩ := hl
@@ -262,12 +262,14 @@ theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Runti
       have hpN : p ≤ st.nextId := rc_ne_zero_le_nextId hb hp
       obtain ⟨st₀, hi0, hn0, hself, hother, hf0, -⟩ := incRef_live hp
       refine ⟨st₀, by simp [HeapState.evalIncRef, hv, hi0], hn0,
+        incRefVals_heapIdsBounded hb (es := [.objPtr p]) (by simp [incRefVals, incRefVal, hi0]),
         fun x hx => hother x (hx p rfl), hf0, ?_⟩
-      intro st₁ hn₁ hrc₁ _
+      intro st₁ hn₁ hb₁ hrc₁ _
       have hgt : 1 < st₁.getObjRefCount p := by rw [hrc₁ p hpN, hself]; omega
       have hsub : st₁.getObjRefCount p - 1 ≠ 0 := by omega
       refine ⟨st₁.setObjRc p (st₁.getObjRefCount p - 1), by simp [decRefVal, decRefObj_shared hgt],
-        by simp [HeapState.setObjRc, hsub], fun x hx => ?_, fun x hx => ?_, fun id => ?_⟩
+        by simp [HeapState.setObjRc, hsub], setObjRc_nonzero_heapIdsBounded hb₁ (by omega) hsub,
+        fun x hx => ?_, fun x hx => ?_, fun id => ?_⟩
       · by_cases hxp : x = p
         · subst hxp; rw [LeanNative.Proofs.H3.StringSoundness.rc_setObjRc_self _ _ _ hsub,
             hrc₁ x hx, hself]; omega
@@ -290,7 +292,8 @@ theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Runti
     fun x hx => alloc_rc_ne _ _ _ _ (hne₁ x hx)
   have hf₁ : ∀ id, id ≤ st.nextId → st₁.findHeapObj id = st₀.findHeapObj id :=
     fun x hx => alloc_find_ne _ _ _ _ (hne₁ x hx)
-  obtain ⟨st₂, hdec, hn₂, hrc₂, hrc₂', hf₂⟩ := hdec₀ st₁ hn₁ hrc₁ hf₁
+  obtain ⟨st₂, hdec, hn₂, hb₂, hrc₂, hrc₂', hf₂⟩ :=
+    hdec₀ st₁ hn₁ (LeanNative.Proofs.H3.Nat.allocHeapCtor_preserves_bounded hb₀ ..) hrc₁ hf₁
   let E₁ := E.bind 11 (.objPtr (st.nextId + 1))
   have hr₁ : st₁.readArr a = .ok (es, c) := by
     rw [readArr_congr (hrc₁ a haN) (hf₁ a haN), readArr_congr hra₀ (hfind₀ a)]; exact hrd
@@ -304,53 +307,179 @@ theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : Runti
           have hi4 : E 4 = some (.u64 (tagSmallWord n)) := hi
           simp [evalVarList, E₁, ha0, hi4, bkts, idxB])]
     exact fset_excl_explicit hr₁ h1₁ (idxOf_box arch hns) hn (by rw [hgetD]; exact hdec)
-  let st₃ := st₂.writeArr a (es.set n (.objPtr (st.nextId + 1))) c
-  have hn₃ : st₃.nextId = st.nextId + 1 := by
-    show st₂.nextId = _; rw [hn₂, hn₁, hn₀]
-  let E₂ := E₁.bind 12 (.objPtr a)
-  have hbox : evalScalarExpr E₂ (.binOp .bitOr (.binOp .shl (.var 13) (.constU64 1)) (.constU64 1)) =
-      .ok (.u64 (tagSmallWord w.toNat)) := box_eval (by simp [E₂, E₁, hw])
-  let E₃ := E₂.bind 16 (.u64 (tagSmallWord w.toNat))
-  have hvals₂ : evalVarList E₃ [16, 12] = .ok [.u64 (tagSmallWord w.toNat), .objPtr a] := by
-    simp [evalVarList, E₃, E₂]
-  let st₄ := (st₃.allocHeapCtor 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []).2
-  have hid₄ : (st₃.allocHeapCtor 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []).1 = st.nextId + 2 := by
-    rw [alloc_fst, hn₃]
-  refine ⟨st₄, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-  · rw [commitCode, commitThen, rawMk, evalCodeRt_incRef hinc,
+  have hbox : evalScalarExpr (E₁.bind 12 (.objPtr a))
+      (.binOp .bitOr (.binOp .shl (.var 13) (.constU64 1)) (.constU64 1)) =
+      .ok (.u64 (tagSmallWord w.toNat)) := box_eval (by simp [E₁, hw])
+  refine ⟨st₂.writeArr a (es.set n (.objPtr (st.nextId + 1))) c, ?_, writeArr_heapIdsBounded hb₂ a _ c,
+    ?_, writeArr_read hr₂ (by simpa using hc), ?_, by show st₂.nextId = _; rw [hn₂, hn₁, hn₀], ?_, ?_⟩
+  · rw [commitThen, evalCodeRt_incRef hinc,
       evalCodeRt_letBind_ok (evalExprRt_allocCtor hvals₁ (by simp) hwf₁), hid₁,
-      evalCodeRt_letBind_ok hfs, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hbox),
-      evalCodeRt_letBind_ok (evalExprRt_allocCtor hvals₂ (by simp) (by simp [Val.wfField])), hid₄]
-    simp [evalCodeRt]; rfl
-  · -- the cons cell survives the fset (`≠ a`, rc untouched by the dec) and the Raw alloc
-    have hne : st.nextId + 1 ≠ a := by omega
+      evalCodeRt_letBind_ok hfs, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hbox)]
+  · -- the cons cell survives the fset (`≠ a`, rc untouched by the dec)
     have hl₁ : st₁.liveHeapObj (st.nextId + 1) = .ok ⟨st.nextId + 1, 1, [.u64 k, vb, v], []⟩ := by
       have := alloc_live_self st₀ 1 [.u64 k, vb, v] []; rw [hn₀] at this; exact this
-    have hl₂ : st₂.liveHeapObj (st.nextId + 1) = .ok ⟨st.nextId + 1, 1, [.u64 k, vb, v], []⟩ := by
-      rw [live_congr (hrc₂' _ (by omega)) (hf₂ _)]; exact hl₁
-    show st₄.liveHeapObj _ = _
-    rw [alloc_live_ne _ _ _ _ (by rw [hn₃]; omega), writeArr_liveHeapObj_ne _ _ _ hne]; exact hl₂
-  · have := alloc_live_self st₃ 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []
-    rw [hn₃] at this; exact this
-  · show st₄.readArr a = _
-    rw [alloc_readArr_ne _ _ _ _ (by rw [hn₃]; omega)]
-    exact writeArr_read hr₂ (by simpa using hc)
-  · show st₄.getObjRefCount _ = 1
-    rw [alloc_rc_ne _ _ _ _ (by rw [hn₃]; omega), writeArr_rc, hrc₂' _ (by omega)]
-    have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₀ 1 [.u64 k, vb, v] []; rw [alloc_fst, hn₀] at this; exact this
-  · have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₃ 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []
-    rw [alloc_fst, hn₃] at this; exact this
-  · show st₃.nextId + 1 = _; rw [hn₃]
-  · intro x hx
-    show st₄.getObjRefCount x = _
-    rw [alloc_rc_ne _ _ _ _ (by rw [hn₃]; omega), writeArr_rc, hrc₂ x hx]
+    rw [writeArr_liveHeapObj_ne _ _ _ (by omega), live_congr (hrc₂' _ (by omega)) (hf₂ _)]; exact hl₁
+  · rw [writeArr_rc, hrc₂' _ (by omega)]
+    have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₀ 1 [.u64 k, vb, v] []
+    rw [alloc_fst, hn₀] at this; exact this
+  · intro x hx; rw [writeArr_rc, hrc₂ x hx]
   · intro id o hid hida ho
-    show st₄.liveHeapObj id = _
-    rw [alloc_live_ne _ _ _ _ (by rw [hn₃]; omega), writeArr_liveHeapObj_ne _ _ _ hida,
+    rw [writeArr_liveHeapObj_ne _ _ _ hida,
       live_congr (st := st) (by rw [hrc₂ id hid]) (by rw [hf₂, hf₁ id hid, hfind₀])]
     exact ho
 
+/-- The commit branch (`commitCode = commitThen (rawMk 12)`): the map cell is allocated last. -/
+theorem commit_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat)
+    (funcs : FuncTable) {E : VarEnv} {st : HeapState} (hb : HeapIdsBounded st)
+    {l : AssocList UInt64 (fun _ => β)} {v vb : Val} {k w : UInt64} {a n : Nat} {es : List Val}
+    {c : UInt64} (hv : E bkt = some v) (hl : ListRep ev st l v) (hk : E key = some (.u64 k))
+    (hvb : E val = some vb) (hwf : vb.wfField = true) (ha : E bkts = some (.objPtr a))
+    (hrd : st.readArr a = .ok (es, c)) (h1 : st.getObjRefCount a = 1)
+    (hi : E idxB = some (.u64 (tagSmallWord n))) (hn : n < es.length) (hns : n ≤ maxSmallNat arch)
+    (hes : es[n] = v) (hw : E 13 = some (.u64 w)) :
+    ∃ st', evalCodeRt (withArrays arch rt) fuel E st commitCode funcs =
+        .ok (.objPtr (st.nextId + 2), st') ∧
+      st'.liveHeapObj (st.nextId + 1) = .ok ⟨st.nextId + 1, 1, [.u64 k, vb, v], []⟩ ∧
+      st'.liveHeapObj (st.nextId + 2) =
+        .ok ⟨st.nextId + 2, 0, [.u64 (tagSmallWord w.toNat), .objPtr a], []⟩ ∧
+      st'.readArr a = .ok (es.set n (.objPtr (st.nextId + 1)), c) ∧
+      st'.getObjRefCount (st.nextId + 1) = 1 ∧ st'.getObjRefCount (st.nextId + 2) = 1 ∧
+      st'.nextId = st.nextId + 2 ∧
+      (∀ x, x ≤ st.nextId → st'.getObjRefCount x = st.getObjRefCount x) ∧
+      (∀ id o, id ≤ st.nextId → id ≠ a → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o) := by
+  obtain ⟨st₃, hrun, -, hcell, hrd₃, hrc₃, hn₃, hrcx, hlive⟩ :=
+    commitThen_run ev arch rt fuel funcs hb hv hl hk hvb hwf ha hrd h1 hi hn hns hes hw (rawMk 12)
+  have hvals₂ : evalVarList (((E.bind 11 (.objPtr (st.nextId + 1))).bind 12 (.objPtr a)).bind
+      16 (.u64 (tagSmallWord w.toNat))) [16, 12] = .ok [.u64 (tagSmallWord w.toNat), .objPtr a] := by
+    simp [evalVarList]
+  have hne : ∀ x, x ≤ st.nextId + 1 → x ≠ st₃.nextId + 1 := fun x hx => by omega
+  refine ⟨(st₃.allocHeapCtor 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []).2, ?_, ?_, ?_, ?_, ?_, ?_, ?_,
+    fun x hx => ?_, fun id o hid hida ho => ?_⟩
+  · rw [commitCode, hrun, rawMk,
+      evalCodeRt_letBind_ok (evalExprRt_allocCtor hvals₂ (by simp) (by simp [Val.wfField])), alloc_fst, hn₃]
+    simp [evalCodeRt]
+  · rw [alloc_live_ne _ _ _ _ (hne _ (Nat.le_refl _))]; exact hcell
+  · have := alloc_live_self st₃ 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []; rw [hn₃] at this; exact this
+  · rw [alloc_readArr_ne _ _ _ _ (hne a (by have := rc_ne_zero_le_nextId hb (id := a) (by omega); omega))]
+    exact hrd₃
+  · rw [alloc_rc_ne _ _ _ _ (hne _ (Nat.le_refl _))]; exact hrc₃
+  · have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st₃ 0 [.u64 (tagSmallWord w.toNat), .objPtr a] []
+    rw [alloc_fst, hn₃] at this; exact this
+  · rw [alloc_nextId, hn₃]
+  · rw [alloc_rc_ne _ _ _ _ (hne x (by omega)), hrcx x hx]
+  · rw [alloc_live_ne _ _ _ _ (hne id (by omega))]; exact hlive id o hid hida ho
+
 /-! ### Full insert path (key absent, no resize), generic in the size increment -/
+
+/-- The shared prefix of `insertWith` on an absent key below `cap`: bucket selection, `contains`,
+the size and load-factor scalars; the run continues with the commit or the resize branch. -/
+theorem insertWith_pre {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (bs : Array (AssocList UInt64 (fun _ => β))) (hpos : 0 < bs.size)
+    {st : HeapState} {a : Nat} {es : List Val} (hm : BucketsRep ev st arch bs a D es)
+    (env : VarEnv) (k : UInt64) (b : β) (size : Nat)
+    (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord size)))
+    (hsmall : size ≤ maxSmallNat arch) (cap bump : UInt64) (hbump : bump.toNat ≤ 1)
+    (hcap : cap.toNat ≤ 2 ^ 61) (i : Nat) (hi_def : (mkIdx bs.size hpos k).1.toNat = i) (hi : i < bs.size)
+    (hn : (bs[i]'hi).contains k = false) (hle : size + bump.toNat ≤ cap.toNat) :
+    ∃ (E : VarEnv) (w : UInt64), w.toNat = size + bump.toNat ∧ E 13 = some (.u64 w) ∧
+      E bkt = some (es[i]'(by rw [hm.len]; exact hi)) ∧ E idxB = some (.u64 (tagSmallWord i)) ∧
+      E key = some (.u64 k) ∧ E val = some (ev b) ∧ E bkts = some (.objPtr a) ∧
+      evalCodeRt (withArrays arch rt) fuel env st (insertWith cap bump) (T fuel (D + 1)) =
+        evalCodeRt (withArrays arch rt) fuel E st
+          (if (size + bump.toNat) * 4 / 3 ≤ bs.size then commitCode else resizeCode) (T fuel (D + 1)) := by
+  obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
+  have hpos' : 0 < es.length := hlen ▸ hpos
+  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
+  obtain ⟨env', hfr, hbk', hrun, hsz', hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
+    (env := env.bind hsh (.u64 k)) (h := k)
+    (.letBind 10 .i1 (.call acContainsName [bkt, key] .i1) <| .ite 10 replaceCode <|
+      .letBind 13 .i64 (.scalar (.binOp .add (.binOp .shr (.var szv) (.constU64 1)) (.constU64 bump))) <|
+      .letBind 15 .i1 (.scalar (.binOp .le (.var 13) (.constU64 cap))) <|
+      .ite 15 (.letBind 18 .i64 (.scalar (.binOp .div (.binOp .mul (.var 13) (.constU64 4)) (.constU64 3))) <|
+        .letBind 19 .i1 (.scalar (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1)))) <|
+        .ite 19 commitCode resizeCode) .unreachable)
+    hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
+    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
+  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x := by
+    intro x h1 h2 h3 h4 h5
+    rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
+  have hk' : env' key = some (.u64 k) := by rw [hfr' key (by decide) (by decide) (by decide) (by decide) (by decide), hk]
+  have hv' : env' val = some (ev b) := by rw [hfr' val (by decide) (by decide) (by decide) (by decide) (by decide), hv]
+  have hszv' : env' szv = some (.u64 (tagSmallWord size)) := by
+    rw [hfr' szv (by decide) (by decide) (by decide) (by decide) (by decide), hsz]
+  have hbk'' : env' bkts = some (.objPtr a) := by
+    rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
+  have hidx : (mkIdx es.length hpos' k).1.toNat = i := by
+    rw [← hi_def]; simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
+  have hi' : i < es.length := by rw [hlen]; exact hi
+  have hbkt : env' bkt = some (es[i]'hi') := by rw [hbk']; simp only [hidx]
+  have hidxB : env' idxB = some (.u64 (tagSmallWord i)) := by rw [hidx']; simp only [hidx]
+  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
+      (T fuel (D + 1)) = .ok (.bool false, st) := by
+    rw [evalExprRt_localCall, evalExpr_selfCall hbkt hk' (by decide) (T_contains fuel D),
+      acContains_run ev st fuel k _ _ D (hel _ hi hi') (hdep _ hi), hn]
+  -- size arithmetic
+  let E₁ := env'.bind 10 (.bool false)
+  have hU1 : (tagSmallWord size >>> 1).toNat = size := unbox_tag hsmall
+  let w : UInt64 := tagSmallWord size >>> 1 + bump
+  have hw : w.toNat = size + bump.toNat := by
+    show (tagSmallWord size >>> 1 + bump).toNat = _
+    rw [UInt64.toNat_add, hU1]; omega
+  have h13 : evalScalarExpr E₁ (.binOp .add (.binOp .shr (.var szv) (.constU64 1)) (.constU64 bump)) =
+      .ok (.u64 w) := by
+    have : E₁ szv = some (.u64 (tagSmallWord size)) :=
+      (VarEnv.bind_ne env' 10 szv _ (by decide)).trans hszv'
+    simp only [evalScalarExpr, this, bop_shr, bop_add]; rfl
+  let E₂ := E₁.bind 13 (.u64 w)
+  have h15 : evalScalarExpr E₂ (.binOp .le (.var 13) (.constU64 cap)) = .ok (.bool true) := by
+    simp only [evalScalarExpr, E₂, VarEnv.bind_self, bop_le, UInt64.le_iff_toNat_le, hw, hle,
+      decide_true]
+  let E₃ := E₂.bind 15 (.bool true)
+  let q : UInt64 := w * 4 / 3
+  have hq : q.toNat = (size + bump.toNat) * 4 / 3 := by
+    show (w * 4 / 3).toNat = _
+    rw [UInt64.toNat_div, UInt64.toNat_mul, hw]
+    have : (size + bump.toNat) * 4 < 2 ^ 64 := by omega
+    simp only [UInt64.reduceToNat]; rw [Nat.mod_eq_of_lt this]
+  have h18 : evalScalarExpr E₃ (.binOp .div (.binOp .mul (.var 13) (.constU64 4)) (.constU64 3)) =
+      .ok (.u64 q) := by
+    have : E₃ 13 = some (.u64 w) :=
+      (VarEnv.bind_ne E₂ 15 13 _ (by decide)).trans (VarEnv.bind_self _ _ _)
+    simp only [evalScalarExpr, this, bop_mul, bop_div]; rfl
+  let E₄ := E₃.bind 18 (.u64 q)
+  have h19 : evalScalarExpr E₄ (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1))) =
+      .ok (.bool (decide ((size + bump.toNat) * 4 / 3 ≤ bs.size))) := by
+    have hs2 : E₄ sz = some (.u64 (tagSmallWord es.length)) := by
+      refine ((VarEnv.bind_ne _ 18 sz _ (by decide)).trans ?_)
+      refine ((VarEnv.bind_ne _ 15 sz _ (by decide)).trans ?_)
+      refine ((VarEnv.bind_ne _ 13 sz _ (by decide)).trans ?_)
+      exact ((VarEnv.bind_ne _ 10 sz _ (by decide)).trans hsz')
+    have h18' : E₄ 18 = some (.u64 q) := VarEnv.bind_self _ _ _
+    simp only [evalScalarExpr, hs2, h18', bop_shr, bop_le]
+    have := unbox_tag (arch := arch) (n := es.length) (hlen ▸ hs)
+    rw [hlen] at this
+    simp only [UInt64.le_iff_toNat_le, hq, this, hlen]
+  let E₅ := E₄.bind 19 (.bool (decide ((size + bump.toNat) * 4 / 3 ≤ bs.size)))
+  have nb : ∀ x, x ≠ 10 → x ≠ 13 → x ≠ 15 → x ≠ 18 → x ≠ 19 → E₅ x = env' x := by
+    intro x h1 h2 h3 h4 h5
+    simp [E₅, E₄, E₃, E₂, E₁, VarEnv.bind, h1, h2, h3, h4, h5]
+  have h13' : E₅ 13 = some (.u64 w) := by simp [E₅, E₄, E₃, E₂, VarEnv.bind]
+  refine ⟨E₅, w, hw, h13', ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · rw [nb bkt (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hbkt
+  · rw [nb idxB (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hidxB
+  · rw [nb key (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hk'
+  · rw [nb val (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hv'
+  · rw [nb bkts (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hbk''
+  rw [insertWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke), bucketThen, ← bucketThen, hrun,
+    evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h13), evalCodeRt_letBind_ok (evalExprRt_scalar_ok h15),
+    evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  simp only [↓reduceIte]
+  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h18), evalCodeRt_letBind_ok (evalExprRt_scalar_ok h19),
+    evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
+  by_cases hP : (size + bump.toNat) * 4 / 3 ≤ bs.size <;> simp [hP, E₅]
 
 theorem insertWith_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
     (ev : β → Val) (bs : Array (AssocList UInt64 (fun _ => β))) (hpos : 0 < bs.size)
@@ -375,110 +504,23 @@ theorem insertWith_run {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel
       st'.getObjRefCount (st.nextId + 2) = 1 ∧ st'.nextId = st.nextId + 2 ∧
       (∀ x, x ≤ st.nextId → st'.getObjRefCount x = st.getObjRefCount x) ∧
       (∀ id o, id ≠ a → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o) := by
+  obtain ⟨E, w, hw, h13, hbkt, hidxB, hk', hv', hbk', hpre⟩ := insertWith_pre arch rt fuel D ev bs hpos hm env k b
+    size hbk hk hv hsz hsmall cap bump _hbump hcap i hi_def hi hn hle
   obtain ⟨⟨c, hrd⟩, hlen, hel, hdep, hs, hU⟩ := hm
-  have hpos' : 0 < es.length := hlen ▸ hpos
-  have hke : evalScalarExpr env (.var key) = .ok (.u64 k) := by simp [evalScalarExpr, hk]
-  rw [insertWith, evalCodeRt_letBind_ok (evalExprRt_scalar_ok hke)]
-  obtain ⟨env', hfr, hbk', hrun, hsz', hidx'⟩ := bucketThen_refines arch rt fuel (T fuel (D + 1))
-    (env := env.bind hsh (.u64 k)) (h := k) _ hpos' (hlen ▸ hs) (hlen ▸ hU) hrd
-    (by rw [VarEnv.bind_ne _ _ _ _ rfl]; exact hbk) (VarEnv.bind_self _ _ _)
-  rw [hrun]
-  have hfr' : ∀ x, x ≠ sz → x ≠ idx → x ≠ idxB → x ≠ bkt → x ≠ hsh → env' x = env x := by
-    intro x h1 h2 h3 h4 h5
-    rw [hfr x h1 h2 h3 h4, VarEnv.bind_ne _ _ _ _ (beq_false_of_ne h5)]
-  have hk' : env' key = some (.u64 k) := by rw [hfr' key (by decide) (by decide) (by decide) (by decide) (by decide), hk]
-  have hv' : env' val = some (ev b) := by rw [hfr' val (by decide) (by decide) (by decide) (by decide) (by decide), hv]
-  have hszv' : env' szv = some (.u64 (tagSmallWord size)) := by
-    rw [hfr' szv (by decide) (by decide) (by decide) (by decide) (by decide), hsz]
-  have hbk'' : env' bkts = some (.objPtr a) := by
-    rw [hfr' bkts (by decide) (by decide) (by decide) (by decide) (by decide), hbk]
-  -- the bucket and its representation
-  have hidx : (mkIdx es.length hpos' k).1.toNat = i := by
-    rw [← hi_def]; simp only [mkIdx_toNat hpos' (hlen ▸ hU), mkIdx_toNat hpos hU, hlen]
   have hi' : i < es.length := by rw [hlen]; exact hi
-  have hbkt : env' bkt = some (es[i]'hi') := by rw [hbk']; simp only [hidx]
   have hrep : ListRep ev st (bs[i]'hi) (es[i]'hi') := hel _ hi hi'
-  have hidxB : env' idxB = some (.u64 (tagSmallWord i)) := by rw [hidx']; simp only [hidx]
-  -- `contains` is false
-  have hcont : evalExprRt (withArrays arch rt) env' st (.call acContainsName [bkt, key] .i1)
-      (T fuel (D + 1)) = .ok (.bool false, st) := by
-    rw [evalExprRt_localCall, evalExpr_selfCall hbkt hk' (by decide) (T_contains fuel D),
-      acContains_run ev st fuel k _ _ D hrep (hdep _ hi), hn]
-  rw [evalCodeRt_letBind_ok hcont, evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
-  simp only [Bool.false_eq_true, ↓reduceIte]
-  -- size arithmetic
-  let E₁ := env'.bind 10 (.bool false)
-  have hU1 : (tagSmallWord size >>> 1).toNat = size := unbox_tag hsmall
-  let w : UInt64 := tagSmallWord size >>> 1 + bump
-  have hw : w.toNat = size + bump.toNat := by
-    show (tagSmallWord size >>> 1 + bump).toNat = _
-    rw [UInt64.toNat_add, hU1]; omega
-  have h13 : evalScalarExpr E₁ (.binOp .add (.binOp .shr (.var szv) (.constU64 1)) (.constU64 bump)) =
-      .ok (.u64 w) := by
-    have : E₁ szv = some (.u64 (tagSmallWord size)) :=
-      (VarEnv.bind_ne env' 10 szv _ (by decide)).trans hszv'
-    simp only [evalScalarExpr, this, bop_shr, bop_add]; rfl
-  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h13)]
-  let E₂ := E₁.bind 13 (.u64 w)
-  have h15 : evalScalarExpr E₂ (.binOp .le (.var 13) (.constU64 cap)) = .ok (.bool true) := by
-    simp only [evalScalarExpr, E₂, VarEnv.bind_self, bop_le, UInt64.le_iff_toNat_le, hw, hle,
-      decide_true]
-  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h15), evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
-  simp only [↓reduceIte]
-  let E₃ := E₂.bind 15 (.bool true)
-  let q : UInt64 := w * 4 / 3
-  have hq : q.toNat = (size + bump.toNat) * 4 / 3 := by
-    show (w * 4 / 3).toNat = _
-    rw [UInt64.toNat_div, UInt64.toNat_mul, hw]
-    have : (size + bump.toNat) * 4 < 2 ^ 64 := by omega
-    simp only [UInt64.reduceToNat]; rw [Nat.mod_eq_of_lt this]
-  have h18 : evalScalarExpr E₃ (.binOp .div (.binOp .mul (.var 13) (.constU64 4)) (.constU64 3)) =
-      .ok (.u64 q) := by
-    have : E₃ 13 = some (.u64 w) :=
-      (VarEnv.bind_ne E₂ 15 13 _ (by decide)).trans (VarEnv.bind_self _ _ _)
-    simp only [evalScalarExpr, this, bop_mul, bop_div]; rfl
-  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h18)]
-  let E₄ := E₃.bind 18 (.u64 q)
-  have h19 : evalScalarExpr E₄ (.binOp .le (.var 18) (.binOp .shr (.var sz) (.constU64 1))) =
-      .ok (.bool true) := by
-    have hs2 : E₄ sz = some (.u64 (tagSmallWord es.length)) := by
-      refine ((VarEnv.bind_ne _ 18 sz _ (by decide)).trans ?_)
-      refine ((VarEnv.bind_ne _ 15 sz _ (by decide)).trans ?_)
-      refine ((VarEnv.bind_ne _ 13 sz _ (by decide)).trans ?_)
-      exact ((VarEnv.bind_ne _ 10 sz _ (by decide)).trans hsz')
-    have h18' : E₄ 18 = some (.u64 q) := VarEnv.bind_self _ _ _
-    simp only [evalScalarExpr, hs2, h18', bop_shr, bop_le]
-    have := unbox_tag (arch := arch) (n := es.length) (hlen ▸ hs)
-    rw [hlen] at this
-    simp only [UInt64.le_iff_toNat_le, hq, this, hlen, hc, decide_true]
-  rw [evalCodeRt_letBind_ok (evalExprRt_scalar_ok h19), evalCodeRt_ite_bool (VarEnv.bind_self _ _ _)]
-  simp only [↓reduceIte]
-  let E₅ := E₄.bind 19 (.bool true)
-  have hfE : ∀ x, x ≠ 10 → x ≠ 13 → x ≠ 15 → x ≠ 18 → x ≠ 19 → E₅ x = env' x := by
-    intro x h1 h2 h3 h4 h5
-    simp [E₅, E₄, E₃, E₂, E₁, VarEnv.bind, h1, h2, h3, h4, h5]
-  have nb : ∀ x, x ≠ 10 → x ≠ 13 → x ≠ 15 → x ≠ 18 → x ≠ 19 → E₅ x = env' x := hfE
-  have h13' : E₅ 13 = some (.u64 w) := by
-    refine ((VarEnv.bind_ne _ 19 13 _ (by decide)).trans ?_)
-    refine ((VarEnv.bind_ne _ 18 13 _ (by decide)).trans ?_)
-    refine ((VarEnv.bind_ne _ 15 13 _ (by decide)).trans ?_)
-    exact VarEnv.bind_self _ _ _
-  have hns : i ≤ maxSmallNat arch := by omega
   obtain ⟨st', hrun', hcell, hraw, hrd', hrc1, hrc2, hnx, hrcx, hlive⟩ :=
-    commit_run ev arch rt fuel (T fuel (D + 1)) (E := E₅) hhb (l := bs[i]'hi)
-      (by rw [nb bkt (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hbkt) hrep
-      (by rw [nb key (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hk')
-      (by rw [nb val (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hv') hwf
-      (by rw [nb bkts (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hbk'')
-      hrd h1 (by rw [nb idxB (by decide) (by decide) (by decide) (by decide) (by decide)]; exact hidxB)
-      hi' hns rfl h13'
+    commit_run ev arch rt fuel (T fuel (D + 1)) (E := E) hhb (l := bs[i]'hi) hbkt hrep hk' hv' hwf hbk'
+      hrd h1 hidxB hi' (by omega) rfl h13
   have haN : a ≤ st.nextId := rc_ne_zero_le_nextId hhb (by omega)
   have hpres : ∀ id o, id ≠ a → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o :=
     fun id o hne ho => hlive id o (LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hhb ho) hne ho
   have hmono : ∀ id o, o.tag = 1 → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o :=
     fun id o ht ho => hpres id o (cell_ne_arr hrd ho ht) ho
-  refine ⟨st', hrun', by rw [← hw]; exact hraw, ⟨⟨c, hrd'⟩, by simp [hlen], ?_, ?_, ?_, ?_⟩,
-    by rw [hrcx a haN, h1], hrc1, hrc2, hnx, hrcx, hpres⟩
+  have hrun : _ := hpre
+  simp only [hc, ↓reduceIte] at hrun
+  refine ⟨st', hrun.trans hrun', by rw [← hw]; exact hraw,
+    ⟨⟨c, hrd'⟩, by simp [hlen], ?_, ?_, ?_, ?_⟩, by rw [hrcx a haN, h1], hrc1, hrc2, hnx, hrcx, hpres⟩
   · intro j hj₁ hj₂
     by_cases hj : j = i
     · subst hj

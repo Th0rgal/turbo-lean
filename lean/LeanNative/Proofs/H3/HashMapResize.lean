@@ -1,16 +1,18 @@
 import LeanNative.Proofs.H3.HashMapErase
 
 /-!
-# H3.2-A2 slice 6c: resize (`expand`) building blocks (`docs/H3_RUNTIME_OBJECTS.md` §3.3)
+# H3.2-A2 slice 6c: resize (`expand`) refinement (`docs/H3_RUNTIME_OBJECTS.md` §3.3)
 
-Layer I pieces of the `resizeCode` refinement (slice 6b lowering), under explicit ownership
-premises only: `hm_ac_len` computes `AssocList.length` (`acLen_run`, heap unchanged), and a
-generic `seqFor` invariant (`evalSeqLoop_inv`), the `fill` prefix (`fill_then`), and the exact
-`Std` bridge `expand_eq_model` / `expandIfNecessary_grow` (bucket-for-bucket, not up to
-permutation), the relink / move loops against `expandModel` (`relinkLoop_run`, `moveLoop_run`) and
-the whole `expandThen` block including the release of the old source (`expandThen_run`). Not yet
-covered here: successive resizes of the same returned heap, shared-map success, native / G2 and
-the G5 mutant.
+Proved here, under explicit ownership premises only (exclusive array and exclusive cells):
+`hm_ac_len` computes `AssocList.length` (`acLen_run`); a generic `seqFor` invariant
+(`evalSeqLoop_inv`) and the `fill` prefix (`fill_then`); the exact `Std` bridge `expand_eq_model` /
+`expandIfNecessary_grow` / `std_insert_grow` (bucket-for-bucket, not up to permutation); the relink
+and move loops against `expandModel` (`relinkLoop_run`, `moveLoop_run`); their composition into the
+whole `expandThen` block, including the release of the old all-nil source (`expandThen_run`); and the
+growing `insert` (`insert_refines_grow`: commit, `expandThen`, `Raw.mk`, against `Raw₀.insert`).
+Not covered: successive resizes of the same returned heap, shared-map (non-exclusive) success,
+native / G2 and the G5 mutant. Mutation evidence for this slice is limited to the `#guard`
+discrimination noted in the PR; no mutant theorem is stated here.
 -/
 
 namespace LeanNative.Proofs.H3.HashMapResize
@@ -833,5 +835,137 @@ theorem expandThen_run {β : Type} (ev : β → Val) (arch : TargetArch) (rt : R
   · have hidA : id ≠ A := by have := LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hb ho; omega
     have h₂ : st₂.liveHeapObj id = .ok o := by rw [live_congr (hrc₂ id) (hf₂ id hni hidA hS)]; exact hx₁.2.2 _ _ ho
     exact (setObjRc_zero_preservesOther st₂ S).2.2 id o hS h₂
+
+/-! ### Growing `insert`: commit, then `expandThen`, then `Raw.mk` -/
+
+/-- The commit keeps an exclusive representation: the new cell `N` (count `1`) heads slot `i`. -/
+theorem exclRep_cons {β : Type} {ev : β → Val} {st st' : HeapState} {bs : Array (AssocList UInt64 (fun _ => β))}
+    {es : List Val} {css : List (List Nat)} (hx : ExclRep ev st bs es css) {i : Nat} (hi : i < bs.size)
+    (hie : i < es.length) {k : UInt64} {b : β} {N : Nat}
+    (hcell : st'.liveHeapObj N = .ok ⟨N, 1, [.u64 k, ev b, es[i]], []⟩) (hN1 : st'.getObjRefCount N = 1)
+    (hN : N ∉ css.flatten)
+    (hkeep : ∀ p ∈ css.flatten, st'.liveHeapObj p = st.liveHeapObj p ∧ st'.getObjRefCount p = st.getObjRefCount p) :
+    ExclRep ev st' (bs.set i ((bs[i]).cons k b) hi) (es.set i (.objPtr N))
+      (css.set i (N :: css[i]'(hx.clen ▸ hi))) := by
+  have hic : i < css.length := hx.clen ▸ hi
+  have hperm := flatten_set_cons_perm hic N
+  have hmono : ∀ j (h₁ : j < bs.size) (h₂ : j < es.length) (h₃ : j < css.length),
+      ChainRep ev st' bs[j] es[j] css[j] := fun j h₁ h₂ h₃ =>
+    (hx.chain j h₁ h₂ h₃).mono fun p hp => (hkeep p (mem_flatten_of h₃ hp)).1
+  refine ⟨by simp [hx.clen], fun j h₁ h₂ h₃ => ?_, hperm.nodup_iff.mpr (List.nodup_cons.mpr ⟨hN, hx.nodup⟩),
+    fun p hp => ?_⟩
+  · by_cases hj : i = j
+    · subst hj
+      simp only [Array.getElem_set_self, List.getElem_set_self]
+      exact ⟨N, _, _, _, rfl, hcell, rfl, rfl, rfl, hmono i hi hie hic⟩
+    · simp only [Array.getElem_set, List.getElem_set, hj, ↓reduceIte]
+      exact hmono j (by simpa using h₁) (by simpa using h₂) (by simpa using h₃)
+  · rcases List.mem_cons.mp (hperm.subset hp) with rfl | hp'
+    · exact hN1
+    · rw [(hkeep p hp').2, hx.excl p hp']
+
+/-- **`Raw₀.insert` refinement, resize branch** (`UInt64` keys; key absent, size below `sizeCap`,
+past the `4/3` load bound): on an exclusive array whose represented cells are all exclusive
+(`ExclRep`, as for replace / erase), `insertCode` returns a fresh `Raw` cell
+`⟨lean_box((Raw₀.insert m k b).1.size), A⟩` whose fresh array `A` represents
+`(Raw₀.insert m k b).1.buckets` (`Raw₀.expand` of the committed buckets, bucket-for-bucket). The
+cells are the old ones plus the new one (count `1` each, relinked in place), the old array is
+freed, every other count and every other live object is kept. -/
+theorem insert_refines_grow {β : Type} (arch : TargetArch) (rt : RuntimeTable) (fuel D : Nat)
+    (ev : β → Val) (m : Raw₀ UInt64 (fun _ => β)) {st : HeapState} (hhb : HeapIdsBounded st)
+    {a : Nat} {es : List Val} {css : List (List Nat)} (hm : BucketsRep ev st arch m.1.buckets a D es)
+    (hx : ExclRep ev st m.1.buckets es css) (h1 : st.getObjRefCount a = 1) (env : VarEnv) (k : UInt64) (b : β)
+    (hwf : (ev b).wfField = true) (hbk : env bkts = some (.objPtr a)) (hk : env key = some (.u64 k))
+    (hv : env val = some (ev b)) (hsz : env szv = some (.u64 (tagSmallWord m.1.size)))
+    (hn : m.contains k = false) (hle : m.1.size + 1 ≤ sizeCap arch)
+    (hc : ¬ (m.1.size + 1) * 4 / 3 ≤ m.1.buckets.size) (hsm : m.1.buckets.size * 2 ≤ maxSmallNat arch)
+    (h61 : m.1.buckets.size * 2 < 2 ^ 61) (hU2 : m.1.buckets.size * 2 < USize.size) (hU : D + 1 ≤ UInt64.size) :
+    ∃ p A st' ets css', evalCodeRt (withArrays arch rt) fuel env st (insertCode arch) (T fuel (D + 2)) =
+        .ok (.objPtr p, st') ∧
+      st'.liveHeapObj p = .ok ⟨p, 0, [.u64 (tagSmallWord (m.insert k b).1.size), .objPtr A], []⟩ ∧
+      st'.getObjRefCount p = 1 ∧ TgtRep ev arch st' (m.insert k b).1.buckets A ets css' ∧
+      css'.flatten.Perm ((st.nextId + 1) :: css.flatten) ∧ st'.getObjRefCount a = 0 ∧
+      (∀ y, y ≠ a → st.getObjRefCount y ≠ 0 → st'.getObjRefCount y = st.getObjRefCount y) ∧
+      (∀ id o, id ≠ a → id ∉ css.flatten → st.liveHeapObj id = .ok o → st'.liveHeapObj id = .ok o) := by
+  obtain ⟨⟨size, bs⟩, hpos⟩ := m
+  have hlen : es.length = bs.size := hm.len
+  have hcl : css.length = bs.size := hx.clen
+  have hdep : ∀ j (h : j < bs.size), bs[j].length < D := hm.depth
+  have hsb : bs.size ≤ maxSmallNat arch := hm.small
+  have hsmall : size ≤ maxSmallNat arch := by have := sizeCap_le_small arch; simp at hle; omega
+  have hn' : (bs[(mkIdx bs.size hpos k).1.toNat]'(mkIdx bs.size hpos k).2).contains k = false := hn
+  obtain ⟨i, hi_def⟩ : ∃ i, (mkIdx bs.size hpos k).1.toNat = i := ⟨_, rfl⟩
+  have hi : i < bs.size := hi_def ▸ (mkIdx bs.size hpos k).2
+  have hstd : (Raw₀.insert ⟨⟨size, bs⟩, hpos⟩ k b).1 = ⟨size + 1, (expandModel (bs.set i ((bs[i]'hi).cons k b) hi).toList
+      ⟨Array.replicate (bs.size * 2) .nil, by simp; omega⟩).1⟩ := by
+    subst hi_def; exact std_insert_grow size bs hpos k b hn' (by simpa using hc)
+  have hni : (bs[i]'hi).contains k = false := by subst hi_def; exact hn'
+  have hm1 : BucketsRep ev st arch bs a (D + 1) es :=
+    ⟨hm.read, hm.len, hm.elem, fun j h => Nat.lt_succ_of_lt (hm.depth j h), hm.small, hm.usize⟩
+  obtain ⟨E, w, hw, h13, hbkt, hidxB, hk', hv', hbk', hpre⟩ := insertWith_pre arch rt fuel (D + 1) ev bs hpos hm1
+    env k b size hbk hk hv hsz hsmall (sizeCap arch).toUInt64 1 (by decide)
+    (by rw [sizeCap_toNat]; exact sizeCap_le arch) i hi_def hi hni (by rw [sizeCap_toNat]; simpa using hle)
+  obtain ⟨c, hrd⟩ := hm.read
+  have hi' : i < es.length := by omega
+  have hic : i < css.length := by omega
+  have haN : a ≤ st.nextId := rc_ne_zero_le_nextId hhb (by omega)
+  obtain ⟨st₃, hrun₃, hb₃, hcell, hrd₃, hrcN, hn₃, hrcx, hlive⟩ :=
+    commitThen_run ev arch rt fuel (T fuel (D + 1 + 1)) hhb (l := bs[i]'hi) hbkt (hm.elem i hi hi') hk' hv' hwf
+      hbk' hrd h1 hidxB hi' (by omega) rfl h13 (expandThen (rawMk 30))
+  have hcells : ∀ p ∈ css.flatten, ∃ o, st.liveHeapObj p = .ok o ∧ o.tag = 1 := fun p hp => by
+    obtain ⟨l, hl, hpl⟩ := List.mem_flatten.mp hp
+    obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp hl
+    exact (hx.chain j (by simpa [hcl] using hj) (by omega) hj).live p hpl
+  have hcN : ∀ p ∈ css.flatten, p ≤ st.nextId := fun p hp => by
+    obtain ⟨o, ho, -⟩ := hcells p hp; exact LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hhb ho
+  have hx₃ := exclRep_cons hx hi hi' hcell hrcN (fun h => by have := hcN _ h; omega) fun p hp => by
+    obtain ⟨o, ho, ht⟩ := hcells p hp
+    exact ⟨by rw [hlive p o (hcN p hp) (cell_ne_arr hrd ho ht) ho, ho], hrcx p (hcN p hp)⟩
+  have hD : ∀ j (h : j < (bs.set i ((bs[i]'hi).cons k b) hi).size),
+      (bs.set i ((bs[i]'hi).cons k b) hi)[j].length < D + 1 := by
+    intro j hj
+    by_cases hji : i = j
+    · subst hji
+      simp only [Array.getElem_set_self, AssocList.length_eq, AssocList.toList_cons, List.length_cons]
+      have := hdep i hi; rw [AssocList.length_eq] at this; omega
+    · simp only [Array.getElem_set, hji, ↓reduceIte]; have := hdep j (by simpa using hj); omega
+  obtain ⟨A, E', st', ets, css', hrunE, hE30, hEx, hA1, hA2, hT, hperm, hS0, hrcF, hliveF⟩ :=
+    expandThen_run ev arch rt fuel (D + 1) hb₃ (by simpa using hpos) hrd₃ (by rw [hrcx a haN, h1])
+      (by simp [hlen]) hx₃ (by simpa using hsm) (by simpa using h61) (by simpa using hU2) hD hU
+      (((E.bind 11 (.objPtr (st.nextId + 1))).bind 12 (.objPtr a)).bind 16 (.u64 (tagSmallWord w.toNat)))
+      (by simp [VarEnv.bind]) (rawMk 30)
+  have hT' : TgtRep ev arch st' (expandModel (bs.set i ((bs[i]'hi).cons k b) hi).toList
+      ⟨Array.replicate (bs.size * 2) .nil, by simp; omega⟩).1 A ets css' := by simpa only [Array.size_set] using hT
+  have hperm' := hperm.trans (flatten_set_cons_perm hic (st.nextId + 1))
+  have hw1 : w.toNat = size + 1 := by simpa using hw
+  have hvals : evalVarList E' [16, 30] = .ok [.u64 (tagSmallWord w.toNat), .objPtr A] := by
+    have h16 : E' 16 = some (.u64 (tagSmallWord w.toNat)) := by rw [hEx 16 (by decide)]; simp [VarEnv.bind]
+    simp [evalVarList, h16, hE30]
+  refine ⟨st'.nextId + 1, A, (st'.allocHeapCtor 0 [.u64 (tagSmallWord w.toNat), .objPtr A] []).2, ets, css', ?_,
+    ?_, ?_, ?_, hperm', ?_, fun y hy h0 => ?_, fun id o hida hni ho => ?_⟩
+  · rw [show D + 2 = D + 1 + 1 from rfl, insertCode, hpre]
+    simp only [show ¬ (size + (1 : UInt64).toNat) * 4 / 3 ≤ bs.size by simpa using hc, ↓reduceIte]
+    rw [resizeCode, hrun₃, hrunE, rawMk,
+      evalCodeRt_letBind_ok (evalExprRt_allocCtor hvals (by simp) (by simp [Val.wfField])), alloc_fst]
+    simp [evalCodeRt]
+  · rw [hstd, ← hw1]
+    exact alloc_live_self ..
+  · have := LeanNative.Proofs.H3.StringSoundness.rc_alloc_self st' 0 [.u64 (tagSmallWord w.toNat), .objPtr A] []
+    rw [alloc_fst] at this; exact this
+  · rw [hstd]
+    refine hT'.congr (X := st'.nextId + 1) (fun y hy => alloc_rc_ne _ _ _ _ hy) (fun x hx => alloc_find_ne _ _ _ _ hx)
+      (by omega) fun h => ?_
+    rcases List.mem_cons.mp (hperm'.subset h) with h' | h'
+    · omega
+    · have := hcN _ h'; omega
+  · rw [alloc_rc_ne _ _ _ _ (by omega)]; exact hS0
+  · have hyN := rc_ne_zero_le_nextId hhb h0
+    rw [alloc_rc_ne _ _ _ _ (by omega), hrcF y hy (by rw [hrcx y hyN]; exact h0), hrcx y hyN]
+  · have hidN := LeanNative.Proofs.H3.Closure.liveHeapObj_id_le_nextId hhb ho
+    rw [alloc_live_ne _ _ _ _ (by omega)]
+    refine hliveF id o hida (fun h => ?_) (hlive id o hidN hida ho)
+    rcases List.mem_cons.mp ((flatten_set_cons_perm hic _).subset h) with h' | h'
+    · omega
+    · exact hni h'
 
 end LeanNative.Proofs.H3.HashMapResize
