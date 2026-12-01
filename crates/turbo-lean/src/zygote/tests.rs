@@ -21,6 +21,14 @@ use super::*;
             std::env::set_var(key, value);
             Self { key, prev }
         }
+
+        /// Remove the variable for the guard's lifetime, restoring any prior value on
+        /// drop (panic-safe like `set`).
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
     }
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
@@ -101,6 +109,10 @@ use super::*;
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // Review F8: pin the governor budget so the fan-out plan never depends on live
+        // host memory (16384 over a 4096 MiB estimate keeps two 8192 MiB shares, no
+        // single-block batch cap, and a width of two).
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "16384");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("wide_cross_budget").unwrap();
         let policy_tag = format!("H23Wide{}", next_tmp_id());
         env.insert(
@@ -151,6 +163,96 @@ use super::*;
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// H2.3 (review F2): a RAM plan that cannot fit one worker no longer fails a
+    /// multi-block body closed — the arm falls through to the serial path, which runs
+    /// the whole body on one worker and succeeds.
+    #[test]
+    #[cfg(unix)]
+    fn exhausted_plan_falls_through_to_the_serial_arm() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 256 MiB total against 1024 MiB estimated workers: the plan fits zero workers.
+        let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "256");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("plan_fallthrough").unwrap();
+        let policy_tag = format!("H23Serial{}", next_tmp_id());
+        env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
+        let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem pf_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem pf_b : True := True.intro\n";
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        assert!(
+            rep.decl_types.contains_key("pf_a") && rep.decl_types.contains_key("pf_b"),
+            "{rep:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review F3): width and per-worker share come from ONE budget — with only a
+    /// memory budget set, a 6-block body fans out at the budget's parallelism (two
+    /// workers on a 4096 MiB share under 8192 MiB), never at block count.
+    #[test]
+    #[cfg(unix)]
+    fn fan_out_width_is_clamped_by_the_memory_budgets_parallelism() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::unset("TURBO_LEAN_JOBS");
+        let _rjobs_guard = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "8192");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("mem_width_clamp").unwrap();
+        let policy_tag = format!("H23Clamp{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let mut source = String::from("import Init\n");
+        for i in 0..6 {
+            source.push_str(&format!(
+                "-- namespace _TurboCrossFileShard_{i}\ntheorem mw6_{i} : True := True.intro\n"
+            ));
+        }
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            &source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        for i in 0..6 {
+            assert!(rep.decl_types.contains_key(&format!("mw6_{i}")), "{rep:?}");
+        }
+        let pooled = ZYGOTE_POOL
+            .get()
+            .map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|(key, _)| key.0.contains(&policy_tag))
+                    .map(|(_, workers)| workers.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            pooled, 2,
+            "an 8192 MiB budget resolves two 4096 MiB workers; the fan-out must not \
+             size its crew from the block count"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// H2.3: a budgeted fan-out's workers carry a permanent RLIMIT_DATA
     /// share, so they pool under a cap-suffixed key, invisible to uncapped requests.
     #[test]
@@ -189,16 +291,46 @@ use super::*;
             .unwrap()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut capped_n = 0usize;
+        let mut capped_checked = 0usize;
         let mut uncapped_n = 0usize;
         for (key, workers) in pool.iter().filter(|(key, _)| key.0.contains(&policy_tag)) {
-            // --max-memory-mb 8192 over a jobs=2 fan-out = a 4096 MiB share per worker,
-            // enforced as RLIMIT_DATA with x2 headroom (the limit meters virtual writable
-            // mappings, not RSS) = 8192 MiB.
-            if key.2.ends_with("#rlimit_mb=8192") {
-                capped_n += workers.len();
-            } else {
-                uncapped_n += workers.len();
+            // Review F5/F8: the key must describe its contents — every pooled worker of
+            // a budgeted fan-out carries a cap, the key names it, and the worker's real
+            // RLIMIT_DATA (master clones inherit the master's across fork) is exactly
+            // the named cap, read back from the live process, not just the key suffix.
+            match key
+                .2
+                .split("#rlimit_mb=")
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                None => uncapped_n += workers.len(),
+                Some(cap_mb) => {
+                    for w in workers {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let limits =
+                                fs::read_to_string(format!("/proc/{}/limits", w.pid())).unwrap();
+                            let data_line = limits
+                                .lines()
+                                .find(|l| l.starts_with("Max data size"))
+                                .unwrap()
+                                .to_string();
+                            let soft_bytes: u64 = data_line
+                                .split_whitespace()
+                                .nth(3)
+                                .unwrap()
+                                .parse()
+                                .expect("a cap-keyed worker's soft Max data size is finite");
+                            assert_eq!(
+                                soft_bytes,
+                                cap_mb * 1024 * 1024,
+                                "pool key names {cap_mb} MiB but the worker's RLIMIT_DATA differs: {data_line}"
+                            );
+                        }
+                        capped_checked += 1;
+                    }
+                }
             }
         }
         drop(pool);
@@ -207,7 +339,7 @@ use super::*;
             "RLIMIT_DATA-capped fan-out workers leaked into an uncapped pool key"
         );
         assert!(
-            capped_n >= 1,
+            capped_checked >= 1,
             "a budgeted fan-out pools its capped workers under the cap-keyed entry"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -224,6 +356,9 @@ use super::*;
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // Review F8: pin the governor budget so the plan (and so the warm pool count the
+        // poisoning step asserts) never depends on live host memory.
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "16384");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("wide_crash_retry").unwrap();
         let policy_tag = format!("H23Crash{}", next_tmp_id());
         env.insert(

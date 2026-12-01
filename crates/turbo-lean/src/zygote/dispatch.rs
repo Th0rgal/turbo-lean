@@ -812,6 +812,39 @@ pub(super) fn eval_with_zygote_pool_inner_with_context_ext(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// H2.3 (review F3): the fan-out width — the RAM plan's job count clamped by the SAME
+/// resolved budget that sizes the per-worker share, so width x share never exceeds the
+/// budget that produced both.
+pub(super) fn fanout_width(plan_jobs: usize, budget_parallelism: usize) -> usize {
+    plan_jobs.min(budget_parallelism).max(1)
+}
+
+/// H2.3: blocks per fan-out request — the even split over the width, bounded by the
+/// replay closure batch cap.
+pub(super) fn fanout_slice_len(blocks: usize, width: usize, max_per_slice: usize) -> usize {
+    blocks.div_ceil(width.max(1)).clamp(1, max_per_slice.max(1))
+}
+
+/// H2.3 (review F4): the explicit completeness error a short fan-out carries — how many
+/// slices never replied, and the worker-spawn failure that shrank the crew when one did.
+pub(super) fn fanout_unchecked_error(
+    collected: usize,
+    requested: usize,
+    spawn_shortfall: Option<&anyhow::Error>,
+) -> Option<String> {
+    if collected >= requested {
+        return None;
+    }
+    let mut msg = format!(
+        "cross-file replay fan-out left {} of {requested} slices unchecked (fail-closed)",
+        requested - collected
+    );
+    if let Some(e) = spawn_shortfall {
+        msg.push_str(&format!("; a worker spawn failed: {e:#}"));
+    }
+    Some(msg)
+}
+
 pub(super) fn eval_with_zygote_pool_attempt(
     store: &TurboStore,
     toolchain: &str,
@@ -965,6 +998,27 @@ pub(super) fn eval_with_zygote_pool_attempt(
     let spawn_rlimit_mb = (std::env::var("TURBO_LEAN_WORKER_RSS_LIMIT_MB").is_ok()
         || std::env::var("TURBO_LEAN_MAX_MEMORY_MB").is_ok())
     .then(|| rlimit_mb_for_worker_share(effective_rss_limit_mb));
+    // H2.3 (review F3): a fan-out's width-derived share NARROWS the uniform cap, never
+    // loosens it — an explicit `TURBO_LEAN_WORKER_RSS_LIMIT_MB` stays binding whatever
+    // width a fan-out sizes its share from.
+    let effective_cap = |fanout_rlimit_mb: Option<u64>| -> Option<u64> {
+        match (fanout_rlimit_mb, spawn_rlimit_mb) {
+            (Some(f), Some(u)) => Some(f.min(u)),
+            (f, u) => f.or(u),
+        }
+    };
+    // H2.3 (review F5): every pool entry is keyed by the worker's own effective cap, so
+    // the key describes its contents — one rule for the serial and fan-out arms alike.
+    let cap_keyed_pool_key = |cap: Option<u64>| -> (String, String, String) {
+        match cap {
+            None => pool_key.clone(),
+            Some(mb) => (
+                pool_key.0.clone(),
+                pool_key.1.clone(),
+                format!("{}#rlimit_mb={mb}", pool_key.2),
+            ),
+        }
+    };
     let spawn_zygote_worker = |fanout_rlimit_mb: Option<u64>| -> Result<ZygoteChild> {
         let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
         let lean_bin = tools.lean.as_path();
@@ -1059,12 +1113,12 @@ pub(super) fn eval_with_zygote_pool_attempt(
         );
         // H2.3: a budgeted spawn caps the worker's advertised share as a real `RLIMIT_DATA`;
         // unbudgeted paths spawn uncapped and keep the RSS watchdog as the only ceiling. A
-        // parallel replay fan-out overrides the uniform share with its own width-derived
-        // cap (#435's mechanism); the worker records that override and pools only under a
-        // cap-keyed entry (r1 finding 2), so requests expecting the uniform cap never
-        // reuse it. A master clone inherits the master's (uniform) limits, so a fan-out
-        // cap is best-effort there; the machine-wide RSS governor stays the backstop.
-        if let Some(mb) = fanout_rlimit_mb.or(spawn_rlimit_mb) {
+        // parallel replay fan-out narrows the uniform cap with its own width-derived share
+        // (#435's mechanism); the worker records the effective cap it runs under and pools
+        // only under the entry that names it (r1 finding 2). A master clone inherits the
+        // master's limits across fork and records them, so its pool entry stays truthful.
+        let applied_rlimit_mb = effective_cap(fanout_rlimit_mb);
+        if let Some(mb) = applied_rlimit_mb {
             ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
         }
         let (owner, lifetime) = std::sync::mpsc::channel();
@@ -1132,7 +1186,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             cold_import_us: None,
             is_master: false,
             _master: None,
-            rlimit_mb: fanout_rlimit_mb,
+            rlimit_mb: applied_rlimit_mb,
         })
     };
 
@@ -1406,22 +1460,17 @@ pub(super) fn eval_with_zygote_pool_attempt(
     let return_worker_to_pool = |pool_mutex: &std::sync::Mutex<
         std::collections::HashMap<(String, String, String), Vec<ZygoteWorkerProcess>>,
     >,
-                                 key: (String, String, String),
                                  mut w: ZygoteChild| {
         if daemon_disabled() {
             drop(w);
             return;
         }
-        // H2.3: a permanently RLIMIT_DATA-capped worker may pool only
-        // under a key naming its cap; any other key would hand it to requests that
-        // expect the uniform cap (or none) and fail allocations with no
-        // `memory_kill_note`.
-        if let Some(mb) = w.rlimit_mb {
-            if !key.2.ends_with(&format!("#rlimit_mb={mb}")) {
-                drop(w);
-                return;
-            }
-        }
+        // H2.3 (review F5): the entry key names the worker's own effective cap, so the
+        // key always describes its contents — a request never takes a worker whose
+        // permanent RLIMIT_DATA it does not expect (an unexpected tighter cap would
+        // fail allocations with no `memory_kill_note`), and no worker is wasted on a
+        // key mismatch.
+        let key = cap_keyed_pool_key(w.rlimit_mb);
         w.request_count += 1;
         if w.request_count >= 256 {
             drop(w);
@@ -1495,54 +1544,80 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 }
             })
             .collect();
-        if blocks.len() >= 2 {
+        // H2.3 (review F2): the fan-out runs only when the RAM plan succeeds, the
+        // budget-resolved width admits at least two workers, and the replay permits
+        // grant before the deadline; otherwise fall through to the serial arm below,
+        // which runs the whole body on one (possibly pooled) worker and keeps the
+        // structured timeout and crash replies instead of an opaque error.
+        let fanout_grant = if blocks.len() >= 2 {
+            match parallel_replay_plan(blocks.len(), 0) {
+                Ok((plan_jobs, slots)) => {
+                    // H2.3 (review F3): width and per-worker share come from ONE
+                    // resolved budget, so a call never commits more worker caps than
+                    // the budget that sized them.
+                    let fanout_budget = replay_worker_budget_with_jobs(replay_jobs_env(), false);
+                    let width = fanout_width(plan_jobs, fanout_budget.parallelism);
+                    if width >= 2 {
+                        REPLAY_PERMITS
+                            .acquire(width, slots, deadline)
+                            .ok()
+                            .map(|permits| (width, fanout_budget, permits))
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if let Some((width, fanout_budget, mut permits)) = fanout_grant {
             // H2.3: fan the coalesced cross-file replay out over the worker pool under
-            // the budget: at most the planned replay width of concurrent workers
-            // (`TURBO_LEAN_REPLAY_JOBS` / `TURBO_LEAN_JOBS` clamped by the RAM plan),
-            // each request carrying a bounded group of blocks (the replay closure batch
-            // cap), results combined in block order whatever the completion order.
-            // Before H2.3 this path took at most 4 blocks, one dedicated worker each
-            // regardless of the budget, and a wider replay fell back to one serial
-            // whole-body request. Width bounds compose per CALL, not per process: N
-            // concurrent shard threads each get this width, so the process product is
-            // bounded by `REPLAY_PERMITS` below, by the per-worker RLIMIT_DATA share
-            // under an explicit budget, and by `govern_machine_wide_zygote_rss`, which
-            // retires workers machine-wide as RSS accumulates. The plan runs before the
-            // pool take (the cap-keyed take below needs the width first), so it sees no
-            // resident warm workers: a width at most as wide as the resident-aware plan
-            // would give, never wider.
-            let (plan_jobs, slots) = parallel_replay_plan(blocks.len(), 0)?;
-            let max_per_slice = replay_worker_budget_with_jobs(Some(plan_jobs), false)
+            // the budget: at most `width` concurrent workers, each request carrying a
+            // bounded group of blocks (the replay closure batch cap), results combined
+            // in block order whatever the completion order. Before H2.3 this path took
+            // at most 4 blocks, one dedicated worker each regardless of the budget, and
+            // a wider replay fell back to one serial whole-body request. Width bounds
+            // compose per CALL: the process total is bounded by `REPLAY_PERMITS`, and
+            // each budgeted worker by its RLIMIT_DATA share. The plan ran before the
+            // cap-keyed pool take (the key needs the width first), so it saw no
+            // resident warm workers: a width at most as wide as the resident-aware
+            // plan would give, never wider.
+            let max_per_slice = fanout_budget
                 .batch_cap
                 .unwrap_or_else(replay_closure_batch_size)
                 .max(1);
-            let per_slice = blocks.len().div_ceil(plan_jobs).clamp(1, max_per_slice);
+            // Review F6, measured 2026-12-01: under an explicit budget the batch cap
+            // makes slices single-block; on the 6-block budgeted test that costs nothing
+            // against even block/width slices (0.42-0.69 s vs 0.42-0.57 s per eval,
+            // within noise), because the queue imports the closure once per WORKER and a
+            // slice only adds request framing. Named limit: a corpus where framing
+            // dominates would want a block-count x width slice knob instead.
+            let per_slice = fanout_slice_len(blocks.len(), width, max_per_slice);
             let slices: Vec<String> = blocks.chunks(per_slice).map(|c| c.concat()).collect();
-            let needed = plan_jobs.min(slices.len());
-            let pool_rlimit_mb = if needed > 1 {
-                replay_worker_budget_with_jobs(Some(needed), false)
-                    .per_worker_memory_mb
-                    .map(rlimit_mb_for_worker_share)
-            } else {
-                None
-            };
-            // H2.3: capped workers live under their own pool key, so an
-            // uncapped request never reuses a permanently RLIMIT_DATA-capped worker and
-            // a later fan-out with the same share gets them back warm.
-            let fanout_pool_key = match pool_rlimit_mb {
-                None => pool_key.clone(),
-                Some(mb) => (
-                    pool_key.0.clone(),
-                    pool_key.1.clone(),
-                    format!("{}#rlimit_mb={mb}", pool_key.2),
-                ),
-            };
+            let needed = width.min(slices.len());
+            // H2.3 (review F3): the per-call share for `needed` workers from the same
+            // budget; `effective_cap` keeps the uniform cap binding where it is
+            // tighter.
+            let pool_rlimit_mb = replay_worker_budget_with_jobs(Some(needed), false)
+                .per_worker_memory_mb
+                .map(rlimit_mb_for_worker_share);
+            let fanout_cap = effective_cap(pool_rlimit_mb);
+            // H2.3 (review F5): take warm workers from the entries whose recorded cap a
+            // budgeted fan-out can run under — its own effective cap, and the uniform
+            // cap that master clones carry.
+            let mut take_keys: Vec<(String, String, String)> =
+                vec![cap_keyed_pool_key(fanout_cap)];
+            let uniform_key = cap_keyed_pool_key(effective_cap(None));
+            if !take_keys.contains(&uniform_key) {
+                take_keys.push(uniform_key);
+            }
             let mut workers: Vec<ZygoteChild> = Vec::with_capacity(needed);
             {
                 let mut pool = pool_mutex
                     .lock()
                     .map_err(|_| anyhow::anyhow!("ZygotePool mutex poisoned"))?;
-                let matching_keys: Vec<(String, String, String)> = vec![fanout_pool_key.clone()];
+                let matching_keys: Vec<(String, String, String)> = take_keys.clone();
                 for k in &matching_keys {
                     if let Some(vec) = pool.get_mut(k) {
                         vec.retain(|w| {
@@ -1591,36 +1666,49 @@ pub(super) fn eval_with_zygote_pool_attempt(
                         }
                     }
                 }
-                if let Some(vec) = pool.get_mut(&fanout_pool_key) {
-                    while workers.len() < needed {
-                        if let Some(pos) = vec.iter().rposition(|w| w.warm_imports.is_empty()) {
-                            workers.push(vec.swap_remove(pos));
-                        } else {
-                            break;
+                for k in &take_keys {
+                    if workers.len() >= needed {
+                        break;
+                    }
+                    if let Some(vec) = pool.get_mut(k) {
+                        while workers.len() < needed {
+                            if let Some(pos) = vec.iter().rposition(|w| w.warm_imports.is_empty())
+                            {
+                                workers.push(vec.swap_remove(pos));
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
             }
-            // H2.3: fan out to at most `min(width, ⌊total RSS / worker RSS⌋, RAM slots)` live workers.
-            let permits = REPLAY_PERMITS.acquire(needed, slots, deadline)?;
+            // H2.3: fan out to at most `min(width, granted permits)` live workers.
             for w in workers.split_off(permits.len().min(workers.len())) {
-                return_worker_to_pool(pool_mutex, fanout_pool_key.clone(), w);
+                return_worker_to_pool(pool_mutex, w);
             }
             if !workers.is_empty() {
                 mark_closure_snapshot_used(host_closure_digest);
             }
+            let mut spawn_shortfall: Option<anyhow::Error> = None;
             while workers.len() < permits.len() {
                 match acquire_worker(pool_rlimit_mb) {
                     Ok(w) => workers.push(w),
                     // H2.3: one failed spawn (a process or memory limit)
                     // does not abort the batch once a worker is held; the queue runs at
-                    // the reduced width and the warm workers already taken stay in use.
-                    // The per-worker share was sized for the full width, so the smaller
+                    // the reduced width, and the error surfaces with the
+                    // unchecked-slices report when the shortfall costs replies. The
+                    // per-worker share was sized for the full width, so the smaller
                     // crew is capped tighter than its entitlement, never looser.
-                    Err(_) if !workers.is_empty() => break,
+                    Err(e) if !workers.is_empty() => {
+                        spawn_shortfall = Some(e);
+                        break;
+                    }
                     Err(e) => return Err(e),
                 }
             }
+            // H2.3 (review F7): release the permits a partial spawn failure left
+            // unused, or concurrent fan-outs wait on slots nobody holds.
+            permits.truncate(workers.len());
 
             let req_lines: Vec<String> = slices
                 .iter()
@@ -1658,37 +1746,30 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 let diag = build_worker_crash_diagnostics(w, &msg, ceiling_mb, req_id_ref);
                 (WorkerReqOutcome::Crashed(diag), true)
             };
-            // H2.3: one pool-eligibility predicate for both paths — the
-            // serial arm's `unusable` check (RUNTIME_PANIC_ERR or "importsCsv changed")
-            // retires the worker here too; the reply itself still reaches the combine.
+            // H2.3 (review F9): the one pool-eligibility predicate, shared with the
+            // serial arm; the reply itself still reaches the combine.
             let worker_fate = |res: &WorkerReqOutcome| match res {
-                WorkerReqOutcome::Reply(r)
-                    if r.import_ok
-                        && !r
-                            .errors
-                            .iter()
-                            .any(|e| e == RUNTIME_PANIC_ERR || e.contains("importsCsv changed")) =>
-                {
+                WorkerReqOutcome::Reply(r) if !reply_disqualifies_worker(r) => {
                     QueueWorkerFate::Healthy
                 }
                 _ => QueueWorkerFate::Dead,
             };
-            let (mut finished_workers, mut outcomes) = {
+            let (finished_workers, mut outcomes) = {
                 let req_lines_ref = &req_lines;
                 let run_capped = &run_capped;
                 run_request_queue_over_workers(
                     workers,
                     req_lines_ref.len(),
-                    // H2.3: a timeout aborts the run, and so does a sick
-                    // REPLY (failed import, runtime panic): the run is already a failure
-                    // and scheduling more slices against the same closure would only
-                    // reproduce it. A crash carries no verdict, so it is not fatal: the
-                    // worker retires, the rest drain the queue, and the slice is retried
-                    // once below.
+                    // H2.3 (review F4): only a CLOSURE-WIDE failure stops the queue — a
+                    // timeout, a failed import, or an importsCsv renegotiation, which
+                    // every remaining slice would reproduce. A runtime panic is specific
+                    // to its slice: the worker retires (`Dead`), the reply is collected,
+                    // and the other slices keep checking. A crash carries no verdict, so
+                    // it is not fatal either: the worker retires, the rest drain the
+                    // queue, and the slice is retried below.
                     |res: &(WorkerReqOutcome, bool)| {
                         matches!(res.0, WorkerReqOutcome::TimedOut { .. })
-                            || (matches!(res.0, WorkerReqOutcome::Reply(_))
-                                && worker_fate(&res.0) == QueueWorkerFate::Dead)
+                            || matches!(&res.0, WorkerReqOutcome::Reply(r) if reply_stops_the_fanout(r))
                     },
                     |w: &mut ZygoteChild, idx: usize| {
                         let (res, tripped) = run_capped(w, &req_lines_ref[idx]);
@@ -1697,70 +1778,111 @@ pub(super) fn eval_with_zygote_pool_attempt(
                     },
                 )
             };
-            // Crash retry runs on this thread (`spawn_zygote_worker` holds the non-Sync
-            // store handle), once per crashed or never-scheduled slice, mirroring the
-            // pre-H2.3 per-block path's single retry per crashed block. A timeout skips
-            // it (the combine returns the timed-out reply at once), and so does a sick
-            // reply (r1 finding 4): cold respawns of the remaining slices would burn the
-            // deadline reproducing a failure the collected replies already prove. An RSS
-            // watchdog trip skips it too — the serial arm's `!tripped` rule: a respawn
-            // would exceed the same ceiling.
             let timed_out_any = outcomes
                 .iter()
                 .flatten()
                 .any(|(r, _)| matches!(r, WorkerReqOutcome::TimedOut { .. }));
-            let fatal_reply_any = outcomes.iter().flatten().any(|(r, _)| {
-                matches!(r, WorkerReqOutcome::Reply(_)) && worker_fate(r) == QueueWorkerFate::Dead
-            });
-            if !timed_out_any && !fatal_reply_any {
-                for idx in 0..req_lines.len() {
-                    let needs_retry = matches!(
-                        outcomes.get(idx),
-                        Some(Some((WorkerReqOutcome::Crashed(_), false))) | Some(None)
-                    );
-                    if !needs_retry || std::time::Instant::now() >= deadline {
-                        continue;
-                    }
-                    if let Ok(mut retry_w) = spawn_zygote_worker(pool_rlimit_mb) {
-                        let (res, tripped) = run_capped(&mut retry_w, &req_lines[idx]);
-                        // The crash was recovered: withdraw its recorded exit status,
-                        // as the serial arm does.
-                        if !matches!(res, WorkerReqOutcome::Crashed(_)) {
-                            if let Some(Some((WorkerReqOutcome::Crashed(diag), _))) =
-                                outcomes.get(idx)
-                            {
-                                diag.forgive();
-                            }
-                        }
-                        let fate = worker_fate(&res);
-                        finished_workers.push((retry_w, fate));
-                        outcomes[idx] = Some((res, tripped));
-                    }
-                }
-            }
+            let fatal_stop_any = outcomes.iter().flatten().any(
+                |(r, _)| matches!(r, WorkerReqOutcome::Reply(rep) if reply_stops_the_fanout(rep)),
+            );
+            let tripped_any = outcomes.iter().flatten().any(|(_, tripped)| *tripped);
 
-            run_digest_test_hook("after_worker_reply");
             let binding = closure.binding();
             // A worker whose env is not proven to hold the hashed bytes is killed: its
             // in-process env cache is labelled with this digest, and uncacheable Lake
             // inputs pool nothing warmed (r1 finding 1, the serial arm's predicate). An
-            // `Unused` worker goes back exactly as it was acquired.
-            for (mut w, fate) in finished_workers {
-                match fate {
-                    QueueWorkerFate::Healthy
-                        if binding == ClosureBinding::Bound && !lake_inputs_uncacheable =>
-                    {
-                        w.warm_imports
-                            .insert(imports_csv.clone(), closure_pool_digest.clone());
-                        return_worker_to_pool(pool_mutex, fanout_pool_key.clone(), w);
+            // `Unused` worker goes back exactly as it was acquired. First-round workers
+            // return before the retry round runs, so the live count stays bounded by
+            // the granted permits (review F1).
+            let pool_worker = |mut w: ZygoteChild, fate: QueueWorkerFate| match fate {
+                QueueWorkerFate::Healthy
+                    if binding == ClosureBinding::Bound && !lake_inputs_uncacheable =>
+                {
+                    w.warm_imports
+                        .insert(imports_csv.clone(), closure_pool_digest.clone());
+                    return_worker_to_pool(pool_mutex, w);
+                }
+                QueueWorkerFate::Unused => return_worker_to_pool(pool_mutex, w),
+                _ => drop(w),
+            };
+            for (w, fate) in finished_workers {
+                pool_worker(w, fate);
+            }
+
+            // H2.3 (review F1): the crash retry runs on this thread
+            // (`spawn_zygote_worker` holds the non-Sync store handle) over the slices
+            // the first round left crashed or never scheduled, on a fresh crew of at
+            // most `permits.len()` workers sharing one queue — never one cold spawn per
+            // slice. A timeout or a closure-wide fatal reply skips it (the failure
+            // already proves the run), and so does an RSS-watchdog trip anywhere — the
+            // serial arm's `!tripped` rule: a respawn would exceed the same ceiling.
+            // The round stops at the first re-crash or disqualifying reply.
+            if !timed_out_any && !fatal_stop_any && !tripped_any {
+                let missing: Vec<usize> = (0..req_lines.len())
+                    .filter(|&idx| {
+                        matches!(
+                            outcomes.get(idx),
+                            Some(Some((WorkerReqOutcome::Crashed(_), false))) | Some(None)
+                        )
+                    })
+                    .collect();
+                if !missing.is_empty() && std::time::Instant::now() < deadline {
+                    let mut retry_workers: Vec<ZygoteChild> = Vec::new();
+                    while retry_workers.len() < permits.len().min(missing.len()) {
+                        match spawn_zygote_worker(pool_rlimit_mb) {
+                            Ok(w) => retry_workers.push(w),
+                            Err(e) => {
+                                if spawn_shortfall.is_none() {
+                                    spawn_shortfall = Some(e);
+                                }
+                                break;
+                            }
+                        }
                     }
-                    QueueWorkerFate::Unused => {
-                        return_worker_to_pool(pool_mutex, fanout_pool_key.clone(), w);
+                    if !retry_workers.is_empty() {
+                        let (retry_finished, retry_outcomes) = {
+                            let req_lines_ref = &req_lines;
+                            let run_capped = &run_capped;
+                            let missing_ref = &missing;
+                            run_request_queue_over_workers(
+                                retry_workers,
+                                missing_ref.len(),
+                                |res: &(WorkerReqOutcome, bool)| {
+                                    !matches!(res.0, WorkerReqOutcome::Reply(_))
+                                        || matches!(&res.0, WorkerReqOutcome::Reply(r) if reply_stops_the_fanout(r))
+                                },
+                                |w: &mut ZygoteChild, qidx: usize| {
+                                    let (res, tripped) =
+                                        run_capped(w, &req_lines_ref[missing_ref[qidx]]);
+                                    let fate = worker_fate(&res);
+                                    ((res, tripped), fate)
+                                },
+                            )
+                        };
+                        for (qidx, retry_res) in retry_outcomes.into_iter().enumerate() {
+                            if let Some((res, tripped)) = retry_res {
+                                let idx = missing[qidx];
+                                // The crash was recovered: withdraw its recorded exit
+                                // status, as the serial arm does.
+                                if !matches!(res, WorkerReqOutcome::Crashed(_)) {
+                                    if let Some(Some((WorkerReqOutcome::Crashed(diag), _))) =
+                                        outcomes.get(idx)
+                                    {
+                                        diag.forgive();
+                                    }
+                                }
+                                outcomes[idx] = Some((res, tripped));
+                            }
+                        }
+                        for (w, fate) in retry_finished {
+                            pool_worker(w, fate);
+                        }
                     }
-                    _ => drop(w),
                 }
             }
             drop(permits);
+
+            run_digest_test_hook("after_worker_reply");
             let mut replies = Vec::with_capacity(req_lines.len());
             let mut first_crash: Option<WorkerCrashDiagnostics> = None;
             for res in outcomes {
@@ -1822,24 +1944,16 @@ pub(super) fn eval_with_zygote_pool_attempt(
                     executed_identity,
                 ));
             }
-            // H2.3: a fatal-reply stop leaves unscheduled slots, and the
-            // collected replies already carry the real failure — surface them through
-            // the combine instead of a generic lost-slices error. A shortfall with every
-            // collected reply healthy still fails closed.
-            let has_failing_reply = replies.iter().any(|r| {
-                !r.import_ok
-                    || r.errors
-                        .iter()
-                        .any(|e| e == RUNTIME_PANIC_ERR || e.contains("importsCsv changed"))
-            });
-            anyhow::ensure!(
-                replies.len() == req_lines.len() || has_failing_reply,
-                "cross-file replay fan-out lost {} of {} slice replies (fail-closed)",
-                req_lines.len() - replies.len(),
-                req_lines.len()
-            );
+            // H2.3 (review F4): completeness is part of the verdict — a fatal stop
+            // leaves unscheduled slices, and the combined reply says so: `ok` holds only
+            // when every slice replied, and the shortfall is named as an error beside
+            // whatever failure stopped the run (the collected replies still carry the
+            // real diagnostics). A field-less reply that deserializes with defaults can
+            // therefore never pass blocks that were never checked.
+            let unchecked_err =
+                fanout_unchecked_error(replies.len(), req_lines.len(), spawn_shortfall.as_ref());
             let import_ok = replies.iter().all(|r| r.import_ok);
-            let ok = replies.iter().all(|r| r.ok);
+            let ok = unchecked_err.is_none() && replies.iter().all(|r| r.ok);
             let kernel_gate_active = replies.iter().all(|r| r.kernel_gate_active);
             let env_cache_hit = replies.iter().all(|r| r.env_cache_hit);
             let prefix_cache_hit = replies.iter().all(|r| r.prefix_cache_hit);
@@ -1890,6 +2004,9 @@ pub(super) fn eval_with_zygote_pool_attempt(
                         used_constants.push(c);
                     }
                 }
+            }
+            if let Some(e) = unchecked_err {
+                errors.push(e);
             }
             if !sorry_decls.is_empty() {
                 used_sorry = true;
@@ -2051,7 +2168,10 @@ pub(super) fn eval_with_zygote_pool_attempt(
             .lock()
             .map_err(|_| anyhow::anyhow!("ZygotePool mutex poisoned"))?;
         let mut selected: Option<ZygoteChild> = None;
-        let matching_keys: Vec<(String, String, String)> = vec![pool_key.clone()];
+        // H2.3 (review F5): a serial budgeted request runs under the uniform cap, so it
+        // takes warm workers from the entry that names it.
+        let serial_pool_key = cap_keyed_pool_key(effective_cap(None));
+        let matching_keys: Vec<(String, String, String)> = vec![serial_pool_key.clone()];
         for k in &matching_keys {
             if let Some(vec) = pool.get_mut(k) {
                 vec.retain(|w| {
@@ -2143,7 +2263,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
             }
         }
         if selected.is_none() {
-            if let Some(vec) = pool.get_mut(&pool_key) {
+            if let Some(vec) = pool.get_mut(&serial_pool_key) {
                 if let Some(pos) = vec.iter().rposition(|w| w.warm_imports.is_empty()) {
                     selected = Some(vec.swap_remove(pos));
                 }
@@ -2217,15 +2337,11 @@ pub(super) fn eval_with_zygote_pool_attempt(
         WorkerReqOutcome::Reply(rep) => {
             run_digest_test_hook("after_worker_reply");
             let binding = closure.binding();
-            let unusable = rep
-                .errors
-                .iter()
-                .any(|e| e == RUNTIME_PANIC_ERR || e.contains("importsCsv changed"));
             // Only a worker proven to have imported the hashed bytes stays warm: its env cache
-            // and every verdict are labelled with `imported_digest`.
+            // and every verdict are labelled with `imported_digest` (H2.3 review F9: the
+            // shared `reply_disqualifies_worker` predicate is the fan-out's too).
             if binding == ClosureBinding::Bound
-                && rep.import_ok
-                && !unusable
+                && !reply_disqualifies_worker(&rep)
                 && !lake_inputs_uncacheable
             {
                 w.warm_imports
@@ -2259,7 +2375,7 @@ pub(super) fn eval_with_zygote_pool_attempt(
                         }
                     }
                 }
-                return_worker_to_pool(pool_mutex, pool_key, w);
+                return_worker_to_pool(pool_mutex, w);
             } else {
                 drop(w);
             }
@@ -3404,4 +3520,50 @@ pub fn try_local_zygote_eval_with_args(
         }
     }
     Ok(outcome.map(|env| env.reply))
+}
+
+/// H2.3 (review F8): the production fan-out width and slice sizing, pinned without Lean.
+#[cfg(test)]
+mod fanout_plan_tests {
+    use super::*;
+
+    #[test]
+    fn fanout_width_is_the_plan_clamped_by_the_one_budget() {
+        // The budget object that sizes the per-worker share also clamps the width, so a
+        // 6-block plan under a 2-worker budget runs 2 wide (review F3's over-commit
+        // example: 6 workers each capped from a 2-worker share).
+        assert_eq!(fanout_width(6, 2), 2);
+        assert_eq!(fanout_width(2, 6), 2);
+        assert_eq!(fanout_width(4, 4), 4);
+        // Degenerate inputs stay at least one wide; the caller falls through to the
+        // serial arm below a width of two.
+        assert_eq!(fanout_width(0, 2), 1);
+        assert_eq!(fanout_width(2, 0), 1);
+        // The real resolution: an explicit memory budget clamps requested jobs by the
+        // per-worker estimate before the width ever sees them.
+        let budget = replay_worker_budget_from(Some(6), Some(8192), 64, 4096, false);
+        assert_eq!(budget.parallelism, 2);
+        assert_eq!(fanout_width(6, budget.parallelism), 2);
+    }
+
+    #[test]
+    fn fanout_slice_len_splits_evenly_and_honors_the_batch_cap() {
+        assert_eq!(fanout_slice_len(6, 2, 32), 3);
+        assert_eq!(fanout_slice_len(6, 2, 1), 1);
+        assert_eq!(fanout_slice_len(5, 4, 32), 2);
+        assert_eq!(fanout_slice_len(2, 2, 32), 1);
+        // Zero-guards: a degenerate width or cap never panics and never returns zero.
+        assert_eq!(fanout_slice_len(4, 0, 0), 1);
+    }
+
+    #[test]
+    fn fanout_unchecked_error_names_the_shortfall_and_the_spawn_failure() {
+        assert_eq!(fanout_unchecked_error(6, 6, None), None);
+        let msg = fanout_unchecked_error(2, 6, None).unwrap();
+        assert!(msg.contains("4 of 6 slices unchecked"), "{msg}");
+        let spawn_err = anyhow::anyhow!("spawn blew up");
+        let msg = fanout_unchecked_error(0, 3, Some(&spawn_err)).unwrap();
+        assert!(msg.contains("3 of 3 slices unchecked"), "{msg}");
+        assert!(msg.contains("spawn blew up"), "{msg}");
+    }
 }

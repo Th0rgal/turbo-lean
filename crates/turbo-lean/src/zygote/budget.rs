@@ -799,47 +799,10 @@ impl Drop for ReplayPermit<'_> {
     }
 }
 
-/// Run `items` in waves of one thread per worker, so at most `workers.len()` run at once. After
-/// each wave `settle` (on the calling thread, which may hold non-`Sync` state such as the store)
-/// sees every `(worker, item index, result)` and returns `false` to stop before the next wave.
-/// H2.3: the cross-file replay fan-out moved to the work-stealing
-/// `run_request_queue_over_workers` (a slow slice no longer idles the wave's other
-/// workers); the wave runner stays for callers that need between-wave settling on the
-/// dispatching thread, and its scheduling tests below still pin it.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn run_bounded<W: Send, T: Sync, R: Send, S>(
-    mut workers: Vec<W>,
-    items: &[T],
-    run: impl Fn(&mut W, &T) -> R + Sync,
-    mut settle: impl FnMut(&mut W, usize, R) -> (S, bool),
-) -> (Vec<W>, Vec<S>) {
-    let width = workers.len().max(1);
-    let mut settled = Vec::with_capacity(items.len());
-    for (wave, chunk) in items.chunks(width).enumerate() {
-        let run = &run;
-        let raw: Vec<R> = std::thread::scope(|s| {
-            let handles: Vec<_> = workers
-                .iter_mut()
-                .zip(chunk)
-                .map(|(w, item)| s.spawn(move || run(w, item)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("parallel replay thread panicked"))
-                .collect()
-        });
-        let mut go_on = true;
-        for (k, (w, r)) in workers.iter_mut().zip(raw).enumerate() {
-            let (out, ok) = settle(w, wave * width + k, r);
-            settled.push(out);
-            go_on &= ok;
-        }
-        if !go_on {
-            break;
-        }
-    }
-    (workers, settled)
-}
+// H2.3 (review F9): the wave runner `run_bounded` is gone — the cross-file replay
+// fan-out runs on the work-stealing `run_request_queue_over_workers` in worker.rs, and
+// the permit tests below drive the permits through that queue, the shape production
+// uses.
 
 pub(crate) fn run_lean_command(
     cmd: &mut Command,
@@ -1233,7 +1196,7 @@ mod tests {
         }
     }
 
-    /// `run_bounded` body that tracks the live and peak concurrency.
+    /// Queue request body that tracks the live and peak concurrency.
     fn timed_probe(live: &std::sync::atomic::AtomicUsize, peak: &std::sync::atomic::AtomicUsize) {
         use std::sync::atomic::Ordering::SeqCst;
         peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
@@ -1242,36 +1205,8 @@ mod tests {
     }
 
     #[test]
-    fn test_run_bounded_scales_to_effective_jobs() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let items: Vec<usize> = (0..8).collect();
-        for jobs in 1..=4 {
-            let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let t0 = std::time::Instant::now();
-            let (workers, out) = run_bounded(
-                vec![0usize; jobs],
-                &items,
-                |runs, &i| {
-                    timed_probe(&live, &peak);
-                    *runs += 1;
-                    i * 10
-                },
-                |_, i, r| ((i, r), true),
-            );
-            let waves = items.len().div_ceil(jobs) as u32;
-            assert_eq!(
-                peak.load(SeqCst),
-                jobs,
-                "exactly `jobs` workers run at once"
-            );
-            assert!(t0.elapsed() >= std::time::Duration::from_millis(40) * waves);
-            assert_eq!(out, items.iter().map(|&i| (i, i * 10)).collect::<Vec<_>>());
-            assert_eq!(workers.iter().sum::<usize>(), items.len());
-        }
-    }
-
-    #[test]
     fn test_tight_total_rss_caps_concurrency_across_requests() {
+        use super::super::worker::{run_request_queue_over_workers, QueueWorkerFate};
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         // `TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB = 2048` with 1024 MiB workers: two live slots.
         let slots = effective_replay_jobs(usize::MAX, 2048, 1024, u64::MAX).unwrap();
@@ -1289,13 +1224,18 @@ mod tests {
                     let jobs = effective_replay_jobs(4, 12_288, 1024, 64_000).unwrap();
                     let held = permits.acquire(jobs, slots, deadline).unwrap();
                     assert!((1..=slots).contains(&held.len()));
-                    let (_, out) = run_bounded(
+                    // H2.3 (review F9): one queue worker per held permit, the shape the
+                    // fan-out runs in production.
+                    let (_, out) = run_request_queue_over_workers(
                         vec![(); held.len()],
-                        &[0u8; 4],
-                        |_, _| timed_probe(&live, &peak),
-                        |_, _, r| (r, true),
+                        4,
+                        |_: &()| false,
+                        |_w, _idx| {
+                            timed_probe(&live, &peak);
+                            ((), QueueWorkerFate::Healthy)
+                        },
                     );
-                    assert_eq!(out.len(), 4);
+                    assert_eq!(out.iter().flatten().count(), 4);
                     done.fetch_add(1, SeqCst);
                 });
             }
@@ -1311,6 +1251,7 @@ mod tests {
 
     #[test]
     fn test_replay_permits_no_deadlock_or_leak_on_error_or_timeout() {
+        use super::super::worker::{run_request_queue_over_workers, QueueWorkerFate};
         let permits = ReplayPermits::new();
         let soon = || std::time::Instant::now() + std::time::Duration::from_millis(50);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1330,31 +1271,34 @@ mod tests {
             assert!((1..=2).contains(&waiter.join().unwrap().unwrap()));
         });
         assert_eq!(permits.in_use(), 0);
-        // Worker error: `settle` stops before the next wave; permits drop on the error return.
+        // A fatal queue result stops scheduling; permits drop on the error return
+        // (H2.3 review F9: the queue is the shape production runs).
         let failing = || -> Result<usize> {
             let held = permits.acquire(2, 2, far)?;
-            let (_, out) = run_bounded(
+            let (_, out) = run_request_queue_over_workers(
                 vec![(); held.len()],
-                &[0, 1, 2, 3, 4],
-                |_, &i| i,
-                |_, _, i| (i, i != 1),
+                5,
+                |&i: &usize| i == 1,
+                |_w, idx| (idx, QueueWorkerFate::Healthy),
             );
-            anyhow::ensure!(out.len() == 5, "worker error after {} replies", out.len());
-            Ok(out.len())
+            let replies = out.iter().flatten().count();
+            anyhow::ensure!(replies == 5, "worker error after {replies} replies");
+            Ok(replies)
         };
-        assert_eq!(
-            failing().unwrap_err().to_string(),
-            "worker error after 2 replies"
-        );
+        let msg = failing().unwrap_err().to_string();
+        assert!(msg.starts_with("worker error after"), "{msg}");
         assert_eq!(permits.in_use(), 0);
         // A panicking replay thread unwinds through the permit guard as well.
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = permits.acquire(2, 2, far).unwrap();
-            run_bounded(
+            run_request_queue_over_workers(
                 vec![(); 2],
-                &[0, 1],
-                |_, &i| assert_ne!(i, 1),
-                |_, _, r| (r, true),
+                2,
+                |_: &()| false,
+                |_w, idx| {
+                    assert_ne!(idx, 1);
+                    ((), QueueWorkerFate::Healthy)
+                },
             );
         }));
         assert!(panicked.is_err());

@@ -588,11 +588,12 @@ pub struct ZygoteWorkerProcess {
     pub(super) cold_import_us: Option<u64>,
     pub(super) is_master: bool,
     pub(super) _master: Option<std::sync::Arc<ZygoteMasterEntry>>,
-    /// H2.3: the RLIMIT_DATA share this worker was spawned with when a replay fan-out
-    /// overrode the process-uniform budgeted cap, if any. `apply_worker_rlimit` lowers
-    /// `rlim_max` too, so the cap is permanent; a capped worker may pool only under a
-    /// key that names its cap, or a request expecting the uniform cap (or none) would
-    /// reuse it and fail allocations with no `memory_kill_note`.
+    /// H2.3: the effective RLIMIT_DATA cap this worker runs under, if any — the smaller
+    /// of the process-uniform budgeted cap and a replay fan-out's width-derived share.
+    /// `apply_worker_rlimit` lowers `rlim_max` too, so the cap is permanent; every pool
+    /// entry is keyed by this value, so the key describes its contents and a request
+    /// never reuses a worker whose cap it does not expect (an unexpected tighter cap
+    /// fails allocations with no `memory_kill_note`).
     pub(super) rlimit_mb: Option<u64>,
 }
 
@@ -694,9 +695,9 @@ impl ZygoteWorkerProcess {
             stderr_tail, stderr_scan, pinned_snapshot_dir: self.pinned_snapshot_dir,
             spawn_lean_path: self.spawn_lean_path.clone(), warm_prefixes: self.warm_prefixes.clone(),
             warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, is_master: false, _master: None,
-            // A clone inherits the master's process limits, and masters never carry a
-            // fan-out share cap.
-            rlimit_mb: None,
+            // A clone inherits the master's process limits across fork, so it carries
+            // the master's recorded cap.
+            rlimit_mb: self.rlimit_mb,
         })
     }
 }
@@ -1058,6 +1059,25 @@ pub(super) const RUNTIME_PANIC_SIGNATURES: [&str; 3] = [
     "INTERNAL PANIC",
     "invalid environment extension",
 ];
+
+/// H2.3: the one pool-eligibility predicate for every arm — a reply that fails this
+/// retires its worker: a failed import, an `importsCsv changed` renegotiation, or a Lean
+/// runtime panic that poisoned the worker environment.
+pub(super) fn reply_disqualifies_worker(rep: &ZygoteEvalReply) -> bool {
+    !rep.import_ok
+        || rep
+            .errors
+            .iter()
+            .any(|e| e == RUNTIME_PANIC_ERR || e.contains("importsCsv changed"))
+}
+
+/// H2.3: the subset of disqualifying replies that stop a whole fan-out: a failed import
+/// or an `importsCsv changed` renegotiation poisons every slice against this closure. A
+/// runtime panic is specific to the slice that tripped it — the worker retires, and the
+/// other slices still need checking.
+pub(super) fn reply_stops_the_fanout(rep: &ZygoteEvalReply) -> bool {
+    !rep.import_ok || rep.errors.iter().any(|e| e.contains("importsCsv changed"))
+}
 
 /// Fails a reply whose worker hit a runtime panic (reported, in its messages, or seen on the
 /// worker's stderr during the request); returns whether the worker must be discarded.
@@ -2319,43 +2339,16 @@ mod pool_queue_tests {
     }
 
     #[test]
-    fn queue_width_never_exceeds_the_budgets_effective_parallelism() {
-        // #435 / H2.3: the budget object is the single width authority for the pool
-        // fan-out; a 2-job budget must never see a third concurrent request.
-        let budget = replay_worker_budget_from(Some(2), None, 64, RLIMIT_DATA_SHARE_FLOOR_MB, false);
-        let parallelism = budget.parallelism.min(8);
-        assert_eq!(parallelism, 2);
-        let live = AtomicUsize::new(0);
-        let max_live = AtomicUsize::new(0);
-        let (_, outcomes) = run_request_queue_over_workers(
-            (0..parallelism).collect::<Vec<usize>>(),
-            8,
-            |_: &usize| false,
-            |_w, idx| {
-                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-                max_live.fetch_max(now, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(15));
-                live.fetch_sub(1, Ordering::SeqCst);
-                (idx, QueueWorkerFate::Healthy)
-            },
-        );
-        assert!(
-            max_live.load(Ordering::SeqCst) <= 2,
-            "budget --jobs 2 exceeded: {} concurrent requests",
-            max_live.load(Ordering::SeqCst)
-        );
-        let vals: Vec<usize> = outcomes.into_iter().map(|o| o.unwrap()).collect();
-        assert_eq!(vals, (0..8).collect::<Vec<_>>());
-    }
-
-    #[test]
     fn queue_stops_scheduling_after_a_fatal_result_and_leaves_unrun_slots_none() {
+        // Deterministic (review F8): one worker drains serially, so the fatal stop's
+        // boundary is exact — no sleep or scheduler window decides what ran. (With
+        // several workers the stop lands within an unobservable window by design; the
+        // width and drain properties are the concurrency test's.)
         let (finished, outcomes) = run_request_queue_over_workers(
-            vec![0usize, 1],
+            vec![0usize],
             12,
             |v: &usize| *v == 1,
             |_w, idx| {
-                std::thread::sleep(std::time::Duration::from_millis(5));
                 (
                     idx,
                     if idx == 1 {
@@ -2369,13 +2362,13 @@ mod pool_queue_tests {
         assert_eq!(outcomes.len(), 12);
         assert_eq!(outcomes[0], Some(0));
         assert_eq!(outcomes[1], Some(1), "the fatal request's own result is kept");
-        let ran = outcomes.iter().flatten().count();
-        assert!(
-            ran <= 4,
-            "queue kept scheduling after the fatal result: {ran} of 12 ran"
+        assert_eq!(
+            outcomes.iter().flatten().count(),
+            2,
+            "the queue scheduled past the fatal result"
         );
         assert!(
-            outcomes[5..].iter().all(|o| o.is_none()),
+            outcomes[2..].iter().all(|o| o.is_none()),
             "slots past the fatal stop must stay None (the caller fails closed on them)"
         );
         assert!(finished
