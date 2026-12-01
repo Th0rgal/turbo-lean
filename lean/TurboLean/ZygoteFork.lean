@@ -4,7 +4,7 @@
   The Lake library target (`lean/TurboLean/ZygoteFork.lean`) stays 100% pure Lean 4 so every
   declaration in `lean/TurboLean/` satisfies the zero-FFI / zero-axiom CI & `.olean` kernel gates.
   When `crates/turbo-lean/src/zygote.rs` compiles the cached `turbo_zygote_*` worker binary in its
-  private scratch directory, it substitutes `crates/turbo-lean/src/zygote_fork_posix.lean`, wiring
+  private scratch directory on Linux, it substitutes `crates/turbo-lean/src/zygote_fork_posix.lean`, wiring
   the quiesced-task-manager POSIX `fork` CoW pool over `CompactedRegion`-backed `Lean.Environment`s.
 -/
 import Lean.Environment

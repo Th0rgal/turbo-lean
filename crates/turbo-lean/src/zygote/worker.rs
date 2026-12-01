@@ -11,7 +11,11 @@ use super::*;
 
 pub(super) const BLAKE3_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/Blake3.lean");
 pub(super) const STATEMENT_HASH_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/StatementHash.lean");
+// `zygote_fork_posix.lean` needs glibc's `__errno_location` and `prctl`; other hosts embed the sequential fallback.
+#[cfg(target_os = "linux")]
 pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../zygote_fork_posix.lean");
+#[cfg(not(target_os = "linux"))]
+pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteFork.lean");
 pub(super) const ZYGOTE_WORKER_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
 
 #[derive(Debug, Clone, Copy)]
