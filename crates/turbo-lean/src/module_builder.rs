@@ -62,6 +62,25 @@ mod tests {
         dir: &Path,
         files: &[(&str, &str)],
     ) -> Result<(PathBuf, PathBuf)> {
+        make_git_pinned_dep_project(
+            dir,
+            files,
+            (
+                "lakefile.toml",
+                "name = \"dep_lint\"\ndefaultTargets = [\"DepLint\"]\n[[lean_lib]]\nname = \"DepLint\"\n",
+            ),
+            &[],
+        )
+    }
+
+    /// `make_git_pinned_lint_dep_project` with the dependency's Lake config `(file name, text)`
+    /// and extra git-tracked `(relative path, contents)` files.
+    fn make_git_pinned_dep_project(
+        dir: &Path,
+        files: &[(&str, &str)],
+        dep_config: (&str, &str),
+        extra_files: &[(&str, &str)],
+    ) -> Result<(PathBuf, PathBuf)> {
         let dep_origin = dir.join("dep_origin");
         let proj = dir.join("proj");
         let dep = proj.join(".lake/packages/dep_lint");
@@ -70,10 +89,12 @@ mod tests {
         let tc = "leanprover/lean4:v4.35.0\n";
         fs::write(dep_origin.join("lean-toolchain"), tc)?;
         fs::write(proj.join("lean-toolchain"), tc)?;
-        fs::write(
-            dep_origin.join("lakefile.toml"),
-            "name = \"dep_lint\"\ndefaultTargets = [\"DepLint\"]\n[[lean_lib]]\nname = \"DepLint\"\n",
-        )?;
+        fs::write(dep_origin.join(dep_config.0), dep_config.1)?;
+        for (rel, body) in extra_files {
+            let path = dep_origin.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, body)?;
+        }
         let mut root_imports = String::new();
         for (name, body) in files {
             fs::write(dep_origin.join(format!("DepLint/{name}.lean")), body)?;
@@ -132,7 +153,7 @@ mod tests {
                 "packages": [{
                     "type": "git", "scope": "", "name": "dep_lint",
                     "manifestFile": "lake-manifest.json", "rev": rev, "inherited": false,
-                    "configFile": "lakefile.toml", "inputRev": rev,
+                    "configFile": dep_config.0, "inputRev": rev,
                     "url": dep_origin.to_string_lossy()
                 }]
             })
@@ -272,6 +293,81 @@ mod tests {
 
         set_trust("");
         assert_eq!(crate::splitter::current_kernel_policy_digest(), default_digest);
+        unmark_trusted_snapshot_root(&dir);
+        crate::zygote::purge_snapshot_dir(&dir);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// ProofWidgets shape: a pinned dependency library with a `needs` custom target turbo-lean cannot
+    /// build, whose component embeds a git-tracked JS file with `include_str`. Without
+    /// `[host_effects] trust` its Lake `.olean` is not reused, so the DAG reaches the
+    /// custom-target refusal; the error then names the host-reading module and the trust list.
+    #[test]
+    fn test_custom_target_refusal_names_untrusted_host_reader_of_pinned_dep() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "");
+        let dir = make_temp_test_dir("custom_target_host_reader");
+        let (proj, _dep) = make_git_pinned_dep_project(
+            &dir,
+            &[
+                (
+                    "Comp",
+                    "def js : String := include_str \"..\" / \"widget\" / \"comp.js\"\n",
+                ),
+                ("Plain", "def p : Nat := 1\n"),
+            ],
+            (
+                "lakefile.lean",
+                "import Lake\nopen Lake DSL System\npackage dep_lint\ntarget widgetJsAll pkg : Unit :=\n  pure ()\n@[default_target]\nlean_lib DepLint where\n  needs := #[widgetJsAll]\n",
+            ),
+            &[("widget/comp.js", "export default 1;\n")],
+        )?;
+        fs::write(proj.join("App.lean"), "import App.Use\n")?;
+        let dag_err = |imports: &str| -> Result<String> {
+            fs::write(
+                proj.join("App/Use.lean"),
+                format!("{imports}\ndef x : Nat := 1\n"),
+            )?;
+            let cfg = resolve_project_config(&proj)?;
+            Ok(format!(
+                "{:#}",
+                build_module_dag(&cfg, &[]).expect_err("custom target refused")
+            ))
+        };
+        let hint = "`[host_effects] trust`";
+
+        let msg = dag_err("import DepLint.Comp")?;
+        assert!(msg.contains("custom target `widgetJsAll`"), "{msg}");
+        assert!(
+            msg.contains(hint) && msg.contains("Lake's `.olean` of `DepLint.Comp`"),
+            "{msg}"
+        );
+        // A trusted reader is not blamed; the refusal itself stays (nothing was built here).
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "DepLint.*");
+        let msg = dag_err("import DepLint.Comp")?;
+        assert!(
+            msg.contains("custom target `widgetJsAll`") && !msg.contains(hint),
+            "{msg}"
+        );
+        // A module of the same library that reads nothing gets no hint either.
+        std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "");
+        let msg = dag_err("import DepLint.Plain")?;
+        assert!(
+            msg.contains("custom target `widgetJsAll`") && !msg.contains(hint),
+            "{msg}"
+        );
+
         unmark_trusted_snapshot_root(&dir);
         crate::zygote::purge_snapshot_dir(&dir);
         let _ = fs::remove_dir_all(&dir);

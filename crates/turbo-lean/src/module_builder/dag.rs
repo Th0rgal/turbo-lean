@@ -8795,6 +8795,46 @@ pub(crate) fn resolve_requested_exe_link_targets(
     (exe_targets, module_prep_targets)
 }
 
+/// First module, in import order from `spec`, of a clean git-pinned dependency in `spec`'s
+/// dependency-package import closure whose host reads keep turbo-lean from reusing its Lake-built
+/// `.olean` (`source_ineligible_for_stamp_reuse`); `[host_effects] trust` can admit such a module.
+/// Diagnostic only: names why a dependency module fell through to a DAG node.
+fn untrusted_host_reader_in_dep_closure(
+    cfg: &ProjectConfig,
+    spec: &DiscoveredModuleSpec,
+    memo: &mut DepClosureMemo,
+) -> Option<String> {
+    let mut visited: HashSet<(PathBuf, String)> = HashSet::new();
+    let mut queue: VecDeque<DiscoveredModuleSpec> = VecDeque::from([spec.clone()]);
+    while let Some(cur) = queue.pop_front() {
+        if cur.is_root_pkg || !visited.insert((cur.pkg_root.clone(), cur.module_name.clone())) {
+            continue;
+        }
+        let Ok(src) = fs::read_to_string(&cur.src_path) else {
+            continue;
+        };
+        let clean_pinned = fs::canonicalize(&cur.pkg_root)
+            .is_ok_and(|root| pkg_root_is_clean_git_pinned_dep(cfg, &root));
+        if clean_pinned
+            && source_ineligible_for_stamp_reuse(
+                cfg,
+                &cur.pkg_root,
+                &cur.module_name,
+                &cur.src_path,
+                &src,
+            )
+        {
+            return Some(cur.module_name);
+        }
+        for imp in parse_header_info(&src).imports {
+            if let [sub] = memo.resolve_dep_pkg_matches(cfg, &imp) {
+                queue.push_back(sub.clone());
+            }
+        }
+    }
+    None
+}
+
 pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
     cfg: &ProjectConfig,
     initial_spec: &DiscoveredModuleSpec,
@@ -10066,11 +10106,23 @@ pub(super) fn build_module_dag_inner(
             // not happen for a module Lake would build differently.
             if let Some(why) = &spec.unsupported {
                 let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                let reuse_hint = if is_untrusted || spec.is_root_pkg {
+                    String::new()
+                } else {
+                    untrusted_host_reader_in_dep_closure(cfg, &spec, &mut dep_closure_memo)
+                        .map(|m| format!(
+                            "; turbo-lean builds it only because it did not reuse Lake's `.olean` of `{m}`: \
+                             that source reads host state (e.g. `include_str`) and `[host_effects] trust` \
+                             in turbo-lean.toml does not list it (`ci-verify` reads that list only with `--base`)"
+                        ))
+                        .unwrap_or_default()
+                };
                 anyhow::bail!(
-                "Cannot build module `{}` of package `{}` like Lake ({}): fail-closed static Lake config gate",
+                "Cannot build module `{}` of package `{}` like Lake ({}): fail-closed static Lake config gate{}",
                 spec.module_name,
                 spec.pkg_name,
-                why
+                why,
+                reuse_hint
             );
             }
             let src = fs::read_to_string(&spec.src_path).with_context(|| {
