@@ -4133,6 +4133,119 @@ use super::*;
     }
 
     #[test]
+    fn test_memory_cap_error_classification_distinguishes_definite_from_signal() {
+        // The broad predicate matches BOTH kill-note texts (the
+        // union-replay early return wants either attribution surfaced); the definite
+        // predicate matches only the allocation-failure note, so a SIGSEGV/SIGABRT
+        // ("may have been" out of memory) keeps the bisection that isolates the
+        // failing module while a proven cap hit skips it. The notes are built through
+        // `memory_kill_note` itself, so the test pins the real texts the predicates
+        // classify, never a copy that could drift.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // A raw wait status of 11 is "killed by SIGSEGV".
+            let sig_status = std::process::ExitStatus::from_raw(11);
+            let note = ReplayWorkerBudget::memory_kill_note(&sig_status, "", Some(4096));
+            assert!(note.contains("per-worker cap of"), "signal note text: {note}");
+            let err = anyhow::anyhow!("{}", note.trim_start());
+            assert!(ReplayWorkerBudget::error_names_memory_cap(&err));
+            assert!(
+                !ReplayWorkerBudget::error_names_definite_memory_cap(&err),
+                "a signal death with no allocation signature is never a DEFINITE cap \
+                 hit: {note}"
+            );
+            // An ABORT that delivers an allocation failure (an
+            // uncaught `std::bad_alloc` reaches `std::terminate` and dies SIGABRT with
+            // the signature on stderr) is a DEFINITE cap hit — the stderr check runs
+            // before the signal check, so the abort does not mask it.
+            let abort_status = std::process::ExitStatus::from_raw(6);
+            let abort_note =
+                ReplayWorkerBudget::memory_kill_note(&abort_status, "std::bad_alloc", Some(4096));
+            assert!(
+                abort_note.contains("per-worker memory cap of")
+                    && abort_note.contains("signal 6"),
+                "abort-with-signature note text: {abort_note}"
+            );
+            let abort_err = anyhow::anyhow!("{}", abort_note.trim_start());
+            assert!(ReplayWorkerBudget::error_names_memory_cap(&abort_err));
+            assert!(
+                ReplayWorkerBudget::error_names_definite_memory_cap(&abort_err),
+                "SIGABRT delivering bad_alloc is definite: {abort_note}"
+            );
+            // A raw wait status of 1 << 8 is "exited with code 1".
+            let fail_status = std::process::ExitStatus::from_raw(1 << 8);
+            let alloc_note =
+                ReplayWorkerBudget::memory_kill_note(&fail_status, "std::bad_alloc", Some(4096));
+            assert!(
+                alloc_note.contains("per-worker memory cap of"),
+                "alloc note text: {alloc_note}"
+            );
+            let alloc_err = anyhow::anyhow!("{}", alloc_note.trim_start());
+            assert!(ReplayWorkerBudget::error_names_memory_cap(&alloc_err));
+            assert!(ReplayWorkerBudget::error_names_definite_memory_cap(&alloc_err));
+        }
+        let unrelated = anyhow::anyhow!("lean worker exited with status 1");
+        assert!(!ReplayWorkerBudget::error_names_memory_cap(&unrelated));
+        assert!(!ReplayWorkerBudget::error_names_definite_memory_cap(&unrelated));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_command_timeout_error_is_typed_for_budget_attribution() {
+        // Timeout attribution is a downcast on `CommandTimedOut`, never string
+        // matching, so the replay/audit/compile sites can name their own knob.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let err = crate::module_builder::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_millis(50),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::module_builder::CommandTimedOut>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(err.to_string().contains("timed out after"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_memory_cap_error_classification_for_scheduler_fallback() {
+        // The scheduler returns a capped replay's failure to its
+        // caller (instead of silently redoing the work through the audit fallback) when
+        // the error is a typed timeout or carries the memory-cap attribution; this pins
+        // the classification helper against the exact phrases `memory_kill_note` writes.
+        use std::os::unix::process::ExitStatusExt;
+        let unrelated = anyhow::anyhow!("plain replay failure, no cap context");
+        assert!(!ReplayWorkerBudget::error_names_memory_cap(&unrelated));
+        let definite = anyhow::anyhow!(
+            "replay failed:{}",
+            ReplayWorkerBudget::memory_kill_note(
+                &std::process::ExitStatus::from_raw(1 << 8),
+                "terminate called after throwing an instance of 'std::bad_alloc'",
+                Some(512),
+            )
+        );
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&definite));
+        let maybe = anyhow::anyhow!(
+            "replay failed:{}",
+            ReplayWorkerBudget::memory_kill_note(
+                &std::process::ExitStatus::from_raw(libc::SIGKILL),
+                "",
+                Some(512),
+            )
+        );
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&maybe));
+        // The scheduler sees contexts stacked on the root error; the attribution stays
+        // visible through the chain format.
+        let wrapped = definite.context("scheduler pre-replay");
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&wrapped));
+    }
+
+    #[test]
     fn test_zygote_options_fail_closed_before_worker_execution() {
         use crate::module_builder::option_cases::*;
         let (dir, store, env_vars, _) =
