@@ -1,0 +1,115 @@
+import Lean
+import Lean.Compiler.LCNF
+import Lean.Compiler.LCNF.Main
+import LeanNative.IR.Bridge
+
+/-!
+H3.4 real-lowering driver for the pinned con-leche `exe_closure`
+(invoked by `scripts/h3_con_leche_lowering.py`; not part of the Lake build).
+
+Arguments: `<con-leche oleans dir> <skip file> <module>...`.
+
+Every non-auxiliary impure LCNF declaration of the named modules is passed to
+`LeanNative.IR.ingestLCNFImpureDecl` (the same entry, local-callee table and
+`allowRcAdt := true` as `scripts/lcnf_coverage.py`). The group is the whole
+module list, so a call to another con-leche declaration is a local call.
+
+stdout, one line per declaration:
+  `D\t<module>\t<name>\t<status>\t<reason>` with status
+  `proved` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
+stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
+watchdog can name a declaration whose lowering does not return.
+Names listed in the skip file (already recorded, or timed out) are not lowered.
+-/
+
+open Lean Lean.Compiler.LCNF LeanNative.IR
+
+partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.HashSet Name)
+    (c : Code .impure) : Std.HashSet Name :=
+  match c with
+  | .let d k =>
+    let acc := match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => if localSet.contains fn then acc.insert fn else acc
+      | _ => acc
+    collectLocalCalleesInto localSet acc k
+  | .fun d k _ | .jp d k => collectLocalCalleesInto localSet (collectLocalCalleesInto localSet acc d.value) k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    collectLocalCalleesInto localSet acc k
+  | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode) acc
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
+partial def declInMutualCycle (declMap : Std.HashMap Name (List Name)) (target : Name) : Bool :=
+  let rec reaches (visited : Std.HashSet Name) (frontier : Array Name) : Bool :=
+    match frontier.back? with
+    | none => false
+    | some cur =>
+      let rest := frontier.pop
+      if cur == target then true
+      else if visited.contains cur then reaches visited rest
+      else reaches (visited.insert cur) ((declMap.getD cur []).foldl (·.push ·) rest)
+  reaches {} (declMap.getD target []).toArray
+
+def runCoreOnEnv (env : Environment) (x : CoreM α) : IO (Except String α) := do
+  let ctx : Core.Context := { fileName := "<h3.4>", fileMap := default, maxHeartbeats := 0 }
+  let res ← (x.run' ctx { env := env }).toIO'
+  match res with
+  | .ok v => return .ok v
+  | .error e => return .error (← e.toMessageData.toString)
+
+def toImpureDecls (env : Environment) (decls : Array (Decl .pure)) : IO (Array (Decl .impure)) := do
+  let res ← runCoreOnEnv env (CompilerM.run (phase := .mono) do
+    let decls ← decls.mapM (fun d => d.internalize)
+    let mut impDecls : Array (Decl .impure) ← toImpure.run decls
+    for p in builtinPassManager.impurePasses do
+      if h : p.phase.toPurity = .impure ∧ p.phaseOut.toPurity = .impure then
+        let declsCast : Array (Decl p.phase.toPurity) := h.1.symm ▸ impDecls
+        let next ← (withPhase .impure (p.run declsCast) : CompilerM _)
+        impDecls := h.2 ▸ next
+    return impDecls)
+  match res with
+  | .ok d => return d
+  | .error e => throw (IO.userError s!"module toImpure conversion failed: {e}")
+
+def clean (s : String) : String :=
+  ((s.splitOn "\n").headD "").replace "\t" " "
+
+unsafe def main (args : List String) : IO Unit := do
+  let oleanDir :: skipFile :: modArgs := args
+    | throw (IO.userError "usage: <oleans> <skip file> <module>...")
+  enableInitializersExecution
+  initSearchPath (← findSysroot) [oleanDir]
+  let mods := modArgs.toArray.map String.toName
+  let mut skip : Std.HashSet String := {}
+  for l in (← IO.FS.lines skipFile) do
+    if !l.isEmpty then skip := skip.insert l
+  let env ← importModules (mods.map (fun m => { module := m })) {} (loadExts := true)
+  let err ← IO.getStderr
+  let mut group : Array (Name × Decl .impure) := #[]
+  for m in mods do
+    let some idx := env.getModuleIdx? m
+      | throw (IO.userError s!"module `{m}` not found in the imported environment")
+    for d in (← toImpureDecls env (monoExt.getModuleEntries env idx)) do
+      if !isCompilerGeneratedAuxDecl env d.name then group := group.push (m, d)
+  let mut localSet : Std.HashSet Name := {}
+  for (_, d) in group do localSet := localSet.insert d.name
+  let mut callGraph : Std.HashMap Name (List Name) := {}
+  for (_, d) in group do
+    if let .code c := d.value then
+      callGraph := callGraph.insert d.name ((collectLocalCalleesInto localSet {} c).toList.filter (· != d.name))
+  err.putStrLn s!"G\t{group.size}"; err.flush
+  for (m, d) in group do
+    let n := d.name.toString
+    if skip.contains n then continue
+    if declInMutualCycle callGraph d.name then
+      IO.println s!"D\t{m}\t{n}\tmutual_cycle\t"
+      continue
+    err.putStrLn s!"L\t{m}\t{n}"; err.flush
+    let callees := (callGraph.getD d.name []).toArray
+    match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true) with
+    | .ok _ =>
+      let st := if callees.isEmpty then "proved" else "lowered_unproved"
+      IO.println s!"D\t{m}\t{n}\t{st}\t"
+    | .error e => IO.println s!"D\t{m}\t{n}\trejected\t{clean e}"
+    (← IO.getStdout).flush
+  err.putStrLn "DONE"; err.flush

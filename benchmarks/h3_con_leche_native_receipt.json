@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "horizon_step": "H3.4",
+  "con_leche": {
+    "rev": "501589f5680d9599dee1bcef30a420bc8924c490",
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "binary": "stock (lake build con-leche)",
+    "binary_sha256": "2e61dbeb29bb2ae412a8fd4432c39cb7b8ecbe10cb0758a1edaab9dfb721216c"
+  },
+  "turbo_lean_base": "b8eae328a25e984e472dc44b4b413a8a6c3e12c1",
+  "native_build": {
+    "status": "blocked",
+    "command": "lean-native build-exe Main.lean -o con-leche-native --opt -O3 --allow-rc-adt-llvm (run in the con-leche checkout, lean-native from this tree's lake build)",
+    "exit_code": 1,
+    "first_error": "[lean-native] unsupported string literal",
+    "wall_seconds": 1.44,
+    "reason": "build-exe lowers every declaration of the elaborated file and fails closed on the first rejection; the real-bridge measurement (benchmarks/h3_con_leche_lowering.json) rejects most of the closure, so no native con-leche binary exists and no native-vs-stock differential was run",
+    "blocking_buckets": {
+      "string": 2830,
+      "signed_int": 307,
+      "big_nat": 977,
+      "closure_pap": 934,
+      "erased_arg": 501,
+      "non_scalar_object": 7325,
+      "external_call": 31,
+      "reset_reuse": 118,
+      "other": 13
+    },
+    "timeouts": [
+      "ConLeche.Frontend.keyAt",
+      "ConLeche.Frontend.lit10"
+    ],
+    "installed_lean_native": "/opt/orb/bin/lean-native cannot read the v4.35.0 Init.olean (incompatible header); not used"
+  },
+  "second_kernel": {
+    "checker": "stock con-leche --olean --verified --jobs=8",
+    "modules": 117,
+    "modules_scope": "lean/LeanNative/Proofs/**/*.lean (every module under Proofs/)",
+    "oleans_sha256": "94d841d7135540ac4711d5c827934ed45312f767b2a77c8035d2946cc9c07ce0",
+    "verdict": "accept",
+    "exit_code": 0,
+    "declarations_checked": 244764,
+    "wall_seconds": 45.52,
+    "peak_rss_gib": 2.24,
+    "reference": {
+      "checker": "leanchecker (toolchain v4.35.0), same 117 modules",
+      "status": "timeout",
+      "timeout_seconds": 1800,
+      "peak_rss_kib": 7649124
+    },
+    "single_module": {
+      "module": "LeanNative.Proofs.AxiomAudit",
+      "con_leche": "accept",
+      "leanchecker": "accept",
+      "declarations_checked": 238140
+    }
+  },
+  "mutants": [
+    {
+      "id": "truncated_olean",
+      "target": "LeanNative.Proofs.AxiomAudit.olean cut to half its size",
+      "expected": "non_accept",
+      "con_leche": "error",
+      "con_leche_exit": 3,
+      "killed": true
+    },
+    {
+      "id": "false_theorem_skip_kernel",
+      "target": "BadProof.false_thm : 1 = 2 := Eq.refl 1, added under debug.skipKernelTC",
+      "expected": "non_accept",
+      "con_leche": "reject",
+      "con_leche_exit": 1,
+      "leanchecker": "reject",
+      "killed": true
+    },
+    {
+      "id": "flipped_verdict",
+      "target": "receipt row whose verdicts disagree but is recorded as agreeing",
+      "expected": "schema_reject",
+      "killed": true,
+      "checked_by": "scripts/h3_con_leche_lowering.py --self-test (test_native_flipped_verdict_fails)"
+    }
+  ],
+  "byte_flip_differential": {
+    "module": "LeanNative.Proofs.AxiomAudit",
+    "seed": 3404,
+    "mutants": 24,
+    "agree": 24,
+    "both_accept": 23,
+    "both_non_accept": 1,
+    "note": "single-bit flips past the 64-byte header; where both checkers accept, which field the flip landed in was not investigated (the module is accepted either way, and the comparison is of verdicts only)",
+    "rows": [
+      {"offset": 3329274, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 4194023, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 6788403, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 3101237, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 4543285, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 4474056, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 4073898, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 1914802, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 2477288, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 6709196, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 487818, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 3057184, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 4895602, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 3517902, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 5875552, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 6572306, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 547188, "con_leche": "error", "leanchecker": "crash", "agree": true},
+      {"offset": 5143802, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 2577977, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 7669743, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 7761251, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 2934098, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 2600640, "con_leche": "accept", "leanchecker": "accept", "agree": true},
+      {"offset": 7030495, "con_leche": "accept", "leanchecker": "accept", "agree": true}
+    ]
+  }
+}

@@ -640,6 +640,43 @@ It is ratcheted (non-decreasing) the same way as `H1_COVERAGE_RATCHET`. No targe
 The census (§1.1) shows that the four-plus-blocker mass (1,055 decls) moves only once N1, S1, A1, C1 and
 H3.1 have all landed, so an earlier target would be arbitrary.
 
+### 6.1 H3.4 measurement (first run, `real-bridge-v1`)
+
+`benchmarks/h3_con_leche_lowering.json` (`scripts/h3_con_leche_lowering.{lean,py}`) passes every
+non-auxiliary impure LCNF declaration of the 124 `exe_closure` modules to `ingestLCNFImpureDecl`
+(`allowRcAdt := true`, local callees = in-closure con-leche callees, the rule of
+`scripts/lcnf_coverage.py`). A watchdog kills a lowering that does not return in 20 s and records it as
+`timeout`. The `proved` rule is the H3.1 one: lowered and no call to another con-leche declaration.
+
+| view | LCNF decls | proved | lowered_unproved | rejected | mutual_cycle | timeout |
+|---|---:|---:|---:|---:|---:|---:|
+| all 124 modules | 41,578 | 106 | 27,778 | 13,596 | 96 | 2 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 106 | 1,175 | 13,036 | 96 | 2 |
+
+`NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
+excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
+bucket (without pin tables): non-scalar object 7,325, string 2,830, big `Nat` 977, closure/pap 934,
+erased argument 501, signed integer 307, reset/reuse (`isShared`) 118, external call 31, other 13.
+The two timeouts are `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`): large scalar byte-dispatch
+trees whose lowering does not return (open bug, not a soundness issue: nothing is emitted).
+
+Attributed to the 1,875 source-level computational declarations of the census: 42 are fully lowered
+(every LCNF declaration they generate lowered), 39 of them fully proved, and 362 partly lowered.
+The H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are not yet
+reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
+
+**Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
+closed on the first rejection (`unsupported string literal`); no native `con-leche` exists, so no
+native-vs-stock differential was run. The honest status is `blocked`, with the buckets above.
+
+**Second kernel.** The stock `con-leche --verified` binary at the pin accepts all 117
+`LeanNative/Proofs/**` `.olean`s (244,764 declarations, 45.5 s, 2.24 GiB). `leanchecker` on the same
+set does not finish in 1,800 s; on `LeanNative.Proofs.AxiomAudit` both accept 238,140 declarations.
+Mutants: a truncated `.olean` (con-leche exit 3) and a false theorem added under
+`debug.skipKernelTC` (con-leche exit 1, `leanchecker` rejects) are killed. A seeded 24-flip byte
+differential gives 24/24 verdict agreement (23 both-accept, 1 both-non-accept). A flipped-verdict row
+is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_receipt.json`.
+
 ## 7. Trusted-base entries this design adds (for `docs/TRUSTED_BASE.md` §7)
 
 - **T1 Runtime entries.** For each `e ∈ leanRuntimeTable` with a Lean definition: the pinned `libleanrt`
