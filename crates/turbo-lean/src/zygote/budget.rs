@@ -573,8 +573,9 @@ impl ReplayWorkerBudget {
     /// (`"per-worker memory cap of"`), never the "may have been" signal note. A proven
     /// cap hit routes a multi-module batch to the half-size-then-per-module recovery
     /// (a worker loads the union of its modules' closures, so smaller slices can pass
-    /// where the whole batch could not) and decorates whatever still fails with the
-    /// whole-batch attribution; a SIGSEGV or SIGKILL with no allocation signature takes
+    /// where the whole batch could not) and, at the outermost call, decorates a
+    /// still-failing error that itself names the cap with the whole-batch
+    /// attribution; a SIGSEGV or SIGKILL with no allocation signature takes
     /// the plain bisection path with no decoration. An abort DELIVERING an allocation
     /// failure (SIGABRT with `bad_alloc` on stderr) is definite: `memory_kill_note`
     /// checks the stderr signature before the signal. The signature is a substring

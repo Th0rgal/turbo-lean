@@ -4483,10 +4483,135 @@ use super::*;
         )
         .unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("per-worker memory cap of 512 MiB"), "{text}");
-        assert!(text.contains("whole-batch attribution"), "{text}");
+        // The attribution's wording cannot contain the definite-cap substring, so this
+        // occurrence can only be the failing single's OWN memory-kill note: the leaf
+        // error carries its attribution itself, exactly once.
+        assert_eq!(
+            text.matches("per-worker memory cap of 512 MiB").count(),
+            1,
+            "{text}"
+        );
+        // Only the OUTERMOST batch call decorates: one copy, never one per capped
+        // recursion level (the 4-module ladder caps at two levels here).
+        assert_eq!(text.matches("whole-batch attribution").count(), 1, "{text}");
         let runs = fs::read_to_string(&calls).unwrap().lines().count();
         assert_eq!(runs, 3, "whole batch, first half, first single");
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A capped batch whose bisection isolates an UNRELATED leaf failure (a kernel
+    /// rejection, never a cap hit) hands that failure back undecorated: the
+    /// whole-batch attribution would hide the rejection from `{}` consumers behind
+    /// memory advice, and a decoration containing the
+    /// `error_names_definite_memory_cap` substring would re-classify the rejection as
+    /// a definite cap hit (budget.rs says that predicate's cost is only extra
+    /// recovery routing, which decoration-induced matches would break).
+    #[test]
+    #[cfg(unix)]
+    fn test_whole_batch_attribution_skips_unrelated_leaf_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_cap_leaf_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let bin_dir = tmp_dir.join("bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = crate::module_builder::PackageConfig {
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = crate::module_builder::ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let canon_lean = lean_bin.canonicalize().unwrap();
+        let bin_name = compute_zygote_bin_name(
+            &canon_lean,
+            Some(cfg.toolchain.as_str()),
+            ZYGOTE_EMBEDDED_MODULES,
+        );
+        let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
+        // Multi-module runs die with the allocation signature under the applied cap;
+        // a single-module run fails with a plain kernel rejection (no allocation
+        // wording, no JSON reply).
+        let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo \"kernel rejected declaration Stub.bad\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
+        fs::write(&stub_path, script).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = audit_compiled_module_batch_exec_pinned(
+            &store_root,
+            &cfg,
+            &mods,
+            "",
+            &[],
+            false,
+            false,
+            false,
+            None,
+            Some(512),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            !text.contains("whole-batch attribution"),
+            "an unrelated leaf failure must not carry the memory attribution: {text}"
+        );
+        assert!(text.contains("kernel rejected declaration Stub.bad"), "{text}");
+        assert!(
+            !ReplayWorkerBudget::error_names_definite_memory_cap(&err),
+            "a non-cap leaf failure must never classify as a definite cap hit: {text}"
+        );
+        // A `{}` consumer sees the rejection itself, never memory advice.
+        let outer = format!("{err}");
+        assert!(!outer.contains("--max-memory-mb"), "{outer}");
+        assert!(outer.contains("kernel rejected declaration Stub.bad"), "{outer}");
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 

@@ -1662,6 +1662,25 @@ impl std::fmt::Display for WholeChunkMemoryCapHit {
     }
 }
 
+/// Carries a top-level audit chunk child's own exit status on the error of a run whose
+/// internal bisection did not recover every module, so the scheduler can withdraw that
+/// recorded status once its per-module retry proves them all. Attached only at the top
+/// level (a nested half's crash is the nested level's to manage) and only for the
+/// ordinary-failure path; a provable cap death carries [`WholeChunkMemoryCapHit`]
+/// instead.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChunkChildCrash(pub(super) std::process::ExitStatus);
+
+impl std::fmt::Display for ChunkChildCrash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the audit chunk's own child failed (exit: {}) and bisection did not recover every module",
+            self.0
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_chunk_subprocess(
     store_root: &Path,
@@ -1774,7 +1793,7 @@ fn run_audit_chunk_subprocess_inner(
         // the share.
         Err(_) if mod_names.len() > 1 => {
             let mid = mod_names.len() / 2;
-            run_audit_chunk_subprocess_inner(
+            let halves = run_audit_chunk_subprocess_inner(
                 store_root,
                 cfg,
                 &mod_names[..mid],
@@ -1785,24 +1804,39 @@ fn run_audit_chunk_subprocess_inner(
                 pinned_dir_raw_fd,
                 per_worker_rlimit_mb,
                 false,
-            )?;
-            run_audit_chunk_subprocess_inner(
-                store_root,
-                cfg,
-                &mod_names[mid..],
-                lean_path_env,
-                extra_ro_binds,
-                is_untrusted,
-                skip_child_replay,
-                pinned_dir_raw_fd,
-                per_worker_rlimit_mb,
-                false,
-            )?;
-            // Both halves audited cleanly: the batch child's failure was recovered.
-            if let Some(st) = chunk_status {
-                crate::shm_cache::forgive_child_exit_status(&st);
+            )
+            .and_then(|()| {
+                run_audit_chunk_subprocess_inner(
+                    store_root,
+                    cfg,
+                    &mod_names[mid..],
+                    lean_path_env,
+                    extra_ro_binds,
+                    is_untrusted,
+                    skip_child_replay,
+                    pinned_dir_raw_fd,
+                    per_worker_rlimit_mb,
+                    false,
+                )
+            });
+            match halves {
+                Ok(()) => {
+                    // Both halves audited cleanly: the batch child's failure was
+                    // recovered.
+                    if let Some(st) = chunk_status {
+                        crate::shm_cache::forgive_child_exit_status(&st);
+                    }
+                    Ok(())
+                }
+                // The bisection did not recover every module, so the top-level chunk
+                // child's own crash stays recorded. Hand its status back on the error
+                // so the scheduler's per-module retry can withdraw it once every
+                // module passes alone.
+                Err(e) => Err(match (top_level, chunk_status) {
+                    (true, Some(st)) => e.context(ChunkChildCrash(st)),
+                    _ => e,
+                }),
             }
-            Ok(())
         }
         Err(e) => Err(e),
     }
@@ -1822,6 +1856,8 @@ pub(super) type AuditBatchWorkerOutcome = HashMap<String, PerModuleAuditOutcome>
 /// still fails goes through `retry_singles` (never a wholesale failure record: modules
 /// that pass alone must pass, and a run whose sibling half audited cleanly must not
 /// report those modules as failed); a one-module half's error is recorded directly.
+/// A half whose crash the per-module retry fully recovers has its recorded child exit
+/// status withdrawn, so a later real failure's receipt never shows the recovered crash.
 /// Returns true when every module of the chunk recovered.
 pub(super) fn recover_capped_chunk(
     per_mod: &mut AuditBatchWorkerOutcome,
@@ -1847,18 +1883,101 @@ pub(super) fn recover_capped_chunk(
                 recovered = false;
                 per_mod.insert(half[0].clone(), (Err(half_err), None));
             }
-            Err(_) => {
+            Err(half_err) => {
                 // The half still failed (its union capped again, or an isolated
                 // failure surfaced from its internal bisection): the per-module retry
                 // decides each module on its own run, under the smallest possible
                 // closure union.
-                if !retry_singles(per_mod, half) {
+                let half_status = chunk_child_status(&half_err);
+                if retry_singles(per_mod, half) {
+                    // Every module of the half passed alone, so the half child's own
+                    // crash was recovered: withdraw its recorded exit status the way
+                    // the chunk-level recovery does, or a later real failure's receipt
+                    // would show this recovered crash.
+                    if let Some(st) = half_status {
+                        crate::shm_cache::forgive_child_exit_status(&st);
+                    }
+                } else {
                     recovered = false;
                 }
             }
         }
     }
     recovered
+}
+
+/// The recorded child exit status a failed chunk or half error carries, whichever
+/// marker routed it: the definite-cap marker, or the plain top-level crash carrier.
+fn chunk_child_status(err: &anyhow::Error) -> Option<std::process::ExitStatus> {
+    err.downcast_ref::<WholeChunkMemoryCapHit>()
+        .map(|hit| hit.0)
+        .or_else(|| err.downcast_ref::<ChunkChildCrash>().map(|crash| crash.0))
+}
+
+/// Route a failed audit chunk to its recovery and record per-module outcomes: a
+/// one-module chunk records its error directly; a chunk whose own child provably died
+/// under the per-worker memory cap (the [`WholeChunkMemoryCapHit`] marker) retries at
+/// half size, then per module, through [`recover_capped_chunk`]; any other chunk
+/// failure retries the whole chunk one module at a time. Every recovery that re-proves
+/// all of a crashed child's modules withdraws that child's recorded exit status.
+pub(super) fn recover_failed_chunk(
+    per_mod: &mut AuditBatchWorkerOutcome,
+    chunk: &[String],
+    chunk_err: anyhow::Error,
+    run_half: &mut dyn FnMut(&[String]) -> Result<()>,
+    record_pass: &mut dyn FnMut(&mut AuditBatchWorkerOutcome, &String),
+    retry_singles: &mut dyn FnMut(&mut AuditBatchWorkerOutcome, &[String]) -> bool,
+) {
+    if chunk.len() == 1 {
+        per_mod.insert(chunk[0].clone(), (Err(chunk_err), None));
+    } else if let Some(cap_hit) = chunk_err.downcast_ref::<WholeChunkMemoryCapHit>().copied() {
+        // The chunk's own run provably died under the per-worker memory cap (the
+        // marker is attached only then, never for a cap note that bubbled up from a
+        // nested bisection level): retry at half size first, then per module, through
+        // `recover_capped_chunk`.
+        let recovered = recover_capped_chunk(per_mod, chunk, run_half, record_pass, retry_singles);
+        if recovered {
+            // The halves and singles recovered everything the chunk child crashed on:
+            // clear its recorded exit, as the other recovery paths do, so a later real
+            // failure's receipt never shows this recovered crash.
+            crate::shm_cache::forgive_child_exit_status(&cap_hit.0);
+        }
+    } else {
+        // No definite-cap marker: the chunk's internal bisection already ran and
+        // failed somewhere, so retry the whole chunk one module at a time. When every
+        // module passes alone, the chunk child's own crash (carried as
+        // `ChunkChildCrash` from the top-level run) was recovered: withdraw its
+        // recorded exit status like the marked path above. The nested levels' own
+        // crashes are theirs to manage (a recovered level forgives itself).
+        let chunk_status = chunk_child_status(&chunk_err);
+        if retry_singles(per_mod, chunk) {
+            if let Some(st) = chunk_status {
+                crate::shm_cache::forgive_child_exit_status(&st);
+            }
+        }
+    }
+}
+
+/// Attach the union-replay diagnostic (one short knob-naming line) to a per-dependency
+/// single's error, but only when the single's own failure is resource-shaped — a typed
+/// [`CommandTimedOut`], or an error whose chain names the per-worker memory cap — since
+/// those are the failures the union-level cause plausibly explains. An unrelated
+/// failure (a real kernel rejection of that dependency) keeps its own message
+/// outermost, so a `{}` consumer sees the rejection with its exit code and stderr,
+/// never timeout or memory advice (the rule `append_memory_kill_note` was written to
+/// keep). `.context` keeps the typed chain (`CommandTimedOut`).
+pub(super) fn attach_union_replay_diag(
+    e: anyhow::Error,
+    union_replay_diag: Option<&str>,
+) -> anyhow::Error {
+    let single_is_resource_shaped = e.downcast_ref::<CommandTimedOut>().is_some()
+        || crate::zygote::ReplayWorkerBudget::error_names_memory_cap(&e);
+    match union_replay_diag {
+        Some(diag) if single_is_resource_shaped => e.context(format!(
+            "the union replay of this batch first failed: {diag}"
+        )),
+        _ => e,
+    }
 }
 
 pub(super) fn run_audit_or_replay_batch_worker_bound(
@@ -2118,58 +2237,39 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                 }
             }
             Err(chunk_err) => {
-                if chunk.len() == 1 {
-                    per_mod.insert(chunk[0].clone(), (Err(chunk_err), None));
-                } else if let Some(cap_hit) =
-                    chunk_err.downcast_ref::<WholeChunkMemoryCapHit>().copied()
-                {
-                    // The chunk's own run provably died under the per-worker memory
-                    // cap (the marker is attached only then, never for a cap note that
-                    // bubbled up from a nested bisection level): retry at half size
-                    // first, then per module, through `recover_capped_chunk`.
-                    let mut run_half = |half: &[String]| -> Result<()> {
-                        let half_skip_replay = (is_untrusted && pre_replayed)
-                            || (!is_untrusted
-                                && (pre_replayed
-                                    || half.iter().all(|m| snap_replayed.contains(m))));
-                        let _ = crate::zygote::ensure_bound_audit_closure(
-                            snap,
-                            "sched_audit_before_chunk",
-                        )?;
-                        run_audit_chunk_subprocess(
-                            store_root,
-                            cfg,
-                            half,
-                            &snap_lp,
-                            &snap_binds,
-                            is_untrusted,
-                            half_skip_replay,
-                            pinned_fd,
-                            audit_rlimit_mb,
-                        )?;
-                        let _ = crate::zygote::ensure_bound_audit_closure(
-                            snap,
-                            "sched_audit_after_chunk",
-                        )?;
-                        Ok(())
-                    };
-                    let recovered = recover_capped_chunk(
-                        &mut per_mod,
-                        chunk,
-                        &mut run_half,
-                        &mut |per_mod, m| record_snapshot_pass(per_mod, m),
-                        &mut |per_mod, mods| per_module_retry(per_mod, mods),
-                    );
-                    if recovered {
-                        // The halves and singles recovered everything the chunk child
-                        // crashed on: clear its recorded exit, as the other recovery
-                        // paths do, so a later real failure's receipt never shows this
-                        // recovered crash.
-                        crate::shm_cache::forgive_child_exit_status(&cap_hit.0);
-                    }
-                } else {
-                    per_module_retry(&mut per_mod, chunk);
-                }
+                let mut run_half = |half: &[String]| -> Result<()> {
+                    let half_skip_replay = (is_untrusted && pre_replayed)
+                        || (!is_untrusted
+                            && (pre_replayed || half.iter().all(|m| snap_replayed.contains(m))));
+                    let _ = crate::zygote::ensure_bound_audit_closure(
+                        snap,
+                        "sched_audit_before_chunk",
+                    )?;
+                    run_audit_chunk_subprocess(
+                        store_root,
+                        cfg,
+                        half,
+                        &snap_lp,
+                        &snap_binds,
+                        is_untrusted,
+                        half_skip_replay,
+                        pinned_fd,
+                        audit_rlimit_mb,
+                    )?;
+                    let _ = crate::zygote::ensure_bound_audit_closure(
+                        snap,
+                        "sched_audit_after_chunk",
+                    )?;
+                    Ok(())
+                };
+                recover_failed_chunk(
+                    &mut per_mod,
+                    chunk,
+                    chunk_err,
+                    &mut run_half,
+                    &mut |per_mod, m| record_snapshot_pass(per_mod, m),
+                    &mut |per_mod, mods| per_module_retry(per_mod, mods),
+                );
             }
         }
     }
@@ -2256,15 +2356,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                 );
             }
             Err(e) => {
-                // A single that still fails after a capped or timed-out union replay
-                // names the union-level cause (one short knob-naming line) beside its
-                // own error; `.context` keeps the typed chain (`CommandTimedOut`).
-                let e = match union_replay_diag.as_deref() {
-                    Some(diag) => e.context(format!(
-                        "the union replay of this batch first failed: {diag}"
-                    )),
-                    None => e,
-                };
+                let e = attach_union_replay_diag(e, union_replay_diag.as_deref());
                 per_mod.insert(m.clone(), (Err(e), None));
             }
         }

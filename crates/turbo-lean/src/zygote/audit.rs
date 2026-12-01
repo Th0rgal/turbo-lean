@@ -1650,6 +1650,35 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
 ) -> Result<()> {
+    audit_compiled_module_batch_exec_pinned_inner(
+        store_root,
+        cfg,
+        mod_names,
+        lean_path_env,
+        extra_ro_binds,
+        is_untrusted,
+        allow_sorry_axiom,
+        skip_child_replay,
+        pinned_dir_raw_fd,
+        per_worker_rlimit_mb,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_compiled_module_batch_exec_pinned_inner(
+    store_root: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+    allow_sorry_axiom: bool,
+    skip_child_replay: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
+    decorate_cap_attribution: bool,
+) -> Result<()> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
     }
@@ -1715,12 +1744,12 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
         // included: a worker loads the UNION of its modules' import closures, so halves
         // with smaller unions (and, further down, single modules) can pass where the
         // whole batch could not. When the batch's own death provably traced to the
-        // per-worker cap, whatever the halves still report is decorated with that
-        // attribution and the knobs that move it.
+        // per-worker cap AND the halves still report a cap-shaped failure, the
+        // outermost call decorates it with that attribution and the knobs that move it.
         Err(e) if mod_names.len() > 1 => {
             let batch_capped = ReplayWorkerBudget::error_names_definite_memory_cap(&e);
             let mid = mod_names.len() / 2;
-            let halved = audit_compiled_module_batch_exec_pinned(
+            let halved = audit_compiled_module_batch_exec_pinned_inner(
                 store_root,
                 cfg,
                 &mod_names[..mid],
@@ -1731,9 +1760,10 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
                 skip_child_replay,
                 pinned_dir_raw_fd,
                 per_worker_rlimit_mb,
+                false,
             )
             .and_then(|_| {
-                audit_compiled_module_batch_exec_pinned(
+                audit_compiled_module_batch_exec_pinned_inner(
                     store_root,
                     cfg,
                     &mod_names[mid..],
@@ -1744,6 +1774,7 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
                     skip_child_replay,
                     pinned_dir_raw_fd,
                     per_worker_rlimit_mb,
+                    false,
                 )
             });
             match halved {
@@ -1757,15 +1788,29 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
                     }
                     Ok(())
                 }
-                Err(he) if batch_capped => Err(he.context(format!(
-                    "whole-batch attribution: the {}-module batch first died under its \
-                     per-worker memory cap of {} MiB; smaller slices were retried \
-                     (shrink the per-worker closure union with \
-                     `TURBO_LEAN_AUDIT_BATCH_SIZE`, or raise `--max-memory-mb` / \
-                     TURBO_LEAN_MAX_MEMORY_MB, or lower the worker count)",
-                    mod_names.len(),
-                    applied_rlimit_mb.unwrap_or_default()
-                ))),
+                // The whole-batch attribution goes on only at the OUTERMOST batch call
+                // (never once per capped recursion level) and only when the surviving
+                // error itself names the memory cap: a real soundness rejection that
+                // bisection isolated keeps its own message outermost, so a `{}`
+                // consumer sees the rejection, never memory advice. The wording avoids
+                // the substrings `error_names_memory_cap` and
+                // `error_names_definite_memory_cap` check, so the decoration alone can
+                // never re-classify an error as a cap hit.
+                Err(he)
+                    if batch_capped
+                        && decorate_cap_attribution
+                        && ReplayWorkerBudget::error_names_memory_cap(&he) =>
+                {
+                    Err(he.context(format!(
+                        "whole-batch attribution: the {}-module batch first died under \
+                         its per-worker memory limit of {} MiB; smaller slices were \
+                         retried (shrink the per-worker closure union with \
+                         `TURBO_LEAN_AUDIT_BATCH_SIZE`, or raise `--max-memory-mb` / \
+                         TURBO_LEAN_MAX_MEMORY_MB, or lower the worker count)",
+                        mod_names.len(),
+                        applied_rlimit_mb.unwrap_or_default()
+                    )))
+                }
                 Err(he) => Err(he),
             }
         }
