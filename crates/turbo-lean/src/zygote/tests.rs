@@ -863,6 +863,170 @@ use super::*;
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn master_with_poisoned_lock_is_retired_and_replaced() {
+        let Some((dir, store, mut env, lean)) = open_test_zygote_env("poisoned_master") else {
+            return;
+        };
+        fs::write(
+            dir.join("PoisonSeed.olean"),
+            compile_test_olean(&lean, &dir, "PoisonSeed", "def pmSeed : Nat := 13\n"),
+        )
+        .unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let first = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonSeed\ntheorem pm_one : pmSeed = 13 := rfl\n",
+            &["pm_one".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(first.ok, "{:?}", first.errors);
+        // Clone the entry's Arc out under a short lock; every fallible step
+        // runs with the map lock released so this test cannot poison the map.
+        let entry = {
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            masters
+                .values()
+                .find(|e| {
+                    e.worker
+                        .lock()
+                        .map(|w| w.warm_imports.contains_key("PoisonSeed"))
+                        .unwrap_or(false)
+                })
+                .cloned()
+        };
+        let entry = entry.expect("first eval caches a master for the seed import");
+        let old_master_pid = entry.pid;
+        // A thread that panics while holding the master's lock poisons it: the
+        // evidence shape of a master gone bad mid-request.
+        let poisoner = entry.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.worker.lock().unwrap();
+            panic!("intentional test panic while holding the master lock");
+        })
+        .join();
+        assert!(entry.worker.lock().is_err(), "precondition: lock poisoned");
+        if let Some(pool) = ZYGOTE_POOL.get() {
+            pool.lock().unwrap().clear();
+        }
+        // The next request must retire the poisoned master and be served by a
+        // fresh one, not fail with "Zygote master poisoned".
+        let second = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonSeed\ntheorem pm_two : pmSeed = 13 := rfl\n",
+            &["pm_two".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(second.ok, "{:?}", second.errors);
+        {
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            assert!(
+                masters.values().all(|e| !std::sync::Arc::ptr_eq(e, &entry)),
+                "poisoned master entry must be retired from the map"
+            );
+        }
+        let new_master_pid = {
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            masters
+                .values()
+                .find(|e| {
+                    e.worker
+                        .lock()
+                        .map(|w| w.warm_imports.contains_key("PoisonSeed"))
+                        .unwrap_or(false)
+                })
+                .map(|e| e.pid)
+        };
+        let new_master_pid = new_master_pid.expect("a fresh master replaces the retired one");
+        assert_ne!(new_master_pid, old_master_pid);
+        assert!(owned_process_alive(new_master_pid));
+        // Dropping the last reference to the retired entry reaps its process.
+        drop(entry);
+        for _ in 0..100 {
+            if !owned_process_alive(old_master_pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!owned_process_alive(old_master_pid));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn poisoned_masters_map_lock_recovers() {
+        let Some((dir, store, mut env, lean)) = open_test_zygote_env("poisoned_map") else {
+            return;
+        };
+        // Whatever this test's outcome, neighbors must not inherit the poison.
+        struct UnpoisonOnDrop;
+        impl Drop for UnpoisonOnDrop {
+            fn drop(&mut self) {
+                if let Some(m) = ZYGOTE_MASTERS.get() {
+                    m.clear_poison();
+                }
+            }
+        }
+        let _unpoison = UnpoisonOnDrop;
+        fs::write(
+            dir.join("PoisonMapSeed.olean"),
+            compile_test_olean(&lean, &dir, "PoisonMapSeed", "def pmapSeed : Nat := 17\n"),
+        )
+        .unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let first = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonMapSeed\ntheorem pmap_one : pmapSeed = 17 := rfl\n",
+            &["pmap_one".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(first.ok, "{:?}", first.errors);
+        let _ = std::thread::spawn(|| {
+            let _guard = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            panic!("intentional test panic while holding the masters map lock");
+        })
+        .join();
+        assert!(ZYGOTE_MASTERS.get().unwrap().lock().is_err());
+        if let Some(pool) = ZYGOTE_POOL.get() {
+            pool.lock().unwrap().clear();
+        }
+        // Requests after the panic must recover (the map's own write sites
+        // already do), not fail forever with "Zygote masters poisoned".
+        let second = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonMapSeed\ntheorem pmap_two : pmapSeed = 17 := rfl\n",
+            &["pmap_two".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(second.ok, "{:?}", second.errors);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn long_unix_socket_paths_roundtrip() -> Result<()> {
         use std::io::{Read, Write};
         let dir = private_temp_subdir("long-socket-test").context("private directory")?;

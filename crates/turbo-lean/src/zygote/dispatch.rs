@@ -1355,20 +1355,29 @@ pub(super) fn eval_with_zygote_pool_attempt(
                 unsafe { libc::atexit(cleanup_zygote_processes); }
                 Default::default()
             });
-            let cached = masters.lock().map_err(|_| anyhow::anyhow!("Zygote masters poisoned"))?
+            // A panic under the map lock poisons it without breaking the map
+            // (every critical section only gets, inserts, or removes entries);
+            // recover like the write sites below do instead of failing every
+            // later request in the process.
+            let cached = masters.lock().unwrap_or_else(|e| e.into_inner())
                 .get(&pool_key).cloned();
             let mut entry = cached;
             if let Some(existing) = &entry {
-                let worker = existing.worker.lock().map_err(|_| anyhow::anyhow!("Zygote master poisoned"))?;
+                // A poisoned worker lock is evidence the master is bad (a
+                // thread panicked while holding it): retire it below like a
+                // dead or stale master instead of failing every later request
+                // for this pool key.
                 // H2.3 (review r2 F4/masters): a master spawned under an older budget
                 // env hands out clones carrying a stale cap, which pool under keys
                 // current requests never read; retire it when its recorded cap is not
                 // the uniform cap this request resolves.
-                let matches = owned_process_alive(worker.pid())
-                    && worker.pinned_snapshot_dir == expected_pinned_dir
-                    && worker.spawn_lean_path == effective_lean_path
-                    && worker.rlimit_mb == effective_cap(None);
-                drop(worker);
+                let matches = match existing.worker.lock() {
+                    Ok(worker) => owned_process_alive(worker.pid())
+                        && worker.pinned_snapshot_dir == expected_pinned_dir
+                        && worker.spawn_lean_path == effective_lean_path
+                        && worker.rlimit_mb == effective_cap(None),
+                    Err(_) => false,
+                };
                 if !matches {
                     let mut map = masters.lock().unwrap_or_else(|e| e.into_inner());
                     if map.get(&pool_key).is_some_and(|e| std::sync::Arc::ptr_eq(e, existing)) {
@@ -1444,14 +1453,17 @@ pub(super) fn eval_with_zygote_pool_attempt(
             }
             if let Some(entry) = entry {
                 entry.touch();
-                let mut master = entry.worker.lock().map_err(|_| anyhow::anyhow!("Zygote master poisoned"))?;
-                if let Ok(mut worker) = master.fork_clone(deadline) {
-                    mark_closure_snapshot_used(host_closure_digest);
-                    worker.cold_import_us = master.cold_import_us.take();
-                    worker._master = Some(entry.clone());
-                    return Ok(worker);
+                // A lock poisoned here retires the master exactly like a
+                // failed fork_clone: remove the entry and fall through to a
+                // fresh spawn (the guard drops before the map lock is taken).
+                if let Ok(mut master) = entry.worker.lock() {
+                    if let Ok(mut worker) = master.fork_clone(deadline) {
+                        mark_closure_snapshot_used(host_closure_digest);
+                        worker.cold_import_us = master.cold_import_us.take();
+                        worker._master = Some(entry.clone());
+                        return Ok(worker);
+                    }
                 }
-                drop(master);
                 let mut map = masters.lock().unwrap_or_else(|e| e.into_inner());
                 if map.get(&pool_key).is_some_and(|e| std::sync::Arc::ptr_eq(e, &entry)) {
                     map.remove(&pool_key);
