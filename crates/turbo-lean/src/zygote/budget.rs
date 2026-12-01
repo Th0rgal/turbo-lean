@@ -489,6 +489,96 @@ impl ReplayWorkerBudget {
             let _ = (cmd, rlimit_mb);
         }
     }
+
+    /// A named explanation when a replay worker's failure may trace to the per-worker
+    /// memory cap. The ALLOCATION SIGNATURE on stderr decides first: an
+    /// `RLIMIT_DATA` breach surfaces as a failed allocation (ENOMEM /
+    /// `std::bad_alloc` / "out of memory"), and a C++ `bad_alloc` that nobody catches
+    /// reaches `std::terminate` and ABORTS, so the definite attribution must not be
+    /// masked by the SIGABRT that delivery takes. A signal exit WITHOUT the signature
+    /// gets the "may have been" note: SIGKILL in particular proves nothing by itself
+    /// (a cgroup OOM kill is memory, an operator kill is not), so it stays
+    /// non-definite and keeps the bisection that isolates the module. Empty when no
+    /// cap was applied or nothing points at memory.
+    ///
+    /// Both notes state the one real condition: the cap is
+    /// `RLIMIT_DATA_HEADROOM_MULT x max(budget / workers, RLIMIT_DATA_SHARE_FLOOR_MB)`,
+    /// so raising `--max-memory-mb` and lowering the worker count move the SAME
+    /// quotient, and neither moves the cap until that quotient exceeds the floor.
+    pub(crate) fn memory_kill_note(
+        status: &std::process::ExitStatus,
+        stderr: &str,
+        rlimit_mb: Option<u64>,
+    ) -> String {
+        let Some(mb) = rlimit_mb else {
+            return String::new();
+        };
+        let lever = format!(
+            "the cap is {RLIMIT_DATA_HEADROOM_MULT}x the per-worker share, floored at \
+             {RLIMIT_DATA_SHARE_FLOOR_MB} MiB, so it rises only once --max-memory-mb / \
+             TURBO_LEAN_MAX_MEMORY_MB divided by the worker count (--jobs / \
+             TURBO_LEAN_JOBS, or TURBO_LEAN_REPLAY_JOBS where set) exceeds \
+             {RLIMIT_DATA_SHARE_FLOOR_MB} MiB; raise the budget or lower the worker \
+             count until it does"
+        );
+        let lower = stderr.to_ascii_lowercase();
+        let alloc_signature = [
+            "out of memory",
+            "bad_alloc",
+            "enomem",
+            "cannot allocate memory",
+            "memory allocation failed",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        if alloc_signature && !status.success() {
+            let died = signal
+                .map(|sig| format!(" (the worker died with signal {sig} delivering it)"))
+                .unwrap_or_default();
+            return format!(
+                "\nworker failed to allocate under the per-worker memory cap of {mb} MiB \
+                 (RLIMIT_DATA from --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB){died}; \
+                 {lever}"
+            );
+        }
+        if let Some(sig) = signal {
+            return format!(
+                "\nworker died with signal {sig}; it may have been out of memory under \
+                 the per-worker cap of {mb} MiB (RLIMIT_DATA from --max-memory-mb / \
+                 TURBO_LEAN_MAX_MEMORY_MB), or it may have died for an unrelated \
+                 reason; {lever}, then retry"
+            );
+        }
+        String::new()
+    }
+
+    /// True when `err`'s chain carries the memory-cap attribution `memory_kill_note`
+    /// writes: the scheduler uses it to surface a capped replay's failure (whose text
+    /// names the knob to raise) instead of silently redoing the whole replay through
+    /// the uncapped-looking audit fallback.
+    pub(crate) fn error_names_memory_cap(err: &anyhow::Error) -> bool {
+        let msg = format!("{err:#}");
+        msg.contains("per-worker cap of") || msg.contains("per-worker memory cap of")
+    }
+
+    /// True only for the DEFINITE memory-cap attribution — the allocation-failure note
+    /// (`"per-worker memory cap of"`), never the "may have been" signal note.
+    /// Bisection is skipped only when the worker provably hit the cap,
+    /// because halving a capped chunk redoes full-closure loads under the same cap; a
+    /// SIGSEGV or SIGKILL with no allocation signature still gets the bisection that
+    /// isolates the failing module. An abort DELIVERING an allocation failure (SIGABRT
+    /// with `bad_alloc` on stderr) is definite: `memory_kill_note` checks the stderr
+    /// signature before the signal.
+    pub(crate) fn error_names_definite_memory_cap(err: &anyhow::Error) -> bool {
+        format!("{err:#}").contains("per-worker memory cap of")
+    }
 }
 
 fn positive_env<T: std::str::FromStr + PartialOrd + Default>(key: &str) -> Option<T> {
@@ -909,6 +999,46 @@ mod tests {
             (4u64 * 512 * 1024).to_string(),
             "opt-in RLIMIT_AS = multiplier x the per-worker cap"
         );
+
+        // Attribution: an rlimit breach is a failed allocation, never a SIGKILL, so a
+        // signal death is only a "may have been"; the allocation signature is definite.
+        use std::os::unix::process::ExitStatusExt;
+        let killed = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        let note = ReplayWorkerBudget::memory_kill_note(&killed, "", Some(512));
+        assert!(note.contains("may have been out of memory"), "{note}");
+        assert!(note.contains("512 MiB"), "{note}");
+        assert!(note.contains("--max-memory-mb"), "{note}");
+        let plain_fail = std::process::ExitStatus::from_raw(1 << 8);
+        let oom_note = ReplayWorkerBudget::memory_kill_note(
+            &plain_fail,
+            "terminate called after throwing an instance of 'std::bad_alloc'",
+            Some(512),
+        );
+        assert!(
+            oom_note.contains("failed to allocate under the per-worker memory cap of 512 MiB"),
+            "{oom_note}"
+        );
+        assert!(
+            ReplayWorkerBudget::memory_kill_note(&plain_fail, "unknown module prefix", Some(512))
+                .is_empty(),
+            "no allocation signature, no definite attribution"
+        );
+        assert!(
+            ReplayWorkerBudget::memory_kill_note(&killed, "", None).is_empty(),
+            "no cap, no attribution"
+        );
+
+        // The two note shapes drive the classifiers: both name the cap, only the
+        // allocation-failure note is definite (the signal note keeps bisection).
+        let definite = anyhow::anyhow!("replay failed").context(oom_note);
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&definite));
+        assert!(ReplayWorkerBudget::error_names_definite_memory_cap(&definite));
+        let maybe = anyhow::anyhow!("replay failed").context(note);
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&maybe));
+        assert!(!ReplayWorkerBudget::error_names_definite_memory_cap(&maybe));
+        assert!(!ReplayWorkerBudget::error_names_memory_cap(&anyhow::anyhow!(
+            "unknown module prefix"
+        )));
     }
 
     #[test]
