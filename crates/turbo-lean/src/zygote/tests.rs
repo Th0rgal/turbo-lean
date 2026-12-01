@@ -45,6 +45,10 @@ use super::*;
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Review r2 F6: the fan-out width falls back to the CPU count with no jobs
+        // variable set, so the pooled == 2 assertion below needs the pin on a 1-CPU
+        // host.
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("parallel_cross_file").unwrap();
         let policy_tag = format!("R7Parallel{}", next_tmp_id());
         env.insert(
@@ -205,7 +209,10 @@ use super::*;
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _jobs_guard = EnvVarGuard::unset("TURBO_LEAN_JOBS");
+        // Review r2 F6: pin the job request ABOVE the memory clamp, so the clamp is the
+        // deciding limit on any host (with jobs unset the request falls back to the CPU
+        // count, and a 1-CPU container would decide the width instead of the budget).
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "6");
         let _rjobs_guard = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
         let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "8192");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("mem_width_clamp").unwrap();
@@ -249,6 +256,108 @@ use super::*;
             pooled, 2,
             "an 8192 MiB budget resolves two 4096 MiB workers; the fan-out must not \
              size its crew from the block count"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review r2 F2): slice rounding can leave fewer slices than the width (5
+    /// blocks at width 4 = 3 two-block slices); the crew and the permits shrink to the
+    /// slice count, so no idle worker is spawned only to hold a permit and pad the pool.
+    #[test]
+    #[cfg(unix)]
+    fn fan_out_spawns_no_worker_beyond_the_slice_count() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "4");
+        let _rjobs_guard = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "32768");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("slice_count_crew").unwrap();
+        let policy_tag = format!("H23Crew{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let mut source = String::from("import Init\n");
+        for i in 0..5 {
+            source.push_str(&format!(
+                "-- namespace _TurboCrossFileShard_{i}\ntheorem crew5_{i} : True := True.intro\n"
+            ));
+        }
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            &source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        for i in 0..5 {
+            assert!(rep.decl_types.contains_key(&format!("crew5_{i}")), "{rep:?}");
+        }
+        let pooled = ZYGOTE_POOL
+            .get()
+            .map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|(key, _)| key.0.contains(&policy_tag))
+                    .map(|(_, workers)| workers.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            pooled, 3,
+            "three two-block slices need three workers; a fourth would be an idle \
+             permit-holder spawned past the slice count"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review r2 F3): a permit shortage waits only half the remaining request
+    /// time, falls through to the serial arm with the time to actually run the body,
+    /// and the reply names the shortage — never a bare proof timeout.
+    #[test]
+    #[cfg(unix)]
+    fn permit_shortage_falls_back_to_the_serial_arm_with_the_reason() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "2048");
+        let _timeout_guard = EnvVarGuard::set("TURBO_LEAN_TIMEOUT_MS", "20000");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("permit_shortage").unwrap();
+        let policy_tag = format!("H23Permit{}", next_tmp_id());
+        env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
+        // Both of the plan's two slots (2048 MiB total / 1024 MiB workers) are held by
+        // "another fan-out" for the whole eval.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let _held = REPLAY_PERMITS.acquire(2, 2, far).unwrap();
+        let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem ps_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem ps_b : True := True.intro\n";
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            source,
+            false,
+        )
+        .unwrap();
+        assert!(!rep.timed_out, "a permit shortage must not read as the proof's own timeout: {rep:?}");
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        assert!(
+            rep.decl_types.contains_key("ps_a") && rep.decl_types.contains_key("ps_b"),
+            "{rep:?}"
+        );
+        assert!(
+            rep.messages
+                .iter()
+                .any(|m| m.contains("fell back to the serial arm")),
+            "the shortage reason must survive into the reply: {rep:?}"
         );
         fs::remove_dir_all(dir).unwrap();
     }

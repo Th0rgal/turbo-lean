@@ -2344,20 +2344,14 @@ mod pool_queue_tests {
         // boundary is exact — no sleep or scheduler window decides what ran. (With
         // several workers the stop lands within an unobservable window by design; the
         // width and drain properties are the concurrency test's.)
+        // Review r2 F6: the fatal request keeps a Healthy fate, so only the fatal-stop
+        // branch can end the loop — a deleted stop branch turns this red instead of
+        // hiding behind the Dead-fate retirement break.
         let (finished, outcomes) = run_request_queue_over_workers(
             vec![0usize],
             12,
             |v: &usize| *v == 1,
-            |_w, idx| {
-                (
-                    idx,
-                    if idx == 1 {
-                        QueueWorkerFate::Dead
-                    } else {
-                        QueueWorkerFate::Healthy
-                    },
-                )
-            },
+            |_w, idx| (idx, QueueWorkerFate::Healthy),
         );
         assert_eq!(outcomes.len(), 12);
         assert_eq!(outcomes[0], Some(0));
@@ -2371,9 +2365,12 @@ mod pool_queue_tests {
             outcomes[2..].iter().all(|o| o.is_none()),
             "slots past the fatal stop must stay None (the caller fails closed on them)"
         );
-        assert!(finished
-            .iter()
-            .any(|(_, fate)| *fate == QueueWorkerFate::Dead));
+        assert!(
+            finished
+                .iter()
+                .all(|(_, fate)| *fate == QueueWorkerFate::Healthy),
+            "the fatal verdict is the result's, not the worker's"
+        );
     }
 
     #[test]

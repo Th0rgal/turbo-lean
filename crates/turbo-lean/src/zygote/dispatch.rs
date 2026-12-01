@@ -811,7 +811,6 @@ pub(super) fn eval_with_zygote_pool_inner_with_context_ext(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// H2.3 (review F3): the fan-out width — the RAM plan's job count clamped by the SAME
 /// resolved budget that sizes the per-worker share, so width x share never exceeds the
 /// budget that produced both.
@@ -845,6 +844,7 @@ pub(super) fn fanout_unchecked_error(
     Some(msg)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_with_zygote_pool_attempt(
     store: &TurboStore,
     toolchain: &str,
@@ -1360,9 +1360,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
             let mut entry = cached;
             if let Some(existing) = &entry {
                 let worker = existing.worker.lock().map_err(|_| anyhow::anyhow!("Zygote master poisoned"))?;
+                // H2.3 (review r2 F4/masters): a master spawned under an older budget
+                // env hands out clones carrying a stale cap, which pool under keys
+                // current requests never read; retire it when its recorded cap is not
+                // the uniform cap this request resolves.
                 let matches = owned_process_alive(worker.pid())
                     && worker.pinned_snapshot_dir == expected_pinned_dir
-                    && worker.spawn_lean_path == effective_lean_path;
+                    && worker.spawn_lean_path == effective_lean_path
+                    && worker.rlimit_mb == effective_cap(None);
                 drop(worker);
                 if !matches {
                     let mut map = masters.lock().unwrap_or_else(|e| e.into_inner());
@@ -1524,6 +1529,10 @@ pub(super) fn eval_with_zygote_pool_attempt(
     let pool_mutex =
         ZYGOTE_POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+    // H2.3 (review r2 F3): why a sharded body fell back to the serial arm, surfaced in
+    // the serial reply's messages so the shortage never reads as the proof's own
+    // behavior with no note.
+    let mut fanout_miss: Option<String> = None;
     if !eval_mode && !is_diagnose_mode && body_code.contains("-- namespace _TurboCrossFileShard_1")
     {
         let blocks: Vec<String> = body_code
@@ -1546,9 +1555,12 @@ pub(super) fn eval_with_zygote_pool_attempt(
             .collect();
         // H2.3 (review F2): the fan-out runs only when the RAM plan succeeds, the
         // budget-resolved width admits at least two workers, and the replay permits
-        // grant before the deadline; otherwise fall through to the serial arm below,
-        // which runs the whole body on one (possibly pooled) worker and keeps the
-        // structured timeout and crash replies instead of an opaque error.
+        // grant in time; otherwise fall through to the serial arm below, which runs the
+        // whole body on one (possibly pooled) worker and keeps the structured timeout
+        // and crash replies instead of an opaque error. The reason for the fall-through
+        // is kept in `fanout_miss` and surfaced in the serial reply (review r2 F3), so
+        // a plan that does not fit the operator's total, or a permit shortage, never
+        // reads as the proof's own failure with no note.
         let fanout_grant = if blocks.len() >= 2 {
             match parallel_replay_plan(blocks.len(), 0) {
                 Ok((plan_jobs, slots)) => {
@@ -1558,15 +1570,28 @@ pub(super) fn eval_with_zygote_pool_attempt(
                     let fanout_budget = replay_worker_budget_with_jobs(replay_jobs_env(), false);
                     let width = fanout_width(plan_jobs, fanout_budget.parallelism);
                     if width >= 2 {
-                        REPLAY_PERMITS
-                            .acquire(width, slots, deadline)
-                            .ok()
-                            .map(|permits| (width, fanout_budget, permits))
+                        // H2.3 (review r2 F3): wait at most half the remaining request
+                        // time for permits, so a permit shortage leaves the serial arm
+                        // time to actually run the body instead of inheriting an
+                        // already-spent deadline and reporting the proof as timed out.
+                        let now = std::time::Instant::now();
+                        let permit_deadline =
+                            now + deadline.saturating_duration_since(now) / 2;
+                        match REPLAY_PERMITS.acquire(width, slots, permit_deadline) {
+                            Ok(permits) => Some((width, fanout_budget, permits)),
+                            Err(e) => {
+                                fanout_miss = Some(format!("{e:#}"));
+                                None
+                            }
+                        }
                     } else {
                         None
                     }
                 }
-                Err(_) => None,
+                Err(e) => {
+                    fanout_miss = Some(format!("{e:#}"));
+                    None
+                }
             }
         } else {
             None
@@ -1596,6 +1621,11 @@ pub(super) fn eval_with_zygote_pool_attempt(
             let per_slice = fanout_slice_len(blocks.len(), width, max_per_slice);
             let slices: Vec<String> = blocks.chunks(per_slice).map(|c| c.concat()).collect();
             let needed = width.min(slices.len());
+            // H2.3 (review r2 F2): rounding the slice size up can leave fewer slices
+            // than the width (5 blocks at width 4 = 3 slices); release the permits the
+            // crew will never use, or an idle `Unused` worker is spawned per excess
+            // permit, holds it for the whole run, and then pads the pool.
+            permits.truncate(needed);
             // H2.3 (review F3): the per-call share for `needed` workers from the same
             // budget; `effective_cap` keeps the uniform cap binding where it is
             // tighter.
@@ -1787,26 +1817,29 @@ pub(super) fn eval_with_zygote_pool_attempt(
             );
             let tripped_any = outcomes.iter().flatten().any(|(_, tripped)| *tripped);
 
-            let binding = closure.binding();
+            let binding_first = closure.binding();
             // A worker whose env is not proven to hold the hashed bytes is killed: its
             // in-process env cache is labelled with this digest, and uncacheable Lake
             // inputs pool nothing warmed (r1 finding 1, the serial arm's predicate). An
             // `Unused` worker goes back exactly as it was acquired. First-round workers
             // return before the retry round runs, so the live count stays bounded by
-            // the granted permits (review F1).
-            let pool_worker = |mut w: ZygoteChild, fate: QueueWorkerFate| match fate {
-                QueueWorkerFate::Healthy
-                    if binding == ClosureBinding::Bound && !lake_inputs_uncacheable =>
-                {
-                    w.warm_imports
-                        .insert(imports_csv.clone(), closure_pool_digest.clone());
-                    return_worker_to_pool(pool_mutex, w);
+            // the granted permits (review F1); each crew pools under the binding read
+            // taken AFTER its own imports (review r2 F1).
+            let pool_worker = |mut w: ZygoteChild, fate: QueueWorkerFate, b: ClosureBinding| {
+                match fate {
+                    QueueWorkerFate::Healthy
+                        if b == ClosureBinding::Bound && !lake_inputs_uncacheable =>
+                    {
+                        w.warm_imports
+                            .insert(imports_csv.clone(), closure_pool_digest.clone());
+                        return_worker_to_pool(pool_mutex, w);
+                    }
+                    QueueWorkerFate::Unused => return_worker_to_pool(pool_mutex, w),
+                    _ => drop(w),
                 }
-                QueueWorkerFate::Unused => return_worker_to_pool(pool_mutex, w),
-                _ => drop(w),
             };
             for (w, fate) in finished_workers {
-                pool_worker(w, fate);
+                pool_worker(w, fate, binding_first);
             }
 
             // H2.3 (review F1): the crash retry runs on this thread
@@ -1816,8 +1849,16 @@ pub(super) fn eval_with_zygote_pool_attempt(
             // slice. A timeout or a closure-wide fatal reply skips it (the failure
             // already proves the run), and so does an RSS-watchdog trip anywhere — the
             // serial arm's `!tripped` rule: a respawn would exceed the same ceiling.
-            // The round stops at the first re-crash or disqualifying reply.
-            if !timed_out_any && !fatal_stop_any && !tripped_any {
+            // A first binding read of `Changed` skips it too (review r2 F1): the
+            // closure is already known rewritten, so retried slices would check bytes
+            // the verdict cannot be labelled with. The round stops at the first
+            // re-crash or disqualifying reply.
+            let mut retry_crew: Vec<(ZygoteChild, QueueWorkerFate)> = Vec::new();
+            if binding_first != ClosureBinding::Changed
+                && !timed_out_any
+                && !fatal_stop_any
+                && !tripped_any
+            {
                 let missing: Vec<usize> = (0..req_lines.len())
                     .filter(|&idx| {
                         matches!(
@@ -1874,15 +1915,33 @@ pub(super) fn eval_with_zygote_pool_attempt(
                                 outcomes[idx] = Some((res, tripped));
                             }
                         }
-                        for (w, fate) in retry_finished {
-                            pool_worker(w, fate);
-                        }
+                        retry_crew = retry_finished;
                     }
                 }
             }
-            drop(permits);
 
             run_digest_test_hook("after_worker_reply");
+            // H2.3 (review r2 F1): the retry round imported the closure again, so the
+            // binding that pools the retry crew, gates the verified cache, and is
+            // returned with the verdict is re-read AFTER those imports; the stricter of
+            // the two reads wins, so a snapshot rewritten between the rounds can never
+            // label a cache with a digest its bytes no longer match.
+            let binding = {
+                let second = closure.binding();
+                match (binding_first, second) {
+                    (ClosureBinding::Changed, _) | (_, ClosureBinding::Changed) => {
+                        ClosureBinding::Changed
+                    }
+                    (ClosureBinding::Unproven, _) | (_, ClosureBinding::Unproven) => {
+                        ClosureBinding::Unproven
+                    }
+                    _ => ClosureBinding::Bound,
+                }
+            };
+            for (w, fate) in retry_crew {
+                pool_worker(w, fate, binding);
+            }
+            drop(permits);
             let mut replies = Vec::with_capacity(req_lines.len());
             let mut first_crash: Option<WorkerCrashDiagnostics> = None;
             for res in outcomes {
@@ -2275,18 +2334,22 @@ pub(super) fn eval_with_zygote_pool_attempt(
         mark_closure_snapshot_used(host_closure_digest);
     }
     if std::time::Instant::now() >= deadline {
-        return Ok((
-            ZygoteEvalReply::timed_out_reply(
-                eval_mode,
-                request_started.elapsed().as_micros() as u64,
-                effective_timeout_ms,
-                0,
-                String::new(),
-                Some(request_identity.clone()),
-            ),
-            ClosureBinding::Unproven,
-            executed_identity,
-        ));
+        let mut rep = ZygoteEvalReply::timed_out_reply(
+            eval_mode,
+            request_started.elapsed().as_micros() as u64,
+            effective_timeout_ms,
+            0,
+            String::new(),
+            Some(request_identity.clone()),
+        );
+        // H2.3 (review r2 F3): a permit or plan shortage that pushed the body here is
+        // named beside the timeout, never silently folded into it.
+        if let Some(reason) = fanout_miss.take() {
+            rep.messages.push(format!(
+                "cross-file fan-out fell back to the serial arm: {reason}"
+            ));
+        }
+        return Ok((rep, ClosureBinding::Unproven, executed_identity));
     }
     if worker.is_none() {
         worker = Some(acquire_worker(None)?);
@@ -2334,8 +2397,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
     }
 
     match outcome {
-        WorkerReqOutcome::Reply(rep) => {
+        WorkerReqOutcome::Reply(mut rep) => {
             run_digest_test_hook("after_worker_reply");
+            // H2.3 (review r2 F3): say why a sharded body ran serially.
+            if let Some(reason) = fanout_miss.take() {
+                rep.messages.push(format!(
+                    "cross-file fan-out fell back to the serial arm: {reason}"
+                ));
+            }
             let binding = closure.binding();
             // Only a worker proven to have imported the hashed bytes stays warm: its env cache
             // and every verdict are labelled with `imported_digest` (H2.3 review F9: the
@@ -2388,18 +2457,22 @@ pub(super) fn eval_with_zygote_pool_attempt(
             last_request,
         } => {
             drop(w);
-            Ok((
-                ZygoteEvalReply::timed_out_reply(
-                    eval_mode,
-                    elapsed_us,
-                    effective_timeout_ms,
-                    peak_rss_mb,
-                    stderr_tail,
-                    Some(last_request),
-                ),
-                ClosureBinding::Unproven,
-                executed_identity,
-            ))
+            let mut rep = ZygoteEvalReply::timed_out_reply(
+                eval_mode,
+                elapsed_us,
+                effective_timeout_ms,
+                peak_rss_mb,
+                stderr_tail,
+                Some(last_request),
+            );
+            // H2.3 (review r2 F3): a permit or plan shortage that pushed the body onto
+            // the serial arm is named beside the timeout, never silently folded in.
+            if let Some(reason) = fanout_miss.take() {
+                rep.messages.push(format!(
+                    "cross-file fan-out fell back to the serial arm: {reason}"
+                ));
+            }
+            Ok((rep, ClosureBinding::Unproven, executed_identity))
         }
         WorkerReqOutcome::Crashed(diag) => {
             drop(w);

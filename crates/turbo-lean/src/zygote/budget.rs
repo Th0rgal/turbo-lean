@@ -1272,11 +1272,14 @@ mod tests {
         });
         assert_eq!(permits.in_use(), 0);
         // A fatal queue result stops scheduling; permits drop on the error return
-        // (H2.3 review F9: the queue is the shape production runs).
+        // (H2.3 review F9: the queue is the shape production runs). One queue worker
+        // under the held permits keeps the stop boundary exact (review r2 F6: with two
+        // workers a preempted holder can let every job run and the error never fires).
         let failing = || -> Result<usize> {
             let held = permits.acquire(2, 2, far)?;
+            assert_eq!(held.len(), 2);
             let (_, out) = run_request_queue_over_workers(
-                vec![(); held.len()],
+                vec![(); 1],
                 5,
                 |&i: &usize| i == 1,
                 |_w, idx| (idx, QueueWorkerFate::Healthy),
@@ -1286,7 +1289,7 @@ mod tests {
             Ok(replies)
         };
         let msg = failing().unwrap_err().to_string();
-        assert!(msg.starts_with("worker error after"), "{msg}");
+        assert_eq!(msg, "worker error after 2 replies");
         assert_eq!(permits.in_use(), 0);
         // A panicking replay thread unwinds through the permit guard as well.
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
