@@ -4134,11 +4134,12 @@ use super::*;
 
     #[test]
     fn test_memory_cap_error_classification_distinguishes_definite_from_signal() {
-        // The broad predicate matches BOTH kill-note texts (the
-        // union-replay early return wants either attribution surfaced); the definite
-        // predicate matches only the allocation-failure note, so a SIGSEGV/SIGABRT
-        // ("may have been" out of memory) keeps the bisection that isolates the
-        // failing module while a proven cap hit skips it. The notes are built through
+        // The broad predicate matches BOTH kill-note texts (the scheduler carries
+        // either attribution from a failed union replay onto the smaller-unit
+        // retries' errors); the definite predicate matches only the allocation-failure
+        // note, so a SIGSEGV/SIGABRT ("may have been" out of memory) takes the plain
+        // bisection path while a proven cap hit routes to the half-size-then-per-module
+        // recovery with the attribution decorated. The notes are built through
         // `memory_kill_note` itself, so the test pins the real texts the predicates
         // classify, never a copy that could drift.
         #[cfg(unix)]
@@ -4214,10 +4215,10 @@ use super::*;
     #[test]
     #[cfg(unix)]
     fn test_memory_cap_error_classification_for_scheduler_fallback() {
-        // The scheduler returns a capped replay's failure to its
-        // caller (instead of silently redoing the work through the audit fallback) when
-        // the error is a typed timeout or carries the memory-cap attribution; this pins
-        // the classification helper against the exact phrases `memory_kill_note` writes.
+        // The scheduler recognizes a capped or timed-out union replay (a typed timeout
+        // or the memory-cap attribution) and carries one short knob-naming line from it
+        // onto the per-dependency errors of the retries that follow; this pins the
+        // classification helper against the exact phrases `memory_kill_note` writes.
         use std::os::unix::process::ExitStatusExt;
         let unrelated = anyhow::anyhow!("plain replay failure, no cap context");
         assert!(!ReplayWorkerBudget::error_names_memory_cap(&unrelated));
@@ -4243,6 +4244,250 @@ use super::*;
         // visible through the chain format.
         let wrapped = definite.context("scheduler pre-replay");
         assert!(ReplayWorkerBudget::error_names_memory_cap(&wrapped));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_capped_audit_failure_note_round_trips_through_bisection_guard() {
+        // Drives the real consumer wiring: the cap a worker ran under is the headroomed
+        // share of the budget (`per_worker_memory_mb` through
+        // `rlimit_mb_for_worker_share`), a parse failure gets the note appended by
+        // `append_memory_kill_note` (the message style the sites share, so a `{}`
+        // display keeps the original detail), and the halving guards read the DEFINITE
+        // predicate through that chain — a proven cap hit routes to the half-size
+        // retry, while a signal-only death under the same cap keeps plain bisection.
+        use std::os::unix::process::ExitStatusExt;
+        let budget = replay_worker_budget_from(Some(4), Some(16384), 8, 1024, false);
+        let applied = budget.per_worker_memory_mb.map(rlimit_mb_for_worker_share);
+        assert_eq!(
+            applied,
+            Some(8192),
+            "4 workers over a 16 GiB budget: 4096 MiB share, floored and headroomed"
+        );
+        // A raw wait status of 6 is "killed by SIGABRT" (an uncaught `std::bad_alloc`
+        // reaches `std::terminate`); the stderr signature makes it definite.
+        let wired = append_memory_kill_note(
+            anyhow::anyhow!("auditor gave no verdict (exit=signal: 6)"),
+            &std::process::ExitStatus::from_raw(6),
+            "terminate called after throwing an instance of 'std::bad_alloc'",
+            applied,
+        );
+        let wired_text = format!("{wired}");
+        assert!(
+            wired_text.contains("auditor gave no verdict"),
+            "the appended style must keep the original detail in a plain display: {wired_text}"
+        );
+        assert!(wired_text.contains("per-worker memory cap of 8192 MiB"), "{wired_text}");
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&wired));
+        assert!(
+            ReplayWorkerBudget::error_names_definite_memory_cap(&wired),
+            "the halving guards must treat this chain as a proven cap hit: {wired:#}"
+        );
+        // A SIGKILL with no allocation signature stays non-definite through the same
+        // wiring, so the bisection that isolates the failing module still runs.
+        let sig_wired = append_memory_kill_note(
+            anyhow::anyhow!("auditor gave no verdict (exit=signal: 9)"),
+            &std::process::ExitStatus::from_raw(9),
+            "",
+            applied,
+        );
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&sig_wired));
+        assert!(
+            !ReplayWorkerBudget::error_names_definite_memory_cap(&sig_wired),
+            "a signal-only death must keep the bisection: {sig_wired:#}"
+        );
+        // No cap applied: the error passes through untouched.
+        let unchanged = append_memory_kill_note(
+            anyhow::anyhow!("plain failure"),
+            &std::process::ExitStatus::from_raw(1 << 8),
+            "terminate called after throwing an instance of 'std::bad_alloc'",
+            None,
+        );
+        assert_eq!(format!("{unchanged}"), "plain failure");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_reader_timeout_context_names_knob_in_ms() {
+        // A sub-second bound (a request-budget remnant) must never read "0s".
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let timeout = std::time::Duration::from_millis(50);
+        let err =
+            crate::module_builder::run_command_with_timeout(&mut cmd, timeout, false).unwrap_err();
+        let wrapped = reader_timeout_context(
+            err,
+            "shard audit",
+            timeout,
+            "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
+            "Failed to execute in-kernel shard auditor (`--audit-modules --shard`)",
+        );
+        let text = format!("{wrapped:#}");
+        assert!(text.contains("shard audit exceeded its 50 ms budget"), "{text}");
+        assert!(text.contains("TURBO_LEAN_AUDIT_TIMEOUT_SECS"), "{text}");
+        // A non-timeout execution error keeps the plain context.
+        let plain = reader_timeout_context(
+            anyhow::anyhow!("spawn failed"),
+            "shard audit",
+            timeout,
+            "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
+            "Failed to execute in-kernel shard auditor (`--audit-modules --shard`)",
+        );
+        let ptext = format!("{plain:#}");
+        assert!(
+            ptext.contains("Failed to execute in-kernel shard auditor"),
+            "{ptext}"
+        );
+        assert!(!ptext.contains("exceeded its"), "{ptext}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_whole_batch_memory_cap_retries_at_half_size_and_attributes_unrecovered() {
+        // Drives `audit_compiled_module_batch_exec_pinned` end to end with a stub
+        // reader pre-seeded into the zygote binary cache (`ensure_zygote_binary_at`
+        // reuses an owned private cache entry without compiling): multi-module runs die
+        // with the allocation signature under the applied cap, and (in the recovery
+        // scenario) single-module runs answer a clean audit reply. Counts the
+        // subprocess runs the ladder makes.
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_cap_bisect_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let bin_dir = tmp_dir.join("bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        // A stub toolchain: `from_lean` requires an absolute `lean` with executable
+        // siblings. None of them ever run; the cache below short-circuits the build.
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = crate::module_builder::PackageConfig {
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = crate::module_builder::ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        // Pre-seed the zygote cache under the exact name `ensure_zygote_binary_at`
+        // derives (the canonical lean path plus the bootstrap env's ELAN_TOOLCHAIN,
+        // which `build_auditor_bootstrap_env` sets to `cfg.toolchain`).
+        let canon_lean = lean_bin.canonicalize().unwrap();
+        let bin_name = compute_zygote_bin_name(
+            &canon_lean,
+            Some(cfg.toolchain.as_str()),
+            ZYGOTE_EMBEDDED_MODULES,
+        );
+        let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
+        let calls = tmp_dir.join("calls.txt");
+        let write_stub = |ok_singles: bool| {
+            let single_arm = if ok_singles {
+                "if [ \"$mods\" = 1 ]; then printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"; exit 0; fi\n"
+            } else {
+                ""
+            };
+            let script = format!(
+                "#!/bin/sh\necho run >> '{calls}'\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\n{single_arm}echo \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n",
+                calls = calls.display(),
+                single_arm = single_arm,
+            );
+            fs::write(&stub_path, script).unwrap();
+            fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        // Recovery: the whole batch and each half die under the cap, but the nested
+        // bisection reaches singles, which pass — where a flat no-bisect refusal would
+        // have failed the caller's whole certification.
+        write_stub(true);
+        audit_compiled_module_batch_exec_pinned(
+            &store_root,
+            &cfg,
+            &mods,
+            "",
+            &[],
+            false,
+            false,
+            false,
+            None,
+            Some(512),
+        )
+        .unwrap_or_else(|e| panic!("capped batch must recover through halves and singles: {e:#}"));
+        let runs = fs::read_to_string(&calls).unwrap().lines().count();
+        assert_eq!(
+            runs, 7,
+            "one whole batch, then per half: one half run plus two singles"
+        );
+
+        // Unrecoverable: every size dies under the cap. The error names the cap and
+        // carries the whole-batch attribution, and the ladder stops at the first
+        // failing single instead of sweeping every module under the same cap.
+        let _ = fs::remove_file(&calls);
+        write_stub(false);
+        let err = audit_compiled_module_batch_exec_pinned(
+            &store_root,
+            &cfg,
+            &mods,
+            "",
+            &[],
+            false,
+            false,
+            false,
+            None,
+            Some(512),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("per-worker memory cap of 512 MiB"), "{text}");
+        assert!(text.contains("whole-batch attribution"), "{text}");
+        let runs = fs::read_to_string(&calls).unwrap().lines().count();
+        assert_eq!(runs, 3, "whole batch, first half, first single");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

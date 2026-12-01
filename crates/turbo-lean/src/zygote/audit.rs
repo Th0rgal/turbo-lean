@@ -736,6 +736,22 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
                 .iter()
                 .all(|m| snap.entries.get(m).and_then(|e| e.as_ref()).is_some())
     };
+    // One budget-derived hard cap for every audit worker this function spawns, sized
+    // from the budget at the SAME worker count the fan-out reads (`replay_jobs_env`,
+    // so a pre-clamped `TURBO_LEAN_REPLAY_JOBS` drives both): the per-worker quotient
+    // `export_replay_worker_budget` advertises, with the floor and headroom applied.
+    // The fan-out below never runs wider than that parallelism, so worker count times
+    // cap stays tied to the budget, and the sequential branches run under the same
+    // share (sibling processes can hold the rest of the budget). Untrusted audits keep
+    // the sandbox's own fixed RLIMIT_DATA (the callee ignores the cap when untrusted).
+    let audit_budget = super::replay_worker_budget_with_jobs(super::replay_jobs_env(), is_untrusted);
+    let audit_rlimit_mb = if is_untrusted {
+        None
+    } else {
+        audit_budget
+            .per_worker_memory_mb
+            .map(super::rlimit_mb_for_worker_share)
+    };
     if is_untrusted || chunks.len() <= 1 {
         for chunk in chunks {
             let (chunk_lp, _) = ensure_bound_audit_closure(&snap, "audit_before_chunk")?;
@@ -749,6 +765,7 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
                 allow_sorry_axiom,
                 pre_replayed,
                 pinned_fd,
+                audit_rlimit_mb,
             )?;
             let _ = ensure_bound_audit_closure(&snap, "audit_after_chunk")?;
             if should_record_chunk(chunk) {
@@ -777,7 +794,8 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
                 cores.div_ceil(4).max(1)
             }
         })
-        .min(chunks.len());
+        .min(chunks.len())
+        .min(audit_budget.parallelism.max(1));
     if parallelism <= 1 {
         for chunk in chunks {
             let (chunk_lp, _) = ensure_bound_audit_closure(&snap, "audit_before_chunk")?;
@@ -791,6 +809,7 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
                 allow_sorry_axiom,
                 pre_replayed,
                 pinned_fd,
+                audit_rlimit_mb,
             )?;
             let _ = ensure_bound_audit_closure(&snap, "audit_after_chunk")?;
             if should_record_chunk(chunk) {
@@ -837,6 +856,7 @@ pub(crate) fn audit_compiled_modules_with_zygote_snapshot(
                             allow_sorry_axiom,
                             pre_replayed,
                             pinned_fd,
+                            audit_rlimit_mb,
                         )?;
                         let _ = ensure_bound_audit_closure(&snap, "audit_after_chunk")?;
                         Ok(())
@@ -941,13 +961,21 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
     if !sorted_audit.is_empty() {
         let batch_sz = audit_batch_size().max(32);
         let chunks: Vec<&[String]> = sorted_audit.chunks(batch_sz).collect();
+        // One budget-derived cap for this fan-out, sized at the same worker count the
+        // fan-out reads (`replay_jobs_env`); the worker count below is clamped by the
+        // budget's parallelism too. This path audits trusted artifacts only.
+        let audit_budget = super::replay_worker_budget_with_jobs(super::replay_jobs_env(), false);
+        let audit_rlimit_mb = audit_budget
+            .per_worker_memory_mb
+            .map(super::rlimit_mb_for_worker_share);
         let parallelism = super::replay_jobs_env()
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4)
             })
-            .min(chunks.len());
+            .min(chunks.len())
+            .min(audit_budget.parallelism.max(1));
         if parallelism <= 1 {
             for chunk in chunks {
                 let (chunk_lp, _) =
@@ -962,6 +990,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                     false,
                     true,
                     pinned_fd,
+                    audit_rlimit_mb,
                 )?;
                 let _ = ensure_bound_audit_closure(&snap, "replay_and_audit_after_chunk")?;
             }
@@ -994,6 +1023,7 @@ pub(crate) fn replay_and_audit_modules_with_zygote_snapshot(
                                         false,
                                         true,
                                         pinned_fd,
+                                        audit_rlimit_mb,
                                     )?;
                                     let _ = ensure_bound_audit_closure(
                                         &snap,
@@ -1267,9 +1297,39 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     };
     let batches = build_replay_closure_batches(cfg, mod_names, lean_path_env, slice_cap)
         .unwrap_or_else(|_| mod_names.iter().map(|s| vec![s.clone()]).collect());
+    // One replay budget for this fan-out, sized at the same worker count the fan-out
+    // reads (`replay_jobs_env`, so a pre-clamped `TURBO_LEAN_REPLAY_JOBS` drives both):
+    // the worker count is clamped by the budget's own parallelism (how many estimated
+    // workers fit `--max-memory-mb`), and the hard `RLIMIT_DATA` cap is the per-worker
+    // share at that clamp, floored and widened by the headroom. Untrusted replays stay
+    // single-worker under the sandbox's own fixed cap.
+    let replay_budget =
+        super::replay_worker_budget_with_jobs(super::replay_jobs_env(), is_untrusted);
+    let parallelism = if is_untrusted {
+        1
+    } else {
+        super::replay_jobs_env()
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+            })
+            .min(batches.len())
+            .min(replay_budget.parallelism.max(1))
+    };
+    let per_worker_rlimit_mb = if is_untrusted {
+        None
+    } else {
+        replay_budget
+            .per_worker_memory_mb
+            .map(super::rlimit_mb_for_worker_share)
+    };
     let run_replay_slice = |slice: &[String]| -> Result<()> {
         let (mut cmd, base_timeout) =
             kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
+        if let Some(mb) = per_worker_rlimit_mb {
+            ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+        }
         let timeout = if slice.len() == 1 {
             cmd.args(["--kernel-replay-module", &slice[0]]);
             base_timeout
@@ -1288,16 +1348,29 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
             is_untrusted,
             pinned_dir_raw_fd,
         )
-        .context("Failed to execute independent kernel replay")?;
+        .map_err(|e| {
+            super::reader_timeout_context(
+                e,
+                &format!("independent kernel replay of {} module(s)", slice.len()),
+                timeout,
+                "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
+                "Failed to execute independent kernel replay",
+            )
+        })?;
         if out.status.success() {
             return Ok(());
         }
         if slice.len() == 1 {
             anyhow::bail!(
-                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}",
+                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
                 slice[0],
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&out.stderr).trim(),
+                ReplayWorkerBudget::memory_kill_note(
+                    &out.status,
+                    &String::from_utf8_lossy(&out.stderr),
+                    per_worker_rlimit_mb
+                )
             );
         }
         for m in slice {
@@ -1308,6 +1381,9 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 extra_ro_binds,
                 is_untrusted,
             )?;
+            if let Some(mb) = per_worker_rlimit_mb {
+                ReplayWorkerBudget::apply_worker_rlimit(&mut single_cmd, mb);
+            }
             single_cmd.args(["--kernel-replay-module", m]);
             let single_out = crate::module_builder::run_command_with_timeout_pinned_fd(
                 &mut single_cmd,
@@ -1315,30 +1391,32 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
                 is_untrusted,
                 pinned_dir_raw_fd,
             )
-            .context("Failed to execute independent kernel replay (`--kernel-replay-module`)")?;
+            .map_err(|e| {
+                super::reader_timeout_context(
+                    e,
+                    &format!("independent kernel replay of `{m}`"),
+                    single_timeout,
+                    "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
+                    "Failed to execute independent kernel replay (`--kernel-replay-module`)",
+                )
+            })?;
             anyhow::ensure!(
                 single_out.status.success(),
-                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}",
+                "[TurboLean.KernelReplay] independent kernel re-check of `{}` failed (exit={}):\n{}{}",
                 m,
                 single_out.status,
-                String::from_utf8_lossy(&single_out.stderr).trim()
+                String::from_utf8_lossy(&single_out.stderr).trim(),
+                ReplayWorkerBudget::memory_kill_note(
+                    &single_out.status,
+                    &String::from_utf8_lossy(&single_out.stderr),
+                    per_worker_rlimit_mb
+                )
             );
         }
         // Every module of the failed closure replayed alone: the closure child's failure (often
         // an OOM `SIGKILL` of a too-large batch) was recovered and must not mark this run.
         crate::shm_cache::forgive_child_exit_status(&out.status);
         Ok(())
-    };
-    let parallelism = if is_untrusted {
-        1
-    } else {
-        super::replay_jobs_env()
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-            })
-            .min(batches.len())
     };
     if parallelism <= 1 {
         for batch in &batches {
@@ -1570,12 +1648,21 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
     allow_sorry_axiom: bool,
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
 ) -> Result<()> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
     }
     let (mut cmd, timeout) =
         kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
+    // The budget-derived hard cap reaches `--audit-modules` workers too, so
+    // `--max-memory-mb` means the same thing on the audit path as on the replay path.
+    // Untrusted audits keep the sandbox's own fixed RLIMIT_DATA instead.
+    if !is_untrusted {
+        if let Some(mb) = per_worker_rlimit_mb {
+            ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+        }
+    }
     if allow_sorry_axiom && !is_untrusted {
         let mut allowed = crate::splitter::allowed_axioms();
         if !allowed.iter().any(|a| a == "sorryAx") {
@@ -1597,17 +1684,43 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
         cmd.arg(m);
     }
 
+    let applied_rlimit_mb = if is_untrusted {
+        None
+    } else {
+        per_worker_rlimit_mb
+    };
     let out = crate::module_builder::run_command_with_timeout_pinned_fd(
         &mut cmd,
         timeout,
         is_untrusted,
         pinned_dir_raw_fd,
     );
-    match out.and_then(|o| parse_audit_modules_reply(&o, mod_names)) {
+    let batch_status = out.as_ref().ok().map(|o| o.status);
+    // An allocation failure under the worker cap names the knob inside the error
+    // message itself, so `error_names_memory_cap` can classify it and a `{}` display
+    // keeps the exit status, module list and stderr beside the attribution.
+    let attempt = out.and_then(|o| {
+        parse_audit_modules_reply(&o, mod_names).map_err(|e| {
+            super::append_memory_kill_note(
+                e,
+                &o.status,
+                &String::from_utf8_lossy(&o.stderr),
+                applied_rlimit_mb,
+            )
+        })
+    });
+    match attempt {
         Ok(_) => Ok(()),
-        Err(_) if mod_names.len() > 1 => {
+        // Any multi-module failure bisects to isolate the failing module, cap hits
+        // included: a worker loads the UNION of its modules' import closures, so halves
+        // with smaller unions (and, further down, single modules) can pass where the
+        // whole batch could not. When the batch's own death provably traced to the
+        // per-worker cap, whatever the halves still report is decorated with that
+        // attribution and the knobs that move it.
+        Err(e) if mod_names.len() > 1 => {
+            let batch_capped = ReplayWorkerBudget::error_names_definite_memory_cap(&e);
             let mid = mod_names.len() / 2;
-            audit_compiled_module_batch_exec_pinned(
+            let halved = audit_compiled_module_batch_exec_pinned(
                 store_root,
                 cfg,
                 &mod_names[..mid],
@@ -1617,18 +1730,44 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
                 allow_sorry_axiom,
                 skip_child_replay,
                 pinned_dir_raw_fd,
-            )?;
-            audit_compiled_module_batch_exec_pinned(
-                store_root,
-                cfg,
-                &mod_names[mid..],
-                lean_path_env,
-                extra_ro_binds,
-                is_untrusted,
-                allow_sorry_axiom,
-                skip_child_replay,
-                pinned_dir_raw_fd,
+                per_worker_rlimit_mb,
             )
+            .and_then(|_| {
+                audit_compiled_module_batch_exec_pinned(
+                    store_root,
+                    cfg,
+                    &mod_names[mid..],
+                    lean_path_env,
+                    extra_ro_binds,
+                    is_untrusted,
+                    allow_sorry_axiom,
+                    skip_child_replay,
+                    pinned_dir_raw_fd,
+                    per_worker_rlimit_mb,
+                )
+            });
+            match halved {
+                Ok(()) => {
+                    // Both halves audited cleanly: the batch child's failure was
+                    // recovered, so clear its recorded exit the way the scheduler and
+                    // the kernel-replay recovery do, or a later real failure's receipt
+                    // would show this recovered crash.
+                    if let Some(st) = batch_status {
+                        crate::shm_cache::forgive_child_exit_status(&st);
+                    }
+                    Ok(())
+                }
+                Err(he) if batch_capped => Err(he.context(format!(
+                    "whole-batch attribution: the {}-module batch first died under its \
+                     per-worker memory cap of {} MiB; smaller slices were retried \
+                     (shrink the per-worker closure union with \
+                     `TURBO_LEAN_AUDIT_BATCH_SIZE`, or raise `--max-memory-mb` / \
+                     TURBO_LEAN_MAX_MEMORY_MB, or lower the worker count)",
+                    mod_names.len(),
+                    applied_rlimit_mb.unwrap_or_default()
+                ))),
+                Err(he) => Err(he),
+            }
         }
         Err(e) => Err(e),
     }
@@ -2322,7 +2461,15 @@ fn run_audited_lean_shard_impl(
     }
     let audit_out =
         crate::module_builder::run_command_with_timeout(&mut auditor, audit_timeout, false)
-            .context("Failed to execute in-kernel shard auditor (`--audit-modules --shard`)")?;
+            .map_err(|e| {
+                super::reader_timeout_context(
+                    e,
+                    "shard audit",
+                    audit_timeout,
+                    "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`, or the explicit request budget bounding it",
+                    "Failed to execute in-kernel shard auditor (`--audit-modules --shard`)",
+                )
+            })?;
     let parsed_reply = parse_audit_modules_reply(&audit_out, std::slice::from_ref(&mod_name))?;
     let decls = parsed_reply.decls.unwrap_or_default();
     let missing: Vec<&String> = audit

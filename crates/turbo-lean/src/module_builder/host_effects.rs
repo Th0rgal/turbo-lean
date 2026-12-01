@@ -1643,6 +1643,25 @@ pub(super) fn scheduler_audit_batch_size() -> usize {
         .unwrap_or(8)
 }
 
+/// Exit information attached to the error of an `--audit-modules` chunk whose own
+/// top-level run provably died under the per-worker memory cap: the chunk's whole
+/// closure union was over the share. The scheduler keys its half-size retry on this
+/// marker (a definite cap note that bubbled up from a nested bisection level carries no
+/// marker, so it takes the per-module retry that keeps sibling passes), and uses the
+/// carried status to clear the recorded child crash once the halves recover.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WholeChunkMemoryCapHit(pub(super) std::process::ExitStatus);
+
+impl std::fmt::Display for WholeChunkMemoryCapHit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the whole audit chunk died under the per-worker memory cap (child exit: {})",
+            self.0
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_chunk_subprocess(
     store_root: &Path,
@@ -1653,6 +1672,34 @@ pub(super) fn run_audit_chunk_subprocess(
     is_untrusted: bool,
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
+) -> Result<()> {
+    run_audit_chunk_subprocess_inner(
+        store_root,
+        cfg,
+        mod_names,
+        lean_path_env,
+        extra_ro_binds,
+        is_untrusted,
+        skip_child_replay,
+        pinned_dir_raw_fd,
+        per_worker_rlimit_mb,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_audit_chunk_subprocess_inner(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+    skip_child_replay: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
+    top_level: bool,
 ) -> Result<()> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
@@ -1665,6 +1712,19 @@ pub(super) fn run_audit_chunk_subprocess(
         extra_ro_binds,
         is_untrusted,
     )?;
+    // The budget-derived hard cap reaches `--audit-modules` workers too, so
+    // `--max-memory-mb` means the same thing on the audit path as on the replay path.
+    // The caller computes one cap from the budget's clamped parallelism and threads it
+    // to every chunk, half and single, so the whole ladder runs under the same share;
+    // untrusted audits keep the sandbox's own fixed RLIMIT_DATA instead.
+    let applied_rlimit_mb = if is_untrusted {
+        None
+    } else {
+        per_worker_rlimit_mb
+    };
+    if let Some(mb) = applied_rlimit_mb {
+        crate::zygote::ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+    }
     cmd.arg("--audit-modules");
     if skip_child_replay {
         cmd.arg("--skip-child-replay");
@@ -1679,11 +1739,42 @@ pub(super) fn run_audit_chunk_subprocess(
         run_command_with_timeout_pinned_fd(&mut cmd, timeout, is_untrusted, pinned_dir_raw_fd);
     record_scheduler_test_event("audit_subprocess_end", mod_names);
     let chunk_status = out.as_ref().ok().map(|o| o.status);
-    match out.and_then(|o| parse_worker_audit_reply(&o, mod_names)) {
+    // An allocation failure under the worker cap names the knob inside the error
+    // message itself, so `error_names_memory_cap` can classify it and a `{}` display
+    // keeps the exit status, module list and stderr beside the attribution.
+    let attempt = out.and_then(|o| {
+        parse_worker_audit_reply(&o, mod_names).map_err(|e| {
+            crate::zygote::append_memory_kill_note(
+                e,
+                &o.status,
+                &String::from_utf8_lossy(&o.stderr),
+                applied_rlimit_mb,
+            )
+        })
+    });
+    match attempt {
         Ok(()) => Ok(()),
+        // The top-level chunk itself provably died under the cap: its whole closure
+        // union was over the share, so bisecting here would redo full-closure loads
+        // under the same cap level by level. Hand the error back marked; the scheduler
+        // retries at half size and records per-module outcomes.
+        Err(e)
+            if top_level
+                && mod_names.len() > 1
+                && crate::zygote::ReplayWorkerBudget::error_names_definite_memory_cap(&e) =>
+        {
+            Err(match chunk_status {
+                Some(st) => e.context(WholeChunkMemoryCapHit(st)),
+                None => e,
+            })
+        }
+        // An ordinary failure bisects to isolate the failing module. A nested level
+        // bisects even on a cap hit, so sibling halves that already audited cleanly
+        // are kept and a cap failure isolates to the modules whose own run exceeds
+        // the share.
         Err(_) if mod_names.len() > 1 => {
             let mid = mod_names.len() / 2;
-            run_audit_chunk_subprocess(
+            run_audit_chunk_subprocess_inner(
                 store_root,
                 cfg,
                 &mod_names[..mid],
@@ -1692,8 +1783,10 @@ pub(super) fn run_audit_chunk_subprocess(
                 is_untrusted,
                 skip_child_replay,
                 pinned_dir_raw_fd,
+                per_worker_rlimit_mb,
+                false,
             )?;
-            run_audit_chunk_subprocess(
+            run_audit_chunk_subprocess_inner(
                 store_root,
                 cfg,
                 &mod_names[mid..],
@@ -1702,6 +1795,8 @@ pub(super) fn run_audit_chunk_subprocess(
                 is_untrusted,
                 skip_child_replay,
                 pinned_dir_raw_fd,
+                per_worker_rlimit_mb,
+                false,
             )?;
             // Both halves audited cleanly: the batch child's failure was recovered.
             if let Some(st) = chunk_status {
@@ -1720,6 +1815,51 @@ pub(super) enum ModuleAuditAuthority {
 }
 pub(super) type PerModuleAuditOutcome = (Result<()>, Option<ModuleAuditAuthority>);
 pub(super) type AuditBatchWorkerOutcome = HashMap<String, PerModuleAuditOutcome>;
+
+/// One retry at half size for an audit chunk whose own run died under the per-worker
+/// memory cap: a worker loads the UNION of its modules' import closures, so halves with
+/// smaller unions can pass where the whole chunk could not. A multi-module half that
+/// still fails goes through `retry_singles` (never a wholesale failure record: modules
+/// that pass alone must pass, and a run whose sibling half audited cleanly must not
+/// report those modules as failed); a one-module half's error is recorded directly.
+/// Returns true when every module of the chunk recovered.
+pub(super) fn recover_capped_chunk(
+    per_mod: &mut AuditBatchWorkerOutcome,
+    chunk: &[String],
+    run_half: &mut dyn FnMut(&[String]) -> Result<()>,
+    record_pass: &mut dyn FnMut(&mut AuditBatchWorkerOutcome, &String),
+    retry_singles: &mut dyn FnMut(&mut AuditBatchWorkerOutcome, &[String]) -> bool,
+) -> bool {
+    let mut recovered = true;
+    let mid = chunk.len() / 2;
+    for half in [&chunk[..mid], &chunk[mid..]] {
+        if half.is_empty() {
+            continue;
+        }
+        match run_half(half) {
+            Ok(()) => {
+                for m in half {
+                    record_pass(per_mod, m);
+                }
+            }
+            Err(half_err) if half.len() == 1 => {
+                // One module: its error is already per-module.
+                recovered = false;
+                per_mod.insert(half[0].clone(), (Err(half_err), None));
+            }
+            Err(_) => {
+                // The half still failed (its union capped again, or an isolated
+                // failure surfaced from its internal bisection): the per-module retry
+                // decides each module on its own run, under the smallest possible
+                // closure union.
+                if !retry_singles(per_mod, half) {
+                    recovered = false;
+                }
+            }
+        }
+    }
+    recovered
+}
 
 pub(super) fn run_audit_or_replay_batch_worker_bound(
     store_root: &Path,
@@ -1788,6 +1928,10 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         .cloned()
         .collect();
     let mut pre_replayed = need_replay_audit.is_empty() && !is_untrusted;
+    // A union replay that timed out or died under the per-worker memory cap names the
+    // knob to raise; the diagnostic rides along so a module that still fails after the
+    // smaller-unit retries below names the union-level cause beside its own error.
+    let mut union_replay_diag: Option<String> = None;
     if is_untrusted && audit.len() > 1 {
         crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
@@ -1806,7 +1950,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         union_replay.extend(need_replay_dep.iter().cloned());
         union_replay.sort();
         union_replay.dedup();
-        if crate::zygote::kernel_replay_modules_exec_pinned(
+        match crate::zygote::kernel_replay_modules_exec_pinned(
             store_root,
             cfg,
             &union_replay,
@@ -1814,26 +1958,50 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
             &[],
             false,
             pinned_fd,
-        )
-        .is_ok()
-        {
-            let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
-            pre_replayed = true;
-            for m in &replay_sorted {
-                let record_rep = !snap_replayed.contains(m);
-                per_mod.insert(
-                    m.clone(),
-                    (
-                        Ok(()),
-                        Some(ModuleAuditAuthority::Snapshot((
-                            std::sync::Arc::clone(snap),
-                            record_rep,
-                            false,
-                        ))),
-                    ),
-                );
+        ) {
+            Ok(()) => {
+                let _ =
+                    crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_replay")?;
+                pre_replayed = true;
+                for m in &replay_sorted {
+                    let record_rep = !snap_replayed.contains(m);
+                    per_mod.insert(
+                        m.clone(),
+                        (
+                            Ok(()),
+                            Some(ModuleAuditAuthority::Snapshot((
+                                std::sync::Arc::clone(snap),
+                                record_rep,
+                                false,
+                            ))),
+                        ),
+                    );
+                }
+                replay_sorted.clear();
             }
-            replay_sorted.clear();
+            // The union replay never covers a single module here (the audit and
+            // dependency sets are disjoint and sum to more than one), so a timeout or a
+            // cap hit at the union's share is not final: the audit chunks and the
+            // per-dependency fallback below retry smaller units, and either can absorb
+            // the failure. Fall through — like any other union failure — and keep ONE
+            // short knob-naming line (never the whole child payload) for the
+            // per-dependency replay errors below; the audit chunks re-run their replay
+            // capped and carry their own diagnostics.
+            Err(e) => {
+                if e.downcast_ref::<CommandTimedOut>().is_some()
+                    || crate::zygote::ReplayWorkerBudget::error_names_memory_cap(&e)
+                {
+                    let full = format!("{e:#}");
+                    let line = full
+                        .lines()
+                        .find(|l| l.contains("exceeded its") || l.contains("per-worker"))
+                        .or_else(|| full.lines().next())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    union_replay_diag = Some(line);
+                }
+            }
         }
     } else if !is_untrusted && need_replay_dep.is_empty() && !replay_sorted.is_empty() {
         for m in &replay_sorted {
@@ -1862,6 +2030,72 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         None => scheduler_audit_batch_size(),
     };
 
+    // One budget-derived hard cap for every audit/replay subprocess this batch worker
+    // spawns: the per-worker share at the same worker count the replay fan-outs read
+    // (`replay_jobs_env`, so a pre-clamped `TURBO_LEAN_REPLAY_JOBS` drives both). The
+    // dependency singles below run under the same cap rather than the whole budget,
+    // because sibling batch workers can run concurrently against the one budget.
+    // Untrusted readers keep the sandbox's own fixed cap (the callee ignores it).
+    let audit_rlimit_mb = if is_untrusted {
+        None
+    } else {
+        crate::zygote::replay_worker_budget_with_jobs(crate::zygote::replay_jobs_env(), false)
+            .per_worker_memory_mb
+            .map(crate::zygote::rlimit_mb_for_worker_share)
+    };
+    let record_snapshot_pass = |per_mod: &mut AuditBatchWorkerOutcome, m: &String| {
+        let record_rep = !is_untrusted && !snap_replayed.contains(m);
+        let record_aud = !is_untrusted;
+        per_mod.insert(
+            m.clone(),
+            (
+                Ok(()),
+                Some(ModuleAuditAuthority::Snapshot((
+                    std::sync::Arc::clone(snap),
+                    record_rep,
+                    record_aud,
+                ))),
+            ),
+        );
+    };
+    // Retry `mods` one module at a time, recording each outcome; true when every
+    // module passed.
+    let per_module_retry = |per_mod: &mut AuditBatchWorkerOutcome, mods: &[String]| -> bool {
+        let mut all_ok = true;
+        for m in mods {
+            let single_skip_replay = (is_untrusted && pre_replayed)
+                || (!is_untrusted && (pre_replayed || snap_replayed.contains(m)));
+            let single_res =
+                crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")
+                    .and_then(|_| {
+                        run_audit_chunk_subprocess(
+                            store_root,
+                            cfg,
+                            std::slice::from_ref(m),
+                            &snap_lp,
+                            &snap_binds,
+                            is_untrusted,
+                            single_skip_replay,
+                            pinned_fd,
+                            audit_rlimit_mb,
+                        )?;
+                        let _ = crate::zygote::ensure_bound_audit_closure(
+                            snap,
+                            "sched_audit_after_chunk",
+                        )?;
+                        Ok(())
+                    });
+            match single_res {
+                Ok(()) => record_snapshot_pass(per_mod, m),
+                Err(e) => {
+                    all_ok = false;
+                    per_mod.insert(m.clone(), (Err(e), None));
+                }
+            }
+        }
+        all_ok
+    };
+
     for chunk in audit.chunks(audit_chunk_sz) {
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
         let chunk_skip_replay = (is_untrusted && pre_replayed)
@@ -1875,74 +2109,66 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
             is_untrusted,
             chunk_skip_replay,
             pinned_fd,
+            audit_rlimit_mb,
         ) {
             Ok(()) => {
                 let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
                 for m in chunk {
-                    let record_rep = !is_untrusted && !snap_replayed.contains(m);
-                    let record_aud = !is_untrusted;
-                    per_mod.insert(
-                        m.clone(),
-                        (
-                            Ok(()),
-                            Some(ModuleAuditAuthority::Snapshot((
-                                std::sync::Arc::clone(snap),
-                                record_rep,
-                                record_aud,
-                            ))),
-                        ),
-                    );
+                    record_snapshot_pass(&mut per_mod, m);
                 }
             }
             Err(chunk_err) => {
                 if chunk.len() == 1 {
                     per_mod.insert(chunk[0].clone(), (Err(chunk_err), None));
-                } else {
-                    for m in chunk {
-                        let single_skip_replay = (is_untrusted && pre_replayed)
-                            || (!is_untrusted && (pre_replayed || snap_replayed.contains(m)));
-                        let single_res = crate::zygote::ensure_bound_audit_closure(
+                } else if let Some(cap_hit) =
+                    chunk_err.downcast_ref::<WholeChunkMemoryCapHit>().copied()
+                {
+                    // The chunk's own run provably died under the per-worker memory
+                    // cap (the marker is attached only then, never for a cap note that
+                    // bubbled up from a nested bisection level): retry at half size
+                    // first, then per module, through `recover_capped_chunk`.
+                    let mut run_half = |half: &[String]| -> Result<()> {
+                        let half_skip_replay = (is_untrusted && pre_replayed)
+                            || (!is_untrusted
+                                && (pre_replayed
+                                    || half.iter().all(|m| snap_replayed.contains(m))));
+                        let _ = crate::zygote::ensure_bound_audit_closure(
                             snap,
                             "sched_audit_before_chunk",
-                        )
-                        .and_then(|_| {
-                            run_audit_chunk_subprocess(
-                                store_root,
-                                cfg,
-                                std::slice::from_ref(m),
-                                &snap_lp,
-                                &snap_binds,
-                                is_untrusted,
-                                single_skip_replay,
-                                pinned_fd,
-                            )?;
-                            let _ = crate::zygote::ensure_bound_audit_closure(
-                                snap,
-                                "sched_audit_after_chunk",
-                            )?;
-                            Ok(())
-                        });
-                        match single_res {
-                            Ok(()) => {
-                                let record_rep = !is_untrusted && !snap_replayed.contains(m);
-                                let record_aud = !is_untrusted;
-                                per_mod.insert(
-                                    m.clone(),
-                                    (
-                                        Ok(()),
-                                        Some(ModuleAuditAuthority::Snapshot((
-                                            std::sync::Arc::clone(snap),
-                                            record_rep,
-                                            record_aud,
-                                        ))),
-                                    ),
-                                );
-                            }
-                            Err(e) => {
-                                per_mod.insert(m.clone(), (Err(e), None));
-                            }
-                        }
+                        )?;
+                        run_audit_chunk_subprocess(
+                            store_root,
+                            cfg,
+                            half,
+                            &snap_lp,
+                            &snap_binds,
+                            is_untrusted,
+                            half_skip_replay,
+                            pinned_fd,
+                            audit_rlimit_mb,
+                        )?;
+                        let _ = crate::zygote::ensure_bound_audit_closure(
+                            snap,
+                            "sched_audit_after_chunk",
+                        )?;
+                        Ok(())
+                    };
+                    let recovered = recover_capped_chunk(
+                        &mut per_mod,
+                        chunk,
+                        &mut run_half,
+                        &mut |per_mod, m| record_snapshot_pass(per_mod, m),
+                        &mut |per_mod, mods| per_module_retry(per_mod, mods),
+                    );
+                    if recovered {
+                        // The halves and singles recovered everything the chunk child
+                        // crashed on: clear its recorded exit, as the other recovery
+                        // paths do, so a later real failure's receipt never shows this
+                        // recovered crash.
+                        crate::shm_cache::forgive_child_exit_status(&cap_hit.0);
                     }
+                } else {
+                    per_module_retry(&mut per_mod, chunk);
                 }
             }
         }
@@ -1980,17 +2206,36 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
             let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_replay_before_single")?;
             let (mut cmd, timeout) =
                 crate::zygote::kernel_reader_command(store_root, cfg, &snap_lp, &[], false)?;
+            // This per-dependency fallback redoes the union replay's work, so it runs
+            // under the same budget-derived cap as the audit chunks (one cap per batch
+            // worker, since sibling batch workers can run concurrently) and its failure
+            // carries the memory-cap note — this was the one path that still ran
+            // uncapped.
+            if let Some(mb) = audit_rlimit_mb {
+                crate::zygote::ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+            }
             cmd.args(["--kernel-replay-module", m.as_str()]);
             let out = run_command_with_timeout_pinned_fd(&mut cmd, timeout, false, pinned_fd)
-                .context(
-                    "Failed to execute independent kernel replay (`--kernel-replay-module`)",
-                )?;
+                .map_err(|e| {
+                    crate::zygote::reader_timeout_context(
+                        e,
+                        &format!("independent kernel replay of `{m}`"),
+                        timeout,
+                        "raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`",
+                        "Failed to execute independent kernel replay (`--kernel-replay-module`)",
+                    )
+                })?;
             anyhow::ensure!(
                 out.status.success(),
-                "[TurboLean.KernelReplay] independent kernel re-check of dependency `{}` failed (exit={}):\n{}",
+                "[TurboLean.KernelReplay] independent kernel re-check of dependency `{}` failed (exit={}):\n{}{}",
                 m,
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&out.stderr).trim(),
+                crate::zygote::ReplayWorkerBudget::memory_kill_note(
+                    &out.status,
+                    &String::from_utf8_lossy(&out.stderr),
+                    audit_rlimit_mb
+                )
             );
             let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_replay_after_single")?;
             Ok(())
@@ -2011,6 +2256,15 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                 );
             }
             Err(e) => {
+                // A single that still fails after a capped or timed-out union replay
+                // names the union-level cause (one short knob-naming line) beside its
+                // own error; `.context` keeps the typed chain (`CommandTimedOut`).
+                let e = match union_replay_diag.as_deref() {
+                    Some(diag) => e.context(format!(
+                        "the union replay of this batch first failed: {diag}"
+                    )),
+                    None => e,
+                };
                 per_mod.insert(m.clone(), (Err(e), None));
             }
         }

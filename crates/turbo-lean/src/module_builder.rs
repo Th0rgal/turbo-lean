@@ -13069,6 +13069,134 @@ root = "Main"
         }
     }
 
+    /// The scheduler keys its half-size audit retry on this marker surviving the
+    /// context chains an error crosses on its way up, and reads the carried status to
+    /// clear the recovered chunk's recorded crash.
+    #[test]
+    #[cfg(unix)]
+    fn whole_chunk_memory_cap_marker_survives_context_chains() {
+        use std::os::unix::process::ExitStatusExt;
+        let st = std::process::ExitStatus::from_raw(6);
+        let marked = anyhow::anyhow!("auditor gave no verdict")
+            .context(super::host_effects::WholeChunkMemoryCapHit(st));
+        let wrapped = marked.context("scheduler chunk");
+        let hit = wrapped
+            .downcast_ref::<super::host_effects::WholeChunkMemoryCapHit>()
+            .copied()
+            .expect("marker must survive later contexts");
+        assert_eq!(hit.0, st);
+        let text = format!("{wrapped:#}");
+        assert!(
+            text.contains("the whole audit chunk died under the per-worker memory cap"),
+            "{text}"
+        );
+        assert!(text.contains("auditor gave no verdict"), "{text}");
+    }
+
+    /// Scheduler-level recovery for a chunk whose own run died under the per-worker
+    /// cap, driven with closure stubs: a half whose union fits records its modules
+    /// passed off one run; a half that still fails goes through the per-module retry —
+    /// its passing modules recorded Ok and only the real failure Err, never a
+    /// wholesale failure record — and a one-module half's error is recorded directly
+    /// with no redundant third run.
+    #[test]
+    fn recover_capped_chunk_records_per_module_outcomes() {
+        let chunk: Vec<String> = ["M.A", "M.B", "M.C", "M.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut per_mod: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        let mut run_half_calls = 0usize;
+        let mut retried: Vec<Vec<String>> = Vec::new();
+        let recovered = super::host_effects::recover_capped_chunk(
+            &mut per_mod,
+            &chunk,
+            &mut |half| {
+                run_half_calls += 1;
+                if half.contains(&"M.A".to_string()) {
+                    // The first half's union fits under the cap.
+                    Ok(())
+                } else {
+                    anyhow::bail!("half still failed under the cap")
+                }
+            },
+            &mut |pm, m| {
+                pm.insert(m.clone(), (Ok(()), None));
+            },
+            &mut |pm, mods| {
+                retried.push(mods.to_vec());
+                for m in mods {
+                    if m == "M.D" {
+                        pm.insert(m.clone(), (Err(anyhow::anyhow!("boom {m}")), None));
+                    } else {
+                        pm.insert(m.clone(), (Ok(()), None));
+                    }
+                }
+                mods.iter().all(|m| m != "M.D")
+            },
+        );
+        assert!(!recovered);
+        assert_eq!(run_half_calls, 2);
+        assert_eq!(
+            retried,
+            vec![vec!["M.C".to_string(), "M.D".to_string()]],
+            "only the failing half takes the per-module retry"
+        );
+        assert!(per_mod.get("M.A").unwrap().0.is_ok());
+        assert!(per_mod.get("M.B").unwrap().0.is_ok());
+        assert!(
+            per_mod.get("M.C").unwrap().0.is_ok(),
+            "a module that passes alone must pass though its half capped"
+        );
+        assert!(per_mod.get("M.D").unwrap().0.is_err());
+
+        // A one-module half's error is recorded directly, never re-run a third time.
+        let chunk3: Vec<String> = ["N.A", "N.B", "N.C"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut per_mod3: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        let mut retried3 = 0usize;
+        let recovered3 = super::host_effects::recover_capped_chunk(
+            &mut per_mod3,
+            &chunk3,
+            &mut |half| {
+                if half.len() == 1 {
+                    anyhow::bail!("single half failed")
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |pm, m| {
+                pm.insert(m.clone(), (Ok(()), None));
+            },
+            &mut |_, _| {
+                retried3 += 1;
+                true
+            },
+        );
+        assert!(!recovered3);
+        assert_eq!(retried3, 0);
+        assert!(per_mod3.get("N.A").unwrap().0.is_err());
+        assert!(per_mod3.get("N.B").unwrap().0.is_ok());
+        assert!(per_mod3.get("N.C").unwrap().0.is_ok());
+
+        // A fully recovered chunk reports true (the caller then clears the recorded
+        // child crash).
+        let mut per_mod_ok: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        let recovered_ok = super::host_effects::recover_capped_chunk(
+            &mut per_mod_ok,
+            &chunk,
+            &mut |_| Ok(()),
+            &mut |pm, m| {
+                pm.insert(m.clone(), (Ok(()), None));
+            },
+            &mut |_, _| true,
+        );
+        assert!(recovered_ok);
+        assert_eq!(per_mod_ok.len(), 4);
+    }
+
     /// Speed-2 (1): Ready-queue prioritizes higher `b_level` critical-path modules over
     /// lexicographically earlier leaf modules in the same initial wave, using cached
     /// `actions.duration_ms` when present and source-byte fallback otherwise.
