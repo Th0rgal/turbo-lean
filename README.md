@@ -72,7 +72,7 @@ turbo-lean eval <file.lean> [--lean-path <paths>] [--timeout-ms <ms>] [--verify-
 
 # 2. Agent Loop, Fast-Check (with Counterexample Triage) & Spec Audit
 turbo-lean agent-step <file.lean> [--decl <id>] [--max-memory-mb <MB>]
-turbo-lean fast-check <file.lean|kernel.cu> [--decl <id>] [--backend auto|cpu|gpu|tpu]
+turbo-lean fast-check <file.lean|kernel.cu> [--decl <id>] [--backend auto|cpu|gpu|tpu] # --decl: CUDA, or Metal on Apple Silicon; `cpu` forces the host loop; TURBO_LEAN_FASTCHECK_STATES=<n>
 turbo-lean audit-spec <file.lean>
 
 # 3. Native & Accelerator Compilation (`lean-native` for `.lean`; `lean-native-core` for LNIR wire/JSON)
