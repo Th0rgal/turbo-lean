@@ -392,10 +392,12 @@ def lowerTagBranchPure (condVar : VarId) (condTy : LNIRType) (cidx : Nat) (isBoo
   else
     (.letBind cmpVar .i1 (.scalar (.binOp .eq (.var condVar) (.constU64 cidx.toUInt64))) (.ite cmpVar yes no), true)
 
-/-- A `cases` dispatching on a `Bool`: its type is `Bool`, or (H3.1) its alternatives are `Bool`
-    constructors, as in stock Lean's reset/reuse expansion, which types the `isShared` flag `UInt8`. -/
-def casesOnBool {pu} (c : Lean.Compiler.LCNF.Cases pu) : Bool :=
-  c.typeName == ``Bool || c.alts.any fun
+/-- A `cases` dispatching on a `Bool`: its type is `Bool`, or (H3.1, Stage 1D heap path only) its
+    alternatives are `Bool` constructors, as in stock Lean's reset/reuse expansion, which types the
+    `isShared` flag `UInt8`. Off the heap path, `Bool`-alt cases on a `UInt8` scrutinee keep the
+    numeric-tag lowering (`cmp := cond == cidx`), which the scalar if-conversion pipeline expects. -/
+def casesOnBool {pu} (allowHeap : Bool) (c : Lean.Compiler.LCNF.Cases pu) : Bool :=
+  c.typeName == ``Bool || allowHeap && c.alts.any fun
     | .ctorAlt info _ _ => info.name == ``Bool.false || info.name == ``Bool.true
     | .alt n _ _ _ => n == ``Bool.false || n == ``Bool.true
     | .default _ => false
@@ -1144,7 +1146,7 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         else if !isSupportedStage1BScalarType condTy ctx.arch then
           throw s!"[lean-native] Unsupported cases scrutinee type `{c.typeName}`"
         else
-          lowerImpureStepPure fuel ctx st (.inr (condVar, casesOnBool c || lnirTypeEq condTy .i1, 0, none, ordered))
+          lowerImpureStepPure fuel ctx st (.inr (condVar, casesOnBool ctx.allowStage1DHeap c || lnirTypeEq condTy .i1, 0, none, ordered))
       | .return fvarId => do
         let v ← st.lookupBoundFVar fvarId
         return (.ret v, st)

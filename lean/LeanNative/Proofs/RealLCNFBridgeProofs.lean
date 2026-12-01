@@ -322,17 +322,18 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
               have hsideSc : condVar < st.nextVarId ∧
                   (∀ dx, (none : Option Lean.FVarId) = some dx → (st.lookupFVar? dx).isSome = true) ∧
                   (lnirTypeEq (st.getVarType condVar) .i1 = true →
-                    (casesOnBool cs || lnirTypeEq (st.getVarType condVar) .i1) = true) ∧
+                    (casesOnBool ctx.allowStage1DHeap cs || lnirTypeEq (st.getVarType condVar) .i1) = true) ∧
                   ∃ cond, venv condVar = some cond ∧
                     evalStep fuel ctx lenv hst
-                      (.inr (cond, casesOnBool cs || lnirTypeEq (st.getVarType condVar) .i1, 0, none,
+                      (.inr (cond, casesOnBool ctx.allowStage1DHeap cs || lnirTypeEq (st.getVarType condVar) .i1, 0, none,
                         orderAltsPure cs.alts.toList)) = .ok (v, hst') := by
                 refine ⟨hcondLt, ?_, ?_, discrVal, hvalV, h_eval⟩
                 · intro _ h; cases h
                 · intro hi1; rw [hi1, Bool.or_true]
               exact evalCode_fuel_mono_step fuel code venv hst v hst'
                 (ih st st' lenv venv hst hst' v
-                  (.inr (condVar, casesOnBool cs || lnirTypeEq (st.getVarType condVar) .i1, 0, none, orderAltsPure cs.alts.toList))
+                  (.inr (condVar, casesOnBool ctx.allowStage1DHeap cs ||
+                    lnirTypeEq (st.getVarType condVar) .i1, 0, none, orderAltsPure cs.alts.toList))
                   code hinv h_lower hsideSc hrel)
             · exact nomatch h_lower
           · cases htag : tagOf discrVal hst with
