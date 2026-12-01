@@ -802,6 +802,11 @@ impl Drop for ReplayPermit<'_> {
 /// Run `items` in waves of one thread per worker, so at most `workers.len()` run at once. After
 /// each wave `settle` (on the calling thread, which may hold non-`Sync` state such as the store)
 /// sees every `(worker, item index, result)` and returns `false` to stop before the next wave.
+/// H2.3: the cross-file replay fan-out moved to the work-stealing
+/// `run_request_queue_over_workers` (a slow slice no longer idles the wave's other
+/// workers); the wave runner stays for callers that need between-wave settling on the
+/// dispatching thread, and its scheduling tests below still pin it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn run_bounded<W: Send, T: Sync, R: Send, S>(
     mut workers: Vec<W>,
     items: &[T],

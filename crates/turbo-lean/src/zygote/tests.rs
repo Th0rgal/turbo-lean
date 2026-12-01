@@ -4093,6 +4093,7 @@ use super::*;
                 cold_import_us: None,
                 is_master: false,
                 _master: None,
+                rlimit_mb: None,
             }
         };
 
