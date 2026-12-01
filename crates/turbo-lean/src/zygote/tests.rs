@@ -1745,7 +1745,7 @@ use super::*;
             min_elapsed_us = min_elapsed_us.min(t0.elapsed().as_micros());
         }
         assert!((1..65_536).contains(&rss_mb));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(min_elapsed_us < 50_000);
         let gov = crate::shm_cache::MemoryBudgetGovernor::detect();
         assert!(gov.budget_mb >= 1 && gov.worker_rss_limit_mb() >= 512);

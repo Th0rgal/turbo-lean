@@ -9,7 +9,9 @@ use super::LifecycleProcess;
 /// Measure the Resident Set Size (RSS) in MiB of process `pid`.
 ///
 /// - On Linux: reads `/proc/<pid>/statm` (field 2 * page_size / 1 MiB) in `< 5 µs` with zero subprocesses.
-/// - On macOS / non-Linux fallback: invokes `ps -o rss= -p <pid>` and divides KiB by 1024.
+/// - On macOS: reads `phys_footprint` from `proc_pid_rusage`. RSS there counts mapped `.olean` pages and
+///   leaves out compressed and swapped pages.
+/// - Fallback: invokes `ps -o rss= -p <pid>` and divides KiB by 1024.
 pub fn measure_process_rss_mb(pid: u32) -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -26,6 +28,21 @@ pub fn measure_process_rss_mb(pid: u32) -> u64 {
                 };
                 return rss_pages.saturating_mul(page_bytes) / (1024 * 1024);
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                pid as i32,
+                libc::RUSAGE_INFO_V0,
+                (&mut info as *mut libc::rusage_info_v0).cast(),
+            )
+        };
+        if rc == 0 {
+            return info.ri_phys_footprint / (1024 * 1024);
         }
     }
 
