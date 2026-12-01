@@ -172,7 +172,8 @@ def verifiedTheoremRegistry : List String :=
   let accelCert := ["strictSteps_sound", "strictSteps_replaySteps", "checkClaim_replayCert",
     "checkClaim_sound", "acceptClaim_sound", "checkClaim_code_sound", "applyCheckedClaimCode_sound",
     "applyCheckedClaimCode_eq_none", "strictSteps_eq_none_of_oob", "checkClaim_false_of_oob",
-    "checkClaim_false_of_noFire", "checkClaim_false_of_tgt", "checkClaim_iff"]
+    "checkClaim_false_of_noFire", "checkClaim_false_of_tgt", "checkClaim_iff",
+    "gateProposal_sound", "gateProposal_changed", "runAccelCode_sound", "runAccelCode_rejected_id"]
   let accelRule := ["deepRewrite_sound", "deep_sound"]
   let accel := ["firstMatch_sound"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++

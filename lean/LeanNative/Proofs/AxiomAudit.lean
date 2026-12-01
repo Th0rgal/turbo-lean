@@ -887,6 +887,10 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_tgt
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.gateProposal_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.gateProposal_changed
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_rejected_id
   -- H3.2-X `Init` call classification (`Runtime/InitCalls.lean`, `Proofs/H3/InitCallSoundness.lean`)
   , ``LeanNative.Runtime.initClassify_leanBody_iff
   , ``LeanNative.Runtime.initClassify_tableEntry_iff
@@ -900,7 +904,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 949
+#guard auditedTheoremNames.length == 953
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

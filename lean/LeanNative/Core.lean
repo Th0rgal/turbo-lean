@@ -67,6 +67,7 @@ import LeanNative.Transform.Superopt
 import LeanNative.Transform.StochasticCert
 import LeanNative.Proofs.StochasticCertSoundness
 import LeanNative.Transform.StochasticCertPass
+import LeanNative.Transform.AccelPass
 import LeanNative.Transform.LoopVectorizeOpt
 import LeanNative.Transform.Plugins
 import LeanNative.Backend.LLVM

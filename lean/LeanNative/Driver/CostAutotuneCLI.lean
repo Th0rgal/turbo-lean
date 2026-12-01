@@ -7,6 +7,8 @@ import LeanNative.Transform.CostAutotune
 import LeanNative.Transform.AsyncStateMachine
 import LeanNative.Transform.Pass
 import LeanNative.Transform.Plugins
+import LeanNative.Transform.AccelPass
+import LeanNative.Transform.LoopVectorizeOpt
 import LeanNative.Frontend.ProofRetention
 
 namespace LeanNative.Driver.CostAutotuneCLI
@@ -537,17 +539,33 @@ private def namespaceLLVM (pfx ir : String) : String :=
       pure ((after.splitOn "(").headD "")
   names.foldl (fun text name => text.replace ("@" ++ name ++ "(") ("@" ++ pfx ++ name ++ "(")) ir
 
-private def emitParityHarness (dir : System.FilePath) : IO Unit := do
+/-- Paired harness for two variants of the canonical module: `b_` emits `base` (with the baseline
+emitter when `baseOptimized = false`), `o_` emits `opt` with the optimized emitter. -/
+def emitParityHarnessFor (dir : System.FilePath) (base opt : LNIRModule)
+    (baseOptimized : Bool := false) : IO Unit := do
   let _ ← checkHost "x86_64" (HardwareCostProfile.forTarget .x86_64)
   IO.FS.createDirAll dir
-  let m := mkCanonicalBenchmarkModule8
-  for (pfx, ir) in [("b_", emitLLVMBaseline m .x86_64),
-      ("o_", emitLLVMOptimized (runDefaultPipeline m).1 .x86_64)] do
+  let baseIr := if baseOptimized then emitLLVMOptimized base .x86_64 else emitLLVMBaseline base .x86_64
+  for (pfx, ir) in [("b_", baseIr), ("o_", emitLLVMOptimized opt .x86_64)] do
     IO.FS.writeFile (dir / s!"{pfx}module.ll") (namespaceLLVM pfx (ir ++ evmAbiWrappersLLVM))
   IO.FS.writeFile (dir / "features.ll") (emitLLVMOptimized featureModule .x86_64)
   IO.FS.writeFile (dir / "harness.c") (renderCanonicalHarnessC true)
   IO.FS.writeFile (dir / "names.json") (toJson (canonicalCorpusDeclNames ++
     ["d5_async_three_await", "d1_local_exclusivity", "d2_thread_local_rc"])).compress
+
+private def emitParityHarness (dir : System.FilePath) : IO Unit :=
+  emitParityHarnessFor dir mkCanonicalBenchmarkModule8 (runDefaultPipeline mkCanonicalBenchmarkModule8).1
+
+/-- H3.5 measurement: `b_` is the default pipeline, `o_` is the default pipeline followed by the
+certified accelerator pass with `ruleProposer i` (`aa` = no pass: an A/A control). Both use the
+optimized emitter, so the only difference is the accelerator rewrite. -/
+private def emitAccelHarness (dir : System.FilePath) (mode : String) : IO Unit := do
+  let base := (runDefaultPipeline mkCanonicalBenchmarkModule8).1
+  let opt ← if mode == "aa" then pure base else
+    match Accel.accelCatalog.findIdx? (·.name == mode) with
+    | some i => pure (runPassPipeline [mkAccelPass (ruleProposer i)] base).1
+    | none => throw <| IO.userError s!"unknown accelerator rule '{mode}'"
+  emitParityHarnessFor dir base opt (baseOptimized := true)
 
 private def removeIfExists (p : System.FilePath) : IO Unit := do
   try IO.FS.removeFile p catch _ => pure ()
@@ -668,6 +686,9 @@ def run (args : List String) : IO UInt32 := do
     if let ["--emit-parity-harness", dir] := args then
       if dir.isEmpty || dir.startsWith "-" then throw <| IO.userError "--emit-parity-harness requires a directory"
       emitParityHarness dir
+      return 0
+    if let ["--emit-accel-harness", dir, mode] := args then
+      emitAccelHarness dir mode
       return 0
     let opts ← IO.ofExcept (parseOptions args)
     let some base := calibrationPreset opts.target

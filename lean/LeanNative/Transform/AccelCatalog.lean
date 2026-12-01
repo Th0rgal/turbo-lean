@@ -177,4 +177,32 @@ accepts the claim; a rejected claim yields `none`. -/
 def applyCheckedClaimCode (c : AccelClaim) (code : LNIRCode) : Option LNIRCode :=
   if checkClaim c then some (applyRewriteCertCode accelRules c.cert code) else none
 
+/-! ## Certified accelerator pass runner (H3.5 Step 3) -/
+
+/-- Untrusted accelerator search: for a scalar site it may propose a target and a certificate. -/
+abbrev AccelProposer := ScalarExpr → Option (ScalarExpr × RewriteCert)
+
+/-- Gate one proposal through `checkClaim`. The claim's source is the site itself, never a value
+supplied by the proposer; a rejected or absent proposal keeps the site. -/
+def gateProposal (p : AccelProposer) (s : ScalarExpr) : ScalarExpr :=
+  match p s with
+  | some (tgt, cert) => acceptClaim ⟨s, tgt, cert⟩
+  | none => s
+
+/-- Certified accelerator pass: gate every scalar `letBind` RHS and every `customScalar` kernel
+body, recursing into `ite` branches, `seqFor` loop bodies and all continuations. -/
+def runAccelCode (p : AccelProposer) : LNIRCode → LNIRCode
+  | .letBind d ty (.scalar s) k => .letBind d ty (.scalar (gateProposal p s)) (runAccelCode p k)
+  | .letBind d ty v k => .letBind d ty v (runAccelCode p k)
+  | .rawStore pv iv vv ty k => .rawStore pv iv vv ty (runAccelCode p k)
+  | .incRef o c k => .incRef o c (runAccelCode p k)
+  | .decRef o c k => .decRef o c (runAccelCode p k)
+  | .ite c t e => .ite c (runAccelCode p t) (runAccelCode p e)
+  | .seqFor iv lv hv av ai aty s k => .seqFor iv lv hv av ai aty (runAccelCode p s) (runAccelCode p k)
+  | .parFor o l ins ty (.customScalar iv vs b) k =>
+    .parFor o l ins ty (.customScalar iv vs (gateProposal p b)) (runAccelCode p k)
+  | .parFor o l ins ty kern k => .parFor o l ins ty kern (runAccelCode p k)
+  | .ret v => .ret v
+  | .unreachable => .unreachable
+
 end LeanNative.Transform.Accel
