@@ -145,9 +145,9 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "17804c0a723e03ebab7173691487273ed57847aa83df579bae367049e33c16b1",
-    "lean/LeanNative/IR/RealLCNFSemantics.lean": "ea87d5a8d1964993cd6548ba397a9457cc1cd65f2bdfffb1c7944ba047aeef8a",
-    "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "3eeb8a341844083c6e947ae1f58e6d5d2c1d290aed5b01cc90d54807e116df07",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "5d075c072959fa42f23f28eab41c4668295c383e7a6b3ddde409d7fad90c53a9",
+    "lean/LeanNative/IR/RealLCNFSemantics.lean": "90813310042aa277a8b5b5f149d76636050c1fd761221aeb4a623f497299c791",
+    "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "19c8f2857d4c1dc4b80c9561f51fb4c1dc329396bbfdf6a69d7391a0838e3231",
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",

@@ -15,6 +15,7 @@ import argparse
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -158,6 +159,55 @@ def vectors():
             for shared in ([False, True] if heapOwned else [False]):
                 yield name, kinds, borrowed, res, args, shared
 
+_CLANG_PROBE_SRC = (
+    "#include <stddef.h>\n"
+    "#include <stdio.h>\n"
+    "#include <stdint.h>\n"
+    "int main(void){return 0;}\n"
+)
+
+
+def _clang_has_headers(clang_bin: str) -> bool:
+    try:
+        res = subprocess.run(
+            [clang_bin, "-x", "c", "-fsyntax-only", "-"],
+            input=_CLANG_PROBE_SRC,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def resolve_clang(requested: str) -> str:
+    """Resolve a host clang with usable C standard headers (avoiding elan's bundled clang)."""
+    if requested != "clang":
+        return requested
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def add(path: str | None) -> None:
+        if path and path not in seen:
+            seen.add(path)
+            candidates.append(path)
+
+    for p in ("/usr/bin/clang", "/usr/bin/clang-19", "/usr/bin/clang-18", "/usr/bin/clang-17"):
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            add(p)
+    path_dirs = [d for d in os.environ.get("PATH", "").split(os.pathsep) if d and "/.elan/toolchains/" not in d]
+    host_path = os.pathsep.join(path_dirs)
+    for name in ("clang", "clang-19", "clang-18", "clang-17"):
+        add(shutil.which(name, path=host_path))
+    add(shutil.which(requested))
+
+    for cand in candidates:
+        if _clang_has_headers(cand):
+            return cand
+    return candidates[0] if candidates else requested
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--lean-native", default=str(ROOT / "lean/.lake/build/bin/lean-native"))
@@ -169,8 +219,9 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true",
                     help="clean run must pass and every seeded mutant must be killed")
     a = ap.parse_args()
+    clang_bin = resolve_clang(a.clang)
     if a.self_test:
-        base = [sys.executable, __file__, "--lean-native", a.lean_native, "--lean", a.lean, "--clang", a.clang]
+        base = [sys.executable, __file__, "--lean-native", a.lean_native, "--lean", a.lean, "--clang", clang_bin]
         clean = subprocess.run(base).returncode
         survivors = [m for m in sorted(MUTANTS)
                      if subprocess.run(base + ["--mutate", m], stdout=subprocess.DEVNULL,
@@ -234,7 +285,7 @@ def main() -> int:
         print(ref.stdout + ref.stderr, file=sys.stderr)
         return 2
     exe = wd / "driver"
-    subprocess.run([a.clang, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+    subprocess.run([clang_bin, "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                     "-Wno-override-module", str(ll), str(wd / "driver.c"), "-o", str(exe)], check=True)
     env = dict(os.environ, ASAN_OPTIONS="detect_leaks=1:halt_on_error=1", UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1")
     nat = subprocess.run([str(exe)], capture_output=True, text=True, env=env)

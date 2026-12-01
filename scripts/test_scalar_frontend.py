@@ -824,7 +824,6 @@ def wasm_usize_probe (x : USize) (y : USize) : UInt64 :=
         full_bin = engines["full_bin"]
         rejected_snippets = {
             "nat_param": "def bad_nat (n : Nat) : UInt64 := n.toUInt64\n",
-            "direct_recursion": "partial def bad_rec (x : UInt64) : UInt64 := if x == 0 then 0 else bad_rec (x - 1)\n",
             "closure_param": "def bad_clos (f : UInt64 → UInt64) (x : UInt64) : UInt64 := f x\n",
             "heap_adt": "inductive Boxed where | mk (x : UInt64) (s : String)\ndef bad_adt (b : Boxed) : UInt64 := match b with | .mk x _ => x\n",
             "string_lit": "def bad_str (x : UInt64) : String := if x == 0 then \"zero\" else \"nonzero\"\n",
@@ -847,8 +846,23 @@ def wasm_usize_probe (x : USize) (y : USize) : UInt64 :=
                 )
                 self.assertNotEqual(res.returncode, 0, f"Expected fail-closed rejection for {label}, got stdout={res.stdout}")
 
-            # Mutual recursion lowers since W1D H1-WIRE (`H1.recRefinement`); direct recursion above
-            # is still refused per declaration.
+            # Direct/self-tail recursion lowers since #568 (`H3.1`, proved self-recursion lowering).
+            direct_src = tmpdir / "direct_recursion.lean"
+            direct_src.write_text(
+                "partial def bad_rec (x : UInt64) : UInt64 := if x == 0 then 0 else bad_rec (x - 1)\n",
+                encoding="utf-8",
+            )
+            direct_wire = tmpdir / "direct_recursion.lnir"
+            res = subprocess.run(
+                [full_bin, "emit-lnir", "--wire", str(direct_src), "-o", str(direct_wire)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"direct recursion must lower: {res.stdout + res.stderr}")
+            self.assertIn("decls=1", res.stdout)
+            self.assertIn("D_decl|", direct_wire.read_text(encoding="utf-8"))
+
+            # Mutual recursion lowers since W1D H1-WIRE (`H1.recRefinement`).
             mutual_src = tmpdir / "mutual_recursion.lean"
             mutual_src.write_text(
                 "mutual\n"
@@ -1006,10 +1020,6 @@ end
 @[export check_even]
 def checkEven (n : Nat) : UInt64 := isEven n
 '''),
-            ("u64_self_tail_rec", '''@[export count_u64]
-partial def countU64 (n acc : UInt64) : UInt64 :=
-  if n == 0 then acc else countU64 (n - 1) (acc + 1)
-'''),
             ("string_lit", '''@[export str_bad]
 def strBad (x : UInt64) : String :=
   if x == 0 then "hello" else "world"
@@ -1033,6 +1043,23 @@ def callNestedPair (x : UInt64) : UInt64 :=
                                          "-o", str(output)], capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0, f"{label}: {result.stdout + result.stderr}")
                 self.assertFalse(output.exists(), f"{label} published an artifact despite failure")
+
+        # `#568` (`H3.1`) enabled proved self-recursion lowering for `UInt64` self-tail recursion.
+        with self.subTest(label="u64_self_tail_rec"), tempfile.TemporaryDirectory(prefix="lower_u64_self_tail_rec_") as directory:
+            source = Path(directory) / "SelfTail.lean"
+            source.write_text(
+                "@[export count_u64]\n"
+                "partial def countU64 (n acc : UInt64) : UInt64 :=\n"
+                "  if n == 0 then acc else countU64 (n - 1) (acc + 1)\n",
+                encoding="utf-8",
+            )
+            output = Path(directory) / "module.lnir"
+            result = subprocess.run([str(fuzzer.LEAN_NATIVE_FULL), "emit-lnir", "--wire", str(source),
+                                     "-o", str(output)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, f"u64_self_tail_rec: {result.stdout + result.stderr}")
+            self.assertIn("decls=1", result.stdout)
+            self.assertTrue(output.exists(), "u64_self_tail_rec did not write module.lnir")
+            self.assertIn("D_decl|", output.read_text(encoding="utf-8"))
 
     def test_unsupported_lcnf_paths_fail_closed(self):
         source = '''import LeanNative.IR.Bridge

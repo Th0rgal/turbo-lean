@@ -273,7 +273,9 @@ def mkThreeStepAsyncSpec (inputVar regBase pollBudget : Nat)
       , { fromState := 2, toState := 3, stepDelta := d2, outcome := .Ready } ] }
 
 /-- Heap-closure baseline: one `.allocCtor` plus `.decRef` per poll.
-Three polls allocate three objects and return the same payload sum. -/
+Three polls allocate three objects and return the same payload sum. The `u64` payload is a scalar
+field (as stock Lean lays out a `UInt64` ctor field): releasing an object field runs
+`lean_native_dec_obj` on it, so a raw word there would be dereferenced as a pointer. -/
 def lowerHeapClosureAsync3 (initVar base : VarId) (d0 d1 d2 : UInt64) : LNIRCode :=
   let c0 := base
   let p0 := base + 1
@@ -284,16 +286,16 @@ def lowerHeapClosureAsync3 (initVar base : VarId) (d0 d1 d2 : UInt64) : LNIRCode
   let c2 := base + 6
   let p2 := base + 7
   let v2 := base + 8
-  .letBind c0 .objPtr (.allocCtor 0 [initVar] [])
-    (.letBind p0 .i64 (.ctorGetObj c0 0)
+  .letBind c0 .objPtr (.allocCtor 0 [] [initVar])
+    (.letBind p0 .i64 (.ctorGetScalar c0 0 .i64)
       (.decRef c0 1
         (.letBind v0 .i64 (.scalar (.binOp .add (.var p0) (.constU64 d0)))
-          (.letBind c1 .objPtr (.allocCtor 1 [v0] [])
-            (.letBind p1 .i64 (.ctorGetObj c1 0)
+          (.letBind c1 .objPtr (.allocCtor 1 [] [v0])
+            (.letBind p1 .i64 (.ctorGetScalar c1 0 .i64)
               (.decRef c1 1
                 (.letBind v1 .i64 (.scalar (.binOp .add (.var p1) (.constU64 d1)))
-                  (.letBind c2 .objPtr (.allocCtor 2 [v1] [])
-                    (.letBind p2 .i64 (.ctorGetObj c2 0)
+                  (.letBind c2 .objPtr (.allocCtor 2 [] [v1])
+                    (.letBind p2 .i64 (.ctorGetScalar c2 0 .i64)
                       (.decRef c2 1
                         (.letBind v2 .i64
                           (.scalar (.binOp .add (.var p2) (.constU64 d2)))

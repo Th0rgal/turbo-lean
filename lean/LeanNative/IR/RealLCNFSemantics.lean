@@ -858,7 +858,7 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
             | .ok tag => evalStep fuel ctx env st (.inr (tag, false, 0, some c.discr, ordered))
             | .error e => .error e
           else
-            let isBool := casesOnBool c || lnirTypeEq ((env.tys c.discr).getD .objPtr) .i1
+            let isBool := casesOnBool ctx.allowStage1DHeap c || lnirTypeEq ((env.tys c.discr).getD .objPtr) .i1
             evalStep fuel ctx env st (.inr (v, isBool, 0, none, ordered))
       | .return x =>
         match env.vals x with | some v => .ok (v, st) | none => .error (.unboundVar 0)

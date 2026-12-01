@@ -89,7 +89,7 @@ def lean_prefix() -> Path:
 
 
 def export(flag: str) -> str:
-    env = dict(**__import__("os").environ, SANDBOXED_ALLOW_RAW_LAKE="1")
+    env = {**os.environ, "SANDBOXED_ALLOW_RAW_LAKE": "1"}
     out = subprocess.run(["lake", "env", "lean", "--run", str(GEN), flag], cwd=LEAN_DIR,
                          check=True, capture_output=True, text=True, env=env)
     return out.stdout
