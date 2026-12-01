@@ -82,6 +82,21 @@
 
 - The runtime that compiled/emitted code links against is the one shipped with the toolchain pinned in
   `lean/lean-toolchain` (`leanprover/lean4:v4.35.0`).
+- **H3.1–H3.3 runtime table & fail-closed classifier (`#539`, `#556`, `#558`, `#561`, `#564`, `#565`, `#567`, `#568`)**:
+  external `Init` and runtime helpers are explicitly enumerated in `leanRuntimeTable` and classified
+  fail-closed by `initClassOf` (`lean/LeanNative/Runtime/InitCalls.lean`, refusing any `@[extern]` or
+  `@[implemented_by]` fallback onto a Lean body). C signatures against the pinned `lean.h` are
+  mechanically checked by `scripts/h3_runtime_sig_check.py`, while the pinned `libleanrt` / GMP
+  implementations, the generated `lean_native_rt.c` forwarding shim, and opaque oracles (`T1`–`T5` in
+  [`docs/H3_RUNTIME_OBJECTS.md`](./H3_RUNTIME_OBJECTS.md) §7) remain trusted and differentially tested
+  rather than proved.
+- **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`
+  `.olean`s (244,764 decls, `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor;
+  the upstream Lean v4.35.0 kernel in §1 remains the primary trusted kernel.
+- **H3.5 certified accelerator pass runner (`#571`) — zero TCB added**: untrusted `AccelProposer`
+  search is gated per site by the proved `RewriteCert` checker `checkClaim`
+  (`runAccelCode_sound` and `runAccelCode_rejected_id` in `lean/LeanNative/Proofs/H3/AccelCertSoundness.lean`,
+  audited in `Proofs/AxiomAudit.lean`); 0 accelerator passes are enabled in `defaultPasses`.
 - **Not yet inventoried**: the exact linkage of a shipped artifact (which runtime objects the produced
   binaries import) — that needs `ldd`/`nm` on a build product, and no builds were run for this pass.
 
