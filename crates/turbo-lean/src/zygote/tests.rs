@@ -4615,6 +4615,126 @@ use super::*;
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
+    /// When the OUTERMOST batch dies for a reason that is not cap-shaped while a
+    /// NESTED half provably dies under the per-worker cap, the whole-batch
+    /// attribution (and its `TURBO_LEAN_AUDIT_BATCH_SIZE` advice) must still land —
+    /// exactly once, at the outermost CAPPED level — instead of being lost because
+    /// the one level allowed to decorate never saw a cap-shaped death of its own.
+    #[test]
+    #[cfg(unix)]
+    fn test_cap_attribution_lands_on_nested_capped_half_under_uncapped_outer_death() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_cap_nested_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let bin_dir = tmp_dir.join("bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = crate::module_builder::PackageConfig {
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = crate::module_builder::ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let canon_lean = lean_bin.canonicalize().unwrap();
+        let bin_name = compute_zygote_bin_name(
+            &canon_lean,
+            Some(cfg.toolchain.as_str()),
+            ZYGOTE_EMBEDDED_MODULES,
+        );
+        let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
+        // The 4-module outer batch dies with no allocation signature (not
+        // cap-shaped); the 2-module halves and the singles die under the applied cap
+        // with the allocation signature.
+        let script = "#!/bin/sh\nseen=0\nmods=0\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)) ;;\n  esac\ndone\nif [ \"$mods\" -ge 3 ]; then\n  echo \"stub reader: outer batch died for a non-allocation reason\" >&2\n  exit 1\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n";
+        fs::write(&stub_path, script).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let mods: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let err = audit_compiled_module_batch_exec_pinned(
+            &store_root,
+            &cfg,
+            &mods,
+            "",
+            &[],
+            false,
+            false,
+            false,
+            None,
+            Some(512),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert_eq!(
+            text.matches("whole-batch attribution").count(),
+            1,
+            "the advice must land exactly once though the outer death was not \
+             cap-shaped: {text}"
+        );
+        assert!(
+            text.contains("the 2-module batch first died"),
+            "the outermost CAPPED level (the nested half) carries the decoration, \
+             naming its own size: {text}"
+        );
+        assert!(text.contains("TURBO_LEAN_AUDIT_BATCH_SIZE"), "{text}");
+        // The failing single's own memory-kill note stays the only cap-classifier
+        // match (the decoration's wording must never re-classify the error).
+        assert_eq!(
+            text.matches("per-worker memory cap of 512 MiB").count(),
+            1,
+            "{text}"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
     #[test]
     fn test_zygote_options_fail_closed_before_worker_execution() {
         use crate::module_builder::option_cases::*;

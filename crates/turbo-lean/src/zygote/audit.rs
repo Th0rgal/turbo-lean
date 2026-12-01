@@ -1661,7 +1661,7 @@ pub(super) fn audit_compiled_module_batch_exec_pinned(
         skip_child_replay,
         pinned_dir_raw_fd,
         per_worker_rlimit_mb,
-        true,
+        false,
     )
 }
 
@@ -1677,7 +1677,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
     skip_child_replay: bool,
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
-    decorate_cap_attribution: bool,
+    ancestor_decorates: bool,
 ) -> Result<()> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
@@ -1743,9 +1743,11 @@ fn audit_compiled_module_batch_exec_pinned_inner(
         // Any multi-module failure bisects to isolate the failing module, cap hits
         // included: a worker loads the UNION of its modules' import closures, so halves
         // with smaller unions (and, further down, single modules) can pass where the
-        // whole batch could not. When the batch's own death provably traced to the
+        // whole batch could not. When a batch's own death provably traced to the
         // per-worker cap AND the halves still report a cap-shaped failure, the
-        // outermost call decorates it with that attribution and the knobs that move it.
+        // outermost CAPPED level decorates it with that attribution and the knobs that
+        // move it — even when an ancestor batch died for a reason of its own that was
+        // not cap-shaped.
         Err(e) if mod_names.len() > 1 => {
             let batch_capped = ReplayWorkerBudget::error_names_definite_memory_cap(&e);
             let mid = mod_names.len() / 2;
@@ -1760,7 +1762,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                 skip_child_replay,
                 pinned_dir_raw_fd,
                 per_worker_rlimit_mb,
-                false,
+                ancestor_decorates || batch_capped,
             )
             .and_then(|_| {
                 audit_compiled_module_batch_exec_pinned_inner(
@@ -1774,7 +1776,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                     skip_child_replay,
                     pinned_dir_raw_fd,
                     per_worker_rlimit_mb,
-                    false,
+                    ancestor_decorates || batch_capped,
                 )
             });
             match halved {
@@ -1788,9 +1790,13 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                     }
                     Ok(())
                 }
-                // The whole-batch attribution goes on only at the OUTERMOST batch call
-                // (never once per capped recursion level) and only when the surviving
-                // error itself names the memory cap: a real soundness rejection that
+                // The whole-batch attribution goes on exactly once, at the OUTERMOST
+                // level whose own batch death was a definite cap hit: a capped level
+                // under a capped ancestor leaves the decoration to that ancestor
+                // (`ancestor_decorates`), and a capped level under only uncapped
+                // ancestors decorates itself, so the advice survives an outer death
+                // that was not cap-shaped. It goes on only when the surviving error
+                // itself names the memory cap: a real soundness rejection that
                 // bisection isolated keeps its own message outermost, so a `{}`
                 // consumer sees the rejection, never memory advice. The wording avoids
                 // the substrings `error_names_memory_cap` and
@@ -1798,7 +1804,7 @@ fn audit_compiled_module_batch_exec_pinned_inner(
                 // never re-classify an error as a cap hit.
                 Err(he)
                     if batch_capped
-                        && decorate_cap_attribution
+                        && !ancestor_decorates
                         && ReplayWorkerBudget::error_names_memory_cap(&he) =>
                 {
                     Err(he.context(format!(

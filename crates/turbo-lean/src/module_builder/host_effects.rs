@@ -1662,23 +1662,47 @@ impl std::fmt::Display for WholeChunkMemoryCapHit {
     }
 }
 
-/// Carries a top-level audit chunk child's own exit status on the error of a run whose
-/// internal bisection did not recover every module, so the scheduler can withdraw that
-/// recorded status once its per-module retry proves them all. Attached only at the top
-/// level (a nested half's crash is the nested level's to manage) and only for the
+/// Carries every failing audit child exit status a chunk's bisection left unforgiven,
+/// on the error of a run that did not recover every module: the failing single and
+/// each failing level push their own child's status on the way up (a clean exit is
+/// never carried, so a 0-exit child whose reply failed validation keeps its real error
+/// outermost). The scheduler withdraws all of the carried statuses once its per-module
+/// retry proves every module, so no recovered crash — a nested level's or the chunk's
+/// own — can mislabel a later unrelated failure's receipt. Attached only on the
 /// ordinary-failure path; a provable cap death carries [`WholeChunkMemoryCapHit`]
 /// instead.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ChunkChildCrash(pub(super) std::process::ExitStatus);
+#[derive(Debug, Clone)]
+pub(super) struct ChunkChildCrash(pub(super) Vec<std::process::ExitStatus>);
 
 impl std::fmt::Display for ChunkChildCrash {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the audit chunk's own child failed (exit: {}) and bisection did not recover every module",
-            self.0
-        )
+        write!(f, "audit chunk child run(s) failed (")?;
+        for (i, st) in self.0.iter().enumerate() {
+            if i > 0 {
+                write!(f, ", ")?;
+            }
+            write!(f, "{st}")?;
+        }
+        write!(f, ") and bisection did not recover every module")
     }
+}
+
+/// Push a failing child's exit status onto the error's [`ChunkChildCrash`] carrier,
+/// attaching one when the error does not carry one yet. A clean exit is never carried:
+/// the crash ledger never recorded it, and the carrier's message must not displace the
+/// real error's own text when a child exited 0 and only its reply failed validation.
+fn carry_failed_chunk_child_status(
+    mut e: anyhow::Error,
+    status: Option<std::process::ExitStatus>,
+) -> anyhow::Error {
+    let Some(st) = status.filter(|st| !st.success()) else {
+        return e;
+    };
+    if let Some(carrier) = e.downcast_mut::<ChunkChildCrash>() {
+        carrier.0.push(st);
+        return e;
+    }
+    e.context(ChunkChildCrash(vec![st]))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1828,16 +1852,19 @@ fn run_audit_chunk_subprocess_inner(
                     }
                     Ok(())
                 }
-                // The bisection did not recover every module, so the top-level chunk
-                // child's own crash stays recorded. Hand its status back on the error
-                // so the scheduler's per-module retry can withdraw it once every
-                // module passes alone.
-                Err(e) => Err(match (top_level, chunk_status) {
-                    (true, Some(st)) => e.context(ChunkChildCrash(st)),
-                    _ => e,
-                }),
+                // The bisection did not recover every module, so this level's child
+                // crash stays recorded. Every failing level pushes its own status
+                // onto the carrier, so the scheduler's per-module retry can withdraw
+                // all of them — the chunk child's, each failing nested level's and
+                // the failing single's — once every module passes alone.
+                Err(e) => Err(carry_failed_chunk_child_status(e, chunk_status)),
             }
         }
+        // A nested single's own failing exit joins the carrier too; its recorded
+        // crash is as recoverable by the scheduler's retry as the levels' above. A
+        // top-level single's error is itself the per-module outcome (no later retry
+        // ever forgives it), so it keeps its own message outermost.
+        Err(e) if !top_level => Err(carry_failed_chunk_child_status(e, chunk_status)),
         Err(e) => Err(e),
     }
 }
@@ -1856,8 +1883,9 @@ pub(super) type AuditBatchWorkerOutcome = HashMap<String, PerModuleAuditOutcome>
 /// still fails goes through `retry_singles` (never a wholesale failure record: modules
 /// that pass alone must pass, and a run whose sibling half audited cleanly must not
 /// report those modules as failed); a one-module half's error is recorded directly.
-/// A half whose crash the per-module retry fully recovers has its recorded child exit
-/// status withdrawn, so a later real failure's receipt never shows the recovered crash.
+/// A half whose per-module retry fully recovers has every child exit status its error
+/// carried withdrawn — the half child's own, and any its internal bisection left
+/// unforgiven — so a later real failure's receipt never shows a recovered crash.
 /// Returns true when every module of the chunk recovered.
 pub(super) fn recover_capped_chunk(
     per_mod: &mut AuditBatchWorkerOutcome,
@@ -1888,14 +1916,16 @@ pub(super) fn recover_capped_chunk(
                 // failure surfaced from its internal bisection): the per-module retry
                 // decides each module on its own run, under the smallest possible
                 // closure union.
-                let half_status = chunk_child_status(&half_err);
+                let half_statuses = chunk_child_statuses(&half_err);
                 if retry_singles(per_mod, half) {
-                    // Every module of the half passed alone, so the half child's own
-                    // crash was recovered: withdraw its recorded exit status the way
-                    // the chunk-level recovery does, or a later real failure's receipt
-                    // would show this recovered crash.
-                    if let Some(st) = half_status {
-                        crate::shm_cache::forgive_child_exit_status(&st);
+                    // Every module of the half passed alone, so every crash the
+                    // half's error carried — the half child's own, and any its
+                    // internal bisection left unforgiven — was recovered: withdraw
+                    // their recorded exit statuses the way the chunk-level recovery
+                    // does, or a later real failure's receipt would show a recovered
+                    // crash.
+                    for st in &half_statuses {
+                        crate::shm_cache::forgive_child_exit_status(st);
                     }
                 } else {
                     recovered = false;
@@ -1906,20 +1936,26 @@ pub(super) fn recover_capped_chunk(
     recovered
 }
 
-/// The recorded child exit status a failed chunk or half error carries, whichever
-/// marker routed it: the definite-cap marker, or the plain top-level crash carrier.
-fn chunk_child_status(err: &anyhow::Error) -> Option<std::process::ExitStatus> {
-    err.downcast_ref::<WholeChunkMemoryCapHit>()
-        .map(|hit| hit.0)
-        .or_else(|| err.downcast_ref::<ChunkChildCrash>().map(|crash| crash.0))
+/// The recorded child exit statuses a failed chunk or half error carries, whichever
+/// marker routed it: the definite-cap marker's single status, or every status the
+/// plain crash carrier accumulated on its way up the bisection.
+fn chunk_child_statuses(err: &anyhow::Error) -> Vec<std::process::ExitStatus> {
+    if let Some(hit) = err.downcast_ref::<WholeChunkMemoryCapHit>() {
+        return vec![hit.0];
+    }
+    err.downcast_ref::<ChunkChildCrash>()
+        .map(|crash| crash.0.clone())
+        .unwrap_or_default()
 }
 
 /// Route a failed audit chunk to its recovery and record per-module outcomes: a
 /// one-module chunk records its error directly; a chunk whose own child provably died
 /// under the per-worker memory cap (the [`WholeChunkMemoryCapHit`] marker) retries at
 /// half size, then per module, through [`recover_capped_chunk`]; any other chunk
-/// failure retries the whole chunk one module at a time. Every recovery that re-proves
-/// all of a crashed child's modules withdraws that child's recorded exit status.
+/// failure retries the whole chunk one module at a time. A recovery that re-proves all
+/// of a chunk's modules withdraws every recorded child exit status the chunk's error
+/// carried: the chunk child's own, and every failing nested level's and single's that
+/// its bisection left unforgiven.
 pub(super) fn recover_failed_chunk(
     per_mod: &mut AuditBatchWorkerOutcome,
     chunk: &[String],
@@ -1945,14 +1981,15 @@ pub(super) fn recover_failed_chunk(
     } else {
         // No definite-cap marker: the chunk's internal bisection already ran and
         // failed somewhere, so retry the whole chunk one module at a time. When every
-        // module passes alone, the chunk child's own crash (carried as
-        // `ChunkChildCrash` from the top-level run) was recovered: withdraw its
-        // recorded exit status like the marked path above. The nested levels' own
-        // crashes are theirs to manage (a recovered level forgives itself).
-        let chunk_status = chunk_child_status(&chunk_err);
+        // module passes alone, every crash the chunk's error carried (the
+        // `ChunkChildCrash` statuses: the chunk child's own, each failing nested
+        // level's and the failing single's) was recovered: withdraw each recorded
+        // exit status like the marked path above. A level whose own bisection
+        // recovered already forgave itself and carries nothing here.
+        let chunk_statuses = chunk_child_statuses(&chunk_err);
         if retry_singles(per_mod, chunk) {
-            if let Some(st) = chunk_status {
-                crate::shm_cache::forgive_child_exit_status(&st);
+            for st in &chunk_statuses {
+                crate::shm_cache::forgive_child_exit_status(st);
             }
         }
     }
