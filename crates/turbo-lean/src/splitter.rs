@@ -1423,7 +1423,7 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
             report.has_trust_compiler = true;
             report.flagged_items.push(format!("L{}: trustCompiler", ln));
         }
-        if (trimmed.starts_with("unsafe ") || contains_word(trimmed, "unsafe"))
+        if contains_lean_unsafe(trimmed)
             && trimmed != "unsafe enableInitializersExecution"
             && trimmed != "unsafe Lean.enableInitializersExecution"
         {
@@ -2328,6 +2328,32 @@ fn parse_include_literal_segments(tail: &str) -> Option<Vec<String>> {
     } else {
         Some(lits)
     }
+}
+
+/// Whether a comment-stripped, string-blanked line has an `unsafe` word other than the EDSL
+/// statement `unsafe "reason" do` (Verity's inline-Yul escape). Every other `unsafe` stays
+/// flagged: declaration modifiers and the `unsafe <term>` syntax.
+fn contains_lean_unsafe(line: &str) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = line.as_bytes();
+    line.match_indices("unsafe").any(|(idx, w)| {
+        let end = idx + w.len();
+        if (idx > 0 && is_ident(bytes[idx - 1])) || bytes.get(end).is_some_and(|&b| is_ident(b)) {
+            return false;
+        }
+        let edsl_escape = (|| {
+            let rest = line[end..].strip_prefix(char::is_whitespace)?.trim_start();
+            let lit = rest.strip_prefix('"')?;
+            let after = lit[lit.find('"')? + 1..].strip_prefix(char::is_whitespace)?;
+            let after = after.trim_start().strip_prefix("do")?;
+            after
+                .bytes()
+                .next()
+                .is_none_or(|b| !is_ident(b))
+                .then_some(())
+        })();
+        edsl_escape.is_none()
+    })
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -12540,6 +12566,51 @@ mod tests {
             "def rustCode : String := \"pub unsafe fn f() { unsafe { } }\"\n",
         ));
         assert!(rep_str_lit.is_clean_for_certification() && !rep_str_lit.has_unsafe);
+    }
+
+    /// Verity's EDSL statement `unsafe "reason" do` (an inline-Yul escape inside
+    /// `verity_contract`) is not a Lean `unsafe`; every other `unsafe` word in code stays flagged,
+    /// including the `unsafe <term>` syntax, which `check` and `audit-spec` see only here.
+    #[test]
+    fn test_audit_hygiene_unsafe_flags_lean_unsafe_but_not_the_edsl_statement() {
+        for src in [
+            "    unsafe \"abi.encode in scratch memory\" do\n      mstore 0 1\n",
+            "  function f () : Unit := do\n    unsafe \"manual memory write\" do mstore 0 1\n",
+            "    unsafe \"two blocks\" do\n      mstore 0 1\n    unsafe \"\" do\n      mstore 1 2\n",
+            "def g : Nat := let unsafeX := 1; unsafeX\n",
+            "def s : String := \"unsafe\"\n",
+            "-- unsafe def commented : Nat := 0\n",
+        ] {
+            let rep = audit_hygiene(&strip_lean_comments(src));
+            assert!(
+                !rep.has_unsafe && rep.flagged_items.is_empty(),
+                "{src:?}: {:?}",
+                rep.flagged_items
+            );
+        }
+        for src in [
+            "unsafe def f : Nat := 0\n",
+            "private unsafe def f : Nat := 0\n",
+            "@[inline] unsafe def f : Nat := 0\n",
+            "unsafe instance : Inhabited Nat := ⟨0⟩\n",
+            "unsafe\ndef f : Nat := 0\n",
+            "def g (x : Nat) : Nat := unsafe (h x)\n",
+            "def g : String := unsafe \"x\" ++ y\n",
+            "def g : String := unsafe \"x\"\n",
+            "def g : IO Unit := unsafe \"x\" doIt\n",
+            "    unsafe \"reason\" do\n      mstore 0 1\nunsafe def f : Nat := 0\n",
+        ] {
+            let rep = audit_hygiene(&strip_lean_comments(src));
+            assert!(
+                rep.has_unsafe
+                    && rep
+                        .flagged_items
+                        .iter()
+                        .any(|i| i.ends_with(": unsafe declaration")),
+                "{src:?}: {:?}",
+                rep.flagged_items
+            );
+        }
     }
 
     #[test]
