@@ -54,6 +54,11 @@ def classify(paths, event="pull_request", ref=""):
             full = True
         elif p.startswith("lean/TurboLean/"):
             domains["lean_turbo"] = True
+        elif p == "lean/LeanNative/Backend/TargetIR.lean":
+            # Shared target IR: imported by LLVMAst/Syntax and by StableHLOLower.
+            domains["llvm_backend"] = True
+            domains["gpu_tpu_backend"] = True
+            full = True
         elif p.startswith("lean/LeanNative/Backend/"):
             domains["llvm_backend" if "LLVM" in p else "gpu_tpu_backend"] = True
             full = True
@@ -99,6 +104,11 @@ def classify(paths, event="pull_request", ref=""):
             full = True
         elif p.startswith("lean/LeanNative/"):
             domains["lean_ir_semantics"] = True
+            full = True
+        elif p in {"lean/lean-toolchain", "lean/lakefile.lean", "lean/lake-manifest.json"}:
+            # Toolchain and build inputs of every LeanNative binary and backend.
+            domains["lean_ir_semantics"] = True
+            domains["llvm_backend"] = True
             full = True
         elif p.startswith(("runtime/", "crates/", "plugins/")):
             domains["c_abi_runtime"] = True
@@ -225,6 +235,37 @@ class Tests(unittest.TestCase):
         self.assertFalse(pc2["gpu_tpu_backend"])
         self.assertFalse(pc2["con_leche_kernel"])
         self.assertFalse(pc2["sail_riscv_backend"])
+        for path in ("lean/lean-toolchain", "lean/lakefile.lean", "lean/lake-manifest.json"):
+            pb = classify([path])
+            for k in ("lean_ir_semantics", "llvm_backend", "run_lean_build", "run_conformance_full"):
+                self.assertTrue(pb[k], (path, k))
+            self.assertFalse(pb["gpu_tpu_backend"])
+
+    def test_h34_native_diff_triggers(self):
+        # Mirrors the `con-leche-bridge` job `if`, which runs the H3.4 native differential
+        # (eval-lcnf + compile-llvm + LeanNative runtime model + Lean toolchain; it links
+        # only its C driver and the emitted `.ll`, not crates/turbo-lean/runtime).
+        job = ("con_leche_kernel", "lean_ir_semantics", "llvm_backend", "ci_scripts", "force_full")
+        ptir = classify(["lean/LeanNative/Backend/TargetIR.lean"])
+        for k in ("llvm_backend", "gpu_tpu_backend", "run_lean_build", "run_conformance_full"):
+            self.assertTrue(ptir[k], k)
+        self.assertFalse(ptir["con_leche_kernel"] or ptir["sail_riscv_backend"])
+        for path in ("lean/LeanNative/Backend/TargetIR.lean",
+                     "lean/LeanNative/Backend/LLVM.lean", "lean/LeanNative/Backend/LLVMAst/PP.lean",
+                     "lean/LeanNative/Backend/LLVMLower.lean", "lean/LeanNative/Driver/EvalLCNFCLI.lean",
+                     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean",
+                     "lean/LeanNative/Runtime/ArrayRuntime.lean", "lean/lean-toolchain",
+                     "lean/lakefile.lean", "lean/lake-manifest.json",
+                     "verification/con-leche-bridge/lakefile.toml",
+                     "verification/con-leche-bridge/lean-toolchain",
+                     "scripts/h3_con_leche_native_diff.py", ".github/workflows/roadmap-conformance.yml"):
+            p = classify([path])
+            self.assertTrue(p["run_lean_build"] and any(p[k] for k in job), path)
+        for path in ("README.md", "docs/H3_RUNTIME_OBJECTS.md", "sdk/accelerator-template/plugin.py",
+                     "crates/turbo-lean/src/cli.rs", "crates/turbo-lean/src/mcp.rs",
+                     "lean/TurboLean/Cache.lean", "lean/LeanNative/Backend/PTXAst/PP.lean"):
+            p = classify([path])
+            self.assertFalse(p["run_lean_build"] and any(p[k] for k in job), path)
 
     def test_sdk_and_plugins(self):
         ps = classify(["sdk/accelerator-template/plugin.py"])

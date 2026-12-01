@@ -397,6 +397,8 @@ partial def classifyGroundDomType (env : Environment) (depth : Nat) (tyExpr : Ex
     else if nm == ``UInt64 && args.isEmpty then some .uint64
     else if nm == ``USize && args.isEmpty then some .usize
     else if (nm == ``Unit || nm == ``PUnit) && args.isEmpty then some .unit
+    -- `Nat` and `Int` are builtin runtime integer types, not constructor-tag/heap `rcAdt`s.
+    else if (nm == ``Nat || nm == ``Int) && args.isEmpty then none
     else if nm == ``Prod && args.size == 2 then
       let tA ← classifyGroundDomType env (depth - 1) args[0]! visiting
       let tB ← classifyGroundDomType env (depth - 1) args[1]! visiting
@@ -1112,6 +1114,15 @@ private def probeResultLookup (results : List (String × Except String Nat)) (k 
     Option (Except String Nat) :=
   (results.filterMap fun (key, r) => if key == k then some r else none).head?
 
+/-- Prepend `import Lean` to a probe snippet's source. A `module` header must stay the first
+    command, so when the first line is exactly `module` the import goes right after it.
+    Limitation: only that exact first-line form is recognized (no comment before `module`). -/
+def withProbeImport (baseText : String) : String :=
+  match baseText.splitOn "\n" with
+  | l :: rest => if l.trimAscii.toString == "module" then "module\nimport Lean\n" ++ "\n".intercalate rest
+                 else "import Lean\n" ++ baseText
+  | [] => "import Lean\n" ++ baseText
+
 /-- Elaborate `baseText` plus the generated probe definitions and an `#eval` block that evaluates
     every probe with `Lean.Meta.evalExpr`, appending one result line per probe to a temporary
     results file. Returns the parsed `(key, result)` pairs. -/
@@ -1170,7 +1181,7 @@ private def runReferenceProbesIO (baseText : String) (refDefs : List RefProbeDef
   let defLines := helperLines ++
     (refDefs.map fun d => s!"def {d.defName} : {d.ty} := {d.rhs}") ++
     (skipDefs.map fun d => d.defText)
-  let snippet := "import Lean\n" ++ baseText ++ "\n" ++ String.intercalate "\n" defLines ++ "\n\n" ++ evalBlock ++ "\n"
+  let snippet := withProbeImport baseText ++ "\n" ++ String.intercalate "\n" defLines ++ "\n\n" ++ evalBlock ++ "\n"
   -- Elaborated by a child `lean` process: re-importing `Lean` and running a nested `#eval` a
   -- second time in one process deadlocks, so in-process probing would hang every run after the first.
   let snippetPath := s!"{tmpBase}/.eval-lcnf-refprobes-{ms}-{salt}.lean"

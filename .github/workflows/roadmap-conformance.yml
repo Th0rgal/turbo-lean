@@ -30,6 +30,7 @@ jobs:
       target_ir_fuzz_seeds: ${{ steps.plan.outputs.target_ir_fuzz_seeds }}
       run_conformance_full: ${{ steps.plan.outputs.run_conformance_full }}
       lean_turbo: ${{ steps.plan.outputs.lean_turbo }}
+      lean_ir_semantics: ${{ steps.plan.outputs.lean_ir_semantics }}
       llvm_backend: ${{ steps.plan.outputs.llvm_backend }}
       gpu_tpu_backend: ${{ steps.plan.outputs.gpu_tpu_backend }}
       con_leche_kernel: ${{ steps.plan.outputs.con_leche_kernel }}
@@ -142,6 +143,9 @@ jobs:
         run: |
           (cd lean && lake build lean-native lean-native-core turbo-zygote)
           cargo build --release -p turbo-lean
+
+      - name: Provision pinned con-leche source for contract gate 8 (network; the gate itself never fetches)
+        run: python3 scripts/h3_con_leche_native_diff.py --ensure-source
 
       - name: Run Contract V5 checklist, C1/C2/C4 3-way ASan/UBSan conformance & Stage 5 libleanrt ASan/LSan/UBSan/TSan gate
         env:
@@ -260,11 +264,13 @@ jobs:
     if: >-
       needs.impact.outputs.run_lean_build == 'true' &&
       (needs.impact.outputs.con_leche_kernel == 'true' ||
+       needs.impact.outputs.lean_ir_semantics == 'true' ||
+       needs.impact.outputs.llvm_backend == 'true' ||
        needs.impact.outputs.ci_scripts == 'true' ||
        needs.impact.outputs.force_full == 'true')
     name: Tier C3 leanprover/con-leche Soundness Bridge & Adversarial .olean Gate
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       LEAN_NUM_THREADS: "2"
     steps:
@@ -314,6 +320,24 @@ jobs:
           TURBO_CON_LECHE_BIN: ${{ github.workspace }}/verification/con-leche-bridge/.lake/packages/con-leche/.lake/build/bin/con-leche
         run: |
           python3 scripts/run_conformance_suite.py --tier C3 --json
+
+      - name: Cache LeanNative build for the H3.4 native differential
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: lean/.lake/build
+          key: ${{ runner.os }}-h34-lean-native-${{ needs.impact.outputs.impact_digest }}
+          restore-keys: |
+            ${{ runner.os }}-h34-lean-native-
+            ${{ runner.os }}-roadmap-cargo-lean-
+
+      - name: H3.4 real con-leche decls through eval-lcnf + compile-llvm vs stock Lean (no fetch, exact pin)
+        run: |
+          command -v clang >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y --no-install-recommends clang; }
+          (cd lean && lake build lean-native)
+          python3 scripts/h3_con_leche_native_diff.py --self-test
+          python3 scripts/h3_con_leche_native_diff.py --json \
+            --con-leche-src verification/con-leche-bridge/.lake/packages/con-leche \
+            --lean-native lean/.lake/build/bin/lean-native
 
   sail-riscv-bridge:
     needs: impact
