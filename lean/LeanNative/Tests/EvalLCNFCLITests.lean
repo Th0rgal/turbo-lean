@@ -23,6 +23,44 @@ namespace LeanNative.Tests.EvalLCNFCLITests
 
 open LeanNative.Driver.EvalLCNFCLI
 
+/-- Strip Lean `--` line comments and nested `/- ... -/` block comments while preserving
+    string literals, so source-level hygiene scans do not trigger on comments. -/
+private def stripLeanComments (src : String) : String :=
+  go src.toList 0 false false []
+where
+  go : List Char → Nat → Bool → Bool → List Char → String
+    | [], _, _, _, acc => String.ofList acc.reverse
+    | c :: rest, _, true, inStr, acc =>
+      if c == '\n' then go rest 0 false inStr ('\n' :: acc)
+      else go rest 0 true inStr acc
+    | '/' :: '-' :: rest, blockDepth + 1, false, false, acc =>
+      go rest (blockDepth + 2) false false acc
+    | '-' :: '/' :: rest, blockDepth + 1, false, false, acc =>
+      go rest blockDepth false false acc
+    | c :: rest, blockDepth + 1, false, false, acc =>
+      if c == '\n' then go rest (blockDepth + 1) false false ('\n' :: acc)
+      else go rest (blockDepth + 1) false false acc
+    | '\\' :: c2 :: rest, 0, false, true, acc =>
+      go rest 0 false true (c2 :: '\\' :: acc)
+    | '"' :: rest, 0, false, true, acc =>
+      go rest 0 false false ('"' :: acc)
+    | c :: rest, 0, false, true, acc =>
+      go rest 0 false true (c :: acc)
+    | '-' :: '-' :: rest, 0, false, false, acc =>
+      go rest 0 true false acc
+    | '/' :: '-' :: rest, 0, false, false, acc =>
+      go rest 1 false false acc
+    | '\'' :: '"' :: '\'' :: rest, 0, false, false, acc =>
+      go rest 0 false false ('\'' :: '"' :: '\'' :: acc)
+    | '\'' :: '\\' :: '"' :: '\'' :: rest, 0, false, false, acc =>
+      go rest 0 false false ('\'' :: '\\' :: '"' :: '\'' :: acc)
+    | '"' :: rest, 0, false, false, acc =>
+      go rest 0 false true ('"' :: acc)
+    | c :: rest, 0, false, false, acc =>
+      go rest 0 false false (c :: acc)
+    | c :: rest, blockDepth, false, true, acc =>
+      go rest blockDepth false true (c :: acc)
+
 #eval show IO Unit from do
   -- 1. Baseline corpus run
   let rep ← runBuiltinCorpusIO
@@ -105,9 +143,10 @@ open LeanNative.Driver.EvalLCNFCLI
   let some driverPath := driverCandidates.head? |
     throw <| IO.userError "B1: could not locate EvalLCNFCLI.lean source for the hygiene scan"
   let driverSrc ← IO.FS.readFile driverPath
-  if driverSrc.contains "@[implemented_by" then
+  let driverCode := stripLeanComments driverSrc
+  if driverCode.contains "@[implemented_by" || driverCode.contains "attribute [implemented_by" then
     throw <| IO.userError "B1: driver declares `@[implemented_by]` reference wrappers; the hygiene gate refuses them in source files"
-  if driverSrc.contains "CompiledUnsafe" then
+  if driverCode.contains "CompiledUnsafe" then
     throw <| IO.userError "B1: driver declares `unsafe` compiled-reference wrappers; the hygiene gate refuses `unsafe` declarations in source files"
 
   -- 7. Reviewer points 2 & 4: fielded multi-constructor ADT results (tag probe `{keyRoot}_t`,
@@ -170,5 +209,46 @@ end EvalLCNFReviewWitness
     [.skipped "onlyDecl" .io "IO declaration" false]
   if allSkipped.verdict != "no_comparisons" || exitStatusForReports [allSkipped] == 0 then
     throw <| IO.userError "all-skipped report must not pass"
+
+-- 6b. Environment-level B1 check: inspect every constant compiled from `EvalLCNFCLI` directly so
+--     no `@[implemented_by ...]` / `attribute [implemented_by ...]` spelling can bypass the gate.
+--     Only the compiler-synthesized `unsafe_impl_*` auxiliary created for `unsafe Lean.enableInitializersExecution`
+--     inside `withElaboratedSnippet` is permitted to carry an internal `implemented_by` entry.
+#eval show Lean.CoreM Unit from do
+  let env ← Lean.getEnv
+  let some modIdx := env.getModuleIdx? `LeanNative.Driver.EvalLCNFCLI
+    | throwError "B1: LeanNative.Driver.EvalLCNFCLI not found in environment"
+  let modData := env.header.moduleData[modIdx.toNat]!
+  for c in modData.constNames do
+    if (Lean.Compiler.getImplementedBy? env c).isSome then
+      let isInitAux :=
+        match c with
+        | .str p s => p == ``withElaboratedSnippet && s.startsWith "unsafe_impl_"
+        | _ => false
+      if !isInitAux then
+        throwError "B1: driver declaration `{c}` declares `@[implemented_by]`; the hygiene gate refuses it"
+
+-- Comment-stripping unit guards for the B1 source scan: comments are ignored while real attributes
+-- and string literals remain visible.
+#guard !(stripLeanComments "-- @[implemented_by foo]\ndef x := 1").contains "@[implemented_by"
+#guard !(stripLeanComments "/- outer /- @[implemented_by foo] -/ inner -/\ndef x := 1").contains "@[implemented_by"
+#guard (stripLeanComments "@[implemented_by foo] def x := 1").contains "@[implemented_by"
+#guard (stripLeanComments "def s := \"-- @[implemented_by foo]\"").contains "@[implemented_by"
+
+-- 7. Probe-snippet header: a first-line `module` stays first (con-leche sources use the module
+--    system); plain input gets `import Lean` prepended unchanged. A comment before `module` is
+--    not recognized (documented limitation of `withProbeImport`).
+#guard withProbeImport "module\nimport Foo\ndef x := 1" == "module\nimport Lean\nimport Foo\ndef x := 1"
+#guard withProbeImport "  module  \ndef x := 1" == "module\nimport Lean\ndef x := 1"
+#guard withProbeImport "import Foo\ndef x := 1" == "import Lean\nimport Foo\ndef x := 1"
+#guard withProbeImport "def module := 1" == "import Lean\ndef module := 1"
+#guard withProbeImport "" == "import Lean\n"
+
+-- 8. Builtin runtime integer types (`Nat`, `Int`) must never fall through to recursive `rcAdt`.
+#eval show Lean.CoreM Unit from do
+  let env ← Lean.getEnv
+  for nm in [``Nat, ``Int] do
+    if (classifyGroundDomType env 4 (Lean.mkConst nm)).isSome then
+      throwError "classifyGroundDomType must reject builtin integer type `{nm}`"
 
 end LeanNative.Tests.EvalLCNFCLITests

@@ -4,6 +4,11 @@ python3 "$ROOT_DIR/scripts/check_lnsym_bridge_sync.py" --self-test
 python3 "$ROOT_DIR/scripts/check_lnsym_bridge_sync.py"
 python3 "$ROOT_DIR/scripts/check_con_leche_bridge_sync.py" --self-test
 python3 "$ROOT_DIR/scripts/check_con_leche_bridge_sync.py"
+# H3.4 foundation: real pinned con-leche decls -> eval-lcnf (G2) -> compile-llvm -> clang == stock Lean, emitted-IR mutants killed.
+# No network: exact pin from $TURBO_CON_LECHE_SRC, the bridge package or the user cache, else it fails (never skips).
+# Provision the cache beforehand with `h3_con_leche_native_diff.py --ensure-source` (the only fetch; CI does).
+python3 "$ROOT_DIR/scripts/h3_con_leche_native_diff.py" --self-test
+python3 "$ROOT_DIR/scripts/h3_con_leche_native_diff.py" --lean-native "$FULL_BIN"
 python3 "$ROOT_DIR/scripts/check_sail_riscv_bridge_sync.py" --self-test
 python3 "$ROOT_DIR/scripts/check_sail_riscv_bridge_sync.py"
 GPU_TPU_CACHE="${GPU_TPU_TOOLS_CACHE:-$HOME/.cache/gpu-tpu-tools}"

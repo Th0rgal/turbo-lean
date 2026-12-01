@@ -87,7 +87,7 @@ EXPECTED_FRAGMENT_HASHES = {
     "50_plugin_mutant_gate.sh": "d7463ec4943426b4e235e6706eac9e49f4def2e2eec02437c8b510948763ea43",
     "60_conformance_fuzz_trust.sh": "fdb3048842442b9a5a3b2f7ee69bcf743afbef69e7f921470c28cfcc688ec10f",
     "70_llvm_alive2_leanmlir.sh": "78bdb696aa1e89b2300de270d9284902a58dd5a5aeb5bee78ed79cb1b89e0ca2",
-    "80_gpu_tpu_bridges.sh": "c9887ba4b3fa22d0fb6e2c10d4de9fc952a4ca47895c5fff570003e08863b798",
+    "80_gpu_tpu_bridges.sh": "47a307abee037a9da09e89f508d8804d1f2ec1d99f46b865ad7ddbbffc47a2f5",
     "90_target_ir_fuzz.sh": "d547e8e891d7443383ce86f125718c6b2c69439b850f36303584297e88b8c278",
     "99_heapobj_sanitizers.sh": "e07708b3ec4bab7a30e67b4ec28069b1c87d2cc5262413fa0287620d7911572e",
 }
@@ -235,6 +235,19 @@ class ContractScriptShape(unittest.TestCase):
                 digest, EXPECTED_FRAGMENT_HASHES.get(name),
                 f"fragment {name} changed (edited, emptied or truncated) without its pin hash being updated",
             )
+
+    def test_h34_gate8_network_boundary(self):
+        # Gate 8 runs the H3.4 comparison, which never fetches; provisioning (`--ensure-source`, the
+        # only fetch) is a separate CI step that must precede the contract run in the same job.
+        fragment = (CONTRACT_D / "80_gpu_tpu_bridges.sh").read_text()
+        calls = [l for l in fragment.splitlines() if "h3_con_leche_native_diff.py" in l and not l.startswith("#")]
+        self.assertEqual(len(calls), 2, calls)
+        self.assertFalse(any("--ensure-source" in l for l in calls), calls)
+        wf = (ROOT / ".github/workflows/roadmap-conformance.yml").read_text()
+        prov = wf.find("h3_con_leche_native_diff.py --ensure-source")
+        self.assertGreater(prov, 0, "no --ensure-source provisioning step")
+        self.assertEqual(wf.count("--ensure-source"), 1)
+        self.assertLess(prov, wf.find("run: ./scripts/verify_roadmap_contract.sh"))
 
     def test_any_gate_failure_fails_the_run(self):
         text = CONTRACT_SH.read_text()

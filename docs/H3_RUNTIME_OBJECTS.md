@@ -637,6 +637,30 @@ All leaves merged. Then `benchmarks/h3_con_leche_lowering.json` is generated, by
 - `unsupported_by_reason`.
 
 It is ratcheted (non-decreasing) the same way as `H1_COVERAGE_RATCHET`. No target number is set here.
+
+**H3.4 status (partial foundation, scalar slice only, target open).** `scripts/h3_con_leche_native_diff.py`
+(contract gate 8, and the CI job `con-leche-bridge` on its exact-pin package) runs real declarations of
+the pinned `con-leche` (pin read from `verification/con-leche-bridge`) through the existing pipeline, with
+no surrogate language and no handwritten oracle. The comparison never fetches: the source must be a clean
+checkout at exactly the pin (`--con-leche-src`/`$TURBO_CON_LECHE_SRC`, the bridge package, or the user
+cache), and a missing, wrong-pin or dirty source fails the gate rather than skips it. The only network step
+is the separate opt-in `--ensure-source`, which fetches exactly the pin into the user cache and re-checks it;
+the roadmap CI job runs it before the contract.
+- G2: `eval-lcnf` on `ConLeche/Kernel/Expr.lean` and `ConLeche/Frontend/Scan/Fast.lean` compares 10 real
+  decls (`packData`, `hashOfData`, `bvarOfData`, `fvarOfData`, `lpOfData`, `hash32`, `satPred`, `isWs`,
+  `isDigit`, `replacementChar`) against compiled IR and kernel reduction, with 0 mismatches;
+- native: `compile-llvm` output for 9 of them, built by clang `-O2` with a C driver, prints the same
+  198 lines as stock Lean running the same pinned code (no sanitizer claim: the emitted `.ll` is not
+  instrumented by frontend UBSan and carries no `sanitize_address` attribute);
+- 10 mutants of the emitted LLVM IR are all killed, and a mutant that does not apply fails the gate.
+
+This is the scalar slice of the census only. It proves nothing about `lowerRealLCNFDecl_sound_rt`, and it
+exercises no runtime-table entry. The blockers that remain are those the census already records:
+`unsupported_type` (`ByteArray`, `Array`, `List`, user inductives such as `Level`/`Literal`) for 110 decls
+of these two modules, and `eval-lcnf` refusing decls that the reference evaluates (`satSucc`,
+`Expr.mkBvar`, `levelHash`, `levelHasParam`, `hexVal` on `Option UInt32`, `utf8Of`,
+`LinePayload.isAbsent`). `compile-static-lib` on the whole of `Kernel/Expr.lean` stops at
+`Array.range`.
 The census (§1.1) shows that the four-plus-blocker mass (1,055 decls) moves only once N1, S1, A1, C1 and
 H3.1 have all landed, so an earlier target would be arbitrary.
 
