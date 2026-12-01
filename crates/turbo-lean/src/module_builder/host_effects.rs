@@ -1669,8 +1669,9 @@ impl std::fmt::Display for WholeChunkMemoryCapHit {
 /// outermost). The scheduler withdraws all of the carried statuses once its per-module
 /// retry proves every module, so no recovered crash — a nested level's or the chunk's
 /// own — can mislabel a later unrelated failure's receipt. Attached only on the
-/// ordinary-failure path; a provable cap death carries [`WholeChunkMemoryCapHit`]
-/// instead.
+/// ordinary-failure path; only a TOP-LEVEL provable cap death carries
+/// [`WholeChunkMemoryCapHit`] instead — a nested level that dies under the cap
+/// bisects, so its status rides this carrier like any other nested crash.
 #[derive(Debug, Clone)]
 pub(super) struct ChunkChildCrash(pub(super) Vec<std::process::ExitStatus>);
 

@@ -13415,6 +13415,11 @@ root = "Main"
     #[cfg(unix)]
     fn audit_chunk_clean_exit_child_keeps_validation_error_outermost() {
         use std::os::unix::fs::PermissionsExt;
+        // The real recovery ladder below records into (and forgives from) the
+        // process-global child-exit ledger, so serialize with its other users.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = make_temp_test_dir("sched_clean_exit");
         let bin_dir = tmp_dir.join("bin");
         let store_root = tmp_dir.join("store");

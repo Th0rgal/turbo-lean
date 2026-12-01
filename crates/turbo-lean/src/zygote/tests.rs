@@ -4491,7 +4491,7 @@ use super::*;
             1,
             "{text}"
         );
-        // Only the OUTERMOST batch call decorates: one copy, never one per capped
+        // Only the outermost CAPPED level decorates: one copy, never one per capped
         // recursion level (the 4-module ladder caps at two levels here).
         assert_eq!(text.matches("whole-batch attribution").count(), 1, "{text}");
         let runs = fs::read_to_string(&calls).unwrap().lines().count();
@@ -4624,6 +4624,12 @@ use super::*;
     #[cfg(unix)]
     fn test_cap_attribution_lands_on_nested_capped_half_under_uncapped_outer_death() {
         use std::os::unix::fs::PermissionsExt;
+        // Three failing children below land in the process-global child-exit
+        // ledger and are never withdrawn; hold the shared lock so the ledger
+        // tests in module_builder don't observe them mid-scenario.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp_dir = std::env::temp_dir().join(format!(
             "turbo_lean_cap_nested_{}_{}",
             std::process::id(),
