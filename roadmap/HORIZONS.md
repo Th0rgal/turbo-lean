@@ -94,6 +94,8 @@ In dependency order: recursive inductives with real reference counting, enabled 
 
 Accelerator plugins start once there is a benchmark to rank them: untrusted search proposes a rewrite together with a certificate (a rewrite sequence, as proof-producing e-graphs do), a proved checker disposes, telemetry picks what to write, and a pass that does not move the benchmark is deleted. The remaining backends and upstream bridges (`G3.3`, `G4`) follow, in the order telemetry says they are used.
 
+**H3.5 status (certified accelerator runner; 0 passes kept).** `runAccelCode` (`Transform/AccelCatalog.lean`) gates every scalar `letBind`, `customScalar` kernel and `seqFor` loop-body site through the proved `checkClaim`; `runAccelCode_sound` holds for every proposer, including a lying one, and `mkAccelPass` wraps it as a `.verifiedKernelProof` pass. Six tampered-certificate mutants (out of range, swapped, truncated, wrong rule, forged target, forged shift) are rejected inside a loop body (`H3AccelRewriteTests`). Measured after the default pipeline (`scripts/bench_h35_accelerators.py`, 21 paired trials, A/A control): only `fma_split`/`deep_local` fire, at 2 sites; they change 14 LLVM IR lines and no machine code, and every kernel stays inside the A/A band (±1.85%). Neither is added to `defaultPasses` (`benchmarks/h3_5_accelerators.json`).
+
 ---
 
 ## Work graph

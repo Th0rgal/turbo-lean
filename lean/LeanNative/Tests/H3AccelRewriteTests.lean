@@ -1,4 +1,4 @@
-import LeanNative.Proofs.H3.AccelCertSoundness
+import LeanNative.Transform.AccelPass
 import LeanNative.Proofs.CertChecker
 
 /-!
@@ -12,7 +12,7 @@ plus end-to-end refinement witnesses obtained from `checkClaim_sound`.
 namespace LeanNative.Tests.H3AccelRewriteTests
 
 open LeanNative.IR LeanNative.Semantics LeanNative.Proofs
-open LeanNative.Transform.Accel LeanNative.Proofs.H3.AccelCertSoundness
+open LeanNative.Transform LeanNative.Transform.Accel LeanNative.Proofs.H3.AccelCertSoundness
 
 private abbrev x : ScalarExpr := .var 0
 private abbrev k (n : UInt64) : ScalarExpr := .constU64 n
@@ -127,10 +127,68 @@ theorem tampered_code_rejected :
     applyCheckedClaimCode { claimIdChain with cert := ⟨[3, 0]⟩ } code0 = none :=
   applyCheckedClaimCode_eq_none _ reject_swapped code0
 
+/-! ## Certified pass runner: honest search and tampered-certificate mutants
+
+`loopCode` puts one site in a `seqFor` loop body and one in a `customScalar` kernel. The honest
+proposer rewrites both; each mutant corrupts the certificate or the target, and the proved
+checker rejects it, so the runner returns the code unchanged. -/
+
+private def loopCode : LNIRCode :=
+  .seqFor 3 1 2 4 0 .i64 (.letBind 5 .i64 (.scalar claimIdChain.src) (.ret 5))
+    (.parFor 6 2 [0] .i64 (.customScalar 7 [0] claimMul8.src) (.ret 6))
+
+private def loopCodeOpt : LNIRCode :=
+  .seqFor 3 1 2 4 0 .i64 (.letBind 5 .i64 (.scalar x) (.ret 5))
+    (.parFor 6 2 [0] .i64 (.customScalar 7 [0] claimMul8.tgt) (.ret 6))
+
+/-- Honest search: the catalogued certificate for each known site. -/
+private def honest : AccelProposer := fun s =>
+  if s = claimIdChain.src then some (claimIdChain.tgt, claimIdChain.cert)
+  else if s = claimMul8.src then some (claimMul8.tgt, claimMul8.cert) else none
+
+/-- Tampered-certificate mutants of `honest`, each a different corruption. -/
+private def mutate (f : AccelClaim → AccelClaim) : AccelProposer := fun s =>
+  (honest s).map fun (t, c) => let m := f ⟨s, t, c⟩; (m.tgt, m.cert)
+
+private def mutOob : AccelProposer := mutate fun c => { c with cert := ⟨c.cert.steps ++ [36]⟩ }
+private def mutSwap : AccelProposer := mutate fun c => { c with cert := ⟨c.cert.steps.reverse ++ [0]⟩ }
+private def mutTrunc : AccelProposer := mutate fun c => { c with cert := ⟨c.cert.steps.dropLast⟩ }
+private def mutWrongRule : AccelProposer := mutate fun c => { c with cert := ⟨c.cert.steps.map (· + 1)⟩ }
+private def mutForgedTgt : AccelProposer := mutate fun c => { c with tgt := .constU64 0 }
+private def mutForgedShift : AccelProposer :=
+  mutate fun c => { c with tgt := bin .shl x (k 2), cert := ⟨[14]⟩ }
+
+theorem runner_honest_rewrites_loop : runAccelCode honest loopCode = loopCodeOpt := rfl
+theorem runner_honest_refines : CodeRefines loopCode (runAccelCode honest loopCode) :=
+  runAccelCode_sound honest loopCode
+
+theorem kill_oob : runAccelCode mutOob loopCode = loopCode := rfl
+theorem kill_swap : runAccelCode mutSwap loopCode = loopCode := rfl
+theorem kill_trunc : runAccelCode mutTrunc loopCode = loopCode := rfl
+theorem kill_wrongRule : runAccelCode mutWrongRule loopCode = loopCode := rfl
+theorem kill_forgedTgt : runAccelCode mutForgedTgt loopCode = loopCode := rfl
+theorem kill_forgedShift : runAccelCode mutForgedShift loopCode = loopCode := rfl
+
+/-- Non-vacuity of the mutant matrix: every mutant differs from the honest proposal. -/
+theorem mutants_nonvacuous : [mutOob, mutSwap, mutTrunc, mutWrongRule, mutForgedTgt,
+    mutForgedShift].all (fun m => m claimIdChain.src != honest claimIdChain.src) = true := by decide
+
+/-- Generic kill: a proposer whose every claim is rejected cannot change any code. -/
+theorem forgedTgt_rejected_everywhere (code : LNIRCode) :
+    runAccelCode (fun _ => some (.constU64 0, ⟨[36]⟩)) code = code :=
+  runAccelCode_rejected_id _ (fun _ _ _ h => by
+    cases h; exact checkClaim_false_of_oob _ 36 (by simp) (by decide)) code
+
+-- Reference single-rule search (`ruleProposer`) on the post-pipeline `fma` site shape.
+#guard runAccelCode (ruleProposer (accelIdx "fma_split"))
+    (.parFor 4 3 [0, 1, 2] .i64 (.customScalar 10 [0, 1, 2] (.fma (.var 0) (.var 1) (.var 2))) (.ret 4))
+  == .parFor 4 3 [0, 1, 2] .i64
+    (.customScalar 10 [0, 1, 2] (bin .add (bin .mul (.var 0) (.var 1)) (.var 2))) (.ret 4)
+
 /-! ## Registry names resolve to the declared theorems -/
 
 /-- Elaboration-checked names (a double-backtick literal fails on an undeclared constant) of the
-16 H3.5 Step 2 registry entries; every one is registered under its exact fully-qualified name. -/
+20 H3.5 Step 2/3 registry entries; every one is registered under its exact fully-qualified name. -/
 def accelRegistryNames : List Lean.Name :=
   [ ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_sound
   , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_replaySteps
@@ -145,14 +203,18 @@ def accelRegistryNames : List Lean.Name :=
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_tgt
   , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.gateProposal_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.gateProposal_changed
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_rejected_id
   , ``LeanNative.Proofs.H3.AccelRuleSoundness.deepRewrite_sound
   , ``LeanNative.Proofs.H3.AccelRuleSoundness.deep_sound
   , ``LeanNative.Transform.Accel.firstMatch_sound ]
 
-#guard accelRegistryNames.length == 16
+#guard accelRegistryNames.length == 20
 #guard accelRegistryNames.all (isRegisteredTheorem ·.toString)
 #guard (verifiedTheoremRegistry.filter fun s => s.startsWith "LeanNative.Proofs.H3.Accel" ||
-  s.startsWith "LeanNative.Transform.Accel.").length == 16
+  s.startsWith "LeanNative.Transform.Accel.").length == 20
 #guard !isRegisteredTheorem "LeanNative.Proofs.checkClaim_sound"
 
 end LeanNative.Tests.H3AccelRewriteTests

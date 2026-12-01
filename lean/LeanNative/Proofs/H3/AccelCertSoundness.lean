@@ -1,4 +1,5 @@
 import LeanNative.Transform.AccelCatalog
+import LeanNative.Proofs.SuperoptSoundness
 
 /-!
 # H3.5 Step 2: end-to-end soundness of the accelerator certificate checker
@@ -83,6 +84,70 @@ theorem checkClaim_code_sound (c : AccelClaim) (h : checkClaim c = true) (code :
 theorem applyCheckedClaimCode_eq_none (c : AccelClaim) (h : checkClaim c = false)
     (code : LNIRCode) : applyCheckedClaimCode c code = none := by
   simp [applyCheckedClaimCode, h]
+
+/-! ## Certified accelerator pass runner -/
+
+/-- One gated site refines, whatever the (untrusted) proposer returns. -/
+theorem gateProposal_sound (p : AccelProposer) (s : ScalarExpr) :
+    ExprRefines (.scalar s) (.scalar (gateProposal p s)) := by
+  unfold gateProposal
+  split
+  · exact acceptClaim_sound ⟨s, _, _⟩
+  · exact ExprRefines.refl _
+
+/-- A site changes only through a claim that the proved checker accepted. -/
+theorem gateProposal_changed (p : AccelProposer) (s : ScalarExpr) (h : gateProposal p s ≠ s) :
+    ∃ tgt cert, p s = some (tgt, cert) ∧ checkClaim ⟨s, tgt, cert⟩ = true ∧ gateProposal p s = tgt := by
+  cases hp : p s with
+  | none => simp [gateProposal, hp] at h
+  | some pr =>
+    obtain ⟨tgt, cert⟩ := pr
+    cases hc : checkClaim ⟨s, tgt, cert⟩ with
+    | false => simp [gateProposal, hp, acceptClaim, hc] at h
+    | true => exact ⟨tgt, cert, rfl, hc, by simp [gateProposal, hp, acceptClaim, hc]⟩
+
+/-- Soundness of the certified accelerator pass: for every proposer, including a lying one, the
+output refines the input. Covers `letBind` RHSs, `customScalar` kernels and `seqFor` loop bodies. -/
+theorem runAccelCode_sound (p : AccelProposer) (code : LNIRCode) :
+    CodeRefines code (runAccelCode p code) := by
+  induction code with
+  | letBind d ty v k ih =>
+    cases v with
+    | scalar s => exact CodeRefines.letBind_congr (gateProposal_sound p s) ih
+    | _ => exact CodeRefines.letBind_congr (ExprRefines.refl _) ih
+  | rawStore _ _ _ _ _ ih => exact CodeRefines.rawStore_congr ih
+  | incRef _ _ _ ih => exact CodeRefines.incRef_congr ih
+  | decRef _ _ _ ih => exact CodeRefines.decRef_congr ih
+  | ite _ _ _ iht ihe => exact CodeRefines.ite_congr iht ihe
+  | seqFor _ _ _ _ _ _ _ _ ihs ihk => exact CodeRefines.seqFor_congr ihs ihk
+  | parFor ov lv ins ty kern k ih =>
+    cases kern with
+    | customScalar iv vs body =>
+      intro fuel env st v st' hsrc
+      simp only [runAccelCode, evalCode] at hsrc ⊢
+      cases hp : evalParFor fuel env st lv ins (.customScalar iv vs body) ty with
+      | error err => simp [hp] at hsrc
+      | ok pair =>
+        rw [hp] at hsrc
+        rw [evalParFor_customScalar_refines fuel env st lv ins iv vs body _ pair ty
+          (gateProposal_sound p body) hp]
+        exact ih fuel (env.bind ov pair.1) pair.2 v st' hsrc
+    | _ => exact CodeRefines.parFor_congr ih
+  | ret _ | unreachable => exact CodeRefines.refl _
+
+/-- A proposer that only ever lies (every claim rejected) leaves the code unchanged. -/
+theorem runAccelCode_rejected_id (p : AccelProposer)
+    (hp : ∀ s tgt cert, p s = some (tgt, cert) → checkClaim ⟨s, tgt, cert⟩ = false)
+    (code : LNIRCode) : runAccelCode p code = code := by
+  have hg : ∀ s, gateProposal p s = s := fun s => by
+    unfold gateProposal
+    split
+    · rename_i tgt cert h; simp [acceptClaim, hp s tgt cert h]
+    · rfl
+  induction code with
+  | letBind d ty v k ih => cases v <;> simp [runAccelCode, hg, ih]
+  | parFor _ _ _ _ kern _ ih => cases kern <;> simp [runAccelCode, hg, ih]
+  | _ => simp_all [runAccelCode]
 
 /-! ## Fail-closed rejection -/
 

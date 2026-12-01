@@ -601,6 +601,17 @@ Gates: `LeanNative.Tests.H31RecursiveCorpusTests` (eval-lcnf parity, ownership b
 malformed helper calls fail closed), and `scripts/h31_native_differential.py --self-test` in
 `99_heapobj_sanitizers.sh`. Slice 2: whole-module shared context, raw `reset`/`reuse`, atomic RC release.
 
+### H3.5 Accelerator runner (landed, 0 passes kept)
+
+Untrusted search (`AccelProposer`) proposes a target and a `RewriteCert` per scalar site; `runAccelCode`
+applies it only when `checkClaim` accepts, including inside `seqFor` bodies and `customScalar` kernels.
+`runAccelCode_sound` (`Proofs/H3/AccelCertSoundness.lean`) proves refinement for every proposer, and
+`runAccelCode_rejected_id` proves that an always-rejected proposer leaves code unchanged. Measured after
+`runDefaultPipeline`, the two rules that fire (`fma_split`, `deep_local`) produce identical machine code,
+because the LLVM backend already lowers `fma` to `mul`+`add`. Timing stays within the A/A band, so no pass
+is kept (`benchmarks/h3_5_accelerators.json`). The runner, theorem and mutant matrix remain as the
+admission path for future proposers.
+
 ## 5. Order and dependencies
 
 ```
