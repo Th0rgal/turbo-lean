@@ -7,6 +7,7 @@ import LeanNative.Transform.EqSat
 import LeanNative.Semantics.Eval
 import LeanNative.Proofs.RealLCNFBridgeProofs
 import LeanNative.Proofs.SymbolicTV
+import LeanNative.Proofs.CertChecker
 import LeanNative.Backend.LLVM
 import LeanNative.Runtime.String
 
@@ -379,5 +380,12 @@ private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impur
   | .ok d => LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d == some "rc_adt" &&
              LeanNative.Backend.LLVM.findUnsupportedRcAdtLLVMInDecl [] d == some "allocCtor"
   | .error _ => false
+
+-- H3.2-S1 CertChecker registry guards: StrLit theorems are registered under `LeanNative.Proofs.H3.StrLit.`,
+-- not `LeanNative.Proofs.`.
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_oracle"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_empty"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerRealLCNFDecl_sound_str"
 
 end LeanNative.Tests.RealLCNFBridgeTests

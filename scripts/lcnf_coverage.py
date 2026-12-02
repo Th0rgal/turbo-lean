@@ -70,14 +70,14 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `lowerPureCode`. `batteries` is the in-toolchain `Init.Data` / `Std.Data` subcorpus;
 # `external_batteries` is the pinned external Batteries library (H1.0b).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
-    "matrix": {"min_proved": 33, "max_lowered_unproved": 1},
+    "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (16, 1773),
+            "proved_share_floor": (112, 1773),
             "max_lowered_unproved": 65,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1093, 3696), "max_lowered_unproved": 2582},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1095, 3696), "max_lowered_unproved": 2582},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),

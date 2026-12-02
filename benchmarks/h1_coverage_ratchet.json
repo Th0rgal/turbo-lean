@@ -9,7 +9,7 @@
       "ratchet": {
         "max_lowered_unproved": 65,
         "proved_share_floor": {
-          "proved": 16,
+          "proved": 112,
           "total_declarations": 1773
         }
       },
@@ -26,7 +26,7 @@
       "ratchet": {
         "max_lowered_unproved": 2582,
         "proved_share_floor": {
-          "proved": 1093,
+          "proved": 1095,
           "total_declarations": 3696
         }
       },
@@ -135,7 +135,7 @@
     "proved": 34,
     "ratchet": {
       "max_lowered_unproved": 1,
-      "min_proved": 33
+      "min_proved": 34
     },
     "rejected": 11,
     "total": 46
