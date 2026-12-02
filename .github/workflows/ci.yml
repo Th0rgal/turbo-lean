@@ -139,14 +139,16 @@ jobs:
       # `aarch64-linux-gnu-gcc` when cross-targeting, and turbo-lean's own
       # build.rs compiles/archives the C-ABI objects with CC_<target>/AR_<target>
       # (falling back to the `aarch64-linux-gnu-` binutils for ld/strip/nm).
-      # gcc-aarch64-linux-gnu pulls the cross binutils and libc headers.
+      # gcc-aarch64-linux-gnu pulls cross binutils; libc6-dev-arm64-cross is only
+      # Recommended and must be listed explicitly under --no-install-recommends
+      # so cc-rs (ring/libsqlite3-sys/blake3) finds arm64 libc headers.
       - name: Cross-check Rust crate for aarch64-unknown-linux-gnu
         env:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           rustup target add aarch64-unknown-linux-gnu
           cargo check --locked --target aarch64-unknown-linux-gnu
 
