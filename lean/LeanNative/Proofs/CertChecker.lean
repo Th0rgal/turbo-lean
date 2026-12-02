@@ -102,6 +102,7 @@ def verifiedTheoremRegistry : List String :=
     "lowerSliceGet_sound", "lowerSliceRawLoad_sound", "sliceFoldStep_sound",
     "sliceFoldLoop_sound", "lowerSliceFold_sound",
     "lowerRealLCNFCode_sound", "lowerRealLCNFDecl_sound",
+    "lowerLetStrLit_sound", "lowerRealLCNFDecl_sound_str",
     "lowerAsyncPollStep_ready_sound", "lowerAsyncPollStep_sound",
     "lowerAsyncPollStep_arm1_sound", "lowerAsyncPollStep_spec_sound",
     "lowerAsyncEventLoop_sound", "lowerAsyncEventLoop_threeStep_sound",

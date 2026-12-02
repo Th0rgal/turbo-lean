@@ -240,6 +240,16 @@ private theorem u64_and_idem (x m : UInt64) : (x &&& m &&& m) = (x &&& m) := by
   change (x.toBitVec &&& m.toBitVec) &&& m.toBitVec = x.toBitVec &&& m.toBitVec
   rw [BitVec.and_assoc, BitVec.and_self]
 
+/-- The scalar literal lowering rejects every string literal (H3.2-S1 lowers them in the let step). -/
+theorem lowerLitValuePure_str_error (s : String) (retTy : LNIRType) (arch : TargetArch) (allowObj : Bool)
+    (e : LNIRExpr) (h : lowerLitValuePure (.str s) retTy arch allowObj = .ok e) : False := by
+  unfold lowerLitValuePure at h
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw,
+    throwThe] at h
+  split at h
+  · exact nomatch h
+  · exact nomatch h
+
 /-- `lowerLitValuePure` agrees with the independent `evalLit` and emits a constant scalar expression. -/
 theorem lowerLitValuePure_sound (arch : TargetArch) (lit : Lean.Compiler.LCNF.LitValue)
     (retTy : LNIRType) (allowObj : Bool) (expr : LNIRExpr) (v : Val)
