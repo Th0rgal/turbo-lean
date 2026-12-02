@@ -7,11 +7,12 @@ use crate::lake_build::{
     compute_shard_key, compute_shard_key_with_args, resolve_lean_bin, resolve_remote_lean_path,
 };
 use crate::pack;
+use crate::pack::tests::session_fixture_root;
 use std::collections::HashSet;
 
 #[test]
 fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = session_fixture_root().join(format!(
         "turbo_identity_guard_{}",
         crate::pack::next_tmp_id()
     ));
@@ -64,7 +65,7 @@ fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() 
 
 #[test]
 fn identity_probe_scratch_never_reuses_existing_entries() {
-    let base = std::env::temp_dir().join(format!("turbo_scratch_{}", crate::pack::next_tmp_id()));
+    let base = session_fixture_root().join(format!("turbo_scratch_{}", crate::pack::next_tmp_id()));
     fs::create_dir_all(&base).unwrap();
     // A colliding nonce must fail instead of adopting or clearing someone else's dir.
     let taken = base.join("turbo_identity_collide");
@@ -128,7 +129,7 @@ but is expected to have type
 
 #[test]
 fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_ooc_subshards_test_{}",
         crate::pack::next_tmp_id()
     ));
@@ -197,7 +198,7 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
 
 #[test]
 fn test_closed_loop_fission_plan_incremental_edit_skips_unchanged_have_cuts() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_closed_loop_fission_test_{}",
         crate::pack::next_tmp_id()
     ));
@@ -309,7 +310,7 @@ fn test_closed_loop_fission_plan_incremental_edit_skips_unchanged_have_cuts() {
 
 #[test]
 fn test_batch_fission_ipc_verifies_multiple_have_cuts_in_single_roundtrip() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_batch_fission_ipc_test_{}",
         crate::pack::next_tmp_id()
     ));
@@ -368,7 +369,7 @@ fn test_batch_fission_ipc_verifies_multiple_have_cuts_in_single_roundtrip() {
 
 #[test]
 fn test_race_candidates_single_roundtrip_speculative_tactic_replay() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_race_candidates_test_{}",
         crate::pack::next_tmp_id()
     ));
@@ -461,7 +462,7 @@ fn test_stage1_qualified_decl_selection_cli_and_stateful() {
             p.is_file().then_some(p)
         })
         .unwrap();
-    let dir = std::env::temp_dir().join(format!(
+    let dir = session_fixture_root().join(format!(
         "turbo_stage1_selection_{}",
         crate::pack::next_tmp_id()
     ));
@@ -579,7 +580,7 @@ fn test_stage1_qualified_decl_selection_cli_and_stateful() {
 
 #[test]
 fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = session_fixture_root().join(format!(
         "turbo_legacy_qualified_split_{}",
         crate::pack::next_tmp_id()
     ));
@@ -688,7 +689,7 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
 
 #[test]
 fn test_check_decl_stat_cache_reconstructs_signature_and_proof_telemetry() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_stat_cache_telemetry_{}",
         crate::pack::next_tmp_id()
     ));
@@ -763,6 +764,7 @@ fn test_check_decl_stat_cache_reconstructs_signature_and_proof_telemetry() {
 
 #[test]
 fn test_fission_store_key_namespaces_axiom_allowlist_and_mcp_rechecks_dependents() {
+    let fixture_root = session_fixture_root();
     let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -781,7 +783,7 @@ fn test_fission_store_key_namespaces_axiom_allowlist_and_mcp_rechecks_dependents
     assert_ne!(k_default, k_bv);
     assert_ne!(k_wildcard, k_bv);
 
-    let dir = std::env::temp_dir().join(format!(
+    let dir = fixture_root.join(format!(
         "turbo_mcp_nonlocal_recheck_{}_{}",
         std::process::id(),
         crate::pack::next_tmp_id()
@@ -866,7 +868,8 @@ fn test_fission_store_key_namespaces_axiom_allowlist_and_mcp_rechecks_dependents
 
 #[test]
 fn invalid_config_errors_before_empty_option_cache_lookup() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("turbo_check_bad_options_{}", pack::next_tmp_id()));
+    let dir =
+        session_fixture_root().join(format!("turbo_check_bad_options_{}", pack::next_tmp_id()));
     let project = dir.join("project");
     fs::create_dir_all(&project)?;
     let file = project.join("Options.lean");
@@ -1010,7 +1013,8 @@ fn test_shard_key_binds_csimp_allowlist() {
 
 #[test]
 fn literal_and_layout_edits_miss_warm_check_and_agent_step_caches() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("turbo_check_lit_layout_{}", pack::next_tmp_id()));
+    let dir =
+        session_fixture_root().join(format!("turbo_check_lit_layout_{}", pack::next_tmp_id()));
     let project = dir.join("project");
     fs::create_dir_all(&project)?;
     fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
@@ -1082,7 +1086,7 @@ fn literal_and_layout_edits_miss_warm_check_and_agent_step_caches() -> Result<()
 
 #[test]
 fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trace() {
-    let dir = std::env::temp_dir().join(format!(
+    let dir = session_fixture_root().join(format!(
         "turbo_agent_step_warm_trans_{}",
         pack::next_tmp_id()
     ));
@@ -1202,10 +1206,11 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
 #[test]
 fn test_active_check_staging_writer_protected_against_store_local_gc_and_shm_spill() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let fixture_root = session_fixture_root();
     let _env_guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!(
+    let dir = fixture_root.join(format!(
         "turbo_check_staging_gc_race_{}_{}",
         std::process::id(),
         pack::next_tmp_id()
@@ -1559,11 +1564,11 @@ fn test_post_exit_background_child_reaped_and_frozen_dir_blocks_overwrite() -> R
 
 #[test]
 fn test_agent_step_rejects_unattested_or_mislabeled_cached_receipt_and_reattests() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir =
-        std::env::temp_dir().join(format!("turbo_agent_step_reattest_{}", pack::next_tmp_id()));
+    let dir = fixture_root.join(format!("turbo_agent_step_reattest_{}", pack::next_tmp_id()));
     let project = dir.join("project");
     let cache = dir.join("cache");
     fs::create_dir_all(&project)?;
@@ -1667,13 +1672,14 @@ fn test_agent_step_rejects_unattested_or_mislabeled_cached_receipt_and_reattests
 #[test]
 fn test_identity_probe_hardening_escaped_aux_inferred_module_werror_readonly_and_lean_path(
 ) -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("turbo_id_hardening_{}", pack::next_tmp_id()));
+    let dir = fixture_root.join(format!("turbo_id_hardening_{}", pack::next_tmp_id()));
     let ext_pkg = dir.join("ext_pkg");
     let project = dir.join("project");
     fs::create_dir_all(&ext_pkg)?;
@@ -1849,7 +1855,7 @@ theorem after_macro : ext_magic = 7 := rfl
 
 #[test]
 fn test_fission_subshard_rejects_legacy_v2_keys_and_unattested_v3_receipts() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_fission_provenance_test_{}",
         crate::pack::next_tmp_id()
     ));
@@ -2093,10 +2099,11 @@ fn test_fission_subshard_rejects_legacy_v2_keys_and_unattested_v3_receipts() {
 
 #[test]
 fn test_check_deferred_axiom_policy_single_file_cold_and_directory() {
+    let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = fixture_root.join(format!(
         "turbo_check_deferred_policy_{}_{}",
         std::process::id(),
         pack::next_tmp_id()
@@ -2179,10 +2186,11 @@ fn test_check_single_file_remote_http_never_offloads_deferred_hygiene() {
         Arc,
     };
 
+    let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = fixture_root.join(format!(
         "turbo_check_remote_deferred_{}_{}",
         std::process::id(),
         pack::next_tmp_id()
@@ -2339,10 +2347,11 @@ fn test_check_single_file_remote_http_never_offloads_deferred_hygiene() {
 
 #[test]
 fn test_check_directory_allow_sorry_routes_sorry_files_and_rejects_forbidden_hygiene() {
+    let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = fixture_root.join(format!(
         "turbo_check_dir_allow_sorry_{}_{}",
         std::process::id(),
         pack::next_tmp_id()
@@ -2460,7 +2469,7 @@ fn test_check_directory_allow_sorry_routes_sorry_files_and_rejects_forbidden_hyg
 
 #[test]
 fn test_resolve_check_project_and_target_infers_nested_project_root_when_default_cwd() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_resolve_check_proj_{}",
         crate::pack::next_tmp_id()
     ));
@@ -2516,7 +2525,7 @@ fn test_resolve_check_project_and_target_infers_nested_project_root_when_default
 
 #[test]
 fn test_check_single_decl_after_multiline_comment_close_on_same_line() {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_post_comment_decl_check_{}",
         crate::pack::next_tmp_id()
     ));
@@ -2687,7 +2696,7 @@ fn test_check_single_decl_after_multiline_comment_close_on_same_line() {
 
 #[test]
 fn test_cached_directory_check_does_not_require_local_toolchain_compiler() -> Result<()> {
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_cached_dir_no_compiler_{}",
         crate::pack::next_tmp_id()
     ));
@@ -2757,7 +2766,7 @@ fn test_cached_directory_check_does_not_require_local_toolchain_compiler() -> Re
 #[test]
 fn test_deep_decl_auto_prefix_outline_olean_without_prebuilt_module() {
     let toolchain = "leanprover/lean4:v4.35.0";
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = session_fixture_root().join(format!(
         "turbo_check_prefix_outline_{}_{}",
         std::process::id(),
         pack::next_tmp_id()
@@ -2892,11 +2901,12 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
         Arc, Mutex,
     };
 
+    let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = fixture_root.join(format!(
         "turbo_check_post_att_http_{}_{}",
         std::process::id(),
         pack::next_tmp_id()
@@ -3530,11 +3540,12 @@ fn test_remote_http_check_never_stages_cas_blobs_before_attestation_and_reuses_c
 
 #[test]
 fn test_check_phase_timings_cover_at_least_90_percent_of_wall() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _guard = crate::pack::tests::env_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let toolchain = include_str!("../../../../lean/lean-toolchain").trim();
-    let tmp_dir = std::env::temp_dir().join(format!(
+    let tmp_dir = fixture_root.join(format!(
         "turbo_check_phase_timings_{}_{}",
         std::process::id(),
         pack::next_tmp_id()

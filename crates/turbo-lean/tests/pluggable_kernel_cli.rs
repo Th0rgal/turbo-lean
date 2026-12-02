@@ -709,10 +709,33 @@ fn con_leche_exit_code_protocol_and_verified_cli_flags() {
     std::env::remove_var("MOCK_CODE");
 }
 
+/// Unix only. The fixture directory must have no `.git` ancestor: the identity gate refuses a
+/// provisioned binary under one, so the test skips when TMPDIR sits inside a git checkout.
 #[cfg(unix)]
 #[test]
 fn ci_verify_executes_con_leche_on_olean_closure_and_rejects_checkout_binary() {
     let f = KernelTestFixture::new("ci_con_leche");
+    // The mock binary below lives under `f.root`, and the identity gate refuses a provisioned
+    // binary with a `.git` ancestor, so on a TMPDIR inside a git checkout each `con-leche` run
+    // below fails closed. Skip there instead of failing on the host's TMPDIR. The check is the
+    // gate's own: the canonical path, then any ancestor holding a `.git` entry.
+    let git_ancestor = f
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| f.root.clone())
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .map(Path::to_path_buf);
+    if let Some(git_ancestor) = git_ancestor {
+        eprintln!(
+            "skipping ci_verify_executes_con_leche_on_olean_closure_and_rejects_checkout_binary: \
+             the fixture directory {} has a `.git` ancestor at {} (TMPDIR is inside a git \
+             checkout), and the identity gate refuses a provisioned `con-leche` binary under one",
+            f.root.display(),
+            git_ancestor.display()
+        );
+        return;
+    }
     let repo = f.root.join("repo");
     fs::create_dir_all(&repo).unwrap();
     let toolchain = include_str!("../../../lean/lean-toolchain").trim();
@@ -1124,10 +1147,34 @@ fn real_con_leche_binary_verifies_valid_and_rejects_adversarial_olean_if_built()
     );
 }
 
+/// Unix only, like `write_executable_script`. The fixture directory must have no `.git` ancestor:
+/// the identity gate refuses a provisioned binary under one, so the test skips when TMPDIR sits
+/// inside a git checkout.
 #[cfg(unix)]
 #[test]
 fn auto_kernel_routes_to_con_leche_when_pinned_toolchain_binary_is_provisioned() {
     let f = KernelTestFixture::new("auto_kernel_g1c");
+    // The fake binary below lives under `f.root`, and the identity gate refuses a provisioned
+    // binary with a `.git` ancestor, so on a TMPDIR inside a git checkout the pinned-toolchain
+    // case can only resolve to `standard`. Skip there instead of failing on the host's TMPDIR.
+    // The check is the gate's own: the canonical path, then any ancestor holding a `.git` entry.
+    let git_ancestor = f
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| f.root.clone())
+        .ancestors()
+        .find(|p| p.join(".git").exists())
+        .map(Path::to_path_buf);
+    if let Some(git_ancestor) = git_ancestor {
+        eprintln!(
+            "skipping auto_kernel_routes_to_con_leche_when_pinned_toolchain_binary_is_provisioned: \
+             the fixture directory {} has a `.git` ancestor at {} (TMPDIR is inside a git \
+             checkout), and the identity gate refuses a provisioned `con-leche` binary under one",
+            f.root.display(),
+            git_ancestor.display()
+        );
+        return;
+    }
     let proj = f.root.join("proj_v435");
     fs::create_dir_all(&proj).unwrap();
     let fake_bin = f.root.join("external-con-leche.sh");
