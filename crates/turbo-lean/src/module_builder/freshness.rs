@@ -2135,8 +2135,9 @@ pub(super) fn lake_closure_export_info_inner(
             {
                 return None;
             }
-            if spec.native_unsupported.is_some()
-                || spec.link_unsupported.is_some()
+            // Native compiler and linker flags reach only the `.c.o` / shared-lib steps, never the
+            // `.olean` trace checked below: they disqualify a module only when its native code is used.
+            if (needs_c && (spec.native_unsupported.is_some() || spec.link_unsupported.is_some()))
                 || (spec.precompile_modules && !spec.extern_lib_digests.is_empty())
             {
                 return None;
