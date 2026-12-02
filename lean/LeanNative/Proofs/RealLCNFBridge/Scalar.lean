@@ -207,8 +207,12 @@ theorem lookupFVar_cons (fvarMap : List (Lean.FVarId × VarId)) (x y : Lean.FVar
 
 theorem getVarType_setVarType (st : RealBridgeState) (vid w : VarId) (ty : LNIRType) :
     (st.setVarType vid ty).getVarType w = if w == vid then ty else st.getVarType w := by
-  unfold RealBridgeState.setVarType RealBridgeState.getVarType; rw [assoc_find_cons]
-  cases w == vid <;> rfl
+  unfold RealBridgeState.setVarType RealBridgeState.getVarType
+  rw [Std.TreeMap.getD_insert]
+  by_cases h : w = vid
+  · subst h; simp
+  · have h1 : compare vid w ≠ .eq := fun hc => h (Std.LawfulEqCmp.eq_of_compare hc).symm
+    simp [h1, h]
 
 theorem getActiveCtor_setActiveCtor (st : RealBridgeState) (vid w : VarId) (c : Lean.Name) :
     (st.setActiveCtor vid c).getActiveCtor? w = if w == vid then some c else st.getActiveCtor? w := by

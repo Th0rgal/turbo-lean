@@ -18,23 +18,23 @@
   "lcnf": {
     "total_declarations": 41578,
     "counts": {
-      "proved": 106,
+      "proved": 107,
       "lowered_unproved": 27778,
-      "rejected": 13596,
+      "rejected": 13597,
       "mutual_cycle": 96,
-      "timeout": 2
+      "timeout": 0
     },
-    "lowered": 27884,
+    "lowered": 27885,
     "rejected_buckets": {
       "string": 3002,
       "signed_int": 307,
       "big_nat": 977,
       "closure_pap": 934,
       "erased_arg": 501,
-      "non_scalar_object": 7713,
+      "non_scalar_object": 7697,
       "external_call": 31,
-      "reset_reuse": 118,
-      "other": 13
+      "reset_reuse": 117,
+      "other": 31
     },
     "top_reasons": [
       {
@@ -43,7 +43,7 @@
       },
       {
         "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 1645
+        "declarations": 1644
       },
       {
         "reason": "[lean-native] Unsupported payload-carrying constructor `_` in Stage 1B",
@@ -51,7 +51,7 @@
       },
       {
         "reason": "[lean-native] Unsupported cases scrutinee type `_`",
-        "declarations": 1474
+        "declarations": 1459
       },
       {
         "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
@@ -87,7 +87,7 @@
       },
       {
         "reason": "[lean-native] internal bridge error: unintercepted isShared",
-        "declarations": 118
+        "declarations": 117
       },
       {
         "reason": "[lean-native] Unsupported scalar projection on `_` in Stage 1B",
@@ -103,23 +103,23 @@
   "lcnf_excluding_pin_tables": {
     "total_declarations": 14415,
     "counts": {
-      "proved": 106,
+      "proved": 107,
       "lowered_unproved": 1175,
-      "rejected": 13036,
+      "rejected": 13037,
       "mutual_cycle": 96,
-      "timeout": 2
+      "timeout": 0
     },
-    "lowered": 1281,
+    "lowered": 1282,
     "rejected_buckets": {
       "string": 2830,
       "signed_int": 307,
       "big_nat": 977,
       "closure_pap": 934,
       "erased_arg": 501,
-      "non_scalar_object": 7325,
+      "non_scalar_object": 7309,
       "external_call": 31,
-      "reset_reuse": 118,
-      "other": 13
+      "reset_reuse": 117,
+      "other": 31
     },
     "top_reasons": [
       {
@@ -128,11 +128,11 @@
       },
       {
         "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 1645
+        "declarations": 1644
       },
       {
         "reason": "[lean-native] Unsupported cases scrutinee type `_`",
-        "declarations": 1474
+        "declarations": 1459
       },
       {
         "reason": "[lean-native] Unsupported payload-carrying constructor `_` in Stage 1B",
@@ -172,7 +172,7 @@
       },
       {
         "reason": "[lean-native] internal bridge error: unintercepted isShared",
-        "declarations": 118
+        "declarations": 117
       },
       {
         "reason": "[lean-native] Unsupported scalar projection on `_` in Stage 1B",
@@ -189,8 +189,8 @@
     "census_computational": 1875,
     "named_computational": 1845,
     "attributed": 1826,
-    "fully_lowered": 42,
-    "fully_proved": 39,
+    "fully_lowered": 43,
+    "fully_proved": 40,
     "partly_lowered": 362,
     "unattributed_lcnf_declarations": 31517
   },
@@ -518,11 +518,11 @@
       "timeout": 0
     },
     "ConLeche.Frontend.Scan.Fast": {
-      "proved": 22,
+      "proved": 23,
       "lowered_unproved": 3,
-      "rejected": 171,
+      "rejected": 172,
       "mutual_cycle": 0,
-      "timeout": 2
+      "timeout": 0
     },
     "ConLeche.Frontend.Scan.Naive": {
       "proved": 9,
@@ -2697,6 +2697,11 @@
     },
     {
       "name": "ConLeche.Frontend.lit1",
+      "module": "ConLeche.Frontend.Scan.Fast",
+      "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.lit10",
       "module": "ConLeche.Frontend.Scan.Fast",
       "status": "proved"
     },
@@ -140616,16 +140621,6 @@
       "name": "ConLeche.Frontend.Olean.sGo",
       "module": "ConLeche.Frontend.Olean.Sparse",
       "status": "mutual_cycle"
-    },
-    {
-      "name": "ConLeche.Frontend.keyAt",
-      "module": "ConLeche.Frontend.Scan.Fast",
-      "status": "timeout"
-    },
-    {
-      "name": "ConLeche.Frontend.lit10",
-      "module": "ConLeche.Frontend.Scan.Fast",
-      "status": "timeout"
     },
     {
       "name": "ConLeche.Level.byCases",

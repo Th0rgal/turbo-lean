@@ -2,6 +2,7 @@ import Lean.Compiler.LCNF.Basic
 import Lean.Compiler.LCNF.ToImpureType
 import LeanNative.IR.Types
 import LeanNative.IR.AST
+import Std.Data.TreeMap
 
 namespace LeanNative.IR.RealLCNFBridge
 
@@ -550,7 +551,7 @@ def RealBridgeCtx.lowerParamType (ctx : RealBridgeCtx) (p : Lean.Compiler.LCNF.P
     Uses association lists so proofs over variable interning and fresh SSA allocation are elementary. -/
 structure RealBridgeState where
   fvarMap    : List (Lean.FVarId × VarId) := []
-  varTypes   : List (VarId × LNIRType) := []
+  varTypes   : Std.TreeMap VarId LNIRType := {}
   activeCtor : List (VarId × Lean.Name) := []
   jpDecls    : List (Lean.FVarId × List (Lean.Compiler.LCNF.Param .impure) × Lean.Compiler.LCNF.Code .impure) := []
   nextVarId  : VarId := 0
@@ -566,15 +567,13 @@ def lookupJp? (st : RealBridgeState) (fvarId : Lean.FVarId) :
   (st.jpDecls.find? (fun (f, _, _) => f == fvarId)).map Prod.snd
 
 def getVarType (st : RealBridgeState) (vid : VarId) : LNIRType :=
-  match st.varTypes.find? (fun (v, _) => v == vid) with
-  | some (_, ty) => ty
-  | none => .objPtr
+  st.varTypes.getD vid .objPtr
 
 def getActiveCtor? (st : RealBridgeState) (vid : VarId) : Option Lean.Name :=
   (st.activeCtor.find? (fun (v, _) => v == vid)).map Prod.snd
 
 def setVarType (st : RealBridgeState) (vid : VarId) (ty : LNIRType) : RealBridgeState :=
-  { st with varTypes := (vid, ty) :: st.varTypes.filter (fun (v, _) => v != vid) }
+  { st with varTypes := st.varTypes.insert vid ty }
 
 def setActiveCtor (st : RealBridgeState) (vid : VarId) (ctorName : Lean.Name) : RealBridgeState :=
   { st with activeCtor := (vid, ctorName) :: st.activeCtor.filter (fun (v, _) => v != vid) }
@@ -1222,6 +1221,41 @@ def lowerRealLCNFDecl (fuel : Nat) (ctx : RealBridgeCtx) (decl : Lean.Compiler.L
       assurance := .tested
       isGpuCand := lnirParams.all (fun p => p.ty.isGpuCompatible) && effRetTy.isGpuCompatible
     }
+
+/-- `lowerRealLCNFDecl` together with the final `RealBridgeState` of its body lowering, so the
+    driver lowers a body once (`lowerRealLCNFDeclWithState_fst` relates the two). -/
+def lowerRealLCNFDeclWithState (fuel : Nat) (ctx : RealBridgeCtx) (decl : Lean.Compiler.LCNF.Decl .impure)
+    (mangledName : String := decl.name.toString) : Except String (LNIRDecl × RealBridgeState) := do
+  match decl.value with
+  | .extern _ =>
+    throw s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
+  | .code c =>
+    let (lnirParams, stParams) := internRealParams ctx {} decl.params.toList
+    let retTy := lowerGroundImpureTypeWith ctx decl.type
+    let (body, stEnd) ← lowerRealLCNFCode fuel ctx stParams c
+    let effRetTy := match inferReturnedTypePure (fuel + 16) body with
+      | some (.tuple fs) => .tuple fs
+      | _ => retTy
+    return ({
+      name := mangledName
+      params := lnirParams
+      retTy := effRetTy
+      body := body
+      assurance := .tested
+      isGpuCand := lnirParams.all (fun p => p.ty.isGpuCompatible) && effRetTy.isGpuCompatible
+    }, stEnd)
+
+/-- The declaration half of `lowerRealLCNFDeclWithState` is exactly `lowerRealLCNFDecl`. -/
+theorem lowerRealLCNFDeclWithState_fst (fuel : Nat) (ctx : RealBridgeCtx)
+    (decl : Lean.Compiler.LCNF.Decl .impure) (mangledName : String) :
+    (lowerRealLCNFDeclWithState fuel ctx decl mangledName).map Prod.fst =
+      lowerRealLCNFDecl fuel ctx decl mangledName := by
+  unfold lowerRealLCNFDeclWithState lowerRealLCNFDecl
+  cases decl.value with
+  | extern _ => rfl
+  | code c =>
+    dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
+    cases lowerRealLCNFCode fuel ctx (internRealParams ctx {} decl.params.toList).2 c <;> rfl
 
 /-- Lower a module of first-order declarations, each under its mangled symbol (W2-L2). A `.fap` to a
     `ctx.localCallees` entry lowers to an `LNIR` `.call` of that entry's symbol. -/

@@ -674,18 +674,24 @@ non-auxiliary impure LCNF declaration of the 124 `exe_closure` modules to `inges
 
 | view | LCNF decls | proved | lowered_unproved | rejected | mutual_cycle | timeout |
 |---|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 106 | 27,778 | 13,596 | 96 | 2 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 106 | 1,175 | 13,036 | 96 | 2 |
+| all 124 modules | 41,578 | 107 | 27,778 | 13,597 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 107 | 1,175 | 13,037 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 7,325, string 2,830, big `Nat` 977, closure/pap 934,
-erased argument 501, signed integer 307, reset/reuse (`isShared`) 118, external call 31, other 13.
-The two timeouts are `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`): large scalar byte-dispatch
-trees whose lowering does not return (open bug, not a soundness issue: nothing is emitted).
+bucket (without pin tables): non-scalar object 7,309, string 2,830, big `Nat` 977, closure/pap 934,
+erased argument 501, signed integer 307, reset/reuse (`isShared`) 117, external call 31, other 31.
+There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
+scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
+doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
+now lowers once (`lowerRealLCNFDeclWithState`, `_fst` theorem) over a `Std.TreeMap`, so `lit10` lowers
+and is proved in about 1 s. A linear pre-check (`jpExpandedSize`) rejects any declaration whose
+jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. That rejects `keyAt`
+(about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
+`other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 42 are fully lowered
-(every LCNF declaration they generate lowered), 39 of them fully proved, and 362 partly lowered.
+Attributed to the 1,875 source-level computational declarations of the census: 43 are fully lowered
+(every LCNF declaration they generate lowered), 40 of them fully proved, and 362 partly lowered.
 The H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are not yet
 reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
