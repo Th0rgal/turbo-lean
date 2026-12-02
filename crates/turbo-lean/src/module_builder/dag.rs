@@ -10075,14 +10075,27 @@ pub(super) fn build_module_dag_inner(
                                 || lib.default_facets.iter().any(|f| {
                                     matches!(f.as_str(), "c" | "static" | "LeanLib.staticFacet")
                                 });
+                            let pkg_src_base = pkg.pkg_root.join(&pkg.src_dir);
+                            let lib_src = match &lib.src_dir {
+                                Some(sd) => pkg_src_base.join(sd),
+                                None => pkg_src_base,
+                            };
+                            let cand = lib_src.join(format!(
+                                "{}.lean",
+                                module_name_to_rel_slash(&spec.module_name)
+                            ));
+                            if cand.is_file() {
+                                spec.src_root = lib_src;
+                                spec.src_path = cand;
+                            }
                             spec.target_name = lib.name.clone();
                             spec.platform_independent =
                                 lib.platform_independent.or(pkg.platform_independent);
                             spec.lean_options = lean_options;
                             spec.strong_args = strong_args;
                             spec.weak_args = weak_args;
-                            spec.precompile_modules = spec.precompile_modules || precompile;
-                            spec.emit_c_default = spec.emit_c_default || emit_c_default;
+                            spec.precompile_modules = precompile;
+                            spec.emit_c_default = emit_c_default;
                             spec.custom_target_needs = lib.custom_target_needs.clone();
                             spec.unsupported =
                                 pkg.unsupported.clone().or_else(|| lib.unsupported.clone());
