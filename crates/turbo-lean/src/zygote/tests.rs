@@ -25,6 +25,26 @@ use super::*;
                 prev: std::env::var_os(key),
             }
         }
+
+        fn set(key: &str, value: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self {
+                key: key.to_string(),
+                prev,
+            }
+        }
+
+        /// Remove the variable for the guard's lifetime, restoring any prior value on
+        /// drop (panic-safe like `set`).
+        fn unset(key: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self {
+                key: key.to_string(),
+                prev,
+            }
+        }
     }
     impl Drop for EnvVarGuard {
         fn drop(&mut self) {
@@ -186,6 +206,10 @@ use super::*;
         let _guard = crate::pack::tests::env_test_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // Review r2 F6: the fan-out width falls back to the CPU count with no jobs
+        // variable set, so the pooled == 2 assertion below needs the pin on a 1-CPU
+        // host.
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
         let (dir, store, mut env, lean_bin) = open_test_zygote_env("parallel_cross_file").unwrap();
         let policy_tag = format!("R7Parallel{}", next_tmp_id());
         env.insert(
@@ -235,6 +259,435 @@ use super::*;
             .flat_map(|(_, workers)| workers)
             .all(|worker| !stale_pids.contains(&worker.pid())));
         drop(pool);
+        drop(held_pipes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3: a cross-file coalesced replay wider than the old 4-block cap fans out over
+    /// the pool under the `--jobs` budget: every block is replayed and lands in the
+    /// combined reply (deterministic combine), and the pool never holds more workers for
+    /// this request's key than the budget's effective parallelism.
+    #[test]
+    #[cfg(unix)]
+    fn wide_cross_file_replay_fans_out_under_the_jobs_budget() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // Review F8: pin the governor budget so the fan-out plan never depends on live
+        // host memory (16384 over a 4096 MiB estimate keeps two 8192 MiB shares, no
+        // single-block batch cap, and a width of two).
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "16384");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("wide_cross_budget").unwrap();
+        let policy_tag = format!("H23Wide{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let names = ["w6_a", "w6_b", "w6_c", "w6_d", "w6_e", "w6_f"];
+        let mut source = String::from("import Init\n");
+        for (i, n) in names.iter().enumerate() {
+            source.push_str(&format!(
+                "-- namespace _TurboCrossFileShard_{}\ntheorem {} : True := True.intro\n",
+                i, n
+            ));
+        }
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            &source,
+            false,
+        )
+        .unwrap();
+        let pooled = ZYGOTE_POOL
+            .get()
+            .map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|(key, _)| key.0.contains(&policy_tag))
+                    .map(|(_, workers)| workers.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        for n in names {
+            assert!(
+                rep.decl_types.contains_key(n),
+                "block decl {n} missing from the combined reply: {rep:?}"
+            );
+        }
+        assert_eq!(
+            pooled, 2,
+            "a --jobs 2 budget must fan a 6-block replay out over exactly 2 pool workers \
+             (the pre-H2.3 path ran one serial whole-body worker past 4 blocks)"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review F2): a RAM plan that cannot fit one worker no longer fails a
+    /// multi-block body closed — the arm falls through to the serial path, which runs
+    /// the whole body on one worker and succeeds.
+    #[test]
+    #[cfg(unix)]
+    fn exhausted_plan_falls_through_to_the_serial_arm() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 256 MiB total against 1024 MiB estimated workers: the plan fits zero workers.
+        let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "256");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("plan_fallthrough").unwrap();
+        let policy_tag = format!("H23Serial{}", next_tmp_id());
+        env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
+        let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem pf_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem pf_b : True := True.intro\n";
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        assert!(
+            rep.decl_types.contains_key("pf_a") && rep.decl_types.contains_key("pf_b"),
+            "{rep:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review F3): width and per-worker share come from ONE budget — with only a
+    /// memory budget set, a 6-block body fans out at the budget's parallelism (two
+    /// workers on a 4096 MiB share under 8192 MiB), never at block count.
+    #[test]
+    #[cfg(unix)]
+    fn fan_out_width_is_clamped_by_the_memory_budgets_parallelism() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Review r2 F6: pin the job request ABOVE the memory clamp, so the clamp is the
+        // deciding limit on any host (with jobs unset the request falls back to the CPU
+        // count, and a 1-CPU container would decide the width instead of the budget).
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "6");
+        let _rjobs_guard = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "8192");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("mem_width_clamp").unwrap();
+        let policy_tag = format!("H23Clamp{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let mut source = String::from("import Init\n");
+        for i in 0..6 {
+            source.push_str(&format!(
+                "-- namespace _TurboCrossFileShard_{i}\ntheorem mw6_{i} : True := True.intro\n"
+            ));
+        }
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            &source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        for i in 0..6 {
+            assert!(rep.decl_types.contains_key(&format!("mw6_{i}")), "{rep:?}");
+        }
+        let pooled = ZYGOTE_POOL
+            .get()
+            .map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|(key, _)| key.0.contains(&policy_tag))
+                    .map(|(_, workers)| workers.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            pooled, 2,
+            "an 8192 MiB budget resolves two 4096 MiB workers; the fan-out must not \
+             size its crew from the block count"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review r2 F2): slice rounding can leave fewer slices than the width (5
+    /// blocks at width 4 = 3 two-block slices); the crew and the permits shrink to the
+    /// slice count, so no idle worker is spawned only to hold a permit and pad the pool.
+    #[test]
+    #[cfg(unix)]
+    fn fan_out_spawns_no_worker_beyond_the_slice_count() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "4");
+        let _rjobs_guard = EnvVarGuard::unset("TURBO_LEAN_REPLAY_JOBS");
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "32768");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("slice_count_crew").unwrap();
+        let policy_tag = format!("H23Crew{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let mut source = String::from("import Init\n");
+        for i in 0..5 {
+            source.push_str(&format!(
+                "-- namespace _TurboCrossFileShard_{i}\ntheorem crew5_{i} : True := True.intro\n"
+            ));
+        }
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            &source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        for i in 0..5 {
+            assert!(rep.decl_types.contains_key(&format!("crew5_{i}")), "{rep:?}");
+        }
+        let pooled = ZYGOTE_POOL
+            .get()
+            .map(|pool| {
+                pool.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .filter(|(key, _)| key.0.contains(&policy_tag))
+                    .map(|(_, workers)| workers.len())
+                    .sum::<usize>()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            pooled, 3,
+            "three two-block slices need three workers; a fourth would be an idle \
+             permit-holder spawned past the slice count"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3 (review r2 F3): a permit shortage waits only half the remaining request
+    /// time, falls through to the serial arm with the time to actually run the body,
+    /// and the reply names the shortage — never a bare proof timeout.
+    #[test]
+    #[cfg(unix)]
+    fn permit_shortage_falls_back_to_the_serial_arm_with_the_reason() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        let _total_guard = EnvVarGuard::set("TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB", "2048");
+        let _timeout_guard = EnvVarGuard::set("TURBO_LEAN_TIMEOUT_MS", "20000");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("permit_shortage").unwrap();
+        let policy_tag = format!("H23Permit{}", next_tmp_id());
+        env.insert(crate::splitter::ALLOWED_AXIOMS_ENV.into(), policy_tag);
+        // Both of the plan's two slots (2048 MiB total / 1024 MiB workers) are held by
+        // "another fan-out" for the whole eval.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let _held = REPLAY_PERMITS.acquire(2, 2, far).unwrap();
+        let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem ps_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem ps_b : True := True.intro\n";
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            source,
+            false,
+        )
+        .unwrap();
+        assert!(!rep.timed_out, "a permit shortage must not read as the proof's own timeout: {rep:?}");
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        assert!(
+            rep.decl_types.contains_key("ps_a") && rep.decl_types.contains_key("ps_b"),
+            "{rep:?}"
+        );
+        assert!(
+            rep.messages
+                .iter()
+                .any(|m| m.contains("fell back to the serial arm")),
+            "the shortage reason must survive into the reply: {rep:?}"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3: a budgeted fan-out's workers carry a permanent RLIMIT_DATA
+    /// share, so they pool under a cap-suffixed key, invisible to uncapped requests.
+    #[test]
+    #[cfg(unix)]
+    fn budgeted_fan_out_workers_pool_under_a_cap_keyed_entry() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "8192");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("capped_fanout").unwrap();
+        let policy_tag = format!("H23Cap{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let mut source = String::from("import Init\n");
+        for i in 0..6 {
+            source.push_str(&format!(
+                "-- namespace _TurboCrossFileShard_{i}\ntheorem cap6_{i} : True := True.intro\n"
+            ));
+        }
+        let rep = eval_with_zygote_pool(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            "",
+            &env,
+            &lean_bin,
+            &source,
+            false,
+        )
+        .unwrap();
+        assert!(rep.ok && rep.kernel_gate_active, "{rep:?}");
+        let pool = ZYGOTE_POOL
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut capped_checked = 0usize;
+        let mut uncapped_n = 0usize;
+        for (key, workers) in pool.iter().filter(|(key, _)| key.0.contains(&policy_tag)) {
+            // Review F5/F8: the key must describe its contents — every pooled worker of
+            // a budgeted fan-out carries a cap, the key names it, and the worker's real
+            // RLIMIT_DATA (master clones inherit the master's across fork) is exactly
+            // the named cap, read back from the live process, not just the key suffix.
+            match key
+                .2
+                .split("#rlimit_mb=")
+                .nth(1)
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                None => uncapped_n += workers.len(),
+                Some(cap_mb) => {
+                    for w in workers {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let limits =
+                                fs::read_to_string(format!("/proc/{}/limits", w.pid())).unwrap();
+                            let data_line = limits
+                                .lines()
+                                .find(|l| l.starts_with("Max data size"))
+                                .unwrap()
+                                .to_string();
+                            let soft_bytes: u64 = data_line
+                                .split_whitespace()
+                                .nth(3)
+                                .unwrap()
+                                .parse()
+                                .expect("a cap-keyed worker's soft Max data size is finite");
+                            assert_eq!(
+                                soft_bytes,
+                                cap_mb * 1024 * 1024,
+                                "pool key names {cap_mb} MiB but the worker's RLIMIT_DATA differs: {data_line}"
+                            );
+                        }
+                        capped_checked += 1;
+                    }
+                }
+            }
+        }
+        drop(pool);
+        assert_eq!(
+            uncapped_n, 0,
+            "RLIMIT_DATA-capped fan-out workers leaked into an uncapped pool key"
+        );
+        assert!(
+            capped_checked >= 1,
+            "a budgeted fan-out pools its capped workers under the cap-keyed entry"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// H2.3: the fan-out's dispatching-thread crash retry at width > 4.
+    /// Poison the pooled workers a wide replay left warm, then replay a fresh wide body
+    /// through them: the queue records crashes, the retry respawns per slice, and the
+    /// combined reply is complete and ok.
+    #[test]
+    #[cfg(unix)]
+    fn wide_cross_file_replay_crash_retry_recovers() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _jobs_guard = EnvVarGuard::set("TURBO_LEAN_JOBS", "2");
+        // Review F8: pin the governor budget so the plan (and so the warm pool count the
+        // poisoning step asserts) never depends on live host memory.
+        let _mem_guard = EnvVarGuard::set("TURBO_LEAN_MAX_MEMORY_MB", "16384");
+        let (dir, store, mut env, lean_bin) = open_test_zygote_env("wide_crash_retry").unwrap();
+        let policy_tag = format!("H23Crash{}", next_tmp_id());
+        env.insert(
+            crate::splitter::ALLOWED_AXIOMS_ENV.into(),
+            policy_tag.clone(),
+        );
+        let wide_source = |prefix: &str| {
+            let mut s = String::from("import Init\n");
+            for i in 0..6 {
+                s.push_str(&format!(
+                    "-- namespace _TurboCrossFileShard_{i}\ntheorem {prefix}_{i} : True := True.intro\n"
+                ));
+            }
+            s
+        };
+        let eval = |source: &str| {
+            eval_with_zygote_pool(
+                &store,
+                "leanprover/lean4:v4.35.0",
+                "",
+                &env,
+                &lean_bin,
+                source,
+                false,
+            )
+            .unwrap()
+        };
+        let first = eval(&wide_source("cr6_warm"));
+        assert!(first.ok && first.kernel_gate_active, "{first:?}");
+        let mut held_pipes = Vec::new();
+        let mut stale_pids = Vec::new();
+        {
+            let mut pool = ZYGOTE_POOL
+                .get()
+                .unwrap()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for worker in pool
+                .iter_mut()
+                .filter(|(key, _)| key.0.contains(&policy_tag))
+                .flat_map(|(_, workers)| workers)
+            {
+                stale_pids.push(worker.pid());
+                held_pipes.push(std::mem::replace(
+                    &mut worker.stdin,
+                    fs::File::open("/dev/null").unwrap(),
+                ));
+            }
+        }
+        assert_eq!(stale_pids.len(), 2, "warm wide run must pool exactly 2 workers");
+        let retried = eval(&wide_source("cr6_fresh"));
+        assert!(retried.ok && retried.kernel_gate_active, "{retried:?}");
+        for i in 0..6 {
+            let name = format!("cr6_fresh_{i}");
+            assert!(
+                retried.decl_types.contains_key(&name),
+                "crash-retried block decl {name} missing: {retried:?}"
+            );
+        }
         drop(held_pipes);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -586,6 +1039,170 @@ use super::*;
         };
         assert_ne!(new_master_pid, old_master_pid);
         assert!(owned_process_alive(new_master_pid));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn master_with_poisoned_lock_is_retired_and_replaced() {
+        let Some((dir, store, mut env, lean)) = open_test_zygote_env("poisoned_master") else {
+            return;
+        };
+        fs::write(
+            dir.join("PoisonSeed.olean"),
+            compile_test_olean(&lean, &dir, "PoisonSeed", "def pmSeed : Nat := 13\n"),
+        )
+        .unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let first = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonSeed\ntheorem pm_one : pmSeed = 13 := rfl\n",
+            &["pm_one".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(first.ok, "{:?}", first.errors);
+        // Clone the entry's Arc out under a short lock; every fallible step
+        // runs with the map lock released so this test cannot poison the map.
+        let entry = {
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            masters
+                .values()
+                .find(|e| {
+                    e.worker
+                        .lock()
+                        .map(|w| w.warm_imports.contains_key("PoisonSeed"))
+                        .unwrap_or(false)
+                })
+                .cloned()
+        };
+        let entry = entry.expect("first eval caches a master for the seed import");
+        let old_master_pid = entry.pid;
+        // A thread that panics while holding the master's lock poisons it: the
+        // evidence shape of a master gone bad mid-request.
+        let poisoner = entry.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.worker.lock().unwrap();
+            panic!("intentional test panic while holding the master lock");
+        })
+        .join();
+        assert!(entry.worker.lock().is_err(), "precondition: lock poisoned");
+        if let Some(pool) = ZYGOTE_POOL.get() {
+            pool.lock().unwrap().clear();
+        }
+        // The next request must retire the poisoned master and be served by a
+        // fresh one, not fail with "Zygote master poisoned".
+        let second = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonSeed\ntheorem pm_two : pmSeed = 13 := rfl\n",
+            &["pm_two".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(second.ok, "{:?}", second.errors);
+        {
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            assert!(
+                masters.values().all(|e| !std::sync::Arc::ptr_eq(e, &entry)),
+                "poisoned master entry must be retired from the map"
+            );
+        }
+        let new_master_pid = {
+            let masters = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            masters
+                .values()
+                .find(|e| {
+                    e.worker
+                        .lock()
+                        .map(|w| w.warm_imports.contains_key("PoisonSeed"))
+                        .unwrap_or(false)
+                })
+                .map(|e| e.pid)
+        };
+        let new_master_pid = new_master_pid.expect("a fresh master replaces the retired one");
+        assert_ne!(new_master_pid, old_master_pid);
+        assert!(owned_process_alive(new_master_pid));
+        // Dropping the last reference to the retired entry reaps its process.
+        drop(entry);
+        for _ in 0..100 {
+            if !owned_process_alive(old_master_pid) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!owned_process_alive(old_master_pid));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn poisoned_masters_map_lock_recovers() {
+        let Some((dir, store, mut env, lean)) = open_test_zygote_env("poisoned_map") else {
+            return;
+        };
+        // Whatever this test's outcome, neighbors must not inherit the poison.
+        struct UnpoisonOnDrop;
+        impl Drop for UnpoisonOnDrop {
+            fn drop(&mut self) {
+                if let Some(m) = ZYGOTE_MASTERS.get() {
+                    m.clear_poison();
+                }
+            }
+        }
+        let _unpoison = UnpoisonOnDrop;
+        fs::write(
+            dir.join("PoisonMapSeed.olean"),
+            compile_test_olean(&lean, &dir, "PoisonMapSeed", "def pmapSeed : Nat := 17\n"),
+        )
+        .unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let first = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonMapSeed\ntheorem pmap_one : pmapSeed = 17 := rfl\n",
+            &["pmap_one".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(first.ok, "{:?}", first.errors);
+        let _ = std::thread::spawn(|| {
+            let _guard = ZYGOTE_MASTERS.get().unwrap().lock().unwrap();
+            panic!("intentional test panic while holding the masters map lock");
+        })
+        .join();
+        assert!(ZYGOTE_MASTERS.get().unwrap().lock().is_err());
+        if let Some(pool) = ZYGOTE_POOL.get() {
+            pool.lock().unwrap().clear();
+        }
+        // Requests after the panic must recover (the map's own write sites
+        // already do), not fail forever with "Zygote masters poisoned".
+        let second = eval_with_zygote_pool_for_targets(
+            &store,
+            "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"],
+            &env,
+            &lean,
+            "import PoisonMapSeed\ntheorem pmap_two : pmapSeed = 17 := rfl\n",
+            &["pmap_two".into()],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(second.ok, "{:?}", second.errors);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -4379,6 +4996,7 @@ use super::*;
                 cold_import_us: None,
                 is_master: false,
                 _master: None,
+                rlimit_mb: None,
             }
         };
 
@@ -4416,6 +5034,119 @@ use super::*;
             assert_eq!(sig_rep.exit_signal, Some(9));
             assert!(sig_rep.errors[0].contains("signal=9"));
         }
+    }
+
+    #[test]
+    fn test_memory_cap_error_classification_distinguishes_definite_from_signal() {
+        // The broad predicate matches BOTH kill-note texts (the
+        // union-replay early return wants either attribution surfaced); the definite
+        // predicate matches only the allocation-failure note, so a SIGSEGV/SIGABRT
+        // ("may have been" out of memory) keeps the bisection that isolates the
+        // failing module while a proven cap hit skips it. The notes are built through
+        // `memory_kill_note` itself, so the test pins the real texts the predicates
+        // classify, never a copy that could drift.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            // A raw wait status of 11 is "killed by SIGSEGV".
+            let sig_status = std::process::ExitStatus::from_raw(11);
+            let note = ReplayWorkerBudget::memory_kill_note(&sig_status, "", Some(4096));
+            assert!(note.contains("per-worker cap of"), "signal note text: {note}");
+            let err = anyhow::anyhow!("{}", note.trim_start());
+            assert!(ReplayWorkerBudget::error_names_memory_cap(&err));
+            assert!(
+                !ReplayWorkerBudget::error_names_definite_memory_cap(&err),
+                "a signal death with no allocation signature is never a DEFINITE cap \
+                 hit: {note}"
+            );
+            // An ABORT that delivers an allocation failure (an
+            // uncaught `std::bad_alloc` reaches `std::terminate` and dies SIGABRT with
+            // the signature on stderr) is a DEFINITE cap hit — the stderr check runs
+            // before the signal check, so the abort does not mask it.
+            let abort_status = std::process::ExitStatus::from_raw(6);
+            let abort_note =
+                ReplayWorkerBudget::memory_kill_note(&abort_status, "std::bad_alloc", Some(4096));
+            assert!(
+                abort_note.contains("per-worker memory cap of")
+                    && abort_note.contains("signal 6"),
+                "abort-with-signature note text: {abort_note}"
+            );
+            let abort_err = anyhow::anyhow!("{}", abort_note.trim_start());
+            assert!(ReplayWorkerBudget::error_names_memory_cap(&abort_err));
+            assert!(
+                ReplayWorkerBudget::error_names_definite_memory_cap(&abort_err),
+                "SIGABRT delivering bad_alloc is definite: {abort_note}"
+            );
+            // A raw wait status of 1 << 8 is "exited with code 1".
+            let fail_status = std::process::ExitStatus::from_raw(1 << 8);
+            let alloc_note =
+                ReplayWorkerBudget::memory_kill_note(&fail_status, "std::bad_alloc", Some(4096));
+            assert!(
+                alloc_note.contains("per-worker memory cap of"),
+                "alloc note text: {alloc_note}"
+            );
+            let alloc_err = anyhow::anyhow!("{}", alloc_note.trim_start());
+            assert!(ReplayWorkerBudget::error_names_memory_cap(&alloc_err));
+            assert!(ReplayWorkerBudget::error_names_definite_memory_cap(&alloc_err));
+        }
+        let unrelated = anyhow::anyhow!("lean worker exited with status 1");
+        assert!(!ReplayWorkerBudget::error_names_memory_cap(&unrelated));
+        assert!(!ReplayWorkerBudget::error_names_definite_memory_cap(&unrelated));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_command_timeout_error_is_typed_for_budget_attribution() {
+        // Timeout attribution is a downcast on `CommandTimedOut`, never string
+        // matching, so the replay/audit/compile sites can name their own knob.
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        let err = crate::module_builder::run_command_with_timeout(
+            &mut cmd,
+            std::time::Duration::from_millis(50),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::module_builder::CommandTimedOut>()
+                .is_some(),
+            "{err:#}"
+        );
+        assert!(err.to_string().contains("timed out after"), "{err}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_memory_cap_error_classification_for_scheduler_fallback() {
+        // The scheduler returns a capped replay's failure to its
+        // caller (instead of silently redoing the work through the audit fallback) when
+        // the error is a typed timeout or carries the memory-cap attribution; this pins
+        // the classification helper against the exact phrases `memory_kill_note` writes.
+        use std::os::unix::process::ExitStatusExt;
+        let unrelated = anyhow::anyhow!("plain replay failure, no cap context");
+        assert!(!ReplayWorkerBudget::error_names_memory_cap(&unrelated));
+        let definite = anyhow::anyhow!(
+            "replay failed:{}",
+            ReplayWorkerBudget::memory_kill_note(
+                &std::process::ExitStatus::from_raw(1 << 8),
+                "terminate called after throwing an instance of 'std::bad_alloc'",
+                Some(512),
+            )
+        );
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&definite));
+        let maybe = anyhow::anyhow!(
+            "replay failed:{}",
+            ReplayWorkerBudget::memory_kill_note(
+                &std::process::ExitStatus::from_raw(libc::SIGKILL),
+                "",
+                Some(512),
+            )
+        );
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&maybe));
+        // The scheduler sees contexts stacked on the root error; the attribution stays
+        // visible through the chain format.
+        let wrapped = definite.context("scheduler pre-replay");
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&wrapped));
     }
 
     #[test]

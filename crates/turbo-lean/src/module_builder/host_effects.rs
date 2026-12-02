@@ -377,6 +377,25 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Typed timeout marker for `run_command_with_timeout*` so call sites can attribute a
+/// timeout to the right knob by downcast instead of string matching.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CommandTimedOut {
+    pub(crate) timeout: std::time::Duration,
+}
+
+impl std::fmt::Display for CommandTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`lean` command timed out after {}ms",
+            self.timeout.as_millis()
+        )
+    }
+}
+
+impl std::error::Error for CommandTimedOut {}
+
 pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
@@ -532,7 +551,7 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
             let _ = child.wait();
             let _ = out_handle.join();
             let _ = err_handle.join();
-            anyhow::bail!("`lean` command timed out after {}ms", timeout.as_millis());
+            return Err(anyhow::Error::new(CommandTimedOut { timeout }));
         }
         let sleep_dur = if poll_iter < 25 {
             std::time::Duration::from_micros(200)

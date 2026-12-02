@@ -592,6 +592,13 @@ pub struct ZygoteWorkerProcess {
     pub(super) cold_import_us: Option<u64>,
     pub(super) is_master: bool,
     pub(super) _master: Option<std::sync::Arc<ZygoteMasterEntry>>,
+    /// H2.3: the effective RLIMIT_DATA cap this worker runs under, if any — the smaller
+    /// of the process-uniform budgeted cap and a replay fan-out's width-derived share.
+    /// `apply_worker_rlimit` lowers `rlim_max` too, so the cap is permanent; every pool
+    /// entry is keyed by this value, so the key describes its contents and a request
+    /// never reuses a worker whose cap it does not expect (an unexpected tighter cap
+    /// fails allocations with no `memory_kill_note`).
+    pub(super) rlimit_mb: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -701,6 +708,9 @@ impl ZygoteWorkerProcess {
             stderr_tail, stderr_scan, pinned_snapshot_dir: self.pinned_snapshot_dir,
             spawn_lean_path: self.spawn_lean_path.clone(), warm_prefixes: self.warm_prefixes.clone(),
             warm_prefix_tree: self.warm_prefix_tree.clone(), warm_imports: self.warm_imports.clone(), request_count: 0, cold_import_us: None, is_master: false, _master: None,
+            // A clone inherits the master's process limits across fork, so it carries
+            // the master's recorded cap.
+            rlimit_mb: self.rlimit_mb,
         })
     }
 }
@@ -796,6 +806,86 @@ pub(super) fn rss_watchdog(pid: u32, ceiling_mb: u64, stop: &std::sync::mpsc::Re
 pub(super) static ZYGOTE_MASTERS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String, String), std::sync::Arc<ZygoteMasterEntry>>>,
 > = std::sync::OnceLock::new();
+
+/// H2.3: what a bounded queue run left one pooled worker as, deciding whether it may go
+/// back to `ZYGOTE_POOL`: `Unused` = never ran a request (exactly as acquired); `Healthy`
+/// = its last request replied and the reply qualifies for pooling; `Dead` = its last
+/// request crashed, timed out, or disqualified the worker (runtime panic, failed import).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueWorkerFate {
+    Unused,
+    Healthy,
+    Dead,
+}
+
+/// H2.3 (parallel replay under the RAM budget): run `jobs` indexed requests over the given
+/// workers, at most `workers.len()` concurrently, each worker pulling the next request
+/// index from a shared queue so a slow request never idles the other workers. Results come
+/// back indexed by request — deterministic order whatever the completion order. A result
+/// `is_fatal` stops the queue (requests already running finish; never-started slots stay
+/// `None`), so the caller fails closed exactly as a serial loop would at its first fatal
+/// request; a `Dead` fate retires only that worker, and the rest keep draining the queue.
+/// Workers come back with the fate their last request left them.
+pub(super) fn run_request_queue_over_workers<W, T>(
+    workers: Vec<W>,
+    jobs: usize,
+    is_fatal: impl Fn(&T) -> bool + Sync,
+    run: impl Fn(&mut W, usize) -> (T, QueueWorkerFate) + Sync,
+) -> (Vec<(W, QueueWorkerFate)>, Vec<Option<T>>)
+where
+    W: Send,
+    T: Send,
+{
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let results: Vec<std::sync::Mutex<Option<T>>> =
+        (0..jobs).map(|_| std::sync::Mutex::new(None)).collect();
+    let finished_workers = std::thread::scope(|s| {
+        let (next_idx, stop, results, is_fatal, run) = (&next_idx, &stop, &results, &is_fatal, &run);
+        let handles: Vec<_> = workers
+            .into_iter()
+            .map(|mut w| {
+                s.spawn(move || {
+                    let mut fate = QueueWorkerFate::Unused;
+                    loop {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if idx >= jobs {
+                            break;
+                        }
+                        let (res, new_fate) = run(&mut w, idx);
+                        fate = new_fate;
+                        let fatal = is_fatal(&res);
+                        if let Ok(mut slot) = results[idx].lock() {
+                            *slot = Some(res);
+                        }
+                        if fatal {
+                            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        if fate == QueueWorkerFate::Dead {
+                            // This worker is unusable (panic / failed import); the other
+                            // workers keep draining the queue.
+                            break;
+                        }
+                    }
+                    (w, fate)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("Zygote request-queue worker thread panicked"))
+            .collect::<Vec<_>>()
+    });
+    let outcomes = results
+        .into_iter()
+        .map(|m| m.into_inner().ok().flatten())
+        .collect();
+    (finished_workers, outcomes)
+}
 
 /// Split a shard body (without imports) into `(prefix_code, decl_code, prefix_key)` if it contains
 /// a non-empty command prefix before the final top-level `theorem` or `lemma` declaration.
@@ -983,6 +1073,25 @@ pub(super) const RUNTIME_PANIC_SIGNATURES: [&str; 3] = [
     "INTERNAL PANIC",
     "invalid environment extension",
 ];
+
+/// H2.3: the one pool-eligibility predicate for every arm — a reply that fails this
+/// retires its worker: a failed import, an `importsCsv changed` renegotiation, or a Lean
+/// runtime panic that poisoned the worker environment.
+pub(super) fn reply_disqualifies_worker(rep: &ZygoteEvalReply) -> bool {
+    !rep.import_ok
+        || rep
+            .errors
+            .iter()
+            .any(|e| e == RUNTIME_PANIC_ERR || e.contains("importsCsv changed"))
+}
+
+/// H2.3: the subset of disqualifying replies that stop a whole fan-out: a failed import
+/// or an `importsCsv changed` renegotiation poisons every slice against this closure. A
+/// runtime panic is specific to the slice that tripped it — the worker retires, and the
+/// other slices still need checking.
+pub(super) fn reply_stops_the_fanout(rep: &ZygoteEvalReply) -> bool {
+    !rep.import_ok || rep.errors.iter().any(|e| e.contains("importsCsv changed"))
+}
 
 /// Fails a reply whose worker hit a runtime panic (reported, in its messages, or seen on the
 /// worker's stderr during the request); returns whether the worker must be discarded.
@@ -2194,5 +2303,99 @@ mod worker_embed_tests {
         assert!(idle.try_wait().unwrap().is_none(), "an in-budget worker is left alive");
         let _ = idle.kill();
         let _ = idle.wait();
+    }
+}
+
+/// H2.3: the bounded request queue the cross-file replay fan-out runs on. These tests use
+/// stub workers (no Lean): the scheduling properties (width bound, deterministic result
+/// order, fail-closed stop) are the queue's own, whatever the requests do.
+#[cfg(test)]
+mod pool_queue_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn queue_runs_workers_concurrently_and_preserves_result_order() {
+        let live = AtomicUsize::new(0);
+        let max_live = AtomicUsize::new(0);
+        let (finished, outcomes) = run_request_queue_over_workers(
+            vec![0usize, 1, 2],
+            9,
+            |_: &usize| false,
+            |_w, idx| {
+                let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+                max_live.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                live.fetch_sub(1, Ordering::SeqCst);
+                (idx * 10, QueueWorkerFate::Healthy)
+            },
+        );
+        assert_eq!(finished.len(), 3);
+        assert!(finished
+            .iter()
+            .all(|(_, fate)| *fate == QueueWorkerFate::Healthy));
+        let vals: Vec<usize> = outcomes.into_iter().map(|o| o.unwrap()).collect();
+        assert_eq!(
+            vals,
+            (0..9).map(|i| i * 10).collect::<Vec<_>>(),
+            "results must come back in request order whatever the completion order"
+        );
+        assert!(
+            max_live.load(Ordering::SeqCst) <= 3,
+            "more concurrent requests than workers"
+        );
+        // H2.3: the concurrency counter is the proof; a wall-time bound
+        // flakes on a loaded runner and was removed.
+        assert!(
+            max_live.load(Ordering::SeqCst) >= 2,
+            "9 sleep-shaped requests over 3 workers never overlapped: the queue ran serially"
+        );
+    }
+
+    #[test]
+    fn queue_stops_scheduling_after_a_fatal_result_and_leaves_unrun_slots_none() {
+        // Deterministic (review F8): one worker drains serially, so the fatal stop's
+        // boundary is exact — no sleep or scheduler window decides what ran. (With
+        // several workers the stop lands within an unobservable window by design; the
+        // width and drain properties are the concurrency test's.)
+        // Review r2 F6: the fatal request keeps a Healthy fate, so only the fatal-stop
+        // branch can end the loop — a deleted stop branch turns this red instead of
+        // hiding behind the Dead-fate retirement break.
+        let (finished, outcomes) = run_request_queue_over_workers(
+            vec![0usize],
+            12,
+            |v: &usize| *v == 1,
+            |_w, idx| (idx, QueueWorkerFate::Healthy),
+        );
+        assert_eq!(outcomes.len(), 12);
+        assert_eq!(outcomes[0], Some(0));
+        assert_eq!(outcomes[1], Some(1), "the fatal request's own result is kept");
+        assert_eq!(
+            outcomes.iter().flatten().count(),
+            2,
+            "the queue scheduled past the fatal result"
+        );
+        assert!(
+            outcomes[2..].iter().all(|o| o.is_none()),
+            "slots past the fatal stop must stay None (the caller fails closed on them)"
+        );
+        assert!(
+            finished
+                .iter()
+                .all(|(_, fate)| *fate == QueueWorkerFate::Healthy),
+            "the fatal verdict is the result's, not the worker's"
+        );
+    }
+
+    #[test]
+    fn queue_with_no_workers_leaves_every_slot_none() {
+        let (finished, outcomes) = run_request_queue_over_workers(
+            Vec::<usize>::new(),
+            3,
+            |_: &usize| false,
+            |_w, idx| (idx, QueueWorkerFate::Healthy),
+        );
+        assert!(finished.is_empty());
+        assert!(outcomes.iter().all(|o| o.is_none()));
     }
 }

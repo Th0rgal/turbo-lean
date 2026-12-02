@@ -508,6 +508,96 @@ impl ReplayWorkerBudget {
             let _ = (cmd, rlimit_mb);
         }
     }
+
+    /// A named explanation when a replay worker's failure may trace to the per-worker
+    /// memory cap. The ALLOCATION SIGNATURE on stderr decides first: an
+    /// `RLIMIT_DATA` breach surfaces as a failed allocation (ENOMEM /
+    /// `std::bad_alloc` / "out of memory"), and a C++ `bad_alloc` that nobody catches
+    /// reaches `std::terminate` and ABORTS, so the definite attribution must not be
+    /// masked by the SIGABRT that delivery takes. A signal exit WITHOUT the signature
+    /// gets the "may have been" note: SIGKILL in particular proves nothing by itself
+    /// (a cgroup OOM kill is memory, an operator kill is not), so it stays
+    /// non-definite and keeps the bisection that isolates the module. Empty when no
+    /// cap was applied or nothing points at memory.
+    ///
+    /// Both notes state the one real condition: the cap is
+    /// `RLIMIT_DATA_HEADROOM_MULT x max(budget / workers, RLIMIT_DATA_SHARE_FLOOR_MB)`,
+    /// so raising `--max-memory-mb` and lowering the worker count move the SAME
+    /// quotient, and neither moves the cap until that quotient exceeds the floor.
+    pub(crate) fn memory_kill_note(
+        status: &std::process::ExitStatus,
+        stderr: &str,
+        rlimit_mb: Option<u64>,
+    ) -> String {
+        let Some(mb) = rlimit_mb else {
+            return String::new();
+        };
+        let lever = format!(
+            "the cap is {RLIMIT_DATA_HEADROOM_MULT}x the per-worker share, floored at \
+             {RLIMIT_DATA_SHARE_FLOOR_MB} MiB, so it rises only once --max-memory-mb / \
+             TURBO_LEAN_MAX_MEMORY_MB divided by the worker count (--jobs / \
+             TURBO_LEAN_JOBS, or TURBO_LEAN_REPLAY_JOBS where set) exceeds \
+             {RLIMIT_DATA_SHARE_FLOOR_MB} MiB; raise the budget or lower the worker \
+             count until it does"
+        );
+        let lower = stderr.to_ascii_lowercase();
+        let alloc_signature = [
+            "out of memory",
+            "bad_alloc",
+            "enomem",
+            "cannot allocate memory",
+            "memory allocation failed",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle));
+        #[cfg(unix)]
+        let signal = {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal()
+        };
+        #[cfg(not(unix))]
+        let signal: Option<i32> = None;
+        if alloc_signature && !status.success() {
+            let died = signal
+                .map(|sig| format!(" (the worker died with signal {sig} delivering it)"))
+                .unwrap_or_default();
+            return format!(
+                "\nworker failed to allocate under the per-worker memory cap of {mb} MiB \
+                 (RLIMIT_DATA from --max-memory-mb / TURBO_LEAN_MAX_MEMORY_MB){died}; \
+                 {lever}"
+            );
+        }
+        if let Some(sig) = signal {
+            return format!(
+                "\nworker died with signal {sig}; it may have been out of memory under \
+                 the per-worker cap of {mb} MiB (RLIMIT_DATA from --max-memory-mb / \
+                 TURBO_LEAN_MAX_MEMORY_MB), or it may have died for an unrelated \
+                 reason; {lever}, then retry"
+            );
+        }
+        String::new()
+    }
+
+    /// True when `err`'s chain carries the memory-cap attribution `memory_kill_note`
+    /// writes: the scheduler uses it to surface a capped replay's failure (whose text
+    /// names the knob to raise) instead of silently redoing the whole replay through
+    /// the uncapped-looking audit fallback.
+    pub(crate) fn error_names_memory_cap(err: &anyhow::Error) -> bool {
+        let msg = format!("{err:#}");
+        msg.contains("per-worker cap of") || msg.contains("per-worker memory cap of")
+    }
+
+    /// True only for the DEFINITE memory-cap attribution — the allocation-failure note
+    /// (`"per-worker memory cap of"`), never the "may have been" signal note.
+    /// Bisection is skipped only when the worker provably hit the cap,
+    /// because halving a capped chunk redoes full-closure loads under the same cap; a
+    /// SIGSEGV or SIGKILL with no allocation signature still gets the bisection that
+    /// isolates the failing module. An abort DELIVERING an allocation failure (SIGABRT
+    /// with `bad_alloc` on stderr) is definite: `memory_kill_note` checks the stderr
+    /// signature before the signal.
+    pub(crate) fn error_names_definite_memory_cap(err: &anyhow::Error) -> bool {
+        format!("{err:#}").contains("per-worker memory cap of")
+    }
 }
 
 fn positive_env<T: std::str::FromStr + PartialOrd + Default>(key: &str) -> Option<T> {
@@ -728,42 +818,10 @@ impl Drop for ReplayPermit<'_> {
     }
 }
 
-/// Run `items` in waves of one thread per worker, so at most `workers.len()` run at once. After
-/// each wave `settle` (on the calling thread, which may hold non-`Sync` state such as the store)
-/// sees every `(worker, item index, result)` and returns `false` to stop before the next wave.
-pub(crate) fn run_bounded<W: Send, T: Sync, R: Send, S>(
-    mut workers: Vec<W>,
-    items: &[T],
-    run: impl Fn(&mut W, &T) -> R + Sync,
-    mut settle: impl FnMut(&mut W, usize, R) -> (S, bool),
-) -> (Vec<W>, Vec<S>) {
-    let width = workers.len().max(1);
-    let mut settled = Vec::with_capacity(items.len());
-    for (wave, chunk) in items.chunks(width).enumerate() {
-        let run = &run;
-        let raw: Vec<R> = std::thread::scope(|s| {
-            let handles: Vec<_> = workers
-                .iter_mut()
-                .zip(chunk)
-                .map(|(w, item)| s.spawn(move || run(w, item)))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("parallel replay thread panicked"))
-                .collect()
-        });
-        let mut go_on = true;
-        for (k, (w, r)) in workers.iter_mut().zip(raw).enumerate() {
-            let (out, ok) = settle(w, wave * width + k, r);
-            settled.push(out);
-            go_on &= ok;
-        }
-        if !go_on {
-            break;
-        }
-    }
-    (workers, settled)
-}
+// H2.3 (review F9): the wave runner `run_bounded` is gone — the cross-file replay
+// fan-out runs on the work-stealing `run_request_queue_over_workers` in worker.rs, and
+// the permit tests below drive the permits through that queue, the shape production
+// uses.
 
 pub(crate) fn run_lean_command(
     cmd: &mut Command,
@@ -928,6 +986,46 @@ mod tests {
             (4u64 * 512 * 1024).to_string(),
             "opt-in RLIMIT_AS = multiplier x the per-worker cap"
         );
+
+        // Attribution: an rlimit breach is a failed allocation, never a SIGKILL, so a
+        // signal death is only a "may have been"; the allocation signature is definite.
+        use std::os::unix::process::ExitStatusExt;
+        let killed = std::process::ExitStatus::from_raw(libc::SIGKILL);
+        let note = ReplayWorkerBudget::memory_kill_note(&killed, "", Some(512));
+        assert!(note.contains("may have been out of memory"), "{note}");
+        assert!(note.contains("512 MiB"), "{note}");
+        assert!(note.contains("--max-memory-mb"), "{note}");
+        let plain_fail = std::process::ExitStatus::from_raw(1 << 8);
+        let oom_note = ReplayWorkerBudget::memory_kill_note(
+            &plain_fail,
+            "terminate called after throwing an instance of 'std::bad_alloc'",
+            Some(512),
+        );
+        assert!(
+            oom_note.contains("failed to allocate under the per-worker memory cap of 512 MiB"),
+            "{oom_note}"
+        );
+        assert!(
+            ReplayWorkerBudget::memory_kill_note(&plain_fail, "unknown module prefix", Some(512))
+                .is_empty(),
+            "no allocation signature, no definite attribution"
+        );
+        assert!(
+            ReplayWorkerBudget::memory_kill_note(&killed, "", None).is_empty(),
+            "no cap, no attribution"
+        );
+
+        // The two note shapes drive the classifiers: both name the cap, only the
+        // allocation-failure note is definite (the signal note keeps bisection).
+        let definite = anyhow::anyhow!("replay failed").context(oom_note);
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&definite));
+        assert!(ReplayWorkerBudget::error_names_definite_memory_cap(&definite));
+        let maybe = anyhow::anyhow!("replay failed").context(note);
+        assert!(ReplayWorkerBudget::error_names_memory_cap(&maybe));
+        assert!(!ReplayWorkerBudget::error_names_definite_memory_cap(&maybe));
+        assert!(!ReplayWorkerBudget::error_names_memory_cap(&anyhow::anyhow!(
+            "unknown module prefix"
+        )));
     }
 
     #[test]
@@ -1117,7 +1215,7 @@ mod tests {
         }
     }
 
-    /// `run_bounded` body that tracks the live and peak concurrency.
+    /// Queue request body that tracks the live and peak concurrency.
     fn timed_probe(live: &std::sync::atomic::AtomicUsize, peak: &std::sync::atomic::AtomicUsize) {
         use std::sync::atomic::Ordering::SeqCst;
         peak.fetch_max(live.fetch_add(1, SeqCst) + 1, SeqCst);
@@ -1126,36 +1224,8 @@ mod tests {
     }
 
     #[test]
-    fn test_run_bounded_scales_to_effective_jobs() {
-        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-        let items: Vec<usize> = (0..8).collect();
-        for jobs in 1..=4 {
-            let (live, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let t0 = std::time::Instant::now();
-            let (workers, out) = run_bounded(
-                vec![0usize; jobs],
-                &items,
-                |runs, &i| {
-                    timed_probe(&live, &peak);
-                    *runs += 1;
-                    i * 10
-                },
-                |_, i, r| ((i, r), true),
-            );
-            let waves = items.len().div_ceil(jobs) as u32;
-            assert_eq!(
-                peak.load(SeqCst),
-                jobs,
-                "exactly `jobs` workers run at once"
-            );
-            assert!(t0.elapsed() >= std::time::Duration::from_millis(40) * waves);
-            assert_eq!(out, items.iter().map(|&i| (i, i * 10)).collect::<Vec<_>>());
-            assert_eq!(workers.iter().sum::<usize>(), items.len());
-        }
-    }
-
-    #[test]
     fn test_tight_total_rss_caps_concurrency_across_requests() {
+        use super::super::worker::{run_request_queue_over_workers, QueueWorkerFate};
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         // `TURBO_LEAN_MAX_TOTAL_ZYGOTE_RSS_MB = 2048` with 1024 MiB workers: two live slots.
         let slots = effective_replay_jobs(usize::MAX, 2048, 1024, u64::MAX).unwrap();
@@ -1173,13 +1243,18 @@ mod tests {
                     let jobs = effective_replay_jobs(4, 12_288, 1024, 64_000).unwrap();
                     let held = permits.acquire(jobs, slots, deadline).unwrap();
                     assert!((1..=slots).contains(&held.len()));
-                    let (_, out) = run_bounded(
+                    // H2.3 (review F9): one queue worker per held permit, the shape the
+                    // fan-out runs in production.
+                    let (_, out) = run_request_queue_over_workers(
                         vec![(); held.len()],
-                        &[0u8; 4],
-                        |_, _| timed_probe(&live, &peak),
-                        |_, _, r| (r, true),
+                        4,
+                        |_: &()| false,
+                        |_w, _idx| {
+                            timed_probe(&live, &peak);
+                            ((), QueueWorkerFate::Healthy)
+                        },
                     );
-                    assert_eq!(out.len(), 4);
+                    assert_eq!(out.iter().flatten().count(), 4);
                     done.fetch_add(1, SeqCst);
                 });
             }
@@ -1195,6 +1270,7 @@ mod tests {
 
     #[test]
     fn test_replay_permits_no_deadlock_or_leak_on_error_or_timeout() {
+        use super::super::worker::{run_request_queue_over_workers, QueueWorkerFate};
         let permits = ReplayPermits::new();
         let soon = || std::time::Instant::now() + std::time::Duration::from_millis(50);
         let far = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1214,31 +1290,37 @@ mod tests {
             assert!((1..=2).contains(&waiter.join().unwrap().unwrap()));
         });
         assert_eq!(permits.in_use(), 0);
-        // Worker error: `settle` stops before the next wave; permits drop on the error return.
+        // A fatal queue result stops scheduling; permits drop on the error return
+        // (H2.3 review F9: the queue is the shape production runs). One queue worker
+        // under the held permits keeps the stop boundary exact (review r2 F6: with two
+        // workers a preempted holder can let every job run and the error never fires).
         let failing = || -> Result<usize> {
             let held = permits.acquire(2, 2, far)?;
-            let (_, out) = run_bounded(
-                vec![(); held.len()],
-                &[0, 1, 2, 3, 4],
-                |_, &i| i,
-                |_, _, i| (i, i != 1),
+            assert_eq!(held.len(), 2);
+            let (_, out) = run_request_queue_over_workers(
+                vec![(); 1],
+                5,
+                |&i: &usize| i == 1,
+                |_w, idx| (idx, QueueWorkerFate::Healthy),
             );
-            anyhow::ensure!(out.len() == 5, "worker error after {} replies", out.len());
-            Ok(out.len())
+            let replies = out.iter().flatten().count();
+            anyhow::ensure!(replies == 5, "worker error after {replies} replies");
+            Ok(replies)
         };
-        assert_eq!(
-            failing().unwrap_err().to_string(),
-            "worker error after 2 replies"
-        );
+        let msg = failing().unwrap_err().to_string();
+        assert_eq!(msg, "worker error after 2 replies");
         assert_eq!(permits.in_use(), 0);
         // A panicking replay thread unwinds through the permit guard as well.
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _held = permits.acquire(2, 2, far).unwrap();
-            run_bounded(
+            run_request_queue_over_workers(
                 vec![(); 2],
-                &[0, 1],
-                |_, &i| assert_ne!(i, 1),
-                |_, _, r| (r, true),
+                2,
+                |_: &()| false,
+                |_w, idx| {
+                    assert_ne!(idx, 1);
+                    ((), QueueWorkerFate::Healthy)
+                },
             );
         }));
         assert!(panicked.is_err());
