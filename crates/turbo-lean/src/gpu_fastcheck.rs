@@ -101,6 +101,8 @@ pub struct TranspiledCudaKernel {
     pub preconditions_cuda: Vec<String>,
     pub cuda_source: String,
     #[serde(default)]
+    pub metal_source: String,
+    #[serde(default)]
     pub lean_source: String,
 }
 
@@ -1440,7 +1442,7 @@ pub fn transpile_lean_theorem_to_cuda(
         emit_cuda_expr_with_mode(&rhs_ast, eq_is_nat)?
     };
 
-    let cuda_source = generate_cuda_fastcheck_source(
+    let (cuda_source, metal_source) = generate_cuda_fastcheck_source(
         &extracted.name,
         &params,
         &ordered_substs,
@@ -1459,6 +1461,7 @@ pub fn transpile_lean_theorem_to_cuda(
         rhs_cuda_expr,
         preconditions_cuda,
         cuda_source,
+        metal_source,
         lean_source: lean_src.to_string(),
     })
 }
@@ -1471,7 +1474,7 @@ pub fn generate_cuda_fastcheck_source(
     has_any_hypotheses: bool,
     lhs_cuda: &str,
     rhs_cuda: &str,
-) -> String {
+) -> (String, String) {
     let subst_names: std::collections::HashSet<&str> =
         equality_substs.iter().map(|(n, _)| n.as_str()).collect();
 
@@ -1589,52 +1592,8 @@ pub fn generate_cuda_fastcheck_source(
         "!lean_eq(lhs_val, rhs_val)"
     };
 
-    format!(
-        r#"// Auto-transpiled by turbo-lean from Lean 4 theorem `{decl_name}`
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
-
-#ifdef __CUDACC__
-#include <cuda.h>
-#include <cuda_runtime.h>
-#define HD __host__ __device__ __forceinline__
-#define CHECK_CUDA(call) do {{ \
-    cudaError_t err = call; \
-    if (err != cudaSuccess) {{ \
-        fprintf(stderr, "CUDA Error at %s:%d - %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
-        exit(1); \
-    }} \
-}} while(0)
-#else
-#define HD inline
-#endif
-
-#define SCALAR_MASK ({scalar_mask_c})
-#define SCALAR_BITS ({scalar_bits_c})
-#define IS_NAT ({is_nat_c})
-#define IS_BITVEC ({is_bitvec_c})
-#define FASTCHECK_BLOCK_THREADS 256
-static_assert((FASTCHECK_BLOCK_THREADS & (FASTCHECK_BLOCK_THREADS - 1)) == 0, "FASTCHECK_BLOCK_THREADS must be a power of two");
-
-#ifdef __CUDA_ARCH__
-__device__ __forceinline__ bool& nat_overflow_slot() {{
-    __shared__ bool s_nat_overflow[FASTCHECK_BLOCK_THREADS];
-    return s_nat_overflow[threadIdx.x & (FASTCHECK_BLOCK_THREADS - 1)];
-}}
-HD void clear_nat_overflow() {{ nat_overflow_slot() = false; }}
-HD void mark_nat_overflow()  {{ nat_overflow_slot() = true; }}
-HD bool has_nat_overflow()   {{ return nat_overflow_slot(); }}
-#else
-static thread_local bool tls_nat_overflow = false;
-HD void clear_nat_overflow() {{ tls_nat_overflow = false; }}
-HD void mark_nat_overflow()  {{ tls_nat_overflow = true; }}
-HD bool has_nat_overflow()   {{ return tls_nat_overflow; }}
-#endif
-
-struct u256 {{ uint64_t w0, w1, w2, w3; }};
+    let step_source = format!(
+        r#"struct u256 {{ uint64_t w0, w1, w2, w3; }};
 struct u256_bool_pair {{ u256 fst; bool snd; }};
 
 HD u256 make_u256(uint64_t w0, uint64_t w1, uint64_t w2, uint64_t w3) {{ return {{w0, w1, w2, w3}}; }}
@@ -1712,7 +1671,7 @@ HD uint64_t nat_add(uint64_t a, uint64_t b) {{
 }}
 HD uint64_t nat_sub(uint64_t a, uint64_t b) {{ return (a >= b) ? (a - b) : 0ULL; }}
 HD uint64_t nat_mul(uint64_t a, uint64_t b) {{
-    if (a != 0ULL && b > (~0ULL / a)) {{ mark_nat_overflow(); return 0ULL; }}
+    if (MUL_OVERFLOWS(a, b)) {{ mark_nat_overflow(); return 0ULL; }}
     return a * b;
 }}
 HD uint64_t nat_div(uint64_t a, uint64_t b) {{ return b == 0ULL ? 0ULL : (a / b); }}
@@ -1849,7 +1808,116 @@ HD u256 gen_u256_param(uint64_t idx, uint64_t seed, uint64_t param_id) {{
     );
 }}
 
-static void format_val(const u256& v, char* buf, size_t n) {{
+#ifndef __CUDACC__
+// 0: inactive, 1: hypotheses hold and both sides agree, 2: violation.
+HD int fastcheck_step(uint64_t idx, uint64_t seed) {{
+    {{
+        clear_nat_overflow();
+        bool active_check = true;
+{param_gen_lines}{precond_guard}        if (has_nat_overflow()) active_check = false;
+        if (!active_check) return 0;
+        auto lhs_val = {lhs_cuda};
+        auto rhs_val = {rhs_cuda};
+        OPAQUE(lhs_val);
+        if (has_nat_overflow()) return 0;
+        return ({neq_cuda}) ? 2 : 1;
+    }}
+}}
+#endif
+
+"#
+    );
+    let metal_source = format!(
+        r#"#include <metal_stdlib>
+using namespace metal;
+#define HD
+#define OPAQUE(v) opaque(v)
+#define MUL_OVERFLOWS(a, b) (mulhi(a, b) != 0UL)
+#define SCALAR_MASK ({scalar_mask_c})
+#define SCALAR_BITS ({scalar_bits_c})
+#define IS_NAT ({is_nat_c})
+#define IS_BITVEC ({is_bitvec_c})
+struct FastCheck {{
+bool nat_overflow;
+HD void clear_nat_overflow() {{ nat_overflow = false; }}
+HD void mark_nat_overflow()  {{ nat_overflow = true; }}
+HD bool has_nat_overflow()   {{ return nat_overflow; }}
+{step_source}// A volatile round trip keeps the compiler from folding the comparison away.
+template <class T> void opaque(thread T& v) {{ volatile T t = v; v = t; }}
+void opaque(thread u256& v) {{ opaque(v.w0); opaque(v.w1); opaque(v.w2); opaque(v.w3); }}
+void opaque(thread u256_bool_pair& v) {{ opaque(v.fst); opaque(v.snd); }}
+}};
+
+// out[0]: violations, out[1]: states that satisfy the hypotheses, out[2]: first violating lane.
+kernel void check_transpiled_theorem_kernel(
+    device atomic_uint* out [[buffer(0)]], constant ulong2& base_seed [[buffer(1)]],
+    uint lane [[thread_position_in_grid]]
+) {{
+    FastCheck fc;
+    int r = fc.fastcheck_step(base_seed.x + lane, base_seed.y);
+    uint satisfied = simd_sum(r > 0 ? 1u : 0u), bad = simd_sum(r > 1 ? 1u : 0u);
+    uint first = simd_min(r > 1 ? lane : ~0u);
+    if (simd_is_first()) {{
+        if (satisfied) atomic_fetch_add_explicit(out + 1, satisfied, memory_order_relaxed);
+        if (bad) {{
+            atomic_fetch_add_explicit(out, bad, memory_order_relaxed);
+            atomic_fetch_min_explicit(out + 2, first, memory_order_relaxed);
+        }}
+    }}
+}}
+"#
+    )
+    .replace("const u256", "thread const u256")
+    .replace("ULL", "UL");
+
+    let cuda_source = format!(
+        r#"// Auto-transpiled by turbo-lean from Lean 4 theorem `{decl_name}`
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef __CUDACC__
+#include <cuda.h>
+#include <cuda_runtime.h>
+#define HD __host__ __device__ __forceinline__
+#define CHECK_CUDA(call) do {{ \
+    cudaError_t err = call; \
+    if (err != cudaSuccess) {{ \
+        fprintf(stderr, "CUDA Error at %s:%d - %s\n", __FILE__, __LINE__, cudaGetErrorString(err)); \
+        exit(1); \
+    }} \
+}} while(0)
+#else
+#define HD inline
+#define OPAQUE(v)
+#endif
+#define MUL_OVERFLOWS(a, b) ((a) != 0ULL && (b) > (~0ULL / (a)))
+
+#define SCALAR_MASK ({scalar_mask_c})
+#define SCALAR_BITS ({scalar_bits_c})
+#define IS_NAT ({is_nat_c})
+#define IS_BITVEC ({is_bitvec_c})
+#define FASTCHECK_BLOCK_THREADS 256
+static_assert((FASTCHECK_BLOCK_THREADS & (FASTCHECK_BLOCK_THREADS - 1)) == 0, "FASTCHECK_BLOCK_THREADS must be a power of two");
+
+#ifdef __CUDA_ARCH__
+__device__ __forceinline__ bool& nat_overflow_slot() {{
+    __shared__ bool s_nat_overflow[FASTCHECK_BLOCK_THREADS];
+    return s_nat_overflow[threadIdx.x & (FASTCHECK_BLOCK_THREADS - 1)];
+}}
+HD void clear_nat_overflow() {{ nat_overflow_slot() = false; }}
+HD void mark_nat_overflow()  {{ nat_overflow_slot() = true; }}
+HD bool has_nat_overflow()   {{ return nat_overflow_slot(); }}
+#else
+static thread_local bool tls_nat_overflow = false;
+HD void clear_nat_overflow() {{ tls_nat_overflow = false; }}
+HD void mark_nat_overflow()  {{ tls_nat_overflow = true; }}
+HD bool has_nat_overflow()   {{ return tls_nat_overflow; }}
+#endif
+
+{step_source}static void format_val(const u256& v, char* buf, size_t n) {{
     snprintf(buf, n, "0x%016llx_%016llx_%016llx_%016llx",
              (unsigned long long)v.w3, (unsigned long long)v.w2,
              (unsigned long long)v.w1, (unsigned long long)v.w0);
@@ -1928,6 +1996,61 @@ __global__ void check_transpiled_theorem_kernel(
         atomicMin(first_ce_idx, (unsigned long long)(base_idx + (uint64_t)first_lane));
         (void)old;
     }}
+}}
+#endif
+
+#ifdef FASTCHECK_METAL
+#include <objc/message.h>
+#include <objc/runtime.h>
+extern "C" id MTLCreateSystemDefaultDevice(void);
+struct MetalSize {{ unsigned long w, h, d; }};
+template <class R = id, class... A> static R msg(id self, const char* sel, A... args) {{
+    return ((R (*)(id, SEL, A...))objc_msgSend)(self, sel_registerName(sel), args...);
+}}
+static id ns_string(const char* c) {{ return msg((id)objc_getClass("NSString"), "stringWithUTF8String:", c); }}
+
+// Runs all states on the default Metal device. Returns false (and the CPU loop runs) when the device cannot.
+static bool run_metal(const char* msl, uint64_t n, uint64_t seed, unsigned int& violations,
+                      unsigned long long& first_ce, unsigned long long& satisfied, double& ms, char* name, size_t name_len) {{
+    const uint64_t chunk = 1ULL << 24;
+    id pool = msg(msg((id)objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+    id dev = MTLCreateSystemDefaultDevice(), err = nullptr;
+    id src = msg((id)objc_getClass("NSString"), "stringWithContentsOfFile:encoding:error:", ns_string(msl), 4UL, &err);
+    id lib = dev && src ? msg(dev, "newLibraryWithSource:options:error:", src, (id) nullptr, &err) : nullptr;
+    id fn = lib ? msg(lib, "newFunctionWithName:", ns_string("check_transpiled_theorem_kernel")) : nullptr;
+    id pso = fn ? msg(dev, "newComputePipelineStateWithFunction:error:", fn, &err) : nullptr;
+    if (!pso) {{
+        fprintf(stderr, "Metal: %s\n", err ? msg<const char*>(msg(err, "localizedDescription"), "UTF8String") : "no device");
+        return false;
+    }}
+    snprintf(name, name_len, "%s", msg<const char*>(msg(dev, "name"), "UTF8String"));
+    id queue = msg(dev, "newCommandQueue");
+    id buf = msg(dev, "newBufferWithLength:options:", 12UL, 0UL);
+    unsigned int* out = (unsigned int*)msg<void*>(buf, "contents");
+    unsigned long group = msg<unsigned long>(pso, "maxTotalThreadsPerThreadgroup");
+    for (uint64_t base = 0; base < n; base += chunk) {{
+        uint64_t par[2] = {{base, seed}}, lanes = n - base < chunk ? n - base : chunk;
+        out[0] = out[1] = 0U;
+        out[2] = ~0U;
+        id batch = msg(msg((id)objc_getClass("NSAutoreleasePool"), "alloc"), "init");
+        id cmd = msg(queue, "commandBuffer"), enc = msg(cmd, "computeCommandEncoder");
+        msg<void>(enc, "setComputePipelineState:", pso);
+        msg<void>(enc, "setBuffer:offset:atIndex:", buf, 0UL, 0UL);
+        msg<void>(enc, "setBytes:length:atIndex:", (const void*)par, (unsigned long)sizeof(par), 1UL);
+        msg<void>(enc, "dispatchThreads:threadsPerThreadgroup:", MetalSize{{lanes, 1, 1}}, MetalSize{{group, 1, 1}});
+        msg<void>(enc, "endEncoding");
+        msg<void>(cmd, "commit");
+        msg<void>(cmd, "waitUntilCompleted");
+        bool done = msg<unsigned long>(cmd, "status") == 4UL;
+        ms += (msg<double>(cmd, "GPUEndTime") - msg<double>(cmd, "GPUStartTime")) * 1e3;
+        msg<void>(batch, "drain");
+        if (!done) return false;
+        violations += out[0];
+        satisfied += out[1];
+        if (out[0] && first_ce == ~0ULL) first_ce = base + out[2];
+    }}
+    msg<void>(pool, "drain");
+    return true;
 }}
 #endif
 
@@ -2012,26 +2135,35 @@ int main(int argc, char** argv) {{
     cudaFree(d_first_ce);
     cudaFree(d_satisfied_count);
 #else
-    struct timespec ts0, ts1;
-    clock_gettime(CLOCK_MONOTONIC, &ts0);
-    for (uint64_t idx = 0; idx < n_states; idx++) {{
-        clear_nat_overflow();
-        bool active_check = true;
-{param_gen_lines}{precond_guard}        if (has_nat_overflow()) active_check = false;
-        if (active_check) {{
-            auto lhs_val = {lhs_cuda};
-            auto rhs_val = {rhs_cuda};
-            if (!has_nat_overflow()) {{
-                h_satisfied_count++;
-                if ({neq_cuda}) {{
-                    h_violations++;
-                    if (idx < h_first_ce) h_first_ce = idx;
-                }}
-            }}
+    bool gpu_done = false;
+#ifdef FASTCHECK_METAL
+    if (argc > 2) {{
+        gpu_done = run_metal(argv[2], n_states, seed, h_violations, h_first_ce, h_satisfied_count, elapsed_ms, gpu_name, sizeof(gpu_name));
+        if (gpu_done) {{
+            backend = "metal_gpu";
+        }} else {{
+            h_violations = 0;
+            h_first_ce = ~0ULL;
+            h_satisfied_count = 0ULL;
+            snprintf(gpu_name, sizeof(gpu_name), "CPU");
+            if (n_states > 100000ULL) n_states = 100000ULL;
         }}
     }}
-    clock_gettime(CLOCK_MONOTONIC, &ts1);
-    elapsed_ms = ((double)(ts1.tv_sec - ts0.tv_sec) * 1000.0) + ((double)(ts1.tv_nsec - ts0.tv_nsec) / 1e6);
+#endif
+    if (!gpu_done) {{
+        struct timespec ts0, ts1;
+        clock_gettime(CLOCK_MONOTONIC, &ts0);
+        for (uint64_t idx = 0; idx < n_states; idx++) {{
+            int r = fastcheck_step(idx, seed);
+            if (r > 0) h_satisfied_count++;
+            if (r > 1) {{
+                h_violations++;
+                if (idx < h_first_ce) h_first_ce = idx;
+            }}
+        }}
+        clock_gettime(CLOCK_MONOTONIC, &ts1);
+        elapsed_ms = ((double)(ts1.tv_sec - ts0.tv_sec) * 1000.0) + ((double)(ts1.tv_nsec - ts0.tv_nsec) / 1e6);
+    }}
 #endif
 
     bool vacuous_warn = (h_satisfied_count == 0ULL) && ({has_hyp_c});
@@ -2056,15 +2188,20 @@ int main(int argc, char** argv) {{
     return 0;
 }}
 "#
-    )
+    );
+    (cuda_source, metal_source)
 }
 
-/// Compile and execute a `TranspiledCudaKernel` locally (using `nvcc` if `prefer_nvcc` and available,
-/// otherwise falling back to `clang -x c++` / `g++` / `c++` CPU execution) across `n_states` state vectors.
+const HAS_METAL: bool = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+const METAL_FLAGS: &[&str] = &["-DFASTCHECK_METAL", "-framework", "Metal", "-lobjc"];
+
+/// Compile and execute a `TranspiledCudaKernel` locally across `n_states` state vectors. With `prefer_gpu`
+/// it uses `nvcc` if available, else Metal on Apple Silicon; otherwise it falls back to
+/// `clang -x c++` / `g++` / `c++` CPU execution.
 fn execute_transpiled_cuda_kernel_raw(
     kernel: &TranspiledCudaKernel,
     n_states: u64,
-    prefer_nvcc: bool,
+    prefer_gpu: bool,
 ) -> Result<TranspiledFastCheckReport> {
     static NEXT_RUN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let run_id = NEXT_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2076,7 +2213,7 @@ fn execute_transpiled_cuda_kernel_raw(
     ));
     fs::create_dir_all(&tmp_dir)?;
 
-    let nvcc_bin = if prefer_nvcc {
+    let nvcc_bin = if prefer_gpu {
         ["/usr/local/cuda/bin/nvcc", "nvcc"]
             .into_iter()
             .find(|bin| {
@@ -2097,6 +2234,17 @@ fn execute_transpiled_cuda_kernel_raw(
     };
     let bin_path = tmp_dir.join("kernel_bin");
     fs::write(&src_path, &kernel.cuda_source)?;
+    let metal_path =
+        (prefer_gpu && nvcc_bin.is_none() && HAS_METAL && !kernel.metal_source.is_empty())
+            .then(|| tmp_dir.join("kernel.metal"));
+    if let Some(path) = &metal_path {
+        fs::write(path, &kernel.metal_source)?;
+    }
+    let cpu_states = if metal_path.is_some() {
+        n_states.min(100_000)
+    } else {
+        n_states
+    };
 
     let compile_out = if let Some(nvcc) = nvcc_bin {
         Command::new(nvcc)
@@ -2155,6 +2303,11 @@ fn execute_transpiled_cuda_kernel_raw(
             if let Ok(out) = Command::new(bin)
                 .args(*flags)
                 .arg(&src_path)
+                .args(if metal_path.is_some() {
+                    METAL_FLAGS
+                } else {
+                    &[]
+                })
                 .arg("-o")
                 .arg(&bin_path)
                 .output()
@@ -2171,9 +2324,9 @@ fn execute_transpiled_cuda_kernel_raw(
     };
 
     if !compile_out.status.success() {
-        if prefer_nvcc && nvcc_bin.is_some() {
+        if nvcc_bin.is_some() || metal_path.is_some() {
             let _ = fs::remove_dir_all(&tmp_dir);
-            return execute_transpiled_cuda_kernel_raw(kernel, n_states, false);
+            return execute_transpiled_cuda_kernel_raw(kernel, cpu_states, false);
         }
         let stderr = String::from_utf8_lossy(&compile_out.stderr);
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -2186,13 +2339,14 @@ fn execute_transpiled_cuda_kernel_raw(
 
     let run_out = Command::new(&bin_path)
         .arg(n_states.to_string())
+        .args(&metal_path)
         .output()
         .context("Failed to execute compiled transpiled kernel")?;
     let _ = fs::remove_dir_all(&tmp_dir);
 
     if !run_out.status.success() {
-        if prefer_nvcc && nvcc_bin.is_some() {
-            return execute_transpiled_cuda_kernel_raw(kernel, n_states, false);
+        if nvcc_bin.is_some() || metal_path.is_some() {
+            return execute_transpiled_cuda_kernel_raw(kernel, cpu_states, false);
         }
         let stderr = String::from_utf8_lossy(&run_out.stderr);
         bail!(
@@ -2279,9 +2433,9 @@ fn certify_transpiled_report_in_file(
 pub fn execute_transpiled_cuda_kernel(
     kernel: &TranspiledCudaKernel,
     n_states: u64,
-    prefer_nvcc: bool,
+    prefer_gpu: bool,
 ) -> Result<TranspiledFastCheckReport> {
-    let report = execute_transpiled_cuda_kernel_raw(kernel, n_states, prefer_nvcc)?;
+    let report = execute_transpiled_cuda_kernel_raw(kernel, n_states, prefer_gpu)?;
     ensure_transpiled_cex_certified(&report)?;
     Ok(report)
 }
@@ -3542,6 +3696,41 @@ end TurboLean.FastCheck
     }
 
     #[test]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn test_metal_and_cpu_kernels_agree() {
+        let src = r#"
+theorem w256_valid (a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitOr (Word256.bitNot a) (Word256.bitNot b) := rfl
+theorem w256_buggy (a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b) := by sorry
+theorem w256_borrow (a : Word256) : Word256.subWithBorrow a Word256.zero = (a, false) := rfl
+theorem u64_hyp (a b : UInt64) (h : a < b) : (b - a) + a = b := by sorry
+theorem u64_hyp_buggy (a b : UInt64) (h : a < b) : a + 1 = b := by sorry
+theorem nat_mod (a b : Nat) : (a * b) % 7 = ((a % 7) * (b % 7)) % 7 := by sorry
+theorem nat_overflow (a b : Nat) : a * b * b * b = b * b * b * a := by sorry
+theorem bv8_buggy (a b : BitVec 8) : a + b = a ||| b := by sorry
+theorem bool_buggy (a b : Bool) : (a && b) = (a || b) := by sorry
+"#;
+        for decl in src.lines().filter_map(|l| l.split(' ').nth(1)) {
+            let kernel = transpile_lean_theorem_to_cuda(src, Some(decl)).unwrap();
+            let gpu = execute_transpiled_cuda_kernel_raw(&kernel, 300_000, true).unwrap();
+            let cpu = execute_transpiled_cuda_kernel_raw(&kernel, 300_000, false).unwrap();
+            assert_eq!(gpu.backend, "metal_gpu", "{decl}");
+            assert_eq!(
+                (
+                    gpu.violations,
+                    gpu.satisfied_preconditions,
+                    gpu.counterexample
+                ),
+                (
+                    cpu.violations,
+                    cpu.satisfied_preconditions,
+                    cpu.counterexample
+                ),
+                "{decl}"
+            );
+        }
+    }
+
+    #[test]
     fn test_transpile_buggy_word256_theorem_catches_counterexample() {
         let buggy_lean_src = r#"
   theorem buggy_de_morgan (a b : Word256) :
@@ -4225,12 +4414,20 @@ pub fn run_fast_check_command(
             &file,
         )?;
         let kernel = transpile_lean_theorem_to_cuda(&src_text, Some(confirmed_decl.as_str()))?;
-        let n_states = if Path::new("/usr/local/cuda/bin/nvcc").exists() {
-            10_000_000
-        } else {
-            100_000
-        };
-        let mut report = execute_transpiled_cuda_kernel_raw(&kernel, n_states, true)?;
+        let prefer_gpu = !backend_pref.eq_ignore_ascii_case("cpu");
+        let n_states = std::env::var("TURBO_LEAN_FASTCHECK_STATES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if !prefer_gpu {
+                100_000
+            } else if Path::new("/usr/local/cuda/bin/nvcc").exists() {
+                10_000_000
+            } else if HAS_METAL {
+                100_000_000
+            } else {
+                100_000
+            });
+        let mut report = execute_transpiled_cuda_kernel_raw(&kernel, n_states, prefer_gpu)?;
         if !certify_transpiled_report_in_file(
             store,
             &src_text,
