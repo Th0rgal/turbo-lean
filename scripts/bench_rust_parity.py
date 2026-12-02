@@ -14,10 +14,21 @@ import statistics
 import subprocess
 import tempfile
 
+import host_arch
+
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / 'lean/.lake/build/bin/lean-native-core'
 TURBO = ROOT / 'target/release/turbo-lean'
 ENV = {**os.environ, 'TURBO_LEAN_TELEMETRY': 'off', 'LEAN_NATIVE_CORE_BIN': str(CORE)}
+
+# `calibrate-cost --target` takes the Lean TargetArch spelling. Note build()'s
+# x86-only pre-gate below: until the parity harness is ported off x86_64,
+# main() never reaches the calibrate call on an arm64 host.
+HOST_TARGET = host_arch.host_target_arch()
+# Dead on arm64 today for the same reason (build() raises first); kept so the
+# tune flag is already right when that gate lifts: aarch64 clang takes
+# `-mcpu=native` (Apple arm64 clang rejects `-march=native`).
+NATIVE_TUNE_FLAG = '-mcpu=native' if HOST_TARGET == 'arm64' else '-march=native'
 
 RUST = r'''
 use std::ffi::c_void;
@@ -81,13 +92,26 @@ def run(args, **kw):
 
 
 def build(tmp):
+    if HOST_TARGET != 'x86_64':
+        # emitParityHarness (lean/LeanNative/Driver/CostAutotuneCLI.lean:540) emits
+        # .x86_64 modules only and its checkHost gate throws on non-x86 hosts; the
+        # subcommand takes no --target (measured: appending `--target arm64` exits 1).
+        # Name that here instead of dying inside clang with the triple override
+        # hidden by -Wno-override-module.
+        raise RuntimeError('calibrate-cost --emit-parity-harness is x86_64-only today, '
+                           'so the Rust-parity harness cannot run on this host yet')
     run([CORE, 'calibrate-cost', '--emit-parity-harness', tmp])
+    triple = 'target triple = "x86_64-unknown-linux-gnu"'
+    for ll in sorted(tmp.glob('*.ll')):
+        if triple not in ll.read_text():
+            raise RuntimeError(f'{ll.name} is not an x86_64 module; refusing to link it '
+                               'natively under -Wno-override-module')
     rs = tmp / 'kernels.rs'
     rs.write_text(RUST)
     lib = tmp / 'rust.a'
     run(['rustc', '-C', 'opt-level=3', '-C', 'target-cpu=native', '--crate-type=staticlib', rs, '-o', lib])
     exe = tmp / 'bench'
-    run(['clang', '-O3', '-march=native', '-Wno-override-module', tmp / 'harness.c',
+    run(['clang', '-O3', NATIVE_TUNE_FLAG, '-Wno-override-module', tmp / 'harness.c',
          *sorted(tmp.glob('*.ll')), lib, '-ldl', '-lpthread', '-lm', '-o', exe])
     return exe
 
@@ -141,7 +165,7 @@ def main():
               'lean': run(['lean', '--version']).strip(), 'rows': rows,
               'geomean_ratio': {label: math.exp(statistics.mean(math.log(r[label]['ratio']) for r in rows[:8]))
                                 for label in ['baseline', 'optimized']}}
-    result['calibration'] = json.loads(run([CORE, 'calibrate-cost', '--target', 'x86_64', '--json']))
+    result['calibration'] = json.loads(run([CORE, 'calibrate-cost', '--target', HOST_TARGET, '--json']))
     result['evolution'] = json.loads(run([TURBO, 'superopt-evolve',
                                         '--generations', '2', '--seed', '1', '--input', 'canonical',
                                         '--json', '--no-telemetry']))

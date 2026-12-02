@@ -1256,16 +1256,22 @@ pub fn serve_cas_http_with_auth(
                     ) {
                         Ok((val, deferred_pub, deferred_hit)) => {
                             if let Some((tc, items)) = deferred_pub {
-                                let _ = req_store.batch_publish_theorem_shards(
-                                    &tc,
-                                    shard_domain,
-                                    &items,
+                                log_deferred_store_error(
+                                    "Receipt publish for /check-shard",
+                                    req_store.batch_publish_theorem_shards(
+                                        &tc,
+                                        shard_domain,
+                                        &items,
+                                    ),
                                 );
                             }
                             let _ = write_json_response(&mut stream, 200, &val);
                             drop(stream);
                             if let Some(hit_key) = deferred_hit {
-                                let _ = req_store.batch_increment_action_hits(&[hit_key]);
+                                log_deferred_store_error(
+                                    "Hit-count update for /check-shard",
+                                    req_store.batch_increment_action_hits(&[hit_key]),
+                                );
                             }
                         }
                         Err(e) => {
@@ -1294,12 +1300,18 @@ pub fn serve_cas_http_with_auth(
                     ) {
                         Ok((resp, deferred_pub, deferred_hits)) => {
                             if let Some((tc, td, items)) = deferred_pub {
-                                let _ = req_store.batch_publish_theorem_shards(&tc, &td, &items);
+                                log_deferred_store_error(
+                                    "Receipt publish for /check-shards-batch",
+                                    req_store.batch_publish_theorem_shards(&tc, &td, &items),
+                                );
                             }
                             let _ = write_json_response(&mut stream, 200, &resp);
                             drop(stream);
                             if !deferred_hits.is_empty() {
-                                let _ = req_store.batch_increment_action_hits(&deferred_hits);
+                                log_deferred_store_error(
+                                    "Hit-count update for /check-shards-batch",
+                                    req_store.batch_increment_action_hits(&deferred_hits),
+                                );
                             }
                         }
                         Err(e) => {
@@ -3187,6 +3199,17 @@ fn write_json_response(
 ) -> Result<()> {
     let body = serde_json::to_vec(value)?;
     write_http_response(stream, status, "application/json", &body)
+}
+
+/// Logs the error from a cache write made after a successful check.
+///
+/// The receipt publish and the hit-count update are bookkeeping for later requests, so a failure
+/// must not change the response. It is logged because nothing else shows it: a dropped receipt
+/// only turns the next request into a cache miss.
+fn log_deferred_store_error(what: &str, result: Result<()>) {
+    if let Err(error) = result {
+        eprintln!("{what} failed: {error:#}");
+    }
 }
 
 fn write_http_response(

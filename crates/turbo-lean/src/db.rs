@@ -644,6 +644,116 @@ fn get_or_create_verified_replay_hmac_key(
     read_verified_replay_hmac_key_file(&key_path, disallowed_roots)
 }
 
+#[cfg(test)]
+thread_local! {
+    static REPLAY_SKIP_NOTES_FOR_TEST: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Notes `emit_replay_skip_note` has printed on this thread since the last call. Thread-local so
+/// that parallel tests which also skip attestations never see each other's notes.
+#[cfg(test)]
+pub(crate) fn take_replay_skip_notes_for_test() -> Vec<String> {
+    REPLAY_SKIP_NOTES_FOR_TEST.with(|notes| std::mem::take(&mut *notes.borrow_mut()))
+}
+
+/// Says on stderr that `import_attested_replayed_oleans` skipped attestations. Tests also record
+/// the line per thread, see `take_replay_skip_notes_for_test`.
+fn emit_replay_skip_note(note: &str) {
+    eprintln!("{note}");
+    #[cfg(test)]
+    REPLAY_SKIP_NOTES_FOR_TEST.with(|notes| notes.borrow_mut().push(note.to_owned()));
+}
+
+/// Comma-joins the first four items and counts the rest, so the note stays one short line.
+fn join_capped<T: std::fmt::Display>(items: &std::collections::BTreeSet<T>) -> String {
+    const SHOWN: usize = 4;
+    let mut joined = items
+        .iter()
+        .take(SHOWN)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if items.len() > SHOWN {
+        joined.push_str(&format!(", and {} more", items.len() - SHOWN));
+    }
+    joined
+}
+
+/// One-line explanation of the attestations `import_attested_replayed_oleans` skips, or `None`
+/// when it skips none. It restates that function's eligibility rule to say which check each
+/// skipped entry fails: an entry can fail several, and each failure is counted on its own.
+/// `allowed_toolchain_hashes` is the set of Lean toolchains installed on this host.
+fn skipped_replay_attestations_note(
+    replayed_oleans: &[crate::pack::AttestedOleanReplay],
+    allowed_toolchain_hashes: &std::collections::HashSet<String>,
+) -> Option<String> {
+    use std::collections::BTreeSet;
+    let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+    let mut skipped = 0usize;
+    let mut empty_field = 0usize;
+    let mut other_version = 0usize;
+    let mut versions_seen: BTreeSet<u32> = BTreeSet::new();
+    let mut unknown_toolchain = 0usize;
+    let mut toolchains_seen: BTreeSet<String> = BTreeSet::new();
+    for r in replayed_oleans {
+        let has_empty_field = r.artifact_digest.is_empty()
+            || r.environment_digest.is_empty()
+            || r.toolchain_hash.is_empty();
+        let has_other_version = r.replay_version != current;
+        let has_unknown_toolchain =
+            !r.toolchain_hash.is_empty() && !allowed_toolchain_hashes.contains(&r.toolchain_hash);
+        if !(has_empty_field || has_other_version || has_unknown_toolchain) {
+            continue;
+        }
+        skipped += 1;
+        if has_empty_field {
+            empty_field += 1;
+        }
+        if has_other_version {
+            other_version += 1;
+            versions_seen.insert(r.replay_version);
+        }
+        if has_unknown_toolchain {
+            unknown_toolchain += 1;
+            // The pack supplies this text: escape control characters, keep a short prefix.
+            toolchains_seen.insert(
+                r.toolchain_hash
+                    .chars()
+                    .take(12)
+                    .flat_map(char::escape_debug)
+                    .collect(),
+            );
+        }
+    }
+    if skipped == 0 {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if other_version > 0 {
+        reasons.push(format!(
+            "{other_version} with replay_version {} (this build accepts {current})",
+            join_capped(&versions_seen)
+        ));
+    }
+    if unknown_toolchain > 0 {
+        reasons.push(format!(
+            "{unknown_toolchain} with toolchain {} (not installed on this host)",
+            join_capped(&toolchains_seen)
+        ));
+    }
+    if empty_field > 0 {
+        reasons.push(format!(
+            "{empty_field} with an empty digest or toolchain field"
+        ));
+    }
+    Some(format!(
+        "[turbo-lean] WARNING: skipped {skipped} of {} kernel-replay attestation(s) in the imported pack, so they are not installed: {}",
+        replayed_oleans.len(),
+        reasons.join("; ")
+    ))
+}
+
 fn template_shm_path() -> (PathBuf, u32) {
     let shm_base = if Path::new("/dev/shm").is_dir() {
         PathBuf::from("/dev/shm")
@@ -1780,10 +1890,14 @@ impl TurboStore {
         }
 
         if let Ok(tx) = self.conn.unchecked_transaction() {
-            let _ = tx.execute(
+            if let Err(error) = tx.execute(
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                 params![action_key],
-            );
+            ) {
+                eprintln!(
+                    "Action hit-count update on cache hit for {action_key} failed: {error:#}"
+                );
+            }
             if needs_touch {
                 let _ = tx.execute(
                     "UPDATE blobs SET last_accessed = ?1
@@ -1815,10 +1929,14 @@ impl TurboStore {
                 if let Ok(outputs) = serde_json::from_slice::<Vec<BlobEntry>>(&done_bytes) {
                     if self.done_outputs_valid(action_key, trust_domain, &outputs) {
                         if let Ok(tx) = self.conn.unchecked_transaction() {
-                            let _ = tx.execute(
+                            if let Err(error) = tx.execute(
                                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
                                 params![action_key],
-                            );
+                            ) {
+                                eprintln!(
+                                    "Action hit-count update on singleflight done marker for {action_key} failed: {error:#}"
+                                );
+                            }
                             let _ = tx.commit();
                         }
                         return Ok(SingleflightOutcome::CacheHit {
@@ -2268,7 +2386,10 @@ impl TurboStore {
                 "UPDATE actions SET hit_count = hit_count + 1 WHERE action_key = ?1",
             )?;
             for k in action_keys {
-                let _ = upd.execute(params![k]);
+                // Hit counts are best-effort statistics: report a failed row and keep going.
+                if let Err(error) = upd.execute(params![k]) {
+                    eprintln!("Action hit-count update for {k} failed: {error:#}");
+                }
             }
         }
         tx.commit()?;
@@ -3163,7 +3284,6 @@ impl TurboStore {
     ) -> Result<usize> {
         if trust_domain != "trusted"
             || replayed_oleans.is_empty()
-            || allowed_toolchain_hashes.is_empty()
             || !self.is_store_outside_disallowed_roots(disallowed_roots)
         {
             return Ok(0);
@@ -3178,6 +3298,13 @@ impl TurboStore {
                     && allowed_toolchain_hashes.contains(&r.toolchain_hash)
             })
             .collect();
+        // An empty allowlist (no Lean toolchain on this host) rejects every entry in the filter
+        // above, so it needs no guard of its own and the skip is named like any other.
+        if let Some(note) =
+            skipped_replay_attestations_note(replayed_oleans, allowed_toolchain_hashes)
+        {
+            emit_replay_skip_note(&note);
+        }
         if eligible.is_empty() {
             return Ok(0);
         }
@@ -6972,6 +7099,171 @@ mod tests {
         Ok(())
     }
 
+    const HIT_FAIL_ROOT: &str = "TURBO_TEST_HIT_FAIL_ROOT";
+    const HIT_FAIL_PATH: &str = "TURBO_TEST_HIT_FAIL_PATH";
+    const HIT_FAIL_ACTION: &str = "cached_hit_action";
+
+    fn hit_row_fail_keys() -> Vec<String> {
+        ["shard_key_alpha", "shard_key_beta", "shard_key_gamma"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn hit_reports(stderr: &str) -> Vec<&str> {
+        stderr
+            .lines()
+            .filter(|l| l.contains("hit-count update"))
+            .collect()
+    }
+
+    /// libtest captures `eprintln!` in-process, so a test cannot read its own diagnostics: run one
+    /// hit-count path of the store in `dir` in a `--nocapture` child process and return its stderr.
+    #[cfg(unix)]
+    fn hit_failure_stderr(dir: &Path, path: &str) -> Result<String> {
+        use crate::worktree_test_support::TestChild;
+        let _ = fs::remove_file(dir.join("done"));
+        let out = TestChild::command("db::tests::test_hit_count_failure_child")?
+            .env(HIT_FAIL_ROOT, dir)
+            .env(HIT_FAIL_PATH, path)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success() && dir.join("done").exists(),
+            "{path} child failed: {stderr}"
+        );
+        Ok(stderr)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_batch_increment_action_hits_reports_failed_row_and_continues() -> Result<()> {
+        let (dir, mut store) = tmp_store("hit_row_failure")?;
+        let keys = hit_row_fail_keys();
+        let items: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                let receipt = format!("{{\"decl\":\"thm_{k}\"}}");
+                (k.clone(), format!("thm_{k}"), receipt.into_bytes(), 1i64)
+            })
+            .collect();
+        store.batch_publish_theorem_shards("leanprover/lean4:v4.35.0", "trusted", &items)?;
+        let counts = || -> rusqlite::Result<Vec<i64>> {
+            keys.iter()
+                .map(|k| {
+                    store.conn.query_row(
+                        "SELECT hit_count FROM actions WHERE action_key = ?1",
+                        params![k],
+                        |r| r.get::<_, i64>(0),
+                    )
+                })
+                .collect()
+        };
+
+        // Control: with every row updatable nothing is reported and every row is bumped.
+        let before = counts()?;
+        let stderr = hit_failure_stderr(&dir, "batch")?;
+        assert!(hit_reports(&stderr).is_empty(), "{stderr}");
+        let bumped: Vec<i64> = before.iter().map(|n| n + 1).collect();
+        assert_eq!(counts()?, bumped);
+
+        // Fail only the middle row's UPDATE: BEGIN, the other rows and COMMIT still succeed.
+        let bad = &keys[1];
+        store.conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_hit_count BEFORE UPDATE OF hit_count ON actions
+             WHEN NEW.action_key = '{bad}'
+             BEGIN SELECT RAISE(ABORT, 'hit_count update rejected'); END;"
+        ))?;
+        let stderr = hit_failure_stderr(&dir, "batch")?;
+        let expected =
+            format!("Action hit-count update for {bad} failed: hit_count update rejected");
+        assert_eq!(hit_reports(&stderr), [expected], "{stderr}");
+        // The child's `batch_increment_action_hits(..)?` returned Ok, and the row after the
+        // failed one was still bumped.
+        assert_eq!(counts()?, [bumped[0] + 1, bumped[1], bumped[2] + 1]);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cached_action_hit_count_failure_is_reported_on_each_hit_path() -> Result<()> {
+        let (dir, mut store) = tmp_store("hit_cached_failure")?;
+        let payload = b"cached output".to_vec();
+        let entry = BlobEntry {
+            blob_hash: store.store_immutable_blob(&payload, "olean", "trusted", 1)?,
+            kind: "olean".to_string(),
+            size_bytes: payload.len() as u64,
+            rel_path: "A.olean".to_string(),
+        };
+        let lease = match store.acquire_singleflight(HIT_FAIL_ACTION, "tc", "olean", "trusted")? {
+            SingleflightOutcome::Leader(l) => l,
+            _ => panic!("expected leader"),
+        };
+        store.publish_action(&lease, &[entry], 5, 0, 0, "trusted")?;
+        drop(lease);
+        let hits = || {
+            store.conn.query_row(
+                "SELECT hit_count FROM actions WHERE action_key = ?1",
+                params![HIT_FAIL_ACTION],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        // `get_cached_action`, and the `.done` marker fast path of `acquire_singleflight`.
+        let paths = [
+            ("cache_hit", "cache hit"),
+            ("done_marker", "singleflight done marker"),
+        ];
+
+        // Control: with an updatable row each path bumps hit_count and reports nothing.
+        for (path, _) in paths {
+            let before = hits()?;
+            let stderr = hit_failure_stderr(&dir, path)?;
+            assert!(hit_reports(&stderr).is_empty(), "{path}: {stderr}");
+            assert_eq!(hits()?, before + 1, "{path}");
+        }
+
+        // A rejected bump is reported on its own path; the child asserts the lookup still hits.
+        store.conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_hit_count BEFORE UPDATE OF hit_count ON actions
+             WHEN NEW.action_key = '{HIT_FAIL_ACTION}'
+             BEGIN SELECT RAISE(ABORT, 'hit_count update rejected'); END;"
+        ))?;
+        for (path, label) in paths {
+            let before = hits()?;
+            let stderr = hit_failure_stderr(&dir, path)?;
+            let expected = format!(
+                "Action hit-count update on {label} for {HIT_FAIL_ACTION} failed: hit_count update rejected"
+            );
+            assert_eq!(hit_reports(&stderr), [expected], "{path}: {stderr}");
+            assert_eq!(hits()?, before, "{path}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_hit_count_failure_child() -> Result<()> {
+        let Some(root) = std::env::var_os(HIT_FAIL_ROOT).map(PathBuf::from) else {
+            return Ok(());
+        };
+        let mut store = TurboStore::open(Some(&root))?;
+        match std::env::var(HIT_FAIL_PATH)?.as_str() {
+            "batch" => store.batch_increment_action_hits(&hit_row_fail_keys())?,
+            "cache_hit" => {
+                let hit = store.get_cached_action(HIT_FAIL_ACTION, "trusted")?;
+                assert!(hit.is_some());
+            }
+            "done_marker" => {
+                let outcome =
+                    store.acquire_singleflight(HIT_FAIL_ACTION, "tc", "olean", "trusted")?;
+                assert!(matches!(outcome, SingleflightOutcome::CacheHit { .. }));
+            }
+            other => panic!("unknown hit-count path {other}"),
+        }
+        fs::write(root.join("done"), b"")?;
+        Ok(())
+    }
+
     #[test]
     fn test_file_split_cache_batch_roundtrip_and_invalidation() -> Result<()> {
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -9346,6 +9638,203 @@ mod tests {
             .to_string_lossy()
             .contains(crate::build_epoch_short()));
         drop(migrated);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_attested_replayed_oleans_names_the_entries_it_skips() -> Result<()> {
+        use crate::pack::AttestedOleanReplay;
+        use std::collections::HashSet;
+
+        let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_db_replay_skip_note_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cache_dir = tmp_dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let mut store = TurboStore::open(Some(&cache_dir))?;
+        let allowed: HashSet<String> = HashSet::from(["tc_ok".to_string()]);
+        let entry = |digest: &str, version: u32, toolchain: &str| AttestedOleanReplay {
+            artifact_digest: digest.into(),
+            environment_digest: "env".into(),
+            replay_version: version,
+            toolchain_hash: toolchain.into(),
+            module_name: format!("Dep.{digest}"),
+        };
+        let _ = take_replay_skip_notes_for_test();
+
+        // Every entry eligible: all install and there is nothing to say.
+        let good = entry("good", current, "tc_ok");
+        assert_eq!(
+            store.import_attested_replayed_oleans(
+                std::slice::from_ref(&good),
+                "trusted",
+                &allowed,
+                &[]
+            )?,
+            1
+        );
+        assert!(store.has_kernel_replayed_olean("good", "env", current, "tc_ok", &[]));
+        assert!(take_replay_skip_notes_for_test().is_empty());
+
+        // A mixed list: the eligible entry still installs, every other entry is named by reason.
+        let empty_artifact = AttestedOleanReplay {
+            artifact_digest: String::new(),
+            ..entry("unused", current, "tc_ok")
+        };
+        let mixed = vec![
+            good,
+            entry("older", current - 1, "tc_ok"),
+            entry("newer", current + 1, "tc_ok"),
+            entry("foreign", current, "tc_foreign_0123456789abcdef"),
+            entry("both", current + 1, "tc_foreign_fedcba9876543210"),
+            empty_artifact,
+        ];
+        assert_eq!(
+            store.import_attested_replayed_oleans(&mixed, "trusted", &allowed, &[])?,
+            1
+        );
+        for (digest, version, toolchain) in [
+            ("older", current - 1, "tc_ok"),
+            ("newer", current + 1, "tc_ok"),
+            ("foreign", current, "tc_foreign_0123456789abcdef"),
+            ("both", current + 1, "tc_foreign_fedcba9876543210"),
+            ("", current, "tc_ok"),
+        ] {
+            assert!(
+                !store.has_kernel_replayed_olean(digest, "env", version, toolchain, &[]),
+                "`{digest}` must not be installed"
+            );
+        }
+        let notes = take_replay_skip_notes_for_test();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let note = &notes[0];
+        assert!(!note.contains('\n'), "{note}");
+        assert!(
+            note.contains("skipped 5 of 6 kernel-replay attestation(s)"),
+            "{note}"
+        );
+        assert!(
+            note.contains(&format!(
+                "3 with replay_version {}, {} (this build accepts {current})",
+                current - 1,
+                current + 1
+            )),
+            "{note}"
+        );
+        assert!(
+            note.contains(
+                "2 with toolchain tc_foreign_0, tc_foreign_f (not installed on this host)"
+            ),
+            "{note}"
+        );
+        assert!(
+            note.contains("1 with an empty digest or toolchain field"),
+            "{note}"
+        );
+
+        // No Lean toolchain on the host: every entry is skipped through the same toolchain check.
+        let none_installed: HashSet<String> = HashSet::new();
+        assert_eq!(
+            store.import_attested_replayed_oleans(&mixed[..1], "trusted", &none_installed, &[])?,
+            0
+        );
+        let notes = take_replay_skip_notes_for_test();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("skipped 1 of 1 kernel-replay attestation(s)"),
+            "{}",
+            notes[0]
+        );
+        assert!(
+            notes[0].contains("1 with toolchain tc_ok (not installed on this host)"),
+            "{}",
+            notes[0]
+        );
+
+        // The note stays one line of printable text even when an attestation field is hostile.
+        let hostile = entry("hostile", current, "evil\n\u{1b}[31mforged");
+        assert_eq!(
+            store.import_attested_replayed_oleans(
+                std::slice::from_ref(&hostile),
+                "trusted",
+                &allowed,
+                &[]
+            )?,
+            0
+        );
+        let notes = take_replay_skip_notes_for_test();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(!notes[0].contains(['\n', '\u{1b}']), "{:?}", notes[0]);
+        assert!(notes[0].contains("evil\\n\\u{1b}[31mfo"), "{:?}", notes[0]);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_import_attested_replayed_oleans_note_fires_exactly_for_skipped_entries() -> Result<()> {
+        use crate::pack::AttestedOleanReplay;
+        use std::collections::HashSet;
+
+        let current = crate::zygote::ZYGOTE_REPLAY_VERSION;
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_db_replay_skip_grid_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let cache_dir = tmp_dir.join("cache");
+        fs::create_dir_all(&cache_dir)?;
+        let mut store = TurboStore::open(Some(&cache_dir))?;
+        let installed: HashSet<String> = HashSet::from(["tc_ok".to_string()]);
+        let none_installed: HashSet<String> = HashSet::new();
+        let _ = take_replay_skip_notes_for_test();
+
+        // One entry at a time over every combination of the fields the eligibility rule reads:
+        // what installs must match the rule this import has always applied, and a note must be
+        // printed for exactly the entries that do not install.
+        let mut cases = 0usize;
+        for allowed in [&installed, &none_installed] {
+            for artifact_digest in ["", "art"] {
+                for environment_digest in ["", "env"] {
+                    for toolchain_hash in ["", "tc_ok", "tc_other"] {
+                        for replay_version in [0, current - 1, current, current + 1] {
+                            let entry = AttestedOleanReplay {
+                                artifact_digest: artifact_digest.into(),
+                                environment_digest: environment_digest.into(),
+                                replay_version,
+                                toolchain_hash: toolchain_hash.into(),
+                                module_name: "Dep.Grid".into(),
+                            };
+                            let eligible = !entry.artifact_digest.is_empty()
+                                && !entry.environment_digest.is_empty()
+                                && entry.replay_version == current
+                                && !entry.toolchain_hash.is_empty()
+                                && allowed.contains(&entry.toolchain_hash);
+                            let installed_count = store.import_attested_replayed_oleans(
+                                std::slice::from_ref(&entry),
+                                "trusted",
+                                allowed,
+                                &[],
+                            )?;
+                            let notes = take_replay_skip_notes_for_test();
+                            assert_eq!(installed_count, usize::from(eligible), "{entry:?}");
+                            assert_eq!(notes.len(), usize::from(!eligible), "{entry:?}: {notes:?}");
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 2 * 2 * 2 * 3 * 4);
+
+        drop(store);
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
     }
