@@ -494,7 +494,6 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     Except UBError (Val × HeapState × Option Lean.Name) :=
   match lv with
   | .lit (.str s) =>
-    -- H3.2-S1: a fresh `rc = 1` string object (tag 249, the UTF-8 bytes and the NUL).
     let (id, st') := st.allocHeapCtor strLitTag [] [strLitVal s]
     .ok (.objPtr id, st', none)
   | .lit lit => (evalLit ctx.arch lit ty true).map (·, st, none)
