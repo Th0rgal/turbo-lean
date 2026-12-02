@@ -105,7 +105,8 @@
 1. `RealLCNFSemantics` agrees with Lean's own evaluation — differential test not landed (`H1.1`,
    acceptance `mismatch_count == 0`; no such test result exists yet).
 2. The H1 theorem statement is not frozen or hash-pinned yet (`H1.F` is an open leaf).
-3. No generated coverage matrix exists yet (`H1.0` is an open leaf; no JSON is committed).
+3. The generated coverage matrix is not final (`H1.0` is an open leaf;
+   `scripts/lcnf_coverage_results.json` is committed).
 4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model — `ConLeche.lean`
    says so in-file (module docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4
    `.olean`"), as does the root `README.md:42`. Leaf `G1b` adds a real-`.olean` layer in the same
