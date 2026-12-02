@@ -399,8 +399,50 @@ fn main() {
     let gc_obj_path = out_dir.join("TurboLean_Kernel_gc.o");
     let lib_path = out_dir.join("libturbo_spec_cabi.a");
 
+    // Honor cc-rs-style env overrides (CC_<target>, TARGET_CC, CC) so cross
+    // builds (e.g. --target aarch64-unknown-linux-gnu) can name a cross
+    // compiler for the C-ABI objects; fall back to host cc/clang/gcc lookup.
+    let cargo_target = env::var("TARGET").unwrap_or_default();
+    let target_underscored = cargo_target.replace('-', "_");
+    for key in [
+        format!("CC_{cargo_target}"),
+        format!("CC_{target_underscored}"),
+        format!("AR_{cargo_target}"),
+        format!("AR_{target_underscored}"),
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    for tool in ["LD", "STRIP", "NM"] {
+        println!("cargo:rerun-if-env-changed={tool}_{cargo_target}");
+        println!("cargo:rerun-if-env-changed={tool}_{target_underscored}");
+    }
+    for key in [
+        "TARGET_CC", "CC", "TARGET_AR", "AR", "TARGET_LD", "LD", "TARGET_STRIP", "STRIP",
+        "TARGET_NM", "NM",
+    ] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let mut cc_candidates: Vec<String> = Vec::new();
+    for key in [
+        format!("CC_{cargo_target}"),
+        format!("CC_{target_underscored}"),
+        "TARGET_CC".to_string(),
+        "CC".to_string(),
+    ] {
+        if let Ok(v) = env::var(&key) {
+            let v = v.trim().to_string();
+            if !v.is_empty() && !cc_candidates.contains(&v) {
+                cc_candidates.push(v);
+            }
+        }
+    }
+    for fallback in ["cc", "clang", "gcc"] {
+        if !cc_candidates.iter().any(|c| c == fallback) {
+            cc_candidates.push(fallback.to_string());
+        }
+    }
     let mut compiled = false;
-    for compiler in ["cc", "clang", "gcc"] {
+    for compiler in &cc_candidates {
         let st1 = Command::new(compiler)
             .args([
                 "-O3",
@@ -458,8 +500,44 @@ fn main() {
         "failed to compile TurboLean/Kernel.c, LeanSys/Spec.c, and LeanNative/Spec.c with cc/clang/gcc"
     );
 
+    // Binutils follow the same env conventions (TOOL_<target>, TARGET_TOOL,
+    // TOOL). When cross-compiling with no override, prefer the
+    // `<arch>-linux-gnu-` prefixed tool on PATH (the binutils naming cc-rs
+    // derives for the gcc family) over the bare host tool.
+    let cargo_host = env::var("HOST").unwrap_or_default();
+    let resolve_tool = |tool: &str| -> String {
+        let upper = tool.to_uppercase();
+        for key in [
+            format!("{upper}_{cargo_target}"),
+            format!("{upper}_{target_underscored}"),
+            format!("TARGET_{upper}"),
+            upper.clone(),
+        ] {
+            if let Ok(v) = env::var(&key) {
+                let v = v.trim().to_string();
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        if !cargo_target.is_empty() && cargo_target != cargo_host {
+            let prefixed = format!("{}-{tool}", cargo_target.replace("-unknown-", "-"));
+            let found = env::var("PATH").ok().is_some_and(|path_var| {
+                env::split_paths(&path_var).any(|d| d.join(&prefixed).is_file())
+            });
+            if found {
+                return prefixed;
+            }
+        }
+        tool.to_string()
+    };
+    let ld_tool = resolve_tool("ld");
+    let strip_tool = resolve_tool("strip");
+    let nm_tool = resolve_tool("nm");
+    let ar_tool = resolve_tool("ar");
+
     if cfg!(target_os = "macos") {
-        let ld_status = Command::new("ld")
+        let ld_status = Command::new(&ld_tool)
             .args(["-r"])
             .arg(&raw_obj_path)
             .arg(&leansys_raw_obj_path)
@@ -469,7 +547,7 @@ fn main() {
             .status()
             .unwrap_or_else(|e| panic!("ld -r failed: {e}"));
         assert!(ld_status.success() && gc_obj_path.is_file(), "ld -r failed");
-        let strip_status = Command::new("strip")
+        let strip_status = Command::new(&strip_tool)
             .args(["-x"])
             .arg(&gc_obj_path)
             .status()
@@ -487,7 +565,7 @@ fn main() {
         ld_args.push("-o".to_string());
         ld_args.push(gc_obj_path.display().to_string());
 
-        let ld_status = Command::new("ld")
+        let ld_status = Command::new(&ld_tool)
             .args(&ld_args)
             .status()
             .unwrap_or_else(|e| panic!("ld -r --gc-sections failed: {e}"));
@@ -496,7 +574,7 @@ fn main() {
             "ld -r --gc-sections failed on TurboLean_Kernel_raw.o + LeanSys_Spec_raw.o"
         );
 
-        let strip_status = Command::new("strip")
+        let strip_status = Command::new(&strip_tool)
             .args(["--strip-unneeded"])
             .arg(&gc_obj_path)
             .status()
@@ -504,7 +582,7 @@ fn main() {
         assert!(strip_status.success(), "strip --strip-unneeded failed");
     }
 
-    let nm_undef = Command::new("nm")
+    let nm_undef = Command::new(&nm_tool)
         .args(["-P", "-u"])
         .arg(&gc_obj_path)
         .output()
@@ -516,7 +594,7 @@ fn main() {
         "TurboLean_Kernel_gc.o contains undefined symbols:\n{undef_str}"
     );
 
-    let mut nm_def_cmd = Command::new("nm");
+    let mut nm_def_cmd = Command::new(&nm_tool);
     nm_def_cmd.arg("-P");
     if !cfg!(target_os = "macos") {
         nm_def_cmd.arg("--defined-only");
@@ -545,7 +623,7 @@ fn main() {
     }
 
     let _ = fs::remove_file(&lib_path);
-    let ar_status = Command::new("ar")
+    let ar_status = Command::new(&ar_tool)
         .args(["crs"])
         .arg(&lib_path)
         .arg(&gc_obj_path)

@@ -11,6 +11,7 @@
 //! `/usr/local/share/maxwell/training/`) are preferred when present.
 
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -805,7 +806,8 @@ impl QuantizedMatryoshkaRuntime {
         }
     }
 
-    /// Fast-path single-constant Stage-0 premise affinity logit (`< 3 us` per query).
+    /// Fast-path single-constant Stage-0 premise affinity logit (`< 3 us` per query;
+    /// repeated identical queries are memoized, the first encode pays the full path).
     /// Computes normalized Stage-0 latent `y_out` (`d_m = 16`) and projects only the target
     /// constant's column of `W_prem` (if in `vocab`) + token-stem overlap, skipping unused heads.
     pub fn score_constant_affinity(&self, stmt_src: &str, constant: &str) -> Option<f32> {
@@ -816,9 +818,45 @@ impl QuantizedMatryoshkaRuntime {
         if c.is_empty() {
             return Some(0.0);
         }
+        // Consult the single-entry memo (see `LAST_S0_ENCODING`; process-global runtime only).
+        // A hit scores straight from the stored tokens and latent, borrowed, with no allocation.
+        let memoizable = self.is_process_global();
+        if memoizable {
+            let hit = LAST_S0_ENCODING
+                .try_with(|cell| {
+                    let memo = cell.borrow();
+                    let e = memo.as_ref().filter(|m| m.stmt_src == stmt_src)?;
+                    Some(self.score_candidate_from_latent(stmt_src, &e.tokens, &e.y_out, c))
+                })
+                .ok()
+                .flatten();
+            if hit.is_some() {
+                return hit;
+            }
+        }
         let (_feats, tokens, y_out) =
             self.encode_goal_tokens_and_latent("anon", stmt_src, None, "s0");
-        Some(self.score_candidate_from_latent(stmt_src, &tokens, &y_out, c))
+        let score = self.score_candidate_from_latent(stmt_src, &tokens, &y_out, c);
+        if memoizable {
+            // Replace the entry; the encoder outputs are moved in, not cloned.
+            let _ = LAST_S0_ENCODING.try_with(|cell| {
+                *cell.borrow_mut() = Some(EncodedStmt {
+                    stmt_src: stmt_src.to_owned(),
+                    tokens,
+                    y_out,
+                });
+            });
+        }
+        Some(score)
+    }
+
+    /// True only for the process-global runtime owned by `MATRYOSHKA_RUNTIME`, whose weights are
+    /// immutable for the life of the process.
+    fn is_process_global(&self) -> bool {
+        MATRYOSHKA_RUNTIME
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|global| std::ptr::eq(global, self))
     }
 
     pub fn vacuity_hazard_permille(&self, decl_name: &str, stmt_src: &str) -> Option<i64> {
@@ -830,6 +868,35 @@ impl QuantizedMatryoshkaRuntime {
                 .vacuity_hazard_permille,
         )
     }
+}
+
+/// Stage-0 encoder outputs for one statement, as kept by the `score_constant_affinity` memo.
+struct EncodedStmt {
+    stmt_src: String,
+    tokens: Vec<String>,
+    y_out: Vec<f32>,
+}
+
+thread_local! {
+    /// Single-entry, per-thread memo for `QuantizedMatryoshkaRuntime::score_constant_affinity`:
+    /// the Stage-0 encoding (`tokens`, `y_out`) of the last statement it scored. A new statement
+    /// replaces the entry; the same statement again skips the whole encoder (parse, token build,
+    /// n-gram hashing, MUDD step) and is scored straight from the stored tokens and latent.
+    ///
+    /// Why a hit is always exact, and why nothing ever invalidates the entry:
+    /// - `score_constant_affinity` pins every other encoder input (`decl_name = "anon"`, no extra
+    ///   goal tokens, `slice_mode = "s0"`), so the encoding is a pure function of `stmt_src` and
+    ///   of the runtime's weights. The key is `stmt_src` alone for that reason; a caller that
+    ///   starts varying one of the pinned inputs must add it to the key.
+    /// - Only the process-global runtime (`global_matryoshka_runtime`) reads or writes the memo.
+    ///   Its `OnceLock` weights never change after load, so an entry cannot go stale. A runtime
+    ///   built with `from_json_str` holds other weights and always bypasses the memo.
+    /// - The cell is thread-local: no lock, nothing shared across threads. Under the serial CI
+    ///   contract (`RUST_TEST_THREADS=1`) only one thread scores at a time, so one entry is in
+    ///   use; with parallel threads each thread keeps its own.
+    /// - The goal path (`evaluate_lean_goal`) encodes once per call, scores every candidate from
+    ///   that latent, and neither reads nor writes this memo.
+    static LAST_S0_ENCODING: RefCell<Option<EncodedStmt>> = const { RefCell::new(None) };
 }
 
 static MATRYOSHKA_RUNTIME: OnceLock<Option<QuantizedMatryoshkaRuntime>> = OnceLock::new();
@@ -1323,6 +1390,113 @@ mod tests {
                 single,
                 c
             );
+        }
+    }
+
+    /// Pre-memo oracle: the old body of `score_constant_affinity`, built from the same private
+    /// encoder and scorer, so it never reads or writes the memo.
+    fn fresh_affinity(rt: &QuantizedMatryoshkaRuntime, stmt: &str, c: &str) -> f32 {
+        let (_feats, tokens, y_out) = rt.encode_goal_tokens_and_latent("anon", stmt, None, "s0");
+        rt.score_candidate_from_latent(stmt, &tokens, &y_out, c)
+    }
+
+    /// Oracle scores of `stmt` against every constant in `cs`, as raw bits.
+    fn fresh_bits(rt: &QuantizedMatryoshkaRuntime, stmt: &str, cs: &[String]) -> Vec<u32> {
+        cs.iter()
+            .map(|c| fresh_affinity(rt, stmt, c).to_bits())
+            .collect()
+    }
+
+    /// Public-path score (memoized when `rt` is the process-global runtime), as raw bits.
+    fn memo_bits(rt: &QuantizedMatryoshkaRuntime, stmt: &str, c: &str) -> u32 {
+        rt.score_constant_affinity(stmt, c).unwrap().to_bits()
+    }
+
+    #[test]
+    fn test_score_constant_affinity_memo_hits_are_bit_identical_to_a_fresh_encode() {
+        let rt = global_matryoshka_runtime().expect("embedded Matryoshka runtime must load");
+        let stmt = "(a : Nat) : a + 0 = a";
+        // Every vocab entry sends the memoized latent through the `W_prem` column dot, the only
+        // place a score reads `y_out`; the two extras are the benchmark query and a stem hit.
+        let mut constants = rt.vocab.clone();
+        constants.extend(["Nat.add_zero", "Nat"].map(String::from));
+        for c in &constants {
+            let fresh = fresh_affinity(rt, stmt, c);
+            // Call 1 pays the encode (or reuses an entry this thread already holds); calls 2 and
+            // 3 are hits. All three must equal the un-memoized score bit for bit.
+            for call in 1..=3 {
+                let got = rt.score_constant_affinity(stmt, c).unwrap();
+                assert_eq!(
+                    got.to_bits(),
+                    fresh.to_bits(),
+                    "call {call} for {c:?}: memoized {got} != fresh {fresh}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_score_constant_affinity_memo_does_not_cross_hit_between_statements() {
+        let rt = global_matryoshka_runtime().expect("embedded Matryoshka runtime must load");
+        // Same byte length, same prefix and suffix, one ident apart: a memo keyed on length, a
+        // prefix or a bare hash would serve one statement the other's tokens and latent.
+        let stmts = ["(a : Nat) : a + 0 = a", "(a : Foo) : a + 0 = a"];
+        assert_eq!(stmts[0].len(), stmts[1].len());
+        let mut constants = rt.vocab.clone();
+        constants.extend(["Nat", "Nat.add_zero", "Foo"].map(String::from));
+        let fresh = stmts.map(|s| fresh_bits(rt, s, &constants));
+        // Fixture guard: if the two statements scored alike, the checks below could not tell a
+        // memo that ignores the statement from a correct one.
+        assert_ne!(fresh[0], fresh[1]);
+        // Whole passes: each switch of statement is a miss that replaces the entry, each repeat
+        // is a hit.
+        for which in [0usize, 1, 0, 0, 1, 1, 0] {
+            for (c, want) in constants.iter().zip(&fresh[which]) {
+                let got = memo_bits(rt, stmts[which], c);
+                assert_eq!(got, *want, "statement {which}, {c:?}: stale entry");
+            }
+        }
+        // Call by call: alternating statements make every call replace the entry.
+        for (k, c) in constants.iter().enumerate() {
+            for which in [0usize, 1, 0, 1, 1, 0] {
+                let got = memo_bits(rt, stmts[which], c);
+                let want = fresh[which][k];
+                assert_eq!(got, want, "alternating: statement {which}, constant {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_score_constant_affinity_memo_is_never_shared_with_another_runtime_instance() {
+        let global = global_matryoshka_runtime().expect("embedded Matryoshka runtime must load");
+        // A second instance whose encoder weights differ (`W_ng_proj` negated), so its latent
+        // for a statement differs from the global one. It must be scored from its own encode,
+        // never from an entry the global runtime memoized for the same statement.
+        let mut other = QuantizedMatryoshkaRuntime::from_json_str(
+            include_str!("matryoshka_s0_weights.json"),
+            "test:negated-w_ng_proj",
+        )
+        .expect("embedded Matryoshka weights must parse");
+        let w_ng = other.tensors.get_mut("W_ng_proj").expect("W_ng_proj");
+        for v in &mut w_ng.values {
+            *v = -*v;
+        }
+        let stmt = "(a : Nat) : a + 0 = a";
+        let constants = other.vocab.clone();
+        let want_global = fresh_bits(global, stmt, &constants);
+        let want_other = fresh_bits(&other, stmt, &constants);
+        // Fixture guard: the negated encoder weights must change at least one score, or the
+        // loop below could not tell a shared memo entry from a correct one.
+        assert_ne!(want_global, want_other);
+        // Each global call primes (or hits) the memo for `stmt`; the other instance asks the
+        // identical query right after it.
+        for _ in 0..2 {
+            for (k, c) in constants.iter().enumerate() {
+                let g = memo_bits(global, stmt, c);
+                assert_eq!(g, want_global[k], "global runtime, constant {c:?}");
+                let o = memo_bits(&other, stmt, c);
+                assert_eq!(o, want_other[k], "other instance, constant {c:?}");
+            }
         }
     }
 }

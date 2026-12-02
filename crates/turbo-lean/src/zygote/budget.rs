@@ -422,6 +422,75 @@ pub(crate) fn replay_worker_budget_from(
     }
 }
 
+/// Headroom multiplier for the hard per-worker `RLIMIT_DATA` over the budget share:
+/// `RLIMIT_DATA` limits writable private VIRTUAL memory, which runs ahead of the RSS the share
+/// was sized from (malloc arenas, pthread stacks, allocator slack).
+pub(crate) const RLIMIT_DATA_HEADROOM_MULT: u64 = 2;
+
+/// Floor (MiB) applied to the budget share before the `RLIMIT_DATA` headroom: a tight share
+/// (the governor documents 256 and 512 MiB values) still gets a workable `2 x 2048` MiB cap
+/// while scheduling width, batch sizing and the RSS watchdog enforce the real share. The cap is
+/// monotone in the budget, so raising `--max-memory-mb` can never newly fail a worker.
+pub(crate) const RLIMIT_DATA_SHARE_FLOOR_MB: u64 = 2048;
+
+/// Hard per-worker `RLIMIT_DATA` (MiB) derived from a per-worker RSS share. `RLIMIT_DATA`
+/// meters writable private virtual mappings — the heap, malloc arenas and pthread stacks (a
+/// 256 MiB `LEAN_STACK_SIZE_KB` worker stack counts against it) — not resident memory, so a cap
+/// equal to the RSS-sized share would fail workers whose resident use fits the budget; the
+/// share is floored at `RLIMIT_DATA_SHARE_FLOOR_MB` and widened by `RLIMIT_DATA_HEADROOM_MULT`.
+pub(crate) fn rlimit_mb_for_worker_share(share_mb: u64) -> u64 {
+    share_mb
+        .max(RLIMIT_DATA_SHARE_FLOOR_MB)
+        .saturating_mul(RLIMIT_DATA_HEADROOM_MULT)
+}
+
+impl ReplayWorkerBudget {
+    /// Apply the per-worker cap as a real `RLIMIT_DATA` on the spawned worker: rlimits survive
+    /// `exec`, so the cap reaches the worker whatever it execs into, and it binds in the child
+    /// itself where the parent-side RSS watchdog only samples between polls. `RLIMIT_AS` is
+    /// deliberately NOT capped by default: a replay worker's address space also includes the
+    /// mmapped (read-only, file-backed) `.olean` closure, so an AS cap sized from an RSS budget
+    /// fails replays whose mappings exceed it even though resident memory fits.
+    /// `TURBO_LEAN_WORKER_RLIMIT_AS_MULTIPLIER=<n>` opts into `RLIMIT_AS = n x` the
+    /// headroom-applied `rlimit_mb` passed here. Fail-open inside the child: a worker that
+    /// cannot lower its limits still runs, and the RSS watchdog remains the backstop.
+    pub(crate) fn apply_worker_rlimit(cmd: &mut Command, rlimit_mb: u64) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            let data_bytes = rlimit_mb.saturating_mul(1024 * 1024);
+            // Read the opt-in in the parent: `pre_exec` runs post-fork, where only
+            // async-signal-safe calls are sound.
+            let as_bytes = std::env::var("TURBO_LEAN_WORKER_RLIMIT_AS_MULTIPLIER")
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0)
+                .map(|n| data_bytes.saturating_mul(n));
+            unsafe {
+                cmd.pre_exec(move || {
+                    let data_lim = libc::rlimit {
+                        rlim_cur: data_bytes as libc::rlim_t,
+                        rlim_max: data_bytes as libc::rlim_t,
+                    };
+                    let _ = libc::setrlimit(libc::RLIMIT_DATA, &data_lim);
+                    if let Some(bytes) = as_bytes {
+                        let as_lim = libc::rlimit {
+                            rlim_cur: bytes as libc::rlim_t,
+                            rlim_max: bytes as libc::rlim_t,
+                        };
+                        let _ = libc::setrlimit(libc::RLIMIT_AS, &as_lim);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (cmd, rlimit_mb);
+        }
+    }
+}
+
 fn positive_env<T: std::str::FromStr + PartialOrd + Default>(key: &str) -> Option<T> {
     std::env::var(key)
         .ok()
@@ -759,6 +828,86 @@ mod tests {
         assert_eq!(
             replay_worker_budget_from(Some(0), Some(1), 0, 4096, false).parallelism,
             1
+        );
+    }
+
+    #[test]
+    fn test_per_worker_rlimit_is_floored_headroomed_and_monotone() {
+        let rlimit_of = |b: &ReplayWorkerBudget| b.per_worker_memory_mb.map(rlimit_mb_for_worker_share);
+        // No budget: no cap.
+        assert_eq!(
+            rlimit_of(&replay_worker_budget_from(None, None, 8, 4096, false)),
+            None
+        );
+        // 4 GiB budget, 2 GiB workers: two workers, a 2048 MiB share, x2 headroom.
+        let b = replay_worker_budget_from(None, Some(4096), 8, 2048, false);
+        assert_eq!(b.parallelism, 2);
+        assert_eq!(b.per_worker_memory_mb, Some(2048));
+        assert_eq!(rlimit_of(&b), Some(4096));
+        // A sub-floor share still gets the generous floor cap: a REAL limit where a tight
+        // budget would otherwise derive an unusable one, while width and batch sizing enforce
+        // the real share.
+        let tight = replay_worker_budget_from(None, Some(1024), 8, 256, false);
+        assert_eq!(tight.per_worker_memory_mb, Some(256));
+        assert_eq!(rlimit_of(&tight), Some(4096));
+        // Monotone in the budget: a bigger share never shrinks the cap.
+        let roomy = replay_worker_budget_from(Some(4), Some(12_288), 8, 2048, false);
+        assert_eq!(roomy.per_worker_memory_mb, Some(3072));
+        assert_eq!(rlimit_of(&roomy), Some(6144));
+        // The headroom multiply saturates instead of overflowing.
+        assert_eq!(rlimit_mb_for_worker_share(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_worker_rlimit_reaches_the_spawned_process() {
+        // The per-worker memory cap is a real `RLIMIT_DATA` on the spawned worker, not an
+        // advisory ceiling (`ulimit -d` reports it in KiB). The address space stays uncapped
+        // by default: the worker's mmapped (file-backed) `.olean` closure lives in AS but not
+        // under `RLIMIT_DATA`, which meters writable private mappings (heap, malloc arenas,
+        // pthread stacks).
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ulimit -d; ulimit -v"]);
+        ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, 512);
+        let out = cmd.output().expect("spawn sh under the worker rlimit");
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let mut lines = text.lines().map(str::trim);
+        assert_eq!(
+            lines.next(),
+            Some((512u64 * 1024).to_string().as_str()),
+            "RLIMIT_DATA must be the 512 MiB per-worker cap: {text}"
+        );
+        let as_line = lines.next().unwrap_or_default();
+        assert!(
+            as_line == "unlimited"
+                || as_line
+                    .parse::<u64>()
+                    .map(|kb| kb > 512 * 1024)
+                    .unwrap_or(false),
+            "RLIMIT_AS must not be capped to the budget share by default: {as_line}"
+        );
+
+        // Opt-in: an explicit multiplier caps RLIMIT_AS at a generous multiple of the cap.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_WORKER_RLIMIT_AS_MULTIPLIER");
+        std::env::set_var("TURBO_LEAN_WORKER_RLIMIT_AS_MULTIPLIER", "4");
+        let mut cmd2 = Command::new("sh");
+        cmd2.args(["-c", "ulimit -v"]);
+        ReplayWorkerBudget::apply_worker_rlimit(&mut cmd2, 512);
+        let out2 = cmd2.output();
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_WORKER_RLIMIT_AS_MULTIPLIER", v),
+            None => std::env::remove_var("TURBO_LEAN_WORKER_RLIMIT_AS_MULTIPLIER"),
+        }
+        let out2 = out2.expect("spawn sh under the AS opt-in");
+        assert!(out2.status.success(), "{out2:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout).trim(),
+            (4u64 * 512 * 1024).to_string(),
+            "opt-in RLIMIT_AS = multiplier x the per-worker cap"
         );
     }
 

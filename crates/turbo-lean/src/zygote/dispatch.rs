@@ -956,6 +956,15 @@ pub(super) fn eval_with_zygote_pool_attempt(
     } else {
         worker_rss_limit_mb.max(2048)
     };
+    // H2.3: under an EXPLICIT memory budget (`TURBO_LEAN_WORKER_RSS_LIMIT_MB`, the share
+    // `export_replay_worker_budget` advertises per worker, or `TURBO_LEAN_MAX_MEMORY_MB`), the
+    // advertised share also binds each fresh worker as a hard `RLIMIT_DATA`: the RSS watchdog
+    // below only samples between polls, while the rlimit stops an allocation burst in the child
+    // itself and survives `exec`. Unbudgeted runs spawn uncapped — their governor-derived
+    // ceiling is a recycling hint, not an operator-chosen cap.
+    let spawn_rlimit_mb = (std::env::var("TURBO_LEAN_WORKER_RSS_LIMIT_MB").is_ok()
+        || std::env::var("TURBO_LEAN_MAX_MEMORY_MB").is_ok())
+    .then(|| rlimit_mb_for_worker_share(effective_rss_limit_mb));
     let spawn_zygote_worker = || -> Result<ZygoteChild> {
         let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
         let lean_bin = tools.lean.as_path();
@@ -1048,6 +1057,11 @@ pub(super) fn eval_with_zygote_pool_attempt(
             "TURBO_LEAN_STAGING_DIR",
             crate::shm_cache::staging_shm_dir(),
         );
+        // H2.3: a budgeted spawn caps the worker's advertised share as a real `RLIMIT_DATA`;
+        // unbudgeted paths spawn uncapped and keep the RSS watchdog as the only ceiling.
+        if let Some(mb) = spawn_rlimit_mb {
+            ReplayWorkerBudget::apply_worker_rlimit(&mut cmd, mb);
+        }
         let (owner, lifetime) = std::sync::mpsc::channel();
         let (send_child, receive_child) = std::sync::mpsc::sync_channel(1);
         std::thread::spawn(move || {
@@ -1343,11 +1357,14 @@ pub(super) fn eval_with_zygote_pool_attempt(
             if let Some(entry) = entry {
                 entry.touch();
                 let mut master = entry.worker.lock().map_err(|_| anyhow::anyhow!("Zygote master poisoned"))?;
-                if let Ok(mut worker) = master.fork_clone(deadline) {
-                    mark_closure_snapshot_used(host_closure_digest);
-                    worker.cold_import_us = master.cold_import_us.take();
-                    worker._master = Some(entry.clone());
-                    return Ok(worker);
+                match master.fork_clone(deadline) {
+                    Ok(mut worker) => {
+                        mark_closure_snapshot_used(host_closure_digest);
+                        worker.cold_import_us = master.cold_import_us.take();
+                        worker._master = Some(entry.clone());
+                        return Ok(worker);
+                    }
+                    Err(e) => eprintln!("Zygote clone failed: {e:#}; evicting the master and starting a plain worker"),
                 }
                 drop(master);
                 let mut map = masters.lock().unwrap_or_else(|e| e.into_inner());

@@ -42,6 +42,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,9 +53,17 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fuzz_lcnf_conformance as fuzz_san
+import host_arch
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_CORE_BIN = ROOT / "lean" / ".lake" / "build" / "bin" / "lean-native-core"
+
+# The live CAbiEmit/compile-llvm legs emit IR for the HOST CPU (the objects are
+# linked into host-native ASan/UBSan harnesses), in the Lean `TargetArch`
+# spelling; the aarch64 triple/datalayout pair mirrors the Rust-side
+# `builtin_fastcheck_cpu_target` (crates/turbo-lean/src/gpu_fastcheck.rs) and
+# `TargetArch.llvmTriple`/`dataLayout` (lean/LeanNative/IR/Types.lean).
+HOST_ARCH = host_arch.host_target_arch()
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -122,11 +131,87 @@ def find_host_clangxx() -> str | None:
     return None
 
 
+# The core binary's LLVM backend emits a `memory(none)` attribute group (LLVM 16+
+# syntax). clang 15 cannot parse it ("error: unterminated attribute group"), so a
+# system clang can compile that IR only from LLVM 16 on.
+MIN_SYSTEM_CLANG_MAJOR = 16
+_CLANG_IR_PROBE = (
+    "define void @turbo_lean_clang_probe() #0 {\n"
+    "entry:\n"
+    "  ret void\n"
+    "}\n"
+    "attributes #0 = { memory(none) }\n"
+)
+_clang_ir_probe_cache: dict[str, bool] = {}
+
+
+def clang_version_major(clang_bin: str) -> int | None:
+    """Major number of a `clang version N` banner, or None when it cannot be read."""
+    try:
+        out = subprocess.run(
+            [clang_bin, "--version"], check=True, capture_output=True, text=True, timeout=30
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"clang version (\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def clang_can_compile_emitted_ir(clang_bin: str) -> bool:
+    """Functional decider: compile a one-function `.ll` carrying a `memory(none)`
+    attribute group, the way the core binary's LLVM backend emits it, to an
+    object. Covers Apple clang, whose banner major is not the LLVM major, and
+    wrappers whose banner the version parse cannot read. Cached per clang path
+    in-process."""
+    cached = _clang_ir_probe_cache.get(clang_bin)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="turbo_clang_ir_probe_") as tmp:
+            ll = Path(tmp) / "probe.ll"
+            ll.write_text(_CLANG_IR_PROBE, encoding="utf-8")
+            res = subprocess.run(
+                [clang_bin, "-Wno-override-module", "-c", str(ll), "-o", os.devnull],
+                capture_output=True,
+                text=True,
+                # A wrapper (ccache, a site shim) that blocks on a lock would
+                # otherwise hang the whole gate.
+                timeout=30,
+            )
+            ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _clang_ir_probe_cache[clang_bin] = ok
+    return ok
+
+
 def find_host_clang() -> str | None:
+    """Resolve the clang that compiles the core binary's emitted LLVM IR.
+
+    The emitted IR carries a `memory(none)` attribute group (LLVM 16+ syntax),
+    so a bare "first clang on the PATH" pick breaks on clang 15 hosts with
+    "unterminated attribute group". Precedence: a `CLANG` override (used as
+    given; an unusable override fails closed instead of falling through), then
+    the first system clang that can parse that IR (a banner major >=
+    `MIN_SYSTEM_CLANG_MAJOR` is the fast path, otherwise the functional
+    `memory(none)` probe decides), then the bundled clang of the Lean toolchain
+    that `find_lean_prefix` resolves. Only the IR-to-object compile uses this
+    clang, so the bundled clang's missing sanitizer runtimes do not matter
+    here; the harness link goes through `find_host_clangxx`."""
+    override = os.environ.get("CLANG")
+    if override:
+        p = Path(override)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        return None
     for cand in (
-        os.environ.get("CLANG"),
         "/usr/bin/clang",
+        "/usr/bin/clang-16",
+        "/usr/bin/clang-17",
         "/usr/bin/clang-18",
+        "/usr/bin/clang-19",
+        "/usr/bin/clang-20",
         shutil.which("clang"),
         shutil.which("clang-18"),
     ):
@@ -135,8 +220,16 @@ def find_host_clang() -> str | None:
         if ".elan" in cand or "caches/elan" in cand:
             continue
         p = Path(cand)
-        if p.is_file() and os.access(p, os.X_OK):
+        if not (p.is_file() and os.access(p, os.X_OK)):
+            continue
+        major = clang_version_major(cand)
+        if (major is not None and major >= MIN_SYSTEM_CLANG_MAJOR) or clang_can_compile_emitted_ir(cand):
             return str(p)
+    lean_prefix = find_lean_prefix()
+    if lean_prefix is not None:
+        bundled = lean_prefix / "bin" / "clang"
+        if bundled.is_file() and os.access(bundled, os.X_OK):
+            return str(bundled)
     return None
 
 
@@ -677,7 +770,7 @@ def run_sanitizer_suite(
 
         if core_path is not None:
             subprocess.run(
-                [str(core_path), "emit-cabi-bindings", "--canonical-benchmark", "--arch", "x86_64", "--emit-header", str(hdr_path)],
+                [str(core_path), "emit-cabi-bindings", "--canonical-benchmark", "--arch", HOST_ARCH, "--emit-header", str(hdr_path)],
                 cwd=ROOT,
                 check=True,
                 capture_output=True,
@@ -687,7 +780,7 @@ def run_sanitizer_suite(
             asan_ll_path = tmpdir / "canonical.asan.ll"
             obj_path = tmpdir / "canonical.asan.o"
             subprocess.run(
-                [str(core_path), "compile-llvm", "--canonical-benchmark", "--arch", "x86_64", "-o", str(ll_path)],
+                [str(core_path), "compile-llvm", "--canonical-benchmark", "--arch", HOST_ARCH, "-o", str(ll_path)],
                 cwd=ROOT,
                 check=True,
                 capture_output=True,
@@ -928,7 +1021,7 @@ class HeapObjSanitizerSelfTests(unittest.TestCase):
                 "#endif\n''', encoding='utf-8')\n"
                 "elif args[0] == 'compile-llvm':\n"
                 "    out = Path(args[args.index('-o') + 1])\n"
-                "    out.write_text('''target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
+                "    ir = '''target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n"
                 "target triple = \"x86_64-unknown-linux-gnu\"\n"
                 "declare void @lean_native_evm_sload(ptr, ptr, ptr)\n"
                 "declare void @lean_native_evm_sstore(ptr, ptr, ptr)\n"
@@ -971,10 +1064,48 @@ class HeapObjSanitizerSelfTests(unittest.TestCase):
                 "  %par = call i64 @lean_native_trm_matryoshka_parity_u64(i64 7)\n"
                 "  ret void\n"
                 "}\n"
-                "attributes #0 = { nounwind uwtable \"target-cpu\"=\"x86-64-v2\" }\n''', encoding='utf-8')\n",
+                "attributes #0 = { nounwind uwtable \"target-cpu\"=\"x86-64-v2\" }\n'''\n"
+                # Arch parameterization keyed on the --arch argument the mock is HANDED,
+                # and FAIL CLOSED without one (a silent x86_64 default would hide a
+                # regression of run_sanitizer_suite's HOST_ARCH plumbing on x86 hosts):
+                # for arm64 the mock emits the triple/datalayout/attribute footer that
+                # `compile-llvm --arch arm64` produces; for x86_64 the IR bytes are
+                # identical to the literal above.
+                "    if '--arch' not in args:\n"
+                "        sys.exit('mock-core: --arch is required')\n"
+                "    arch = args[args.index('--arch') + 1]\n"
+                "    if arch in ('arm64', 'aarch64'):\n"
+                "        ir = ir.replace('e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128', 'e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128')\n"
+                "        ir = ir.replace('x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu')\n"
+                "        ir = ir.replace('\"target-cpu\"=\"x86-64-v2\"', '\"target-features\"=\"+v8.2a,+neon,+fp-armv8,+fullfp16,+fp16fml,+dotprod,+lse\"')\n"
+                "    out.write_text(ir, encoding='utf-8')\n",
                 encoding="utf-8",
             )
             mock_core.chmod(0o755)
+            # The mock must honor the --arch it is HANDED, not the machine it
+            # happens to run on; otherwise this test cannot catch a regression
+            # of the HOST_ARCH plumbing in run_sanitizer_suite.
+            for req_arch, needle in (
+                ("arm64", 'target triple = "aarch64-unknown-linux-gnu"'),
+                ("x86_64", 'target triple = "x86_64-unknown-linux-gnu"'),
+            ):
+                probe_ll = Path(tmp) / f"mock_probe.{req_arch}.ll"
+                subprocess.run(
+                    [sys.executable, str(mock_core), "compile-llvm", "--arch", req_arch, "-o", str(probe_ll)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertIn(needle, probe_ll.read_text(encoding="utf-8"))
+            # Without --arch the mock must fail closed (no silent x86_64 default),
+            # so run_sanitizer_suite regressing to an arch-less invocation turns
+            # this self-test red on every host, not only on arm64.
+            no_arch = subprocess.run(
+                [sys.executable, str(mock_core), "compile-llvm", "-o", str(Path(tmp) / "noarch.ll")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(no_arch.returncode, 0, "mock must fail closed without --arch")
             report = run_sanitizer_suite(core_bin_arg=str(mock_core), require_tsan=False)
             self.assertTrue(report["ok"], json.dumps(report, indent=2))
             self.assertGreater(report["asanLsnUbsanClean"]["payload"]["kernelOut"], 0)

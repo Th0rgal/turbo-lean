@@ -6715,6 +6715,82 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn test_explicit_worker_budget_caps_worker_rlimit_data() {
+        // An explicit per-worker budget (`TURBO_LEAN_WORKER_RSS_LIMIT_MB`, the value
+        // `export_replay_worker_budget` advertises to workers) must reach the real zygote
+        // worker as a hard `RLIMIT_DATA` of `max(share, floor) x headroom`, not only as the
+        // parent-side RSS watchdog ceiling. Re-exec so the env is process-wide for the
+        // child alone and parallel tests never observe it.
+        if std::env::var_os("TURBO_LEAN_TEST_WORKER_RLIMIT_CHILD").is_none() {
+            let staging = std::env::temp_dir()
+                .join(format!("turbo-worker-rlimit-staging-{}", std::process::id()));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "zygote::tests::test_explicit_worker_budget_caps_worker_rlimit_data",
+                    "--nocapture",
+                ])
+                .env("TURBO_LEAN_TEST_WORKER_RLIMIT_CHILD", "1")
+                .env("TURBO_LEAN_WORKER_RSS_LIMIT_MB", "3000")
+                .env("TURBO_LEAN_STAGING_DIR", &staging)
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(staging);
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let (dir, store, mut env, lean) =
+            open_test_zygote_env("worker_rlimit_cap").expect("Lean toolchain");
+        crate::shm_cache::ensure_verified_private_staging_dir(None).expect("private staging");
+        fs::write(dir.join("RlimitSeed.olean"), compile_test_olean(&lean, &dir,
+            "RlimitSeed", "def rlimitSeed : Nat := 7\n")).unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+            &env["LEAN_PATH"], &env, &lean,
+            "import RlimitSeed\ntheorem rlimit_ok : rlimitSeed = 7 := rfl\n",
+            &["rlimit_ok".into()], None, &[]).unwrap();
+        // Must-not-flag control: real work still completes under the derived cap.
+        assert!(reply.ok, "{:?}", reply.errors);
+        // Every live worker of this run was spawned under the explicit 3000 MiB share, so its
+        // `RLIMIT_DATA` must read `max(3000, 2048) x 2` MiB; before enforcement the line reads
+        // `unlimited`.
+        let expect_bytes = 3000u64 * 2 * 1024 * 1024;
+        let mut pids: Vec<u32> = ZYGOTE_POOL
+            .get()
+            .expect("the eval must initialize the worker pool")
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .map(|w| w.pid())
+            .collect();
+        if let Some(masters) = ZYGOTE_MASTERS.get() {
+            pids.extend(masters.lock().unwrap().values().map(|w| w.pid));
+        }
+        assert!(!pids.is_empty(), "the eval must leave a live worker to inspect");
+        for pid in pids {
+            let limits = fs::read_to_string(format!("/proc/{pid}/limits")).unwrap();
+            let data_line = limits
+                .lines()
+                .find(|l| l.starts_with("Max data size"))
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                data_line.contains(&expect_bytes.to_string()),
+                "worker {pid} must run under the {expect_bytes}-byte RLIMIT_DATA derived from \
+                 the advertised 3000 MiB share: {data_line}"
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn test_zygote_cow_fork_concurrent_pool_miss() {
         if std::env::var_os("TURBO_LEAN_TEST_POOL_TEARDOWN").is_none() {
             let output = Command::new(std::env::current_exe().unwrap())
@@ -6763,6 +6839,55 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                 assert!(!Path::new(&format!("/proc/{pid}")).exists(), "worker {pid} must be killed and reaped");
             }
         }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn test_zygote_fork_clone_uses_short_socket_dir_under_long_staging_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let Some(long) = std::env::var_os("TURBO_LEAN_TEST_LONG_STAGING_ROOT").map(PathBuf::from) else {
+            // The staging override and the master registry are process-wide, so run in a child.
+            let id = std::process::id();
+            let short = PathBuf::from(format!("/dev/shm/turbo-clone-short-{id}"));
+            let scratch = std::env::temp_dir().join(format!("turbo-clone-long-{id}"));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "zygote::tests::test_zygote_fork_clone_uses_short_socket_dir_under_long_staging_root", "--nocapture"])
+                .env("TURBO_LEAN_STAGING_DIR", &short)
+                .env("TURBO_LEAN_TEST_LONG_STAGING_ROOT", scratch.join("s".repeat(90)))
+                .output().unwrap();
+            let _ = fs::remove_dir_all(short);
+            let _ = fs::remove_dir_all(scratch);
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        // Even the shortest `<root>/fork-sockets/clone-<pid>-<n>.err` must overflow the old 104-byte limit.
+        assert!(long.join("fork-sockets").join("clone-1-0.err").as_os_str().as_bytes().len() >= 104);
+        let (dir, store, mut env, lean) = open_test_zygote_env("clone_long_staging").expect("Lean toolchain");
+        crate::shm_cache::ensure_verified_private_staging_dir(None).expect("private staging");
+        fs::write(dir.join("LongSock.olean"), compile_test_olean(&lean, &dir, "LongSock", "def longSockSeed : Nat := 7\n")).unwrap();
+        env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
+        let eval = |name: &str| {
+            let cloned = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = cloned.clone();
+            digest_test_hooks::set("cloned_worker_request", move || seen.set(true));
+            let code = format!("import LongSock\ntheorem {name} : longSockSeed = 7 := rfl\n");
+            let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], &env, &lean, &code, &[name.to_string()], None, &[]).unwrap();
+            digest_test_hooks::clear();
+            assert!(reply.ok, "{:?}", reply.errors);
+            cloned.get()
+        };
+        assert!(eval("long_sock_warm"), "control: a short staging root must serve the request from a clone");
+        let master = ZYGOTE_MASTERS.get().unwrap().lock().unwrap().values().next().cloned().expect("warm master");
+        std::env::set_var("TURBO_LEAN_STAGING_DIR", &long);
+        let clone = master.worker.lock().unwrap()
+            .fork_clone(std::time::Instant::now() + std::time::Duration::from_secs(30))
+            .expect("fork_clone under a long staging root");
+        drop(clone);
+        assert!(eval("long_sock_request"), "request must execute in a fork clone under a long staging root");
+        assert!(!ZYGOTE_MASTERS.get().unwrap().lock().unwrap().is_empty(), "the master must stay cached");
+        clear_zygote_pool();
+        drop(master);
         let _ = fs::remove_dir_all(dir);
     }
 

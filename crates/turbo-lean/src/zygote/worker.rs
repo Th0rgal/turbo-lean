@@ -624,11 +624,20 @@ impl ZygoteWorkerProcess {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use std::os::unix::ffi::OsStrExt;
         let sock_dir = private_staging_child("fork-sockets")?;
-        let path = sock_dir.join(format!(
+        let name = format!(
             "clone-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        );
+        let mut path = sock_dir.join(&name);
+        if path.with_extension("err").as_os_str().as_bytes().len() >= 104 {
+            // The Lean clone child connects to the raw path (`sun_path` holds 108 bytes), so a
+            // `/proc/self/fd` alias cannot shorten it: bind in a short private directory instead.
+            let short_dir = PathBuf::from(format!("/dev/shm/turbo-lean-forksock-{}", unsafe { libc::geteuid() }));
+            crate::shm_cache::ensure_private_dir_all(&short_dir)
+                .with_context(|| format!("create clone socket directory {}", short_dir.display()))?;
+            path = short_dir.join(&name);
+        }
         anyhow::ensure!(
             path.with_extension("err").as_os_str().as_bytes().len() < 104,
             "clone socket path too long"
