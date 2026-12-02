@@ -484,6 +484,40 @@ mod tests {
         Ok(())
     }
 
+    /// `moreLeancArgs` / `moreLinkArgs` only feed Lake's `.c.o` / link steps, never the `.olean`
+    /// trace, so a Lake-built `.olean` of such a library stays importable (lfglabs-dev/verity
+    /// `lean_lib Compiler` with `moreLeancArgs := #["-O0"]`); a source edit is still stale.
+    #[test]
+    fn test_lake_built_olean_of_lib_with_native_flags_is_fresh() -> Result<()> {
+        let _guard = native_build_env_guard();
+        let tree = crate::worktree_test_support::LakeTree::imports("native_flags_fresh")?;
+        fs::write(
+            tree.project.join("lakefile.toml"),
+            "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\n\
+             globs = [\"P.+\"]\nmoreLeancArgs = [\"-O0\"]\nmoreLinkArgs = [\"-s\"]\n",
+        )?;
+        // Build from scratch so the `.olean`s are newer than the lakefile, as on a CI checkout.
+        fs::remove_dir_all(tree.project.join(".lake"))?;
+        tree.lake(&["build", "P"])?;
+        let cfg = resolve_project_config(&tree.project)?;
+        let spec = resolve_module_in_package(&cfg.root_pkg, true, "P.Middle").unwrap();
+        assert!(spec.native_unsupported.is_some() && spec.link_unsupported.is_some());
+        for module in ["P.A", "P.Middle", "P.Target"] {
+            assert!(
+                !root_pkg_lake_module_stale(&cfg, &mut LakeClosureCache::default(), module),
+                "Lake-built {module} reported stale"
+            );
+        }
+        tree.stale_import()?;
+        for module in ["P.A", "P.Middle", "P.Target"] {
+            assert!(
+                root_pkg_lake_module_stale(&cfg, &mut LakeClosureCache::default(), module),
+                "{module} accepted over an edited P/A.lean"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_post_lake_refresh_rejects_untracked_stamp_inputs() -> Result<()> {
         let _guard = native_build_env_guard();
