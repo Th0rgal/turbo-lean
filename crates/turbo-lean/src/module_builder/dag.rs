@@ -7766,6 +7766,35 @@ pub(crate) fn lib_can_build_module(lib: &LeanLibConfig, mod_name: &str) -> bool 
             .iter()
             .any(|r| (mod_name == r || under(mod_name, r)) && matches(r))
 }
+
+/// Whether every source `lib` can build lies under a `[project] exclude` pattern (root file and,
+/// for `.submodules` / `.andSubmodules` globs, the submodule directory). Such a lib is outside
+/// the project's verification scope, like the files `collect_project_lean_files` skips.
+pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let mut lib_src = pkg.src_dir.clone();
+    if let Some(sd) = &lib.src_dir {
+        lib_src = lib_src.join(sd);
+    }
+    let rel = |m: &str, ext: &str| {
+        lib_src
+            .join(format!("{}{ext}", module_name_to_rel_slash(m)))
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    !lib.globs.is_empty()
+        && lib.globs.iter().all(|g| match g {
+            GlobSpec::One(m) => crate::splitter::rel_path_excluded(&rel(m, ".lean")),
+            GlobSpec::Submodules(p) => crate::splitter::rel_path_excluded(&rel(p, "")),
+            GlobSpec::AndSubmodules(p) => {
+                crate::splitter::rel_path_excluded(&rel(p, ".lean"))
+                    && crate::splitter::rel_path_excluded(&rel(p, ""))
+            }
+        })
+}
+
 pub(crate) fn resolve_module_in_package(
     pkg: &PackageConfig,
     is_root_pkg: bool,
