@@ -212,4 +212,89 @@ private def checkCompressScalarShadowing : Lean.CoreM Bool := do
   unless (← checkCompressScalarShadowing) do
     Lean.throwError "compressScalarCode outer-scope shadowing regression failed!"
 
+/-! Test 7 (P2 slice 1): join-point chains, the `lit10` / `keyAt` shape. Each join point compares its
+    argument and jumps to the next one on two branches, so inlining every jump doubles the lowered
+    code per level. The driver lowers a body once (`lowerRealLCNFDeclWithState`) and rejects,
+    without lowering, a declaration whose jp-inlined size exceeds `jpExpansionBudget`. -/
+
+/-- `n` nested join points over a `UInt64` argument: join point `j` (innermost `j = 0` returns)
+    jumps twice to join point `j - 1`. -/
+private def jpChainDecl (n : Nat) : Decl .impure :=
+  let u64 := ImpureType.uint64
+  let bTy := mkConst ``Bool
+  let ciF : CtorInfo := { name := ``Bool.false, cidx := 0, size := 0, usize := 0, ssize := 0 }
+  let ciT : CtorInfo := { name := ``Bool.true, cidx := 1, size := 0, usize := 0, ssize := 0 }
+  -- join point `j` uses fvars `1000 + 10 * j + {0..5}`
+  let jpOf (j : Nat) : FunDecl .impure :=
+    let b := 1000 + 10 * j
+    let body : Code .impure :=
+      if j == 0 then
+        .let (mkLet (b + 2) u64 (.lit (.uint64 1))) <|
+        .let (mkLet (b + 3) u64 (.fap ``UInt64.add #[.fvar (fv (b + 1)), .fvar (fv (b + 2))] rfl)) <|
+        .return (fv (b + 3))
+      else
+        let next := fv (1000 + 10 * (j - 1))
+        .let (mkLet (b + 2) bTy (.fap `UInt64.blt #[.fvar (fv (b + 1)), .fvar (fv 2)] rfl)) <|
+        .cases (Cases.mk ``Bool u64 (fv (b + 2)) #[
+          .ctorAlt ciF (.let (mkLet (b + 3) u64 (.lit (.uint64 3))) <|
+            .let (mkLet (b + 4) u64 (.fap ``UInt64.add #[.fvar (fv (b + 1)), .fvar (fv (b + 3))] rfl)) <|
+            .jmp next #[.fvar (fv (b + 4))]) rfl,
+          .ctorAlt ciT (.let (mkLet (b + 5) u64 (.fap ``UInt64.add #[.fvar (fv (b + 1)), .fvar (fv (b + 1))] rfl)) <|
+            .jmp next #[.fvar (fv (b + 5))]) rfl])
+    FunDecl.mk (fv (1000 + 10 * j)) (.num `jp j) #[mkParam (1000 + 10 * j + 1) u64] u64 body
+  let entry : Code .impure := .jmp (fv (1000 + 10 * (n - 1))) #[.fvar (fv 1)]
+  let body := (List.range n).foldr (fun j k => .jp (jpOf j) k) entry
+  mkDecl `test_jp_chain #[mkParam 1 u64, mkParam 2 u64] u64 body
+
+/-- Reference run of join point `j` of `jpChainDecl` on `(x, lim)`; the entry jumps to `j = n - 1`. -/
+private def jpChainRef : Nat → UInt64 → UInt64 → UInt64
+  | 0, x, _ => x + 1
+  | j + 1, x, lim => jpChainRef j (if x < lim then x + x else x + 3) lim
+
+/-- jp-inlined size of join point `j`'s body: 3 nodes for `j = 0`, then `2 * prev + 7`. -/
+private def jpBodySize : Nat → Nat
+  | 0 => 3
+  | j + 1 => 2 * jpBodySize j + 7
+
+-- `jpExpandedSize` is exact (entry jump + `n` jp nodes) and linear-time, even where the expansion is
+-- astronomically large.
+#guard (List.range 12).all fun n =>
+  match jpChainDecl (n + 1) with
+  | { value := .code c, .. } => jpExpandedSize {} c == jpBodySize n + 1 + (n + 1)
+  | _ => false
+#guard match jpChainDecl 40 with
+  | { value := .code c, .. } => jpExpandedSize {} c == jpBodySize 39 + 41
+  | _ => false
+#guard jpBodySize 12 < jpExpansionBudget && jpExpansionBudget < jpBodySize 39
+
+-- The proved lowering agrees with the reference semantics on a shallow chain …
+#guard checkDeclParity 4096 { arch := .x86_64 } (jpChainDecl 4) [.u64 1, .u64 10]
+  (.u64 (jpChainRef 3 1 10))
+#guard checkDeclParity 4096 { arch := .x86_64 } (jpChainDecl 4) [.u64 7, .u64 6]
+  (.u64 (jpChainRef 3 7 6))
+-- … and the driver's single lowering returns exactly `lowerRealLCNFDecl`'s declaration.
+#guard
+  match lowerRealLCNFDeclWithState 4096 { arch := .x86_64 } (jpChainDecl 4) "c4",
+        lowerRealLCNFDecl 4096 { arch := .x86_64 } (jpChainDecl 4) "c4" with
+  | .ok (d1, _), .ok d2 => d1 == d2
+  | _, _ => false
+
+/-- Driver run on a `n`-deep chain: `none` if it lowers, `some reason` if it is rejected. -/
+private def ingestJpChain (n : Nat) : Lean.CoreM (Option String) := do
+  try
+    let _ ← ingestImpureDeclViaReal (jpChainDecl n)
+    return none
+  catch e => return some (← e.toMessageData.toString)
+
+-- A 6-deep chain lowers through the driver; a 40-deep one (≈ 2^40 inlined nodes, `keyAt`-like) is
+-- rejected by the expansion guard before lowering. Without the guard the second call never returns.
+#eval show Lean.CoreM Unit from do
+  if let some r ← ingestJpChain 6 then
+    Lean.throwError s!"6-deep join-point chain should lower, got: {r}"
+  match ← ingestJpChain 40 with
+  | none => Lean.throwError "40-deep join-point chain must be rejected by the expansion guard"
+  | some r =>
+    unless (r.splitOn "Unsupported join-point expansion").length > 1 do
+      Lean.throwError s!"40-deep join-point chain rejected for the wrong reason: {r}"
+
 end LeanNative.Tests.RealLCNFBridgeTests

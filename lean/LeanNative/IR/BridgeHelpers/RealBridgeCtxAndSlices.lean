@@ -22,6 +22,22 @@ partial def codeAstFuel (code : Lean.Compiler.LCNF.Code .impure) : Nat :=
     c.alts.foldl (fun acc alt => acc + codeAstFuel alt.getCode + 4) (c.alts.size + 4)
   | .jmp _ _ | .return _ | .unreach _ => 4
 
+/-- Number of LCNF nodes `RealLCNFBridge.lowerImpureStepPure` visits once every `Code.jmp` is replaced by
+    its join point's body (the lowering inlines join points at each jump). Linear in the code: each join
+    point's expanded size is computed once and looked up at its jumps. -/
+partial def jpExpandedSize (jps : Std.HashMap Lean.FVarId Nat) : Lean.Compiler.LCNF.Code .impure → Nat
+  | .let _ k | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => jpExpandedSize jps k + 1
+  | .fun d k _ => jpExpandedSize jps d.value + jpExpandedSize jps k + 1
+  | .jp d k => jpExpandedSize (jps.insert d.fvarId (jpExpandedSize jps d.value)) k + 1
+  | .jmp f _ => jps.getD f 0 + 1
+  | .cases c => c.alts.foldl (fun acc alt => acc + jpExpandedSize jps alt.getCode) 1
+  | .return _ | .unreach _ => 1
+
+/-- Budget on `jpExpandedSize`: past it the bridge rejects the declaration instead of inlining join points
+    exponentially often (LNIR has no shared join point yet). -/
+def jpExpansionBudget : Nat := 100000
+
 private def collectArgFVarsImpure (acc : List Lean.FVarId) : Lean.Compiler.LCNF.Arg .impure → List Lean.FVarId
   | .fvar id => if acc.contains id then acc else acc ++ [id]
   | _ => acc
@@ -442,7 +458,8 @@ def attachBaseDeclFactsM (declName : Lean.Name) (d : LNIRDecl) : Lean.CoreM LNIR
   let merged := (sigFacts ++ baseFacts).foldl LeanNative.IR.consFact d.retainedFacts
   return { d with retainedFacts := merged }
 
-/-- Delegate `Decl .impure` lowering directly to `RealLCNFBridge.lowerRealLCNFDecl` (backed by `lowerRealLCNFDecl_sound`). -/
+/-- Delegate `Decl .impure` lowering to `RealLCNFBridge.lowerRealLCNFDeclWithState`, whose declaration is
+    `lowerRealLCNFDecl`'s (`lowerRealLCNFDeclWithState_fst`, backed by `lowerRealLCNFDecl_sound`). -/
 def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64)
     (allowRcAdt : Bool := false) : Lean.CoreM LNIRDecl := do
@@ -513,21 +530,22 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- (`selfDeclName` is a `localCallees` entry); `H1.recRefinement` covers self cycles exactly
       -- like mutual ones, since `ModuleCallees` only requires the callee be a module symbol.
       checkImpureLetTypesM c
+      let expanded := jpExpandedSize {} c
+      if expanded > jpExpansionBudget then
+        Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"
       let knownCtors := collectFVarCtors c
       let typeExprs := decl.type :: (decl.params.toList.map (·.type) ++ collectCodeTypeExprs [] c)
       let (ctors, callees) := collectCodeCtorAndCalleeNames [] [] c
       let ctx ← buildRealBridgeCtxM typeExprs (ctors ++ knownCtors.toList.map Prod.snd)
         callees paramTypeMap knownCtors.toList
       let fuel := codeAstFuel c + decl.params.size + 64
-      match RealLCNFBridge.lowerRealLCNFDecl fuel ctx decl metaInfo.mangledSymbol with
-      | .ok d =>
-        let rstAfter := (RealLCNFBridge.internRealParams ctx {} decl.params.toList).2
-        let (nextAfter, endVarTypes) := match RealLCNFBridge.lowerRealLCNFCode fuel ctx rstAfter c with
-          | .ok (_, rstEnd) => (rstEnd.nextVarId, rstEnd.varTypes)
-          | .error _ => (d.params.length + 16, rstAfter.varTypes)
+      -- One lowering: `lowerRealLCNFDeclWithState_fst` makes `d` exactly `lowerRealLCNFDecl`'s result.
+      match RealLCNFBridge.lowerRealLCNFDeclWithState fuel ctx decl metaInfo.mangledSymbol with
+      | .ok (d, rstEnd) =>
+        let (nextAfter, endVarTypes) := (rstEnd.nextVarId, rstEnd.varTypes)
         modify fun s => {
           s with
-          varTypes := endVarTypes.foldl (fun m (v, t) => m.insert v t) s.varTypes
+          varTypes := endVarTypes.foldl (fun m v t => m.insert v t) s.varTypes
           nextVarId := max s.nextVarId (nextAfter + 4) }
         let compressedCand ← compressScalarCode d.body
         let candRetTy := match inferReturnedType compressedCand with | some (.tuple fs) => .tuple fs | _ => d.retTy

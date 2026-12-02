@@ -145,7 +145,7 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "5d075c072959fa42f23f28eab41c4668295c383e7a6b3ddde409d7fad90c53a9",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "098b55cb2df330fd57bd51c2132f0777c26eaf4480b1f5917c1ab3bb29dbd2fb",
     "lean/LeanNative/IR/RealLCNFSemantics.lean": "90813310042aa277a8b5b5f149d76636050c1fd761221aeb4a623f497299c791",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "19c8f2857d4c1dc4b80c9561f51fb4c1dc329396bbfdf6a69d7391a0838e3231",
     "lean/LeanNative/Proofs/RealLCNFBridge/CallTable.lean": "96ae1e930d1d93e5e26f74683c2625c9099ba9936e7b9eb37181568391d2eadb",
@@ -154,7 +154,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/JpTag.lean": "875b89032c21622531296cffa198da49c76812d5847f3399cb7d6a9dd9b7adfc",
     "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "5efc56c423b0b285195141a29a85b04adc1f3372ad353f39fe16ff8a6656dc1a",
     "lean/LeanNative/Proofs/RealLCNFBridge/LocalCall.lean": "5f3b064cb26c31d6fae8d34227fa6c9aa0b583bcc3b6f46805f037600360e4e1",
-    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "5be25694dbcee0acd98ebeaf24e031d039ecb40f4989969a3420e151201a1d54",
+    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "d6b334e2ee15e7bcc7f94c766ea3c6bdc37fc0c35dd7b52e3d593ff66f287e48",
     "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "46fc6733ef66bdc5b0d365fdc80141adb1915d8ee048f418eee1c8d5ad9518ec",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepCases.lean": "cbd9f23cb0132b409a1a0ac917b4824d1c462aa8694e5a639222487d406b5fb1",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "100de2408f76c9fdda3bd1f15e0f38137d7b77b2c2efcd8b497b3bb8cf167386",
@@ -162,7 +162,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "2b93e9817d5f2990dc4855e5216a472c654a2ad4ccfc1d9f59501ac1b1446f84",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "930006f917dc618b7e9bc0ff87d687e6f82fe593a07e71309fa1677744daa4b4",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "a33fd43557bd23a1477ce0cfefde64d529adc298662c4dbe7604f13034d00840",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "981dc3542d6bfbb037a58cd4fa6dcb604376e3538e33b53ecc32ae43b508d7a3",

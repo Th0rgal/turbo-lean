@@ -1127,7 +1127,7 @@ run_meta do
   let x : FVarId := ⟨`value⟩
   let ty := mkConst ``UInt64
   let recursive : FunDecl .impure := .mk j `join #[] ty (.jmp j #[])
-  let st : RealLCNFBridge.RealBridgeState := { fvarMap := [(x, 0)], varTypes := [(0, .i64)], nextVarId := 1 }
+  let st : RealLCNFBridge.RealBridgeState := ({ fvarMap := [(x, 0)], nextVarId := 1 } : RealLCNFBridge.RealBridgeState).setVarType 0 .i64
   let lower (c : Code .impure) := RealLCNFBridge.lowerRealLCNFCode 64 {} st c
   let cases : List (String × Code .impure) :=
     [("recursive join point", .jp recursive (.jmp j #[])),

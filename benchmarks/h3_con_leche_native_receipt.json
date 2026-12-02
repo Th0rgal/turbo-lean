@@ -21,15 +21,12 @@
       "big_nat": 977,
       "closure_pap": 934,
       "erased_arg": 501,
-      "non_scalar_object": 7325,
+      "non_scalar_object": 7309,
       "external_call": 31,
-      "reset_reuse": 118,
-      "other": 13
+      "reset_reuse": 117,
+      "other": 31
     },
-    "timeouts": [
-      "ConLeche.Frontend.keyAt",
-      "ConLeche.Frontend.lit10"
-    ],
+    "timeouts": [],
     "installed_lean_native": "/opt/orb/bin/lean-native cannot read the v4.35.0 Init.olean (incompatible header); not used"
   },
   "second_kernel": {
