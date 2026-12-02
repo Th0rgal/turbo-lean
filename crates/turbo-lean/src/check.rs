@@ -534,10 +534,12 @@ pub(crate) fn run_check_command_inner(
         }
         phase_timer.record_span_since("split_and_hygiene", hygiene_started);
         let import_started = Instant::now();
+        let build_missing = !crate::lake_build::worktree_auto_link_disabled(&canon_dir)
+            && crate::lake_build::has_lake_config(&canon_dir);
         let fresh_res = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
             &canon_dir,
             std::slice::from_ref(&canon_resolved_initial),
-            allow_sorry,
+            build_missing,
         );
         if fresh_res.is_err() && allow_sorry {
             crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
