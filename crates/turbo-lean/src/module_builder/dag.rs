@@ -2896,6 +2896,12 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
 }
 /// A lakefile or manifest directory field, which must stay relative to its package: an absolute
 /// path or `..` would point builds (and their writes) outside it.
+///
+/// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
+/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.35.0
+/// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
+/// artifacts under the expanding package. A dependency checked out below the package directory
+/// (`.lake/packages/<dep>`) needs no `..` and passes this check.
 pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
     let p = PathBuf::from(raw);
     if p.components().any(|c| {
@@ -9469,6 +9475,12 @@ pub(super) fn build_module_dag_inner(
         let build_lib_lean_dir = build_base.join(&target_pkg.lean_lib_dir);
         let build_native_lib_dir = build_base.join(&target_pkg.native_lib_dir);
         let build_ir_dir = build_base.join(&target_pkg.ir_dir);
+        // A library target compiles the modules its globs expand under that library's own
+        // settings, even when another library globs the same module, and the first request of a
+        // module keeps it (Lake 5.0.0 on Lean 4.35.0). Only a module request or an import goes
+        // to the last library that can build the module (`findModule?`, which
+        // `resolve_module_in_package` mirrors), so these settings are not routed through that
+        // resolution here.
         let (lean_options, strong_args, weak_args) = compose_effective_args(
             target_pkg,
             &lib.lean_options,

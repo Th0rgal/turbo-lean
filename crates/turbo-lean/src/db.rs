@@ -7004,6 +7004,43 @@ mod tests {
         Ok(())
     }
 
+    /// Block until `want` followers are queued behind the leader of `action_key`, or panic after
+    /// 10 s.
+    ///
+    /// A follower that loses the non-blocking `.lock` attempt appends one `1` byte to
+    /// `locks/<action_key>.waiters` (under an exclusive flock) just before it blocks on the
+    /// leader, and the seal in `publish_action` counts those bytes. Publishing only once `want`
+    /// bytes are there means every follower is already past its up-front cache check, so none can
+    /// be scheduled after the publish and return `coalesced: false`, and the seal counts all of
+    /// them. The poll reads under a shared flock, so it never sees a registration or the seal half
+    /// done.
+    fn wait_for_singleflight_waiters(root: &Path, action_key: &str, want: usize) {
+        let waiters_path = root.join("locks").join(format!("{}.waiters", action_key));
+        let registered = || -> usize {
+            let mut buf = Vec::new();
+            if let Ok(mut f) = File::open(&waiters_path) {
+                let fd = std::os::unix::io::AsRawFd::as_raw_fd(&f);
+                if unsafe { libc::flock(fd, libc::LOCK_SH) } == 0 {
+                    let _ = f.read_to_end(&mut buf);
+                }
+            }
+            buf.iter().filter(|&&b| b == b'1').count()
+        };
+        let timeout = std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let n = registered();
+            if n >= want {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "only {n} of {want} followers registered as singleflight waiters within {timeout:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn test_multi_agent_singleflight_and_saved_compute_telemetry() -> Result<()> {
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -7039,7 +7076,11 @@ mod tests {
                 ))
             }));
         }
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        // Publish only after all three followers are queued behind the lock. Sleeping a fixed 40 ms
+        // assumed every follower thread runs within that time; one that does not finds the finished
+        // action in its up-front cache check (`coalesced: false`) and is missing from the seal's
+        // waiter count.
+        wait_for_singleflight_waiters(&tmp_dir, action_key, handles.len());
 
         let receipt = b"{\"decl\":\"test_decl\"}";
         let bh = store_leader.store_immutable_blob(receipt, "expr_shard", "trusted", 0)?;
@@ -8967,14 +9008,23 @@ mod tests {
 
                 // Force `install_verified_blob_to_path` (stage-copy fallback from unstamped `ext_src`)
                 // to seal `tmp_dst` and fail rename onto a directory, verifying `tmp_dst` is also unsealed.
+                // The registry is process-global and tests run in parallel, so its total length moves
+                // whenever another test seals or unseals an inode. Compare only the keys sealed for
+                // `orig_hash`, a payload no other test uses.
                 let blocking_install_dir =
                     dir.join("wt_pkg/.lake/packages/dep/.lake/build/lib/lean/Dep/DirDest.olean");
                 fs::create_dir_all(&blocking_install_dir)?;
-                let reg_len_before = exclusively_created_cas_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entries
-                    .len();
+                let sealed_keys_for_orig_hash = || -> std::collections::HashSet<(u64, u64)> {
+                    exclusively_created_cas_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries
+                        .iter()
+                        .filter(|(_, e)| e.expected_hash == orig_hash)
+                        .map(|(k, _)| *k)
+                        .collect()
+                };
+                let sealed_before = sealed_keys_for_orig_hash();
                 {
                     let mut f = retained_fd.lock().unwrap();
                     f.seek(std::io::SeekFrom::Start(0))?;
@@ -8990,14 +9040,13 @@ mod tests {
                     .is_err(),
                     "install onto directory must fail"
                 );
-                let reg_len_after = exclusively_created_cas_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .entries
-                    .len();
-                assert_eq!(
-                    reg_len_after, reg_len_before,
-                    "failed install_blob_to_path_checked must unseal its temporary staged inode"
+                let leaked: Vec<(u64, u64)> = sealed_keys_for_orig_hash()
+                    .difference(&sealed_before)
+                    .copied()
+                    .collect();
+                assert!(
+                    leaked.is_empty(),
+                    "failed install_blob_to_path_checked must unseal its temporary staged inode (leaked {leaked:?})"
                 );
 
                 // Attempt to recycle `old_meta.ino()` in the same filesystem (`fail_stage_dir`), or

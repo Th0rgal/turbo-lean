@@ -12,7 +12,7 @@ use std::path::Path;
 #[test]
 fn verifier_helpers_fail_closed_when_toolchain_siblings_are_missing() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = session_fixture_root().join(format!(
         "turbo-missing-tools-{}-{}",
         std::process::id(),
         next_tmp_id()
@@ -89,6 +89,36 @@ use crate::db::SingleflightOutcome;
 pub(crate) fn env_test_lock() -> &'static std::sync::Mutex<()> {
     static ENV_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     ENV_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Per-process root for the fixture directories the crate's tests create, made once on
+/// first use as `<temp>/turbo_lean_session_<id>`. A test builds its own uniquely named
+/// leaf under it instead of directly under the shared temp dir, so another test's
+/// temp-dir override and cleanup cannot reach its fixtures between `create_dir_all` and
+/// its first write. The root itself is left for the OS; each test still removes its own
+/// leaf.
+///
+/// The base temp dir is read under `env_test_lock()` because a test in `audit_spec`
+/// points `TMPDIR` at a directory it deletes when it ends; a root first resolved during
+/// that override would be deleted under every other test.
+///
+/// Do not make the first call while holding `env_test_lock()`: the call takes it, so the
+/// caller deadlocks, on itself or on the thread that is creating the root. The same goes
+/// for a lock a test takes after the env-test lock, such as `BWRAP_TEST_ENV_LOCK`, which
+/// would invert the lock order. A test that takes either lock binds the root first:
+/// `let fixture_root = session_fixture_root();` above its first lock call.
+pub(crate) fn session_fixture_root() -> &'static Path {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let base = {
+            let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+            std::env::temp_dir()
+        };
+        let root = base.join(format!("turbo_lean_session_{}", next_tmp_id()));
+        fs::create_dir_all(&root).expect("create the per-process test fixture root");
+        root
+    })
+    .as_path()
 }
 
 struct ScopedEnvClear(&'static [&'static str]);
@@ -177,9 +207,10 @@ fn anonymous_request_never_sends_ambient_loopback_tokens() {
 
 #[test]
 fn test_export_pack_filtered_zero_redundancy_delta() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir1 = std::env::temp_dir().join(format!("turbo_lean_pack_test1_{}", std::process::id()));
-    let dir2 = std::env::temp_dir().join(format!("turbo_lean_pack_test2_{}", std::process::id()));
+    let dir1 = fixture_root.join(format!("turbo_lean_pack_test1_{}", std::process::id()));
+    let dir2 = fixture_root.join(format!("turbo_lean_pack_test2_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir1);
     let _ = fs::remove_dir_all(&dir2);
 
@@ -261,7 +292,7 @@ fn test_export_pack_filtered_zero_redundancy_delta() -> Result<()> {
 
 #[test]
 fn test_fastcheck_binary_cas_cache_hit() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("turbo_lean_fc_bin_test_{}", std::process::id()));
+    let dir = session_fixture_root().join(format!("turbo_lean_fc_bin_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let store = TurboStore::open(Some(&dir))?;
 
@@ -365,11 +396,10 @@ fn test_fastcheck_binary_cas_cache_hit() -> Result<()> {
 
 #[test]
 fn test_batch_pack_import_and_zero_copy_existing_blob_skip() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_src =
-        std::env::temp_dir().join(format!("turbo_lean_batch_imp_src_{}", std::process::id()));
-    let dir_dst =
-        std::env::temp_dir().join(format!("turbo_lean_batch_imp_dst_{}", std::process::id()));
+    let dir_src = fixture_root.join(format!("turbo_lean_batch_imp_src_{}", std::process::id()));
+    let dir_dst = fixture_root.join(format!("turbo_lean_batch_imp_dst_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir_src);
     let _ = fs::remove_dir_all(&dir_dst);
     let (mut store_src, mut store_dst) = (
@@ -466,9 +496,10 @@ pub(crate) fn spawn_test_server(dir_server: &Path) -> Result<String> {
 
 #[test]
 fn test_sync_push_http_zero_redundancy_delta_push() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_client = std::env::temp_dir().join(format!("turbo_lean_push_client_{}", next_tmp_id()));
-    let dir_server = std::env::temp_dir().join(format!("turbo_lean_push_server_{}", next_tmp_id()));
+    let dir_client = fixture_root.join(format!("turbo_lean_push_client_{}", next_tmp_id()));
+    let dir_server = fixture_root.join(format!("turbo_lean_push_server_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_client);
     let _ = fs::remove_dir_all(&dir_server);
     let mut store_client = TurboStore::open(Some(&dir_client))?;
@@ -521,8 +552,7 @@ fn test_sync_push_http_zero_redundancy_delta_push() -> Result<()> {
         (0, 0, 0, 0, true)
     );
 
-    let dir_pull_client =
-        std::env::temp_dir().join(format!("turbo_lean_pull_client_{}", next_tmp_id()));
+    let dir_pull_client = fixture_root.join(format!("turbo_lean_pull_client_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_pull_client);
     let mut store_pull = TurboStore::open(Some(&dir_pull_client))?;
     let ((pulled_acts1, pulled_blobs1), pulled_bytes1) =
@@ -540,9 +570,9 @@ fn test_sync_push_http_zero_redundancy_delta_push() -> Result<()> {
 
 #[test]
 fn test_check_shard_http_offload_and_cache_hit() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_server =
-        std::env::temp_dir().join(format!("turbo_lean_check_shard_srv_{}", next_tmp_id()));
+    let dir_server = fixture_root.join(format!("turbo_lean_check_shard_srv_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_server);
     let _ = TurboStore::open(Some(&dir_server))?;
 
@@ -638,11 +668,10 @@ pub(crate) fn spawn_authed_test_server(dir_server: &Path, token: &str) -> Result
 
 #[test]
 fn test_check_shards_batch_http_offload() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_server =
-        std::env::temp_dir().join(format!("turbo_lean_batch_shard_srv_{}", next_tmp_id()));
-    let dir_client =
-        std::env::temp_dir().join(format!("turbo_lean_batch_shard_cli_{}", next_tmp_id()));
+    let dir_server = fixture_root.join(format!("turbo_lean_batch_shard_srv_{}", next_tmp_id()));
+    let dir_client = fixture_root.join(format!("turbo_lean_batch_shard_cli_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_server);
     let _ = fs::remove_dir_all(&dir_client);
     let _ = TurboStore::open(Some(&dir_server))?;
@@ -709,8 +738,7 @@ fn test_check_shards_batch_http_offload() -> Result<()> {
         assert!(val["kernel_type_hash"].as_str().is_some());
     }
 
-    let dir_client2 =
-        std::env::temp_dir().join(format!("turbo_lean_batch_shard_cli2_{}", next_tmp_id()));
+    let dir_client2 = fixture_root.join(format!("turbo_lean_batch_shard_cli2_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_client2);
     let mut store_client2 = TurboStore::open(Some(&dir_client2))?;
     let resp2 = offload_check_shards_batch_http(
@@ -734,8 +762,7 @@ fn test_check_shards_batch_http_offload() -> Result<()> {
         2
     );
 
-    let dir_client3 =
-        std::env::temp_dir().join(format!("turbo_lean_batch_shard_cli3_{}", next_tmp_id()));
+    let dir_client3 = fixture_root.join(format!("turbo_lean_batch_shard_cli3_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_client3);
     let mut store_client3 = TurboStore::open(Some(&dir_client3))?;
     let partial_items = vec![
@@ -765,9 +792,10 @@ fn test_check_shards_batch_http_offload() -> Result<()> {
 
 #[test]
 fn test_remote_batch_and_single_shard_reject_unattested_or_mismatched_coordinator() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_server = std::env::temp_dir().join(format!("turbo_lean_att_srv_{}", next_tmp_id()));
-    let dir_client = std::env::temp_dir().join(format!("turbo_lean_att_cli_{}", next_tmp_id()));
+    let dir_server = fixture_root.join(format!("turbo_lean_att_srv_{}", next_tmp_id()));
+    let dir_client = fixture_root.join(format!("turbo_lean_att_cli_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_server);
     let _ = fs::remove_dir_all(&dir_client);
     let _ = TurboStore::open(Some(&dir_server))?;
@@ -921,7 +949,7 @@ fn test_remote_batch_and_single_shard_reject_unattested_or_mismatched_coordinato
         &real_kth
     ));
 
-    let dir_client2 = std::env::temp_dir().join(format!("turbo_lean_att_cli2_{}", next_tmp_id()));
+    let dir_client2 = fixture_root.join(format!("turbo_lean_att_cli2_{}", next_tmp_id()));
     let mut store_client2 = TurboStore::open(Some(&dir_client2))?;
     let warm_att = offload_check_shards_batch_http(
         &mut store_client2,
@@ -980,8 +1008,9 @@ fn test_remote_batch_and_single_shard_reject_unattested_or_mismatched_coordinato
 
 #[test]
 fn test_zygote_worker_in_memory_env_reuse() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_server = std::env::temp_dir().join(format!("turbo_lean_zygote_srv_{}", next_tmp_id()));
+    let dir_server = fixture_root.join(format!("turbo_lean_zygote_srv_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_server);
     let iso_lp = dir_server.join("isolated_lean_path");
     fs::create_dir_all(&iso_lp)?;
@@ -1064,8 +1093,9 @@ fn test_zygote_worker_in_memory_env_reuse() -> Result<()> {
 
 #[test]
 fn test_fastcheck_cold_dynamic_link_and_warm_cache_hit() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!(
+    let dir = fixture_root.join(format!(
         "turbo_lean_fc_cold_dyn_test_{}",
         std::process::id()
     ));
@@ -1112,8 +1142,9 @@ fn test_fastcheck_cold_dynamic_link_and_warm_cache_hit() -> Result<()> {
 fn test_local_daemon_request_rejects_named_sorry_target() -> Result<()> {
     // The local daemon helpers send `skip_cas_lock: true`; a named target's own `sorry` is
     // still rejected (P0-1), before any elaboration, and nothing is cached for it.
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("turbo_lean_daemon_sorry_{}", next_tmp_id()));
+    let dir = fixture_root.join(format!("turbo_lean_daemon_sorry_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);
     let mut store = TurboStore::open(Some(&dir))?;
     let req = CheckShardHttpRequest {
@@ -1144,8 +1175,9 @@ fn test_local_daemon_request_rejects_named_sorry_target() -> Result<()> {
 
 #[test]
 fn test_zygote_parallel_cross_file_shard_eval() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("turbo_lean_zygote_par_cross_{}", next_tmp_id()));
+    let dir = fixture_root.join(format!("turbo_lean_zygote_par_cross_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);
     let iso_lp = dir.join("isolated_lean_path");
     fs::create_dir_all(&iso_lp)?;
@@ -1179,8 +1211,9 @@ fn test_zygote_parallel_cross_file_shard_eval() -> Result<()> {
 
 #[test]
 fn test_server_auth_local_path_traversal_and_eval_env_hardening() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_server = std::env::temp_dir().join(format!("turbo_lean_sec_srv_{}", next_tmp_id()));
+    let dir_server = fixture_root.join(format!("turbo_lean_sec_srv_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_server);
     let _ = TurboStore::open(Some(&dir_server))?;
     let tok = "sec-test-token-20261029";
@@ -1315,8 +1348,7 @@ fn test_server_auth_local_path_traversal_and_eval_env_hardening() -> Result<()> 
         sha_err
     );
 
-    let dir_empty_pull =
-        std::env::temp_dir().join(format!("turbo_lean_empty_pull_sha_{}", next_tmp_id()));
+    let dir_empty_pull = fixture_root.join(format!("turbo_lean_empty_pull_sha_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_empty_pull);
     let mut store_empty_pull = TurboStore::open(Some(&dir_empty_pull))?;
     std::env::set_var("TURBO_LEAN_API_TOKEN", tok);
@@ -1345,9 +1377,10 @@ fn test_server_auth_local_path_traversal_and_eval_env_hardening() -> Result<()> 
 
 #[test]
 fn test_ed25519_signed_pack_trust_domain_isolation_and_non_downgrade() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_src = std::env::temp_dir().join(format!("turbo_lean_pack_sig_src_{}", next_tmp_id()));
-    let dir_dst = std::env::temp_dir().join(format!("turbo_lean_pack_sig_dst_{}", next_tmp_id()));
+    let dir_src = fixture_root.join(format!("turbo_lean_pack_sig_src_{}", next_tmp_id()));
+    let dir_dst = fixture_root.join(format!("turbo_lean_pack_sig_dst_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_src);
     let _ = fs::remove_dir_all(&dir_dst);
     let mut store_src = TurboStore::open(Some(&dir_src))?;
@@ -1442,13 +1475,12 @@ fn test_ed25519_signed_pack_trust_domain_isolation_and_non_downgrade() -> Result
 #[test]
 fn test_configured_pubkey_honored_over_allow_unattested_and_trusted_promotion_replaces_outputs(
 ) -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir_untrusted_src =
-        std::env::temp_dir().join(format!("turbo_lean_pack_ut_src_{}", next_tmp_id()));
-    let dir_trusted_src =
-        std::env::temp_dir().join(format!("turbo_lean_pack_tr_src_{}", next_tmp_id()));
-    let dir_dst = std::env::temp_dir().join(format!("turbo_lean_pack_promo_dst_{}", next_tmp_id()));
-    let dir_wt = std::env::temp_dir().join(format!("turbo_lean_pack_promo_wt_{}", next_tmp_id()));
+    let dir_untrusted_src = fixture_root.join(format!("turbo_lean_pack_ut_src_{}", next_tmp_id()));
+    let dir_trusted_src = fixture_root.join(format!("turbo_lean_pack_tr_src_{}", next_tmp_id()));
+    let dir_dst = fixture_root.join(format!("turbo_lean_pack_promo_dst_{}", next_tmp_id()));
+    let dir_wt = fixture_root.join(format!("turbo_lean_pack_promo_wt_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_untrusted_src);
     let _ = fs::remove_dir_all(&dir_trusted_src);
     let _ = fs::remove_dir_all(&dir_dst);
@@ -1572,7 +1604,7 @@ fn test_configured_pubkey_honored_over_allow_unattested_and_trusted_promotion_re
 
     // 3. Atomic single-file deferred pack record (`TLDP\x00\x00\x00\x05` + domain byte + epoch + V3 header)
     //    preserves `untrusted` across concurrent `TurboStore::open` calls and rejects unbound header-only records.
-    let dir_cold = std::env::temp_dir().join(format!("turbo_lean_pack_cold_def_{}", next_tmp_id()));
+    let dir_cold = fixture_root.join(format!("turbo_lean_pack_cold_def_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir_cold);
     fs::create_dir_all(&dir_cold)?;
     let (_, _, raw_hdr) = read_pack_header_from_file(&unsigned_extra_pack).unwrap();
@@ -1681,10 +1713,11 @@ fn test_configured_pubkey_honored_over_allow_unattested_and_trusted_promotion_re
 
 #[test]
 fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservation() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let root_a = std::env::temp_dir().join(format!("turbo_lean_def_src_a_{}", next_tmp_id()));
-    let root_b = std::env::temp_dir().join(format!("turbo_lean_def_src_b_{}", next_tmp_id()));
-    let root_dst = std::env::temp_dir().join(format!("turbo_lean_def_spool_dst_{}", next_tmp_id()));
+    let root_a = fixture_root.join(format!("turbo_lean_def_src_a_{}", next_tmp_id()));
+    let root_b = fixture_root.join(format!("turbo_lean_def_src_b_{}", next_tmp_id()));
+    let root_dst = fixture_root.join(format!("turbo_lean_def_spool_dst_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&root_a);
     let _ = fs::remove_dir_all(&root_b);
     let _ = fs::remove_dir_all(&root_dst);
@@ -1767,7 +1800,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
     //    - Replay must return `Err`, keep BOTH the failed `.claim.` file and the newer `.v4.`
     //      spool file intact (never clobbering the newer record), and once the missing blob is
     //      restored on disk, a subsequent `TurboStore::open` must recover BOTH records cleanly.
-    let root_crash = std::env::temp_dir().join(format!("turbo_lean_def_crash_{}", next_tmp_id()));
+    let root_crash = fixture_root.join(format!("turbo_lean_def_crash_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&root_crash);
     fs::create_dir_all(root_crash.join("locks"))?;
 
@@ -1915,8 +1948,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
     //      closed, preserve the pending deferred spool file, and leave `last_import_stamp` absent.
     //    - When the barrier succeeds, `file:state.db` (and `file:state.db-wal` when present)
     //      must be synced BEFORE `.last_import_stamp.*` / `dir:locks` retire the spool.
-    let root_handoff =
-        std::env::temp_dir().join(format!("turbo_lean_def_handoff_{}", next_tmp_id()));
+    let root_handoff = fixture_root.join(format!("turbo_lean_def_handoff_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&root_handoff);
     assert!(try_stateless_cold_import_with_domain(
         &root_handoff,
@@ -2025,9 +2057,10 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
 #[test]
 fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let root_src = std::env::temp_dir().join(format!("turbo_lean_exp_int_src_{}", next_tmp_id()));
-    let root_dst = std::env::temp_dir().join(format!("turbo_lean_exp_int_dst_{}", next_tmp_id()));
+    let root_src = fixture_root.join(format!("turbo_lean_exp_int_src_{}", next_tmp_id()));
+    let root_dst = fixture_root.join(format!("turbo_lean_exp_int_dst_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&root_src);
     let _ = fs::remove_dir_all(&root_dst);
 
@@ -2153,8 +2186,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
     {
         use std::io::{Seek, Write};
         use std::os::unix::fs::MetadataExt;
-        let iso_root =
-            std::env::temp_dir().join(format!("turbo_lean_pack_fd_iso_{}", next_tmp_id()));
+        let iso_root = fixture_root.join(format!("turbo_lean_pack_fd_iso_{}", next_tmp_id()));
         let _ = fs::remove_dir_all(&iso_root);
         let iso_payload = b"shared-cas-retained-fd-original-bytes".to_vec();
         let iso_bh = blake3::hash(&iso_payload).to_hex().to_string();
@@ -2232,7 +2264,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
         // persistent store holds a digest-valid blob. `import_pack_bytes_with_policy` must
         // snapshot & verify the local blob into a fresh sealed owned inode and succeed.
         let restart_root =
-            std::env::temp_dir().join(format!("turbo_lean_pack_restart_v3_{}", next_tmp_id()));
+            fixture_root.join(format!("turbo_lean_pack_restart_v3_{}", next_tmp_id()));
         let _ = fs::remove_dir_all(&restart_root);
         let mut restart_store = TurboStore::open(Some(&restart_root))?;
         let local_payload = b"post-restart-local-cas-only-blob-v3".to_vec();
@@ -2381,8 +2413,9 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
 
 #[test]
 fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("turbo_lean_speed3_v1_v2_{}", next_tmp_id()));
+    let dir = fixture_root.join(format!("turbo_lean_speed3_v1_v2_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -2549,8 +2582,9 @@ fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() ->
 
 #[test]
 fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hmac() -> Result<()> {
+    let fixture_root = session_fixture_root();
     let _env_guard = env_test_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let dir = std::env::temp_dir().join(format!("turbo_lean_speed3_mismatch_{}", next_tmp_id()));
+    let dir = fixture_root.join(format!("turbo_lean_speed3_mismatch_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
 
@@ -2653,7 +2687,8 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
 
 #[test]
 fn test_uver7_migration_purges_locks_sidecars_and_pending_deferred_spools() -> Result<()> {
-    let dir = std::env::temp_dir().join(format!("turbo_lean_uver7_locks_purge_{}", next_tmp_id()));
+    let dir =
+        session_fixture_root().join(format!("turbo_lean_uver7_locks_purge_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);
 
     // Create an export archive from a separate source store so we have valid V3/V2 pack bytes.
@@ -2791,7 +2826,7 @@ fn test_uver7_migration_purges_locks_sidecars_and_pending_deferred_spools() -> R
 #[test]
 fn test_epoch_mismatch_and_same_epoch_locks_sidecars_and_spools() -> Result<()> {
     let dir =
-        std::env::temp_dir().join(format!("turbo_lean_epoch_locks_sidecars_{}", next_tmp_id()));
+        session_fixture_root().join(format!("turbo_lean_epoch_locks_sidecars_{}", next_tmp_id()));
     let _ = fs::remove_dir_all(&dir);
 
     let src_dir = dir.join("src");

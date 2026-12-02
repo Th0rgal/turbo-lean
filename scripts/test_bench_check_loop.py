@@ -12,12 +12,14 @@ import importlib.util
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "bench_check_loop.py"
 
@@ -681,6 +683,102 @@ def mod_results_like(mod, base, median_ms):
     return res
 
 
+class PhaseMedians(unittest.TestCase):
+    """compare_run reads phases_ms_median: per-phase baseline -> new deltas per cell.
+
+    A regression confined to one phase (dependent_recheck) can sit inside the mode
+    median's band, so the verdict lists every phase both sides measured under the
+    cell. Informational: the mode median still decides the verdict and exit code.
+    """
+
+    WID = "batteries_list_lemmas_top"
+    MODE = "warm_edited_proof_daemon"
+    CELL = f"{WID}/{MODE}"
+    BASE_PHASES = {"setup": 15.4, "elaboration": 292.3, "identity_probe": 741.0,
+                   "dependent_recheck": 10.0}
+
+    def setUp(self):
+        self.mod = load_script()
+        self.base = full_valid_baseline(self.mod)
+        self._set(self.base, dict(self.BASE_PHASES))
+
+    def _set(self, entry, phases):
+        entry["workloads"][self.WID]["modes"][self.MODE]["phases_ms_median"] = phases
+
+    def _verdict(self, new_phases, base=None):
+        base = base or self.base
+        res = mod_results_like(self.mod, base, 1000.0)  # mode medians do not move
+        self._set(res, new_phases)
+        return self.mod.compare_run(base, res)
+
+    def test_phase_regression_inside_a_flat_mode_median_is_reported(self):
+        v = self._verdict(dict(self.BASE_PHASES, dependent_recheck=110.0))
+        g = v["gates"][self.CELL]
+        self.assertEqual(g["verdict"], "unchanged", g)
+        self.assertIn("phases", g)
+        self.assertEqual(g["phases"]["dependent_recheck"],
+                         {"baseline_median_ms": 10.0, "new_median_ms": 110.0,
+                          "delta_ms": 100.0, "delta_pct": 1000.0})
+        self.assertEqual(g["phases"]["setup"]["delta_ms"], 0.0)
+        self.assertEqual(list(g["phases"]), sorted(self.BASE_PHASES))  # stable order
+
+    def test_phases_report_and_never_gate(self):
+        # Only medians are recorded per phase, so a phase has no measured band:
+        # a hundredfold phase regression is shown, the mode gate keeps the verdict.
+        v = self._verdict({k: x * 100 for k, x in self.BASE_PHASES.items()})
+        self.assertIn("phases", v["gates"][self.CELL])
+        self.assertEqual(v["verdict"], "pass")
+        self.assertEqual(v["regressions"], [])
+        self.assertEqual(self.mod.VERDICT_EXIT[v["verdict"]], 0)
+
+    def test_one_sided_and_unusable_phases_are_skipped(self):
+        base = full_valid_baseline(self.mod)
+        self._set(base, {"setup": 15.4, "dropped": 5.0, "text": "x", "nan": float("nan"),
+                         "negative": -1.0, "flag": True, "missing": None,
+                         "inf": float("inf"), "new_text": 5.0, "new_nan": 5.0,
+                         "new_negative": 5.0, "new_flag": 5.0, "new_inf": 5.0,
+                         "new_missing": 5.0})
+        v = self._verdict({"setup": 16.4, "added": 3.0, "text": 1.0, "nan": 1.0,
+                           "negative": 1.0, "flag": 1.0, "missing": 1.0, "inf": 1.0,
+                           "new_text": "x", "new_nan": float("nan"), "new_negative": -1.0,
+                           "new_flag": True, "new_inf": float("inf"),
+                           "new_missing": None}, base=base)
+        self.assertEqual(list(v["gates"][self.CELL]["phases"]), ["setup"])
+        self.assertEqual(v["gates"][self.CELL]["phases"]["setup"]["delta_ms"], 1.0)
+
+    def test_zero_baseline_phase_has_no_percentage(self):
+        base = full_valid_baseline(self.mod)
+        self._set(base, {"cas_lookup": 0.0})
+        g = self._verdict({"cas_lookup": 0.4}, base=base)["gates"][self.CELL]
+        self.assertEqual(g["phases"]["cas_lookup"],
+                         {"baseline_median_ms": 0.0, "new_median_ms": 0.4,
+                          "delta_ms": 0.4, "delta_pct": None})
+
+    def test_cell_without_phase_medians_on_either_side_carries_no_phases_key(self):
+        legacy = full_valid_baseline(self.mod)  # no phases_ms_median anywhere
+        res = mod_results_like(self.mod, legacy, 1000.0)
+        self._set(res, dict(self.BASE_PHASES))  # the run has them, the baseline does not
+        gates = self.mod.compare_run(legacy, res)["gates"]
+        self.assertTrue(all("phases" not in g for g in gates.values()))
+        bare = mod_results_like(self.mod, self.base, 1000.0)  # baseline has them, run does not
+        gates = self.mod.compare_run(self.base, bare)["gates"]
+        self.assertTrue(all("phases" not in g for g in gates.values()))
+        self._set(legacy, ["setup"])  # a malformed phase table is no table
+        self.assertNotIn("phases", self._verdict(dict(self.BASE_PHASES), base=legacy)
+                         ["gates"][self.CELL])
+
+    def test_committed_baseline_lists_dependent_recheck_in_every_cell(self):
+        path = SCRIPT.parent / "bench_check_loop_baseline.json"
+        base, res = json.loads(path.read_text()), json.loads(path.read_text())
+        v = self.mod.compare_run(base, res)
+        self.assertEqual(v["verdict"], "pass", v.get("skipped_reason"))
+        gates = {k: g for k, g in v["gates"].items() if g.get("baseline_median_ms") is not None}
+        self.assertEqual(len(gates), 15)
+        for cell, g in gates.items():
+            self.assertIn("dependent_recheck", g.get("phases", {}), cell)
+            self.assertTrue(all(p["delta_ms"] == 0.0 for p in g["phases"].values()), cell)
+
+
 class PfrAndSourceSafety(unittest.TestCase):
     """Group 3: PFR probes are checked individually; the checkout is sacred."""
 
@@ -1133,6 +1231,49 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
             data3 = json.loads((root / "run3.json").read_text())
             self.assertEqual(data3["verdict"]["verdict"], "comparison_skipped_host_mismatch")
+
+
+class TimedOutCheck(unittest.TestCase):
+    """A check that outlives its timeout still reports what it wrote before the kill.
+
+    subprocess.run(text=True, timeout=...) raises TimeoutExpired whose stdout and
+    stderr are bytes (or None), never str. The stubs are shell scripts that print
+    and then exec into a sleep, so no child outlives the kill.
+    """
+
+    TIMEOUT_S = 3
+
+    def timed_out_call(self, stub_body: str):
+        """The result dict of one run_check call that runs out its budget."""
+        mod = load_script()
+        with tempfile.TemporaryDirectory(prefix="m1-timeout-test-") as td:
+            root = Path(td)
+            stub = root / "slow-turbo-lean"
+            stub.write_text("#!/bin/sh\n" + stub_body)
+            stub.chmod(0o755)
+            args = type("A", (), {"turbo_lean_bin": str(stub), "batteries_dir": str(root / "b"),
+                                  "pfr_dir": str(root / "p"), "trials": 1, "warmup": 0})()
+            # Runner reads TURBO_LEAN_GIT once, when it is built; this call never runs git.
+            with mock.patch.dict(os.environ, {"TURBO_LEAN_GIT": "/usr/bin/git"}):
+                runner = mod.Runner(args)
+            self.addCleanup(shutil.rmtree, runner.scratch, ignore_errors=True)
+            return runner.run_check(mod.WORKLOADS[0], root, root, root, True,
+                                    timeout_s=self.TIMEOUT_S)
+
+    def test_a_timed_out_check_keeps_the_stderr_it_wrote_first(self):
+        r = self.timed_out_call("printf '%s\\n' 'partial stderr' >&2\nexec sleep 30\n")
+        self.assertEqual(r["exit_code"], -1)
+        self.assertIn("partial stderr", r["stderr"])
+        self.assertIn(f"timeout after {self.TIMEOUT_S}s", r["stderr"])
+
+    def test_a_timed_out_check_keeps_the_stdout_it_wrote_first(self):
+        # The partial stdout is not JSON as a whole; the object inside it is still
+        # found, as it is for a call that ended.
+        r = self.timed_out_call("printf '%s\\n' 'noise {\"status\": \"theorem_verified\"} tail'\n"
+                                "exec sleep 30\n")
+        self.assertEqual(r["exit_code"], -1)
+        self.assertEqual(r["json"], {"status": "theorem_verified"})
+        self.assertIn(f"timeout after {self.TIMEOUT_S}s", r["stderr"])
 
 
 class ComparabilityAndProvenance(unittest.TestCase):

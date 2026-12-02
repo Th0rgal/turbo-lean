@@ -1146,6 +1146,61 @@ lean_exe paretoTests where
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// L299 (#299, module resolution): a library target compiles the modules its globs expand
+    /// under that library's `leanOptions`, and only a module target goes through module
+    /// resolution to the last library that can build the module.
+    ///
+    /// Measured against Lake 5.0.0 (Lean 4.35.0) with libraries `First` and `Second` in one
+    /// package that both glob `Shared.+`, each with its own option. `lake build First` compiled
+    /// `Shared.M` with First's option and `lake build Second` with Second's. `lake build First
+    /// Second` gave First's and `lake build Second First` gave Second's, so the first request
+    /// wins. `lake build +Shared.M` gave Second's, Lake's `findModule?`.
+    #[test]
+    fn test_l299_glob_expansion_routes_options_through_module_resolution() -> Result<()> {
+        let dir = make_temp_test_dir("l299_glob_options");
+        fs::write(
+            dir.join("lean-toolchain"),
+            include_str!("../../../lean/lean-toolchain"),
+        )?;
+        fs::create_dir_all(dir.join("Shared"))?;
+        fs::write(
+            dir.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\nlean_lib First where\n  globs := #[.submodules `Shared]\n  leanOptions := #[⟨`linter.first, true⟩]\nlean_lib Second where\n  globs := #[.submodules `Shared]\n  leanOptions := #[⟨`linter.second, true⟩]\n",
+        )?;
+        fs::write(dir.join("Shared/M.lean"), "def m : Nat := 1\n")?;
+        let cfg = resolve_project_config(&dir)?;
+        let first = LeanName::from_str_to_name("linter.first")?;
+        let second = LeanName::from_str_to_name("linter.second")?;
+        // (targets requested, the library whose options Lake used)
+        let cases = [
+            (vec!["First"], "First"),
+            (vec!["Second"], "Second"),
+            (vec!["First", "Second"], "First"),
+            (vec!["Second", "First"], "Second"),
+            (vec!["+Shared.M"], "Second"),
+        ];
+        for (targets, lake_lib) in cases {
+            let targets: Vec<String> = targets.into_iter().map(String::from).collect();
+            let dag = build_module_dag(&cfg, &targets)?;
+            let node = &dag.nodes["Shared.M"];
+            let (used, other) = if lake_lib == "First" {
+                (&first, &second)
+            } else {
+                (&second, &first)
+            };
+            // The options and the needs-trace attribution are the same library's.
+            assert_eq!(node.target_name, lake_lib, "{targets:?}");
+            assert_eq!(
+                node.lean_options.get(used),
+                Some(&LeanOptionValue::Bool(true)),
+                "{targets:?}"
+            );
+            assert!(!node.lean_options.contains_key(other), "{targets:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
     /// `#299`: a module two globbing libraries can build takes the options of the library it is
     /// routed through. Requested target libraries enqueue all of their configured modules first in
     /// target order (BFS worklist), while import-only edges resolve via Lake's `findModule?` (the
@@ -1203,6 +1258,109 @@ lean_exe paretoTests where
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A library whose `srcDir` reaches into a dependency's checkout builds the modules its globs
+    /// find there as its own: the root package's and the expanding library's `leanOptions` apply,
+    /// and the dependency's do not.
+    ///
+    /// Measured against Lake 5.0.0 (Lean 4.35.0) with two packages. `A` has a library globbing
+    /// `A.+`, with `pp.unicode.fun` on the package and `pp.proofs` on the library. `B` requires it
+    /// and declares a library whose `srcDir` is `A`'s directory, with the same glob, `pp.universes`
+    /// on the package and `pp.funBinderTypes` on the library. The module `A.Probe` printed the
+    /// options it was started with, and Lake recorded them in its `setup.json`: `lake build` of
+    /// `B`'s library gave `pp.universes` and `pp.funBinderTypes` under package `B`, with the
+    /// artifacts in `B`'s build directory, and never built `A`'s library. Building `A` on its own
+    /// gave `pp.unicode.fun` and `pp.proofs` under package `A`.
+    ///
+    /// The fixture swaps `pp.universes`, `pp.funBinderTypes` and `pp.proofs` for `autoImplicit`,
+    /// `relaxedAutoImplicit` and `pp.mvars.anonymous`, which the static allowlist admits, so the
+    /// name gate stays out of the way. The Lake measurement above used the original names.
+    #[test]
+    fn test_glob_expansion_into_dependency_tree_keeps_expanding_library_options() -> Result<()> {
+        let dir = make_temp_test_dir("glob_into_dep_tree");
+        let proj = dir.join("proj");
+        let dep = proj.join(".lake/packages/dep_pkg");
+        fs::create_dir_all(dep.join("Dep"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(
+            dep.join("lakefile.toml"),
+            r#"name = "dep_pkg"
+[leanOptions]
+pp.unicode.fun = true
+[[lean_lib]]
+name = "Dep"
+roots = []
+globs = ["Dep.+"]
+[lean_lib.leanOptions]
+pp.mvars.anonymous = true
+"#,
+        )?;
+        fs::write(dep.join("Dep/Probe.lean"), "def probe : Nat := 1\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            r#"name = "app"
+defaultTargets = ["Cross"]
+[leanOptions]
+autoImplicit = true
+[[require]]
+name = "dep_pkg"
+path = ".lake/packages/dep_pkg"
+[[lean_lib]]
+name = "Cross"
+srcDir = ".lake/packages/dep_pkg"
+roots = []
+globs = ["Dep.+"]
+[lean_lib.leanOptions]
+relaxedAutoImplicit = true
+"#,
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            r#"{"version": "1.1.0", "packagesDir": ".lake/packages", "packages": [{"type": "path", "scope": "", "name": "dep_pkg", "inherited": false, "dir": ".lake/packages/dep_pkg", "configFile": "lakefile.toml"}]}"#,
+        )?;
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag(&cfg, &["Cross".to_string()])?;
+        let node = &dag.nodes["Dep.Probe"];
+        let name = |n: &str| LeanName::from_str_to_name(n).unwrap();
+        let on = LeanOptionValue::Bool(true);
+        // The file is the dependency's. The module is the root package's, under the expanding
+        // library, and its artifacts go to the root's build directory.
+        let dep_dir = cfg.root_pkg.pkg_root.join(".lake/packages/dep_pkg");
+        assert_eq!(node.target_name, "Cross");
+        assert!(node.is_root_pkg);
+        assert_eq!(node.pkg_root, cfg.root_pkg.pkg_root);
+        assert!(node.src_path.starts_with(&dep_dir));
+        assert!(!node.olean_path.starts_with(&dep_dir));
+        // The root package's and the expanding library's options apply, the dependency's do not.
+        assert_eq!(node.lean_options.get(&name("autoImplicit")), Some(&on));
+        assert_eq!(
+            node.lean_options.get(&name("relaxedAutoImplicit")),
+            Some(&on)
+        );
+        assert!(!node.lean_options.contains_key(&name("pp.unicode.fun")));
+        assert!(!node.lean_options.contains_key(&name("pp.mvars.anonymous")));
+        // Control: the dependency resolving the same file itself gets its own options, so the
+        // absence above is a real difference and not an empty result.
+        assert_eq!(cfg.dep_pkgs.len(), 1);
+        let owned = resolve_module_in_package(&cfg.dep_pkgs[0], false, "Dep.Probe")
+            .expect("the dependency resolves its own module");
+        assert_eq!(
+            owned.src_path.canonicalize()?,
+            node.src_path.canonicalize()?
+        );
+        assert_eq!(owned.lean_options.get(&name("pp.unicode.fun")), Some(&on));
+        assert_eq!(
+            owned.lean_options.get(&name("pp.mvars.anonymous")),
+            Some(&on)
+        );
+        assert!(!owned.lean_options.contains_key(&name("autoImplicit")));
+        assert!(!owned
+            .lean_options
+            .contains_key(&name("relaxedAutoImplicit")));
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     const INPUT_DIR_LAKEFILE: &str = r#"import Lake
@@ -1477,12 +1635,14 @@ lean_lib Later where
             let cfg = resolve_project_config(&dir).unwrap();
             let dag = build_module_dag(&cfg, &[]).unwrap();
             let key = |m: &str| compute_module_cas_key(&cfg, &dag.nodes[m], &[], false).unwrap();
-            // Attribution of a module two libraries can build differs between Lake and the DAG:
-            // Lake v4.31 takes the LAST such library (`Package.findModule?` =
-            // `leanLibs.findSomeRev?`, which `resolve_module_in_package` mirrors) while the build
-            // DAG expands globs in declaration order and so keeps the FIRST. The digest folds the
-            // union over every library that can build the module, so either attribution
-            // invalidates.
+            // Attribution of a module two libraries can build depends on the request. A module
+            // request (`lake build +Mod`) or an import takes the LAST such library (Lake v4.31
+            // `Package.findModule?` = `leanLibs.findSomeRev?`, which `resolve_module_in_package`
+            // mirrors). A library request compiles the module under that library, and the first
+            // request of a module keeps it. The build DAG expands globs in declaration order and
+            // so keeps the FIRST library, which matches requests in that order and differs from
+            // a module request. The digest folds the union over every library that can build the
+            // module, so either attribution invalidates.
             let lake_target = |m: &str| {
                 resolve_module_in_package(&cfg.root_pkg, true, m)
                     .unwrap()
