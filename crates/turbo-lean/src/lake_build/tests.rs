@@ -5051,3 +5051,67 @@ public def api := by
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn test_ensure_project_imports_fresh_for_check_build_missing_option() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_check_build_missing_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("P"))?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
+        )?;
+        fs::write(dir.join("P/A.lean"), "def a : Nat := 1\n")?;
+        fs::write(
+            dir.join("P/B.lean"),
+            "import P.A\ntheorem b : a = 1 := rfl\n",
+        )?;
+        let canon = fs::canonicalize(&dir)?;
+        let target = [canon.join("P/B.lean")];
+        let a_olean = canon.join(".lake/build/lib/lean/P/A.olean");
+        assert!(!a_olean.exists(), "cold fixture starts without P.A.olean");
+
+        // `build_missing = false` skips missing dependency `.olean`s.
+        assert_eq!(
+            ensure_project_imports_fresh_for_check_with_options(&canon, &target, false)?,
+            0
+        );
+        assert!(
+            !a_olean.exists(),
+            "build_missing=false must not build missing dependency .olean"
+        );
+
+        // With Lake config and no worktree opt-out, check computes `build_missing = true`
+        // and builds the missing sibling `.olean` via Lake.
+        let build_missing = !worktree_auto_link_disabled(&canon) && has_lake_config(&canon);
+        assert!(build_missing);
+        assert_eq!(
+            ensure_project_imports_fresh_for_check_with_options(&canon, &target, build_missing)?,
+            1
+        );
+        assert!(
+            a_olean.is_file(),
+            "build_missing=true must build missing dependency .olean"
+        );
+        let lake_ok = Command::new("lake")
+            .args(["build", "--no-build", "P.A"])
+            .current_dir(&canon)
+            .output()?;
+        assert!(
+            lake_ok.status.success(),
+            "rebuilt P.A.olean must satisfy lake --no-build: {}",
+            String::from_utf8_lossy(&lake_ok.stderr)
+        );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }

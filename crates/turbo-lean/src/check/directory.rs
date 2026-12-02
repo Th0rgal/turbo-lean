@@ -35,10 +35,12 @@ pub(super) fn check_directory(
 ) -> Result<serde_json::Value> {
     let import_started = Instant::now();
     let dir_files = collect_lean_files(resolved_file);
+    let build_missing = !crate::lake_build::worktree_auto_link_disabled(canon_dir)
+        && crate::lake_build::has_lake_config(canon_dir);
     let fresh_res = crate::lake_build::ensure_project_imports_fresh_for_check_with_options(
         canon_dir,
         &dir_files,
-        allow_sorry,
+        build_missing,
     );
     if fresh_res.is_err() && allow_sorry {
         crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(canon_dir, &dir_files);
