@@ -7945,7 +7945,7 @@ mod tests {
         let dag_fwd = make_dag(&cfg);
         let dag_rev = make_dag(&cfg_rev);
         assert_eq!(dag_fwd.nodes[mod_name].target_name, "SolidityImportSmoke");
-        assert_eq!(dag_rev.nodes[mod_name].target_name, "Compiler");
+        assert_eq!(dag_rev.nodes[mod_name].target_name, "SolidityImportSmoke");
 
         let ws_inputs = workspace_lake_inputs_digest(&cfg)?;
 
@@ -8450,8 +8450,8 @@ lean_lib SolidityImportSmoke where
         let targets = vec!["Compiler".to_string(), "SolidityImportSmoke".to_string()];
         let src_dag = build_module_dag_for_trusted_statement(&src_cfg, &targets)?;
         assert_eq!(
-            src_dag.nodes[mod_name].target_name, "Compiler",
-            "DAG attributes module to Compiler (0 needs) when Compiler is declared first"
+            src_dag.nodes[mod_name].target_name, "SolidityImportSmoke",
+            "DAG re-attributes module to covering SolidityImportSmoke even when Compiler (0 needs) is declared first"
         );
 
         let src_olean = src_proj.join(".lake/build/lib/lean/Compiler/SolidityImport/AbiByteLanes.olean");
@@ -8525,6 +8525,177 @@ lean_lib SolidityImportSmoke where
                 "full_trace={full_trace}: snapshot seeder must REJECT input-blind Compiler trace"
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn dual_homed_early_zero_needs_lib_native_write_then_verify() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_dual_homed_early_write_verify_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Smoke"))?;
+        fs::write(
+            tmp.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        // 0-needs `Early` declared BEFORE input-bearing `Smoke` (`needs := #[smokeSources]`).
+        let lakefile = r#"import Lake
+open Lake DSL
+package demo
+
+input_dir smokeSources where
+  path := "Smoke"
+  filter := .extension "sol"
+  text := true
+
+@[default_target]
+lean_lib Early where
+  globs := #[.one `Smoke.Both]
+
+@[default_target]
+lean_lib Smoke where
+  globs := #[.one `Smoke.Both]
+  leanOptions := #[⟨`pp.all, true⟩]
+  needs := #[smokeSources]
+"#;
+        let mod_name = "Smoke.Both";
+        let src_raw = "prelude\ndef both : Nat := 1\n";
+        fs::write(tmp.join("lakefile.lean"), lakefile)?;
+        fs::write(tmp.join("Smoke/a.sol"), "contract A {}\n")?;
+        fs::write(tmp.join("Smoke/Both.lean"), src_raw)?;
+
+        let Ok(cfg) = resolve_project_config_with_trust(&tmp, false) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return Ok(());
+        };
+        if cfg.lean_githash.len() != 40 || cfg.lean_githash == "lean-not-installed" {
+            let _ = fs::remove_dir_all(&tmp);
+            return Ok(());
+        }
+
+        // Both default targets (`&[]`) and explicitly requesting `Early` must attribute `Smoke.Both`
+        // to the covering library `Smoke` (inheriting its `needs` and `leanOptions`).
+        let dag = build_module_dag(&cfg, &[])?;
+        let dag_early_only = build_module_dag(&cfg, &["Early".to_string()])?;
+        for (label, d) in [("default", &dag), ("Early-only", &dag_early_only)] {
+            let node = &d.nodes[mod_name];
+            assert_eq!(
+                node.target_name, "Smoke",
+                "{label}: build_module_dag must attribute Smoke.Both to covering lib Smoke, not Early"
+            );
+            assert_eq!(
+                node.lean_options.get(&LeanName(vec![
+                    LeanNamePart::Str("pp".to_string()),
+                    LeanNamePart::Str("all".to_string()),
+                ])),
+                Some(&LeanOptionValue::Bool(true)),
+                "{label}: build_module_dag must inherit covering lib Smoke's lean_options"
+            );
+        }
+
+        let node = &dag.nodes[mod_name];
+        fs::create_dir_all(node.olean_path.parent().unwrap())?;
+        let mut olean_bytes = vec![0u8; 88];
+        olean_bytes[0..5].copy_from_slice(b"olean");
+        olean_bytes[5] = 2;
+        olean_bytes[6] = 1;
+        olean_bytes[7..13].copy_from_slice(b"4.35.0");
+        olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+        fs::write(&node.olean_path, &olean_bytes)?;
+        fs::write(&node.ilean_path, b"{}")?;
+
+        let art_digest = compute_olean_artifact_set_digest(&node.olean_path)?;
+        let mut exp_memo = HashMap::new();
+        write_lake_module_hashes_and_trace_with_memo(
+            &cfg,
+            &dag,
+            node,
+            &art_digest,
+            Some(&art_digest),
+            true,
+            &[],
+            &mut exp_memo,
+        )?;
+
+        // Verify pure Lake trace freshness (no `.turbo_verified_sources.json` manifest!).
+        assert!(
+            are_dag_modules_fresh_by_lake_trace(&cfg, &dag),
+            "freshly written native trace for Smoke.Both (with Early declared before Smoke) must pass are_dag_modules_fresh_by_lake_trace"
+        );
+        let ws_inputs = workspace_lake_inputs_digest(&cfg)?;
+        let mut probe_exp_memo = HashMap::new();
+        let mut probe_manifest_cache = HashMap::new();
+        assert!(
+            probe_warm_on_disk_module_candidate(
+                &cfg,
+                &dag,
+                node,
+                true,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                &mut probe_exp_memo,
+                &mut probe_manifest_cache,
+                Some(&ws_inputs),
+            )
+            .is_some(),
+            "freshly written native trace for Smoke.Both must pass probe_warm_on_disk_module_candidate"
+        );
+        let spec = resolve_module_in_package(&cfg.root_pkg, true, mod_name).unwrap();
+        let mut cache = LakeClosureCache {
+            ignore_mtime_skew: true,
+            post_lake_refresh: true,
+            ..Default::default()
+        };
+        let mut visiting = HashSet::new();
+        assert!(
+            lake_closure_export_info(&cfg, &spec, false, &mut cache, &mut visiting).is_some(),
+            "freshly written native trace for Smoke.Both must pass lake_closure_export_info"
+        );
+
+        // Editing an `input_dir` file MUST invalidate the trace across all verifiers!
+        fs::write(tmp.join("Smoke/a.sol"), "contract A { uint x; }\n")?;
+        let cfg2 = resolve_project_config_with_trust(&tmp, false)?;
+        let dag2 = build_module_dag(&cfg2, &[])?;
+        let ws_inputs2 = workspace_lake_inputs_digest(&cfg2)?;
+        assert!(
+            !are_dag_modules_fresh_by_lake_trace(&cfg2, &dag2),
+            "edited input_dir must invalidate Smoke.Both in are_dag_modules_fresh_by_lake_trace"
+        );
+        let mut probe_exp_memo2 = HashMap::new();
+        let mut probe_manifest_cache2 = HashMap::new();
+        assert!(
+            probe_warm_on_disk_module_candidate(
+                &cfg2,
+                &dag2,
+                &dag2.nodes[mod_name],
+                true,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                &mut probe_exp_memo2,
+                &mut probe_manifest_cache2,
+                Some(&ws_inputs2),
+            )
+            .is_none(),
+            "edited input_dir must invalidate Smoke.Both in probe_warm_on_disk_module_candidate"
+        );
+        let spec2 = resolve_module_in_package(&cfg2.root_pkg, true, mod_name).unwrap();
+        let mut cache2 = LakeClosureCache {
+            ignore_mtime_skew: true,
+            post_lake_refresh: true,
+            ..Default::default()
+        };
+        let mut visiting2 = HashSet::new();
+        assert!(
+            lake_closure_export_info(&cfg2, &spec2, false, &mut cache2, &mut visiting2).is_none(),
+            "edited input_dir must invalidate Smoke.Both in lake_closure_export_info"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
         Ok(())

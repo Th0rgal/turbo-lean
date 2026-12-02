@@ -1635,14 +1635,14 @@ lean_lib Later where
             let cfg = resolve_project_config(&dir).unwrap();
             let dag = build_module_dag(&cfg, &[]).unwrap();
             let key = |m: &str| compute_module_cas_key(&cfg, &dag.nodes[m], &[], false).unwrap();
-            // Attribution of a module two libraries can build depends on the request. A module
-            // request (`lake build +Mod`) or an import takes the LAST such library (Lake v4.31
-            // `Package.findModule?` = `leanLibs.findSomeRev?`, which `resolve_module_in_package`
-            // mirrors). A library request compiles the module under that library, and the first
-            // request of a module keeps it. The build DAG expands globs in declaration order and
-            // so keeps the FIRST library, which matches requests in that order and differs from
-            // a module request. The digest folds the union over every library that can build the
-            // module, so either attribution invalidates.
+            // Attribution of a module two libraries can build: a module request (`lake build +Mod`)
+            // or an import takes the LAST such library (Lake v4.31 `Package.findModule?` =
+            // `leanLibs.findSomeRev?`, which `resolve_module_in_package` mirrors), while
+            // `build_module_dag` attributes dual-homed modules to a sound covering input-bearing
+            // library (`sound_extra_dep_candidate_libs`) so the native trace writer and all 4
+            // verifiers agree even when a 0-`needs` library (`Early`) precedes `Smoke`. The digest
+            // folds the union over every library that can build the module, so either attribution
+            // invalidates.
             let lake_target = |m: &str| {
                 resolve_module_in_package(&cfg.root_pkg, true, m)
                     .unwrap()
@@ -1661,7 +1661,7 @@ lean_lib Later where
                     dag.nodes["Smoke.Both"].target_name.as_str(),
                     lake_target("Smoke.Both").as_str()
                 ),
-                ("Early", "Smoke")
+                ("Smoke", "Smoke")
             );
             let mut h = blake3::Hasher::new();
             lake_build::update_with_lake_input_digests(&mut h, &dir).unwrap();

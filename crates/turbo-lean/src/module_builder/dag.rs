@@ -10044,7 +10044,60 @@ pub(super) fn build_module_dag_inner(
     }
     let mut dep_closure_memo = DepClosureMemo::new(cfg);
     loop {
-        while let Some((spec, requested_c)) = worklist.pop_front() {
+        while let Some((mut spec, requested_c)) = worklist.pop_front() {
+            // For a dual-homed non-exe module where another library in the same package declares
+            // declarative `needs` inputs, re-attribute the DAG node to the first covering library
+            // from `sound_extra_dep_candidate_libs` whenever `spec.target_name` is not itself a
+            // covering library. This guarantees the native trace writer (`publish.rs`) and all 4
+            // trace verifiers agree on `needs`, `lean_options`, `strong_args`, and
+            // `platform_independent` even when a 0-`needs` library is declared first.
+            if !spec.is_exe_target {
+                if let Some(pkg) = package_by_root(cfg, &spec.pkg_root) {
+                    if let Some(covering) = sound_extra_dep_candidate_libs(pkg, &spec.module_name) {
+                        if !covering.is_empty()
+                            && !covering.iter().any(|l| l.name == spec.target_name)
+                        {
+                            let lib = covering[0];
+                            let (lean_options, strong_args, weak_args) = compose_effective_args(
+                                pkg,
+                                &lib.lean_options,
+                                &lib.more_lean_args,
+                                &lib.weak_lean_args,
+                            );
+                            let precompile =
+                                pkg.precompile_modules || lib.precompile_modules.unwrap_or(false);
+                            let lib_shared_default = lib
+                                .default_facets
+                                .iter()
+                                .any(|f| matches!(f.as_str(), "shared" | "LeanLib.sharedFacet"));
+                            let emit_c_default = precompile
+                                || lib_shared_default
+                                || lib.default_facets.iter().any(|f| {
+                                    matches!(f.as_str(), "c" | "static" | "LeanLib.staticFacet")
+                                });
+                            spec.target_name = lib.name.clone();
+                            spec.platform_independent =
+                                lib.platform_independent.or(pkg.platform_independent);
+                            spec.lean_options = lean_options;
+                            spec.strong_args = strong_args;
+                            spec.weak_args = weak_args;
+                            spec.precompile_modules = spec.precompile_modules || precompile;
+                            spec.emit_c_default = spec.emit_c_default || emit_c_default;
+                            spec.custom_target_needs = lib.custom_target_needs.clone();
+                            spec.unsupported =
+                                pkg.unsupported.clone().or_else(|| lib.unsupported.clone());
+                            spec.native_unsupported = pkg
+                                .native_unsupported
+                                .clone()
+                                .or_else(|| lib.native_unsupported.clone());
+                            spec.link_unsupported = pkg
+                                .link_unsupported
+                                .clone()
+                                .or_else(|| lib.link_unsupported.clone());
+                        }
+                    }
+                }
+            }
             if let Some(existing) = nodes.get_mut(&spec.module_name) {
                 if existing.pkg_root != spec.pkg_root || existing.src_path != spec.src_path {
                     anyhow::bail!(
