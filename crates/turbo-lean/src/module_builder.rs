@@ -13359,6 +13359,519 @@ root = "Main"
         }
     }
 
+    /// The scheduler keys its half-size audit retry on this marker surviving the
+    /// context chains an error crosses on its way up, and reads the carried status to
+    /// clear the recovered chunk's recorded crash.
+    #[test]
+    #[cfg(unix)]
+    fn whole_chunk_memory_cap_marker_survives_context_chains() {
+        use std::os::unix::process::ExitStatusExt;
+        let st = std::process::ExitStatus::from_raw(6);
+        let marked = anyhow::anyhow!("auditor gave no verdict")
+            .context(super::host_effects::WholeChunkMemoryCapHit(st));
+        let wrapped = marked.context("scheduler chunk");
+        let hit = wrapped
+            .downcast_ref::<super::host_effects::WholeChunkMemoryCapHit>()
+            .copied()
+            .expect("marker must survive later contexts");
+        assert_eq!(hit.0, st);
+        let text = format!("{wrapped:#}");
+        assert!(
+            text.contains("the whole audit chunk died under the per-worker memory cap"),
+            "{text}"
+        );
+        assert!(text.contains("auditor gave no verdict"), "{text}");
+    }
+
+    /// Scheduler-level recovery for a chunk whose own run died under the per-worker
+    /// cap, driven with closure stubs: a half whose union fits records its modules
+    /// passed off one run; a half that still fails goes through the per-module retry —
+    /// its passing modules recorded Ok and only the real failure Err, never a
+    /// wholesale failure record — and a one-module half's error is recorded directly
+    /// with no redundant third run.
+    #[test]
+    fn recover_capped_chunk_records_per_module_outcomes() {
+        let chunk: Vec<String> = ["M.A", "M.B", "M.C", "M.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut per_mod: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        let mut run_half_calls = 0usize;
+        let mut retried: Vec<Vec<String>> = Vec::new();
+        let recovered = super::host_effects::recover_capped_chunk(
+            &mut per_mod,
+            &chunk,
+            &mut |half| {
+                run_half_calls += 1;
+                if half.contains(&"M.A".to_string()) {
+                    // The first half's union fits under the cap.
+                    Ok(())
+                } else {
+                    anyhow::bail!("half still failed under the cap")
+                }
+            },
+            &mut |pm, m| {
+                pm.insert(m.clone(), (Ok(()), None));
+            },
+            &mut |pm, mods| {
+                retried.push(mods.to_vec());
+                for m in mods {
+                    if m == "M.D" {
+                        pm.insert(m.clone(), (Err(anyhow::anyhow!("boom {m}")), None));
+                    } else {
+                        pm.insert(m.clone(), (Ok(()), None));
+                    }
+                }
+                mods.iter().all(|m| m != "M.D")
+            },
+        );
+        assert!(!recovered);
+        assert_eq!(run_half_calls, 2);
+        assert_eq!(
+            retried,
+            vec![vec!["M.C".to_string(), "M.D".to_string()]],
+            "only the failing half takes the per-module retry"
+        );
+        assert!(per_mod.get("M.A").unwrap().0.is_ok());
+        assert!(per_mod.get("M.B").unwrap().0.is_ok());
+        assert!(
+            per_mod.get("M.C").unwrap().0.is_ok(),
+            "a module that passes alone must pass though its half capped"
+        );
+        assert!(per_mod.get("M.D").unwrap().0.is_err());
+
+        // A one-module half's error is recorded directly, never re-run a third time.
+        let chunk3: Vec<String> = ["N.A", "N.B", "N.C"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut per_mod3: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        let mut retried3 = 0usize;
+        let recovered3 = super::host_effects::recover_capped_chunk(
+            &mut per_mod3,
+            &chunk3,
+            &mut |half| {
+                if half.len() == 1 {
+                    anyhow::bail!("single half failed")
+                } else {
+                    Ok(())
+                }
+            },
+            &mut |pm, m| {
+                pm.insert(m.clone(), (Ok(()), None));
+            },
+            &mut |_, _| {
+                retried3 += 1;
+                true
+            },
+        );
+        assert!(!recovered3);
+        assert_eq!(retried3, 0);
+        assert!(per_mod3.get("N.A").unwrap().0.is_err());
+        assert!(per_mod3.get("N.B").unwrap().0.is_ok());
+        assert!(per_mod3.get("N.C").unwrap().0.is_ok());
+
+        // A fully recovered chunk reports true (the caller then clears the recorded
+        // child crash).
+        let mut per_mod_ok: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        let recovered_ok = super::host_effects::recover_capped_chunk(
+            &mut per_mod_ok,
+            &chunk,
+            &mut |_| Ok(()),
+            &mut |pm, m| {
+                pm.insert(m.clone(), (Ok(()), None));
+            },
+            &mut |_, _| true,
+        );
+        assert!(recovered_ok);
+        assert_eq!(per_mod_ok.len(), 4);
+    }
+
+    /// Drives the real audit-chunk recovery ladder end to end — `run_audit_chunk_subprocess`
+    /// against a stub reader pre-seeded into the zygote binary cache, routed through
+    /// `recover_failed_chunk` — and then reads the shared child-crash ledger. The ledger
+    /// is process-global, so this test holds the same lock the shm_cache ledger tests
+    /// serialize on; a test outside that lock that spawns failing children can still
+    /// write the ledger concurrently, so CI's serial runs (`RUST_TEST_THREADS=1`)
+    /// remain the backstop until the ledger takes an injected handle.
+    #[test]
+    #[cfg(unix)]
+    fn recover_failed_chunk_withdraws_recovered_child_crashes_from_ledger() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::ExitStatusExt;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = make_temp_test_dir("sched_cap_ledger");
+        let bin_dir = tmp_dir.join("bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = PackageConfig {
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let canon_lean = lean_bin.canonicalize().unwrap();
+        let bin_name = crate::zygote::compute_zygote_bin_name(
+            &canon_lean,
+            Some(cfg.toolchain.as_str()),
+            crate::zygote::ZYGOTE_EMBEDDED_MODULES,
+        );
+        let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
+        let singles_seen = tmp_dir.join("singles.txt");
+
+        let chunk: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let run = |mods: &[String]| -> Result<()> {
+            super::host_effects::run_audit_chunk_subprocess(
+                &store_root,
+                &cfg,
+                mods,
+                "",
+                &[],
+                false,
+                false,
+                None,
+                Some(512),
+            )
+        };
+        let mut drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
+            let chunk_err = run(&chunk).expect_err("the stub fails every multi-module run");
+            let mut run_half = |half: &[String]| run(half);
+            let mut record_pass =
+                |pm: &mut super::host_effects::AuditBatchWorkerOutcome, m: &String| {
+                    pm.insert(m.clone(), (Ok(()), None));
+                };
+            let mut retry_singles =
+                |pm: &mut super::host_effects::AuditBatchWorkerOutcome, mods: &[String]| -> bool {
+                    let mut all_ok = true;
+                    for m in mods {
+                        match run(std::slice::from_ref(m)) {
+                            Ok(()) => {
+                                pm.insert(m.clone(), (Ok(()), None));
+                            }
+                            Err(e) => {
+                                all_ok = false;
+                                pm.insert(m.clone(), (Err(e), None));
+                            }
+                        }
+                    }
+                    all_ok
+                };
+            super::host_effects::recover_failed_chunk(
+                per_mod,
+                &chunk,
+                chunk_err,
+                &mut run_half,
+                &mut record_pass,
+                &mut retry_singles,
+            );
+        };
+
+        // Scenario 1: the chunk and both halves die under the per-worker cap (the
+        // allocation signature marks each as a definite cap hit), and every module
+        // passes alone. Everything recovered, so NO crash may stay outstanding: the
+        // chunk's, and each half's — a half's marked error is consumed by the
+        // per-module retry, and its recorded exit status must be withdrawn with it.
+        let capped = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"terminate called after throwing an instance of 'std::bad_alloc'\" >&2\nexit 1\n".to_string();
+        fs::write(&stub_path, capped).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let mut per_mod: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        drive(&mut per_mod);
+        assert_eq!(per_mod.len(), 4);
+        assert!(
+            chunk.iter().all(|m| per_mod.get(m).unwrap().0.is_ok()),
+            "every module must recover through singles"
+        );
+        assert!(
+            crate::shm_cache::take_recorded_child_exit_status().is_none(),
+            "a fully recovered chunk leaves no outstanding child crash: the chunk's \
+             and both halves' capped exits must all be withdrawn"
+        );
+
+        // Scenario 2: the chunk child AND the nested half child die with a plain
+        // SIGKILL (no allocation signature, so no definite-cap marker), the
+        // bisection's first single fails transiently with exit 1, and the scheduler's
+        // per-module retry then proves every module. Every crash the ladder left
+        // unforgiven rides the chunk's error — the chunk's SIGKILL, the nested half's
+        // SIGKILL and the transient single's exit 1 — so the full recovery withdraws
+        // them all and a later unrelated failure's receipt can never read a recovered
+        // SIGKILL as its own. The transient-single counter compares numerically
+        // (`-eq`): BSD `wc -l` left-pads its count, so a string compare would never
+        // match on macOS and the transient failure would never fire.
+        let transient = format!(
+            "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  echo s >> '{singles}'\n  n=$(wc -l < '{singles}')\n  if [ \"$n\" -eq 1 ]; then\n    echo \"scheduler stub: transient single crash\" >&2\n    exit 1\n  fi\n  printf '{{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}}\\n' \"$last\"\n  exit 0\nfi\nif [ \"$mods\" = 2 ]; then\n  echo \"scheduler stub: half crash\" >&2\n  kill -KILL $$\n  exit 1\nfi\necho \"scheduler stub: chunk crash\" >&2\nkill -KILL $$\nexit 1\n",
+            singles = singles_seen.display(),
+        );
+        fs::write(&stub_path, transient).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let mut per_mod2: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        drive(&mut per_mod2);
+        assert_eq!(per_mod2.len(), 4);
+        assert!(
+            chunk.iter().all(|m| per_mod2.get(m).unwrap().0.is_ok()),
+            "every module must recover through the per-module retry"
+        );
+        assert!(
+            crate::shm_cache::take_recorded_child_exit_status().is_none(),
+            "a fully recovered chunk leaves no outstanding child crash: the chunk's \
+             SIGKILL, the nested half's SIGKILL and the transient single's exit 1 \
+             must all be withdrawn"
+        );
+
+        // Scenario 3: the chunk and both halves die by SIGKILL and one module fails
+        // every run, singles included, so neither the bisection nor the per-module
+        // retry recovers the chunk. Nothing carried may be forgiven: the unrecovered
+        // chunk's SIGKILL stays the highest outstanding severity. (The first half's
+        // own SIGKILL is withdrawn by its own in-ladder recovery — its singles
+        // passed — which is a per-level recovery, not the scheduler's.)
+        let persistent = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ]; then\n  if [ \"$last\" = \"Stub.D\" ]; then\n    echo \"scheduler stub: persistent single failure\" >&2\n    exit 1\n  fi\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"scheduler stub: multi-module crash\" >&2\nkill -KILL $$\nexit 1\n";
+        fs::write(&stub_path, persistent).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let mut per_mod3: super::host_effects::AuditBatchWorkerOutcome = HashMap::new();
+        drive(&mut per_mod3);
+        assert_eq!(per_mod3.len(), 4);
+        assert!(per_mod3.get("Stub.D").unwrap().0.is_err());
+        assert!(
+            ["Stub.A", "Stub.B", "Stub.C"]
+                .iter()
+                .all(|m| per_mod3.get(*m).unwrap().0.is_ok()),
+            "modules that pass alone must pass though the chunk did not recover"
+        );
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status().and_then(|s| s.signal()),
+            Some(libc::SIGKILL),
+            "an unrecovered chunk keeps its carried crashes recorded: the chunk's \
+             SIGKILL must stay the highest outstanding severity"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// A chunk child that exits 0 but fails reply validation is not a crashed child:
+    /// its error must keep the validation failure outermost (never "child failed
+    /// (exit: exit status: 0)"), and no crash carrier may ride it — there is nothing
+    /// in the ledger to withdraw, and the carrier's message would displace the real
+    /// error for `{}` consumers.
+    #[test]
+    #[cfg(unix)]
+    fn audit_chunk_clean_exit_child_keeps_validation_error_outermost() {
+        use std::os::unix::fs::PermissionsExt;
+        // The real recovery ladder below records into (and forgives from) the
+        // process-global child-exit ledger, so serialize with its other users.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = make_temp_test_dir("sched_clean_exit");
+        let bin_dir = tmp_dir.join("bin");
+        let store_root = tmp_dir.join("store");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(store_root.join("fastcheck_bins")).unwrap();
+        fs::create_dir_all(tmp_dir.join("tc/lib/lean")).unwrap();
+        for name in ["lean", "lake", "leanc", "leantar"] {
+            let p = bin_dir.join(name);
+            fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let lean_bin = bin_dir.join("lean");
+        let root_pkg = PackageConfig {
+            name: "stub_pkg".to_string(),
+            base_name: String::new(),
+            pkg_root: tmp_dir.clone(),
+            config_file_kind: "lakefile.toml".to_string(),
+            src_dir: PathBuf::from("src"),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs: Vec::new(),
+            config_digest: "fixture".to_string(),
+            pre_recipe_config_digest: String::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+        let cfg = ProjectConfig {
+            toolchain: "stub-toolchain".to_string(),
+            lean_bin: lean_bin.clone(),
+            lean_githash: "stubgithash".to_string(),
+            toolchain_lib_lean: tmp_dir.join("tc/lib/lean"),
+            toolchain_lib: tmp_dir.join("tc/lib"),
+            root_pkg,
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "fixture".to_string(),
+            is_untrusted: false,
+        };
+        let canon_lean = lean_bin.canonicalize().unwrap();
+        let bin_name = crate::zygote::compute_zygote_bin_name(
+            &canon_lean,
+            Some(cfg.toolchain.as_str()),
+            crate::zygote::ZYGOTE_EMBEDDED_MODULES,
+        );
+        let stub_path = store_root.join("fastcheck_bins").join(&bin_name);
+        // Multi-module runs and the one bad single (Stub.D) exit 0 with no parseable
+        // reply; the other singles answer a clean audit reply. The bisection reaches
+        // Stub.D's own validation failure, and every level's child exited cleanly.
+        let clean_exit = "#!/bin/sh\nseen=0\nmods=0\nlast=\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--audit-modules\" ]; then seen=1; continue; fi\n  [ \"$seen\" = 1 ] || continue\n  case \"$a\" in\n    --*) ;;\n    *) mods=$((mods+1)); last=\"$a\" ;;\n  esac\ndone\nif [ \"$mods\" = 1 ] && [ \"$last\" != \"Stub.D\" ]; then\n  printf '{\"ok\":true,\"audited\":[\"%s\"],\"violations\":[]}\\n' \"$last\"\n  exit 0\nfi\necho \"not a reply\"\nexit 0\n";
+        fs::write(&stub_path, clean_exit).unwrap();
+        fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let chunk: Vec<String> = ["Stub.A", "Stub.B", "Stub.C", "Stub.D"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let chunk_err = super::host_effects::run_audit_chunk_subprocess(
+            &store_root,
+            &cfg,
+            &chunk,
+            "",
+            &[],
+            false,
+            false,
+            None,
+            Some(512),
+        )
+        .expect_err("Stub.D's reply never validates");
+        let outer = format!("{chunk_err}");
+        assert!(
+            outer.contains("soundness auditor failed closed"),
+            "a 0-exit child's validation failure keeps its own message outermost: {outer}"
+        );
+        assert!(
+            !outer.contains("bisection did not recover"),
+            "a clean exit must not be reported as a crashed child: {outer}"
+        );
+        assert!(
+            chunk_err
+                .downcast_ref::<super::host_effects::ChunkChildCrash>()
+                .is_none(),
+            "no crash carrier may ride a clean-exit failure: {chunk_err:#}"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// The union-replay diagnostic goes onto a per-dependency single's error only when
+    /// that single's own failure is resource-shaped (a typed `CommandTimedOut`, or an
+    /// error naming the per-worker memory cap). An unrelated dependency failure keeps
+    /// its own message outermost, so a `{}` consumer sees the dependency's real error,
+    /// never union-level timeout or memory advice.
+    #[test]
+    fn attach_union_replay_diag_only_decorates_resource_shaped_singles() {
+        let diag = Some(
+            "union replay of 3 modules exceeded its 1000 ms budget \
+             (raise `TURBO_LEAN_AUDIT_TIMEOUT_SECS`)",
+        );
+        let unrelated = super::host_effects::attach_union_replay_diag(
+            anyhow::anyhow!("independent kernel re-check of dependency `M.A` failed (exit=1)"),
+            diag,
+        );
+        assert!(
+            !format!("{unrelated:#}").contains("union replay of this batch"),
+            "{unrelated:#}"
+        );
+        assert_eq!(
+            format!("{unrelated}"),
+            "independent kernel re-check of dependency `M.A` failed (exit=1)",
+            "an unrelated single keeps its own outermost message"
+        );
+        let timed = super::host_effects::attach_union_replay_diag(
+            anyhow::Error::new(super::host_effects::CommandTimedOut {
+                timeout: std::time::Duration::from_millis(5),
+            }),
+            diag,
+        );
+        assert!(
+            format!("{timed:#}").contains("the union replay of this batch first failed:"),
+            "{timed:#}"
+        );
+        assert!(
+            timed
+                .downcast_ref::<super::host_effects::CommandTimedOut>()
+                .is_some(),
+            "the typed chain survives the context layer"
+        );
+        let capped = super::host_effects::attach_union_replay_diag(
+            anyhow::anyhow!(
+                "worker failed to allocate under the per-worker memory cap of 512 MiB"
+            ),
+            diag,
+        );
+        assert!(
+            format!("{capped:#}").contains("the union replay of this batch first failed:"),
+            "{capped:#}"
+        );
+        let no_diag = super::host_effects::attach_union_replay_diag(
+            anyhow::Error::new(super::host_effects::CommandTimedOut {
+                timeout: std::time::Duration::from_millis(5),
+            }),
+            None,
+        );
+        assert!(
+            !format!("{no_diag:#}").contains("union replay"),
+            "{no_diag:#}"
+        );
+    }
+
     /// Speed-2 (1): Ready-queue prioritizes higher `b_level` critical-path modules over
     /// lexicographically earlier leaf modules in the same initial wave, using cached
     /// `actions.duration_ms` when present and source-byte fallback otherwise.

@@ -579,24 +579,73 @@ impl ReplayWorkerBudget {
     }
 
     /// True when `err`'s chain carries the memory-cap attribution `memory_kill_note`
-    /// writes: the scheduler uses it to surface a capped replay's failure (whose text
-    /// names the knob to raise) instead of silently redoing the whole replay through
-    /// the uncapped-looking audit fallback.
+    /// writes (either note): the scheduler uses it to recognize a capped or timed-out
+    /// union replay and carry its knob-naming diagnostic onto the errors of the
+    /// smaller-unit retries that follow, instead of losing the attribution when the
+    /// work is redone through the (now equally capped) audit fallback.
     pub(crate) fn error_names_memory_cap(err: &anyhow::Error) -> bool {
         let msg = format!("{err:#}");
         msg.contains("per-worker cap of") || msg.contains("per-worker memory cap of")
     }
 
     /// True only for the DEFINITE memory-cap attribution — the allocation-failure note
-    /// (`"per-worker memory cap of"`), never the "may have been" signal note.
-    /// Bisection is skipped only when the worker provably hit the cap,
-    /// because halving a capped chunk redoes full-closure loads under the same cap; a
-    /// SIGSEGV or SIGKILL with no allocation signature still gets the bisection that
-    /// isolates the failing module. An abort DELIVERING an allocation failure (SIGABRT
-    /// with `bad_alloc` on stderr) is definite: `memory_kill_note` checks the stderr
-    /// signature before the signal.
+    /// (`"per-worker memory cap of"`), never the "may have been" signal note. A proven
+    /// cap hit routes a multi-module batch to the half-size-then-per-module recovery
+    /// (a worker loads the union of its modules' closures, so smaller slices can pass
+    /// where the whole batch could not) and, at the outermost call, decorates a
+    /// still-failing error that itself names the cap with the whole-batch
+    /// attribution; a SIGSEGV or SIGKILL with no allocation signature takes
+    /// the plain bisection path with no decoration. An abort DELIVERING an allocation
+    /// failure (SIGABRT with `bad_alloc` on stderr) is definite: `memory_kill_note`
+    /// checks the stderr signature before the signal. The signature is a substring
+    /// match on the child's stderr, so output that merely quotes an allocation phrase
+    /// (a declaration name like `enomem_on_full` in a kernel rejection) can classify as
+    /// definite; the cost is only the extra recovery routing — halves and singles still
+    /// decide every module's real verdict — never a wrong verdict.
     pub(crate) fn error_names_definite_memory_cap(err: &anyhow::Error) -> bool {
         format!("{err:#}").contains("per-worker memory cap of")
+    }
+}
+
+/// Append the [`ReplayWorkerBudget::memory_kill_note`] for a failed worker to `err`.
+/// The note goes INTO the message (one flattened text, the style the replay `bail!`
+/// sites use), never as an outer context layer, so a consumer that prints the error
+/// with `{}` still sees the exit code, module list and stderr beside the attribution.
+pub(crate) fn append_memory_kill_note(
+    err: anyhow::Error,
+    status: &std::process::ExitStatus,
+    stderr: &str,
+    rlimit_mb: Option<u64>,
+) -> anyhow::Error {
+    let note = ReplayWorkerBudget::memory_kill_note(status, stderr, rlimit_mb);
+    if note.is_empty() {
+        err
+    } else {
+        anyhow::anyhow!("{err:#}{note}")
+    }
+}
+
+/// Context for a kernel-reader execution error: a typed
+/// [`crate::module_builder::CommandTimedOut`] names the budget that bound the run (in
+/// milliseconds, so a sub-second request-budget remnant never reads "0s") and the knob
+/// in `knob_hint`; any other execution error keeps `plain` as its context.
+pub(crate) fn reader_timeout_context(
+    err: anyhow::Error,
+    what: &str,
+    timeout: std::time::Duration,
+    knob_hint: &str,
+    plain: &'static str,
+) -> anyhow::Error {
+    if err
+        .downcast_ref::<crate::module_builder::CommandTimedOut>()
+        .is_some()
+    {
+        err.context(format!(
+            "{what} exceeded its {} ms budget ({knob_hint})",
+            timeout.as_millis()
+        ))
+    } else {
+        err.context(plain)
     }
 }
 
@@ -1093,11 +1142,29 @@ mod tests {
             Ok("16000")
         );
         assert!(std::env::var_os("TURBO_LEAN_REPLAY_CLOSURE_BATCH_SIZE").is_none());
+        // The audit/replay cap sites size from the same worker count the fan-outs read
+        // (`replay_jobs_env`), so the derived RLIMIT_DATA is the headroomed advertised
+        // share — never a share recomputed from `TURBO_LEAN_JOBS` or the CPU count.
+        let cap_budget = replay_worker_budget_with_jobs(replay_jobs_env(), false);
+        assert_eq!(cap_budget.parallelism, 4);
+        assert_eq!(cap_budget.per_worker_memory_mb, Some(16000));
+        assert_eq!(
+            cap_budget
+                .per_worker_memory_mb
+                .map(rlimit_mb_for_worker_share),
+            Some(32000),
+            "the cap is 2x the advertised 16000 MiB share"
+        );
         // A later scoped `TURBO_LEAN_JOBS=4` (seed-oleans) stays the compile width while replay
         // keeps the memory-bounded count.
         std::env::set_var("TURBO_LEAN_JOBS", "8");
         std::env::set_var("TURBO_LEAN_REPLAY_JOBS", "2");
         assert_eq!(replay_jobs_env(), Some(2));
+        // The cap sites follow the explicit replay width, not the compile width.
+        assert_eq!(
+            replay_worker_budget_with_jobs(replay_jobs_env(), false).parallelism,
+            2
+        );
         clear();
 
         // Explicit user batch size / RSS limit / replay jobs are preserved.
@@ -1121,6 +1188,16 @@ mod tests {
         std::env::set_var("TURBO_LEAN_REPLAY_JOBS", "3");
         export_replay_worker_budget(None, None);
         assert_eq!(std::env::var("TURBO_LEAN_REPLAY_JOBS").as_deref(), Ok("3"));
+        clear();
+
+        // With no memory budget, an explicit TURBO_LEAN_REPLAY_JOBS is the cap-site
+        // worker count as-is: never clamped by TURBO_LEAN_JOBS or the CPU count.
+        std::env::set_var("TURBO_LEAN_JOBS", "2");
+        std::env::set_var("TURBO_LEAN_REPLAY_JOBS", "8");
+        assert_eq!(
+            replay_worker_budget_with_jobs(replay_jobs_env(), false).parallelism,
+            8
+        );
 
         for (k, v) in prev {
             match v {
