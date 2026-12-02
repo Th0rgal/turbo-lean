@@ -19,7 +19,7 @@ pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../../../../lean/Tur
 pub(super) const ZYGOTE_WORKER_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct EmbeddedZygoteModule {
+pub(crate) struct EmbeddedZygoteModule {
     pub(super) module: &'static str,
     pub(super) rel_path: &'static str,
     pub(super) src: &'static str,
@@ -27,7 +27,7 @@ pub(super) struct EmbeddedZygoteModule {
     pub(super) c_opt: &'static str,
 }
 
-pub(super) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
+pub(crate) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
     EmbeddedZygoteModule {
         module: "TurboLean.Blake3",
         rel_path: "TurboLean/Blake3.lean",
@@ -95,7 +95,7 @@ pub(super) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
     },
 ];
 
-pub(super) fn compute_zygote_bin_name(
+pub(crate) fn compute_zygote_bin_name(
     lean_bin: &Path,
     toolchain: Option<&str>,
     modules: &[EmbeddedZygoteModule],
