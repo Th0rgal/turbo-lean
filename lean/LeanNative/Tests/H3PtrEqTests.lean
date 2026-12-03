@@ -41,42 +41,7 @@ example (arch : TargetArch) : arrRuntimeCalleeShim? ``ptrAddrUnsafe = none :=
 #guard ptrEqCalleeShim? ptrEqCallee == some "lean_native_rt_ptr_eq"
 #guard !builtinCallNames.contains ptrEqShim
 
-/-! ## End-to-end ingest on compiled declarations -/
-
-unsafe def peq (a b : Array Nat) : Bool := ptrAddrUnsafe a == ptrAddrUnsafe b
-unsafe def pself (a : Array Nat) : Bool := ptrAddrUnsafe a == ptrAddrUnsafe a
-unsafe def pesc (a : Array Nat) : USize := ptrAddrUnsafe a
-unsafe def pmix (a b : Array Nat) : UInt64 :=
-  if ptrAddrUnsafe a == ptrAddrUnsafe b then (ptrAddrUnsafe a).toUInt64 else 0
-unsafe def plt (a b : Array Nat) : Bool := ptrAddrUnsafe a < ptrAddrUnsafe b
-
-private partial def calls : LNIRCode → List String
-  | .letBind _ _ (.call f _ _) k => f :: calls k
-  | .letBind _ _ _ k | .incRef _ _ k | .decRef _ _ k => calls k
-  | .rawStore _ _ _ _ k | .parFor _ _ _ _ _ k => calls k
-  | .ite _ t e | .seqFor _ _ _ _ _ _ t e => calls t ++ calls e
-  | _ => []
-
-private def ingest (n : Name) : CoreM (Option LNIRDecl) := do
-  let some d ← getLocalImpureDecl? n | throwError "no impure decl for {n}"
-  try some <$> (·.1) <$> ingestImpureDeclWithLibM d #[] .x86_64 true true catch _ => pure none
-
-private def expect (b : Bool) (msg : String) : CoreM Unit :=
-  unless b do throwError "H3PtrEqTests: {msg}"
-
-#eval show CoreM Unit from do
-  let some d ← ingest ``peq | throwError "peq rejected"
-  expect (calls d.body == ["lean_native_rt_ptr_eq"]) "peq calls the ptrEq shim once"
-  expect (d.retTy == .i8) "peq returns the uint8_t of the comparison"
-  -- M6: the LLVM backend stays fail-closed on the shim.
-  expect (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome "LLVM rejects ptr_eq"
-  -- M1: an address that is returned, or reused by `toUInt64`, stays rejected.
-  expect (← ingest ``pesc).isNone "pesc (returned address) is rejected"
-  expect (← ingest ``pmix).isNone "pmix (toUInt64 escape) is rejected"
-  -- M5: a non-`decEq` consumer stays rejected.
-  expect (← ingest ``plt).isNone "plt (decLt consumer) is rejected"
-
-/-! ## Recogniser and rewrite on hand-built code -/
+/-! ## Hand-built impure declaration helpers -/
 
 private def fv (n : Nat) : FVarId := { name := .num `x n }
 
@@ -92,6 +57,56 @@ private def cmp (n x y : Nat) (f : Name := ``USize.decEq) : LetDecl .impure :=
 
 private def triple (k : Code .impure) (f : Name := ``USize.decEq) : Code .impure :=
   .let (addr 3 1) <| .let (addr 4 2) <| .let (cmp 5 3 4 f) k
+
+/-! ## End-to-end ingest on impure declarations -/
+
+private def peqImpure : Decl .impure :=
+  { name := `H3PtrEqTests.peqSynth, levelParams := [], type := ImpureType.uint8,
+    params := #[mkParam 1 ImpureType.tobject, mkParam 2 ImpureType.tobject],
+    value := .code (triple (.return (fv 5))), inlineAttr? := none }
+
+private def pescImpure : Decl .impure :=
+  { name := `H3PtrEqTests.pescSynth, levelParams := [], type := mkConst ``USize,
+    params := #[mkParam 1 ImpureType.tobject],
+    value := .code (.let (addr 3 1) (.return (fv 3))), inlineAttr? := none }
+
+private def pmixImpure : Decl .impure :=
+  { name := `H3PtrEqTests.pmixSynth, levelParams := [], type := mkConst ``UInt64,
+    params := #[mkParam 1 ImpureType.tobject, mkParam 2 ImpureType.tobject],
+    value := .code (triple (.let (mkLet 6 (mkConst ``UInt64) (.fap ``USize.toUInt64 #[.fvar (fv 3)] rfl)) (.return (fv 6)))),
+    inlineAttr? := none }
+
+private def pltImpure : Decl .impure :=
+  { name := `H3PtrEqTests.pltSynth, levelParams := [], type := ImpureType.uint8,
+    params := #[mkParam 1 ImpureType.tobject, mkParam 2 ImpureType.tobject],
+    value := .code (triple (.return (fv 5)) ``USize.decLt), inlineAttr? := none }
+
+private partial def calls : LNIRCode → List String
+  | .letBind _ _ (.call f _ _) k => f :: calls k
+  | .letBind _ _ _ k | .incRef _ _ k | .decRef _ _ k => calls k
+  | .rawStore _ _ _ _ k | .parFor _ _ _ _ _ k => calls k
+  | .ite _ t e | .seqFor _ _ _ _ _ _ t e => calls t ++ calls e
+  | _ => []
+
+private def ingest (d : Decl .impure) : CoreM (Option LNIRDecl) := do
+  try some <$> (·.1) <$> ingestImpureDeclWithLibM d #[] .x86_64 true true catch _ => pure none
+
+private def expect (b : Bool) (msg : String) : CoreM Unit :=
+  unless b do throwError "H3PtrEqTests: {msg}"
+
+#eval show CoreM Unit from do
+  let some d ← ingest peqImpure | throwError "peqImpure rejected"
+  expect (calls d.body == ["lean_native_rt_ptr_eq"]) "peq calls the ptrEq shim once"
+  expect (d.retTy == .i8) "peq returns the uint8_t of the comparison"
+  -- M6: the LLVM backend stays fail-closed on the shim.
+  expect (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome "LLVM rejects ptr_eq"
+  -- M1: an address that is returned, or reused by `toUInt64`, stays rejected.
+  expect (← ingest pescImpure).isNone "pesc (returned address) is rejected"
+  expect (← ingest pmixImpure).isNone "pmix (toUInt64 escape) is rejected"
+  -- M5: a non-`decEq` consumer stays rejected.
+  expect (← ingest pltImpure).isNone "plt (decLt consumer) is rejected"
+
+/-! ## Recogniser and rewrite on hand-built code -/
 
 private partial def countPtrAddr : Code .impure → Nat
   | .let d k => (match d.value with | .fap f _ _ => if f == ``ptrAddrUnsafe then 1 else 0 | _ => 0) + countPtrAddr k
