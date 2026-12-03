@@ -3303,6 +3303,18 @@ mod bind_auth_tests {
         (tc, domain)
     }
 
+    /// The repo's pinned toolchain (`lean/lean-toolchain`), so fixtures that
+    /// invoke `lean` directly compile with the same toolchain the pinned
+    /// readers expect regardless of the host's elan default.
+    fn repo_pinned_toolchain() -> String {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e))
+            .trim()
+            .to_string()
+    }
+
     #[test]
     fn http_cache_identity_tracks_effective_options_single_and_batch() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
@@ -3753,9 +3765,20 @@ mod bind_auth_tests {
         // Mutating an imported `.olean` in place on the SAME lean_path must miss warm cache.
         let dep_lean = lp_a.join("DepMod.lean");
         let dep_olean = lp_a.join("DepMod.olean");
+        // Pin the fixture's direct `lean` invocation the same way the request
+        // paths pin theirs: under an elan proxy with no ELAN_TOOLCHAIN set, a
+        // bare `lean` resolves the host's default toolchain, and an olean
+        // emitted by a newer default is refused by the pinned shard compile
+        // below ("incompatible header").
+        let repo_toolchain = repo_pinned_toolchain();
         let compile_dep = |body: &str| -> Result<()> {
             std::fs::write(&dep_lean, body)?;
+            let mut dep_env: std::collections::HashMap<String, String> =
+                std::env::vars().collect();
+            set_elan_toolchain(&mut dep_env, &repo_toolchain);
             let status = std::process::Command::new("lean")
+                .env_clear()
+                .envs(&dep_env)
                 .current_dir(&lp_a)
                 .arg(&dep_lean)
                 .arg("-o")
@@ -3771,6 +3794,7 @@ mod bind_auth_tests {
             shard_key: "same-dep-olean-key".into(),
             shard_source: dep_src.into(),
             lean_path: lp_a.display().to_string(),
+            toolchain: repo_toolchain.clone(),
             ..Default::default()
         };
         assert_eq!(
@@ -3789,6 +3813,7 @@ mod bind_auth_tests {
             }],
             coalesced_shard_source: dep_src.into(),
             lean_path: lp_a.display().to_string(),
+            toolchain: repo_toolchain.clone(),
             ..Default::default()
         };
         let (dep_first, pub_dep, _) =
