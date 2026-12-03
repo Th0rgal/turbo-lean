@@ -12,6 +12,9 @@
    when available) against the pinned `include/lean/lean.h`.
 5. Symbols: every shim name is a defined text symbol (`nm`).
 6. ABI probe: link the shim with `libleanshared` and run box/ctor/RC round trips.
+7. H3.2-P1 derived shims (`derived`): `lean_native_rt_ptr_eq` is built from `lean_ptr_addr`,
+   whose `lean.h` prototype must borrow its argument; the probe checks same/distinct object
+   (1/0), equal/unequal scalars (1/0), object vs scalar (0) and that no RC changed.
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -71,6 +74,15 @@ int main(void) {
   if (lean_native_rt_obj_tag(r) != 0) return 9;
   lean_native_rt_dec(r);
   if (!lean_native_rt_is_scalar(lean_native_rt_io_mk_world())) return 10;
+  lean_object *p = lean_native_rt_alloc_ctor(0, 0, 0);
+  lean_object *q = lean_native_rt_alloc_ctor(0, 0, 0);
+  if (lean_native_rt_ptr_eq(p, p) != 1 || lean_native_rt_ptr_eq(p, q) != 0) return 11;
+  if (lean_native_rt_ptr_eq(lean_native_rt_box(5), lean_native_rt_box(5)) != 1) return 12;
+  if (lean_native_rt_ptr_eq(lean_native_rt_box(5), lean_native_rt_box(6)) != 0) return 13;
+  if (lean_native_rt_ptr_eq(p, lean_native_rt_box(5)) != 0) return 14;
+  if (!lean_native_rt_is_exclusive(p) || !lean_native_rt_is_exclusive(q)) return 15;
+  lean_native_rt_dec(p);
+  lean_native_rt_dec(q);
   puts("ABI_PROBE_OK");
   return 0;
 }
@@ -135,6 +147,23 @@ def sig_disagreements(entries: list[dict], protos: dict) -> list[str]:
     return bad
 
 
+def derived_disagreements(derived: list[dict], protos: dict) -> list[str]:
+    """H3.2-P1: a derived shim is built from one `lean.h` helper (`uses`), whose prototype must
+    take exactly `uses_args`; the shim itself borrows its object arguments (`args`)."""
+    bad = []
+    for e in derived:
+        if e["uses"] not in protos:
+            bad.append(f"{e['shim']}: uses {e['uses']} with no prototype in lean.h")
+            continue
+        _, params = protos[e["uses"]]
+        if len(params) != len(e["uses_args"]):
+            bad.append(f"{e['shim']}: {e['uses']} arity {len(params)} != {len(e['uses_args'])}")
+        bad += [f"{e['shim']}: {e['uses']} arg {i} {t} vs lean.h {h}"
+                for i, (t, h) in enumerate(zip(e["uses_args"], params))
+                if not compatible(t, h, OBJ_MODES)]
+    return bad
+
+
 def find_clang() -> tuple[str, list[str]] | None:
     """Resolve clang without tripping over Lean's bundled toolchain clang in PATH."""
     clang = "/usr/bin/clang" if os.access("/usr/bin/clang", os.X_OK) else shutil.which("clang")
@@ -145,7 +174,8 @@ def find_clang() -> tuple[str, list[str]] | None:
     return clang, extra
 
 
-def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path) -> list[str]:
+def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
+                      derived: list[dict] = ()) -> list[str]:
     done = []
     with tempfile.TemporaryDirectory() as td:
         src, obj = Path(td, "lean_native_rt.c"), Path(td, "lean_native_rt.o")
@@ -166,6 +196,7 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path) -> l
                             capture_output=True, text=True).stdout
         defined = {ln.split()[-1] for ln in nm.splitlines() if " T " in ln}
         missing = [e["shim"] for e in entries if e["shim"] not in defined]
+        missing += [e["shim"] for e in derived if e["shim"] not in defined]
         if missing:
             fail(f"shim symbols not defined: {missing}")
         done.append(f"nm {len(defined)} T symbols")
@@ -192,7 +223,11 @@ def self_test(entries: list[dict], protos: dict) -> None:
         fail("self-test: planted ownership flip on lean_ctor_set not detected")
     if not sig_disagreements([ghost], protos):
         fail("self-test: planted unknown helper not detected")
-    print("[h3-runtime-sig-check] self-test: planted mismatch + unknown helper detected")
+    owned = {"shim": "lean_native_rt_ptr_eq", "uses": "lean_ptr_addr", "uses_args": ["lean_obj_arg"],
+             "args": [], "ret": "uint8_t"}
+    if not derived_disagreements([owned], protos):
+        fail("self-test: planted owned lean_ptr_addr argument not detected")
+    print("[h3-runtime-sig-check] self-test: planted mismatch + unknown helper + derived ownership flip detected")
 
 
 def main() -> None:
@@ -209,7 +244,8 @@ def main() -> None:
         fail("shim emission is not deterministic")
     prefix = lean_prefix()
     protos = header_protos((prefix / "include/lean/lean.h").read_text())
-    bad = sig_disagreements(entries, protos)
+    derived = table.get("derived", [])
+    bad = sig_disagreements(entries, protos) + derived_disagreements(derived, protos)
     if bad:
         fail("lean.h signature disagreements:\n  " + "\n  ".join(bad))
     if args.self_test:
@@ -219,10 +255,10 @@ def main() -> None:
         SHIM_PATH.write_text(shim)
     elif not SHIM_PATH.exists() or SHIM_PATH.read_text() != shim:
         fail(f"{SHIM_PATH.relative_to(ROOT)} is stale; run with --write")
-    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean")
-    receipt = {"entries": len(entries), "sig_disagreements": 0, "checks": done}
+    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean", derived)
+    receipt = {"entries": len(entries), "derived": len(derived), "sig_disagreements": 0, "checks": done}
     print(json.dumps(receipt) if args.json else
-          f"[h3-runtime-sig-check] OK: {len(entries)} entries, 0 disagreements; " +
+          f"[h3-runtime-sig-check] OK: {len(entries)} entries, {len(derived)} derived, 0 disagreements; " +
           ", ".join(done))
 
 

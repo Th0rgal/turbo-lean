@@ -20,8 +20,8 @@
       "signed_int": 307,
       "big_nat": 0,
       "closure_pap": 280,
-      "erased_arg": 451,
-      "non_scalar_object": 2250,
+      "erased_arg": 220,
+      "non_scalar_object": 2338,
       "external_call": 42,
       "reset_reuse": 1,
       "other": 46

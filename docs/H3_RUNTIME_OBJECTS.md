@@ -1043,6 +1043,88 @@ a closure parameter. The 35 non-splitter closure parameters (`inf`/`wh : Nat →
 in `ConLeche.Cached`, `winLast`/`winRead`) stay rejected. Their other slots (a monad return, a
 `Monad m` instance) are not Stage 1D slots, which is left to a later slice.
 
+**H3.2-P1 Slice 13b: fused pointer equality on `ptrAddrUnsafe` (trusted rewrite).**
+
+`ptrAddrUnsafe : @& α → USize` is `@[extern "lean_ptr_addr"]`, and the pinned `lean.h:3236` defines it as
+`static inline size_t lean_ptr_addr(b_lean_obj_arg a) { return (size_t)a; }`. The LNIR value model has
+no addresses (a heap object is an id), so a bare `ptrAddrUnsafe` stays fail-closed (`unsupported erased
+runtime argument in pure core`; `ArrayBridge.ptrAddrUnsafe_not_admitted` is unchanged). Only one use is
+admitted: the adjacent triple
+
+```
+let p1 := ptrAddrUnsafe ◾ a; let p2 := ptrAddrUnsafe ◾ b; let eq := USize.decEq p1 p2
+```
+
+where `p1` and `p2` are consumed by that `decEq` alone (neither occurs in the continuation,
+`Code.collectUsed`). The ingest pre-pass `IR/BridgeHelpers/PtrEqFusion.lean` (`fusePtrEqCode`, linear in
+the code size) rewrites it to `let eq := _lean_native.ptr_eq a b`. That is a synthetic local callee,
+never an LCNF constant, and `buildRealBridgeCtxM` maps it to the shim
+
+```
+LEAN_EXPORT uint8_t lean_native_rt_ptr_eq(b_lean_obj_arg a0, b_lean_obj_arg a1)
+  { return lean_ptr_addr(a0) == lean_ptr_addr(a1); }
+```
+
+The shim is generated in `lean_native_rt.c` as a *derived* shim (`CShim.derivedShimDefs`), after the 28
+forwarders; `RtSym` is unchanged. Both arguments are borrowed, nothing is reference-counted, and the
+result is the `uint8_t` `0`/`1` (`i8`, the `String.decEq` encoding). Any other shape is left unchanged
+and stays rejected:
+- the address is returned (`_closed_N` terms), passed to `USize.toUInt64` (`enterCRF._redArg`), or reused
+  after the comparison;
+- a wrong arity;
+- a non-`decEq` consumer (`decLt`);
+- swapped or non-adjacent comparisons.
+
+*Trust boundary (Option A).* That `ptrEqSem` is `lean_ptr_addr(a) == lean_ptr_addr(b)` is **argued, not
+proved**. It is the same C-shim boundary as `lean_uint64_mix_hash`, `lean_string_dec_eq` and
+`lean_is_exclusive_obj` (T1/T2 in §7), plus the pre-pass, which is outside every theorem. A Lean object
+word is one machine word, so the comparison is word equality. `ptrEqSem` reads it in the LNIR encoding:
+- `.objPtr i` vs `.objPtr j` is `i = j`, since there is one heap cell per id;
+- `.u64 x` vs `.u64 y` is `x = y`, since a boxed scalar is its own word (`lean_box`);
+- `.objPtr` vs `.u64` is `0`, since a heap pointer is aligned (low bit `0`) and `lean_box` sets the low
+  bit;
+- anything else fails closed.
+
+`h3_runtime_sig_check.py` checks the `lean.h` prototype of `lean_ptr_addr` (one borrowed argument), and its
+ABI probe links the shim against `libleanshared`. The probe checks:
+- the same object gives `1` and distinct objects give `0`;
+- `lean_box(5)` vs `lean_box(5)` gives `1`, and vs `lean_box(6)` gives `0`;
+- an object vs a scalar gives `0`;
+- both objects stay exclusive (no RC change).
+
+`--self-test` plants an owned `lean_ptr_addr` argument and requires it to be detected.
+
+*Proved* (`Proofs/H3/PtrEqBridge.lean`, 31 theorems, `strict-proofs`):
+- `funcsRel_ptrEq`: the fused callee has the same `FnSem` (`ptrEqSem`) on the source and LNIR sides;
+- `lowerRealLCNFDecl_sound_ptrEq`/`_rt_ptrEq`/`_lib_rt_ptrEq`: soundness alone, with every runtime-shim
+  family, and with library copies;
+- disjointness from the `String`, `mixHash`, `Nat`/`Array`/closure and library-copy symbols
+  (`rtBridgeFuncTable_ptrEq_none`, `rtPtrBridgeFuncTable_lib_none`);
+- the `ptrEqSem` cases (`ptrEqSem_same`/`_distinct`/`_u64`/`_obj_scalar`, heap unchanged);
+- the recogniser: `fuseTriple?_some` (exact pattern), `fuseTriple?_escape_left`/`_right`,
+  `fuseTriple?_non_decEq`, `decEqOf?_arity`;
+- `ptrAddrUnsafe_not_ptrEqCallee`: `ptrAddrUnsafe` itself is never admitted.
+
+`Tests/H3PtrEqTests.lean` kills M1–M6 on hand-built code and on `unsafe` declarations compiled in that file:
+- M1: escape (returned, `toUInt64`) is rejected;
+- M2: the same/distinct object gives `1`/`0` with an unchanged heap, and a constant-`1` or RC-touching
+  shim is killed;
+- M3: equal/unequal scalars;
+- M4: an object vs a scalar, in both orders;
+- M5: a wrong arity, `decLt`, or swapped operands are not fused;
+- M6: the LLVM backend stays fail-closed.
+
+`RealLCNFBridge.lean`, `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean` and `Backend/LLVM.lean` are
+byte-identical. The axiom audit covers 1,237 theorems (+31).
+
+Measured (without pin tables): 143 rows left `rejected`, none entered it, and no `proved*` row moved.
+1 row moved to `proved_str` (21 → 22) and 142 to `lowered_unproved` (5,705 → 5,847). `rejected` fell
+from 3,383 to 3,240. Fully lowered source declarations rose from 856 to 897. Buckets: `erased_arg`
+451 → 220, and `non_scalar_object` 2,250 → 2,338 (+88 declarations that get past the comparison and fail
+on a later construct). Most of the 268 `ptrAddrUnsafe` declarations also use other unadmitted
+operations (`Array.toList`, `Array.mk`, `isExclusiveUnsafe`, …). The 220 `erased_arg` rows left are
+those, the escapes, and the non-adjacent comparisons.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before
 H3.2-S1 it was `unsupported string literal`); no native `con-leche` exists, so no
@@ -1067,5 +1149,9 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
 - **T4 GMP.** `lean_nat_big_*` and `LeanMPZ` arithmetic, through the GMP that the toolchain is built with.
 - **T5 Opaque oracles.** `lean_string_hash`, `Array.get!InternalBorrowed` and the stdout stream. Only
   determinism is relied on. No algebraic law about an oracle appears in any theorem.
+- **T6 Pointer equality (H3.2-P1).** `lean_native_rt_ptr_eq` (`lean_ptr_addr(a0) == lean_ptr_addr(a1)`)
+  computes `ptrEqSem`, and the `PtrEqFusion` pre-pass only replaces a `ptrAddrUnsafe`/`USize.decEq` triple
+  whose addresses do not escape. This is argued in §6.1 Slice 13b and probed by `h3_runtime_sig_check.py`.
+  It is not proved, because the model has no addresses.
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.

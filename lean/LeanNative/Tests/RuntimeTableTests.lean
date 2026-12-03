@@ -64,14 +64,18 @@ theorem box_sem_refuses (args : List Semantics.Val) (st : Semantics.HeapState) :
 #guard RtSym.ioMkWorld.cHead == "LEAN_EXPORT lean_obj_res lean_native_rt_io_mk_world(void)"
 #guard RtSym.closureSet.cDef == "LEAN_EXPORT void lean_native_rt_closure_set(u_lean_obj_arg a0, "
   ++ "unsigned a1, lean_obj_arg a2) { lean_closure_set(a0, a1, a2); }"
-#guard emitShimLines.length == 70
+#guard emitShimLines.length == 72
 #guard emitShim.startsWith "/* lean_native_rt.c: GENERATED"
 #guard (emitShim.splitOn "#include <lean/lean.h>").length == 2
 #guard RtSym.all.all fun r => (emitShim.splitOn (r.shim ++ "(")).length == 3
 #guard (emitTableJson.splitOn "\"sym\":").length == 29
+-- H3.2-P1: the derived `ptr_eq` shim is declared and defined once, built from `lean_ptr_addr`.
+#guard (emitShim.splitOn (LeanNative.Runtime.ptrEqShim ++ "(")).length == 3
+#guard (emitShim.splitOn "lean_ptr_addr(a0) == lean_ptr_addr(a1)").length == 2
+#guard (emitTableJson.splitOn "\"derived\":").length == 2
 #guard RtSym.box.json == "{\"sym\": \"lean_box\", \"shim\": \"lean_native_rt_box\", "
   ++ "\"args\": [\"size_t\"], \"ret\": \"lean_obj_res\"}"
 
-theorem emit_lines_count : emitShimLines.length = 70 := by decide
+theorem emit_lines_count : emitShimLines.length = 72 := by decide
 
 end LeanNative.Tests.RuntimeTableTests

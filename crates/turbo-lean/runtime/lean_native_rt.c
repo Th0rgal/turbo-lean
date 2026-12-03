@@ -35,6 +35,7 @@ LEAN_EXPORT lean_obj_res lean_native_rt_alloc_closure(void * a0, unsigned a1, un
 LEAN_EXPORT void lean_native_rt_closure_set(u_lean_obj_arg a0, unsigned a1, lean_obj_arg a2);
 LEAN_EXPORT lean_obj_res lean_native_rt_io_mk_world(void);
 LEAN_EXPORT lean_obj_res lean_native_rt_io_result_mk_ok(lean_obj_arg a0);
+LEAN_EXPORT uint8_t lean_native_rt_ptr_eq(b_lean_obj_arg a0, b_lean_obj_arg a1);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }
@@ -64,6 +65,7 @@ LEAN_EXPORT lean_obj_res lean_native_rt_alloc_closure(void * a0, unsigned a1, un
 LEAN_EXPORT void lean_native_rt_closure_set(u_lean_obj_arg a0, unsigned a1, lean_obj_arg a2) { lean_closure_set(a0, a1, a2); }
 LEAN_EXPORT lean_obj_res lean_native_rt_io_mk_world(void) { return lean_io_mk_world(); }
 LEAN_EXPORT lean_obj_res lean_native_rt_io_result_mk_ok(lean_obj_arg a0) { return lean_io_result_mk_ok(a0); }
+LEAN_EXPORT uint8_t lean_native_rt_ptr_eq(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_ptr_addr(a0) == lean_ptr_addr(a1); }
 
 #ifdef __cplusplus
 }

@@ -1,4 +1,5 @@
 import LeanNative.Runtime.RuntimeTable
+import LeanNative.Runtime.PtrEq
 
 /-!
 # H3.2-0 C shim generator (`docs/H3_RUNTIME_OBJECTS.md` R5, trusted-base entry T2)
@@ -74,8 +75,15 @@ def shimProtos : List String := RtSym.all.map (·.cHead ++ ";")
 /-- Definition lines, one per entry. -/
 def shimDefs : List String := RtSym.all.map RtSym.cDef
 
+/-- H3.2-P1: derived shims, built from a `lean.h` helper rather than forwarding it
+    (`lean_native_rt_ptr_eq` = `lean_ptr_addr(a0) == lean_ptr_addr(a1)`). -/
+def derivedShimProtos : List String := [ptrEqCHead ++ ";"]
+
+def derivedShimDefs : List String := [ptrEqCDef]
+
 /-- Lines of `lean_native_rt.c`. -/
-def emitShimLines : List String := shimHeader ++ shimProtos ++ [""] ++ shimDefs ++ shimFooter
+def emitShimLines : List String :=
+  shimHeader ++ shimProtos ++ derivedShimProtos ++ [""] ++ shimDefs ++ derivedShimDefs ++ shimFooter
 
 /-- The generated C shim (`lean-native runtime-table --emit-shim`). -/
 def emitShim : String := "\n".intercalate emitShimLines ++ "\n"
@@ -83,7 +91,9 @@ def emitShim : String := "\n".intercalate emitShimLines ++ "\n"
 /-- The `sig` export (`lean-native runtime-table --json`). -/
 def emitTableJson : String :=
   "{\"schema\": \"h3-runtime-table-v1\", \"entries\": [\n  " ++
-    ",\n  ".intercalate (RtSym.all.map RtSym.json) ++ "\n]}\n"
+    ",\n  ".intercalate (RtSym.all.map RtSym.json) ++ "\n], \"derived\": [\n  " ++
+    s!"\{\"shim\": \"{ptrEqShim}\", \"uses\": \"{ptrEqSym}\", \"uses_args\": [\"b_lean_obj_arg\"], " ++
+    s!"\"args\": [\"b_lean_obj_arg\", \"b_lean_obj_arg\"], \"ret\": \"uint8_t\"}" ++ "\n]}\n"
 
 /-- The definition block is exactly one forwarder per enumerated entry, in table order. -/
 theorem emitShim_defs : shimDefs = RtSym.all.map RtSym.cDef := rfl
@@ -95,7 +105,7 @@ theorem shim_lengths :
 
 /-- Every entry has its forwarder in the emitted file. -/
 theorem cDef_mem_emitShimLines (r : RtSym) : r.cDef ∈ emitShimLines := by
-  simp [emitShimLines, shimDefs, List.mem_map.mpr ⟨r, RtSym.mem_all r, rfl⟩]
+  simp [emitShimLines, shimDefs, derivedShimDefs, List.mem_map.mpr ⟨r, RtSym.mem_all r, rfl⟩]
 
 /-- A forwarder calls the `lean.h` helper of its own entry and nothing else. -/
 theorem cDef_forwards (r : RtSym) : r.cDef =
