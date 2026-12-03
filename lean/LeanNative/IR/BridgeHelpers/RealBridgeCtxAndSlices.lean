@@ -302,6 +302,10 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
     if !hasStage1DScalarLayout then
       let rawDeclTy ← lowerBridgeType decl.type
       if rawDeclTy != .unit then checkBridgeType s!"let binding `{decl.binderName}`" decl.type rawDeclTy true
+    if let .fap fn args _ := decl.value then
+      let nRt := (args.toList.filter RealLCNFBridge.isRuntimeArg).length
+      if !LeanNative.Runtime.arrCallArityOk fn nRt then
+        throwError s!"[lean-native] Unsupported `Array` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.arrRuntimeArity? fn).getD 0}"
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type

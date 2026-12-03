@@ -190,6 +190,8 @@ def verifiedTheoremRegistry : List String :=
   let closureBridge := ["lowerRealLCNFDecl_sound_closure", "lowerRealLCNFDecl_sound_closure_rt",
     "funcsRel_closure", "lowerRealLCNFDecl_sound_nat_arr_closure", "lowerRealLCNFDecl_sound_nat_arr_closure_rt",
     "funcsRel_nat_arr_closure"]
+  let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
+  let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.PeepholeProofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.LoopOptProofs." ++ ·)) ++
@@ -219,7 +221,9 @@ def verifiedTheoremRegistry : List String :=
   (natBridge.map ("LeanNative.Proofs.H3.NatBridge." ++ ·)) ++
   (arrBridge.map ("LeanNative.Proofs.H3.ArrayBridge." ++ ·)) ++
   (closureStep.map ("LeanNative.Proofs." ++ ·)) ++
-  (closureBridge.map ("LeanNative.Proofs.H3.ClosureBridge." ++ ·))
+  (closureBridge.map ("LeanNative.Proofs.H3.ClosureBridge." ++ ·)) ++
+  (arrA2Step.map ("LeanNative.Proofs." ++ ·)) ++
+  (arrA2Bridge.map ("LeanNative.Proofs.H3.ArrayBridgeA2." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=

@@ -682,13 +682,13 @@ folded into the other `proved*` statuses.
 
 | view | LCNF decls | proved | proved_nat | proved_arr | proved_closure | lowered_unproved | rejected | mutual_cycle | timeout |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 3,325 | 100 | 21 | 924 | 31,131 | 5,981 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 21 | 924 | 4,144 | 5,981 | 96 | 0 |
+| all 124 modules | 41,578 | 3,325 | 100 | 227 | 924 | 31,348 | 5,558 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 227 | 924 | 4,361 | 5,558 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 3,069, erased argument 929, big `Nat` 778,
-closure/pap 750, signed integer 307, external call 94, other 42, string 11, reset/reuse (`isShared`) 1.
+bucket (without pin tables): non-scalar object 3,129, big `Nat` 778, closure/pap 753, erased
+argument 438, signed integer 307, external call 99, other 42, string 11, reset/reuse (`isShared`) 1.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -698,9 +698,9 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 526 are fully lowered
+Attributed to the 1,875 source-level computational declarations of the census: 586 are fully lowered
 (every LCNF declaration they generate lowered), 107 of them fully proved (137 counting `proved_nat`,
-152 counting `proved_nat` and `proved_arr`, 154 also counting `proved_closure`), and 834 partly lowered.
+156 counting `proved_nat` and `proved_arr`, 158 also counting `proved_closure`), and 839 partly lowered.
 The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
 not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
@@ -831,6 +831,32 @@ target (518), `pap` arity outside `0 < n < k` (128) and `pap` in a Stage 1B (sca
 object (+43), erased argument (+20), external call (+2) and other (+1). `scripts/lcnf_coverage.py`
 runs with `allowClosures := false`; its counts are unchanged, and its `callsClosureRuntime` check
 keeps closure-calling declarations out of `proved` should the default change.
+
+**H3.2-A2 Slice 8: raw `size_t` and allocation `Array` shims.** Seven `ArrSym` entries join
+`arrLCNFTable`, each checked against the pinned `v4.35.0` `lean.h`/`object.cpp`:
+`Array.mkEmpty`/`emptyWithCapacity` → `lean_mk_empty_array_with_capacity` (borrowed tagged capacity; a
+non-scalar capacity panics), `Array.usize` → `lean_array_size` (raw `size_t` result, never boxed),
+`Array.uget` → `lean_array_uget` (raw index, `lean_inc` of the element), `Array.ugetBorrowed` →
+`lean_array_uget_borrowed` (no `lean_inc`), `Array.uset` → `lean_array_uset` (owned array,
+`lean_ensure_exclusive_array`, copy when shared), `Array.replicate` → `lean_mk_array(n, v)` (`n` copies,
+`lean_inc_n(v, n - 1)`, `lean_dec(v)` at `n = 0`) and `Array.pop` → `lean_array_pop` (owned array,
+copy when shared). `Array.size` stays on boxed `lean_array_get_size`. A raw `size_t` is a `.u64`
+word. `checkImpureLetTypesM` adds an arity gate (`arrCallArityOk`): after dropping only the erased and
+type arguments, the runtime argument count must equal the `lean.h` arity, so a missing capacity or a
+kept erased argument is rejected. `ptrAddrUnsafe`, `toList`, `mk`, `propagateMark` and `get!Internal`
+stay fail-closed, and the LLVM backend has no lowering for the new shims. `lowerArrA2Call_sound`
+(`Proofs/RealLCNFBridge/ArrA2Step.lean`) instantiates `lowerLocalCall_sound` for the A2 calls.
+`Proofs/H3/ArrayBridgeA2.lean` proves the `rt_*` reference semantics, the shim/table sync
+(`arrA2_shim`, `arrA2_bridgeFuncTable`) and `lowerRealLCNFDecl_sound_nat_arr_a2`, and refutes the seeded
+mutants by `decide` on concrete heaps: boxed index (M1), swapped `replicate (n, v)` (M2), and
+`ugetBorrowed` with an extra `lean_inc` or `uset` without copy-on-write (M3). `RealLCNFBridgeProofs.lean`
+is byte-identical. The `proved_arr` status is reused. Without pin tables, 423 declarations left
+`rejected` (5,981 → 5,558): 206 are `proved_arr` (21 → 227) and 217 `lowered_unproved` (4,144 →
+4,361). None regressed, and `proved`/`proved_nat`/`proved_closure` are unchanged. Fully lowered
+source declarations rose from 526 to 586. The erased-argument bucket fell from 929 to 438.
+Declarations that get past their `Array` call and fail on a later construct moved to non-scalar object
+(+60), external call (+5) and closure/pap (+3). In `scripts/lcnf_coverage.py`, `batteries` moves 37
+declarations out of `rejected` (1,417 → 1,380) into `lowered_unproved` (222 → 259).
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before

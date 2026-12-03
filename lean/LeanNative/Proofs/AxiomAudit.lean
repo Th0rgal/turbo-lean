@@ -13,6 +13,7 @@ import LeanNative.Proofs.H3.StrLitBridge
 import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H3.ArrayBridge
 import LeanNative.Proofs.H3.ClosureBridge
+import LeanNative.Proofs.H3.ArrayBridgeA2
 import LeanNative.Proofs.H1.SpecLocked
 import LeanNative.Proofs.H1.LowerSound
 import LeanNative.Proofs.H1.FirstOrderCalls
@@ -758,6 +759,48 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_closure_rt
   , ``LeanNative.Proofs.H3.ClosureBridge.funcsRel_nat_arr_closure
   , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_nat_arr_closure
+  , ``LeanNative.Proofs.arrCallArityOk_iff
+  , ``LeanNative.Proofs.localCallArgs_arr_length
+  , ``LeanNative.Proofs.localCallArgs_keeps_fvar
+  , ``LeanNative.Proofs.localCallArgs_drops_erased
+  , ``LeanNative.Proofs.lowerArrA2Call_sound
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_lcnf
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_shim
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_bridgeFuncTable
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_sigs
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_usize_slots
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_excluded
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_arity
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_mkEmpty_no_capacity_rejected
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_uget_erased_rejected
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_mkEmptyCap
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_mkEmptyCap_big
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_usize
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uget
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uget_word
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_ugetBorrowed
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uset
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uset_shared_cow
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uset_eq_fset
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uget_oob
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_uget_obj_index_rejected
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_mkArray
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mkArrayCore_zero
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mkArrayCore_pos
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.incRefValN_imm
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_pop
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_pop_excl_empty
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.rt_pop_excl
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.lowerRealLCNFDecl_sound_nat_arr_a2
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrCalleesWF_of_shims
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.natArrCalleeSem?_a2
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.natArrBridgeFuncTable_a2
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_witnesses
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mutantUgetBoxed_killed
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mutantReplicateSwapped_killed
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mutantUgetBorrowedInc_killed
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mutantUsetNoCow_killed
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.mutantUsetNoCow_agrees_excl
   , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_nat_arr_closure_rt
   , ``LeanNative.Proofs.H3.ClosureBridge.closureCalleesWF_of_none
   , ``LeanNative.Proofs.H3.ClosureBridge.closureSymOfCallee_alloc
@@ -991,7 +1034,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 1040
+#guard auditedTheoremNames.length == 1082
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
