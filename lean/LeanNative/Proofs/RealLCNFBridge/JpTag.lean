@@ -28,7 +28,7 @@ private theorem getActiveCtor_clear (st : RealBridgeState) (vid w : VarId) :
   · simp only [nat_beq_false h, Bool.false_eq_true, ↓reduceIte]
     exact getActiveCtor_filter_ne st.activeCtor vid w h
 
-private theorem bridgeInv_applyJpOne (st_m : RealBridgeState) (lenv_m : LEnv) (venv_m : VarEnv)
+theorem bridgeInv_applyJpOne (st_m : RealBridgeState) (lenv_m : LEnv) (venv_m : VarEnv)
     (fvarId : Lean.FVarId) (freshVid : VarId) (pTy : LNIRType) (v : Val)
     (hinv_m : BridgeStateInv st_m lenv_m venv_m)
     (hfreshLt : freshVid < st_m.nextVarId)
@@ -338,13 +338,22 @@ private theorem evalCode_ite_asBool {tf : FuncTable} (fuel : Nat) (venv : VarEnv
   | u256 w => injection hb with heq; subst b; rfl
   | _ => exact nomatch hb
 
-theorem bridgeInv_empty : BridgeStateInv {} LEnv.empty VarEnv.empty where
+/-- The empty bridge state relates an `LEnv` carrying ANY legacy call table to the empty
+    variable environment: every field quantifies over the (empty) `fvarMap`/`jpDecls`, so
+    the table never appears in a field's statement. -/
+theorem bridgeInv_ofFuncs (sf : Lean.Name → Option FnSem) :
+    BridgeStateInv {} (LEnv.ofFuncs sf) VarEnv.empty where
   fvar_lt _ _ h := nomatch h
   fvar_val _ _ h := nomatch h
   fvar_ty _ _ h := nomatch h
   fvar_ctor _ _ h := nomatch h
   fvar_inj _ _ _ h _ := nomatch h
   jp_sync _ _ _ h := nomatch h
+
+/-- The `fun _ => none` instance of `bridgeInv_ofFuncs` (`LEnv.empty` is
+    `LEnv.ofFuncs (fun _ => none)` definitionally). -/
+theorem bridgeInv_empty : BridgeStateInv {} LEnv.empty VarEnv.empty :=
+  bridgeInv_ofFuncs (fun _ => none)
 
 theorem internRealParams_sound (ctx : RealBridgeCtx) (ps : List (Lean.Compiler.LCNF.Param .impure)) :
     ∀ (args : List Val) (st : RealBridgeState) (lenv lenv' : LEnv) (venv : VarEnv),

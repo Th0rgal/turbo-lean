@@ -1,6 +1,7 @@
 import LeanNative.IR.Types
 import LeanNative.IR.AST
-import LeanNative.IR.RealLCNFBridge
+import LeanNative.IR.RealLCNFShared
+import LeanNative.Runtime.NatRuntime
 import LeanNative.Semantics.Value
 import Lean.Compiler.LCNF.Basic
 

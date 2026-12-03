@@ -14,11 +14,8 @@ import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H3.ArrayBridge
 import LeanNative.Proofs.H3.ClosureBridge
 import LeanNative.Proofs.H3.ArrayBridgeA2
-import LeanNative.Proofs.H1.SpecLocked
-import LeanNative.Proofs.H1.LowerSound
-import LeanNative.Proofs.H1.FirstOrderCalls
-import LeanNative.Proofs.H1.RecursionAndJoinPoints
-import LeanNative.Proofs.H1.ErrorRefinement
+import LeanNative.Proofs.LowerCalls
+import LeanNative.Proofs.LowerRec
 import LeanNative.Proofs.BackendProofs
 import LeanNative.Proofs.KernelElabProofs
 import LeanNative.Proofs.SymbolicTV
@@ -691,21 +688,9 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.lowerImpureStepPure_sound
   , ``LeanNative.Proofs.lowerRealLCNFCode_sound
   , ``LeanNative.Proofs.lowerRealLCNFDecl_sound
-  , ``LeanNative.Proofs.H1.specLocked, ``LeanNative.Proofs.H1.posWitness
-  , ``LeanNative.Proofs.H1.negWitnessInvertedBranch_killed
-  , ``LeanNative.Proofs.H1.negWitnessWrongReturn_killed
-  , ``LeanNative.Proofs.H1.negWitnessDroppedParam_killed
-  , ``LeanNative.Proofs.H1.negWitnessWrongScrutinee_killed
-  , ``LeanNative.Proofs.H1.letWitness, ``LeanNative.Proofs.H1.negWitnessSwappedArith_killed
   , ``LeanNative.Proofs.evalExpr_ok_funcs, ``LeanNative.Proofs.evalExpr_call_table
   , ``LeanNative.Proofs.funcsRel_empty, ``LeanNative.Proofs.callArgsSound
   , ``LeanNative.Proofs.lowerLocalCall_sound, ``LeanNative.Proofs.lowerRealLCNFDecl_sound_with
-  , ``LeanNative.Proofs.H1.lowerRealLCNFModule_rel, ``LeanNative.Proofs.H1.callRefinement
-  , ``LeanNative.Proofs.H1.lowerRealLCNFModule_sound, ``LeanNative.Proofs.H1.f_lowered_body
-  , ``LeanNative.Proofs.H1.posWitnessCall, ``LeanNative.Proofs.H1.negWitnessWrongCallTarget_killed
-  , ``LeanNative.Proofs.H1.negWitnessSwappedCallArgs_killed
-  , ``LeanNative.Proofs.H1.funcsRel_cons_with, ``LeanNative.Proofs.H1.funcsRel_with
-  , ``LeanNative.Proofs.H1.lowerRealLCNFModule_recRel, ``LeanNative.Proofs.H1.recRefinement
   , ``LeanNative.Proofs.lowerLitValuePure_str_error, ``LeanNative.Proofs.allocConstBytesPure_mono
   , ``LeanNative.Proofs.allocConstBytesPure_rel, ``LeanNative.Proofs.lowerLetStrLit_sound
   , ``LeanNative.Proofs.H3.StrLit.strLit_alloc_eq_strLitSem
@@ -831,21 +816,8 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.papSetSlotsPure_mono
   , ``LeanNative.Proofs.lowerClosureApplyPure_mono
   , ``LeanNative.Proofs.lowerPapPure_mono
-  , ``LeanNative.Proofs.H1.lowerRealLCNFRecModule_sound, ``LeanNative.Proofs.H1.w3Module_callees
-  , ``LeanNative.Proofs.H1.sumDown_lowered_body, ``LeanNative.Proofs.H1.sumDown_src
-  , ``LeanNative.Proofs.H1.sumDown_tgt, ``LeanNative.Proofs.H1.posWitnessSelfRec
-  , ``LeanNative.Proofs.H1.isEven_src, ``LeanNative.Proofs.H1.isEven_tgt
-  , ``LeanNative.Proofs.H1.posWitnessMutualRec, ``LeanNative.Proofs.H1.jp_lowered_body
-  , ``LeanNative.Proofs.H1.jp_src, ``LeanNative.Proofs.H1.posWitnessJoinPoint
-  , ``LeanNative.Proofs.H1.rec_killed_of_run
-  , ``LeanNative.Proofs.H1.negWitnessBrokenRecStep_killed
-  , ``LeanNative.Proofs.H1.negWitnessSwappedMutualTargets_killed
-  , ``LeanNative.Proofs.H1.negWitnessWrongJoinArg_killed
-  , ``LeanNative.Proofs.H1.naiveErrorPreservation_false
-  , ``LeanNative.Proofs.H1.noSpuriousError, ``LeanNative.Proofs.H1.outcomeAgree
-  , ``LeanNative.Proofs.H1.lowered_ok_or_source_error
-  , ``LeanNative.Proofs.H1.select_outcome_eq, ``LeanNative.Proofs.H1.select_errorPreservation
-  , ``LeanNative.Proofs.H1.select_error_witness
+  , ``LeanNative.Proofs.lowerRealLCNFDecl_sound_rt
+  , ``LeanNative.Proofs.lowerRealLCNFDecl_driver_sound
   , ``LeanNative.Transform.evalSeqLoop_async_refines
   , ``LeanNative.Transform.optimizeAsyncStateMachine_refines
   , ``LeanNative.Proofs.lowerAsyncPollStep_ready_sound
@@ -989,6 +961,30 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.LedgerEmbedded32.execFn_modOfFnForTarget_eq
   , ``LeanNative.Proofs.LedgerEmbedded32.lowerModuleForTarget_sound
   , ``LeanNative.Proofs.LedgerEmbedded32.ledgerBip32Varint_e2e_nonvacuous
+  , ``LeanNative.Proofs.evalCodeF_nil
+  , ``LeanNative.Proofs.evalStepF_nil
+  , ``LeanNative.Proofs.evalRealLCNFDeclF_nil
+  , ``LeanNative.Proofs.evalCodeF_callFree
+  , ``LeanNative.Proofs.lowerImpureStepPure_soundF
+  , ``LeanNative.Proofs.lowerRealLCNFCode_soundF
+  , ``LeanNative.Proofs.lowerRealLCNFDecl_soundF
+  , ``LeanNative.Proofs.evalCodeR_nil
+  , ``LeanNative.Proofs.evalStepR_nil
+  , ``LeanNative.Proofs.evalRealLCNFDeclR_nil
+  , ``LeanNative.Proofs.evalCodeR_fuel_mono
+  , ``LeanNative.Proofs.evalCodeR_call_fuel_zero
+  , ``LeanNative.Proofs.evalCodeR_call_unfold
+  , ``LeanNative.Proofs.evalStepR_localCall_unfold
+  , ``LeanNative.Proofs.evalStepR_localCall_miss
+  , ``LeanNative.Proofs.evalExpr_call_ok_reserved
+  , ``LeanNative.Proofs.evalCodeR_extend_of_ok
+  , ``LeanNative.Proofs.DeclEnvLowersR.fresh
+  , ``LeanNative.Proofs.lowerRealLCNFDecl_soundR_base
+  , ``LeanNative.Proofs.lowerImpureStepPure_recursive_jp_rejected
+  , ``LeanNative.Proofs.hasJmpToPure_false_succ
+  , ``LeanNative.Proofs.evalStepR_fuel_mono
+  , ``LeanNative.Proofs.lookupDeclRec?_align
+  , ``LeanNative.Proofs.declEnvLowersR_lookup_align
   , ``LeanNative.Proofs.H3.AccelRuleSoundness.idR_sound
   , ``LeanNative.Proofs.H3.AccelRuleSoundness.idL_sound
   , ``LeanNative.Proofs.H3.AccelRuleSoundness.reduceR_sound
@@ -1034,7 +1030,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 1082
+#guard auditedTheoremNames.length == 1066
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
