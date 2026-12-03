@@ -480,6 +480,9 @@ def evalSliceCall? (arch : TargetArch) (fn : Lean.Name) (env : LEnv) (st : HeapS
     else none
   | _ => none
 
+/-- H3.2-S1: the payload of a string literal object, one word per byte of `strLitBytes`. -/
+def strLitVal (s : String) : Val := .tuple ((strLitBytes s).map fun b => .u64 b.toUInt64)
+
 /-- Return types a local `.fap` may bind: unboxed scalars/tuples always; H3.1 adds boxed heap
     pointers (`objPtr`/`taggedPtr`) under the Stage 1D heap opt-in, where the callee owns its
     result and the caller receives it with one reference. -/
@@ -490,6 +493,9 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     (lv : Lean.Compiler.LCNF.LetValue .impure) (ty : LNIRType) :
     Except UBError (Val × HeapState × Option Lean.Name) :=
   match lv with
+  | .lit (.str s) =>
+    let (id, st') := st.allocHeapCtor strLitTag [] [strLitVal s]
+    .ok (.objPtr id, st', none)
   | .lit lit => (evalLit ctx.arch lit ty true).map (·, st, none)
   | .erased => .ok (.u64 0, st, none)
   | .fvar x args =>
@@ -753,6 +759,7 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
               if isUnboxedScalarOrTuple ((env.tys x).getD .objPtr) then
                 if isUnboxedScalarOrTuple rawTy then rawTy else .i64
               else .i1
+            | .lit (.str _) => .objPtr
             | .lit _ | .erased =>
               if isUnboxedScalarOrTuple rawTy then rawTy else .i64
             | .fap fn _ _ =>

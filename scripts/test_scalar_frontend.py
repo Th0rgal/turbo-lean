@@ -1133,8 +1133,7 @@ run_meta do
     [("recursive join point", .jp recursive (.jmp j #[])),
      ("unmapped join point", .jmp j #[.fvar x]),
      ("arity mismatch", .jp (.mk j `join #[] ty (.return x)) (.jmp j #[.fvar x])),
-     ("constructor tag mutation", .setTag x 1 (.return x) rfl),
-     ("unsupported string literal", .let ⟨⟨`r⟩, `r, ty, .lit (.str "abc")⟩ (.return x))]
+     ("constructor tag mutation", .setTag x 1 (.return x) rfl)]
   for (expected, code) in cases do
     match lower code with
     | .ok _ => throwError "accepted unsupported {expected}"
@@ -1143,6 +1142,18 @@ run_meta do
         throwError "wrong rejection for {expected}: {message}"
   let ordinary : FunDecl .impure := .mk j `join #[] ty (.return x)
   if let .error e := lower (.jp ordinary (.jmp j #[])) then throwError e
+  -- H3.2-S1: a string literal lowers in-IR to its UTF-8+NUL byte constants, their tuple and a
+  -- tag-249 object allocation (`strLitTag`), then continues.
+  let r : FVarId := ⟨`r⟩
+  match lower (.let ⟨r, `r, mkConst ``String, .lit (.str "abc")⟩ (.return r)) with
+  | .error e => throwError "string literal rejected: {e}"
+  | .ok (lowered, _) =>
+    let rendered := Std.Format.pretty (repr lowered) 100000
+    unless (rendered.splitOn "allocCtor 249").length > 1 do
+      throwError "string literal not lowered to allocCtor 249: {rendered}"
+    for b in ([97, 98, 99, 0] : List Nat) do
+      unless (rendered.splitOn ("constU64 " ++ toString b)).length > 1 do
+        throwError "string literal byte {b} missing: {rendered}"
 '''
         with tempfile.TemporaryDirectory(prefix="unsupported_lcnf_") as directory:
             path = Path(directory) / "Boundary.lean"

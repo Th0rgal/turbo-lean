@@ -870,6 +870,25 @@ def wrapZeroScalarSlotsPure : List (VarId × LNIRType) → LNIRCode → LNIRCode
   | [], body => body
   | (z, ty) :: rest, body => .letBind z ty (.scalar (.constU64 0)) (wrapZeroScalarSlotsPure rest body)
 
+/-- H3.2-S1: object tag of a `lean_string_object` (`LeanTagString`). -/
+def strLitTag : Nat := 249
+
+/-- H3.2-S1: the `m_data` buffer of a string literal: its UTF-8 bytes and the trailing NUL. -/
+def strLitBytes (s : String) : List UInt8 := s.toUTF8.data.toList ++ [0]
+
+/-- H3.2-S1: allocate one fresh `.i64` SSA variable per literal byte. -/
+def allocConstBytesPure (st : RealBridgeState) : List UInt8 → List (VarId × UInt8) × RealBridgeState
+  | [] => ([], st)
+  | b :: rest =>
+    let (z, st1) := st.freshVar .i64
+    let (zs, st2) := allocConstBytesPure st1 rest
+    ((z, b) :: zs, st2)
+
+/-- H3.2-S1: bind each byte variable of `allocConstBytesPure` to its constant. -/
+def wrapConstBytesPure : List (VarId × UInt8) → LNIRCode → LNIRCode
+  | [], body => body
+  | (z, b) :: rest, body => .letBind z .i64 (.scalar (.constU64 b.toUInt64)) (wrapConstBytesPure rest body)
+
 /-- Lower runtime/erased call arguments for local `.fap` helper calls. -/
 def lowerCallArgsWithErasedPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     List (Lean.Compiler.LCNF.Arg .impure) →
@@ -1031,6 +1050,18 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
             let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
             let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
             return (.letBind dst ty rhs kCode, st3)
+        | .lit (.str s) =>
+          -- H3.2-S1: a string literal is a fresh `rc = 1` string object (tag 249, no object
+          -- fields, one scalar field holding the UTF-8 bytes and the NUL), built in-IR.
+          let bytes := strLitBytes s
+          let (byteVars, st1) := allocConstBytesPure st bytes
+          let tupTy : LNIRType := .tuple (bytes.map fun _ => .i64)
+          let (tupVar, st2) := st1.freshVar tupTy
+          let (dst, st3) := st2.allocFreshFVar decl.fvarId .objPtr
+          let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
+          return (wrapConstBytesPure byteVars
+            (.letBind tupVar tupTy (.mkTuple (byteVars.map Prod.fst))
+              (.letBind dst .objPtr (.allocCtor strLitTag [] [tupVar]) kCode)), st4)
         | _ =>
           let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
           let isBox := match decl.value with | .box _ _ _ => true | _ => false

@@ -4,34 +4,34 @@
     "batteries": {
       "lowered_unproved": 65,
       "lowered_unproved_share": 0.0367,
-      "proved": 16,
-      "proved_share": 0.009,
+      "proved": 112,
+      "proved_share": 0.0632,
       "ratchet": {
         "max_lowered_unproved": 65,
         "proved_share_floor": {
-          "proved": 16,
+          "proved": 112,
           "total_declarations": 1773
         }
       },
-      "rejected": 1692,
-      "rejected_share": 0.9543,
+      "rejected": 1596,
+      "rejected_share": 0.9002,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1773
     },
     "c1": {
       "lowered_unproved": 2582,
       "lowered_unproved_share": 0.6986,
-      "proved": 1093,
-      "proved_share": 0.2957,
+      "proved": 1095,
+      "proved_share": 0.2963,
       "ratchet": {
         "max_lowered_unproved": 2582,
         "proved_share_floor": {
-          "proved": 1093,
+          "proved": 1095,
           "total_declarations": 3696
         }
       },
-      "rejected": 21,
-      "rejected_share": 0.0057,
+      "rejected": 19,
+      "rejected_share": 0.0051,
       "source": "c1_corpus",
       "total_declarations": 3696
     },
@@ -132,12 +132,12 @@
   },
   "lcnf_constructor_matrix": {
     "lowered_unproved": 1,
-    "proved": 33,
+    "proved": 34,
     "ratchet": {
       "max_lowered_unproved": 1,
-      "min_proved": 33
+      "min_proved": 34
     },
-    "rejected": 12,
+    "rejected": 11,
     "total": 46
   },
   "leaf_id": "H1.4",

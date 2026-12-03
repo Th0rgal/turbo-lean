@@ -86,6 +86,93 @@ theorem allocZeroScalarSlotsPure_rel :
     · dsimp only [evalCode, evalExpr, evalScalarExpr]
       exact hwrapRest tf body
 
+/-- H3.2-S1: the literal byte bindings of `wrapConstBytesPure` evaluate to the byte words. -/
+theorem allocConstBytesPure_rel :
+    ∀ (bs : List UInt8) (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+      (fuel : Nat) (hst : HeapState),
+      BridgeStateInv st lenv venv →
+      ∃ venvB,
+        BridgeStateInv (allocConstBytesPure st bs).2 lenv venvB ∧
+        (∀ u, u < st.nextVarId → venvB u = venv u) ∧
+        evalVarList venvB ((allocConstBytesPure st bs).1.map Prod.fst) =
+          .ok (bs.map fun b => Val.u64 b.toUInt64) ∧
+        ∀ (tf : FuncTable) body, evalCode (fuel + 1) venv hst
+            (wrapConstBytesPure (allocConstBytesPure st bs).1 body) tf =
+          evalCode (fuel + 1) venvB hst body tf
+  | [], st, _, venv, _, _, hinv =>
+    ⟨venv, hinv, fun _ _ => rfl, rfl, fun _ _ => rfl⟩
+  | b :: rest, st, lenv, venv, fuel, hst, hinv => by
+    dsimp only [allocConstBytesPure, wrapConstBytesPure]
+    rcases freshVar_spec st .i64 with ⟨hfv1, hfvNext, _, _, _, _⟩
+    let z := (st.freshVar .i64).1
+    let st1 := (st.freshVar .i64).2
+    let venv1 := venv.bind z (.u64 b.toUInt64)
+    have hinv1 : BridgeStateInv st1 lenv venv1 :=
+      bridgeInv_freshVar st lenv venv .i64 (.u64 b.toUInt64) hinv
+    rcases allocConstBytesPure_rel rest st1 lenv venv1 fuel hst hinv1 with
+      ⟨venvB, hinvB, hagree1, hvlRest, hwrapRest⟩
+    have hzLt1 : z < st1.nextVarId := by
+      dsimp only [z, st1]; rw [hfv1, hfvNext]; exact Nat.lt_succ_self _
+    have hzB : venvB z = some (.u64 b.toUInt64) :=
+      (hagree1 z hzLt1).trans (VarEnv.bind_self venv z (.u64 b.toUInt64))
+    refine ⟨venvB, hinvB, fun u hu => ?_, ?_, fun tf body => ?_⟩
+    · have huLtZ : u < z := by dsimp only [z]; rw [hfv1]; exact hu
+      have huLt1 : u < st1.nextVarId := Nat.lt_trans huLtZ hzLt1
+      exact (hagree1 u huLt1).trans (venv_bind_fresh venv z u huLtZ (.u64 b.toUInt64))
+    · dsimp only [List.map, evalVarList]
+      rw [hzB, hvlRest]
+    · dsimp only [evalCode, evalExpr, evalScalarExpr]
+      exact hwrapRest tf body
+
+/-- H3.2-S1: a string literal `let` lowers to byte constants, their tuple and a fresh tag-249
+    object, and the lowered code reproduces the source allocation (`strLitVal`). -/
+theorem lowerLetStrLit_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
+    (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
+    (fvarId : Lean.FVarId) (binderName : Lean.Name) (declTy : Lean.Expr) (s : String)
+    (k : Lean.Compiler.LCNF.Code .impure) (code : LNIRCode)
+    (hinv : BridgeStateInv st lenv venv)
+    (h_lower : lowerImpureStepPure (fuel + 1) ctx st
+      (.inl (.let ⟨fvarId, binderName, declTy, .lit (.str s)⟩ k)) = .ok (code, st'))
+    (h_eval : evalStep (fuel + 1) ctx lenv hst
+      (.inl (.let ⟨fvarId, binderName, declTy, .lit (.str s)⟩ k)) = .ok (v, hst'))
+    (hrel : FuncsRel ctx lenv.funcs tf) :
+    evalCode (fuel + 1) venv hst code tf = .ok (v, hst') := by
+  dsimp only [lowerImpureStepPure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
+  dsimp only [evalStep, evalLetValue] at h_eval
+  let bytes := strLitBytes s
+  rcases allocConstBytesPure_rel bytes st lenv venv fuel hst hinv with
+    ⟨venvB, hinvB, _, hvlB, hwrapB⟩
+  let byteVars := (allocConstBytesPure st bytes).1
+  let stB := (allocConstBytesPure st bytes).2
+  let tupTy : LNIRType := .tuple (bytes.map fun _ => .i64)
+  let tupVar := (stB.freshVar tupTy).1
+  let stT := (stB.freshVar tupTy).2
+  let tupVal := strLitVal s
+  let venvT := venvB.bind tupVar tupVal
+  have hinvT : BridgeStateInv stT lenv venvT :=
+    bridgeInv_freshVar stB lenv venvB tupTy tupVal hinvB
+  let allocRes := hst.allocHeapCtor strLitTag [] [tupVal]
+  let val : Val := .objPtr allocRes.1
+  have hinv3 : BridgeStateInv (stT.allocFreshFVar fvarId .objPtr).2
+      (lenv.bind fvarId val none (some .objPtr)) (venvT.bind stT.nextVarId val) :=
+    bridgeInv_bind_fresh stT lenv venvT fvarId .objPtr val hinvT
+  have hEvalK : evalStep fuel ctx (lenv.bind fvarId val none (some .objPtr)) allocRes.2 (.inl k) =
+      .ok (v, hst') := h_eval
+  cases hk : lowerImpureStepPure fuel ctx (stT.allocFreshFVar fvarId .objPtr).2 (.inl k) with
+  | error _ => rw [hk] at h_lower; exact nomatch h_lower
+  | ok pk =>
+    rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+    have hkEval := evalCode_fuel_mono_step fuel pk.1 _ allocRes.2 v hst'
+      (ih _ pk.2 _ _ allocRes.2 hst' v (.inl k) pk.1 hinv3 hk hEvalK hrel)
+    rw [hwrapB]
+    have hTup : evalExpr venvB hst (.mkTuple (byteVars.map Prod.fst)) tf = .ok (tupVal, hst) := by
+      dsimp only [evalExpr]; rw [hvlB]; rfl
+    have hAlloc : evalExpr venvT hst (.allocCtor strLitTag [] [tupVar]) tf = .ok (val, allocRes.2) := by
+      dsimp only [evalExpr, evalVarList, venvT]; rw [VarEnv.bind_self]; rfl
+    dsimp only [evalCode]
+    rw [hTup]; dsimp only
+    rw [hAlloc]; exact hkEval
+
 theorem lowerScalarSlotCtor_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
     (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
     (fvarId : Lean.FVarId) (declTy : Lean.Expr)
@@ -458,9 +545,20 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
     (h_eval : evalStep (fuel + 1) ctx lenv hst (.inl (.let decl k)) = .ok (v, hst'))
     (hrel : FuncsRel ctx lenv.funcs tf) :
     evalCode (fuel + 1) venv hst code tf = .ok (v, hst') := by
+  have h_lower0 := h_lower
   dsimp only [lowerImpureStepPure] at h_lower
   rcases decl with ⟨fvarId, binderName, declTy, lv⟩
   cases hlv : lv with
+  | lit l =>
+    subst hlv
+    cases l
+    case str s =>
+      exact lowerLetStrLit_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy s k code
+        hinv h_lower0 h_eval hrel
+    all_goals
+      exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
+        ⟨fvarId, binderName, declTy, _⟩ k code hinv
+        (fun _ _ _ h => by cases h) h_lower h_eval hrel
   | ctor info args himp =>
     subst hlv; dsimp only at h_lower
     cases hsc : (ctx.allowStage1DHeap && (info.usize > 0 || info.ssize > 0))

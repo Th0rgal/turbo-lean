@@ -119,6 +119,7 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
         if isUnboxedScalarOrTuple ((lenv.tys x).getD .objPtr) then
           if isUnboxedScalarOrTuple rawTy then rawTy else .i64
         else .i1
+      | .lit (.str _) => .objPtr
       | .lit _ | .erased =>
         if isUnboxedScalarOrTuple rawTy then rawTy else .i64
       | .fap fn _ _ =>
@@ -145,18 +146,25 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
   cases lv with
   | lit litVal =>
     dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
-    dsimp only [evalLetValue, Functor.map, Except.map] at h_eval
-    cases hl : lowerLitValuePure litVal rawTy ctx.arch true with
-    | error _ => rw [hl] at h_lower; exact nomatch h_lower
-    | ok e0 =>
-      rw [hl] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
-      cases he : evalLit ctx.arch litVal rawTy true with
-      | error _ => rw [he] at h_eval; exact nomatch h_eval
-      | ok v0 =>
-        rw [he] at h_eval; injection h_eval with hp2
-        rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
-        rcases lowerLitValuePure_sound ctx.arch litVal rawTy true e0 v0 venv hst hl he with ⟨heval, se, rfl, hnv⟩
-        exact ⟨rfl, heval, inferRhs_scalar_nonVar st se rawTy hnv, fun _ _ _ hc => nomatch hc⟩
+    cases litVal
+    case str s =>
+      exfalso
+      cases hl : lowerLitValuePure (.str s) rawTy ctx.arch true with
+      | error _ => rw [hl] at h_lower; exact nomatch h_lower
+      | ok _ => exact lowerLitValuePure_str_error s rawTy ctx.arch true _ hl
+    all_goals
+      dsimp only [evalLetValue, Functor.map, Except.map] at h_eval ⊢
+      cases hl : lowerLitValuePure _ rawTy ctx.arch true with
+      | error _ => rw [hl] at h_lower; exact nomatch h_lower
+      | ok e0 =>
+        rw [hl] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+        cases he : evalLit ctx.arch _ rawTy true with
+        | error _ => rw [he] at h_eval; exact nomatch h_eval
+        | ok v0 =>
+          rw [he] at h_eval; injection h_eval with hp2
+          rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
+          rcases lowerLitValuePure_sound ctx.arch _ rawTy true e0 v0 venv hst hl he with ⟨heval, se, rfl, hnv⟩
+          exact ⟨rfl, heval, inferRhs_scalar_nonVar st se rawTy hnv, fun _ _ _ hc => nomatch hc⟩
   | erased =>
     dsimp only [lowerImpureLetValuePure, Pure.pure, Except.pure] at h_lower
     dsimp only [evalLetValue] at h_eval

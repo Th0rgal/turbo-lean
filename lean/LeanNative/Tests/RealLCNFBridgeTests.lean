@@ -7,6 +7,9 @@ import LeanNative.Transform.EqSat
 import LeanNative.Semantics.Eval
 import LeanNative.Proofs.RealLCNFBridgeProofs
 import LeanNative.Proofs.SymbolicTV
+import LeanNative.Proofs.CertChecker
+import LeanNative.Backend.LLVM
+import LeanNative.Runtime.String
 
 namespace LeanNative.Tests.RealLCNFBridgeTests
 
@@ -296,5 +299,93 @@ private def ingestJpChain (n : Nat) : Lean.CoreM (Option String) := do
   | some r =>
     unless (r.splitOn "Unsupported join-point expansion").length > 1 do
       Lean.throwError s!"40-deep join-point chain rejected for the wrong reason: {r}"
+
+/-! ## H3.2-S1: string literals
+
+`let x := "s"` lowers in-IR to one `.i64` constant per byte of `strLitBytes s` (UTF-8 + NUL), their
+tuple, and `.allocCtor strLitTag [] [tup]`; the source evaluator allocates the same object. The parity
+check compares the result *and* the whole heap, so the payload bytes and tag are both observed. -/
+
+/-- A closed string constant (an `_closed`-style decl): `let x := s; return x`. -/
+private def strLitDecl (s : String) : Decl .impure :=
+  mkDecl `test_str_lit #[] (mkConst ``String) <|
+    .let (mkLet 1 (mkConst ``String) (.lit (.str s))) <|
+    .return (fv 1)
+
+/-- Two literals in one body, returning the second: two disjoint allocations. -/
+private def strLitPairDecl : Decl .impure :=
+  mkDecl `test_str_lit_pair #[] (mkConst ``String) <|
+    .let (mkLet 1 (mkConst ``String) (.lit (.str "hello"))) <|
+    .let (mkLet 2 (mkConst ``String) (.lit (.str "wörld"))) <|
+    .return (fv 2)
+
+/-- Source and lowered runs agree on value and heap; returns the source result. -/
+private def strParity (decl : Decl .impure) : Option (Val × HeapState) :=
+  match lowerRealLCNFDecl 64 { arch := .x86_64 } decl, evalRealLCNFDecl 64 { arch := .x86_64 } decl [] with
+  | .ok lnir, .ok src =>
+    match evalLoweredDecl 64 lnir [] with
+    | .ok tgt => if src == tgt then some src else none
+    | .error _ => none
+  | _, _ => none
+
+#guard (strParity (strLitDecl "abc")).isSome
+#guard (strParity (strLitDecl "")).isSome
+#guard (strParity (strLitDecl "héllo ✓")).isSome
+#guard (strParity strLitPairDecl).isSome
+-- The source object is the runtime literal semantics `strLitSem` (K4) on the empty heap.
+#guard strParity (strLitDecl "abc") == some (LeanNative.Runtime.strLitSem "abc" HeapState.empty)
+-- The payload is UTF-8 + NUL: `é` and `✓` are multi-byte.
+#guard strLitBytes "é✓" == [0xC3, 0xA9, 0xE2, 0x9C, 0x93, 0]
+#guard strLitBytes "" == [0]
+
+/-! Mutants of the lowered body, each killed by heap parity against the source. -/
+
+/-- Rewrite every `allocCtor` tag. -/
+private def mutTag : LNIRCode → LNIRCode
+  | .letBind d ty (.allocCtor _ os ss) k => .letBind d ty (.allocCtor (strLitTag + 1) os ss) (mutTag k)
+  | .letBind d ty v k => .letBind d ty v (mutTag k)
+  | c => c
+
+/-- Drop the last tuple field (the NUL byte). -/
+private def mutDropNul : LNIRCode → LNIRCode
+  | .letBind d ty (.mkTuple fs) k => .letBind d ty (.mkTuple fs.dropLast) (mutDropNul k)
+  | .letBind d ty v k => .letBind d ty v (mutDropNul k)
+  | c => c
+
+/-- Change the first byte constant. -/
+private def mutFirstByte : LNIRCode → LNIRCode
+  | .letBind d ty (.scalar (.constU64 b)) k => .letBind d ty (.scalar (.constU64 (b + 1))) k
+  | .letBind d ty v k => .letBind d ty v (mutFirstByte k)
+  | c => c
+
+/-- `true` iff the mutated lowering is observably different from the source run. -/
+private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impure) : Bool :=
+  match lowerRealLCNFDecl 64 { arch := .x86_64 } decl, evalRealLCNFDecl 64 { arch := .x86_64 } decl [] with
+  | .ok lnir, .ok src =>
+    match evalLoweredDecl 64 { lnir with body := mutate lnir.body } [] with
+    | .ok tgt => !(src == tgt)
+    | .error _ => true
+  | _, _ => false
+
+#guard strMutantKilled mutTag (strLitDecl "abc")
+#guard strMutantKilled mutDropNul (strLitDecl "abc")
+#guard strMutantKilled mutFirstByte (strLitDecl "abc")
+#guard strMutantKilled mutDropNul (strLitDecl "")
+-- Sanity: the identity "mutant" is not killed.
+#guard !strMutantKilled id (strLitDecl "abc")
+
+-- Known limit (docs/H3_RUNTIME_OBJECTS.md §6.1): the LLVM backend does not yet emit the string object
+-- (tag 249 > the leaf gate's 244), so a lowered literal is refused there, fail-closed.
+#guard match lowerRealLCNFDecl 64 { arch := .x86_64 } (strLitDecl "ab") with
+  | .ok d => LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d == some "rc_adt" &&
+             LeanNative.Backend.LLVM.findUnsupportedRcAdtLLVMInDecl [] d == some "allocCtor"
+  | .error _ => false
+
+-- H3.2-S1 CertChecker registry guards: StrLit theorems are registered under `LeanNative.Proofs.H3.StrLit.`,
+-- not `LeanNative.Proofs.`.
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_oracle"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_empty"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerRealLCNFDecl_sound_str"
 
 end LeanNative.Tests.RealLCNFBridgeTests

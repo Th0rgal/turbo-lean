@@ -674,13 +674,13 @@ non-auxiliary impure LCNF declaration of the 124 `exe_closure` modules to `inges
 
 | view | LCNF decls | proved | lowered_unproved | rejected | mutual_cycle | timeout |
 |---|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 107 | 27,778 | 13,597 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 107 | 1,175 | 13,037 | 96 | 0 |
+| all 124 modules | 41,578 | 2,967 | 27,778 | 10,737 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 2,795 | 1,175 | 10,349 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 7,309, string 2,830, big `Nat` 977, closure/pap 934,
-erased argument 501, signed integer 307, reset/reuse (`isShared`) 117, external call 31, other 31.
+bucket (without pin tables): non-scalar object 7,408, big `Nat` 977, closure/pap 937, erased argument
+501, signed integer 307, reset/reuse (`isShared`) 117, string 38, external call 33, other 31.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -691,12 +691,35 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
 Attributed to the 1,875 source-level computational declarations of the census: 43 are fully lowered
-(every LCNF declaration they generate lowered), 40 of them fully proved, and 362 partly lowered.
+(every LCNF declaration they generate lowered), 40 of them fully proved, and 564 partly lowered.
 The H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are not yet
 reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
+**H3.2-S1 string literals.** `let x := "s"` now lowers in-IR: one `.i64` constant per byte of
+`strLitBytes s` (UTF-8 bytes and the NUL), their `.mkTuple`, and `.allocCtor strLitTag [] [tup]`
+(`strLitTag` = 249, `LeanStringObject`), a fresh `rc = 1` object. `evalLetValue` allocates the same
+object, which is exactly `Runtime.strLitSem s` (`strLit_alloc_eq_strLitSem`) and what
+`ioRuntimeTableFull` returns for `ioStrLitSym s`. No extern call is involved, so the step case
+(`lowerLetStrLit_sound`) sits inside `lowerRealLCNFDecl_sound` unchanged; `lowerRealLCNFDecl_sound_str`
+(`Proofs/H3/StrLitBridge.lean`) lifts it to `evalCodeRt rt` for every runtime table, in particular
+`withStrings o ioRuntimeTableFull` for every `StrOracle o` (`hashStr` arbitrary), via
+`evalCodeRt_of_evalCode`; `lowerRealLCNFDecl_sound` is its `RuntimeTable.empty` instance. The string
+bucket fell from 2,830 to 38 and `proved` from 107 to 2,795 (the `_closed` string constants). The 38
+left are `String`-typed parameters (31) or returns (7) of non-closed declarations — the string *ABI*,
+not literals — and no rejection reason names a literal. The new `external_call` rejections (33, +2) and
+the `non_scalar_object`/`closure_pap` growth are declarations that now get past their literal and fail
+on a later construct (`ByteArray.empty`, payload constructors, paps).
+
+Limits. The payload is a tuple of per-byte `u64` fields, the model `Runtime.String` uses, not the
+`lean_string_object` byte layout (`m_size`/`m_capacity`/`m_length` + packed `m_data`); the LLVM leaf
+gate `rcAdtLLVMLeafExpr?` admits only `tag ≤ 244` with ≤ 128 scalar words, so a decl containing a
+string literal is still refused by the LLVM backend (`allocCtor`, or `rc_adt` without
+`--allow-rc-adt-llvm`). Emitting the real layout (`emitStrLiteral`, `Runtime/String.lean`) is the
+backend half of S1 and is not done here.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
-closed on the first rejection (`unsupported string literal`); no native `con-leche` exists, so no
+closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before
+H3.2-S1 it was `unsupported string literal`); no native `con-leche` exists, so no
 native-vs-stock differential was run. The honest status is `blocked`, with the buckets above.
 
 **Second kernel.** The stock `con-leche --verified` binary at the pin accepts all 117

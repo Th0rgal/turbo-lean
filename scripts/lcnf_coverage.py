@@ -70,14 +70,14 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `lowerPureCode`. `batteries` is the in-toolchain `Init.Data` / `Std.Data` subcorpus;
 # `external_batteries` is the pinned external Batteries library (H1.0b).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
-    "matrix": {"min_proved": 33, "max_lowered_unproved": 1},
+    "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (16, 1773),
+            "proved_share_floor": (112, 1773),
             "max_lowered_unproved": 65,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1093, 3696), "max_lowered_unproved": 2582},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1095, 3696), "max_lowered_unproved": 2582},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -145,19 +145,19 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "098b55cb2df330fd57bd51c2132f0777c26eaf4480b1f5917c1ab3bb29dbd2fb",
-    "lean/LeanNative/IR/RealLCNFSemantics.lean": "90813310042aa277a8b5b5f149d76636050c1fd761221aeb4a623f497299c791",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "0b764b548dda90feb395bed85b28dd03e9153d274f4cd35284d263d81f9f8feb",
+    "lean/LeanNative/IR/RealLCNFSemantics.lean": "a1ade2fd4cdf8493e10df1166683580f1056408b4c0f4df82cd030a9f9d7418e",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "19c8f2857d4c1dc4b80c9561f51fb4c1dc329396bbfdf6a69d7391a0838e3231",
     "lean/LeanNative/Proofs/RealLCNFBridge/CallTable.lean": "96ae1e930d1d93e5e26f74683c2625c9099ba9936e7b9eb37181568391d2eadb",
     "lean/LeanNative/Proofs/RealLCNFBridge/CtorIntrinsic.lean": "df7693a7c0d0dbc9f52b472b49a676bccbb8928fe36a4977b897ece60cd71876",
-    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "8e3a6eb695f368425c28bf7d28f3c72b25331b9efb55014f7c5502f46c5a5395",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "687cd0ba56333c04949a302fb367d5f56d5e8ac8e29543c12cf9120fcce12afb",
     "lean/LeanNative/Proofs/RealLCNFBridge/JpTag.lean": "875b89032c21622531296cffa198da49c76812d5847f3399cb7d6a9dd9b7adfc",
-    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "5efc56c423b0b285195141a29a85b04adc1f3372ad353f39fe16ff8a6656dc1a",
+    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "fd6828baf218262d1612a01ab3c487a79614105e1460a52d048b74aea6fb69b6",
     "lean/LeanNative/Proofs/RealLCNFBridge/LocalCall.lean": "5f3b064cb26c31d6fae8d34227fa6c9aa0b583bcc3b6f46805f037600360e4e1",
-    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "d6b334e2ee15e7bcc7f94c766ea3c6bdc37fc0c35dd7b52e3d593ff66f287e48",
-    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "46fc6733ef66bdc5b0d365fdc80141adb1915d8ee048f418eee1c8d5ad9518ec",
+    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "6bb202cd1c7c21b927a370ffedffe432d4cfed39f1f1bb5ae683e6f336ae5c74",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "3456ceaee2fb5bf18318cd833e537ba9c08cd812151e46b21a344a063dc1a014",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepCases.lean": "cbd9f23cb0132b409a1a0ac917b4824d1c462aa8694e5a639222487d406b5fb1",
-    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "100de2408f76c9fdda3bd1f15e0f38137d7b77b2c2efcd8b497b3bb8cf167386",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "1d930c8f59e9d488ec696edbb693c130bc9307261adc276b8aed9cd49c1d40c1",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
@@ -303,10 +303,10 @@ LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
         "id": "LetValue.lit.str",
         "category": "LetValue",
         "construct": "Lean.Compiler.LCNF.LetValue.lit (.str)",
-        "status": "rejected",
-        "evidence_file": "lean/LeanNative/IR/RealLCNFBridge.lean",
-        "evidence_symbol": "unsupported string literal",
-        "notes": "String literals fail closed until H3 runtime objects.",
+        "status": "proved",
+        "evidence_file": "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean",
+        "evidence_symbol": "lowerLetStrLit_sound",
+        "notes": "H3.2-S1: `let x := \"s\"` lowers in-IR to the UTF-8+NUL byte constants, their tuple and allocCtor strLitTag (249); the source allocates the same object (= Runtime.strLitSem). Covered by lowerRealLCNFDecl_sound; lowerRealLCNFDecl_sound_str lifts it to every runtime table.",
     },
     {
         "id": "LetValue.erased",
@@ -2704,13 +2704,14 @@ class TestLcnfCoverage(unittest.TestCase):
         lean_dir = ROOT_DIR / "lean"
         _ensure_lean_build(ROOT_DIR)
         env = _lean_env()
-        # A declaration in a `batch_*` module with >6 join points that takes a String
-        # literal (which the real lowerer rejects). Under the old `jps > 6` shortcut
-        # on `batch_*`, this is misclassified as `proved` without running the lowerer!
+        # A declaration in a `batch_*` module with >6 join points that applies a closure
+        # parameter (which the real lowerer rejects; string literals lower since H3.2-S1).
+        # Under the old `jps > 6` shortcut on `batch_*`, this is misclassified as `proved`
+        # without running the lowerer!
         bad_many_jps = (
             "namespace batch_99\n"
             "@[export batch_99_bad]\n"
-            "def bad_many_jps (x : UInt64) : String :=\n"
+            "def bad_many_jps (f : UInt64 → UInt64) (x : UInt64) : UInt64 :=\n"
             "  let j1 := if x == 1 then 10 else 11\n"
             "  let j2 := if x == 2 then j1 + 1 else j1 + 2\n"
             "  let j3 := if x == 3 then j2 + 1 else j2 + 2\n"
@@ -2718,7 +2719,7 @@ class TestLcnfCoverage(unittest.TestCase):
             "  let j5 := if x == 5 then j4 + 1 else j4 + 2\n"
             "  let j6 := if x == 6 then j5 + 1 else j5 + 2\n"
             "  let j7 := if x == 7 then j6 + 1 else j6 + 2\n"
-            '  if j7 == 0 then "zero" else "nonzero"\n'
+            "  if j7 == 0 then f x else f j7\n"
             "end batch_99\n"
         )
         with tempfile.TemporaryDirectory(prefix="lcnf-jp6-") as tmp:
@@ -3829,7 +3830,7 @@ unsafe def main (_args : List String) : IO Unit := do
         grown = measure_fixture_corpus(
             ROOT_DIR,
             "@[export fix_ok]\ndef fix_ok (x : UInt64) : UInt64 := x + 1\n"
-            '@[export fix_bad]\ndef fix_bad (x : UInt64) : String := if x == 0 then "a" else "b"\n',
+            "@[export fix_bad]\ndef fix_bad (f : UInt64 → UInt64) (x : UInt64) : UInt64 := f x\n",
         )
         self.assertGreater(grown["total_declarations"], base["total_declarations"])
         self.assertGreater(grown["rejected"], base["rejected"])

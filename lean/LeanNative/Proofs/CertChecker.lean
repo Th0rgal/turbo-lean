@@ -102,6 +102,7 @@ def verifiedTheoremRegistry : List String :=
     "lowerSliceGet_sound", "lowerSliceRawLoad_sound", "sliceFoldStep_sound",
     "sliceFoldLoop_sound", "lowerSliceFold_sound",
     "lowerRealLCNFCode_sound", "lowerRealLCNFDecl_sound",
+    "lowerLetStrLit_sound",
     "lowerAsyncPollStep_ready_sound", "lowerAsyncPollStep_sound",
     "lowerAsyncPollStep_arm1_sound", "lowerAsyncPollStep_spec_sound",
     "lowerAsyncEventLoop_sound", "lowerAsyncEventLoop_threeStep_sound",
@@ -176,6 +177,11 @@ def verifiedTheoremRegistry : List String :=
     "gateProposal_sound", "gateProposal_changed", "runAccelCode_sound", "runAccelCode_rejected_id"]
   let accelRule := ["deepRewrite_sound", "deep_sound"]
   let accel := ["firstMatch_sound"]
+  let strLit :=
+    [ "lowerRealLCNFDecl_sound_str"
+    , "lowerRealLCNFDecl_sound_str_oracle"
+    , "lowerRealLCNFDecl_sound_str_empty"
+    ]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.PeepholeProofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.LoopOptProofs." ++ ·)) ++
@@ -199,7 +205,8 @@ def verifiedTheoremRegistry : List String :=
   (fc.map ("LeanNative.Backend.FastCheck." ++ ·)) ++
   (accelCert.map ("LeanNative.Proofs.H3.AccelCertSoundness." ++ ·)) ++
   (accelRule.map ("LeanNative.Proofs.H3.AccelRuleSoundness." ++ ·)) ++
-  (accel.map ("LeanNative.Transform.Accel." ++ ·))
+  (accel.map ("LeanNative.Transform.Accel." ++ ·)) ++
+  (strLit.map ("LeanNative.Proofs.H3.StrLit." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=

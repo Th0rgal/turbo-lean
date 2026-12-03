@@ -9,6 +9,7 @@ import LeanNative.Semantics.Refinement
 import LeanNative.Proofs.PeepholeProofs
 import LeanNative.Proofs.LoopOptProofs
 import LeanNative.Proofs.RealLCNFBridgeProofs
+import LeanNative.Proofs.H3.StrLitBridge
 import LeanNative.Proofs.H1.SpecLocked
 import LeanNative.Proofs.H1.LowerSound
 import LeanNative.Proofs.H1.FirstOrderCalls
@@ -701,6 +702,15 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H1.negWitnessSwappedCallArgs_killed
   , ``LeanNative.Proofs.H1.funcsRel_cons_with, ``LeanNative.Proofs.H1.funcsRel_with
   , ``LeanNative.Proofs.H1.lowerRealLCNFModule_recRel, ``LeanNative.Proofs.H1.recRefinement
+  , ``LeanNative.Proofs.lowerLitValuePure_str_error, ``LeanNative.Proofs.allocConstBytesPure_mono
+  , ``LeanNative.Proofs.allocConstBytesPure_rel, ``LeanNative.Proofs.lowerLetStrLit_sound
+  , ``LeanNative.Proofs.H3.StrLit.strLit_alloc_eq_strLitSem
+  , ``LeanNative.Proofs.H3.StrLit.strLit_ioRuntimeTableFull
+  , ``LeanNative.Proofs.H3.StrLit.evalExprRt_of_evalExpr
+  , ``LeanNative.Proofs.H3.StrLit.evalCodeRt_of_evalCode
+  , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str
+  , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_oracle
+  , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_empty
   , ``LeanNative.Proofs.H1.lowerRealLCNFRecModule_sound, ``LeanNative.Proofs.H1.w3Module_callees
   , ``LeanNative.Proofs.H1.sumDown_lowered_body, ``LeanNative.Proofs.H1.sumDown_src
   , ``LeanNative.Proofs.H1.sumDown_tgt, ``LeanNative.Proofs.H1.posWitnessSelfRec
@@ -904,7 +914,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 953
+#guard auditedTheoremNames.length == 964
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
