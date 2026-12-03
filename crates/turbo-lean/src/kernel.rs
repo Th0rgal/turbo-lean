@@ -551,13 +551,20 @@ pub fn probe_con_leche_support_for_selection_with_bin_env(
 }
 
 /// Same as [`discover_con_leche_binary`], but takes the `TURBO_CON_LECHE_BIN` value explicitly
-/// instead of reading the process environment. Non-UTF-8 values are ignored, matching
-/// `std::env::var` semantics.
+/// instead of reading the process environment. This is the ONE implementation behind both
+/// entries, so selection and execution can never disagree on a discovery policy. A set but
+/// non-UTF-8 value is a reported misconfiguration and fails closed, never a silent skip
+/// (which would let `auto` switch to another binary).
 pub fn discover_con_leche_binary_with_bin_env(
     workspace_root: Option<&Path>,
     con_leche_bin_env: Option<&OsStr>,
 ) -> Result<PathBuf> {
-    if let Some(raw) = con_leche_bin_env.and_then(OsStr::to_str) {
+    if let Some(raw) = con_leche_bin_env {
+        let Some(raw) = raw.to_str() else {
+            anyhow::bail!(
+                "`{CON_LECHE_BIN_ENV}` is set to a non-UTF-8 value: fail-closed misconfiguration"
+            );
+        };
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -591,15 +598,47 @@ pub fn discover_con_leche_binary_with_bin_env(
     }
 
     for root in roots {
-        let candidate = root.join(BRIDGE_CON_LECHE_BIN_REL);
-        if is_executable_file(&candidate) {
-            return Ok(candidate.canonicalize().unwrap_or(candidate));
+        if let Some(candidate) = bridge_candidate_under_root(&root)? {
+            return Ok(candidate);
         }
     }
 
     anyhow::bail!(
         "Verified `con-leche` binary not found (expected `{CON_LECHE_BIN_ENV}` or `{BRIDGE_CON_LECHE_BIN_REL}` built at rev `{PINNED_CON_LECHE_REV}`)"
     )
+}
+
+/// The bridge candidate under one search root, never following a symlink along the bridge
+/// chain. The root itself is canonicalized first (a symlink ABOVE a root is the caller's
+/// filesystem layout, not tree content), then every component of
+/// [`BRIDGE_CON_LECHE_BIN_REL`] is read with `symlink_metadata`: a symlink anywhere along the
+/// chain fails closed, because a checkout can COMMIT a symlink at the bridge path, and a
+/// followed link would leave the checkout before the identity gate's containment check runs
+/// (the canonical path would no longer start with the checkout, so neither the gate nor the
+/// tracked check would fire and e.g. `/bin/true` would be classified as the pinned binary). A
+/// missing component means no candidate at this root; a chain of regular components ending in
+/// an executable file is the candidate, canonical by construction.
+fn bridge_candidate_under_root(root: &Path) -> Result<Option<PathBuf>> {
+    let Ok(mut cur) = root.canonicalize() else {
+        return Ok(None);
+    };
+    for component in Path::new(BRIDGE_CON_LECHE_BIN_REL).components() {
+        cur.push(component);
+        let meta = match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(_) => return Ok(None),
+        };
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "bridge `con-leche` path component `{}` is a symlink: a symlinked bridge path is refused (fail-closed; point `{CON_LECHE_BIN_ENV}` at a binary outside the tree instead)",
+                cur.display()
+            );
+        }
+    }
+    if is_executable_file(&cur) {
+        return Ok(Some(cur));
+    }
+    Ok(None)
 }
 
 /// The zero-config `csimp` import-policy decision over one transitive compiled-import posture,
@@ -787,56 +826,15 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Discover the provisioned `con-leche` binary: `TURBO_CON_LECHE_BIN` first (a set but
+/// non-UTF-8 value is a reported misconfiguration, never a silent skip), then the bridge path
+/// under the workspace root and the cwd/exe ancestor roots, never following a symlink along
+/// the bridge chain. One implementation serves selection and execution alike:
+/// [`discover_con_leche_binary_with_bin_env`].
 pub fn discover_con_leche_binary(workspace_root: Option<&Path>) -> Result<PathBuf> {
-    if let Some(raw) = std::env::var_os(CON_LECHE_BIN_ENV) {
-        // A set but non-UTF-8 value is a reported misconfiguration, never a
-        // silent skip (which would let `auto` switch to another binary).
-        let Some(raw) = raw.to_str() else {
-            anyhow::bail!(
-                "`{CON_LECHE_BIN_ENV}` is set to a non-UTF-8 value: fail-closed misconfiguration"
-            );
-        };
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if is_executable_file(&p) {
-                return Ok(p.canonicalize().unwrap_or(p));
-            }
-            anyhow::bail!(
-                "`{CON_LECHE_BIN_ENV}` points to missing or non-executable `con-leche` binary: `{}`",
-                p.display()
-            );
-        }
-    }
-
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(root) = workspace_root {
-        roots.push(root.to_path_buf());
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut cur: Option<&Path> = Some(cwd.as_path());
-        while let Some(dir) = cur {
-            roots.push(dir.to_path_buf());
-            cur = dir.parent();
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            roots.push(dir.to_path_buf());
-            cur = dir.parent();
-        }
-    }
-
-    for root in roots {
-        let candidate = root.join(BRIDGE_CON_LECHE_BIN_REL);
-        if is_executable_file(&candidate) {
-            return Ok(candidate.canonicalize().unwrap_or(candidate));
-        }
-    }
-
-    anyhow::bail!(
-        "Verified `con-leche` binary not found (expected `{CON_LECHE_BIN_ENV}` or `{BRIDGE_CON_LECHE_BIN_REL}` built at rev `{PINNED_CON_LECHE_REV}`)"
+    discover_con_leche_binary_with_bin_env(
+        workspace_root,
+        std::env::var_os(CON_LECHE_BIN_ENV).as_deref(),
     )
 }
 
@@ -3390,6 +3388,117 @@ mod tests {
             Some(PathBuf::from("/tmp/turbo-con-leche-env"))
         );
     }
+    /// A COMMITTED symlink at (or along) the bridge path is refused, never followed: following
+    /// it canonicalizes outside the checkout, so the identity gate and the tracked check never
+    /// run and e.g. `/bin/true` would be classified `ProvisionedPinnedRev` and run as the
+    /// verified kernel. Git tracks symlinks, so a fresh clone materializes exactly this shape.
+    #[cfg(unix)]
+    #[test]
+    fn test_bridge_symlink_along_the_bridge_path_is_refused_not_pinned() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_lean_bridge_symlink_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let write_exec = |p: &Path| {
+            std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        // An out-of-tree executable a planted symlink points at.
+        std::fs::create_dir_all(&tmp).unwrap();
+        let outside = tmp.join("outside-bin");
+        write_exec(&outside);
+
+        // (a) The FINAL component is a symlink to the out-of-tree executable.
+        let ws = tmp.join("co");
+        std::fs::create_dir_all(ws.join(".git")).unwrap();
+        let bridge = ws.join(BRIDGE_CON_LECHE_BIN_REL);
+        std::fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, &bridge).unwrap();
+        let err = discover_con_leche_binary_with_bin_env(Some(&ws), None).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "a symlinked bridge binary must be refused, not followed: {err}"
+        );
+        // ...and the selection REFUSES it (discovery's error reaches the resolver); it is
+        // never classified `ProvisionedPinnedRev`.
+        let err = discover_con_leche_binary_for_selection_impl(
+            KernelEngineSelection::ConLeche,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            discover_con_leche_binary_with_bin_env(Some(&ws), None),
+            false,
+            None,
+            &|_: &Path| true,
+            &|_| Ok(false),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+
+        // (b) An INTERMEDIATE component is a symlink: refused the same way, before following.
+        let ws2 = tmp.join("co2");
+        std::fs::create_dir_all(ws2.join(".git")).unwrap();
+        let rel = Path::new(BRIDGE_CON_LECHE_BIN_REL);
+        let mut comps = rel.components();
+        let first = comps.next().unwrap();
+        let elsewhere = tmp.join("elsewhere");
+        let real_bin = elsewhere.join(comps.as_path());
+        std::fs::create_dir_all(real_bin.parent().unwrap()).unwrap();
+        write_exec(&real_bin);
+        std::os::unix::fs::symlink(&elsewhere, ws2.join(first)).unwrap();
+        let err = discover_con_leche_binary_with_bin_env(Some(&ws2), None).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "a symlinked intermediate bridge component must be refused: {err}"
+        );
+
+        // (c) Positive control: a regular-file bridge binary at the same path is discovered,
+        // canonical by construction, and classifies as `ProvisionedPinnedRev` when untracked.
+        let ws3 = tmp.join("co3");
+        std::fs::create_dir_all(ws3.join(".git")).unwrap();
+        let bridge3 = ws3.join(BRIDGE_CON_LECHE_BIN_REL);
+        std::fs::create_dir_all(bridge3.parent().unwrap()).unwrap();
+        write_exec(&bridge3);
+        let found = discover_con_leche_binary_with_bin_env(Some(&ws3), None).unwrap();
+        assert_eq!(found, bridge3.canonicalize().unwrap());
+        let resolved = discover_con_leche_binary_for_selection_impl(
+            KernelEngineSelection::ConLeche,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws3),
+            Ok(found),
+            false,
+            None,
+            &|_: &Path| true,
+            &|_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.provenance,
+            ConLecheBinaryProvenance::ProvisionedPinnedRev
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// One discovery policy for selection and execution: a set but non-UTF-8
+    /// `TURBO_CON_LECHE_BIN` fails closed through the explicit-env entry too, exactly as the
+    /// env-reading discovery reports it. The base-era split let ci-verify's selection IGNORE
+    /// the value, bind con-leche into the action key, and only fail after the whole build.
+    #[cfg(unix)]
+    #[test]
+    fn test_with_bin_env_non_utf8_value_fails_closed() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"\xff\xfe");
+        let err = discover_con_leche_binary_with_bin_env(None, Some(bad)).unwrap_err();
+        assert!(
+            err.to_string().contains("non-UTF-8"),
+            "a non-UTF-8 TURBO_CON_LECHE_BIN must be a reported misconfiguration: {err}"
+        );
+    }
+
     /// A non-success `con-leche` exit reaches the shared child-exit ledger BEFORE the signal
     /// classification bails, so the invocation receipt reports an OOM SIGKILL as 137 instead
     /// of a generic exit 1 (the base behavior; the S7 port had dropped the call, and
