@@ -4,3 +4,4 @@ import LeanNative.IR.BridgeHelpers.ScalarDagAndJoinPoints
 import LeanNative.IR.BridgeHelpers.HeapAndConstructors
 import LeanNative.IR.BridgeHelpers.RealBridgeCtxAndSlices
 import LeanNative.IR.BridgeHelpers.DeclIngestAndValidation
+import LeanNative.IR.BridgeHelpers.LibClosureIngest
