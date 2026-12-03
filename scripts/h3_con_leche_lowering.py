@@ -11,6 +11,9 @@ the pinned con-leche commit is passed to `LeanNative.IR.ingestLCNFImpureDecl` by
   proved_nat        lowered, no call to another con-leche declaration, but calls an admitted
                     `Nat` operation/conversion (H3.2-N1 shim): `lowerRealLCNFDecl_sound_nat`
                     under the `Nat` reference table, not `lowerRealLCNFDecl_sound`
+  proved_arr        lowered, no call to another con-leche declaration, but calls an admitted
+                    `Array` operation (H3.2-A1 shim, erased arguments dropped), possibly with
+                    `Nat` ones: `lowerRealLCNFDecl_sound_nat_arr` under the `Nat` + `Array` tables
   lowered_unproved  lowered, but calls another con-leche declaration (vacuous conclusion)
   rejected          the bridge refused it; the reason is bucketed by `REASON_BUCKETS`
   mutual_cycle      in a mutual cycle of the con-leche call graph (not lowered)
@@ -60,8 +63,8 @@ DEFAULT_DECL_TIMEOUT = 20.0
 # Generated certificate-pin tables (thousands of `_closed_N` ground constants), excluded from the
 # headline view exactly as `scripts/lcnf_coverage.py` excludes them from CON_LECHE_MODULE_PREFIXES.
 PIN_TABLE_MODULES = ("ConLeche.Kernel.NatOpPins",)
-STATUSES = ("proved", "proved_nat", "lowered_unproved", "rejected", "mutual_cycle", "timeout")
-LOWERED = ("proved", "proved_nat", "lowered_unproved")
+STATUSES = ("proved", "proved_nat", "proved_arr", "lowered_unproved", "rejected", "mutual_cycle", "timeout")
+LOWERED = ("proved", "proved_nat", "proved_arr", "lowered_unproved")
 
 # First-line bridge errors -> blocker bucket (first match wins); ordered most specific first.
 REASON_BUCKETS = (
@@ -247,6 +250,8 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
     fully = sum(1 for st in by_owner.values() if all(s in LOWERED for s in st))
     fully_proved = sum(1 for st in by_owner.values() if all(s == "proved" for s in st))
     fully_proved_nat = sum(1 for st in by_owner.values() if all(s in ("proved", "proved_nat") for s in st))
+    fully_proved_rt = sum(1 for st in by_owner.values()
+                          if all(s in ("proved", "proved_nat", "proved_arr") for s in st))
     partly = sum(1 for st in by_owner.values() if any(s in LOWERED for s in st)) - fully
     per_module = {}
     for m in modules:
@@ -261,7 +266,9 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
         "proved_rule": "lowered and calls no other con-leche declaration "
                        "(lowerRealLCNFDecl_sound_rt + recRefinement, as scripts/lcnf_coverage.py); "
                        "proved_nat: the same, but calling admitted Nat operations/conversions "
-                       "(lowerRealLCNFDecl_sound_nat under natRuntimeCalleeSem?/natBridgeFuncTable)",
+                       "(lowerRealLCNFDecl_sound_nat under natRuntimeCalleeSem?/natBridgeFuncTable); "
+                       "proved_arr: the same, but calling admitted Array operations, possibly with Nat ones "
+                       "(lowerRealLCNFDecl_sound_nat_arr under natArrCalleeSem?/natArrBridgeFuncTable)",
         "con_leche": {"rev": PINNED_CON_LECHE_REV, "toolchain": PINNED_TOOLCHAIN, "scope": "exe_closure",
                       "exe_root_module": EXE_ROOT_MODULE, "modules": len(modules)},
         "decl_timeout_seconds": decl_timeout,
@@ -275,6 +282,7 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
             "fully_lowered": fully,
             "fully_proved": fully_proved,
             "fully_proved_with_nat": fully_proved_nat,
+            "fully_proved_with_nat_arr": fully_proved_rt,
             "partly_lowered": partly,
             "unattributed_lcnf_declarations": unattributed,
         },
@@ -315,7 +323,7 @@ def check_doc(doc: Any) -> list[str]:
     if not _nat(total) or total <= 0 or sum(counts.values()) != total:
         errors.append(f"`lcnf.counts` sum {sum(counts.values())} != total_declarations {total!r}")
     if lc.get("lowered") != sum(counts[s] for s in LOWERED):
-        errors.append("`lcnf.lowered` != proved + proved_nat + lowered_unproved")
+        errors.append("`lcnf.lowered` != proved + proved_nat + proved_arr + lowered_unproved")
     rb = lc.get("rejected_buckets")
     if not isinstance(rb, dict) or set(rb) != set(BUCKETS) or sum(rb.values()) != counts["rejected"]:
         errors.append("`lcnf.rejected_buckets` must cover BUCKETS and sum to the rejected count")
@@ -354,9 +362,11 @@ def check_doc(doc: Any) -> list[str]:
     if not isinstance(src, dict) or src.get("census_computational") != CENSUS_COMPUTATIONAL:
         errors.append(f"`source.census_computational` must be {CENSUS_COMPUTATIONAL} (census exe_closure)")
     else:
-        if not src.get("fully_proved", -1) <= src.get("fully_proved_with_nat", -1) <= src.get("fully_lowered", -1) \
+        if not src.get("fully_proved", -1) <= src.get("fully_proved_with_nat", -1) \
+                <= src.get("fully_proved_with_nat_arr", -1) <= src.get("fully_lowered", -1) \
                 <= src.get("attributed", -1) <= src.get("named_computational", -1) <= CENSUS_COMPUTATIONAL:
-            errors.append("`source` must satisfy fully_proved <= fully_proved_with_nat <= fully_lowered "
+            errors.append("`source` must satisfy fully_proved <= fully_proved_with_nat <= "
+                          "fully_proved_with_nat_arr <= fully_lowered "
                           "<= attributed <= named <= census")
     try:
         census = json.loads(CENSUS_PATH.read_text(encoding="utf-8"))
@@ -442,6 +452,14 @@ class SelfTest(unittest.TestCase):
 
     def test_proved_nat_overclaim_in_source_fails(self):
         d = self.good(); d["source"]["fully_proved"] = d["source"]["fully_proved_with_nat"] + 1
+        self.assertTrue(check_doc(d))
+
+    def test_relabelled_proved_arr_as_proved_fails(self):
+        d = self.good(); d["lcnf"]["counts"]["proved_arr"] -= 1; d["lcnf"]["counts"]["proved"] += 1
+        self.assertTrue(check_doc(d))
+
+    def test_proved_arr_overclaim_in_source_fails(self):
+        d = self.good(); d["source"]["fully_proved_with_nat"] = d["source"]["fully_proved_with_nat_arr"] + 1
         self.assertTrue(check_doc(d))
 
     def test_moved_reject_to_lowered_fails(self):

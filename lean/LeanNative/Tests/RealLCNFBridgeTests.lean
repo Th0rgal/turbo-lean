@@ -11,6 +11,7 @@ import LeanNative.Proofs.CertChecker
 import LeanNative.Backend.LLVM
 import LeanNative.Runtime.String
 import LeanNative.Proofs.H3.NatBridge
+import LeanNative.Proofs.H3.ArrayBridge
 
 namespace LeanNative.Tests.RealLCNFBridgeTests
 
@@ -451,6 +452,161 @@ private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impur
     | .ok (.u64 w, _) => w == LeanNative.Runtime.tagSmallWord 5
     | _ => false
   | none => false
+
+/-! ## H3.2-A1: `Array` runtime shims with erased arguments dropped
+
+An admitted `Array` operation is a local callee `fn ↦ lean_native_rt_<stem>` in `erasedDropCallees`:
+the lowered call and the source semantics both pass only the runtime (`.fvar`) arguments. Parity
+runs the source under `arrRuntimeCalleeSem?` and the lowered body under `arrBridgeFuncTable`. -/
+
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_arr"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_arr_rt"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridge.funcsRel_arr"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_arr"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerRealLCNFDecl_sound_arr"
+
+-- The table: admitted names map to their `ArrSym` shim; everything else stays fail-closed.
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.size == some "lean_native_rt_array_get_size"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.push == some "lean_native_rt_array_push"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.set! == some "lean_native_rt_array_set"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.getInternalBorrowed == some "lean_native_rt_array_fget_borrowed"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``ptrAddrUnsafe == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.uget == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.uset == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.replicate == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.mkEmpty == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.get!Internal == none
+#guard LeanNative.Runtime.arrLCNFTable.all fun (n, _) => (LeanNative.Runtime.natRuntimeCalleeShim? n).isNone
+#guard LeanNative.Runtime.ArrSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
+#guard (LeanNative.Runtime.arrBridgeFuncTable .x86_64 "lean_array_get_size").isNone
+#guard (LeanNative.Runtime.arrBridgeFuncTable .x86_64 "lean_native_rt_array_get_size").isSome
+
+private def arrCtx : RealBridgeCtx :=
+  { arch := .x86_64, allowStage1DHeap := true
+    localCallees := [(``Array.size, "lean_native_rt_array_get_size"),
+      (``Array.push, "lean_native_rt_array_push"),
+      (``Array.getInternalBorrowed, "lean_native_rt_array_fget_borrowed")]
+    erasedDropCallees := [``Array.size, ``Array.push, ``Array.getInternalBorrowed] }
+
+/-- The same context without the erased-argument tag (mutant: the drop is removed). -/
+private def arrCtxNoDrop : RealBridgeCtx := { arrCtx with erasedDropCallees := [] }
+
+/-- `Array.size ◾ xs` and `Array.push ◾ xs v` with the erased type argument in front. -/
+private def arrSizeDecl : Decl .impure :=
+  let obj := ImpureType.object
+  let tob := ImpureType.tobject
+  mkDecl `test_arr_size #[mkParam 1 obj, mkParam 2 tob] tob <|
+    .let (mkLet 3 obj (.fap ``Array.push #[.erased, .fvar (fv 1), .fvar (fv 2)] rfl)) <|
+    .let (mkLet 4 tob (.fap ``Array.size #[.erased, .fvar (fv 3)] rfl)) <|
+    .dec (fv 4) 1 true false none (.return (fv 4)) rfl
+
+/-- `Array.getInternalBorrowed ◾ xs i ◾`: erased arguments on both sides of the runtime ones. -/
+private def arrGetDecl : Decl .impure :=
+  let obj := ImpureType.object
+  let tob := ImpureType.tobject
+  mkDecl `test_arr_get #[mkParam 1 obj (borrow := true), mkParam 2 tob] tob <|
+    .let (mkLet 3 tob (.fap ``Array.getInternalBorrowed #[.erased, .fvar (fv 1), .fvar (fv 2), .erased] rfl)) <|
+    .return (fv 3)
+
+private def arrHeap : Nat × HeapState :=
+  HeapState.empty.allocArr [.u64 (LeanNative.Runtime.tagSmallWord 7), .u64 (LeanNative.Runtime.tagSmallWord 9)] 4
+
+private def checkArrParity (ctx : RealBridgeCtx) (decl : Decl .impure) (args : List Val)
+    (expected : Val) : Bool :=
+  let funcsS := LeanNative.Runtime.arrRuntimeCalleeSem? ctx.arch
+  let funcsT := LeanNative.Runtime.arrBridgeFuncTable ctx.arch
+  match lowerRealLCNFDecl 64 ctx decl, evalRealLCNFDecl 64 ctx decl args arrHeap.2 funcsS with
+  | .ok lnir, .ok (vSrc, hstSrc) =>
+    match evalDeclWith 64 funcsT lnir args arrHeap.2 with
+    | .ok (vTgt, hstTgt) => vSrc == expected && vTgt == expected && hstSrc == hstTgt
+    | .error _ => false
+  | _, _ => false
+
+private def srcRejects (ctx : RealBridgeCtx) (decl : Decl .impure) (args : List Val) : Bool :=
+  match evalRealLCNFDecl 64 ctx decl args arrHeap.2 (LeanNative.Runtime.arrRuntimeCalleeSem? ctx.arch) with
+  | .error _ => true
+  | .ok _ => false
+
+-- Parity: push grows the array to size 3 (`lean_box 3` = 7); `fget_borrowed` reads element 1.
+#guard checkArrParity arrCtx arrSizeDecl [.objPtr arrHeap.1, .u64 1] (.u64 (LeanNative.Runtime.tagSmallWord 3))
+#guard checkArrParity arrCtx arrGetDecl [.objPtr arrHeap.1, .u64 (LeanNative.Runtime.tagSmallWord 1)]
+  (.u64 (LeanNative.Runtime.tagSmallWord 9))
+-- Out of bounds stays an error on both sides (no parity claim, the source rejects).
+#guard srcRejects arrCtx arrGetDecl [.objPtr arrHeap.1, .u64 (LeanNative.Runtime.tagSmallWord 5)]
+
+-- The lowered calls carry the exact runtime arity: no erased placeholder reaches the shim.
+private partial def callArities : LNIRCode → List (String × Nat)
+  | .letBind _ _ (.call f as _) k => (f, as.length) :: callArities k
+  | .letBind _ _ _ k | .incRef _ _ k | .decRef _ _ k => callArities k
+  | .rawStore _ _ _ _ k | .parFor _ _ _ _ _ k => callArities k
+  | .ite _ t e | .seqFor _ _ _ _ _ _ t e => callArities t ++ callArities e
+  | _ => []
+
+#guard match lowerRealLCNFDecl 64 arrCtx arrSizeDecl with
+  | .ok d => callArities d.body == [("lean_native_rt_array_push", 2), ("lean_native_rt_array_get_size", 1)]
+  | .error _ => false
+#guard match lowerRealLCNFDecl 64 arrCtx arrGetDecl with
+  | .ok d => callArities d.body == [("lean_native_rt_array_fget_borrowed", 2)]
+  | .error _ => false
+
+-- Mutant (erased-arg drop removed): the erased placeholders reach `ArrSym.sem`, which rejects the
+-- wrong arity, so the parity check is killed.
+#guard !checkArrParity arrCtxNoDrop arrSizeDecl [.objPtr arrHeap.1, .u64 1] (.u64 (LeanNative.Runtime.tagSmallWord 3))
+#guard !checkArrParity arrCtxNoDrop arrGetDecl [.objPtr arrHeap.1, .u64 (LeanNative.Runtime.tagSmallWord 1)]
+  (.u64 (LeanNative.Runtime.tagSmallWord 9))
+
+-- Mutant (shim table): `Array.size` bound to the `push` shim is killed by parity.
+private def arrCtxBadShim : RealBridgeCtx :=
+  { arrCtx with localCallees := [(``Array.size, "lean_native_rt_array_push"),
+      (``Array.push, "lean_native_rt_array_push")] }
+#guard !checkArrParity arrCtxBadShim arrSizeDecl [.objPtr arrHeap.1, .u64 1] (.u64 (LeanNative.Runtime.tagSmallWord 3))
+
+-- Mutant (non-builtin invariant): a shim colliding with a builtin call name would be resolved by
+-- the builtin path, not the table; every `ArrSym` shim is outside `builtinCallNames`.
+#guard !(LeanNative.Runtime.ArrSym.all.any fun r => LeanNative.Semantics.builtinCallNames.contains r.shim)
+private def shimsAvoidBuiltins (shims : List String) : Bool :=
+  shims.all fun s => !LeanNative.Semantics.builtinCallNames.contains s
+#guard shimsAvoidBuiltins (LeanNative.Runtime.ArrSym.all.map LeanNative.Runtime.ArrSym.shim)
+#guard !shimsAvoidBuiltins (LeanNative.Runtime.ArrSym.all.map LeanNative.Runtime.ArrSym.shim ++
+  [LeanNative.Semantics.builtinCallNames.headD "lean_native_rt_array_get_size"])
+
+-- `ptrAddrUnsafe` and the non-admitted ops are not local callees: their calls stay rejected.
+private def ptrAddrDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_ptr_addr #[mkParam 1 obj] ImpureType.usize <|
+    .let (mkLet 2 ImpureType.usize (.fap ``ptrAddrUnsafe #[.erased, .fvar (fv 1)] rfl)) <|
+    .return (fv 2)
+#guard (lowerRealLCNFDecl 64 arrCtx ptrAddrDecl).isOk == false
+
+-- `Array.uget` / `Array.uset` take a raw `size_t` index, which no `ArrSym` entry models: they stay
+-- outside the table and their calls stay rejected, with or without the erased arguments.
+private def arrUgetDecl : Decl .impure :=
+  let obj := ImpureType.object
+  let tob := ImpureType.tobject
+  mkDecl `test_arr_uget #[mkParam 1 obj (borrow := true), mkParam 2 ImpureType.usize] tob <|
+    .let (mkLet 3 tob (.fap ``Array.uget #[.erased, .fvar (fv 1), .fvar (fv 2), .erased] rfl)) <|
+    .return (fv 3)
+
+private def arrUsetDecl : Decl .impure :=
+  let obj := ImpureType.object
+  let tob := ImpureType.tobject
+  mkDecl `test_arr_uset #[mkParam 1 obj, mkParam 2 ImpureType.usize, mkParam 4 tob] obj <|
+    .let (mkLet 3 obj (.fap ``Array.uset #[.erased, .fvar (fv 1), .fvar (fv 2), .fvar (fv 4), .erased] rfl)) <|
+    .return (fv 3)
+
+#guard (LeanNative.Runtime.arrRuntimeCalleeSem? .x86_64 ``Array.uget).isNone
+#guard (LeanNative.Runtime.arrRuntimeCalleeSem? .x86_64 ``Array.uset).isNone
+#guard (lowerRealLCNFDecl 64 arrCtx arrUgetDecl).isOk == false
+#guard (lowerRealLCNFDecl 64 arrCtx arrUsetDecl).isOk == false
+#guard (lowerRealLCNFDecl 64 arrCtxNoDrop arrUgetDecl).isOk == false
+#guard (lowerRealLCNFDecl 64 arrCtxNoDrop arrUsetDecl).isOk == false
+
+-- The LLVM backend stays fail-closed on the shims.
+#guard match lowerRealLCNFDecl 64 arrCtx arrGetDecl with
+  | .ok d => (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome
+  | .error _ => false
 
 /-! ## H3.1-C1: single-constructor Stage 1D records with opaque object fields
 

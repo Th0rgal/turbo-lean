@@ -517,6 +517,7 @@ structure RealBridgeCtx where
   localCallees     : List (Lean.Name × String) := []
   gfSimdIntrinsics : List (Lean.Name × BinOp) := []
   knownFVarCtors   : List (Lean.FVarId × Lean.Name) := []
+  erasedDropCallees : List Lean.Name := []
   deriving Inhabited
 
 def RealBridgeCtx.findLayout? (ctx : RealBridgeCtx) (ctorName : Lean.Name) : Option RcCtorLayoutSpec :=
@@ -537,6 +538,21 @@ def RealBridgeCtx.hasSiblingEntry (ctx : RealBridgeCtx) (curCtor : Lean.Name) : 
 
 def RealBridgeCtx.findLocalCallee? (ctx : RealBridgeCtx) (fnName : Lean.Name) : Option String :=
   (ctx.localCallees.find? (fun (n, _) => n == fnName)).map Prod.snd
+
+/-- H3.2-A1: a runtime-shim callee whose `lean.h` entry takes only the runtime arguments. -/
+def RealBridgeCtx.dropsErasedArgs (ctx : RealBridgeCtx) (fnName : Lean.Name) : Bool :=
+  ctx.erasedDropCallees.contains fnName
+
+/-- A runtime (non-erased, non-type) call argument. -/
+def isRuntimeArg : Lean.Compiler.LCNF.Arg .impure → Bool
+  | .fvar _ => true
+  | .erased | .type .. => false
+
+/-- The arguments a local `.fap` passes: all of them, or (for an `erasedDropCallees` runtime shim)
+    only the runtime ones, the arity of the `lean.h` entry. -/
+def localCallArgs (ctx : RealBridgeCtx) (fnName : Lean.Name)
+    (args : List (Lean.Compiler.LCNF.Arg .impure)) : List (Lean.Compiler.LCNF.Arg .impure) :=
+  if ctx.dropsErasedArgs fnName then args.filter isRuntimeArg else args
 
 def RealBridgeCtx.findGfSimd? (ctx : RealBridgeCtx) (fnName : Lean.Name) : Option BinOp :=
   (ctx.gfSimdIntrinsics.find? (fun (n, _) => n == fnName)).map Prod.snd
@@ -1063,7 +1079,7 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         | .fap fnName args _ =>
           match ctx.findLocalCallee? fnName with
           | some sym =>
-            let (argVars, zeroBinds, st1) ← lowerCallArgsWithErasedPure ctx st args.toList
+            let (argVars, zeroBinds, st1) ← lowerCallArgsWithErasedPure ctx st (localCallArgs ctx fnName args.toList)
             let (dst, st2) := st1.allocFreshFVar decl.fvarId rawDeclTy
             let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
             return (wrapZeroScalarSlotsPure zeroBinds

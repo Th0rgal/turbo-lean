@@ -16,9 +16,11 @@ module list, so a call to another con-leche declaration is a local call.
 
 stdout, one line per declaration:
   `D\t<module>\t<name>\t<status>\t<reason>` with status
-  `proved` | `proved_nat` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
+  `proved` | `proved_nat` | `proved_arr` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
 `proved_nat` = no local callee, but admitted `Nat` operation/conversion calls: covered by
 `lowerRealLCNFDecl_sound_nat` (the `Nat` reference/shim tables), not by `lowerRealLCNFDecl_sound`.
+`proved_arr` = no local callee, but admitted `Array` operation calls (and possibly `Nat` ones):
+covered by `lowerRealLCNFDecl_sound_nat_arr` (the `Nat` + `Array` tables).
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
 Names listed in the skip file (already recorded, or timed out) are not lowered.
@@ -52,6 +54,19 @@ partial def callsNatRuntime (c : Code .impure) : Bool :=
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsNatRuntime k
   | .cases cs => cs.alts.any (fun alt => callsNatRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- H3.2-A1: does the body call an admitted `Array` operation (a bridge shim callee)? -/
+partial def callsArrRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.arrRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsArrRuntime k
+  | .fun d k _ | .jp d k => callsArrRuntime d.value || callsArrRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsArrRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
 partial def declInMutualCycle (declMap : Std.HashMap Name (List Name)) (target : Name) : Bool :=
@@ -124,7 +139,9 @@ unsafe def main (args : List String) : IO Unit := do
     match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true) with
     | .ok _ =>
       let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
+      let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
       let st := if !callees.isEmpty then "lowered_unproved"
+        else if usesArr then "proved_arr"
         else if usesNat then "proved_nat" else "proved"
       IO.println s!"D\t{m}\t{n}\t{st}\t"
     | .error e => IO.println s!"D\t{m}\t{n}\trejected\t{clean e}"

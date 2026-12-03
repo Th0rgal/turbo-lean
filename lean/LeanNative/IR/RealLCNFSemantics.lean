@@ -603,7 +603,7 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
       | none => .error (.unsupportedCall fn.toString)
       | some f =>
         if !localCallRetOk ctx ty then .error (.unsupportedCall fn.toString)
-        else match evalJpArgs env.vals args.toList with
+        else match evalJpArgs env.vals (localCallArgs ctx fn args.toList) with
           | .error e => .error e
           | .ok vs => (f vs st).map fun (v, st') => (v, st', none)
     else

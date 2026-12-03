@@ -11,6 +11,7 @@ import LeanNative.Proofs.LoopOptProofs
 import LeanNative.Proofs.RealLCNFBridgeProofs
 import LeanNative.Proofs.H3.StrLitBridge
 import LeanNative.Proofs.H3.NatBridge
+import LeanNative.Proofs.H3.ArrayBridge
 import LeanNative.Proofs.H1.SpecLocked
 import LeanNative.Proofs.H1.LowerSound
 import LeanNative.Proofs.H1.FirstOrderCalls
@@ -724,6 +725,25 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.NatBridge.natCalleesWF_of_none
   , ``LeanNative.Proofs.H3.NatBridge.bigNatLit_alloc_eq_encodeNat
   , ``LeanNative.Proofs.H3.NatBridge.smallNatLit_eq_encodeNat
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrSym_find_shim
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrSym_shim_not_natRt
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrSym_shim_not_natConv
+  , ``LeanNative.Proofs.H3.ArrayBridge.natBridgeFuncTable_arr_none
+  , ``LeanNative.Proofs.H3.ArrayBridge.natRuntimeCalleeSem?_of_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.funcsRel_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_arr_rt
+  , ``LeanNative.Proofs.H3.ArrayBridge.funcsRel_nat_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr_rt
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrCalleesWF_of_none
+  , ``LeanNative.Proofs.H3.ArrayBridge.localCallArgs_of_not_drop
+  , ``LeanNative.Proofs.H3.ArrayBridge.localCallArgs_drop_runtime
+  , ``LeanNative.Proofs.H3.ArrayBridge.arr_getSize_sem
+  , ``LeanNative.Proofs.H3.ArrayBridge.arr_getSize_erased_arity_rejected
+  , ``LeanNative.Proofs.H3.ArrayBridge.ptrAddrUnsafe_not_admitted
   , ``LeanNative.Proofs.H1.lowerRealLCNFRecModule_sound, ``LeanNative.Proofs.H1.w3Module_callees
   , ``LeanNative.Proofs.H1.sumDown_lowered_body, ``LeanNative.Proofs.H1.sumDown_src
   , ``LeanNative.Proofs.H1.sumDown_tgt, ``LeanNative.Proofs.H1.posWitnessSelfRec
@@ -927,7 +947,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 978
+#guard auditedTheoremNames.length == 997
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
