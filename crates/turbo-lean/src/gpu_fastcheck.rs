@@ -3088,12 +3088,23 @@ fn builtin_fastcheck_cpu_target(cpu_arch: &str) -> (&'static str, &'static str) 
 }
 
 /// CPU architecture of the build host, in superopt target spelling.
-fn host_cpu_arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x86_64"
+///
+/// Mirrors `scripts/host_arch.py`: the supported hosts map explicitly, and any other
+/// build host is an error instead of a silent `"x86_64"` guess, so the CPU fallback
+/// can never emit IR whose triple contradicts the machine it runs on.
+fn host_cpu_arch_for(build_arch: &str) -> Result<&'static str> {
+    match build_arch {
+        "x86_64" => Ok("x86_64"),
+        "aarch64" => Ok("arm64"),
+        other => bail!(
+            "unsupported build host CPU architecture '{other}' for the FastCheck CPU \
+             fallback (expected x86_64 or aarch64)"
+        ),
     }
+}
+
+fn host_cpu_arch() -> Result<&'static str> {
+    host_cpu_arch_for(std::env::consts::ARCH)
 }
 
 fn emit_builtin_fastcheck_llvm(cpu_arch: &str) -> String {
@@ -3165,12 +3176,13 @@ attributes #0 = { nofree norecurse nounwind }
 
 /// Emit NVIDIA PTX 8.0 or LLVM 18 SIMD FastCheck code in-process with zero subprocess calls.
 /// The PTX path targets `sm_arch`; the LLVM CPU fallback targets the build host's
-/// architecture (x86_64 or aarch64 triple + datalayout).
+/// architecture (x86_64 or aarch64 triple + datalayout). On any other build host the CPU
+/// path returns an error naming the architecture instead of emitting x86_64-labeled IR.
 pub fn emit_lean_native_fastcheck_code(emit_ptx: bool, sm_arch: &str) -> Result<String> {
     if emit_ptx {
         Ok(emit_builtin_fastcheck_ptx(sm_arch))
     } else {
-        Ok(emit_builtin_fastcheck_llvm(host_cpu_arch()))
+        Ok(emit_builtin_fastcheck_llvm(host_cpu_arch()?))
     }
 }
 
@@ -3612,6 +3624,23 @@ mod tests {
         } else {
             cpu_states
         }
+    }
+
+    #[test]
+    fn host_cpu_arch_for_maps_known_hosts_and_refuses_unknown() {
+        assert_eq!(host_cpu_arch_for("x86_64").unwrap(), "x86_64");
+        assert_eq!(host_cpu_arch_for("aarch64").unwrap(), "arm64");
+        let err = host_cpu_arch_for("riscv64").unwrap_err().to_string();
+        assert!(err.contains("riscv64"), "refusal names the host arch: {err}");
+        let host = host_cpu_arch().expect("suite hosts are x86_64 or aarch64");
+        assert_eq!(
+            host,
+            if cfg!(target_arch = "aarch64") {
+                "arm64"
+            } else {
+                "x86_64"
+            }
+        );
     }
 
     #[test]
