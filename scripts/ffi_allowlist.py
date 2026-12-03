@@ -45,9 +45,14 @@ DECL_BODY = (
 )
 DECL = re.compile(r"\s*" + DECL_BODY)
 ATTR_CMD = re.compile(r"\battribute\s*\[")
-SCOPE = re.compile(
-    r"^[ \t]*(?:(?:noncomputable|public|private)[ \t]+)*(namespace|section|end|mutual)\b[ \t]*([^\s]*)",
-    re.M,
+# Scope commands anywhere a command may start (`namespace A namespace B` is two of them).
+SCOPE = re.compile(r"(?<![\w.'«])(namespace|section|end|mutual)(?![\w.'!?»])[ \t]*((?:«[^»\n]*»|[^\s«])*)")
+# Words that start a command: an `attribute [extern ...]` target list stops at them.
+COMMANDS = set(
+    "def theorem lemma opaque abbrev instance structure inductive class namespace section end open "
+    "variable universe attribute example axiom private protected public noncomputable partial unsafe "
+    "nonrec mutual set_option import macro syntax macro_rules elab deriving initialize "
+    "builtin_initialize export notation infix infixl infixr prefix postfix where".split()
 )
 TABLE_HEADER = re.compile(r"^[ \t]*\[\[?[^\[\]]+\]\]?[ \t]*(#.*)?$")
 FFI_HEADER = re.compile(r"^[ \t]*\[[ \t]*ffi[ \t]*\][ \t]*(#.*)?$")
@@ -168,6 +173,20 @@ def attribute_entries(src: str, masked: str, a: int, b: int) -> list[tuple[int, 
     return out
 
 
+def components(name: str, loc: str) -> list[str]:
+    """Name components; `«A»` is `A` when the quoted text is a plain identifier, else refused."""
+    out = []
+    for c in re.findall(r"«[^»]*»|[^.«»]+", name):
+        if c.startswith("«"):
+            c = c[1:-1]
+            if not re.fullmatch(r"[A-Za-z_][\w']*", c):
+                raise ScanError(f"{loc}: quoted name component `«{c}»` is not supported")
+        out.append(c)
+    if ".".join(out) != name.replace("«", "").replace("»", ""):
+        raise ScanError(f"{loc}: cannot read the name `{name}`")
+    return out
+
+
 def scan_module(src: str, mod: str, where: str) -> list[str]:
     masked = mask(src)
     if not re.search(r"\bextern\b", masked):
@@ -202,11 +221,11 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
             continue
         if kind in ("namespace", "section"):
             # `namespace A.B` opens `A` then `B`; `end B` closes `B` alone, `end A.B` both.
-            scopes += [(kind, c) for c in str(val).split(".")] if val else [(kind, "")]
+            scopes += [(kind, c) for c in components(str(val), loc)] if val else [(kind, "")]
         elif kind == "mutual":
             scopes.append(("mutual", ""))
         elif kind == "end":
-            parts = str(val).split(".") if val else [""]
+            parts = components(str(val), loc) if val else [""]
             top = scopes[len(scopes) - len(parts) :]
             if len(top) != len(parts) or [c for _, c in top] != parts or (not val and top[0][0] == "namespace"):
                 raise ScanError(f"{loc}: `end {val}` closes no open scope; cannot name declarations")
@@ -234,10 +253,14 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
                     continue  # inline C or an unsafe declaration: the gate never admits these
                 out.append(f"{mod}={full_name(d.group(2))}={sym}")
             else:
-                rest = masked[b + 1 : masked.find("\n", b + 1) if "\n" in masked[b + 1 :] else len(masked)]
-                names = rest.split()
-                if not names or any(not re.fullmatch(NAME, nm) for nm in names):
-                    raise ScanError(f"{loc}: `attribute [extern ...]` must name declarations on its line")
+                # Targets run until the next command: Lean reads them across lines.
+                names = []
+                for tok in masked[b + 1 :].split():
+                    if tok in COMMANDS or not re.fullmatch(NAME, tok):
+                        break
+                    names.append(tok)
+                if not names:
+                    raise ScanError(f"{loc}: `attribute [extern ...]` names no declaration")
                 for nm in names:
                     # Lean resolves `nm` from the innermost namespace outwards; only declarations
                     # of this file can be resolved here, anything else is refused, not guessed.
@@ -409,6 +432,14 @@ def self_test() -> int:
     assert scan('unsafe opaque f : IO Unit\nattribute [extern "sym"] f\n') == []
     assert refused(lambda: scan('attribute [extern "sym"] elsewhere\n'))
     assert refused(lambda: scan('@[extern "sym"] opaque «foo bar» : IO Unit\n'))
+    # Quoted namespaces, targets on following lines, several scope commands on one line.
+    assert scan('namespace «A»\n@[extern "sym"] opaque f : IO Unit\nend «A»\n') == ["T=A.f=sym"]
+    assert refused(lambda: scan('namespace «a b»\n@[extern "sym"] opaque f : IO Unit\n'))
+    assert scan('opaque f : IO Unit\nopaque g : IO Unit\nattribute [extern "sym"] f\n  g\ntheorem t : True := trivial\n') == [
+        "T=f=sym",
+        "T=g=sym",
+    ]
+    assert scan('namespace A namespace B\n@[extern "sym"] opaque f : IO Unit\n') == ["T=A.B.f=sym"]
 
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
