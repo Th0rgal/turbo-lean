@@ -230,7 +230,8 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
             | error _ => rw [hca] at h; exact nomatch h
             | ok pca =>
               rw [hca] at h; rcases pca with ⟨argVars, zeroBinds, st1⟩; dsimp only at h
-              rcases lowerCallArgsWithErasedPure_mono ctx (localCallArgs ctx fnName args.toList) st st1 argVars zeroBinds hca with ⟨hn1, ht1⟩
+              rcases lowerCallArgsWithErasedPure_mono ctx (localCallArgs ctx fnName args.toList)
+                st st1 argVars zeroBinds hca with ⟨hn1, ht1⟩
               have hst2 := hInternMono st1 rawDeclTy hn1 ht1
               cases hk : lowerImpureStepPure fuel ctx (st1.allocFreshFVar decl.fvarId rawDeclTy).2 (.inl k) with
               | error _ => rw [hk] at h; exact nomatch h
