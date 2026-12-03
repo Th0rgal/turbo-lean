@@ -2087,14 +2087,14 @@ fn strip_materialized_recipe_inputs(
     crate::module_builder::PackageConfig,
     Vec<crate::module_builder::InputTargetConfig>,
 ) {
-    let recipe_names =
-        crate::module_builder::required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
-    if recipe_names.is_empty() {
-        return (pkg.clone(), Vec::new());
-    }
     let mut declarative = pkg.clone();
     if !declarative.pre_recipe_config_digest.is_empty() {
         declarative.config_digest = declarative.pre_recipe_config_digest.clone();
+    }
+    let recipe_names =
+        crate::module_builder::required_lake_recipe_names(root_pkg_root, pkg, is_untrusted);
+    if recipe_names.is_empty() {
+        return (declarative, Vec::new());
     }
     let mut recipes = Vec::new();
     declarative.inputs.retain(|i| {
@@ -21225,5 +21225,467 @@ end ParityNs
         }
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_strip_materialized_recipe_inputs_restores_pre_recipe_digest_for_non_recipe_pkgs() {
+        let root = PathBuf::from("/tmp/fake_root");
+        let mut pkg = crate::module_builder::PackageConfig {
+            name: "sibling".to_string(),
+            base_name: "sibling".to_string(),
+            pkg_root: root.join(".lake/packages/sibling"),
+            config_file_kind: "lean".to_string(),
+            src_dir: PathBuf::from("."),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: std::collections::BTreeMap::new(),
+            libs: Vec::new(),
+            exes: Vec::new(),
+            inputs: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            config_digest: "folded_post_recipe_digest".to_string(),
+            pre_recipe_config_digest: "pre_recipe_digest".to_string(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        };
+
+        let (stripped, recipes) = strip_materialized_recipe_inputs(&root, &pkg, false);
+        assert!(recipes.is_empty());
+        assert_eq!(
+            stripped.config_digest, "pre_recipe_digest",
+            "non-recipe package must restore pre_recipe_config_digest"
+        );
+
+        // Fail-safe negative control: when pre_recipe_config_digest is empty, keep the folded
+        // config_digest rather than blanking it out.
+        pkg.pre_recipe_config_digest.clear();
+        let (stripped_empty, recipes_empty) = strip_materialized_recipe_inputs(&root, &pkg, false);
+        assert!(recipes_empty.is_empty());
+        assert_eq!(
+            stripped_empty.config_digest, "folded_post_recipe_digest",
+            "empty pre_recipe_config_digest must keep existing folded digest (fail-safe)"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pr_verify_multi_dep_with_extern_lib_recipe_and_non_recipe_siblings() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_pr_verify_multi_dep_recipe_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            let sub_origin = dir.join("eth_tests_sub");
+            let evmyul_origin = dir.join("evmyul_origin");
+            let plain_origin = dir.join("plainlib_origin");
+            let widget_origin = dir.join("widgetlib_origin");
+            let proj = dir.join("verity_proj");
+            let pkgs_dir = proj.join(".lake/packages");
+            let evmyul_in_pkgs = pkgs_dir.join("evmyul");
+            let plain_in_pkgs = pkgs_dir.join("plainlib");
+            let widget_in_pkgs = pkgs_dir.join("widgetlib");
+
+            let git_head_sha = |repo: &Path| -> Result<String> {
+                let out = crate::trusted_tools::git(repo)?
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["rev-parse", "HEAD"])
+                    .output()?;
+                anyhow::ensure!(out.status.success(), "git rev-parse HEAD failed");
+                Ok(String::from_utf8(out.stdout)?.trim().to_string())
+            };
+
+            let tc = include_str!("../../../lean/lean-toolchain");
+
+            // 1. Submodule for evmyul's 160000 `EthereumTests` gitlink.
+            fs::create_dir_all(&sub_origin)?;
+            fs::write(sub_origin.join("test.json"), "{}\n")?;
+            git_init_and_commit(&sub_origin, "sub_init")?;
+            let sub_sha = git_head_sha(&sub_origin)?;
+
+            // 2. Pinned git dep A (`evmyul`): dynamic `extern_lib libleanffi` recipe + custom target + gitlink.
+            fs::create_dir_all(&evmyul_origin)?;
+            fs::write(evmyul_origin.join("lean-toolchain"), tc)?;
+            fs::write(evmyul_origin.join(".gitignore"), "/.lake/\n/sha2/\n")?;
+            fs::write(
+                evmyul_origin.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL System\n\npackage «evmyul» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\ntarget cloneSha2 pkg : FilePath := do\n  inputTextFile (pkg.dir / \"lakefile.lean\")\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «EvmYul»\n",
+            )?;
+            fs::write(evmyul_origin.join("EvmYul.lean"), "def evmConst : Nat := 99\n")?;
+            git_init_and_commit(&evmyul_origin, "evmyul_base")?;
+            let gl_st = crate::trusted_tools::git(&evmyul_origin)?
+                .arg("-C")
+                .arg(&evmyul_origin)
+                .args([
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{sub_sha},EthereumTests"),
+                ])
+                .status()?;
+            anyhow::ensure!(gl_st.success(), "git update-index EthereumTests failed");
+            let cm_st = crate::trusted_tools::git(&evmyul_origin)?
+                .arg("-C")
+                .arg(&evmyul_origin)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "add_gitlink",
+                ])
+                .status()?;
+            anyhow::ensure!(cm_st.success(), "git commit gitlink failed");
+            let evmyul_rev = git_head_sha(&evmyul_origin)?;
+
+            // 3. Pinned git dep B1 (`plainlib`): non-recipe plain library (like mathlib/batteries/Cli).
+            fs::create_dir_all(&plain_origin)?;
+            fs::write(plain_origin.join("lean-toolchain"), tc)?;
+            fs::write(
+                plain_origin.join("lakefile.toml"),
+                "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
+            )?;
+            fs::write(plain_origin.join("PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+            git_init_and_commit(&plain_origin, "plain_base")?;
+            let plain_rev1 = git_head_sha(&plain_origin)?;
+
+            // 4. Pinned git dep B2 (`widgetlib`): non-recipe dep with `input_dir` + custom target (like ProofWidgets4).
+            fs::create_dir_all(widget_origin.join("widget/src"))?;
+            fs::write(widget_origin.join("lean-toolchain"), tc)?;
+            fs::write(
+                widget_origin.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL System\n\npackage widgetlib where\n\ndef widgetDir : FilePath := \"widget\"\n\ninput_dir widgetJsSrcs where\n  path := widgetDir / \"src\"\n  filter := .extension <| .mem #[\"ts\", \"tsx\"]\n  text := true\n\ntarget widgetJsAll pkg : Unit := do\n  let _ ← widgetJsSrcs.fetch\n  return Job.nil\n\n@[default_target]\nlean_lib WidgetLib where\n  needs := #[widgetJsAll]\n",
+            )?;
+            fs::write(widget_origin.join("widget/src/app.ts"), "export const v = 1;\n")?;
+            fs::write(widget_origin.join("WidgetLib.lean"), "def widgetConst : Nat := 2\n")?;
+            git_init_and_commit(&widget_origin, "widget_base")?;
+            let widget_rev = git_head_sha(&widget_origin)?;
+
+            // Clone all 3 dependencies into `.lake/packages/`.
+            fs::create_dir_all(&pkgs_dir)?;
+            for (origin, dst) in [
+                (&evmyul_origin, &evmyul_in_pkgs),
+                (&plain_origin, &plain_in_pkgs),
+                (&widget_origin, &widget_in_pkgs),
+            ] {
+                let st = crate::trusted_tools::git(&proj)?
+                    .env("GIT_ALLOW_PROTOCOL", "file")
+                    .args(["clone", "--quiet", "--"])
+                    .arg(origin)
+                    .arg(dst)
+                    .status()?;
+                anyhow::ensure!(st.success(), "git clone {} failed", origin.display());
+            }
+            fs::create_dir_all(evmyul_in_pkgs.join("sha2"))?;
+            fs::write(evmyul_in_pkgs.join("sha2/libpre.a"), b"!<arch>\n")?;
+
+            // 5. Root package (`verity`) with `input_dir` containing in-package file + dir symlinks.
+            fs::create_dir_all(proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/cfg"))?;
+            fs::create_dir_all(proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/real/src"))?;
+            fs::create_dir_all(proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other"))?;
+            fs::create_dir_all(proj.join("Compiler/SolidityImport"))?;
+            fs::create_dir_all(proj.join("Verity"))?;
+            fs::create_dir_all(proj.join("test"))?;
+            fs::create_dir_all(proj.join(".github/workflows"))?;
+
+            fs::write(
+                proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/cfg/foundry.toml"),
+                "[profile.default]\n",
+            )?;
+            fs::write(
+                proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/real/src/R.sol"),
+                "contract R {}\n",
+            )?;
+            std::os::unix::fs::symlink(
+                "cfg/foundry.toml",
+                proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/foundry.toml"),
+            )?;
+            std::os::unix::fs::symlink(
+                "../../vendor/real",
+                proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other/link"),
+            )?;
+            fs::write(proj.join(".gitignore"), "/.lake/\n")?;
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                format!(
+                    "import Lake\nopen Lake DSL\n\npackage «verity» where\n\nrequire evmyul from git {:?}@{:?}\nrequire plainlib from git {:?}@{:?}\nrequire widgetlib from git {:?}@{:?}\n\ninput_dir solidityImportRemappingFixtures where\n  path := \"Contracts/SolidityImportSmoke/remapping-fixtures\"\n  text := true\n\n@[default_target]\nlean_lib «Verity» where\n  globs := #[.one `Verity, .andSubmodules `Verity]\n\n@[default_target]\nlean_lib «SolidityImportSmoke» where\n  globs := #[.one `Compiler.SolidityImport.AbiByteLanes]\n  needs := #[solidityImportRemappingFixtures]\n",
+                    evmyul_origin.to_string_lossy(),
+                    evmyul_rev,
+                    plain_origin.to_string_lossy(),
+                    plain_rev1,
+                    widget_origin.to_string_lossy(),
+                    widget_rev,
+                ),
+            )?;
+            let write_manifest = |p_rev: &str| -> Result<()> {
+                fs::write(
+                    proj.join("lake-manifest.json"),
+                    serde_json::json!({
+                        "version": "1.2.0",
+                        "packagesDir": ".lake/packages",
+                        "packages": [
+                            {
+                                "type": "git",
+                                "scope": "",
+                                "name": "evmyul",
+                                "manifestFile": "lake-manifest.json",
+                                "rev": evmyul_rev,
+                                "inherited": false,
+                                "configFile": "lakefile.lean",
+                                "inputRev": evmyul_rev,
+                                "url": evmyul_origin.to_string_lossy()
+                            },
+                            {
+                                "type": "git",
+                                "scope": "",
+                                "name": "plainlib",
+                                "manifestFile": "lake-manifest.json",
+                                "rev": p_rev,
+                                "inherited": true,
+                                "configFile": "lakefile.toml",
+                                "inputRev": p_rev,
+                                "url": plain_origin.to_string_lossy()
+                            },
+                            {
+                                "type": "git",
+                                "scope": "",
+                                "name": "widgetlib",
+                                "manifestFile": "lake-manifest.json",
+                                "rev": widget_rev,
+                                "inherited": true,
+                                "configFile": "lakefile.lean",
+                                "inputRev": widget_rev,
+                                "url": widget_origin.to_string_lossy()
+                            }
+                        ]
+                    })
+                    .to_string(),
+                )?;
+                Ok(())
+            };
+            write_manifest(&plain_rev1)?;
+            fs::write(proj.join("Verity.lean"), "theorem verity_ok : True := trivial\n")?;
+            fs::write(
+                proj.join("Compiler/SolidityImport/AbiByteLanes.lean"),
+                "theorem abi_ok : True := trivial\n",
+            )?;
+            fs::write(
+                proj.join("test/StandaloneProof.lean"),
+                "theorem standalone_ok : True := trivial\n",
+            )?;
+            fs::write(
+                proj.join(".github/workflows/turbo-lean-cache.yml"),
+                "name: ci v1\n",
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_head_sha(&proj)?;
+
+            // Workflow-only PR commit (0 Lean/input edits).
+            fs::write(
+                proj.join(".github/workflows/turbo-lean-cache.yml"),
+                "name: ci v2\n",
+            )?;
+            let add_st = crate::trusted_tools::git(&proj)?
+                .arg("-C")
+                .arg(&proj)
+                .args(["add", ".github/workflows/turbo-lean-cache.yml"])
+                .status()?;
+            anyhow::ensure!(add_st.success(), "git add workflow failed");
+            let wf_cm = crate::trusted_tools::git(&proj)?
+                .arg("-C")
+                .arg(&proj)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "workflow_only",
+                ])
+                .status()?;
+            anyhow::ensure!(wf_cm.success(), "git commit workflow failed");
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon_proj = proj.canonicalize()?;
+
+            let check_tags = |base_ref: &str| -> Result<(Option<String>, Option<String>, bool)> {
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let cur_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+                let base_pkg_cfg =
+                    base_revision_package_config(&store, &canon_proj, &canon_proj, base_ref)?;
+                let base_tag = resolve_base_lake_inputs_tag(
+                    &store,
+                    &canon_proj,
+                    &canon_proj,
+                    base_ref,
+                    base_pkg_cfg.as_ref(),
+                    Some(&cur_cfg),
+                    false,
+                )?;
+                let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                    &crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?,
+                );
+                let files_changed = lake_input_files_changed_since_base(
+                    &canon_proj,
+                    "",
+                    &cur_cfg.root_pkg,
+                    &cur_cfg.dep_pkgs,
+                    base_ref,
+                );
+                Ok((base_tag, cur_tag, files_changed))
+            };
+
+            // Verify fold_materialized_recipe_config_digests really mutated sibling dep digests.
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            for name in ["plainlib", "widgetlib"] {
+                let dep = cur_cfg
+                    .dep_pkgs
+                    .iter()
+                    .find(|d| d.name == name)
+                    .with_context(|| format!("missing dep {name}"))?;
+                assert_ne!(
+                    dep.config_digest, dep.pre_recipe_config_digest,
+                    "expected workspace recipe fold to mutate `{name}.config_digest`"
+                );
+            }
+
+            // Positive case: workflow-only PR with dynamic recipe dep + plain & input-bearing siblings.
+            let (base_tag, cur_tag, files_changed) = check_tags(&base_sha)?;
+            assert_eq!(
+                base_tag, cur_tag,
+                "workflow-only PR must produce identical base and current Lake-inputs tags across multi-dep workspace"
+            );
+            assert!(
+                !files_changed,
+                "workflow-only PR must report lake_input_files_changed_since_base == false"
+            );
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let (classified, _, _, _) = load_and_classify_pr_from_git_scoped(
+                &store,
+                &canon_proj,
+                &base_sha,
+                tc.trim(),
+                None,
+                false,
+                None,
+            )?;
+            assert!(
+                classified.modified_files.is_empty()
+                    && classified.altered_interface_files.is_empty()
+                    && !classified.interface_drift,
+                "workflow-only PR must report 0 modified/altered Lean files, got modified={:?} altered={:?}",
+                classified.modified_files,
+                classified.altered_interface_files
+            );
+
+            // Negative control 1: dirty recipe dep A (`evmyul`) checkout must fail closed.
+            let evmyul_src = evmyul_in_pkgs.join("EvmYul.lean");
+            let orig_evmyul_src = fs::read_to_string(&evmyul_src)?;
+            fs::write(&evmyul_src, "def evmConst : Nat := 100\n")?;
+            let (nc1_base, nc1_cur, nc1_changed) = check_tags(&base_sha)?;
+            assert_ne!(
+                nc1_base, nc1_cur,
+                "dirty recipe dep checkout must produce mismatched base/current tags"
+            );
+            assert!(
+                nc1_changed,
+                "dirty recipe dep checkout must report lake_input_files_changed_since_base == true"
+            );
+            fs::write(&evmyul_src, orig_evmyul_src)?;
+
+            // Negative control 2: bumped sibling dep B1 (`plainlib`) rev in `lake-manifest.json` must fail closed.
+            fs::write(plain_in_pkgs.join("PlainLib.lean"), "def plainConst : Nat := 2\n")?;
+            let plain_cm = crate::trusted_tools::git(&plain_in_pkgs)?
+                .arg("-C")
+                .arg(&plain_in_pkgs)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qam",
+                    "plain_v2",
+                ])
+                .status()?;
+            anyhow::ensure!(plain_cm.success(), "plain_v2 commit failed");
+            let plain_rev2 = git_head_sha(&plain_in_pkgs)?;
+            write_manifest(&plain_rev2)?;
+            let (nc2_base, nc2_cur, _) = check_tags(&base_sha)?;
+            assert_ne!(
+                nc2_base, nc2_cur,
+                "bumped sibling dep rev in lake-manifest.json must fail closed"
+            );
+            // Restore plainlib to plain_rev1 + original manifest.
+            let reset_plain = crate::trusted_tools::git(&plain_in_pkgs)?
+                .arg("-C")
+                .arg(&plain_in_pkgs)
+                .args(["reset", "--hard", "-q", &plain_rev1])
+                .status()?;
+            anyhow::ensure!(reset_plain.success(), "plainlib reset failed");
+            write_manifest(&plain_rev1)?;
+
+            // Negative control 3a: modified sibling dep B2 (`widgetlib`) `input_dir` must fail closed.
+            let widget_ts = widget_in_pkgs.join("widget/src/app.ts");
+            let orig_widget_ts = fs::read_to_string(&widget_ts)?;
+            fs::write(&widget_ts, "export const v = 2;\n")?;
+            let (nc3a_base, nc3a_cur, nc3a_changed) = check_tags(&base_sha)?;
+            assert_ne!(
+                nc3a_base, nc3a_cur,
+                "modified sibling dep input_dir must produce mismatched tags"
+            );
+            assert!(
+                nc3a_changed,
+                "modified sibling dep input_dir must report lake_input_files_changed_since_base == true"
+            );
+            fs::write(&widget_ts, orig_widget_ts)?;
+
+            // Negative control 3b: modified root `input_dir` (via symlink target) must fail closed.
+            let root_sol =
+                proj.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/real/src/R.sol");
+            let orig_root_sol = fs::read_to_string(&root_sol)?;
+            fs::write(&root_sol, "contract R { uint256 x; }\n")?;
+            let (nc3b_base, nc3b_cur, nc3b_changed) = check_tags(&base_sha)?;
+            assert_ne!(
+                nc3b_base, nc3b_cur,
+                "modified root symlinked input_dir must produce mismatched tags"
+            );
+            assert!(
+                nc3b_changed,
+                "modified root symlinked input_dir must report lake_input_files_changed_since_base == true"
+            );
+            fs::write(&root_sol, orig_root_sol)?;
+
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }
