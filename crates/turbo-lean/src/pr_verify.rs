@@ -2575,6 +2575,182 @@ fn hash_package_inputs_from_git_tree(
     Some(())
 }
 
+struct BaseNativeDigestSnapshot {
+    root_config_digest: String,
+    dep_summaries: Vec<(String, String, String)>,
+    pre_recipe_canon: String,
+    folded_canon: String,
+}
+
+fn short_hex_prefix(s: &str) -> &str {
+    s.get(..12).unwrap_or(s)
+}
+
+fn describe_native_digest_mismatch(
+    canon_dir: &Path,
+    is_untrusted: bool,
+    base_manifest_hash: Option<&str>,
+    base_manifest_packages: &[crate::module_builder::ManifestPackageEntry],
+    base_native: Option<&BaseNativeDigestSnapshot>,
+    cur_cfg: &crate::module_builder::ProjectConfig,
+) -> String {
+    let Some(base) = base_native else {
+        return "base_native_absent".to_string();
+    };
+    let mut diffs: Vec<String> = Vec::new();
+
+    let cur_root_pre = if cur_cfg.root_pkg.pre_recipe_config_digest.is_empty() {
+        cur_cfg.root_pkg.config_digest.as_str()
+    } else {
+        cur_cfg.root_pkg.pre_recipe_config_digest.as_str()
+    };
+    if base.root_config_digest != cur_root_pre {
+        diffs.push(format!(
+            "root_pkg.config_digest(base={}, cur={})",
+            short_hex_prefix(&base.root_config_digest),
+            short_hex_prefix(cur_root_pre)
+        ));
+    }
+
+    let cur_manifest_hash: Option<String> =
+        crate::module_builder::parse_lake_manifest(canon_dir, is_untrusted)
+            .ok()
+            .and_then(|(_, _, mh)| mh);
+    if base_manifest_hash != cur_manifest_hash.as_deref() {
+        diffs.push(format!(
+            "manifest_hash(base={:?}, cur={:?})",
+            base_manifest_hash.map(short_hex_prefix),
+            cur_manifest_hash.as_deref().map(short_hex_prefix)
+        ));
+    }
+
+    let base_mp_pairs: Vec<(&str, Option<&str>)> = base_manifest_packages
+        .iter()
+        .map(|mp| (mp.name.as_str(), mp.rev.as_deref()))
+        .collect();
+    let cur_mp_pairs: Vec<(&str, Option<&str>)> = cur_cfg
+        .manifest_packages
+        .iter()
+        .map(|mp| (mp.name.as_str(), mp.rev.as_deref()))
+        .collect();
+    if base_mp_pairs != cur_mp_pairs {
+        let mut mp_diffs = Vec::new();
+        if base_mp_pairs.len() != cur_mp_pairs.len() {
+            mp_diffs.push(format!(
+                "len(base={}, cur={})",
+                base_mp_pairs.len(),
+                cur_mp_pairs.len()
+            ));
+        }
+        for (idx, (b, c)) in base_mp_pairs.iter().zip(cur_mp_pairs.iter()).enumerate() {
+            if b != c {
+                mp_diffs.push(format!(
+                    "[{idx}](base=({}, {:?}), cur=({}, {:?}))",
+                    b.0,
+                    b.1.map(short_hex_prefix),
+                    c.0,
+                    c.1.map(short_hex_prefix)
+                ));
+                if mp_diffs.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        diffs.push(format!("manifest_packages({})", mp_diffs.join("; ")));
+    }
+
+    let cur_dep_summaries: Vec<(String, String, String)> = cur_cfg
+        .dep_pkgs
+        .iter()
+        .map(|dp| {
+            let dig = if dp.pre_recipe_config_digest.is_empty() {
+                dp.config_digest.clone()
+            } else {
+                dp.pre_recipe_config_digest.clone()
+            };
+            (dp.name.clone(), dp.base_name.clone(), dig)
+        })
+        .collect();
+    if base.dep_summaries != cur_dep_summaries {
+        let mut dep_diffs = Vec::new();
+        if base.dep_summaries.len() != cur_dep_summaries.len() {
+            dep_diffs.push(format!(
+                "len(base={}, cur={})",
+                base.dep_summaries.len(),
+                cur_dep_summaries.len()
+            ));
+        }
+        for (idx, (b, c)) in base
+            .dep_summaries
+            .iter()
+            .zip(cur_dep_summaries.iter())
+            .enumerate()
+        {
+            if b != c {
+                dep_diffs.push(format!(
+                    "[{idx}](base=({}/{}, {}), cur=({}/{}, {}))",
+                    b.0,
+                    b.1,
+                    short_hex_prefix(&b.2),
+                    c.0,
+                    c.1,
+                    short_hex_prefix(&c.2)
+                ));
+                if dep_diffs.len() >= 4 {
+                    break;
+                }
+            }
+        }
+        diffs.push(format!("dep_pkgs({})", dep_diffs.join("; ")));
+    }
+
+    let mut cur_root_pre_pkg = cur_cfg.root_pkg.clone();
+    cur_root_pre_pkg.config_digest = cur_root_pre.to_string();
+    let cur_deps_pre: Vec<crate::module_builder::PackageConfig> = cur_cfg
+        .dep_pkgs
+        .iter()
+        .map(|dp| {
+            let mut c = dp.clone();
+            if !c.pre_recipe_config_digest.is_empty() {
+                c.config_digest = c.pre_recipe_config_digest.clone();
+            }
+            c
+        })
+        .collect();
+    let cur_pre_recipe_canon = crate::module_builder::compute_canonical_project_config_digest(
+        &cur_cfg.toolchain,
+        &cur_cfg.lean_githash,
+        &cur_root_pre_pkg,
+        cur_manifest_hash.as_deref(),
+        &cur_cfg.manifest_packages,
+        &cur_deps_pre,
+    );
+    if base.pre_recipe_canon != cur_pre_recipe_canon {
+        diffs.push(format!(
+            "pre_recipe_canon(base={}, cur={})",
+            short_hex_prefix(&base.pre_recipe_canon),
+            short_hex_prefix(&cur_pre_recipe_canon)
+        ));
+    } else if base.folded_canon != cur_cfg.canonical_config_digest {
+        diffs.push(format!(
+            "recipe_fold(pre_recipe_canon={}, base_folded={}, cur_folded={})",
+            short_hex_prefix(&base.pre_recipe_canon),
+            short_hex_prefix(&base.folded_canon),
+            short_hex_prefix(&cur_cfg.canonical_config_digest)
+        ));
+    }
+
+    if diffs.is_empty() {
+        format!(
+            "folded_canon(base={}, cur={})",
+            short_hex_prefix(&base.folded_canon),
+            short_hex_prefix(&cur_cfg.canonical_config_digest)
+        )
+    } else {
+        diffs.join(", ")
+    }
+}
+
 /// Resolve the `--base` revision's workspace Lake-inputs tag purely from Git (`base_ref`) for
 /// tracked packages (and materialized `.lake/packages` git dependencies pinned at the exact same
 /// `rev` in both `--base` and current `lake-manifest.json`), never substituting working-tree input
@@ -2590,19 +2766,44 @@ fn resolve_base_lake_inputs_tag(
     cur_project_cfg: Option<&crate::module_builder::ProjectConfig>,
     is_untrusted: bool,
 ) -> Result<Option<String>> {
-    let unresolved = |reason: &str, detail: &str| -> Result<Option<String>> {
-        eprintln!(
+    let (tag, diag) = resolve_base_lake_inputs_tag_with_diag(
+        store,
+        repo_root,
+        canon_dir,
+        base_ref,
+        base_pkg_cfg,
+        cur_project_cfg,
+        is_untrusted,
+    )?;
+    if let Some(msg) = diag {
+        eprintln!("{msg}");
+    }
+    Ok(tag)
+}
+
+fn resolve_base_lake_inputs_tag_with_diag(
+    store: &TurboStore,
+    repo_root: &Path,
+    canon_dir: &Path,
+    base_ref: &str,
+    base_pkg_cfg: Option<&crate::module_builder::PackageConfig>,
+    cur_project_cfg: Option<&crate::module_builder::ProjectConfig>,
+    is_untrusted: bool,
+) -> Result<(Option<String>, Option<String>)> {
+    let unresolved = |reason: &str, detail: &str| -> Result<(Option<String>, Option<String>)> {
+        let diag = format!(
             "[turbo-lean] lake_inputs_changed=true: resolve_base_lake_inputs_tag:{reason} ({detail})"
         );
-        Ok(Some(
-            crate::module_builder::fresh_unresolved_lake_inputs_tag(reason),
+        Ok((
+            Some(crate::module_builder::fresh_unresolved_lake_inputs_tag(reason)),
+            Some(diag),
         ))
     };
     let cur_dep_pkgs: &[crate::module_builder::PackageConfig] = cur_project_cfg
         .map(|cfg| cfg.dep_pkgs.as_slice())
         .unwrap_or(&[]);
     let Some(mut root_pkg) = base_pkg_cfg.cloned() else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let Ok(canon_repo_root) = fs::canonicalize(repo_root) else {
         return unresolved(
@@ -2878,6 +3079,26 @@ fn resolve_base_lake_inputs_tag(
                         &format!("dep={}", mp.name),
                     );
                 }
+            } else if mp.pkg_type != "path" {
+                let cur_rev = cur_manifest_revs
+                    .get(&mp.name)
+                    .and_then(|(_, r)| r.as_deref());
+                if mp.rev.as_deref().is_some_and(is_full_hex_git_oid) {
+                    return unresolved(
+                        "base-git-dep-rev-changed",
+                        &format!(
+                            "dep={}, base_rev={:?}, cur_rev={:?}",
+                            mp.name, mp.rev, cur_rev
+                        ),
+                    );
+                }
+                return unresolved(
+                    "base-external-dep-unpinned",
+                    &format!(
+                        "dep={}, pkg_type={}, base_rev={:?}",
+                        mp.name, mp.pkg_type, mp.rev
+                    ),
+                );
             } else {
                 // Unpinned `type: path` dependency under `.lake/packages/...` or outside the git
                 // repository: if the materialized dependency declares no Lake inputs (and no
@@ -2918,6 +3139,7 @@ fn resolve_base_lake_inputs_tag(
     }
 
     let mut digest = String::new();
+    let mut base_native_snapshot: Option<BaseNativeDigestSnapshot> = None;
     if std::iter::once(&root_pkg)
         .chain(base_dep_pkgs.iter())
         .any(|p| !p.custom_targets.is_empty() || !p.extern_libs.is_empty())
@@ -2949,6 +3171,11 @@ fn resolve_base_lake_inputs_tag(
                 &format!("base={base_toolchain}, cur={}", cur_cfg.toolchain),
             );
         }
+        let base_root_pre_digest = root_pkg.config_digest.clone();
+        let base_dep_pre_summaries: Vec<(String, String, String)> = base_dep_pkgs
+            .iter()
+            .map(|dp| (dp.name.clone(), dp.base_name.clone(), dp.config_digest.clone()))
+            .collect();
         let pre_recipe_canon = crate::module_builder::compute_canonical_project_config_digest(
             &base_toolchain,
             &cur_cfg.lean_githash,
@@ -2963,6 +3190,12 @@ fn resolve_base_lake_inputs_tag(
             std::iter::once(&mut root_pkg).chain(base_dep_pkgs.iter_mut()),
             is_untrusted,
         );
+        base_native_snapshot = Some(BaseNativeDigestSnapshot {
+            root_config_digest: base_root_pre_digest,
+            dep_summaries: base_dep_pre_summaries,
+            pre_recipe_canon,
+            folded_canon: base_canon_cfg_digest.clone(),
+        });
         digest.push_str(&format!("native:{base_canon_cfg_digest}\n"));
     }
     for p in std::iter::once(&root_pkg)
@@ -2982,6 +3215,7 @@ fn resolve_base_lake_inputs_tag(
         }
     }
     let resolved_tag = crate::module_builder::lake_inputs_tag_from_digest(&digest);
+    let mut diag_line: Option<String> = None;
     if let Some(cur_cfg) = cur_project_cfg {
         if let Ok(cur_digest) = crate::module_builder::workspace_lake_inputs_digest(cur_cfg) {
             let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
@@ -2990,13 +3224,31 @@ fn resolve_base_lake_inputs_tag(
                 let cur_lines: std::collections::BTreeSet<&str> = cur_digest.lines().collect();
                 let only_base: Vec<&str> = base_lines.difference(&cur_lines).copied().collect();
                 let only_cur: Vec<&str> = cur_lines.difference(&base_lines).copied().collect();
-                eprintln!(
-                    "[turbo-lean] lake_inputs_changed=true: resolve_base_lake_inputs_tag:digest_mismatch (only_in_base={only_base:?}, only_in_cur={only_cur:?})"
-                );
+                let has_native_diff = only_base
+                    .iter()
+                    .chain(only_cur.iter())
+                    .any(|line| line.starts_with("native:"));
+                diag_line = Some(if has_native_diff {
+                    let breakdown = describe_native_digest_mismatch(
+                        canon_dir,
+                        is_untrusted,
+                        base_manifest_hash.as_deref(),
+                        &base_manifest_packages,
+                        base_native_snapshot.as_ref(),
+                        cur_cfg,
+                    );
+                    format!(
+                        "[turbo-lean] lake_inputs_changed=true: resolve_base_lake_inputs_tag:digest_mismatch (only_in_base={only_base:?}, only_in_cur={only_cur:?}; native_diff=[{breakdown}])"
+                    )
+                } else {
+                    format!(
+                        "[turbo-lean] lake_inputs_changed=true: resolve_base_lake_inputs_tag:digest_mismatch (only_in_base={only_base:?}, only_in_cur={only_cur:?})"
+                    )
+                });
             }
         }
     }
-    Ok(resolved_tag)
+    Ok((resolved_tag, diag_line))
 }
 
 /// Parse the base revision's config without executing Lake or using worktree options/inputs.
@@ -24686,6 +24938,321 @@ end ParityNs
             assert_ne!(
                 digest1, digest2,
                 "untrusted prebuilt dynamic extern_lib archive edit must rotate workspace_lake_inputs_digest"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_pr_verify_git_dep_rev_drift_emits_explicit_base_git_dep_rev_changed() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_pr_verify_git_rev_drift_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            let evmyul_origin = dir.join("evmyul_origin");
+            let plain_origin = dir.join("plainlib_origin");
+            let proj = dir.join("proj");
+            let pkgs_dir = proj.join(".lake/packages");
+            let evmyul_in_pkgs = pkgs_dir.join("evmyul");
+            let plain_in_pkgs = pkgs_dir.join("plainlib");
+            let tc = include_str!("../../../lean/lean-toolchain");
+
+            fs::create_dir_all(&evmyul_origin)?;
+            fs::write(evmyul_origin.join("lean-toolchain"), tc)?;
+            fs::write(evmyul_origin.join(".gitignore"), "/.lake/\n/sha2/\n")?;
+            fs::write(
+                evmyul_origin.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL System\n\npackage «evmyul» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\ntarget cloneSha2 pkg : FilePath := do\n  inputTextFile (pkg.dir / \"lakefile.lean\")\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «EvmYul»\n",
+            )?;
+            fs::write(evmyul_origin.join("EvmYul.lean"), "def evmConst : Nat := 1\n")?;
+            git_init_and_commit(&evmyul_origin, "evmyul_base")?;
+            let evmyul_rev = git_head_sha_for_test(&evmyul_origin)?;
+
+            fs::create_dir_all(&plain_origin)?;
+            fs::write(plain_origin.join("lean-toolchain"), tc)?;
+            fs::write(
+                plain_origin.join("lakefile.toml"),
+                "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
+            )?;
+            fs::write(plain_origin.join("PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+            git_init_and_commit(&plain_origin, "plain_base")?;
+            let plain_rev1 = git_head_sha_for_test(&plain_origin)?;
+
+            fs::create_dir_all(&pkgs_dir)?;
+            for (origin, dst) in [(&evmyul_origin, &evmyul_in_pkgs), (&plain_origin, &plain_in_pkgs)] {
+                let st = crate::trusted_tools::git(&proj)?
+                    .env("GIT_ALLOW_PROTOCOL", "file")
+                    .args(["clone", "--quiet", "--"])
+                    .arg(origin)
+                    .arg(dst)
+                    .status()?;
+                anyhow::ensure!(st.success(), "git clone failed");
+            }
+            fs::create_dir_all(evmyul_in_pkgs.join("sha2"))?;
+            fs::write(evmyul_in_pkgs.join("sha2/libpre.a"), b"!<arch>\n")?;
+
+            fs::create_dir_all(&proj)?;
+            fs::write(proj.join(".gitignore"), "/.lake/\n")?;
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                format!(
+                    "import Lake\nopen Lake DSL\npackage demo where\nrequire evmyul from git {:?}@{:?}\nrequire plainlib from git {:?}@{:?}\n@[default_target]\nlean_lib Demo\n",
+                    evmyul_origin.to_string_lossy(),
+                    evmyul_rev,
+                    plain_origin.to_string_lossy(),
+                    plain_rev1,
+                ),
+            )?;
+            let write_manifest = |p_rev: &str, pretty: bool| -> Result<()> {
+                let val = serde_json::json!({
+                    "version": "1.2.0",
+                    "packagesDir": ".lake/packages",
+                    "packages": [
+                        {
+                            "type": "git",
+                            "scope": "",
+                            "name": "evmyul",
+                            "manifestFile": "lake-manifest.json",
+                            "rev": evmyul_rev,
+                            "inherited": false,
+                            "configFile": "lakefile.lean",
+                            "inputRev": evmyul_rev,
+                            "url": evmyul_origin.to_string_lossy()
+                        },
+                        {
+                            "type": "git",
+                            "scope": "",
+                            "name": "plainlib",
+                            "manifestFile": "lake-manifest.json",
+                            "rev": p_rev,
+                            "inherited": true,
+                            "configFile": "lakefile.toml",
+                            "inputRev": "main",
+                            "url": plain_origin.to_string_lossy()
+                        }
+                    ]
+                });
+                let text = if pretty {
+                    serde_json::to_string_pretty(&val)?
+                } else {
+                    val.to_string()
+                };
+                fs::write(proj.join("lake-manifest.json"), format!("{text}\n"))?;
+                Ok(())
+            };
+            write_manifest(&plain_rev1, false)?;
+            fs::write(proj.join("Demo.lean"), "theorem ok : True := trivial\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_head_sha_for_test(&proj)?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon_proj = proj.canonicalize()?;
+
+            // Baseline: identical manifest matches cleanly with no diagnostic.
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                &crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?,
+            );
+            let base_pkg = base_revision_package_config(&store, &canon_proj, &canon_proj, &base_sha)?;
+            let (base_tag, diag_ok) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon_proj,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&cur_cfg),
+                false,
+            )?;
+            assert_eq!(base_tag, cur_tag);
+            assert!(diag_ok.is_none(), "expected no diagnostic on match, got {diag_ok:?}");
+
+            // Simulate `lake update` drifting plainlib's rev in the worktree `lake-manifest.json`.
+            fs::write(plain_in_pkgs.join("PlainLib.lean"), "def plainConst : Nat := 2\n")?;
+            let cm = crate::trusted_tools::git(&plain_in_pkgs)?
+                .arg("-C")
+                .arg(&plain_in_pkgs)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qam",
+                    "plain_v2",
+                ])
+                .status()?;
+            anyhow::ensure!(cm.success(), "plain_v2 commit failed");
+            let plain_rev2 = git_head_sha_for_test(&plain_in_pkgs)?;
+            write_manifest(&plain_rev2, false)?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let drifted_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            let drifted_cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                &crate::module_builder::workspace_lake_inputs_digest(&drifted_cfg)?,
+            );
+            let (drifted_base_tag, drifted_diag) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon_proj,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&drifted_cfg),
+                false,
+            )?;
+            assert_ne!(drifted_base_tag, drifted_cur_tag);
+            assert!(
+                drifted_base_tag
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("\u{0}lake-inputs-uncacheable:")),
+                "rev drift must return an uncacheable sentinel tag, got {drifted_base_tag:?}"
+            );
+            let diag_msg = drifted_diag.expect("expected diagnostic on git dep rev drift");
+            assert!(
+                diag_msg.contains("resolve_base_lake_inputs_tag:base-git-dep-rev-changed")
+                    && diag_msg.contains("dep=plainlib"),
+                "expected explicit base-git-dep-rev-changed diagnostic for plainlib, got: {diag_msg}"
+            );
+            assert!(
+                !diag_msg.contains("digest_mismatch"),
+                "git dep rev drift must not silently fall through to opaque digest_mismatch: {diag_msg}"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_pr_verify_manifest_format_drift_emits_native_diff_breakdown() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_pr_verify_manifest_fmt_diag_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            let evmyul_origin = dir.join("evmyul_origin");
+            let proj = dir.join("proj");
+            let pkgs_dir = proj.join(".lake/packages");
+            let evmyul_in_pkgs = pkgs_dir.join("evmyul");
+            let tc = include_str!("../../../lean/lean-toolchain");
+
+            fs::create_dir_all(&evmyul_origin)?;
+            fs::write(evmyul_origin.join("lean-toolchain"), tc)?;
+            fs::write(evmyul_origin.join(".gitignore"), "/.lake/\n/sha2/\n")?;
+            fs::write(
+                evmyul_origin.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL System\n\npackage «evmyul» {\n  moreLeanArgs := #[\"-DautoImplicit=false\"]\n}\n\nextern_lib libleanffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"leanffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"sha2\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib «EvmYul»\n",
+            )?;
+            fs::write(evmyul_origin.join("EvmYul.lean"), "def evmConst : Nat := 1\n")?;
+            git_init_and_commit(&evmyul_origin, "evmyul_base")?;
+            let evmyul_rev = git_head_sha_for_test(&evmyul_origin)?;
+
+            fs::create_dir_all(&pkgs_dir)?;
+            let st = crate::trusted_tools::git(&proj)?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--quiet", "--"])
+                .arg(&evmyul_origin)
+                .arg(&evmyul_in_pkgs)
+                .status()?;
+            anyhow::ensure!(st.success(), "git clone evmyul failed");
+            fs::create_dir_all(evmyul_in_pkgs.join("sha2"))?;
+            fs::write(evmyul_in_pkgs.join("sha2/libpre.a"), b"!<arch>\n")?;
+
+            fs::write(proj.join(".gitignore"), "/.lake/\n")?;
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            let base_lakefile = format!(
+                "import Lake\nopen Lake DSL\npackage demo where\nrequire evmyul from git {:?}@{:?}\n@[default_target]\nlean_lib Demo\n",
+                evmyul_origin.to_string_lossy(),
+                evmyul_rev,
+            );
+            fs::write(proj.join("lakefile.lean"), &base_lakefile)?;
+            let manifest_json = serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "scope": "",
+                        "name": "evmyul",
+                        "manifestFile": "lake-manifest.json",
+                        "rev": evmyul_rev,
+                        "inherited": false,
+                        "configFile": "lakefile.lean",
+                        "inputRev": evmyul_rev,
+                        "url": evmyul_origin.to_string_lossy()
+                    }
+                ]
+            });
+            let compact_manifest = format!("{}\n", manifest_json);
+            fs::write(proj.join("lake-manifest.json"), &compact_manifest)?;
+            fs::write(proj.join("Demo.lean"), "theorem ok : True := trivial\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_head_sha_for_test(&proj)?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon_proj = proj.canonicalize()?;
+            let base_pkg = base_revision_package_config(&store, &canon_proj, &canon_proj, &base_sha)?;
+
+            // Case 1: Formatting-only reserialization of `lake-manifest.json` (identical revs,
+            // different bytes -> manifest_hash differs while all package inputs match).
+            let pretty_manifest = format!("{}\n", serde_json::to_string_pretty(&manifest_json)?);
+            assert_ne!(compact_manifest, pretty_manifest);
+            fs::write(proj.join("lake-manifest.json"), &pretty_manifest)?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                &crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?,
+            );
+            let (base_tag, diag_manifest) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon_proj,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&cur_cfg),
+                false,
+            )?;
+            assert_ne!(base_tag, cur_tag);
+            let diag_msg = diag_manifest.expect("expected digest_mismatch diagnostic");
+            assert!(
+                diag_msg.contains("resolve_base_lake_inputs_tag:digest_mismatch")
+                    && diag_msg.contains("native_diff=[")
+                    && diag_msg.contains("manifest_hash(")
+                    && diag_msg.contains("pre_recipe_canon("),
+                "expected manifest_hash + pre_recipe_canon in native_diff breakdown, got: {diag_msg}"
+            );
+
+            // Case 2: Restore `lake-manifest.json`, add a comment in `lakefile.lean` -> must report
+            // `root_pkg.config_digest(` (and NOT `manifest_hash(`) in native_diff breakdown.
+            fs::write(proj.join("lake-manifest.json"), &compact_manifest)?;
+            fs::write(proj.join("lakefile.lean"), format!("{base_lakefile}-- comment edit\n"))?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cur_cfg2 = crate::module_builder::resolve_project_config(&canon_proj)?;
+            let (_, diag_lf) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon_proj,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&cur_cfg2),
+                false,
+            )?;
+            let diag_lf_msg = diag_lf.expect("expected digest_mismatch diagnostic for lakefile edit");
+            assert!(
+                diag_lf_msg.contains("root_pkg.config_digest(")
+                    && diag_lf_msg.contains("pre_recipe_canon(")
+                    && !diag_lf_msg.contains("manifest_hash("),
+                "expected root_pkg.config_digest (without manifest_hash) in native_diff breakdown, got: {diag_lf_msg}"
             );
             Ok(())
         };
