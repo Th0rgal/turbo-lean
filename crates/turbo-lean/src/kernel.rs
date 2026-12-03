@@ -1440,6 +1440,12 @@ fn classify_con_leche_status(
     stdout: String,
     stderr: String,
 ) -> Result<ConLecheRunReport> {
+    // Every non-success exit reaches the shared child-exit ledger BEFORE the signal
+    // bail, so the invocation receipt reports an OOM-killed con-leche as SIGKILL/137
+    // rather than a generic failure (`finish_invocation_receipt` reads it back).
+    if !status.success() {
+        crate::shm_cache::record_child_exit_status(status);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -3384,6 +3390,43 @@ mod tests {
             Some(PathBuf::from("/tmp/turbo-con-leche-env"))
         );
     }
+    /// A non-success `con-leche` exit reaches the shared child-exit ledger BEFORE the signal
+    /// classification bails, so the invocation receipt reports an OOM SIGKILL as 137 instead
+    /// of a generic exit 1 (the base behavior; the S7 port had dropped the call, and
+    /// everything that retries on 137 stopped working).
+    #[cfg(unix)]
+    #[test]
+    fn test_classify_con_leche_status_records_failed_child_exits() {
+        use std::os::unix::process::ExitStatusExt;
+        let classify = |raw: i32| {
+            classify_con_leche_status(
+                std::process::ExitStatus::from_raw(raw),
+                PathBuf::from("/nonexistent/con-leche"),
+                ConLecheBinaryProvenance::ProvisionedPinnedRev,
+                1,
+                String::new(),
+                String::new(),
+            )
+        };
+        // A SIGKILL death is recorded before the fail-closed signal bail.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let err = classify(libc::SIGKILL).unwrap_err();
+        assert!(
+            err.to_string().contains("terminated by signal"),
+            "a signal death still fails closed: {err}"
+        );
+        assert_eq!(
+            crate::shm_cache::take_recorded_child_exit_status(),
+            Some(std::process::ExitStatus::from_raw(libc::SIGKILL)),
+            "the SIGKILL must reach the child-exit ledger before the signal bail"
+        );
+        // A success exit records nothing.
+        crate::shm_cache::reset_recorded_child_exit_status();
+        let rep = classify(0).unwrap();
+        assert_eq!(rep.verdict, ConLecheVerdict::Accepted);
+        assert_eq!(crate::shm_cache::take_recorded_child_exit_status(), None);
+    }
+
     fn module_obs(
         imports: &[&str],
         entries: &[(&str, &str, &str, Option<&str>)],

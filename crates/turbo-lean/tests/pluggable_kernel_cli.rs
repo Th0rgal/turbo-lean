@@ -51,7 +51,26 @@ mod trusted_tools {
 }
 
 mod shm_cache {
-    pub(crate) fn record_child_exit_status(_: std::process::ExitStatus) {}
+    // Functional stand-in for `crate::shm_cache`'s child-exit ledger, so the
+    // #[path]-included `kernel.rs` and its tests compile and behave in this integration
+    // crate. Thread-local where the real ledger is process-global: each included test sees
+    // only its own records.
+    use std::cell::RefCell;
+    thread_local! {
+        static FAILED_CHILD_STATUSES: RefCell<Vec<std::process::ExitStatus>> =
+            RefCell::new(Vec::new());
+    }
+    pub(crate) fn record_child_exit_status(status: std::process::ExitStatus) {
+        if !status.success() {
+            FAILED_CHILD_STATUSES.with(|f| f.borrow_mut().push(status));
+        }
+    }
+    pub(crate) fn take_recorded_child_exit_status() -> Option<std::process::ExitStatus> {
+        FAILED_CHILD_STATUSES.with(|f| f.borrow_mut().drain(..).last())
+    }
+    pub(crate) fn reset_recorded_child_exit_status() {
+        FAILED_CHILD_STATUSES.with(|f| f.borrow_mut().clear());
+    }
 }
 
 mod splitter {
