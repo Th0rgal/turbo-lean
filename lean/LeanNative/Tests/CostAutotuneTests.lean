@@ -303,4 +303,10 @@ def twoDeclMod : LNIRModule := { moduleName := "LeanNative.Tests.TwoSiteAblation
         files.all (fun (_, ir) => (ir.splitOn "x86_64-unknown-linux-gnu").length > 1) &&
         files.all (fun (_, ir) => (ir.splitOn "aarch64-unknown-linux-gnu").length == 1))
 
+-- Worker RPC default: requests that omit arch/target get the build host's spelling,
+-- and that spelling parses in both request domains and maps to the host arch.
+#guard LeanNative.Driver.CoreCLI.defaultRequestTarget == TargetArch.hostName
+#guard LeanNative.Driver.CoreCLI.parseTargetArch? LeanNative.Driver.CoreCLI.defaultRequestTarget == some TargetArch.host
+#guard (LeanNative.Driver.CoreCLI.parseSuperoptTarget? LeanNative.Driver.CoreCLI.defaultRequestTarget).isSome
+
 end LeanNative.Tests.CostAutotuneTests

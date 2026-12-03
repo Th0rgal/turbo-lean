@@ -85,6 +85,13 @@ def parseSuperoptTargetIO (raw : String) : IO SuperoptTarget := do
 def parseSuperoptTarget (raw : String) : SuperoptTarget :=
   (parseSuperoptTarget? raw).getD .x86_64
 
+/-- Default `arch`/`target` spelling for RPC requests that omit the field: the build host's
+own architecture (`TargetArch.hostName`, so `"arm64"` on aarch64 hosts) instead of a
+hardcoded `"x86_64"`, so arm64 workers stop silently emitting x86_64 output. The spelling
+parses in both request domains (`parseTargetArch?` and `parseSuperoptTarget?`); self-test
+rows and `Tests/CostAutotuneTests.lean` #guards pin that closure. -/
+def defaultRequestTarget : String := TargetArch.hostName
+
 private abbrev escapeJsonWorker := LeanNative.IR.jsonEscape
 
 private def parseRpcTapes (line : String) : JsonTape × Option JsonTape :=
@@ -383,7 +390,7 @@ def handleWorkerRequest (engineName : String) (cache : WorkerCache) (line : Stri
       | none => cache.optMod.decls.length
     match method with
     | "compile-llvm" =>
-      let archStr := (extractRpcStringField line "arch").getD "x86_64"
+      let archStr := (extractRpcStringField line "arch").getD defaultRequestTarget
       match parseTargetArch? archStr with
       | none =>
         s!"\{\"id\":{reqId},\"ok\":false,\"error\":\"unsupported_target_arch:{escapeJsonWorker archStr}\"}"
@@ -457,7 +464,7 @@ def handleWorkerRequest (engineName : String) (cache : WorkerCache) (line : Stri
           else if noProp then cache.fcReportVacJson else cache.fcReportPropJson
       s!"\{\"id\":{reqId},\"ok\":true,\"result\":{repJson}}"
     | "superopt" =>
-      let tgtStr := (extractRpcStringField line "target").getD "x86_64"
+      let tgtStr := (extractRpcStringField line "target").getD defaultRequestTarget
       match parseSuperoptTarget? tgtStr with
       | none =>
         s!"\{\"id\":{reqId},\"ok\":false,\"error\":\"unsupported_superopt_target:{escapeJsonWorker tgtStr}\"}"
@@ -467,7 +474,7 @@ def handleWorkerRequest (engineName : String) (cache : WorkerCache) (line : Stri
           | none => if tgt == SuperoptTarget.x86_64 then cache.superoptX86Json else (superoptModule tgt cache.baseMod).2.toJson
         s!"\{\"id\":{reqId},\"ok\":true,\"result\":{soJson}}"
     | "plugins" =>
-      let tgtStr := (extractRpcStringField line "target").getD "x86_64"
+      let tgtStr := (extractRpcStringField line "target").getD defaultRequestTarget
       match parseSuperoptTarget? tgtStr with
       | none =>
         s!"\{\"id\":{reqId},\"ok\":false,\"error\":\"unsupported_plugin_target:{escapeJsonWorker tgtStr}\"}"
