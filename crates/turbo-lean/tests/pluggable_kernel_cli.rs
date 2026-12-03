@@ -43,10 +43,12 @@ mod pack {
 
 mod trusted_tools {
     // Stub matching `crate::trusted_tools::git(...)` so the #[path]-included `kernel.rs`
-    // compiles in this integration crate; the fixtures here are repo-local temp checkouts,
-    // so the PATH `git` is the right tool for them.
+    // compiles in this integration crate; the fixtures here are repo-local temp checkouts.
+    // Honors `TURBO_LEAN_GIT` like the real resolver and `git_bin()` below, so a host whose
+    // PATH git is older than the trusted floor drives these tests with the same override.
     pub fn git(_project: &std::path::Path) -> anyhow::Result<std::process::Command> {
-        Ok(std::process::Command::new("git"))
+        let git_bin = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".to_string());
+        Ok(std::process::Command::new(git_bin))
     }
 }
 
@@ -633,6 +635,12 @@ fn write_executable_script(path: &Path, body: &str) {
 #[cfg(unix)]
 #[test]
 fn con_leche_exit_code_protocol_and_verified_cli_flags() {
+    // This test mutates process env (`MOCK_CODE`): serialize against the included kernel.rs
+    // tests and every other env-mutating test in this binary through the shared env lock, as
+    // the stub's contract above says.
+    let _env = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let f = KernelTestFixture::new("con_leche_runner");
     let mock_bin = f.root.join("mock-con-leche.sh");
     let args_log = f.root.join("args.log");

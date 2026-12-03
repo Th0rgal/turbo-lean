@@ -109,7 +109,7 @@ const U_CONSTRUCTIVE: &str = "\
 theorem accProof : Acc (fun _ _ : Unit => False) () :=
   Acc.intro () (fun _ h => False.elim h)
 
-def g : Nat :=
+noncomputable def g : Nat :=
   Acc.rec (motive := fun _ _ => Nat) (fun _ _ _ => 5) accProof
 ";
 
@@ -118,7 +118,7 @@ const U_NONCONSTRUCTIVE: &str = "\
 theorem accProof : Acc (fun _ _ : Unit => False) () :=
   Classical.choice ⟨Acc.intro () (fun _ h => False.elim h)⟩
 
-def g : Nat :=
+noncomputable def g : Nat :=
   Acc.rec (motive := fun _ _ => Nat) (fun _ _ _ => 5) accProof
 ";
 
@@ -218,7 +218,10 @@ fn cli_acc_rec_subsingleton_proof_change_invalidates_downstream_shard_cache_and_
 }
 
 fn git_in(dir: &Path, args: &[&str]) -> Output {
-    Command::new("git")
+    // Honor `TURBO_LEAN_GIT` like the sibling suites (`check_decl_sorry_cli.rs`), so a host
+    // whose PATH git is older than the trusted floor drives these fixtures the same way.
+    let git_bin = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".to_string());
+    Command::new(git_bin)
         .arg("-C")
         .arg(dir)
         .args([
@@ -327,7 +330,7 @@ module
 theorem accProof : Acc (fun _ _ : Unit => False) () :=
   Acc.intro () (fun _ h => False.elim h)
 
-def g : Nat :=
+noncomputable def g : Nat :=
   Acc.rec (motive := fun _ _ => Nat) (fun _ _ _ => 5) accProof
 ";
 
@@ -339,7 +342,7 @@ module
 theorem accProof : Acc (fun _ _ : Unit => False) () :=
   Classical.choice ⟨Acc.intro () (fun _ h => False.elim h)⟩
 
-def g : Nat :=
+noncomputable def g : Nat :=
   Acc.rec (motive := fun _ _ => Nat) (fun _ _ _ => 5) accProof
 ";
 
@@ -364,6 +367,7 @@ fn pr_verify_rechecks_classic_importer_of_a_module_file_after_proof_edit() {
 /// somewhere in the project: that file cannot hold an importer, and proof-only PRs never read the graph
 /// before the importer probe.
 #[test]
+#[ignore = "needs pr-verify's importer probe, which lands with the pr_verify port; nothing in this tree prints `import graph cannot be resolved`, so the only assertion cannot fail"]
 fn pr_verify_proof_edit_ignores_unedited_malformed_standalone_file() {
     if !lean_available() {
         return;
@@ -551,17 +555,35 @@ fn assert_allow_sorry_rejected(out: &Output, what: &str) {
         !out.status.success(),
         "{what} must be rejected; stdout={stdout} stderr={stderr}"
     );
-    for forbidden in [
+    const FORBIDDEN: [&str; 5] = [
         "verified_modulo_sorry",
         "file_verified",
         "theorem_verified",
         "theorem_cache_hit",
         "decl_sorry",
-    ] {
-        assert!(
-            !stdout.contains(forbidden),
-            "{what} was rejected but its report claims `{forbidden}`: {stdout}"
-        );
+    ];
+    // Judge a JSON report by its `status` field, the sibling suites' convention
+    // (`check_decl_sorry_cli.rs`): a substring scan over the whole stdout would trip on a
+    // nested per-shard status or a key that merely contains a forbidden word. Output that is
+    // not a JSON report keeps the substring scan.
+    match serde_json::from_slice::<Value>(&out.stdout) {
+        Ok(j) => {
+            let st = j["status"].as_str().unwrap_or_default();
+            for forbidden in FORBIDDEN {
+                assert!(
+                    st != forbidden,
+                    "{what} was rejected but its report claims `{forbidden}`: {stdout}"
+                );
+            }
+        }
+        Err(_) => {
+            for forbidden in FORBIDDEN {
+                assert!(
+                    !stdout.contains(forbidden),
+                    "{what} was rejected but its output claims `{forbidden}`: {stdout}"
+                );
+            }
+        }
     }
 }
 
@@ -570,8 +592,8 @@ fn assert_allow_sorry_rejected(out: &Output, what: &str) {
 ///
 /// Ported from #342 (its P0-2 case). Was red: `--allow-sorry` elaborated only the theorem shards
 /// (`mode: modulo_sorry_shards`), which stop at their own theorem, and reported `file_verified` for
-/// `def brokenTrailing : Nat := "not_a_nat"`. A file with source after its last shard now takes the
-/// whole-file path.
+/// `def brokenTrailing : Nat := "not_a_nat"`. The fix — a file with source after its last shard
+/// takes the whole-file path — lands with the check-pipeline port, per the ignore reason below.
 #[test]
 #[ignore = "needs single_file's zero-sorry trailing-def rejection, which lands with the check-pipeline port"]
 fn cli_allow_sorry_rejects_zero_sorry_file_with_broken_trailing_def() {
@@ -658,8 +680,8 @@ fn cli_allow_sorry_decl_rejects_def_sorry_outside_theorem_shards() {
 /// entry for `sorry` inside a theorem statement.
 ///
 /// Ported from the owner's closed draft PR #342, with the assertions rewritten against this tree's
-/// `check --allow-sorry --json` report (`status`, `allow_sorry`, `used_sorry`). The two #342 cases this
-/// tree does not satisfy are the ignored tests above.
+/// `check --allow-sorry --json` report (`status`, `allow_sorry`, `used_sorry`). The #342 cases this
+/// tree does not satisfy, or deliberately rejects, are the three ignored tests above.
 #[test]
 fn cli_allow_sorry_rejects_broken_def_after_sorry_and_never_caches_statement_sorry() {
     if !lean_available() {
@@ -683,7 +705,7 @@ fn cli_allow_sorry_rejects_broken_def_after_sorry_and_never_caches_statement_sor
         assert_allow_sorry_rejected(&out, &format!("sorry file with broken trailing def (run {run})"));
     }
 
-    // (A zero-sorry file with a broken trailing `def` is pinned separately, below.)
+    // 2) (A zero-sorry file with a broken trailing `def` is pinned separately, above.)
 
     // 3) (`def ... := sorry` outside theorem shards is pinned separately, above.)
     //
@@ -718,8 +740,9 @@ fn cli_allow_sorry_rejects_broken_def_after_sorry_and_never_caches_statement_sor
 
     // 4) (A broken trailing `def` next to `--decl` is pinned separately, above.)
     //
-    // 5) `sorry` inside theorem signatures or statements, and a same-line `def bad := sorry; theorem ...`,
-    //    are rejected for the whole file and for each declaration, and never reported as verified.
+    // 5) `sorry` inside theorem signatures or statements, and a same-line `def bad := sorry theorem ...`
+    //    (two commands on one line; Lean 4 has no `;` command separator), are rejected for the whole
+    //    file and for each declaration, and never reported as verified.
     for (file_name, bad_src, decls) in [
         (
             "W8/StmtParamSorry.lean",
@@ -728,18 +751,27 @@ fn cli_allow_sorry_rejects_broken_def_after_sorry_and_never_caches_statement_sor
         ),
         (
             "W8/StmtTypeSorry.lean",
-            "theorem t1 : sorry := trivial\n",
+            "theorem t1 : (sorry : Prop) -> True := fun _ => trivial\n",
             &["t1"][..],
         ),
         (
+            // The sorry def itself is the checked decl: the clean `ok` beside it is
+            // cone-isolated under `--decl` by design, so only `bad` makes the strict
+            // follow-up meaningful.
             "W8/SameLineDefSorry.lean",
-            "def bad : Nat := sorry; theorem ok : True := trivial\n",
-            &["ok"][..],
+            "def bad : Nat := sorry theorem ok : True := trivial\n",
+            &["bad"][..],
         ),
     ] {
         fs::write(proj.join(file_name), bad_src).unwrap();
         let whole = ws.run(&["--json", "check", file_name, "--allow-sorry"]);
         assert_rejected_or_modulo_sorry(&whole, &format!("check {file_name} --allow-sorry"));
+        // Every fixture is WELL-FORMED Lean whose only defect is its `sorry`: the whole-file
+        // run must get far enough to see it. (The pre-fix fixtures here never elaborated —
+        // `trivial : True` does not match the expected type `sorry`, and `;` between commands
+        // is a parse error — so any unrelated rejection passed while proving nothing about
+        // the sorry policy or the strict cache.)
+        assert_whole_file_saw_sorry(&whole, &format!("check {file_name} --allow-sorry"));
         for d in decls {
             let decl_out = ws.run(&["--json", "check", file_name, "--decl", d, "--allow-sorry"]);
             assert_rejected_or_modulo_sorry(
@@ -755,6 +787,28 @@ fn cli_allow_sorry_rejects_broken_def_after_sorry_and_never_caches_statement_sor
             );
         }
     }
+}
+
+/// The run's report must show the file actually elaborated to the sorry-detection point, in one
+/// of the shapes this tree produces for a file whose only defect is its `sorry`:
+/// a success saying `used_sorry: true`; a rejection that names `sorry`; or the kernel
+/// attestation gate's "kernel statement type mismatch" refusal, which carries the ELABORATED
+/// statement hash and is therefore unreachable from a parse or unrelated elaboration error
+/// (those say "unexpected token" or "Type mismatch" and never reach attestation).
+fn assert_whole_file_saw_sorry(out: &Output, what: &str) {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Ok(j) = serde_json::from_slice::<Value>(&out.stdout) {
+        if j["used_sorry"] == true {
+            return;
+        }
+    }
+    assert!(
+        stdout.contains("sorry")
+            || stderr.contains("sorry")
+            || stderr.contains("kernel statement type mismatch for"),
+        "{what}: the run must reach the sorry policy, not fail for an unrelated reason; stdout={stdout} stderr={stderr}"
+    );
 }
 
 /// This tree reports `sorry` inside a theorem statement honestly as `verified_modulo_sorry` with
