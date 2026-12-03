@@ -45,14 +45,12 @@ DECL_BODY = (
 )
 DECL = re.compile(r"\s*" + DECL_BODY)
 ATTR_CMD = re.compile(r"\battribute\s*\[")
-# Scope commands anywhere a command may start (`namespace A namespace B` is two of them).
-# `namespace` always takes a name and may be separated from it by newlines/comments.
-SCOPE = re.compile(
-    r"(?<![\w.'«])(?:"
-    r"(namespace)(?![\w.'!?»])\s+((?:«[^»\n]*»|[^\s«])+)"
-    r"|(namespace|section|end|mutual)(?![\w.'!?»])[ \t]*((?:«[^»\n]*»|[^\s«])*)"
-    r")"
-)
+# Scope commands anywhere a command may start (`namespace A namespace B`, `section namespace B`).
+SCOPE_KW = re.compile(r"(?<![\w.'«])(namespace|section|end|mutual)(?![\w.'!?»])")
+SCOPE_ARG_NL = re.compile(r"\s+((?:«[^»\n]*»|[^\s«])+)")
+SCOPE_ARG_LINE = re.compile(r"[ \t]+((?:«[^»\n]*»|[^\s«])+)")
+RAW_STR = re.compile(r'r(#*)"')
+CHAR_LIT = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'\n])'")
 # Words that start a command: an `attribute [extern ...]` target list stops at them.
 COMMANDS = set(
     "def theorem lemma opaque abbrev instance structure inductive class namespace section end open "
@@ -82,24 +80,60 @@ def mask(src: str, toml: bool = False) -> str:
     def ident_before(k: int) -> bool:
         return k > 0 and (src[k - 1].isalnum() or src[k - 1] in "_'.!?")
 
+    def skip_block_comment(k: int) -> int:
+        cdepth = 1
+        k += 2
+        while k < n and cdepth:
+            if src.startswith("/-", k):
+                cdepth += 1
+                k += 2
+            elif src.startswith("-/", k):
+                cdepth -= 1
+                k += 2
+            else:
+                k += 1
+        if cdepth:
+            raise ScanError("unterminated block comment")
+        return k
+
     def string_end(k: int, interp: bool) -> int:
         """Index of the quote closing a string whose contents start at `k`. In an interpolated
-        string (`s!"..{e}.."`), `{...}` is code and may hold strings of its own."""
+        string (`s!"..{e}.."`), `{...}` is code and may hold strings, chars, raw strings, or comments."""
         braces = 0
         while k < n:
             c = src[k]
-            if c == "\\":
-                k += 2
-                continue
-            if c == '"':
-                if braces == 0:
+            if braces == 0:
+                if c == "\\":
+                    k += 2
+                    continue
+                if c == '"':
                     return k
-                k = string_end(k + 1, src[k - 1] == "!")
-            elif interp and c == "{":
-                braces += 1
-            elif interp and c == "}" and braces:  # a `}` in the text itself is just a character
-                braces -= 1
-            k += 1
+                if interp and c == "{":
+                    braces += 1
+                k += 1
+            else:
+                if src.startswith("/-", k):
+                    k = skip_block_comment(k)
+                elif src.startswith("--", k):
+                    j = src.find("\n", k)
+                    k = n if j < 0 else j + 1
+                elif c == '"':
+                    k = string_end(k + 1, k > 0 and src[k - 1] == "!") + 1
+                elif (m := RAW_STR.match(src, k)) and not ident_before(k):
+                    close = src.find('"' + m.group(1), m.end())
+                    if close < 0:
+                        raise ScanError("unterminated raw string literal")
+                    k = close + 1 + len(m.group(1))
+                elif c == "'" and not ident_before(k) and (m := CHAR_LIT.match(src, k)):
+                    k = m.end()
+                elif c == "{":
+                    braces += 1
+                    k += 1
+                elif c == "}":
+                    braces -= 1
+                    k += 1
+                else:
+                    k += 1
         raise ScanError("unterminated string literal")
 
     while i < n:
@@ -124,17 +158,13 @@ def mask(src: str, toml: bool = False) -> str:
             j = string_end(i + 1, not toml and i > 0 and src[i - 1] == "!")
             fill(i + 1, j, FILL)
             i = j + 1
-        elif not toml and (m := re.compile(r'r(#*)"').match(src, i)) and not ident_before(i):
+        elif not toml and (m := RAW_STR.match(src, i)) and not ident_before(i):
             close = src.find('"' + m.group(1), m.end())
-            j = n if close < 0 else close
-            fill(m.end(), j, FILL)
-            i = j + 1 + len(m.group(1))
-        elif (
-            not toml
-            and src[i] == "'"
-            and not ident_before(i)
-            and (m := re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'\n])'").match(src, i))
-        ):
+            if close < 0:
+                raise ScanError("unterminated raw string literal")
+            fill(m.end(), close, FILL)
+            i = close + 1 + len(m.group(1))
+        elif not toml and src[i] == "'" and not ident_before(i) and (m := CHAR_LIT.match(src, i)):
             fill(i + 1, m.end() - 1, FILL)
             i = m.end()
         else:
@@ -220,10 +250,18 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
         raise ScanError(f"{where}: {e}") from None
     if not re.search(r"\bextern\b", masked):
         return []
-    events: list[tuple[int, str, object]] = [
-        (m.start(), m.group(1) or m.group(3), m.group(2) if m.group(1) else m.group(4))
-        for m in SCOPE.finditer(masked)
-    ]
+    events: list[tuple[int, str, object]] = []
+    for m in SCOPE_KW.finditer(masked):
+        kw = m.group(1)
+        if kw == "mutual":
+            arg = ""
+        elif kw == "namespace":
+            am = SCOPE_ARG_NL.match(masked, m.end())
+            arg = am.group(1) if am else ""
+        else:
+            am = SCOPE_ARG_LINE.match(masked, m.end())
+            arg = am.group(1) if (am and am.group(1) not in COMMANDS) else ""
+        events.append((m.start(), kw, arg))
     for m in re.finditer(r"@\[", masked):
         events.append((m.start(), "attr", (m.end(), bracket_end(masked, m.start() + 1) - 1)))
     for m in ATTR_CMD.finditer(masked):
@@ -488,6 +526,13 @@ def self_test() -> int:
     assert refused(lambda: scan('namespace\nend A\n@[extern "sym"] opaque f : IO Unit\n'))
     assert refused(lambda: scan('opaque f : IO Unit\nopaque «g» : IO Unit\nattribute [extern "sym"] f «g»\n'))
     assert scan('opaque f : IO Unit\nattribute [extern "sym"] f\ntheorem «g» : True := trivial\n') == ["T=f=sym"]
+    assert scan('section namespace B\n@[extern "sym"] opaque f : IO Unit\nend B\nend\n') == ["T=B.f=sym"]
+    assert scan('section\nend namespace B\n@[extern "sym"] opaque f : IO Unit\nend B\n') == ["T=B.f=sym"]
+    assert scan('def a := s!"open: {\'{\'}"\n@[extern "missed_c"] opaque missed : IO Unit\ndef b := s!"}"\n') == ["T=missed=missed_c"]
+    assert scan('def a := s!"quote: {\'"\'}"\n@[extern "sym"] opaque f : IO Unit\n') == ["T=f=sym"]
+    assert scan('def a := s!"raw: {r#"}"#}"\n@[extern "sym"] opaque f : IO Unit\n') == ["T=f=sym"]
+    assert scan('def a := s!"cmt: {/- } -/ 1}"\n@[extern "sym"] opaque f : IO Unit\n') == ["T=f=sym"]
+    assert refused(lambda: scan('def a := r#"unterminated\n@[extern "x"] opaque x : IO Unit\n'))
     # Strings nested in interpolations, syntax quotations, unterminated comments, odd TOML.
     assert scan('def b (xs : List String) : String := s!"open: {String.intercalate "/-" xs}"\n'
                 '@[extern "lost_c"] opaque lost : IO Unit\n') == ["T=lost=lost_c"]
