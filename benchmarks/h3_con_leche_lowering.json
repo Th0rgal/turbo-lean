@@ -33,10 +33,10 @@
     "rejected_buckets": {
       "string": 11,
       "signed_int": 307,
-      "big_nat": 778,
-      "closure_pap": 237,
+      "big_nat": 0,
+      "closure_pap": 404,
       "erased_arg": 451,
-      "non_scalar_object": 2253,
+      "non_scalar_object": 2864,
       "external_call": 42,
       "reset_reuse": 1,
       "other": 46
@@ -47,12 +47,8 @@
         "declarations": 1380
       },
       {
-        "reason": "[lean-native] Unsupported parameter `_` of `_` type `_` (runtime Nat, tagged object, or function/closure type)",
-        "declarations": 778
-      },
-      {
         "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "declarations": 501
+        "declarations": 1112
       },
       {
         "reason": "[lean-native] unsupported erased runtime argument in pure core",
@@ -65,6 +61,10 @@
       {
         "reason": "[lean-native] Unsupported non-scalar return type of `_` type `_` (lowered as `_`)",
         "declarations": 223
+      },
+      {
+        "reason": "[lean-native] Unsupported parameter `_` of `_` type `_` (function/closure type)",
+        "declarations": 167
       },
       {
         "reason": "[lean-native] Unsupported partial application (`_`) of an unknown target",
@@ -123,10 +123,10 @@
     "rejected_buckets": {
       "string": 11,
       "signed_int": 307,
-      "big_nat": 778,
-      "closure_pap": 237,
+      "big_nat": 0,
+      "closure_pap": 404,
       "erased_arg": 451,
-      "non_scalar_object": 2253,
+      "non_scalar_object": 2864,
       "external_call": 42,
       "reset_reuse": 1,
       "other": 46
@@ -137,12 +137,8 @@
         "declarations": 1380
       },
       {
-        "reason": "[lean-native] Unsupported parameter `_` of `_` type `_` (runtime Nat, tagged object, or function/closure type)",
-        "declarations": 778
-      },
-      {
         "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "declarations": 501
+        "declarations": 1112
       },
       {
         "reason": "[lean-native] unsupported erased runtime argument in pure core",
@@ -155,6 +151,10 @@
       {
         "reason": "[lean-native] Unsupported non-scalar return type of `_` type `_` (lowered as `_`)",
         "declarations": 223
+      },
+      {
+        "reason": "[lean-native] Unsupported parameter `_` of `_` type `_` (function/closure type)",
+        "declarations": 167
       },
       {
         "reason": "[lean-native] Unsupported partial application (`_`) of an unknown target",

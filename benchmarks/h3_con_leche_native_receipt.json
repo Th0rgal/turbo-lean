@@ -18,10 +18,10 @@
     "blocking_buckets": {
       "string": 11,
       "signed_int": 307,
-      "big_nat": 778,
-      "closure_pap": 237,
+      "big_nat": 0,
+      "closure_pap": 404,
       "erased_arg": 451,
-      "non_scalar_object": 2253,
+      "non_scalar_object": 2864,
       "external_call": 42,
       "reset_reuse": 1,
       "other": 46

@@ -93,8 +93,16 @@ REASON_BUCKETS = (
 BUCKETS = tuple(b for b, _ in REASON_BUCKETS) + ("other",)
 
 
+# H3.2-M1: the bridge's signature-type rejection names its cause; that cause wins over a type that
+# merely mentions `Nat` or `String` (a closure parameter `Nat -> Expr -> M Expr` is `closure_pap`).
+CAUSE_BUCKETS = (
+    ("closure_pap", re.compile(r"\(function/closure type\)$")),
+    ("big_nat", re.compile(r"\(runtime Nat( or tagged object)?\)$")),
+)
+
+
 def bucket(reason: str) -> str:
-    for name, pat in REASON_BUCKETS:
+    for name, pat in CAUSE_BUCKETS + REASON_BUCKETS:
         if pat.search(reason):
             return name
     return "other"
@@ -564,6 +572,21 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(bucket("[lean-native] Unsupported partial application (`pap f`) in Stage 1B"),
                          "closure_pap")
         self.assertEqual(bucket("something new"), "other")
+
+    def test_bucket_cause_m6(self):
+        # M6: a closure parameter whose type mentions `Nat`/`String` is `closure_pap`, never `big_nat`.
+        clo = ("[lean-native] Unsupported parameter `inf` of `f` type "
+               "`Nat -> ConLeche.Expr -> (CheckCM ConLeche.Expr)` (function/closure type)")
+        self.assertEqual(bucket(clo), "closure_pap")
+        self.assertEqual(bucket(clo.replace("Nat -> ", "String -> ")), "closure_pap")
+        # Types whose text matches the `big_nat`/`string` patterns: only the cause decides.
+        self.assertEqual(bucket("[lean-native] Unsupported parameter `f` of `g` type "
+                                "`Nat.Linear.Poly -> Bool` (function/closure type)"), "closure_pap")
+        self.assertEqual(bucket("[lean-native] Unsupported parameter `f` of `g` type "
+                                "`String.Pos -> Nat` (function/closure type)"), "closure_pap")
+        self.assertEqual(bucket("[lean-native] Unsupported parameter `n` of `f` type `Nat` (runtime Nat)"), "big_nat")
+        self.assertEqual(bucket("[lean-native] Unsupported let binding type `tobj` (runtime Nat or tagged object)"),
+                         "big_nat")
 
     def test_source_owner(self):
         self.assertEqual(source_owner("ConLeche.Display.str._closed_0"), "ConLeche.Display.str")

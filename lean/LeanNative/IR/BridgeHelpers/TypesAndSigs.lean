@@ -442,6 +442,12 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
 def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (e : Lean.Expr) : Bool :=
   isSupportedStage1DHeapAdtExprAux env arch 4 [] e
 
+/-- H3.2-M1: an explicit parameter whose type is a type former (`α → Sort u`, a `match` motive or a
+    predicate) has no runtime value, as for a constructor field (`isErasedFieldExpr`). A function
+    whose codomain is not a sort (a real closure) and `Nat` are not erased. -/
+def isErasedMotiveDomain (dom : Lean.Expr) : Bool :=
+  dom.consumeMData.headBeta.getForallBody.isSort
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
@@ -462,7 +468,7 @@ def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : L
     (allowClosures : Bool := false) : Option Bool :=
   let rec go (hasHeap : Bool) : Lean.Expr → Option Bool
     | .forallE _ dom body bi =>
-      if dom.isSort || bi == .instImplicit || bi == .implicit then go hasHeap body
+      if dom.isSort || bi == .instImplicit || bi == .implicit || isErasedMotiveDomain dom then go hasHeap body
       else match stage1DSigSlotClass env arch dom allowClosures with
         | some h => go (hasHeap || h) body
         | none => none
@@ -484,7 +490,13 @@ def validateSupportedTypeM (ctx : String) (rawTy : Lean.Expr) (ty : LNIRType) (a
   if allowNat && isRuntimeNatTypeExpr rawTy && ty == .taggedPtr then return
   if allowClosure && isClosureTypeExpr rawTy && ty == .objPtr then return
   if isClosureOrRuntimeNatExpr rawTy && !(allowInternalObj && (rawTy == ImpureType.tobject || rawTy == ImpureType.tagged)) then
-    Lean.throwError s!"[lean-native] Unsupported {ctx} type `{rawTy}` (runtime Nat, tagged object, or function/closure type)"
+    -- H3.2-M1: one message per cause, so the con-leche buckets (`big_nat`, `closure_pap`) are exact.
+    if isClosureTypeExpr rawTy then
+      Lean.throwError s!"[lean-native] Unsupported {ctx} type `{rawTy}` (function/closure type)"
+    else if isRuntimeNatTypeExpr rawTy then
+      Lean.throwError s!"[lean-native] Unsupported {ctx} type `{rawTy}` (runtime Nat)"
+    else
+      Lean.throwError s!"[lean-native] Unsupported {ctx} type `{rawTy}` (runtime Nat or tagged object)"
   if tyContainsUSize ty && !archSupportsUSize arch then
     Lean.throwError s!"[lean-native] Unsupported USize in {ctx} on target `{reprStr arch}`"
   let scalarTupleSliceOk :=
@@ -515,6 +527,8 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
     | .forallE pName dom body bi =>
       if dom.isSort || bi == .instImplicit || bi == .implicit then
         go idx body
+      else if isErasedMotiveDomain dom then
+        go (idx + 1) body
       else
         let dTy := lowerImpureType dom (some env)
         if isExported then
@@ -543,6 +557,9 @@ def collectEnvExplicitParamTypes (env : Lean.Environment) (declName : Lean.Name)
       match t with
       | .forallE _ dom body bi =>
         if dom.isSort || bi == .instImplicit || bi == .implicit then go acc body
+        -- H3.2-M1: an erased motive keeps its position (`.unit`) so the list stays aligned with
+        -- the LCNF parameters, which keep the erased parameter.
+        else if isErasedMotiveDomain dom then go (acc ++ [.unit]) body
         else go (acc ++ [lowerImpureType dom (some env)]) body
       | _ => acc
     go [] cinfo.type

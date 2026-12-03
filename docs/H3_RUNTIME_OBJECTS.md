@@ -687,8 +687,8 @@ folded into the other `proved*` statuses.
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 2,253, big `Nat` 778, erased argument 451, signed
-integer 307, closure/pap 237, other 46, external call 42, string 11, reset/reuse (`isShared`) 1.
+bucket (without pin tables): non-scalar object 2,864, erased argument 451, closure/pap 404, signed
+integer 307, other 46, external call 42, string 11, reset/reuse (`isShared`) 1, big `Nat` 0.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -960,6 +960,50 @@ By bucket:
   past their call and fail later.
 
 In `scripts/lcnf_coverage.py`, `batteries` moves 2 declarations into `lowered_unproved` (259 → 261).
+
+**H3.2-M1 Slice 11: erased `→ Sort` motive parameters, exact `big_nat`/`closure_pap` buckets.**
+
+An explicit parameter whose type is a type former (`isErasedMotiveDomain`: `dom.getForallBody.isSort`,
+as for a constructor field in `isErasedFieldExpr`) has no runtime value. The three signature walks of
+`IR/BridgeHelpers/TypesAndSigs.lean` now treat it alike:
+- `stage1DSignatureClass` skips it;
+- `checkEnvConstSignatureM` skips its validation but still counts its position;
+- `collectEnvExplicitParamTypes` maps it to `.unit`. It never drops it, so `envParamTys[pIdx]?`
+  stays aligned with `decl.params`, where LCNF keeps the motive as an `lcErased` parameter.
+
+A function whose codomain is not a sort is a real closure and is not erased, and `Nat` is not
+erased. A `→ Prop` parameter was already erased (`exprCodomainIsProp`). The unresolved external
+call in `RealLCNFBridge.lean` stays fail-closed: no call to a stock `l_<c>` is emitted with a guessed
+ownership ABI. `RealLCNFBridgeProofs.lean`, `Backend/LLVM.lean` and the axiom audit (1,206) are
+unchanged.
+
+`validateSupportedTypeM` now names one cause: `(function/closure type)`, `(runtime Nat)` or
+`(runtime Nat or tagged object)`. Before, one shared message matched the `big_nat` pattern first.
+The con-leche driver (`CAUSE_BUCKETS`) buckets these reasons by the cause, before the type-text
+patterns. A closure parameter `Nat -> Expr -> M Expr` is therefore `closure_pap`, never `big_nat`.
+
+`Tests/H3ErasedMotiveTests.lean` kills mutants M1–M5 on declarations compiled in that file:
+- M1: dropping the erased position (`motMid` keeps `[i64, unit, i64]`);
+- M2: erasing every `forallE` (a `UInt64 → UInt64` parameter stays rejected as a closure);
+- M3: `→ Prop` (stays `.unit`);
+- M4: unresolved external calls (stay rejected);
+- M5: Stage 1D qualification without the matching signature check (`motHeap` qualifies and lowers).
+
+`h3_con_leche_lowering.py --self-test` (`test_bucket_cause_m6`) kills M6.
+
+Measured (without pin tables), no status changed: all 4,126 rejected rows stay rejected, and no
+row moved between `proved*`, `lowered_unproved` and `rejected`. The 778 former `big_nat` rows were
+736 `match_N.splitter` motives and 42 real closure parameters; none was a runtime `Nat`.
+- **The 736 splitters** now pass the motive and stop at the next explicit parameter. 611 stop at
+  the discriminant, a heap value (`ConLeche.Expr`, `Option ConstantInfo`, `List UInt8`, …) that is
+  `objPtr` because a splitter's signature also carries its alternatives (`h_1 : (x : α) → motive
+  …`), which are not Stage 1D slots, so the splitter never qualifies for Stage 1D. The other 125
+  stop at an alternative `h_i`, a real closure.
+- **Bucket moves:** `big_nat` 778 → 0, `closure_pap` 237 → 404 (+42 closure parameters, +125
+  splitter alternatives), `non_scalar_object` 2,253 → 2,864 (+611 splitter discriminants).
+
+Letting splitters lower needs closure parameters in the Stage 1D signature class (alternatives as
+`objPtr` closures) and is left to the next slice. `scripts/lcnf_coverage.py` counts are unchanged.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before
