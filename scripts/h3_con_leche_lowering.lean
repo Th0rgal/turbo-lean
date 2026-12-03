@@ -16,7 +16,9 @@ module list, so a call to another con-leche declaration is a local call.
 
 stdout, one line per declaration:
   `D\t<module>\t<name>\t<status>\t<reason>` with status
-  `proved` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
+  `proved` | `proved_nat` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
+`proved_nat` = no local callee, but admitted `Nat` operation/conversion calls: covered by
+`lowerRealLCNFDecl_sound_nat` (the `Nat` reference/shim tables), not by `lowerRealLCNFDecl_sound`.
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
 Names listed in the skip file (already recorded, or timed out) are not lowered.
@@ -38,6 +40,19 @@ partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.Has
     collectLocalCalleesInto localSet acc k
   | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
+
+/-- H3.2-N1: does the body call an admitted `Nat` operation/conversion (a bridge shim callee)? -/
+partial def callsNatRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsNatRuntime k
+  | .fun d k _ | .jp d k => callsNatRuntime d.value || callsNatRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsNatRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsNatRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
 
 partial def declInMutualCycle (declMap : Std.HashMap Name (List Name)) (target : Name) : Bool :=
   let rec reaches (visited : Std.HashSet Name) (frontier : Array Name) : Bool :=
@@ -108,7 +123,9 @@ unsafe def main (args : List String) : IO Unit := do
     let callees := (callGraph.getD d.name []).toArray
     match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true) with
     | .ok _ =>
-      let st := if callees.isEmpty then "proved" else "lowered_unproved"
+      let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
+      let st := if !callees.isEmpty then "lowered_unproved"
+        else if usesNat then "proved_nat" else "proved"
       IO.println s!"D\t{m}\t{n}\t{st}\t"
     | .error e => IO.println s!"D\t{m}\t{n}\trejected\t{clean e}"
     (← IO.getStdout).flush

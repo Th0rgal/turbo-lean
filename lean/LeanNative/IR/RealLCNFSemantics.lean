@@ -303,8 +303,11 @@ def evalLit (arch : TargetArch) (lit : Lean.Compiler.LCNF.LitValue) (ty : LNIRTy
   else
     let raw : Except UBError (BitVec 64) := match lit with
       | .nat n =>
-        if (lnirTypeEq ty .taggedPtr || lnirTypeEq ty .objPtr) && !allowInternalObj then
-          .error (.typeError "unsupported runtime Nat literal")
+        if lnirTypeEq ty .taggedPtr || lnirTypeEq ty .objPtr then
+          if !allowInternalObj then .error (.typeError "unsupported runtime Nat literal")
+          else if decide (n ≤ LeanNative.Runtime.maxSmallNat arch) then
+            .ok (LeanNative.Runtime.tagSmallWord n).toBitVec
+          else .error (.typeError "big Nat literal outside the let step")
         else
           .ok (BitVec.ofNat 64 (n % (2 ^ 64)))
       | .uint8 v => .ok v.toUInt64.toBitVec
@@ -485,10 +488,14 @@ def strLitVal (s : String) : Val := .tuple ((strLitBytes s).map fun b => .u64 b.
 
 /-- Return types a local `.fap` may bind: unboxed scalars/tuples always; H3.1 adds boxed heap
     pointers (`objPtr`/`taggedPtr`) under the Stage 1D heap opt-in, where the callee owns its
-    result and the caller receives it with one reference. -/
+    result and the caller receives it with one reference. H3.2-N1 admits `taggedPtr` (a runtime
+    `Nat`, small tagged word or `LeanMPZ` cell) without the heap opt-in. -/
 def localCallRetOk (ctx : RealBridgeCtx) (ty : LNIRType) : Bool :=
-  isUnboxedScalarOrTuple ty || (ctx.allowStage1DHeap && isHeapPtrType ty)
+  isUnboxedScalarOrTuple ty || lnirTypeEq ty .taggedPtr || (ctx.allowStage1DHeap && isHeapPtrType ty)
 
+/-- One `let` right-hand side. H3.2-S1: a string literal is a fresh `rc = 1` string object (tag 249,
+    the UTF-8 bytes and the NUL). H3.2-N1: a big `Nat` literal (`isBigNatLit`) is a fresh `rc = 1`
+    `LeanMPZ` cell (`encodeNat`); a small one is its tagged word (`evalLit`). -/
 def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     (lv : Lean.Compiler.LCNF.LetValue .impure) (ty : LNIRType) :
     Except UBError (Val × HeapState × Option Lean.Name) :=
@@ -496,6 +503,12 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
   | .lit (.str s) =>
     let (id, st') := st.allocHeapCtor strLitTag [] [strLitVal s]
     .ok (.objPtr id, st', none)
+  | .lit (.nat n) =>
+    if isBigNatLit ctx.arch ty n then
+      let (id, st') := st.allocHeapCtor LeanNative.Runtime.leanMPZTag []
+        ((LeanNative.Runtime.natToLimbs n).map Val.u64)
+      .ok (.objPtr id, st', none)
+    else (evalLit ctx.arch (.nat n) ty true).map (·, st, none)
   | .lit lit => (evalLit ctx.arch lit ty true).map (·, st, none)
   | .erased => .ok (.u64 0, st, none)
   | .fvar x args =>
@@ -760,6 +773,9 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
                 if isUnboxedScalarOrTuple rawTy then rawTy else .i64
               else .i1
             | .lit (.str _) => .objPtr
+            | .lit (.nat n) =>
+              if isBigNatLit ctx.arch rawTy n then .objPtr
+              else if isUnboxedScalarOrTuple rawTy then rawTy else .i64
             | .lit _ | .erased =>
               if isUnboxedScalarOrTuple rawTy then rawTy else .i64
             | .fap fn _ _ =>

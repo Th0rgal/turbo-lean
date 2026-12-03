@@ -672,15 +672,15 @@ non-auxiliary impure LCNF declaration of the 124 `exe_closure` modules to `inges
 `scripts/lcnf_coverage.py`). A watchdog kills a lowering that does not return in 20 s and records it as
 `timeout`. The `proved` rule is the H3.1 one: lowered and no call to another con-leche declaration.
 
-| view | LCNF decls | proved | lowered_unproved | rejected | mutual_cycle | timeout |
-|---|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 2,967 | 27,778 | 10,737 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 2,795 | 1,175 | 10,349 | 96 | 0 |
+| view | LCNF decls | proved | proved_nat | lowered_unproved | rejected | mutual_cycle | timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| all 124 modules | 41,578 | 2,990 | 21 | 27,793 | 10,678 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 2,818 | 21 | 1,190 | 10,290 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 7,408, big `Nat` 977, closure/pap 937, erased argument
-501, signed integer 307, reset/reuse (`isShared`) 117, string 38, external call 33, other 31.
+bucket (without pin tables): non-scalar object 7,420, closure/pap 987, big `Nat` 827, erased argument
+522, signed integer 307, reset/reuse (`isShared`) 118, string 43, external call 35, other 31.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -690,10 +690,11 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 43 are fully lowered
-(every LCNF declaration they generate lowered), 40 of them fully proved, and 564 partly lowered.
-The H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are not yet
-reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
+Attributed to the 1,875 source-level computational declarations of the census: 75 are fully lowered
+(every LCNF declaration they generate lowered), 63 of them fully proved (70 counting `proved_nat`), and
+567 partly lowered.
+The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
+not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
 **H3.2-S1 string literals.** `let x := "s"` now lowers in-IR: one `.i64` constant per byte of
 `strLitBytes s` (UTF-8 bytes and the NUL), their `.mkTuple`, and `.allocCtor strLitTag [] [tup]`
@@ -716,6 +717,24 @@ gate `rcAdtLLVMLeafExpr?` admits only `tag ≤ 244` with ≤ 128 scalar words, s
 string literal is still refused by the LLVM backend (`allocCtor`, or `rc_adt` without
 `--allow-rc-adt-llvm`). Emitting the real layout (`emitStrLiteral`, `Runtime/String.lean`) is the
 backend half of S1 and is not done here.
+
+**H3.2-N1 `Nat` literals and `Nat` operation/conversion shims.** Runtime `Nat` values now flow through
+`RealLCNFBridge` as `taggedPtr`/`objPtr` words: a small literal (`n ≤ maxSmallNat arch`) lowers to its
+tagged word `tagSmallWord n` (`lowerLitValuePure`/`evalLit`); a big literal lowers in-IR to one `.i64`
+constant per limb of `natToLimbs n` and `.allocCtor leanMPZTag [] limbs` (`leanMPZTag` = 250, a fresh
+`rc = 1` `LeanMPZ` cell matching `encodeNat`, proved by `lowerLetBigNatLit_sound` inside
+`lowerRealLCNFDecl_sound`); and admitted `Nat` operations/conversions (`natLCNFTable`,
+`natConvLCNFTable`) lower via `buildRealBridgeCtxM` to non-extern local shim calls whose reference
+semantics (`natRuntimeCalleeSem?`) are refined by `natBridgeFuncTable` (`funcsRel_nat`,
+`lowerRealLCNFDecl_sound_nat`, `lowerRealLCNFDecl_sound_nat_rt` in `Proofs/H3/NatBridge.lean`,
+leaving `lowerRealLCNFDecl_sound` unchanged). Declarations that call an admitted `Nat` shim are
+reported separately as `proved_nat` (21 in `con-leche`, and `lowered_unproved` in `lcnf_coverage.py`),
+never counted as `proved`. Without pin tables, `big_nat` rejections fell from 977 to 827 (-150; the
+827 left are non-`Nat` tagged-object / closure parameters sharing that rejection template), `proved`
+rose from 2,795 to 2,818 (+23), `proved_nat` reached 21, and source-level `fully_lowered` rose from
+43 to 75 (`fully_proved` 40 → 63, `fully_proved_with_nat` 70). As with S1, `leanMPZTag` = 250 exceeds
+the LLVM leaf gate (`tag ≤ 244`) and the shim symbols require the runtime shim library, so native
+emission for big `Nat` literals and `Nat` shims remains refused fail-closed by the LLVM gate.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before

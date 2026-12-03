@@ -1,4 +1,5 @@
 import LeanNative.IR.BridgeHelpers.HeapAndConstructors
+import LeanNative.Runtime.NatConvLowering
 
 set_option autoImplicit true
 
@@ -367,6 +368,11 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
        (trustedGfSimdIntrinsicOp env fn).isNone then
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, mangleDeclNameInEnv env fn)]
+  -- H3.2-N1/N2: `Nat` operations and conversions call their non-extern runtime shims.
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.natRuntimeCalleeShim? fn then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
   return {
     arch := st.arch
     allowStage1DHeap := st.allowStage1DHeap

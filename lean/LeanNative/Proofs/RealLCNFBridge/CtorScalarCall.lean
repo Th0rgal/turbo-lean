@@ -124,6 +124,92 @@ theorem allocConstBytesPure_rel :
     · dsimp only [evalCode, evalExpr, evalScalarExpr]
       exact hwrapRest tf body
 
+/-- H3.2-N1: the limb bindings of `wrapConstWordsPure` evaluate to the limb words. -/
+theorem allocConstWordsPure_rel :
+    ∀ (ws : List UInt64) (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+      (fuel : Nat) (hst : HeapState),
+      BridgeStateInv st lenv venv →
+      ∃ venvW,
+        BridgeStateInv (allocConstWordsPure st ws).2 lenv venvW ∧
+        (∀ u, u < st.nextVarId → venvW u = venv u) ∧
+        evalVarList venvW ((allocConstWordsPure st ws).1.map Prod.fst) = .ok (ws.map Val.u64) ∧
+        ∀ (tf : FuncTable) body, evalCode (fuel + 1) venv hst
+            (wrapConstWordsPure (allocConstWordsPure st ws).1 body) tf =
+          evalCode (fuel + 1) venvW hst body tf
+  | [], st, _, venv, _, _, hinv =>
+    ⟨venv, hinv, fun _ _ => rfl, rfl, fun _ _ => rfl⟩
+  | w :: rest, st, lenv, venv, fuel, hst, hinv => by
+    dsimp only [allocConstWordsPure, wrapConstWordsPure]
+    rcases freshVar_spec st .i64 with ⟨hfv1, hfvNext, _, _, _, _⟩
+    let z := (st.freshVar .i64).1
+    let st1 := (st.freshVar .i64).2
+    let venv1 := venv.bind z (.u64 w)
+    have hinv1 : BridgeStateInv st1 lenv venv1 :=
+      bridgeInv_freshVar st lenv venv .i64 (.u64 w) hinv
+    rcases allocConstWordsPure_rel rest st1 lenv venv1 fuel hst hinv1 with
+      ⟨venvW, hinvW, hagree1, hvlRest, hwrapRest⟩
+    have hzLt1 : z < st1.nextVarId := by
+      dsimp only [z, st1]; rw [hfv1, hfvNext]; exact Nat.lt_succ_self _
+    have hzW : venvW z = some (.u64 w) :=
+      (hagree1 z hzLt1).trans (VarEnv.bind_self venv z (.u64 w))
+    refine ⟨venvW, hinvW, fun u hu => ?_, ?_, fun tf body => ?_⟩
+    · have huLtZ : u < z := by dsimp only [z]; rw [hfv1]; exact hu
+      have huLt1 : u < st1.nextVarId := Nat.lt_trans huLtZ hzLt1
+      exact (hagree1 u huLt1).trans (venv_bind_fresh venv z u huLtZ (.u64 w))
+    · dsimp only [List.map, evalVarList]
+      rw [hzW, hvlRest]
+    · dsimp only [evalCode, evalExpr, evalScalarExpr]
+      exact hwrapRest tf body
+
+/-- H3.2-N1: a big `Nat` literal `let` lowers to limb constants and a fresh tag-250 `LeanMPZ` cell,
+    and the lowered code reproduces the source allocation (`encodeNat`). -/
+theorem lowerLetBigNatLit_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
+    (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
+    (fvarId : Lean.FVarId) (binderName : Lean.Name) (declTy : Lean.Expr) (n : Nat)
+    (k : Lean.Compiler.LCNF.Code .impure) (code : LNIRCode)
+    (hinv : BridgeStateInv st lenv venv)
+    (hbig : isBigNatLit ctx.arch (lowerGroundImpureTypeWith ctx declTy) n = true)
+    (h_lower : lowerImpureStepPure (fuel + 1) ctx st
+      (.inl (.let ⟨fvarId, binderName, declTy, .lit (.nat n)⟩ k)) = .ok (code, st'))
+    (h_eval : evalStep (fuel + 1) ctx lenv hst
+      (.inl (.let ⟨fvarId, binderName, declTy, .lit (.nat n)⟩ k)) = .ok (v, hst'))
+    (hrel : FuncsRel ctx lenv.funcs tf) :
+    evalCode (fuel + 1) venv hst code tf = .ok (v, hst') := by
+  dsimp only [lowerImpureStepPure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
+  simp only [hbig, ↓reduceIte] at h_lower
+  dsimp only [evalStep, evalLetValue] at h_eval
+  simp only [hbig, ↓reduceIte] at h_eval
+  let ws := LeanNative.Runtime.natToLimbs n
+  rcases allocConstWordsPure_rel ws st lenv venv fuel hst hinv with
+    ⟨venvW, hinvW, _, hvlW, hwrapW⟩
+  let limbVars := (allocConstWordsPure st ws).1
+  let stW := (allocConstWordsPure st ws).2
+  let allocRes := hst.allocHeapCtor LeanNative.Runtime.leanMPZTag [] (ws.map Val.u64)
+  let val : Val := .objPtr allocRes.1
+  have hinv3 : BridgeStateInv (stW.allocFreshFVar fvarId .objPtr).2
+      (lenv.bind fvarId val none (some .objPtr)) (venvW.bind stW.nextVarId val) :=
+    bridgeInv_bind_fresh stW lenv venvW fvarId .objPtr val hinvW
+  have hEvalK : evalStep fuel ctx (lenv.bind fvarId val none (some .objPtr)) allocRes.2 (.inl k) =
+      .ok (v, hst') := h_eval
+  cases hk : lowerImpureStepPure fuel ctx (stW.allocFreshFVar fvarId .objPtr).2 (.inl k) with
+  | error _ => rw [hk] at h_lower; exact nomatch h_lower
+  | ok pk =>
+    rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+    have hkEval := evalCode_fuel_mono_step fuel pk.1 _ allocRes.2 v hst'
+      (ih _ pk.2 _ _ allocRes.2 hst' v (.inl k) pk.1 hinv3 hk hEvalK hrel)
+    rw [hwrapW]
+    have hAlloc : evalExpr venvW hst (.allocCtor LeanNative.Runtime.leanMPZTag [] (limbVars.map Prod.fst)) tf =
+        .ok (val, allocRes.2) := by
+      have hn0 : n ≠ 0 := by
+        intro h0; subst h0
+        unfold isBigNatLit at hbig; simp at hbig
+      have hws : (ws.map Val.u64).isEmpty = false := by
+        dsimp only [ws]; unfold LeanNative.Runtime.natToLimbs; simp [hn0]
+      dsimp only [evalExpr, evalVarList]; rw [hvlW]; dsimp only
+      rw [hws]; rfl
+    dsimp only [evalCode]
+    rw [hAlloc]; exact hkEval
+
 /-- H3.2-S1: a string literal `let` lowers to byte constants, their tuple and a fresh tag-249
     object, and the lowered code reproduces the source allocation (`strLitVal`). -/
 theorem lowerLetStrLit_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
@@ -555,6 +641,15 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
     case str s =>
       exact lowerLetStrLit_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy s k code
         hinv h_lower0 h_eval hrel
+    case nat n =>
+      cases hbig : isBigNatLit ctx.arch (lowerGroundImpureTypeWith ctx declTy) n
+      · dsimp only at h_lower
+        simp only [hbig, Bool.false_eq_true, ↓reduceIte] at h_lower
+        exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
+          ⟨fvarId, binderName, declTy, _⟩ k code hinv
+          (fun _ _ _ h => by cases h) h_lower h_eval hrel
+      · exact lowerLetBigNatLit_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy n k code
+          hinv hbig h_lower0 h_eval hrel
     all_goals
       exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
         ⟨fvarId, binderName, declTy, _⟩ k code hinv

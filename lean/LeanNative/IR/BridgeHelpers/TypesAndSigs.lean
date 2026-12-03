@@ -152,6 +152,12 @@ def isClosureOrRuntimeNatExpr (e : Lean.Expr) : Bool :=
     | .forallE .. | .lam .. => true
     | _ => false
 
+/-- H3.2-N1: the type is exactly `Nat` (not a closure, not an opaque tagged object). -/
+def isRuntimeNatTypeExpr (e : Lean.Expr) : Bool :=
+  match e.consumeMData with
+  | .const declName _ => declName == ``Nat
+  | _ => false
+
 export LeanNative.IR.RealLCNFBridge (
   archSupportsUSize archUSizeMask archUSizeShiftMask
   scalarWidthMask? scalarShiftMask?
@@ -364,7 +370,10 @@ def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) 
       go false cinfo.type
 
 def validateSupportedTypeM (ctx : String) (rawTy : Lean.Expr) (ty : LNIRType) (arch : TargetArch)
-    (allowInternalObj : Bool := false) (allowSlice : Bool := false) (allowFloat : Bool := true) : Lean.CoreM Unit := do
+    (allowInternalObj : Bool := false) (allowSlice : Bool := false) (allowFloat : Bool := true)
+    (allowNat : Bool := false) : Lean.CoreM Unit := do
+  -- H3.2-N1: a non-exported `Nat` is the runtime tagged word / `LeanMPZ` object (`.taggedPtr`).
+  if allowNat && isRuntimeNatTypeExpr rawTy && ty == .taggedPtr then return
   if isClosureOrRuntimeNatExpr rawTy && !(allowInternalObj && (rawTy == ImpureType.tobject || rawTy == ImpureType.tagged)) then
     Lean.throwError s!"[lean-native] Unsupported {ctx} type `{rawTy}` (runtime Nat, tagged object, or function/closure type)"
   if tyContainsUSize ty && !archSupportsUSize arch then
@@ -403,7 +412,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           if dTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple parameter `{pName}` in `{declName}`"
         else if !(isStage1D && isSupportedStage1DHeapAdtExpr env arch dom) then
-          validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true
+          validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true
         go (idx + 1) body
     | retExpr =>
       if !retExpr.hasLooseBVars then
@@ -413,7 +422,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
         else if !(isStage1D && isSupportedStage1DHeapAdtExpr env arch retExpr) then
-          validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true
+          validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true
   go 0 cinfo.type
 
 def collectEnvExplicitParamTypes (env : Lean.Environment) (declName : Lean.Name) : List LNIRType :=

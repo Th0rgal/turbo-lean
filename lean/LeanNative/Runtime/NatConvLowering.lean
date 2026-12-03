@@ -193,4 +193,28 @@ def NatConvLoweringSoundSpec (arch : TargetArch) (rt : RuntimeTable)
       HeapExtends st st' ∧
       HeapIdsBounded st'
 
+/-! ## Bridge callee table (H3.2-N1/N2 in the real LCNF bridge)
+
+`buildRealBridgeCtxM` records each `Nat` operation and conversion that a declaration calls as a
+`localCallees` entry `fn ↦ shim`. The lowered `.call shim … false` is non-extern, so `evalExpr` runs
+the `FuncTable` entry of `shim`; `natBridgeFuncTable` maps every shim to its reference semantics. -/
+
+/-- Non-extern shim symbol of an admitted `Nat` operation or conversion (`none` = fail-closed). -/
+def natRuntimeCalleeShim? (n : Lean.Name) : Option String :=
+  match natRtSymOfLCNFName? n with
+  | some r => some r.shim
+  | none => (natConvSymOfLCNFName? n).map NatConvSym.shim
+
+/-- Reference semantics of an admitted `Nat` operation or conversion. -/
+def natRuntimeCalleeSem? (arch : TargetArch) (n : Lean.Name) : Option FnSem :=
+  match natRtSymOfLCNFName? n with
+  | some r => some (r.sem arch)
+  | none => (natConvSymOfLCNFName? n).map (NatConvSym.sem arch)
+
+/-- LNIR call table of the `Nat` shims. -/
+def natBridgeFuncTable (arch : TargetArch) : String → Option FnSem := fun s =>
+  match NatRtSym.all.find? (·.shim == s) with
+  | some r => some (r.sem arch)
+  | none => (NatConvSym.all.find? (·.shim == s)).map (NatConvSym.sem arch)
+
 end LeanNative.Runtime

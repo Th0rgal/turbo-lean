@@ -69,15 +69,19 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # (proved, total) in the same change. `lowered_unproved` was 4 constructs before L1 deleted
 # `lowerPureCode`. `batteries` is the in-toolchain `Init.Data` / `Std.Data` subcorpus;
 # `external_batteries` is the pinned external Batteries library (H1.0b).
+# H3.2-N1 (big_nat): 29 `batteries` declarations moved from rejected to lowered (1596 -> 1567).
+# One is proved; the 28 that call admitted `Nat` operations are covered by
+# `lowerRealLCNFDecl_sound_nat`, not by `lowerRealLCNFDecl_sound`, so they count as
+# `lowered_unproved` (65 -> 93). The proved floors equal the live counts, so any drop fails.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (112, 1773),
-            "max_lowered_unproved": 65,
+            "proved_share_floor": (113, 1773),
+            "max_lowered_unproved": 93,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1095, 3696), "max_lowered_unproved": 2582},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1097, 3699), "max_lowered_unproved": 2582},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -145,27 +149,27 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "0b764b548dda90feb395bed85b28dd03e9153d274f4cd35284d263d81f9f8feb",
-    "lean/LeanNative/IR/RealLCNFSemantics.lean": "a1ade2fd4cdf8493e10df1166683580f1056408b4c0f4df82cd030a9f9d7418e",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "97cfbb16bd8019ebc85ec9c7778d25004cc9c7d3d300f4f22e5c309c288011a1",
+    "lean/LeanNative/IR/RealLCNFSemantics.lean": "0218098950428d259a281d98ac20aa7ac8c8db3c44bd1710a093cc3a760c2f48",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "19c8f2857d4c1dc4b80c9561f51fb4c1dc329396bbfdf6a69d7391a0838e3231",
     "lean/LeanNative/Proofs/RealLCNFBridge/CallTable.lean": "96ae1e930d1d93e5e26f74683c2625c9099ba9936e7b9eb37181568391d2eadb",
     "lean/LeanNative/Proofs/RealLCNFBridge/CtorIntrinsic.lean": "df7693a7c0d0dbc9f52b472b49a676bccbb8928fe36a4977b897ece60cd71876",
-    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "687cd0ba56333c04949a302fb367d5f56d5e8ac8e29543c12cf9120fcce12afb",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "dd167f8f6fea703946dc1f8a92f0b399bd9ad6e097148873cbf787f5eca8c114",
     "lean/LeanNative/Proofs/RealLCNFBridge/JpTag.lean": "875b89032c21622531296cffa198da49c76812d5847f3399cb7d6a9dd9b7adfc",
-    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "fd6828baf218262d1612a01ab3c487a79614105e1460a52d048b74aea6fb69b6",
+    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "d53664326f93f7bad9539b9c291cd45c2a3a4a23e6c7eb6baaa3a040b5df7439",
     "lean/LeanNative/Proofs/RealLCNFBridge/LocalCall.lean": "5f3b064cb26c31d6fae8d34227fa6c9aa0b583bcc3b6f46805f037600360e4e1",
-    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "6bb202cd1c7c21b927a370ffedffe432d4cfed39f1f1bb5ae683e6f336ae5c74",
-    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "3456ceaee2fb5bf18318cd833e537ba9c08cd812151e46b21a344a063dc1a014",
+    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "af339f3f7973175264d0a99a9248b1974aaa8081750ee1b7adeddc180889f4fc",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "6b0d9410a9ee079e2154658942775aeb5537e0d503ae745fbe3b9866b9a68a5e",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepCases.lean": "cbd9f23cb0132b409a1a0ac917b4824d1c462aa8694e5a639222487d406b5fb1",
-    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "1d930c8f59e9d488ec696edbb693c130bc9307261adc276b8aed9cd49c1d40c1",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "5d21c9ab83c9f8a3c1fbd2547333bdc2ee26e9b33028ebf00bad5a3e7c611f16",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "930006f917dc618b7e9bc0ff87d687e6f82fe593a07e71309fa1677744daa4b4",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "7b9924c51922e9fe2e8c305c3d2f4a8919d558ea42bf40633136d36042b4effa",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "a33fd43557bd23a1477ce0cfefde64d529adc298662c4dbe7604f13034d00840",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "981dc3542d6bfbb037a58cd4fa6dcb604376e3538e33b53ecc32ae43b508d7a3",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "b315de32d93285edb30a2a778403d174d26043d441477248e83547f09f9c3858",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -297,7 +301,7 @@ LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
         "status": "proved",
         "evidence_file": "lean/LeanNative/IR/RealLCNFBridge.lean",
         "evidence_symbol": "lowerLitValuePure",
-        "notes": "Numeric literals lower to masked constU64 or constBool with proved refinement.",
+        "notes": "Numeric literals lower to masked constU64 or constBool with proved refinement. H3.2-N1: a `.nat` literal at an object type lowers to the tagged scalar word, or, above maxSmallNat, to one i64 constant per limb and allocCtor leanMPZTag (250) (lowerLetBigNatLit_sound).",
     },
     {
         "id": "LetValue.lit.str",
@@ -625,6 +629,7 @@ import Lean
 import Lean.Compiler.LCNF
 import Lean.Compiler.LCNF.Main
 import LeanNative.IR.Bridge
+import LeanNative.Runtime.NatConvLowering
 
 open Lean Lean.Compiler.LCNF LeanNative.IR
 
@@ -657,6 +662,21 @@ partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.Has
     collectLocalCalleesInto localSet acc k
   | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
+
+-- H3.2-N1: does the body call an admitted `Nat` operation/conversion (a bridge shim callee)?
+-- Such a declaration is covered by `lowerRealLCNFDecl_sound_nat`, not by
+-- `lowerRealLCNFDecl_sound`, so this measurement counts it `lowered_unproved`, never `proved`.
+partial def callsNatRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsNatRuntime k
+  | .fun d k _ | .jp d k => callsNatRuntime d.value || callsNatRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsNatRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsNatRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
 
 -- `target` is in a mutual cycle iff it is reachable from its own callees (self-edges are
 -- removed before the graph is built). Same search as a list-based walk, but the visited
@@ -747,7 +767,9 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
       | .ok _ =>
         lowered := lowered.insert d.name
         let hasCall := match d.value with | .code c => codeHasLocalCall localSet c | .extern _ => false
-        if hasCall then callers := callers.push d.name else prv := prv + 1
+        let usesNat := match d.value with | .code c => callsNatRuntime c | .extern _ => false
+        if hasCall then callers := callers.push d.name
+        else if usesNat then unp := unp + 1 else prv := prv + 1
       | .error e =>
         rej := rej + 1
         if emitReasons then
@@ -761,7 +783,10 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
   -- own context, while `recRefinement` needs the whole module lowered under one shared context.
   -- (`callGraph` drops self-edges, so "self calls only" is an empty in-group callee list.)
   for n in callers do
-    if (callGraph.getD n []).isEmpty && lowered.contains n then prv := prv + 1 else unp := unp + 1
+    let usesNat := match corpusDecls.find? (·.2.name == n) with
+      | some (_, d) => (match d.value with | .code c => callsNatRuntime c | .extern _ => false)
+      | none => false
+    if (callGraph.getD n []).isEmpty && lowered.contains n && !usesNat then prv := prv + 1 else unp := unp + 1
   return (tot, prv, unp, rej, cyc)
 """
 
@@ -783,7 +808,7 @@ unsafe def main (args : List String) : IO Unit := do
   let c1Mods : Array Name := #[
     @@C1_BATCH_MODS@@
     `C1Batch_stage1b,
-    `C1Neg_nat_param, `C1Neg_direct_recursion, `C1Neg_mutual_recursion,
+    `C1Neg_closure_app, `C1Neg_direct_recursion, `C1Neg_mutual_recursion,
     `C1Neg_closure_param, `C1Neg_heap_adt, `C1Neg_string_lit,
     `C1Neg_unmodeled_extern_log2, `C1Neg_user_extern_decl,
     `C1Neg_signed_int8_param, `C1Neg_signed_int64_internal,
@@ -1034,7 +1059,7 @@ def execute_live_lean_audit(root_dir: Path = ROOT_DIR) -> dict[str, Any]:
             encoding="utf-8",
         )
         neg_snippets = {
-            "nat_param": "def bad_nat (n : Nat) : UInt64 := n.toUInt64\n",
+            "closure_app": "def hoApply (f : UInt64 → UInt64) : UInt64 := f 1\ndef bad_clos_app (x : UInt64) : UInt64 := hoApply (· + x)\n",
             "direct_recursion": "partial def bad_rec (x : UInt64) : UInt64 := if x == 0 then 0 else bad_rec (x - 1)\n",
             "mutual_recursion": "mutual\npartial def ping (x : UInt64) : UInt64 := if x == 0 then 1 else pong (x - 1)\npartial def pong (x : UInt64) : UInt64 := if x == 0 then 2 else ping (x - 1)\nend\n",
             "closure_param": "def bad_clos (f : UInt64 → UInt64) (x : UInt64) : UInt64 := f x\n",

@@ -2,6 +2,7 @@ import Lean.Compiler.LCNF.Basic
 import Lean.Compiler.LCNF.ToImpureType
 import LeanNative.IR.Types
 import LeanNative.IR.AST
+import LeanNative.Runtime.NatRuntime
 import Std.Data.TreeMap
 
 namespace LeanNative.IR.RealLCNFBridge
@@ -365,10 +366,16 @@ def lowerLitValuePure (lit : Lean.Compiler.LCNF.LitValue) (retTy : LNIRType := .
     throw s!"[lean-native] Unsupported USize literal on target `{reprStr arch}`"
   let raw : UInt64 ← match lit with
     | .nat n =>
-      if (lnirTypeEq retTy .taggedPtr || lnirTypeEq retTy .objPtr) && !allowInternalObj then
-        throw "[lean-native] Unsupported runtime Nat literal"
-      let m := (scalarWidthMask? retTy arch).getD 0xFFFFFFFFFFFFFFFF
-      pure ((n % (2 ^ 64)).toUInt64 &&& m)
+      if lnirTypeEq retTy .taggedPtr || lnirTypeEq retTy .objPtr then
+        if !allowInternalObj then
+          throw "[lean-native] Unsupported runtime Nat literal"
+        if decide (n ≤ LeanNative.Runtime.maxSmallNat arch) then
+          pure (LeanNative.Runtime.tagSmallWord n)
+        else
+          throw "[lean-native] internal bridge error: big Nat literal outside the let step"
+      else
+        let m := (scalarWidthMask? retTy arch).getD 0xFFFFFFFFFFFFFFFF
+        pure ((n % (2 ^ 64)).toUInt64 &&& m)
     | .uint8 v => pure v.toUInt64
     | .uint16 v => pure v.toUInt64
     | .uint32 v => pure v.toUInt64
@@ -889,6 +896,23 @@ def wrapConstBytesPure : List (VarId × UInt8) → LNIRCode → LNIRCode
   | [], body => body
   | (z, b) :: rest, body => .letBind z .i64 (.scalar (.constU64 b.toUInt64)) (wrapConstBytesPure rest body)
 
+/-- H3.2-N1: a `Nat` literal bound at a heap type above `maxSmallNat` is a fresh `LeanMPZ` cell. -/
+def isBigNatLit (arch : TargetArch) (retTy : LNIRType) (n : Nat) : Bool :=
+  isHeapPtrType retTy && !decide (n ≤ LeanNative.Runtime.maxSmallNat arch)
+
+/-- H3.2-N1: allocate one fresh `.i64` SSA variable per `LeanMPZ` limb. -/
+def allocConstWordsPure (st : RealBridgeState) : List UInt64 → List (VarId × UInt64) × RealBridgeState
+  | [] => ([], st)
+  | w :: rest =>
+    let (z, st1) := st.freshVar .i64
+    let (zs, st2) := allocConstWordsPure st1 rest
+    ((z, w) :: zs, st2)
+
+/-- H3.2-N1: bind each limb variable of `allocConstWordsPure` to its constant. -/
+def wrapConstWordsPure : List (VarId × UInt64) → LNIRCode → LNIRCode
+  | [], body => body
+  | (z, w) :: rest, body => .letBind z .i64 (.scalar (.constU64 w)) (wrapConstWordsPure rest body)
+
 /-- Lower runtime/erased call arguments for local `.fap` helper calls. -/
 def lowerCallArgsWithErasedPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     List (Lean.Compiler.LCNF.Arg .impure) →
@@ -1062,6 +1086,28 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
           return (wrapConstBytesPure byteVars
             (.letBind tupVar tupTy (.mkTuple (byteVars.map Prod.fst))
               (.letBind dst .objPtr (.allocCtor strLitTag [] [tupVar]) kCode)), st4)
+        | .lit (.nat n) =>
+          -- H3.2-N1: a big `Nat` literal is a fresh `rc = 1` `LeanMPZ` cell (tag 250, no object
+          -- fields, one scalar field per canonical limb), built in-IR; small ones are tagged words.
+          if isBigNatLit ctx.arch rawDeclTy n then
+            let (limbVars, st1) := allocConstWordsPure st (LeanNative.Runtime.natToLimbs n)
+            let (dst, st2) := st1.allocFreshFVar decl.fvarId .objPtr
+            let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+            return (wrapConstWordsPure limbVars
+              (.letBind dst .objPtr (.allocCtor LeanNative.Runtime.leanMPZTag [] (limbVars.map Prod.fst)) kCode), st3)
+          else
+            let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
+            let isBox := match decl.value with | .box _ _ _ => true | _ => false
+            let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
+            let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+            match rhs with
+            | .isExclusive _ =>
+              let (exclVar, st3) := st2.freshVar .i1
+              let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
+              return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
+            | _ =>
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+              return (.letBind dst ty rhs kCode, st3)
         | _ =>
           let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
           let isBox := match decl.value with | .box _ _ _ => true | _ => false

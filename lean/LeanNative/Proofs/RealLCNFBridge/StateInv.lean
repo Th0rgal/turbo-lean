@@ -534,6 +534,26 @@ theorem allocConstBytesPure_mono :
     refine ⟨Nat.le_trans hbase hnR, fun u hu => ?_, hfR.trans hst1Eq.1, haR.trans hst1Eq.2.1, hjR.trans hst1Eq.2.2⟩
     rw [htR u (Nat.lt_of_lt_of_le hu hbase), hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl
 
+theorem allocConstWordsPure_mono :
+    ∀ (ws : List UInt64) (st : RealBridgeState),
+      let (_, st1) := allocConstWordsPure st ws
+      st.nextVarId ≤ st1.nextVarId ∧
+      (∀ u, u < st.nextVarId → st1.getVarType u = st.getVarType u) ∧
+      st1.fvarMap = st.fvarMap ∧
+      st1.activeCtor = st.activeCtor ∧
+      st1.jpDecls = st.jpDecls
+  | [], st => ⟨Nat.le_refl _, fun _ _ => rfl, rfl, rfl, rfl⟩
+  | _ :: rest, st => by
+    dsimp only [allocConstWordsPure]
+    rcases freshVar_spec st .i64 with ⟨_, hfvNext, hfvTy, _, _, _⟩
+    have hst1Eq : (st.freshVar .i64).2.fvarMap = st.fvarMap ∧
+        (st.freshVar .i64).2.activeCtor = st.activeCtor ∧
+        (st.freshVar .i64).2.jpDecls = st.jpDecls := ⟨rfl, rfl, rfl⟩
+    rcases allocConstWordsPure_mono rest (st.freshVar .i64).2 with ⟨hnR, htR, hfR, haR, hjR⟩
+    have hbase : st.nextVarId ≤ (st.freshVar .i64).2.nextVarId := by rw [hfvNext]; exact Nat.le_succ _
+    refine ⟨Nat.le_trans hbase hnR, fun u hu => ?_, hfR.trans hst1Eq.1, haR.trans hst1Eq.2.1, hjR.trans hst1Eq.2.2⟩
+    rw [htR u (Nat.lt_of_lt_of_le hu hbase), hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl
+
 theorem lowerCallArgsWithErasedPure_mono (ctx : RealBridgeCtx) :
     ∀ (args : List (Lean.Compiler.LCNF.Arg .impure)) (st st1 : RealBridgeState)
       (vs : List VarId) (zs : List (VarId × LNIRType)),
