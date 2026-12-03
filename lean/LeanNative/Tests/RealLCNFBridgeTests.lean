@@ -163,10 +163,16 @@ private def recJpDecl : Decl .impure :=
 An explicitly requested declaration whose constant kind carries compiled code (a computable
 `defnInfo`/`opaqueInfo`) but that the Stage 1B ingest cannot lower raises a named
 `Unsupported` error instead of being dropped silently — the "imported declarations are
-outside" wording for an imported name, "no impure LCNF form" for a local one; a constant
-with no compiled code (here: a theorem) is skipped silently. Red evidence, both recorded in
-the PR's commit history: one earlier revision accepted `UInt64.add` as an EMPTY module;
-a later one accepted the LOCAL type-alias case below as an empty module too. -/
+outside" wording for an imported name, "no impure LCNF form" for a local one. A request
+that names NO environment constant at all (a CLI typo) throws "Unknown constant". A local
+`opaque` is NOT a refusal case: Lean compiles it (an impure LCNF `code` form over its
+`Inhabited` default; `params=0 value=code`, measured on this branch), so it lowers like any
+computable def. A constant with no compiled code (a theorem, a `noncomputable def`) is
+skipped silently. Red evidence for the older cases lives in revisions that accepted
+`UInt64.add` and the LOCAL type-alias case below as EMPTY modules; the unknown-constant
+case read the same way before its fix (`ingestModuleDecls #[typo]` returned an empty
+module, measured on this branch). The `#eval` block below is the durable regression for
+all of these. -/
 
 private theorem l1NonCodeProbe : True := trivial
 
@@ -174,6 +180,15 @@ private theorem l1NonCodeProbe : True := trivial
     and the LCNF pipeline compiles no impure form for a `Type`-valued definition
     (measured on this branch). -/
 private def l1TypeAliasProbe : Type := UInt64
+
+/-- A local `opaque`: `opaqueInfo` IS compiled code (Lean implements it through its
+    `Inhabited` default), so the ingest lowers it — not private, because the module-level
+    helper filter drops private names and would turn this into a filter test instead. -/
+opaque l1OpaqueProbe : UInt64
+
+/-- A local `noncomputable def`: `defnInfo`, but `Lean.isNoncomputable` — no code is
+    generated, so an explicit request is skipped like a theorem. -/
+private noncomputable def l1NoncompProbe : UInt64 := Classical.choice ⟨42⟩
 
 private def expectIngestThrows (names : Array Lean.Name) (tag expected : String) :
     Lean.CoreM Unit := do
@@ -194,10 +209,20 @@ private def expectIngestThrows (names : Array Lean.Name) (tag expected : String)
   expectIngestThrows #[``UInt64.add] "l1_f4_imported" "imported declarations are outside"
   -- local declaration with a compiled-code kind but no impure LCNF form
   expectIngestThrows #[``l1TypeAliasProbe] "l1_f4_local" "no impure LCNF form"
+  -- a name that resolves to no constant at all (a CLI typo) fails closed by name
+  expectIngestThrows #[`LeanNative.Tests.l1NoSuchConstantProbe] "l1_f5_unknown" "Unknown constant"
+  -- a local `opaque` has compiled code AND an impure LCNF form, so it lowers (one decl)
+  let mOp ← ingestModuleDecls #[``l1OpaqueProbe] "l1_f5_opaque" .x86_64 false
+  unless mOp.decls.length == 1 do
+    Lean.throwError s!"opaque did not lower to one declaration: {mOp.decls.map (·.name)}"
   -- a constant with no compiled code stays silently skipped
   let m ← ingestModuleDecls #[``l1NonCodeProbe] "l1_f4_noncode" .x86_64 false
   unless m.decls.isEmpty do
     Lean.throwError "non-code constant unexpectedly lowered"
+  -- a `noncomputable def` carries no compiled code: skipped the same way
+  let mNc ← ingestModuleDecls #[``l1NoncompProbe] "l1_f5_noncomp" .x86_64 false
+  unless mNc.decls.isEmpty do
+    Lean.throwError "noncomputable def unexpectedly lowered"
 
 /-! ### H1-WIRE: source-semantics jp unfolding
 

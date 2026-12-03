@@ -25,7 +25,8 @@ def ingestLCNFImpureDecl (decl : Lean.Compiler.LCNF.Decl .impure)
 
 /-- Ingest the named declarations that have a local impure LCNF form. A requested name with
     compiled code but no such form makes the whole call throw, naming the declaration
-    (imported names get their own message); constants with no compiled code are skipped. -/
+    (imported names get their own message); a name that resolves to no constant at all
+    throws "Unknown constant"; constants with no compiled code are skipped. -/
 def ingestModuleDecls (declNames : Array Lean.Name) (moduleName : String := "LeanNative.Ingested")
     (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false) :
     Lean.CoreM LNIRModule :=

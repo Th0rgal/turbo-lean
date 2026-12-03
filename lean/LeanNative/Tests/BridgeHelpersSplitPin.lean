@@ -14,24 +14,33 @@ correctly private declaration and equally for a deleted one, and its public chec
 not see leftover public declarations. This version derives the ACTUAL inventory from the
 environment and compares both directions:
 
-- Public side: every constant declared in the six helper modules whose name is not private
-  and not `Name.isInternalDetail` must equal `expectedPublicDecls` AS A SET — a deletion or
-  rename fails the "missing" check, a new or leftover declaration fails the "not in the
-  pin" check. The set deliberately includes structure machinery (`mk`, projections,
-  `casesOn`, derived instances): deleting a `BridgeState` field (the r1 slim) is exactly
-  the class of change this pin must notice.
+- Public side: every constant declared in the six helper modules whose name is not
+  private, not `Name.isInternalDetail` and not `isToolchainGeneratedName` must equal
+  `expectedPublicDecls` AS A SET — a deletion or rename fails the "missing" check, a new
+  or leftover declaration fails the "not in the pin" check. The set keeps the STABLE
+  structure machinery (`mk`, the projections, the `deriving`-declared instance names):
+  deleting a `BridgeState` field (the r1 slim) is exactly the class of change this pin
+  must notice, and the field's projection is what notices it. The TOOLCHAIN-GENERATED
+  machinery (`casesOn`/`rec`/`recOn`/`noConfusion*`/`ctorIdx`, the
+  `inj`/`injEq`/`sizeOf_spec` lemmas, the deriving sub-definitions under `inst*` names) is
+  filtered out: those names come from Lean's elaborators, so a toolchain bump can rename
+  or re-shape them with no change to the helpers, and pinning them coupled the pin to the
+  compiler (review part-8 F7 — which also found four hand-merge duplicates the set
+  comparison hid; the list is regenerated, not hand-merged).
 - Private side: each name in `expectedPrivateDecls` must RESOLVE from the modules'
   constants through `privateToUserName?` (existence — a deleted private fails) and must
   not be visible as a public name (the leak check).
 
-Red-first evidence (recorded in the PR's commit history): a scratch copy of this checker with a planted
-deleted name (`compressScalarCode` / `initialSeenVarsForCode`) fails the missing checks,
-and a copy with `BridgeM` omitted from the list fails the leftover check, on the same
-build that passes the true lists.
+Red-first evidence: a scratch copy of this checker with a planted deleted name
+(`compressScalarCode` / `initialSeenVarsForCode`) fails the missing checks, and a copy
+with `BridgeM` omitted from the list fails the leftover check, on the same build that
+passes the true lists. Re-run those two plants after any checker edit; the durable gate is
+this file's own `#eval`, which fails the build on any drift.
 
 Regenerate `expectedPublicDecls` after an intentional inventory change with the same
 derivation this file runs: iterate `env.constants`, keep names whose module index is one
-of `helperModules`, drop private names and `isInternalDetail` names, sort by `quickCmp`.
+of `helperModules`, drop private names, `isInternalDetail` names and
+`isToolchainGeneratedName` names, sort by `quickCmp`.
 -/
 
 def helperModules : List Name := [
@@ -42,37 +51,59 @@ def helperModules : List Name := [
   `LeanNative.IR.BridgeHelpers.RealBridgeCtxAndSlices,
   `LeanNative.IR.BridgeHelpers.DeclIngestAndValidation ]
 
+/-- Toolchain-generated structure/recursor/deriving machinery, by name shape. These names
+    come from Lean's `structure` and `deriving` elaborators, so a toolchain bump can rename
+    or re-shape them with no change to the helpers. Field DELETIONS are still caught: every
+    projection (`BridgeState.nextVarId`, …) is a plain name this filter keeps, as are the
+    constructors (`.mk`) and the instance names themselves (`instReprLCNFDeclMetadata`, …),
+    so a removed field or `deriving` clause still fails the pin. The deriving
+    sub-definitions (`.repr`/`.default`/`.decEq`/`.beq`) are filtered only under an `inst*`
+    parent, so a hand-written `Foo.default` stays pinned. -/
+def isToolchainGeneratedName : Name → Bool
+  | .str p s =>
+    s == "casesOn" || s == "rec" || s == "recOn" || s == "brecOn" || s == "binductionOn" ||
+    s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" ||
+    s == "sizeOf_spec" || s == "injEq" || s == "inj" ||
+    ((s == "repr" || s == "default" || s == "decEq" || s == "beq") &&
+      (match p with | .str _ ps => ps.startsWith "inst" | _ => false))
+  | _ => false
+
 def expectedPublicDecls : List Name := [
   `LeanNative.IR.BridgeM,
   `LeanNative.IR.isSupportedParamOrRetType,
   `LeanNative.IR.BridgeState.selfDeclName,
-  `LeanNative.IR.BridgeState.casesOn,
+  `LeanNative.IR.LCNFDeclMetadata.initReason,
   `LeanNative.IR.lowerImpureType,
   `LeanNative.IR.getLCNFDeclMetadata,
   `LeanNative.IR.instantiateInductExprParams,
+  `LeanNative.IR.isPayloadSumType,
   `LeanNative.IR.letValueCallsTarget,
   `LeanNative.IR.nullaryEnumScalarType?,
   `LeanNative.IR.hasSimpleGroundDecl,
-  `LeanNative.IR.groundConstLeaves?,
-  `LeanNative.IR.instInhabitedBridgeState.default,
   `LeanNative.IR.collectJmpArgCtors,
+  `LeanNative.IR.recordParamSeedable,
+  `LeanNative.IR.LCNFDeclMetadata.hasForeignImpl,
   `LeanNative.IR.codeHasResidualHeapOrTupleAbiOp,
   `LeanNative.IR.declQualifiesForStage1DHeap,
+  `LeanNative.IR.stage1DSignatureClass.go,
   `LeanNative.IR.instReprLCNFDeclMetadata,
   `LeanNative.IR.isStage1DHeapObjectFieldExpr,
+  `LeanNative.IR.isErasedFieldExpr,
   `LeanNative.IR.BridgeState.nextVarId,
   `LeanNative.IR.ingestImpureDeclViaReal,
+  `LeanNative.IR.relevantCtorFieldTypes?,
   `LeanNative.IR.BridgeState.mk,
+  `LeanNative.IR.collectRecordParamCtorsM,
   `LeanNative.IR.LCNFDeclMetadata.mk,
+  `LeanNative.IR.jpExpansionBudget,
   `LeanNative.IR.attachBaseDeclFactsM,
-  `LeanNative.IR.BridgeState.ctorIdx,
-  `LeanNative.IR.BridgeState.noConfusion,
   `LeanNative.IR.BridgeState.allowStage1DHeap,
   `LeanNative.IR.validateSupportedTypeM,
   `LeanNative.IR.canonClmul64HiRepr,
-  `LeanNative.IR.BridgeState.rec,
+  `LeanNative.IR.stage1DMaxCtorFields,
   `LeanNative.IR.canonEor3Repr,
   `LeanNative.IR.getRcCtorLayoutSpecM,
+  `LeanNative.IR.auxDeclStage1DSigClassM,
   `LeanNative.IR.BridgeState.arch,
   `LeanNative.IR.collectCodeLocalCallees,
   `LeanNative.IR.freshBridgeVar,
@@ -80,70 +111,60 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.instDecidableEqLCNFDeclMetadata,
   `LeanNative.IR.nameHasCompilerAuxComponent,
   `LeanNative.IR.LCNFDeclMetadata.mangledSymbol,
-  `LeanNative.IR.LCNFDeclMetadata.initReason,
-  `LeanNative.IR.LCNFDeclMetadata.hasForeignImpl,
-  `LeanNative.IR.isSupportedStage1DHeapAdtExprAux,
-  `LeanNative.IR.isSupportedStage1DHeapAdtExprAux.checkCtorFields,
   `LeanNative.IR.collectFVarCtors,
   `LeanNative.IR.tyContainsUSize,
   `LeanNative.IR.declsHaveMutualCycle,
   `LeanNative.IR.mangleDeclName,
+  `LeanNative.IR.codeHasHeapAdtOp,
   `LeanNative.IR.tryLowerGfSimdIntrinsic,
   `LeanNative.IR.eraseBinderNamesAndPrefix,
   `LeanNative.IR.isCompilerGeneratedAuxDecl,
-  `LeanNative.IR.BridgeState.mk.noConfusion,
   `LeanNative.IR.isClosureOrRuntimeNatExpr,
+  `LeanNative.IR.jpExpandedSize,
   `LeanNative.IR.LCNFDeclMetadata.isExtern,
   `LeanNative.IR.collectLetValueFVarsImpure,
-  `LeanNative.IR.instInhabitedLCNFDeclMetadata.default,
   `LeanNative.IR.canonGf2AffineGoRepr,
+  `LeanNative.IR.stage1DSigSlotClass,
   `LeanNative.IR.collectDeclExplicitParamTypesM,
   `LeanNative.IR.checkEnvConstSignatureM,
   `LeanNative.IR.isWordFactTy,
-  `LeanNative.IR.BridgeState.mk.inj,
   `LeanNative.IR.substScalarExprVars,
   `LeanNative.IR.buildRealBridgeCtxM,
-  `LeanNative.IR.LCNFDeclMetadata.mk.inj,
-  `LeanNative.IR.LCNFDeclMetadata.mk.sizeOf_spec,
   `LeanNative.IR.declsHaveMutualCycle.reaches,
+  `LeanNative.IR.stage1DRecordBoxed,
   `LeanNative.IR.LCNFDeclMetadata.declName,
   `LeanNative.IR.validateIngestedModule,
   `LeanNative.IR.filterNonInternalHelperDecls,
   `LeanNative.IR.instInhabitedBridgeState,
   `LeanNative.IR.normalizeIntrinsicDecl,
   `LeanNative.IR.normalizeEmbeddedSliceGetBangAux,
-  `LeanNative.IR.instDecidableEqLCNFDeclMetadata.decEq,
   `LeanNative.IR.«termCanon_decl_repr%_:_»,
   `LeanNative.IR.lowerBridgeType,
-  `LeanNative.IR.BridgeState.noConfusionType,
   `LeanNative.IR.checkEnvConstSignatureM.go,
-  `LeanNative.IR.LCNFDeclMetadata.noConfusion,
+  `LeanNative.IR.relevantCtorFieldTypes?.go,
   `LeanNative.IR.collectDeclVarTys,
   `LeanNative.IR.BridgeState.fvarToVar,
+  `LeanNative.IR.isSupportedStage1DHeapAdtExprAux,
   `LeanNative.IR.codeAstFuel,
   `LeanNative.IR.collectEnvExplicitParamTypes,
   `LeanNative.IR.LCNFDeclMetadata,
   `LeanNative.IR.canonClmul64Repr,
   `LeanNative.IR.checkBridgeType,
   `LeanNative.IR.expandCompilerAuxDecls,
-  `LeanNative.IR.LCNFDeclMetadata.recOn,
   `LeanNative.IR.LCNFDeclMetadata.isSimpleGround,
   `LeanNative.IR.lowerImpureType.dropParams,
   `LeanNative.IR.trustedGfSimdIntrinsicOp,
-  `LeanNative.IR.instBEqLCNFDeclMetadata.beq,
   `LeanNative.IR.BridgeState.varTypes,
   `LeanNative.IR.ingestModuleDeclsWith,
-  `LeanNative.IR.LCNFDeclMetadata.mk.noConfusion,
   `LeanNative.IR.getVarType,
   `LeanNative.IR.canonGf2AffineRepr,
   `LeanNative.IR.exprCodomainIsProp,
-  `LeanNative.IR.LCNFDeclMetadata.rec,
+  `LeanNative.IR.isClosureTypeExpr,
   `LeanNative.IR.instBEqLCNFDeclMetadata,
   `LeanNative.IR.RcCtorLayoutSpec,
-  `LeanNative.IR.LCNFDeclMetadata.noConfusionType,
-  `LeanNative.IR.BridgeState.recOn,
-  `LeanNative.IR.LCNFDeclMetadata.casesOn,
+  `LeanNative.IR.stage1DSignatureClass,
   `LeanNative.IR.BridgeState.localDeclNames,
+  `LeanNative.IR.isSupportedStage1DHeapAdtExprAux.checkCtorFields,
   `LeanNative.IR.factVarsInScope,
   `LeanNative.IR.BridgeState,
   `LeanNative.IR.isClosedConstHelperName,
@@ -151,53 +172,29 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.isExclFactTy,
   `LeanNative.IR.lowerImpureType.collectFields,
   `LeanNative.IR.canonClmul64HiGoRepr,
+  `LeanNative.IR.isStage1DOpaqueObjFieldExprAux,
   `LeanNative.IR.checkImpureLetTypesM,
   `LeanNative.IR.isSupportedScalarOrFloat,
-  `LeanNative.IR.BridgeState.mk.injEq,
+  `LeanNative.IR.isStage1DOpaqueObjFieldExpr,
   `LeanNative.IR.exprCodomainIsProp.returnsProp,
   `LeanNative.IR.mangleDeclNameInEnv,
   `LeanNative.IR.codeHasSelfTailCall,
   `LeanNative.IR.isSignedScalarTypeExpr,
+  `LeanNative.IR.recoverParamType,
   `LeanNative.IR.collectLetCtors,
   `LeanNative.IR.normalizeEmbeddedSliceGetBang,
-  `LeanNative.IR.isStage1DHeapFieldExpr,
-  `LeanNative.IR.isErasedFieldExpr,
-  `LeanNative.IR.relevantCtorFieldTypes?,
-  `LeanNative.IR.isStage1DOpaqueObjFieldExprAux,
-  `LeanNative.IR.isStage1DOpaqueObjFieldExpr,
-  `LeanNative.IR.isSupportedStage1DHeapAdtExpr,
-  `LeanNative.IR.stage1DRecordBoxed,
-  `LeanNative.IR.stage1DMaxCtorFields,
-  `LeanNative.IR.stage1DSigSlotClass,
-  `LeanNative.IR.stage1DSignatureClass,
-  `LeanNative.IR.stage1DSignatureClass.go,
-  `LeanNative.IR.jpExpansionBudget,
-  `LeanNative.IR.jpExpandedSize,
-  `LeanNative.IR.relevantCtorFieldTypes?.go,
-  `LeanNative.IR.isClosureTypeExpr,
   `LeanNative.IR.isRuntimeNatTypeExpr,
-  `LeanNative.IR.BridgeState.allowClosures,
-  `LeanNative.IR.isSupportedStage1DHeapAdtExprAux,
-  `LeanNative.IR.isSupportedStage1DHeapAdtExprAux.checkCtorFields,
+  `LeanNative.IR.declQualifiesForStage1DHeapM,
+  `LeanNative.IR.isStage1DHeapFieldExpr,
+  `LeanNative.IR.stage1DQualifies,
+  `LeanNative.IR.isSupportedStage1DHeapAdtExpr,
   `LeanNative.IR.internFVar,
   `LeanNative.IR.pureCodeAstFuel,
-  `LeanNative.IR.isPayloadSumType,
-  `LeanNative.IR.codeHasHeapAdtOp,
-  `LeanNative.IR.stage1DQualifies,
-  `LeanNative.IR.auxDeclStage1DSigClassM,
-  `LeanNative.IR.declQualifiesForStage1DHeapM,
-  `LeanNative.IR.recoverParamType,
-  `LeanNative.IR.recordParamSeedable,
-  `LeanNative.IR.collectRecordParamCtorsM,
   `LeanNative.IR.exprUsesSignedScalarType,
   `LeanNative.IR.declUsesSignedScalarTransitively,
-  `LeanNative.IR.BridgeState.mk.sizeOf_spec,
-  `LeanNative.IR.LCNFDeclMetadata.ctorIdx,
-  `LeanNative.IR.LCNFDeclMetadata.mk.injEq,
-  `LeanNative.IR.LCNFDeclMetadata.initReason,
-  `LeanNative.IR.LCNFDeclMetadata.hasForeignImpl,
+  `LeanNative.IR.BridgeState.allowClosures,
+  `LeanNative.IR.groundConstLeaves?,
   `LeanNative.IR.collectEnvExplicitParamTypes.go,
-  `LeanNative.IR.instReprLCNFDeclMetadata.repr,
   `LeanNative.IR.isRawPtrFactTy
 ]
 
@@ -229,7 +226,7 @@ def checkBridgeHelpersSplitPin : CoreM Unit := do
         match privateToUserName? n with
         | some u => privUser := privUser.insert u
         | none =>
-          if !n.isInternalDetail then
+          if !n.isInternalDetail && !isToolchainGeneratedName n then
             actualPub := actualPub.push n
   let expectedSet : Std.HashSet Name := expectedPublicDecls.foldl (fun s n => s.insert n) {}
   let actualSet : Std.HashSet Name := actualPub.foldl (fun s n => s.insert n) {}

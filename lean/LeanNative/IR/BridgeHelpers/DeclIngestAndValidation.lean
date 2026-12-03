@@ -161,7 +161,14 @@ def ingestModuleDeclsWith (ingestImpure : Lean.Compiler.LCNF.Decl .impure → Ar
       -- entries, which mislabeled imported names as "no impure LCNF form", and they add
       -- nothing the kind check misses (projections are `defnInfo` too). The whole module
       -- ingest throws; there is no per-declaration fallback here.
-      let hasCode := match env.find? name with
+      let info? := env.find? name
+      -- A name that resolves to no constant at all (a CLI typo) is the most direct
+      -- "explicit request dropped silently" shape: before this check it fell through the
+      -- compiled-code kind test and the ingest returned an empty module with no error
+      -- (measured; `Tests/RealLCNFBridgeTests.lean` pins the throw).
+      if info?.isNone then
+        Lean.throwError s!"[lean-native] Unknown constant `{name}`: the ingest request names no constant in the environment"
+      let hasCode := match info? with
         | some (.defnInfo _) | some (.opaqueInfo _) => !Lean.isNoncomputable env name
         | _ => false
       if hasCode then
@@ -170,7 +177,9 @@ def ingestModuleDeclsWith (ingestImpure : Lean.Compiler.LCNF.Decl .impure → Ar
         else
           Lean.throwError s!"[lean-native] Unsupported declaration `{name}`: no impure LCNF form"
     -- constants whose kind carries no compiled code (theorems, axioms, inductives and
-    -- constructors, noncomputable defs) are skipped silently
+    -- constructors, noncomputable defs) are skipped silently; a local `opaque` never
+    -- reaches this arm — Lean compiles it (its `Inhabited` default), so it has an impure
+    -- LCNF form and lowers above
   let rawMod : LNIRModule := { moduleName := moduleName, decls := decls }
   validateIngestedModule rawMod
   filterNonInternalHelperDecls env rawPairs arch (normalizeAndInlineLocalDefs rawMod)
