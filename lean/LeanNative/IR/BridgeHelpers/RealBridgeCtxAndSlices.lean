@@ -345,7 +345,7 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if let some (.inductInfo ival) := env.find? cval.induct then
         if ival.ctors.length == 1 && !ival.isRec && ival.numIndices == 0 && cval.numFields ≥ 1 && cval.numFields ≤ 8 then
           tupleStructCtors := tupleStructCtors ++ [(cname, cval.numFields)]
-      if st.allowStage1DHeap && cval.numFields ≥ 1 && cval.numFields ≤ 8 then
+      if st.allowStage1DHeap && cval.numFields ≥ 1 && cval.numFields ≤ stage1DMaxCtorFields then
         -- H3.1-C1: a heap layout only for a constructor Lean really boxes; a trivial structure
         -- (unboxed to its one relevant field) or an unknown verdict gets none.
         let single := match env.find? cval.induct with
@@ -475,6 +475,122 @@ def attachBaseDeclFactsM (declName : Lean.Name) (d : LNIRDecl) : Lean.CoreM LNIR
   let merged := (sigFacts ++ baseFacts).foldl LeanNative.IR.consFact d.retainedFacts
   return { d with retainedFacts := merged }
 
+/-- H3.1 Slice 5: `typeName` is a sum type with a payload (≥ 2 constructors, one of them with
+    fields), so its values are always heap objects (`Option`, `List`, `Except`, …), never a
+    scalar, a tuple or a slice. -/
+def isPayloadSumType (env : Lean.Environment) (typeName : Lean.Name) : Bool :=
+  match env.find? typeName with
+  | some (.inductInfo ival) =>
+    typeName != ``Bool && ival.numIndices == 0 && ival.ctors.length ≥ 2 &&
+      ival.ctors.any fun c => match env.find? c with
+        | some (.ctorInfo cval) => cval.numFields ≥ 1
+        | _ => false
+  | _ => false
+
+/-- H3.1 Slice 5: the impure body builds a payload constructor of, or dispatches on, a payload sum
+    type (`isPayloadSumType`). -/
+partial def codeHasHeapAdtOp (env : Lean.Environment) : Lean.Compiler.LCNF.Code .impure → Bool
+  | .let decl k =>
+    let here := match decl.value with
+      | .ctor info args _ =>
+        !args.isEmpty && match env.find? info.name with
+          | some (.ctorInfo cval) => isPayloadSumType env cval.induct
+          | _ => false
+      | _ => false
+    here || codeHasHeapAdtOp env k
+  | .jp decl k | .fun decl k _ => codeHasHeapAdtOp env decl.value || codeHasHeapAdtOp env k
+  | .cases c => isPayloadSumType env c.typeName || c.alts.any fun alt => codeHasHeapAdtOp env alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => codeHasHeapAdtOp env k
+  | .jmp .. | .return _ | .unreach _ => false
+
+/-- H3.1 Slice 5: Stage 1D qualification of a declaration from its signature classes (`none` when a
+    parameter or the return type is inadmissible, `some hasHeap` otherwise, see
+    `stage1DSignatureClass`) and whether its body has a heap ADT operation. A slice (`ByteArray`,
+    `FloatArray`) or scalar tuple slot is always inadmissible, so such a declaration stays Stage 1B
+    and keeps its `.sarray`/`.tuple` parameters. -/
+def stage1DQualifies (sigClass : Option Bool) (bodyHasHeapOp : Bool) : Bool :=
+  match sigClass with
+  | some hasHeap => hasHeap || bodyHasHeapOp
+  | none => false
+
+/-- H3.1 Slice 5: the signature class of a compiler-synthesised declaration (`_redArg`, `_closed_N`,
+    `_lam_N`, specialisations), which has no kernel constant, read from its mono-phase LCNF types:
+    `none` if a parameter or the return type lowers to a slice or a scalar tuple, or is otherwise not
+    a Stage 1D slot. Erased parameters (types, proofs, `lcErased`) are skipped. `none` too when the
+    mono declaration is unavailable. -/
+def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) : Lean.CoreM (Option Bool) := do
+  let env ← getEnv
+  let some md ← Lean.Compiler.LCNF.getMonoDecl? declName | return none
+  let slot (e : Lean.Expr) : Option Bool :=
+    let ty := lowerImpureType e (some env)
+    if isSupportedSliceType ty || ty matches .tuple _ then none
+    else if ty == .unit || isErasedFieldExpr env e then some false
+    else if ty == .objPtr || ty == .taggedPtr then
+      if isRuntimeNatTypeExpr e then some false else some true
+    else stage1DSigSlotClass env arch e
+  let paramClasses := md.params.toList.map fun p => slot p.type
+  let all := paramClasses ++ [slot md.type.getForallBody]
+  return all.foldl (fun acc c => acc.bind fun h => c.map (h || ·)) (some false)
+
+/-- H3.1 Slice 5: whether `decl` lowers as Stage 1D (`allowRcAdt` and not exported assumed by the
+    caller). A kernel declaration qualifies by its signature (`declQualifiesForStage1DHeap`), or by
+    an admissible heap-free signature together with a heap ADT operation in its body; a
+    compiler-synthesised one by its mono-phase signature (`auxDeclStage1DSigClassM`) the same way. -/
+def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch) :
+    Lean.CoreM Bool := do
+  let env ← getEnv
+  if (Lean.getExportNameFor? env decl.name).isSome || LeanNative.Runtime.hasForeignImpl env decl.name then
+    return false
+  let bodyHeap := match decl.value with
+    | .code c => codeHasHeapAdtOp env c
+    | .extern _ => false
+  match env.find? decl.name with
+  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type) bodyHeap
+  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch) bodyHeap
+
+/-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
+    kernel-signature type `envTy?`. A `ByteArray`/`FloatArray` slice always recovers its `.sarray`
+    type; a scalar tuple recovers `.tuple` only outside Stage 1D (a Stage 1D declaration keeps the
+    boxed pair it receives). -/
+def recoverParamType (isStage1DHeap : Bool) (rawTy : LNIRType) (envTy? : Option LNIRType) : LNIRType :=
+  if rawTy == .objPtr || rawTy == .taggedPtr then
+    match envTy? with
+    | some (.tuple fs) => if isStage1DHeap then rawTy else .tuple fs
+    | some (.sarray .i8) => .sarray .i8
+    | some (.sarray .f64) => .sarray .f64
+    | _ => rawTy
+  else rawTy
+
+/-- H3.1 Slice 5: a parameter of single-constructor type is seeded into `knownFVarCtors` only when
+    the type is a Stage 1D heap record and Lean does not unbox it (`trivial`: `hasTrivialStructure?`
+    or `hasTrivialImpureStructure?` is `some`, or the check failed). -/
+def recordParamSeedable (isHeapRecord trivial : Bool) : Bool :=
+  isHeapRecord && !trivial
+
+/-- H3.1 Slice 5: `(p, C)` for each parameter whose mono-phase type is a Stage 1D record (a
+    single-constructor heap ADT `T` with constructor `C`, which Lean does not unbox:
+    `hasTrivialStructure? T` and `hasTrivialImpureStructure? T` are `none`), so `.sproj`/`.uproj`
+    on the parameter resolves its layout without an enclosing `cases`. -/
+def collectRecordParamCtorsM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch) :
+    Lean.CoreM (List (Lean.FVarId × Lean.Name)) := do
+  let env ← getEnv
+  let some md ← Lean.Compiler.LCNF.getMonoDecl? decl.name | return []
+  if md.params.size != decl.params.size then return []
+  let mut out : List (Lean.FVarId × Lean.Name) := []
+  for (p, mp) in decl.params.toList.zip md.params.toList do
+    let some typeName := mp.type.getAppFn.constName? | continue
+    let some (.inductInfo ival) := env.find? typeName | continue
+    let [ctorName] := ival.ctors | continue
+    let trivial ← try
+        let mono ← Lean.Compiler.LCNF.hasTrivialStructure? typeName
+        let imp ← Lean.Compiler.LCNF.hasTrivialImpureStructure? typeName
+        pure (mono.isSome || imp.isSome)
+      catch _ => pure true
+    if recordParamSeedable (isSupportedStage1DHeapAdtExpr env arch mp.type) trivial then
+      out := out ++ [(p.fvarId, ctorName)]
+  return out
+
 /-- Delegate `Decl .impure` lowering to `RealLCNFBridge.lowerRealLCNFDeclWithState`, whose declaration is
     `lowerRealLCNFDecl`'s (`lowerRealLCNFDeclWithState_fst`, backed by `lowerRealLCNFDecl_sound`). -/
 def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
@@ -489,8 +605,9 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
   if metaInfo.hasForeignImpl then
     Lean.throwError s!"[lean-native] Unsupported declaration `{decl.name}` with a foreign implementation ({metaInfo.initReason.tag}) in Stage 1B"
   let isExported := (Lean.getExportNameFor? env decl.name).isSome
-  checkEnvConstSignatureM env decl.name arch isExported
-  let isStage1DHeap := allowRcAdt && !isExported && declQualifiesForStage1DHeap env decl.name arch
+  let isStage1DHeap ← if allowRcAdt && !isExported then declQualifiesForStage1DHeapM decl arch else pure false
+  checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap
+  let recordParamCtors ← if isStage1DHeap then collectRecordParamCtorsM decl arch else pure []
   let initSt : BridgeState := {
     mangledSymbol := metaInfo.mangledSymbol, isSimpleGround := metaInfo.isSimpleGround,
     selfDeclName := decl.name, localDeclNames := localDeclNames, arch := arch,
@@ -505,14 +622,7 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     let mut pIdx : Nat := 0
     for p in decl.params do
       let rawPTy ← lowerBridgeType p.type
-      let pTy :=
-        if !isStage1DHeap && (rawPTy == .objPtr || rawPTy == .taggedPtr) then
-          match envParamTys[pIdx]? with
-          | some (.tuple fs) => .tuple fs
-          | some (.sarray .i8) => .sarray .i8
-          | some (.sarray .f64) => .sarray .f64
-          | _ => rawPTy
-        else rawPTy
+      let pTy := recoverParamType isStage1DHeap rawPTy envParamTys[pIdx]?
       let forceEmbeddedBorrow := isSupportedSliceType pTy && isExported && arch.isFreestandingEmbedded
       if isSupportedSliceType pTy && !p.borrow && !forceEmbeddedBorrow then
         Lean.throwError s!"[lean-native] Non-borrowed slice parameter `{p.binderName}` in `{decl.name}` requires borrow (@&)"
@@ -550,7 +660,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       let expanded := jpExpandedSize {} c
       if expanded > jpExpansionBudget then
         Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"
-      let knownCtors := collectFVarCtors c
+      let knownCtors := recordParamCtors.foldl (fun m (f, n) => if m.contains f then m else m.insert f n)
+        (collectFVarCtors c)
       let typeExprs := decl.type :: (decl.params.toList.map (·.type) ++ collectCodeTypeExprs [] c)
       let (ctors, callees) := collectCodeCtorAndCalleeNames [] [] c
       let ctx ← buildRealBridgeCtxM typeExprs (ctors ++ knownCtors.toList.map Prod.snd)

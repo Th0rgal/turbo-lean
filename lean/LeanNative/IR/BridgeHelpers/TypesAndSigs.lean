@@ -354,6 +354,15 @@ def isStage1DOpaqueObjFieldExprAux (env : Lean.Environment) : Nat → Lean.Expr 
 def isStage1DOpaqueObjFieldExpr (env : Lean.Environment) (e : Lean.Expr) : Bool :=
   isStage1DOpaqueObjFieldExprAux env 4 e
 
+/-- H3.1 Slice 5: a single-constructor type is a Stage 1D record only when its impure lowering is a
+    boxed object. `Prod`/`MProd`/`PProd` of scalars lower to `.tuple` and stay Stage 1B tuples. -/
+def stage1DRecordBoxed (env : Lean.Environment) (e : Lean.Expr) : Bool :=
+  lowerImpureType e (some env) == .objPtr
+
+/-- H3.1 Slice 5: the most constructor fields a Stage 1D heap layout admits (`objSlots ≤ 255` and
+    `8 · scalarSlots ≤ 1024` of the LLVM leaf then hold for every admitted constructor). -/
+def stage1DMaxCtorFields : Nat := 32
+
 /-- Fuel-bounded H3.1 recogniser of a Stage 1D heap ADT. `fuel` bounds how many distinct
     inductives a field chain may visit; `seen` holds the inductives under inspection, so a
     recursive field (`MyList.cons _ (t : MyList)`) or a field of a sibling in the same mutual
@@ -370,7 +379,6 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
     match fn with
     | .const declName _ =>
       if (nullaryEnumScalarType? env e).isSome ||
-         declName == ``Prod || declName == ``MProd || declName == ``PProd ||
          declName == ``Bool || declName == ``Unit || declName == ``PUnit || declName == ``Nat ||
          declName == ``String || declName == ``ByteArray || declName == ``FloatArray || declName == ``Array then
         false
@@ -380,7 +388,7 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
           if ival.numNested != 0 || ival.numIndices != 0 ||
              ival.ctors.isEmpty || ival.ctors.length > 255 || args.length != ival.numParams ||
              (ival.ctors.length == 1 &&
-              (lowerImpureType e (some env) != .objPtr || ival.isUnsafe || ival.isRec ||
+              (!stage1DRecordBoxed env e || ival.isUnsafe || ival.isRec ||
                !(match ival.type.getForallBody with | .sort u => u.isNeverZero | _ => false))) then
             false
           else
@@ -398,9 +406,9 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
               | k + 1, .forallE _ dom body _ =>
                 !dom.hasLooseBVars && checkCtorFields k body &&
                   (isStage1DHeapObjectFieldExpr env arch dom ||
-                   -- C1.2: direct `UIntN`/`USize` fields live in `scalarFields` (`getCtorLayout` usize/scalar slots)
+                   -- C1.2: direct `Bool`/`UIntN`/`USize` fields live in `scalarFields` (`getCtorLayout` slots)
                    (isStage1DHeapFieldExpr env arch dom &&
-                    [LNIRType.i8, .i16, .i32, .i64, .usize].contains (lowerImpureType dom (some env))) ||
+                    [LNIRType.i1, .i8, .i16, .i32, .i64, .usize].contains (lowerImpureType dom (some env))) ||
                    heapAdtField dom || isStage1DOpaqueObjFieldExpr env dom)
               | _, _ => false
             let hasPayload := ival.ctors.any fun cName =>
@@ -419,7 +427,7 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
             hasPayload && notTrivialRecord && ival.ctors.all fun cName =>
               match env.find? cName with
               | some (.ctorInfo cval) =>
-                cval.numFields ≤ 8 &&
+                cval.numFields ≤ stage1DMaxCtorFields &&
                 checkCtorFields cval.numFields (instantiateInductExprParams args cval.numParams cval.type)
               | _ => false
         | _ => false
@@ -428,31 +436,36 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
 def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (e : Lean.Expr) : Bool :=
   isSupportedStage1DHeapAdtExprAux env arch 4 [] e
 
+/-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
+    signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
+    heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
+    requiring Stage 1D (a scalar/tuple, or a runtime `Nat`, which Stage 1B already lowers). -/
+def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr) : Option Bool :=
+  if dom.hasLooseBVars then none
+  else if isSupportedStage1DHeapAdtExpr env arch dom then some true
+  else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom then some false
+  else if isStage1DOpaqueObjFieldExpr env dom then some true
+  else none
+
+/-- H3.1 Slice 5: `some hasHeap` when every explicit parameter and the return type of `type` are
+    admissible Stage 1D slots (`stage1DSigSlotClass`), `hasHeap` telling whether one of them is a
+    heap object; `none` otherwise. -/
+def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : Lean.Expr) : Option Bool :=
+  let rec go (hasHeap : Bool) : Lean.Expr → Option Bool
+    | .forallE _ dom body bi =>
+      if dom.isSort || bi == .instImplicit || bi == .implicit then go hasHeap body
+      else match stage1DSigSlotClass env arch dom with
+        | some h => go (hasHeap || h) body
+        | none => none
+    | retExpr => (stage1DSigSlotClass env arch retExpr).map (hasHeap || ·)
+  go false type
+
 def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch) : Bool :=
   if (Lean.getExportNameFor? env declName).isSome || LeanNative.Runtime.hasForeignImpl env declName then false
   else
     match env.find? declName with
     | none => false
-    | some cinfo =>
-      let rec go (hasAdt : Bool) (t : Lean.Expr) : Bool :=
-        match t with
-        | .forallE _ dom body bi =>
-          if dom.isSort || bi == .instImplicit || bi == .implicit then
-            go hasAdt body
-          else if dom.hasLooseBVars then
-            false
-          else if isSupportedStage1DHeapAdtExpr env arch dom then
-            go true body
-          else if isStage1DHeapFieldExpr env arch dom then
-            go hasAdt body
-          else
-            false
-        | retExpr =>
-          if retExpr.hasLooseBVars then false
-          else if isSupportedStage1DHeapAdtExpr env arch retExpr then true
-          else if isStage1DHeapFieldExpr env arch retExpr then hasAdt
-          else false
-      go false cinfo.type
+    | some cinfo => stage1DSignatureClass env arch cinfo.type == some true
 
 def validateSupportedTypeM (ctx : String) (rawTy : Lean.Expr) (ty : LNIRType) (arch : TargetArch)
     (allowInternalObj : Bool := false) (allowSlice : Bool := false) (allowFloat : Bool := true)
@@ -482,9 +495,9 @@ def getRcCtorLayoutSpecM (ctorName : Lean.Name) : Lean.CoreM RcCtorLayoutSpec :=
              (scalars.qsort (·.1 < ·.1)).toList.map fun (off, ty) => (some off, ty) }
 
 def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
-    (isExported : Bool) : Lean.CoreM Unit := do
+    (isExported : Bool) (isStage1D : Bool := !isExported && declQualifiesForStage1DHeap env declName arch) :
+    Lean.CoreM Unit := do
   let some cinfo := env.find? declName | return ()
-  let isStage1D := !isExported && declQualifiesForStage1DHeap env declName arch
   let rec go (idx : Nat) (t : Lean.Expr) : Lean.CoreM Unit := do
     match t with
     | .forallE pName dom body bi =>
@@ -496,7 +509,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported parameter `{pName}` of `{declName}`" dom dTy arch false arch.isFreestandingEmbedded false
           if dTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple parameter `{pName}` in `{declName}`"
-        else if !(isStage1D && isSupportedStage1DHeapAdtExpr env arch dom) then
+        else if !(isStage1D && stage1DSigSlotClass env arch dom == some true) then
           validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true
         go (idx + 1) body
     | retExpr =>
@@ -506,7 +519,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported return type of `{declName}`" retExpr rTy arch false false false
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
-        else if !(isStage1D && isSupportedStage1DHeapAdtExpr env arch retExpr) then
+        else if !(isStage1D && stage1DSigSlotClass env arch retExpr == some true) then
           validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true
   go 0 cinfo.type
 

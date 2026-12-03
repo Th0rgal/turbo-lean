@@ -620,4 +620,196 @@ private def subtypeOf (t : Expr) : Expr :=
   | some [_, _, _] => pure ()
   | r => Lean.throwError s!"C1Pair relevant fields: {r.map (·.length)}"
 
+/-! H3.1 Slice 5: `Bool` record fields, records with more than 8 fields, `.sproj` on a record
+    parameter, compiler-synthesised aux declarations, and the scalar-tuple / slice guardrails. -/
+
+structure S5Flag where
+  name : String
+  flag : Bool
+  n : UInt64
+
+@[noinline] def s5FlagMk (s : String) (n : UInt64) : S5Flag := ⟨s, n > 3, n * 2⟩
+@[noinline] def s5FlagGet (r : S5Flag) : UInt64 := if r.flag then r.n else 1
+
+structure S5Wide where
+  a0 : UInt64
+  a1 : UInt64
+  a2 : UInt64
+  a3 : UInt64
+  a4 : UInt64
+  a5 : UInt64
+  a6 : UInt64
+  a7 : UInt64
+  a8 : UInt64
+  a9 : UInt64
+
+@[noinline] def s5WideMk (x : UInt64) : S5Wide := ⟨x, x+1, x+2, x+3, x+4, x+5, x+6, x+7, x+8, x+9⟩
+@[noinline] def s5WideSum (w : S5Wide) : UInt64 := w.a0 + w.a5 + w.a9
+
+structure S5TooWide where
+  b0 : UInt64
+  b1 : UInt64
+  b2 : UInt64
+  b3 : UInt64
+  b4 : UInt64
+  b5 : UInt64
+  b6 : UInt64
+  b7 : UInt64
+  b8 : UInt64
+  b9 : UInt64
+  b10 : UInt64
+  b11 : UInt64
+  b12 : UInt64
+  b13 : UInt64
+  b14 : UInt64
+  b15 : UInt64
+  b16 : UInt64
+  b17 : UInt64
+  b18 : UInt64
+  b19 : UInt64
+  b20 : UInt64
+  b21 : UInt64
+  b22 : UInt64
+  b23 : UInt64
+  b24 : UInt64
+  b25 : UInt64
+  b26 : UInt64
+  b27 : UInt64
+  b28 : UInt64
+  b29 : UInt64
+  b30 : UInt64
+  b31 : UInt64
+  b32 : UInt64
+
+structure S5Signed where
+  s : String
+  i : Int8
+
+@[noinline] def s5OptHeadD {α : Type} (d : α) (xs : List α) (k : UInt64) : Option α :=
+  match xs with
+  | [] => if k == 0 then none else some d
+  | x :: _ => some x
+
+@[noinline] def s5PairSwap (p : UInt64 × UInt64) : UInt64 × UInt64 := (p.2, p.1)
+@[noinline] def s5BaFirst (b : @& ByteArray) : UInt64 :=
+  if h : 0 < b.size then (b.get 0 h).toUInt64 else 0
+
+private def s5Ingest (n : Name) : Lean.CoreM LNIRDecl := do
+  let some d ← getLocalImpureDecl? n | Lean.throwError s!"no impure LCNF for {n}"
+  ingestImpureDeclViaReal d #[] .x86_64 true
+
+/-- Run the lowered constructor `mk` on `k` (a `String` parameter, if any, gets a dangling object
+    id that is never read), then the lowered reader `get` on the result. -/
+private def s5Run (mk get : LNIRDecl) (k : UInt64) : Option Val := do
+  let env := match mk.params with
+    | [p] => VarEnv.empty.bind p.id (.u64 k)
+    | [s, p] => (VarEnv.empty.bind s.id (.objPtr 0)).bind p.id (.u64 k)
+    | _ => VarEnv.empty
+  let (o, st) ← (evalCode 4096 env .empty mk.body).toOption
+  let p ← get.params.head?
+  let (r, _) ← (evalCode 4096 (VarEnv.empty.bind p.id o) st get.body).toOption
+  return r
+
+private def u64Pair : Expr := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``UInt64) (mkConst ``UInt64)
+private def strNatPair : Expr := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``String) (mkConst ``Nat)
+
+-- Classification: `Bool` fields, > 8 fields and boxed `Prod`s are records; a scalar `Prod`, a record
+-- of more than 32 fields and one with a signed field are not.
+#eval show Lean.CoreM Unit from do
+  let env ← getEnv
+  let cases : List (String × Expr × Bool) := [
+    ("S5Flag", mkConst ``S5Flag, true),
+    ("S5Wide", mkConst ``S5Wide, true),
+    ("Prod String Nat", strNatPair, true),
+    ("Prod UInt64 UInt64", u64Pair, false),
+    ("S5TooWide", mkConst ``S5TooWide, false),
+    ("S5Signed", mkConst ``S5Signed, false)]
+  for (n, e, want) in cases do
+    unless isSupportedStage1DHeapAdtExpr env .x86_64 e == want do
+      Lean.throwError s!"Slice 5 classification of {n}: expected {want}"
+  unless lowerImpureType u64Pair (some env) matches .tuple [.i64, .i64] do
+    Lean.throwError "Prod UInt64 UInt64 must lower to a scalar tuple"
+
+-- A record with a `Bool` field: the flag lands in an `i8` scalar slot that `.sproj` reads back.
+#eval show Lean.CoreM Unit from do
+  let mk ← s5Ingest ``s5FlagMk
+  let get ← s5Ingest ``s5FlagGet
+  unless s5Run mk get 5 == some (.u64 10) && s5Run mk get 2 == some (.u64 1) do
+    Lean.throwError s!"S5Flag round trip: {reprStr (s5Run mk get 5)} {reprStr (s5Run mk get 2)}"
+
+-- A 10-field record lowers and its fields round-trip (`5 + 10 + 14 + 19 = 44` for `x = 10`).
+#eval show Lean.CoreM Unit from do
+  let mk ← s5Ingest ``s5WideMk
+  let get ← s5Ingest ``s5WideSum
+  unless s5Run mk get 10 == some (.u64 44) do
+    Lean.throwError s!"S5Wide round trip: {reprStr (s5Run mk get 10)}"
+
+-- `.sproj` on a record parameter with no enclosing `cases`: the parameter is seeded with its
+-- constructor, which is what lets `s5WideSum`/`s5FlagGet` lower above.
+#eval show Lean.CoreM Unit from do
+  for (n, c) in [(``s5WideSum, ``S5Wide.mk), (``s5FlagGet, ``S5Flag.mk)] do
+    let some d ← getLocalImpureDecl? n | Lean.throwError s!"no {n}"
+    let seeds ← collectRecordParamCtorsM d .x86_64
+    unless seeds.map (·.2) == [c] do
+      Lean.throwError s!"{n} seeds {seeds.map (·.2)}"
+
+-- A compiler-synthesised `_redArg` over `Option`/`List` qualifies (it has no kernel constant) and
+-- lowers with boxed parameters and return.
+#eval show Lean.CoreM Unit from do
+  let n := Name.str ``s5OptHeadD "_redArg"
+  let some d ← getLocalImpureDecl? n | Lean.throwError "no _redArg"
+  unless (← getEnv).find? n |>.isNone do Lean.throwError "_redArg unexpectedly has a kernel constant"
+  unless ← declQualifiesForStage1DHeapM d .x86_64 do Lean.throwError "_redArg should be Stage 1D"
+  let ld ← s5Ingest n
+  unless ld.params.map (·.ty) == [.taggedPtr, .taggedPtr, .i64] && ld.retTy == .taggedPtr do
+    Lean.throwError s!"_redArg signature {reprStr (ld.params.map (·.ty))} → {reprStr ld.retTy}"
+
+-- Guardrails: a scalar pair stays a Stage 1B `.tuple`, and a `ByteArray` declaration never becomes
+-- Stage 1D (its parameter keeps `.sarray`).
+#eval show Lean.CoreM Unit from do
+  let some dp ← getLocalImpureDecl? ``s5PairSwap | Lean.throwError "no s5PairSwap"
+  if ← declQualifiesForStage1DHeapM dp .x86_64 then Lean.throwError "s5PairSwap must stay Stage 1B"
+  let lp ← s5Ingest ``s5PairSwap
+  unless lp.params.map (·.ty) == [.tuple [.i64, .i64]] do
+    Lean.throwError s!"s5PairSwap params {reprStr (lp.params.map (·.ty))}"
+  let some db ← getLocalImpureDecl? ``s5BaFirst | Lean.throwError "no s5BaFirst"
+  if ← declQualifiesForStage1DHeapM db .x86_64 then Lean.throwError "s5BaFirst must stay Stage 1B"
+
+#guard recoverParamType true .objPtr (some (.sarray .i8)) == .sarray .i8
+#guard recoverParamType true .objPtr (some (.sarray .f64)) == .sarray .f64
+#guard recoverParamType false .objPtr (some (.tuple [.i64, .i64])) == .tuple [.i64, .i64]
+#guard recoverParamType true .objPtr (some (.tuple [.i64, .i64])) == .objPtr
+#guard stage1DQualifies none true == false
+#guard stage1DQualifies (some false) false == false
+#guard stage1DQualifies (some false) true && stage1DQualifies (some true) false
+#guard recordParamSeedable true false && !recordParamSeedable true true && !recordParamSeedable false false
+
+/-! Killed mutants of the Slice 5 guardrails: each property holds for the real helper and fails
+    for its mutant. -/
+
+/-- The scalar `Prod` guard: `Prod UInt64 UInt64` is not a boxed record, `Prod String Nat` is. -/
+private def prodGuardHolds (boxed : Environment → Expr → Bool) : Lean.CoreM Bool := do
+  let env ← getEnv
+  return !boxed env u64Pair && boxed env strNatPair
+
+#eval show Lean.CoreM Unit from do
+  unless ← prodGuardHolds stage1DRecordBoxed do Lean.throwError "prod guard"
+  if ← prodGuardHolds (fun _ _ => true) then Lean.throwError "prod-guard mutant survived"
+
+/-- `.sarray` preservation: a slice parameter keeps its type even in a Stage 1D declaration. -/
+private def sarrayKept (recover : Bool → LNIRType → Option LNIRType → LNIRType) : Bool :=
+  [true, false].all fun s1d =>
+    recover s1d .objPtr (some (.sarray .i8)) == .sarray .i8 &&
+    recover s1d .objPtr (some (.sarray .f64)) == .sarray .f64
+
+#guard sarrayKept recoverParamType
+#guard !sarrayKept fun s1d raw env? => if s1d then raw else recoverParamType s1d raw env?
+
+/-- The trivial-wrapper guard: a type Lean unboxes is never seeded as a record parameter. -/
+private def seedGuardHolds (seed : Bool → Bool → Bool) : Bool :=
+  !seed true true && seed true false && !seed false false
+
+#guard seedGuardHolds recordParamSeedable
+#guard !seedGuardHolds fun heap _ => heap
+
 end LeanNative.Tests.RealLCNFBridgeTests

@@ -73,15 +73,19 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # One is proved; the 28 that call admitted `Nat` operations are covered by
 # `lowerRealLCNFDecl_sound_nat`, not by `lowerRealLCNFDecl_sound`, so they count as
 # `lowered_unproved` (65 -> 93). The proved floors equal the live counts, so any drop fails.
+# H3.1 Slice 5 (Stage 1D gate): `Bool`/wide/boxed-`Prod` records, opaque `String`/`Array`
+# signatures, payload-ADT bodies and compiler-synthesised aux declarations now lower as Stage 1D.
+# `batteries` moves 106 declarations out of rejected (1567 -> 1461): 21 are proved (113 -> 134)
+# and 85 lower without a Stage 1B proof (93 -> 178); `c1` proves 2 more (1097 -> 1099).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (113, 1773),
-            "max_lowered_unproved": 93,
+            "proved_share_floor": (134, 1773),
+            "max_lowered_unproved": 178,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1097, 3699), "max_lowered_unproved": 2582},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2582},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -166,10 +170,10 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "81fa68cd4ee2f6387a360de46f81656a6b9695d0aa0aeeaa902a0f8594e77459",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "f42c7e59434b0b67f5f05fe0f0e6c028f520cdd8701cbca00d725495563187a5",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "a33fd43557bd23a1477ce0cfefde64d529adc298662c4dbe7604f13034d00840",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "b9ad18784d347602f7cdcabce16f366433d5b119e5027349ea756f9781c5d972",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "3243be13975307b9f06e748cb4470ef3383e1c01b7fe33c9cf98b6ffdc8bbc33",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
