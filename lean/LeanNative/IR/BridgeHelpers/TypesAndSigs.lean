@@ -461,19 +461,44 @@ def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else none
 
+/-- H3.2-C2: `e`, under `depth` binders, is an application of a motive: its head is a bound
+    variable whose binder (de Bruijn level) is in `motives`. -/
+def isMotiveApp (motives : List Nat) (depth : Nat) (e : Lean.Expr) : Bool :=
+  match e.consumeMData.getAppFn with
+  | .bvar i => i < depth && motives.contains (depth - 1 - i)
+  | _ => false
+
+/-- H3.2-C2: `dom`, under `depth` binders, is a `match` alternative `(x : α) → … → motive t`: a
+    function type whose result, under its own binders, is a motive application. At runtime it is a
+    closure object (impure type `tobj`), never an erased value. -/
+def isMotiveAltDomain (motives : List Nat) (depth : Nat) (dom : Lean.Expr) : Bool :=
+  let rec go (d : Nat) : Lean.Expr → Bool
+    | .forallE _ _ body _ => go (d + 1) body
+    | .mdata _ e => go d e
+    | e => d > depth && isMotiveApp motives d e
+  go depth dom.consumeMData
+
 /-- H3.1 Slice 5: `some hasHeap` when every explicit parameter and the return type of `type` are
     admissible Stage 1D slots (`stage1DSigSlotClass`), `hasHeap` telling whether one of them is a
-    heap object; `none` otherwise. -/
+    heap object; `none` otherwise. H3.2-C2: with `allowClosures`, a `match` alternative (a closure
+    returning a motive application, `isMotiveAltDomain`) is a heap closure slot and a motive-typed
+    return value is admissible; `motives` holds the de Bruijn levels of erased `α → Sort u` motive
+    binders (a bare `Type` binder is not a motive). -/
 def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : Lean.Expr)
     (allowClosures : Bool := false) : Option Bool :=
-  let rec go (hasHeap : Bool) : Lean.Expr → Option Bool
+  let rec go (hasHeap : Bool) (motives : List Nat) (depth : Nat) : Lean.Expr → Option Bool
     | .forallE _ dom body bi =>
-      if dom.isSort || bi == .instImplicit || bi == .implicit || isErasedMotiveDomain dom then go hasHeap body
+      let motives := if dom.consumeMData.isForall && isErasedMotiveDomain dom then depth :: motives else motives
+      if dom.isSort || bi == .instImplicit || bi == .implicit || isErasedMotiveDomain dom then
+        go hasHeap motives (depth + 1) body
+      else if allowClosures && isMotiveAltDomain motives depth dom then go true motives (depth + 1) body
       else match stage1DSigSlotClass env arch dom allowClosures with
-        | some h => go (hasHeap || h) body
+        | some h => go (hasHeap || h) motives (depth + 1) body
         | none => none
-    | retExpr => (stage1DSigSlotClass env arch retExpr allowClosures).map (hasHeap || ·)
-  go false type
+    | retExpr =>
+      if allowClosures && isMotiveApp motives depth retExpr then some hasHeap
+      else (stage1DSigSlotClass env arch retExpr allowClosures).map (hasHeap || ·)
+  go false [] 0 type
 
 def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
     (allowClosures : Bool := false) : Bool :=
