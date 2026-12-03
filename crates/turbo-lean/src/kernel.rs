@@ -427,9 +427,13 @@ pub fn resolve_kernel_engine_in_workspace_with_policy(
 // ---------------------------------------------------------------------------------------------
 // Base-era selection surface, kept for callers not yet ported to the pinned-binary selection
 // (`pr_verify`'s discovery sites, `lake_build`'s csimp policy, and the kernel CLI test suite).
-// Each of these keeps the exact pre-rewrite behavior; ported call sites use
-// `resolve_kernel_engine_in_workspace_with_policy` and the posture-policy surface instead, and
-// these leave with the callers when their own rewrite lands.
+// Each of these keeps the pre-rewrite behavior, with two deliberate deviations that ride the
+// shared discovery (`discover_con_leche_binary_with_bin_env`): a set but non-UTF-8
+// `TURBO_CON_LECHE_BIN` now fails closed instead of being silently skipped, and a symlinked
+// in-checkout path (env-provided or at the bridge path) is refused instead of followed.
+// Ported call sites use `resolve_kernel_engine_in_workspace_with_policy` and the
+// posture-policy surface instead, and these leave with the callers when their own rewrite
+// lands.
 // ---------------------------------------------------------------------------------------------
 
 /// Base-era selection entry: the three-argument shape without a no-`.git` policy and without
@@ -550,6 +554,15 @@ pub fn probe_con_leche_support_for_selection_with_bin_env(
 /// entries, so selection and execution can never disagree on a discovery policy. A set but
 /// non-UTF-8 value is a reported misconfiguration and fails closed, never a silent skip
 /// (which would let `auto` switch to another binary).
+///
+/// An env-provided path is made absolute WITHOUT resolving symlinks and, when it falls under
+/// the workspace checkout, every component below the checkout is read with `symlink_metadata`
+/// exactly like the bridge search ([`bridge_candidate_under_root`]): a symlink along an
+/// in-checkout path is refused fail-closed, and so is a path whose absolute and canonical
+/// forms disagree about checkout containment (a symlink crossing the checkout boundary).
+/// Following such a link would leave the checkout before the downstream containment gates
+/// (the base-era gate and the pinned-selection identity gate) ever see the path, so neither
+/// gate would fire on a committed symlink.
 pub fn discover_con_leche_binary_with_bin_env(
     workspace_root: Option<&Path>,
     con_leche_bin_env: Option<&OsStr>,
@@ -562,14 +575,69 @@ pub fn discover_con_leche_binary_with_bin_env(
         };
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if is_executable_file(&p) {
-                return Ok(p.canonicalize().unwrap_or(p));
+            // Absolute without following symlinks: the unresolved spelling is what the
+            // in-checkout component walk below must see.
+            let abs = std::path::absolute(trimmed).with_context(|| {
+                format!("`{CON_LECHE_BIN_ENV}` value `{trimmed}` cannot be made absolute")
+            })?;
+            if !is_executable_file(&abs) {
+                anyhow::bail!(
+                    "`{CON_LECHE_BIN_ENV}` points to missing or non-executable `con-leche` binary: `{}`",
+                    abs.display()
+                );
             }
-            anyhow::bail!(
-                "`{CON_LECHE_BIN_ENV}` points to missing or non-executable `con-leche` binary: `{}`",
-                p.display()
-            );
+            let canon = abs.canonicalize().with_context(|| {
+                format!(
+                    "`{CON_LECHE_BIN_ENV}` binary `{}` cannot be canonicalized (fail-closed)",
+                    abs.display()
+                )
+            })?;
+            // The same checkout the downstream selection gates measure against.
+            let checkout = workspace_root
+                .and_then(|proj| proj.canonicalize().ok())
+                .map(|canon_proj| {
+                    canon_proj
+                        .ancestors()
+                        .find(|p| p.join(".git").exists())
+                        .unwrap_or(canon_proj.as_path())
+                        .to_path_buf()
+                });
+            if let Some(checkout) = checkout {
+                let abs_inside = abs.starts_with(&checkout);
+                let canon_inside = canon.starts_with(&checkout);
+                if abs_inside != canon_inside {
+                    anyhow::bail!(
+                        "`{CON_LECHE_BIN_ENV}` path `{}` and its canonical form `{}` disagree about containment in checkout `{}` (a symlink crosses the checkout boundary): refused (fail-closed; point `{CON_LECHE_BIN_ENV}` at a binary outside the tree instead)",
+                        abs.display(),
+                        canon.display(),
+                        checkout.display()
+                    );
+                }
+                if abs_inside {
+                    // The same component walk the bridge search runs: a symlink anywhere
+                    // below the checkout fails closed, committed or planted.
+                    let rel = abs
+                        .strip_prefix(&checkout)
+                        .expect("containment checked above");
+                    let mut cur = checkout.clone();
+                    for component in rel.components() {
+                        cur.push(component);
+                        let meta = std::fs::symlink_metadata(&cur).with_context(|| {
+                            format!(
+                                "`{CON_LECHE_BIN_ENV}` in-checkout path component `{}` cannot be read (fail-closed)",
+                                cur.display()
+                            )
+                        })?;
+                        if meta.file_type().is_symlink() {
+                            anyhow::bail!(
+                                "`{CON_LECHE_BIN_ENV}` path component `{}` is a symlink: a symlinked in-checkout path is refused (fail-closed; point `{CON_LECHE_BIN_ENV}` at a binary outside the tree instead)",
+                                cur.display()
+                            );
+                        }
+                    }
+                }
+            }
+            return Ok(canon);
         }
     }
 
@@ -1136,27 +1204,75 @@ fn open_nofollow_and_hash(path: &Path) -> Result<(std::fs::File, String)> {
 /// Measured live on 2026-11-26:
 /// the v4.35.0 toolchain ships a con-leche whose usage has no `--olean` ("unknown option
 /// --olean", exit 3), so on such a host `auto` falls back to standard, the pre-G1c behavior.
-fn con_leche_help_advertises_olean(resolved: &ResolvedConLecheBinary) -> bool {
-    let Ok(verified) = resolved.open_execution_verified() else {
-        return false;
-    };
+/// A rejection carries WHICH failure class it was ([`OleanCapabilityProbeFailure`]), so the
+/// fallback context names the real cause instead of reading every environmental failure as
+/// "does not advertise `--olean`".
+fn con_leche_help_advertises_olean(
+    resolved: &ResolvedConLecheBinary,
+) -> Result<(), OleanCapabilityProbeFailure> {
+    let verified = resolved
+        .open_execution_verified()
+        .map_err(OleanCapabilityProbeFailure::SealedOpen)?;
     con_leche_help_probe_once(verified.command())
 }
 
+/// Why the bundled `--olean` capability probe rejected a candidate: one variant per failure
+/// class the probe's doc above lists, so the fallback reason can name the real cause. Only
+/// [`OleanCapabilityProbeFailure::NoOleanToken`] means the help text itself lacks `--olean`;
+/// every other variant is an environmental failure of the probe run.
+#[derive(Debug)]
+enum OleanCapabilityProbeFailure {
+    /// The sealed execution copy could not be opened or verified (`memfd_create` refused or
+    /// exec-blocked under `vm.memfd_noexec`, no `/proc`, a digest mismatch after a toolchain
+    /// swap): the carried error says which.
+    SealedOpen(anyhow::Error),
+    /// `--help` could not be spawned from the sealed copy.
+    Spawn(std::io::Error),
+    /// Waiting on the `--help` child failed.
+    Wait(std::io::Error),
+    /// The `--help` child outlived the 10 s probe bound and was killed.
+    Timeout,
+    /// `--help` exited non-zero (exit 127 from an `$ORIGIN` loader, "unknown option", ...).
+    NonZeroExit(ExitStatus),
+    /// `--help` exited 0 but its output does not advertise `--olean` as a whole token.
+    NoOleanToken,
+}
+
+impl fmt::Display for OleanCapabilityProbeFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SealedOpen(e) => {
+                write!(f, "could not open the sealed execution copy for the probe: {e:#}")
+            }
+            Self::Spawn(e) => {
+                write!(f, "could not spawn `--help` from the sealed execution copy: {e}")
+            }
+            Self::Wait(e) => write!(f, "waiting on the `--help` probe child failed: {e}"),
+            Self::Timeout => write!(f, "the `--help` probe did not exit within its 10 s bound"),
+            Self::NonZeroExit(status) => {
+                write!(f, "the `--help` probe exited non-zero ({status})")
+            }
+            Self::NoOleanToken => write!(f, "its `--help` does not advertise `--olean`"),
+        }
+    }
+}
+
 /// One bounded `--help` spawn through the caller's prepared command: exit 0 required; `--olean`
-/// as a whole token over stdout+stderr.
+/// as a whole token over stdout+stderr. Each failure is reported as its own
+/// [`OleanCapabilityProbeFailure`] variant.
 /// The output is read after exit, so a (hypothetical) help text larger than the pipe buffer
 /// would stall the child into the timeout kill and read as incapable: fail-closed.
-fn con_leche_help_probe_once(mut cmd: Command) -> bool {
+fn con_leche_help_probe_once(mut cmd: Command) -> Result<(), OleanCapabilityProbeFailure> {
     use std::io::Read;
-    let Ok(mut child) = cmd
+    let mut child = match cmd
         .arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-    else {
-        return false;
+    {
+        Ok(child) => child,
+        Err(e) => return Err(OleanCapabilityProbeFailure::Spawn(e)),
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let status = loop {
@@ -1166,19 +1282,19 @@ fn con_leche_help_probe_once(mut cmd: Command) -> bool {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return false;
+                    return Err(OleanCapabilityProbeFailure::Timeout);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(_) => {
+            Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return Err(OleanCapabilityProbeFailure::Wait(e));
             }
         }
     };
     if !status.success() {
-        return false;
+        return Err(OleanCapabilityProbeFailure::NonZeroExit(status));
     }
     let mut text = String::new();
     if let Some(mut out) = child.stdout.take() {
@@ -1189,8 +1305,14 @@ fn con_leche_help_probe_once(mut cmd: Command) -> bool {
         let _ = err.read_to_string(&mut err_text);
         text.push_str(&err_text);
     }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    if text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
         .any(|token| token == "--olean")
+    {
+        Ok(())
+    } else {
+        Err(OleanCapabilityProbeFailure::NoOleanToken)
+    }
 }
 
 /// How the bridge-binary tracked-check treats a checkout with NO `.git` entry. The policy is
@@ -1283,7 +1405,7 @@ fn discover_con_leche_binary_for_selection_impl(
     provisioned: Result<PathBuf>,
     env_provisioned: bool,
     elan_home: Option<&Path>,
-    bundled_olean_capable: &dyn Fn(&ResolvedConLecheBinary) -> bool,
+    bundled_olean_capable: &dyn Fn(&ResolvedConLecheBinary) -> Result<(), OleanCapabilityProbeFailure>,
     bridge_tracked_in_checkout: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<ResolvedConLecheBinary> {
     // The checkout the identity and containment gates measure against. A workspace root that
@@ -1344,11 +1466,12 @@ fn discover_con_leche_binary_for_selection_impl(
             }
         };
         // Capability gate: the bundled binary is
-        // accepted only when it advertises the `--olean` mode the executing sites require;
-        // otherwise `auto` falls back to standard, the pre-G1c behavior.
-        if !bundled_olean_capable(&resolved) {
+        // accepted only when the sealed-copy probe confirms the `--olean` mode the executing
+        // sites require; otherwise `auto` falls back to standard, the pre-G1c behavior, with
+        // the probe's actual failure class named in the fallback context.
+        if let Err(probe_failure) = bundled_olean_capable(&resolved) {
             return Err(err.context(format!(
-                "toolchain-bundled `con-leche` at `{}` rejected: its `--help` does not advertise `--olean` (capability probe over the sealed execution copy; `auto` falls back to standard)",
+                "toolchain-bundled `con-leche` at `{}` rejected by the `--olean` capability probe over the sealed execution copy: {probe_failure} (`auto` falls back to standard)",
                 canon.display()
             )));
         }
@@ -2794,8 +2917,10 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
         let not_found = || anyhow::anyhow!("no provisioned con-leche");
-        let olean_capable: &dyn Fn(&ResolvedConLecheBinary) -> bool = &|_| true;
-        let olean_incapable: &dyn Fn(&ResolvedConLecheBinary) -> bool = &|_| false;
+        type OleanProbe =
+            dyn Fn(&ResolvedConLecheBinary) -> Result<(), OleanCapabilityProbeFailure>;
+        let olean_capable: &OleanProbe = &|_| Ok(());
+        let olean_incapable: &OleanProbe = &|_| Err(OleanCapabilityProbeFailure::NoOleanToken);
         let bridge_untracked: &dyn Fn(&Path) -> anyhow::Result<bool> = &|_| Ok(false);
         let write_exec = |p: &Path| {
             std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -2935,7 +3060,7 @@ mod tests {
             Err(not_found()),
             false,
             Some(&elan2),
-            &|_: &ResolvedConLecheBinary| -> bool {
+            &|_: &ResolvedConLecheBinary| -> Result<(), OleanCapabilityProbeFailure> {
                 panic!("the in-checkout rejection must run before the capability probe")
             },
             bridge_untracked,
@@ -3454,7 +3579,7 @@ mod tests {
             discover_con_leche_binary_with_bin_env(Some(&ws), None),
             false,
             None,
-            &|_: &ResolvedConLecheBinary| true,
+            &|_: &ResolvedConLecheBinary| Ok(()),
             &|_| Ok(false),
         )
         .unwrap_err();
@@ -3493,7 +3618,7 @@ mod tests {
             Ok(found),
             false,
             None,
-            &|_: &ResolvedConLecheBinary| true,
+            &|_: &ResolvedConLecheBinary| Ok(()),
             &|_| Ok(false),
         )
         .unwrap();
@@ -3547,8 +3672,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            format!("{err:#}").contains("does not advertise"),
-            "a path-only-capable binary must fail the sealed-copy probe: {err:#}"
+            format!("{err:#}").contains("capability probe")
+                && format!("{err:#}").contains("exited non-zero"),
+            "a path-only-capable binary must fail the sealed-copy probe with the real cause named (its exit 3 from the sealed fd), not a blanket no-`--olean` reason: {err:#}"
         );
 
         // Positive control: a binary capable from the sealed copy is selected and probed.
@@ -3600,6 +3726,14 @@ mod tests {
     #[test]
     fn test_classify_con_leche_status_records_failed_child_exits() {
         use std::os::unix::process::ExitStatusExt;
+        // The child-exit ledger is process-global (`shm_cache::FAILED_CHILD_STATUSES`):
+        // serialize against every other ledger-touching test through the shared lock the
+        // shm_cache and main.rs ledger tests already take, so a parallel test's recorded
+        // status can neither leak into the `None` assertion below nor be wiped by this
+        // test's reset/take.
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let classify = |raw: i32| {
             classify_con_leche_status(
                 std::process::ExitStatus::from_raw(raw),

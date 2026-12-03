@@ -632,6 +632,34 @@ fn write_executable_script(path: &Path, body: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+/// The `Some(env)` variant of the bridge-path symlink case (case (a) of
+/// `test_bridge_symlink_along_the_bridge_path_is_refused_not_pinned` in the included
+/// `kernel.rs` tests): `TURBO_CON_LECHE_BIN` pointed at the in-checkout bridge path — exactly
+/// what `.github/workflows/roadmap-conformance.yml` does — where the checkout commits a
+/// symlink there. The env route must refuse the symlink like the bridge-search route does,
+/// never follow it out of the tree.
+#[cfg(unix)]
+#[test]
+fn env_bin_at_symlinked_in_checkout_bridge_path_is_refused() {
+    let f = KernelTestFixture::new("env_bridge_symlink");
+    // The out-of-tree executable the committed symlink points at.
+    let outside = f.root.join("outside-bin");
+    write_executable_script(&outside, "#!/bin/sh\nexit 0\n");
+    // A checkout whose bridge path is a symlink fixture (what a fresh clone materializes for
+    // a tree that commits a symlink there).
+    let ws = f.root.join("co");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    let bridge = ws.join(kernel::BRIDGE_CON_LECHE_BIN_REL);
+    fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &bridge).unwrap();
+    let err = kernel::discover_con_leche_binary_with_bin_env(Some(&ws), Some(bridge.as_os_str()))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "a symlinked in-checkout TURBO_CON_LECHE_BIN must be refused, not followed: {err}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn con_leche_exit_code_protocol_and_verified_cli_flags() {
