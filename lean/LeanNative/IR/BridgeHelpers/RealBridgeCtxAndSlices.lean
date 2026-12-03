@@ -1,6 +1,7 @@
 import LeanNative.IR.BridgeHelpers.HeapAndConstructors
 import LeanNative.Runtime.NatConvLowering
 import LeanNative.Runtime.ArrayRuntime
+import LeanNative.IR.BoxedWrapper
 
 set_option autoImplicit true
 
@@ -406,12 +407,15 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if let some key := key? then
         if !localCallees.any (fun (n, _) => n == key) then
           localCallees := localCallees ++ [(key, r.shim)]
+    let localList := st.localDeclNames.toList
     for fn in calleeSeeds do
-      if let some funId := st.localDeclNames.idxOf? fn then
+      if let some base := RealLCNFBridge.papTargetBase? localList fn then
         if !papTargets.any (fun (n, _, _) => n == fn) then
-          if let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn then
-            if 0 < sig.params.size && sig.params.size ≤ 65535 then
-              papTargets := papTargets ++ [(fn, funId, sig.params.size)]
+          let arity? ← (do
+            let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | pure none
+            pure (some sig.params.size))
+          if let some e := RealLCNFBridge.papTargetEntry? localList (fun n => if n == base then arity? else none) fn then
+            papTargets := papTargets ++ [e]
   return {
     arch := st.arch
     allowStage1DHeap := st.allowStage1DHeap

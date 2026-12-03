@@ -1020,7 +1020,9 @@ def lowerClosureApplyPure (ctx : RealBridgeCtx) (st : RealBridgeState) (f : Lean
   return (fun kCode => wrapBoxedErasedPure binds (.letBind dst ty (.call sym (fv :: argVars) ty false) kCode), st2)
 
 /-- H3.2-C1a: `let x := pap fn args` lowers to `lean_alloc_closure(funId, arity, args.size)` and one
-    `lean_closure_set` per argument (erased arguments boxed), for a known target of `ctx.papTargets`. -/
+    `lean_closure_set` per argument (erased arguments boxed), for a known target of `ctx.papTargets`.
+    H3.2-C1b: an empty `pap` (`args.size = 0`) is admitted; a saturated one (`args.size = arity`)
+    and a zero-arity target stay rejected, as in `lean_alloc_closure` (`lean.h:957`). -/
 def lowerPapPure (ctx : RealBridgeCtx) (st : RealBridgeState) (fn : Lean.Name)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) (fvarId : Lean.FVarId) (ty : LNIRType) :
     Except String ((LNIRCode → LNIRCode) × RealBridgeState) := do
@@ -1031,7 +1033,7 @@ def lowerPapPure (ctx : RealBridgeCtx) (st : RealBridgeState) (fn : Lean.Name)
   let some setSym := ctx.findLocalCallee? closureSetCallee
     | throw "[lean-native] closure runtime unavailable"
   if !isHeapPtrType ty then throw "[lean-native] partial application with a non-object result"
-  if !(0 < args.length && args.length < arity) then
+  if !(0 < arity && args.length < arity) then
     throw s!"[lean-native] Unsupported partial application (`pap {fn}`) arity"
   let (argVars, binds, st1) ← lowerClosureArgsPure ctx st args
   let (tFun, st2) := st1.freshVar .i64

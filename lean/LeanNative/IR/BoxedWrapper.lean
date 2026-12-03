@@ -1,0 +1,132 @@
+import LeanNative.IR.RealLCNFBridge
+import LeanNative.Runtime.ClosureRuntime
+
+/-!
+# H3.2-C1b: local `F___boxed` wrappers and `pap F._boxed` aliases
+
+A closure stores the code pointer of the boxed entry point of its target. For a local target `F`
+with `funId` (its index in the local declaration list), that entry point is the LNIR declaration
+`closureBoxedSym funId`, built here from `F`'s impure signature:
+
+* every parameter is received boxed: a scalar one is unboxed (`unboxScalar`), and a heap-boxed one
+  (`UInt64`, `USize`, `Float`, `Float32`) releases its box right after, as stock `F._boxed` does;
+* `F` is called on the unboxed values, erased parameters included (arity = `sig.params.size`);
+* after the call, every object parameter `F` borrows (`@&`) is released, owned ones are not;
+* a scalar result is boxed at its exact width: `UInt8`/`UInt16`/`UInt32`/`Bool` as tagged
+  scalars, `UInt64`/`USize`/`Float`/`Float32` as heap objects (`boxScalar` keeps the type).
+
+`pap F._boxed` for a local `F` resolves to `F`'s own `(funId, arity)`: no `funId` is allocated for
+`F._boxed`, so the `funId`s of the other declarations do not move. An external `._boxed` target
+(`F` not local) has no entry and stays fail-closed.
+-/
+
+namespace LeanNative.IR.RealLCNFBridge
+
+open LeanNative.IR
+open LeanNative.Runtime
+
+/-- How a value of an LNIR type crosses the boxed closure ABI. -/
+inductive BoxCls where
+  | obj
+  | tagged
+  | heap
+  deriving DecidableEq, Repr, BEq
+
+/-- `lean_box` for the narrow scalars, a heap box for the 8-byte (and `Float32`) scalars. -/
+def boxClsOf : LNIRType → BoxCls
+  | .i1 | .i8 | .i16 | .i32 => .tagged
+  | .i64 | .usize | .f32 | .f64 => .heap
+  | _ => .obj
+
+/-- Types a wrapper parameter or result may have. -/
+def boxedWrapperTyOk : LNIRType → Bool
+  | .i1 | .i8 | .i16 | .i32 | .i64 | .usize | .f32 | .f64 | .objPtr | .taggedPtr | .unit => true
+  | _ => false
+
+/-- A parameter of the wrapped declaration: its unboxed type and whether `F` borrows it. -/
+structure WParam where
+  ty     : LNIRType
+  borrow : Bool
+  deriving Repr, BEq, Inhabited
+
+def WParam.cls (p : WParam) : BoxCls := boxClsOf p.ty
+
+/-- The wrapper releases this argument after the call: an object `F` borrows. -/
+def WParam.decAfter (p : WParam) : Bool := p.borrow && p.cls == .obj
+
+/-- The wrapper releases this argument's box right after unboxing it. -/
+def WParam.decBox (p : WParam) : Bool := p.cls == .heap
+
+/-- Type of the boxed value the wrapper receives or returns for an unboxed type. -/
+def boxedTyOf (ty : LNIRType) : LNIRType :=
+  match boxClsOf ty with
+  | .obj => if ty == .unit then .taggedPtr else ty
+  | .tagged => .taggedPtr
+  | .heap => .objPtr
+
+/-- Read the unboxed value of boxed parameter `i`. -/
+def wrapperUnboxExpr (i : VarId) (p : WParam) : LNIRExpr :=
+  match p.cls with
+  | .obj => .scalar (.var i)
+  | _ => .unboxScalar i p.ty
+
+/-- Unbox parameters `i, i + 1, …` into `base + i, …`. -/
+def wrapUnbox (base : Nat) : Nat → List WParam → LNIRCode → LNIRCode
+  | _, [], k => k
+  | i, p :: ps, k =>
+    .letBind (base + i) p.ty (wrapperUnboxExpr i p)
+      (if p.decBox then .decRef i 1 (wrapUnbox base (i + 1) ps k) else wrapUnbox base (i + 1) ps k)
+
+/-- Release the borrowed object parameters `i, i + 1, …` after the call. -/
+def wrapBorrowDec : Nat → List WParam → LNIRCode → LNIRCode
+  | _, [], k => k
+  | i, p :: ps, k => if p.decAfter then .decRef i 1 (wrapBorrowDec (i + 1) ps k) else wrapBorrowDec (i + 1) ps k
+
+/-- Box the call result `r` into `dst`. -/
+def wrapperBoxExpr (r : VarId) (retTy : LNIRType) : LNIRExpr :=
+  match boxClsOf retTy with
+  | .obj => .scalar (.var r)
+  | _ => .boxScalar r retTy
+
+/-- Body of the wrapper of `fSym` with parameters `ps` and result type `retTy`. -/
+def boxedWrapperBody (fSym : String) (ps : List WParam) (retTy : LNIRType) : LNIRCode :=
+  let n := ps.length
+  wrapUnbox n 0 ps
+    (.letBind (2 * n) retTy (.call fSym ((List.range n).map (n + ·)) retTy false)
+      (wrapBorrowDec 0 ps
+        (.letBind (2 * n + 1) (boxedTyOf retTy) (wrapperBoxExpr (2 * n) retTy) (.ret (2 * n + 1)))))
+
+/-- The `closureBoxedSym funId` declaration wrapping `fSym`. -/
+def mkBoxedWrapperDecl (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType) : LNIRDecl where
+  name := closureBoxedSym funId
+  params := (List.range ps.length).zip ps |>.map fun (i, p) =>
+    { id := i, name := s!"x_{i}", ty := boxedTyOf p.ty, borrow := false }
+  retTy := boxedTyOf retTy
+  body := boxedWrapperBody fSym ps retTy
+  assurance := .tested
+
+/-- Fail-closed wrapper construction: `none` on an arity outside `1..65535` or an unsupported type. -/
+def mkBoxedWrapperDecl? (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType) :
+    Option LNIRDecl :=
+  if 0 < ps.length && ps.length ≤ 65535 && ps.all (boxedWrapperTyOk ·.ty) && boxedWrapperTyOk retTy then
+    some (mkBoxedWrapperDecl funId fSym ps retTy)
+  else none
+
+/-- The local declaration a `pap` target names: `F` itself, or `F` for `F._boxed` when `F` is local. -/
+def papTargetBase? (localNames : List Lean.Name) (fn : Lean.Name) : Option Lean.Name :=
+  match fn with
+  | .str f "_boxed" => if localNames.contains f then some f else if localNames.contains fn then some fn else none
+  | _ => if localNames.contains fn then some fn else none
+
+/-- `(fn, funId, arity)` for a `pap` target, from the local declaration list and the impure arity of
+    its base: `F._boxed` gets `F`'s `funId` and arity. -/
+def papTargetEntry? (localNames : List Lean.Name) (arityOf : Lean.Name → Option Nat) (fn : Lean.Name) :
+    Option (Lean.Name × Nat × Nat) :=
+  match papTargetBase? localNames fn with
+  | none => none
+  | some base =>
+    match arityOf base with
+    | none => none
+    | some arity => if 0 < arity && arity ≤ 65535 then some (fn, localNames.idxOf base, arity) else none
+
+end LeanNative.IR.RealLCNFBridge
