@@ -1400,6 +1400,379 @@ fn is_full_hex_git_oid(s: &str) -> bool {
     s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+const MAX_GIT_INPUT_SYMLINK_HOPS: usize = 16;
+const MAX_EXPANDED_INPUT_ENTRIES: usize = 65_536;
+
+#[derive(Clone, Debug)]
+enum GitTreeEntry {
+    Tree,
+    Blob(String),
+    Symlink(String),
+    Other,
+}
+
+enum ResolvedGitTarget {
+    Blob { oid: String },
+    Tree { pkg_rel: String },
+}
+
+struct GitPkgTree {
+    git_repo_root: PathBuf,
+    entries: std::collections::HashMap<String, GitTreeEntry>,
+    children: std::collections::HashMap<String, Vec<(String, String)>>,
+    symlink_targets: std::collections::HashMap<String, Vec<u8>>,
+}
+
+impl GitPkgTree {
+    fn load(git_repo_root: &Path, pkg_prefix: &str, git_ref: &str) -> Option<Self> {
+        if git_ref.is_empty() || git_ref.starts_with('-') {
+            return None;
+        }
+        let pkg_norm = pkg_prefix.trim_matches('/');
+        if !pkg_norm.is_empty()
+            && Path::new(pkg_norm)
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let mut git_cmd = crate::trusted_tools::git(git_repo_root).ok()?;
+        git_cmd
+            .arg("-C")
+            .arg(git_repo_root)
+            .args(["ls-tree", "-r", "-t", "-z", "--full-tree", git_ref]);
+        if !pkg_norm.is_empty() {
+            git_cmd.arg("--").arg(pkg_norm);
+        }
+        let ls_out = git_cmd.output().ok()?;
+        if !ls_out.status.success() {
+            return None;
+        }
+        let pkg_dir_prefix = if pkg_norm.is_empty() {
+            String::new()
+        } else {
+            format!("{pkg_norm}/")
+        };
+        let mut saw_pkg_root = pkg_norm.is_empty();
+        let mut entries = std::collections::HashMap::new();
+        let mut children: std::collections::HashMap<String, Vec<(String, String)>> =
+            std::collections::HashMap::new();
+        entries.insert(String::new(), GitTreeEntry::Tree);
+
+        for rec in ls_out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+            let tab_pos = rec.iter().position(|&b| b == b'\t')?;
+            let meta_str = std::str::from_utf8(&rec[..tab_pos]).ok()?;
+            let path_str = std::str::from_utf8(&rec[tab_pos + 1..]).ok()?;
+            let mut parts = meta_str.split_whitespace();
+            let (mode, obj_type, oid) = (parts.next()?, parts.next()?, parts.next()?);
+
+            if !pkg_norm.is_empty() {
+                let is_ancestor = pkg_norm
+                    .strip_prefix(path_str)
+                    .is_some_and(|rest| rest.starts_with('/'));
+                if is_ancestor {
+                    if mode == "120000" || mode == "160000" || obj_type != "tree" {
+                        return None;
+                    }
+                    continue;
+                }
+                if path_str == pkg_norm {
+                    if mode == "120000" || mode == "160000" || obj_type != "tree" {
+                        return None;
+                    }
+                    saw_pkg_root = true;
+                    continue;
+                }
+            }
+
+            let pkg_rel = if pkg_dir_prefix.is_empty() {
+                path_str
+            } else if let Some(rest) = path_str.strip_prefix(&pkg_dir_prefix) {
+                rest
+            } else {
+                continue;
+            };
+            if pkg_rel.is_empty() {
+                continue;
+            }
+            let entry = if mode == "040000" && obj_type == "tree" {
+                GitTreeEntry::Tree
+            } else if mode == "120000" && obj_type == "blob" {
+                GitTreeEntry::Symlink(oid.to_string())
+            } else if (mode == "100644" || mode == "100755") && obj_type == "blob" {
+                GitTreeEntry::Blob(oid.to_string())
+            } else {
+                GitTreeEntry::Other
+            };
+            let (parent, name) = match pkg_rel.rsplit_once('/') {
+                Some((p, n)) => (p.to_string(), n.to_string()),
+                None => (String::new(), pkg_rel.to_string()),
+            };
+            children
+                .entry(parent)
+                .or_default()
+                .push((name, pkg_rel.to_string()));
+            entries.insert(pkg_rel.to_string(), entry);
+        }
+        if !saw_pkg_root {
+            return None;
+        }
+        for list in children.values_mut() {
+            list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        }
+        Some(Self {
+            git_repo_root: git_repo_root.to_path_buf(),
+            entries,
+            children,
+            symlink_targets: std::collections::HashMap::new(),
+        })
+    }
+
+    fn read_symlink_bytes(&mut self, oid: &str) -> Option<Vec<u8>> {
+        if let Some(cached) = self.symlink_targets.get(oid) {
+            return Some(cached.clone());
+        }
+        if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let out = crate::trusted_tools::git(&self.git_repo_root)
+            .and_then(|mut git| {
+                git.arg("-C")
+                    .arg(&self.git_repo_root)
+                    .args(["cat-file", "blob", oid])
+                    .output()
+                    .map_err(Into::into)
+            })
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        self.symlink_targets
+            .insert(oid.to_string(), out.stdout.clone());
+        Some(out.stdout)
+    }
+
+    /// Kernel-style component-by-component path resolution inside `pkg_root`.
+    /// Never collapses `..` lexically before expanding preceding symlinks, enforces a hop cap,
+    /// and fails closed if any intermediate step escapes `pkg_root` (even if later segments
+    /// would re-enter it), is absolute, contains NUL/invalid UTF-8, dangles, or hits a gitlink.
+    fn resolve_path_componentwise(
+        &mut self,
+        start_dir: &[String],
+        rel_components: &[String],
+    ) -> Option<ResolvedGitTarget> {
+        let mut cur_dir: Vec<String> = start_dir.to_vec();
+        let mut queue: std::collections::VecDeque<String> =
+            rel_components.iter().cloned().collect();
+        let mut hops = 0usize;
+
+        while let Some(comp) = queue.pop_front() {
+            if comp.is_empty() || comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                if cur_dir.is_empty() {
+                    return None;
+                }
+                cur_dir.pop();
+                continue;
+            }
+            let next_path = if cur_dir.is_empty() {
+                comp.clone()
+            } else {
+                format!("{}/{}", cur_dir.join("/"), comp)
+            };
+            match self.entries.get(&next_path)?.clone() {
+                GitTreeEntry::Tree => {
+                    cur_dir.push(comp);
+                }
+                GitTreeEntry::Blob(oid) => {
+                    if !queue.is_empty() {
+                        return None;
+                    }
+                    return Some(ResolvedGitTarget::Blob { oid });
+                }
+                GitTreeEntry::Symlink(oid) => {
+                    hops += 1;
+                    if hops > MAX_GIT_INPUT_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let raw = self.read_symlink_bytes(&oid)?;
+                    if raw.is_empty() || raw.contains(&0) {
+                        return None;
+                    }
+                    let target_str = std::str::from_utf8(&raw).ok()?;
+                    if target_str.starts_with('/') {
+                        return None;
+                    }
+                    let mut segs: Vec<String> = target_str
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    if target_str.ends_with('/') {
+                        segs.push(".".to_string());
+                    }
+                    for seg in segs.into_iter().rev() {
+                        queue.push_front(seg);
+                    }
+                }
+                GitTreeEntry::Other => return None,
+            }
+        }
+        Some(ResolvedGitTarget::Tree {
+            pkg_rel: cur_dir.join("/"),
+        })
+    }
+
+    fn walk_input_dir_recursive(
+        &mut self,
+        inp: &crate::module_builder::InputTargetConfig,
+        logical_dir_rel: &str,
+        real_dir_rel: &str,
+        ancestors: &mut Vec<String>,
+        expanded_entries: &mut usize,
+        matched: &mut Vec<(String, String)>,
+    ) -> Option<()> {
+        let dir_children = self.children.get(real_dir_rel).cloned().unwrap_or_default();
+        let real_dir_segs: Vec<String> = if real_dir_rel.is_empty() {
+            Vec::new()
+        } else {
+            real_dir_rel.split('/').map(str::to_string).collect()
+        };
+        for (child_name, child_real_rel) in dir_children {
+            *expanded_entries += 1;
+            if *expanded_entries > MAX_EXPANDED_INPUT_ENTRIES {
+                return None;
+            }
+            let child_logical_rel = if logical_dir_rel.is_empty() {
+                child_name.clone()
+            } else {
+                format!("{logical_dir_rel}/{child_name}")
+            };
+            match self.entries.get(&child_real_rel)?.clone() {
+                GitTreeEntry::Tree => {
+                    if ancestors.contains(&child_real_rel) {
+                        return None;
+                    }
+                    ancestors.push(child_real_rel.clone());
+                    let res = self.walk_input_dir_recursive(
+                        inp,
+                        &child_logical_rel,
+                        &child_real_rel,
+                        ancestors,
+                        expanded_entries,
+                        matched,
+                    );
+                    ancestors.pop();
+                    res?;
+                }
+                GitTreeEntry::Blob(oid) => {
+                    let ext = Path::new(&child_logical_rel).extension();
+                    if inp.matches_extension(ext) {
+                        matched.push((child_logical_rel, oid));
+                    }
+                }
+                GitTreeEntry::Symlink(_) => {
+                    let resolved = self.resolve_path_componentwise(
+                        &real_dir_segs,
+                        std::slice::from_ref(&child_name),
+                    )?;
+                    match resolved {
+                        ResolvedGitTarget::Blob { oid } => {
+                            let ext = Path::new(&child_logical_rel).extension();
+                            if inp.matches_extension(ext) {
+                                matched.push((child_logical_rel, oid));
+                            }
+                        }
+                        ResolvedGitTarget::Tree {
+                            pkg_rel: target_dir_rel,
+                        } => {
+                            if ancestors.contains(&target_dir_rel) {
+                                return None;
+                            }
+                            ancestors.push(target_dir_rel.clone());
+                            let res = self.walk_input_dir_recursive(
+                                inp,
+                                &child_logical_rel,
+                                &target_dir_rel,
+                                ancestors,
+                                expanded_entries,
+                                matched,
+                            );
+                            ancestors.pop();
+                            res?;
+                        }
+                    }
+                }
+                GitTreeEntry::Other => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// Resolve every file selected by `inp` in this package's git tree, returning
+    /// byte-sorted `(logical_pkg_rel, blob_oid)` pairs. Ancestors of `inp.path` and `inp.path`
+    /// itself must not be symlinks; symlinks inside an `input_dir` are resolved component-by-component
+    /// inside `pkg_root`, matching `hash_input_target`.
+    fn resolve_input_files(
+        &mut self,
+        inp: &crate::module_builder::InputTargetConfig,
+    ) -> Option<Vec<(String, String)>> {
+        if inp.path.is_absolute()
+            || inp
+                .path
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let inp_pkg_rel = inp
+            .path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_string();
+        if inp_pkg_rel.is_empty() {
+            return None;
+        }
+        // Fail closed on symlinks/gitlinks/non-trees at any ancestor strictly above `inp.path`.
+        let segs: Vec<&str> = inp_pkg_rel.split('/').collect();
+        let mut cur_anc = String::new();
+        for seg in &segs[..segs.len() - 1] {
+            if !cur_anc.is_empty() {
+                cur_anc.push('/');
+            }
+            cur_anc.push_str(seg);
+            if !matches!(self.entries.get(&cur_anc), Some(GitTreeEntry::Tree)) {
+                return None;
+            }
+        }
+        if !inp.is_dir {
+            return match self.entries.get(&inp_pkg_rel) {
+                Some(GitTreeEntry::Blob(oid)) => Some(vec![(inp_pkg_rel, oid.clone())]),
+                _ => None,
+            };
+        }
+        if !matches!(self.entries.get(&inp_pkg_rel), Some(GitTreeEntry::Tree)) {
+            return None;
+        }
+        let mut ancestors = vec![inp_pkg_rel.clone()];
+        let mut expanded_entries = 0usize;
+        let mut matched = Vec::new();
+        self.walk_input_dir_recursive(
+            inp,
+            &inp_pkg_rel,
+            &inp_pkg_rel,
+            &mut ancestors,
+            &mut expanded_entries,
+            &mut matched,
+        )?;
+        matched.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
+        Some(matched)
+    }
+}
+
 pub(crate) fn package_input_files_changed_in_git_repo(
     git_repo_root: &Path,
     pkg_prefix: &str,
@@ -1410,6 +1783,9 @@ pub(crate) fn package_input_files_changed_in_git_repo(
     if git_ref.is_empty() || git_ref.starts_with('-') {
         return true;
     }
+    let Some(mut base_tree) = GitPkgTree::load(git_repo_root, pkg_prefix, git_ref) else {
+        return true;
+    };
     let mut disk_blobs: std::collections::BTreeMap<String, Vec<u8>> =
         std::collections::BTreeMap::new();
     let mut base_blobs_to_check: std::collections::BTreeMap<String, String> =
@@ -1424,7 +1800,7 @@ pub(crate) fn package_input_files_changed_in_git_repo(
         {
             return true;
         }
-        // Reject symlinks on any ancestor segment inside `pkg_root -> inp.path`.
+        // Reject symlinks on any ancestor segment inside `pkg_root -> inp.path` and at `inp.path` itself.
         let mut cur_anc = canon_pkg_root.to_path_buf();
         for comp in inp.path.components() {
             cur_anc.push(comp);
@@ -1440,22 +1816,35 @@ pub(crate) fn package_input_files_changed_in_git_repo(
             if !inp_root.is_dir() {
                 return true;
             }
-            for entry in walkdir::WalkDir::new(&inp_root).follow_links(false) {
+            let mut expanded_entries = 0usize;
+            for entry in walkdir::WalkDir::new(&inp_root).follow_links(true) {
                 let Ok(e) = entry else {
                     return true;
                 };
-                if e.file_type().is_symlink() {
+                expanded_entries += 1;
+                if expanded_entries > MAX_EXPANDED_INPUT_ENTRIES {
+                    return true;
+                }
+                if e.file_type().is_dir() {
+                    let Ok(canon_d) = fs::canonicalize(e.path()) else {
+                        return true;
+                    };
+                    if !canon_d.starts_with(canon_pkg_root) {
+                        return true;
+                    }
+                    continue;
+                }
+                if crate::module_builder::check_input_file_is_contained_regular_file(
+                    canon_pkg_root,
+                    e.path(),
+                )
+                .is_err()
+                {
                     return true;
                 }
                 let ext = e.path().extension();
                 if !inp.matches_extension(ext) {
                     continue;
-                }
-                if e.file_type().is_dir() {
-                    continue;
-                }
-                if !e.file_type().is_file() {
-                    return true;
                 }
                 let Ok(rel_to_repo) = e.path().strip_prefix(git_repo_root) else {
                     return true;
@@ -1491,95 +1880,16 @@ pub(crate) fn package_input_files_changed_in_git_repo(
             disk_blobs.insert(repo_rel, bytes);
         }
 
-        let inp_repo_rel =
-            join_proj_prefix(pkg_prefix, &inp.path.to_string_lossy().replace('\\', "/"));
-        let inp_repo_norm = inp_repo_rel.trim_matches('/');
-        if inp_repo_norm.is_empty() {
-            return true;
-        }
-        let Ok(ls_out) = crate::trusted_tools::git(git_repo_root).and_then(|mut git| {
-            git.arg("-C")
-                .arg(git_repo_root)
-                .args([
-                    "ls-tree",
-                    "-r",
-                    "-t",
-                    "-z",
-                    "--full-tree",
-                    git_ref,
-                    "--",
-                    inp_repo_norm,
-                ])
-                .output()
-                .map_err(Into::into)
-        }) else {
+        let Some(base_files) = base_tree.resolve_input_files(inp) else {
             return true;
         };
-        if !ls_out.status.success() {
-            return true;
-        }
-        let inp_dir_prefix = format!("{inp_repo_norm}/");
-        let mut saw_dir_tree = false;
         let mut base_rel_paths = std::collections::BTreeSet::new();
-        for rec in ls_out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
-                return true;
-            };
-            let Ok(meta_str) = std::str::from_utf8(&rec[..tab_pos]) else {
-                return true;
-            };
-            let Ok(path_str) = std::str::from_utf8(&rec[tab_pos + 1..]) else {
-                return true;
-            };
-            let mut parts = meta_str.split_whitespace();
-            let (Some(mode), Some(obj_type), Some(oid)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                return true;
-            };
-            if mode == "160000" || obj_type == "commit" {
-                return true;
-            }
-            let is_ancestor = inp_repo_norm
-                .strip_prefix(path_str)
-                .is_some_and(|rest| rest.starts_with('/'));
-            if is_ancestor {
-                if mode == "120000" || obj_type != "tree" {
-                    return true;
-                }
-                continue;
-            }
-            if path_str == inp_repo_norm {
-                if inp.is_dir {
-                    if mode == "120000" || obj_type != "tree" {
-                        return true;
-                    }
-                    saw_dir_tree = true;
-                    continue;
-                }
-                if mode == "120000" || obj_type != "blob" {
-                    return true;
-                }
-                base_rel_paths.insert(path_str.to_string());
-                base_blobs_to_check.insert(path_str.to_string(), oid.to_string());
-                continue;
-            }
-            if inp.is_dir && path_str.starts_with(&inp_dir_prefix) {
-                if mode == "040000" && obj_type == "tree" {
-                    continue;
-                }
-                if mode == "120000" || obj_type != "blob" {
-                    return true;
-                }
-                let ext = Path::new(path_str).extension();
-                if !inp.matches_extension(ext) {
-                    continue;
-                }
-                base_rel_paths.insert(path_str.to_string());
-                base_blobs_to_check.insert(path_str.to_string(), oid.to_string());
-            }
+        for (pkg_rel, oid) in base_files {
+            let repo_rel = join_proj_prefix(pkg_prefix, &pkg_rel);
+            base_rel_paths.insert(repo_rel.clone());
+            base_blobs_to_check.insert(repo_rel, oid);
         }
-        if (inp.is_dir && !saw_dir_tree) || cur_rel_paths != base_rel_paths {
+        if cur_rel_paths != base_rel_paths {
             return true;
         }
     }
@@ -2092,116 +2402,16 @@ fn hash_package_inputs_from_git_tree(
         return None;
     }
     let pkg_prefix = pkg_repo_rel.to_string_lossy().replace('\\', "/");
+    let mut base_tree = GitPkgTree::load(canon_repo_root, &pkg_prefix, sha)?;
 
     let mut oids_to_fetch: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut per_input_files: Vec<Vec<(String, String)>> = Vec::with_capacity(pkg.inputs.len());
 
     for inp in &pkg.inputs {
-        if inp.path.is_absolute()
-            || inp
-                .path
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-        {
-            return None;
+        let matched = base_tree.resolve_input_files(inp)?;
+        for (_, oid) in &matched {
+            oids_to_fetch.insert(oid.clone());
         }
-        let inp_rel_str = inp.path.to_string_lossy().replace('\\', "/");
-        let inp_repo_rel = join_proj_prefix(&pkg_prefix, &inp_rel_str);
-        let inp_repo_norm = inp_repo_rel.trim_matches('/');
-        if inp_repo_norm.is_empty() {
-            return None;
-        }
-        let ls_out = crate::trusted_tools::git(canon_repo_root)
-            .and_then(|mut git| {
-                git.arg("-C")
-                    .arg(canon_repo_root)
-                    .args([
-                        "ls-tree",
-                        "-r",
-                        "-t",
-                        "-z",
-                        "--full-tree",
-                        sha,
-                        "--",
-                        inp_repo_norm,
-                    ])
-                    .output()
-                    .map_err(Into::into)
-            })
-            .ok()?;
-        if !ls_out.status.success() {
-            return None;
-        }
-        let inp_dir_prefix = format!("{inp_repo_norm}/");
-        let mut matched: Vec<(String, String)> = Vec::new();
-        let mut saw_dir_tree = false;
-        for rec in ls_out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
-            let tab_pos = rec.iter().position(|&b| b == b'\t')?;
-            let meta_str = std::str::from_utf8(&rec[..tab_pos]).ok()?;
-            let path_str = std::str::from_utf8(&rec[tab_pos + 1..]).ok()?;
-            let mut parts = meta_str.split_whitespace();
-            let (mode, obj_type, oid) = (parts.next()?, parts.next()?, parts.next()?);
-            if mode == "160000" || obj_type == "commit" {
-                return None;
-            }
-            let is_ancestor = inp_repo_norm
-                .strip_prefix(path_str)
-                .is_some_and(|rest| rest.starts_with('/'));
-            if is_ancestor {
-                if mode == "120000" || obj_type != "tree" {
-                    return None;
-                }
-                continue;
-            }
-            if path_str == inp_repo_norm {
-                if inp.is_dir {
-                    if mode == "120000" || obj_type != "tree" {
-                        return None;
-                    }
-                    saw_dir_tree = true;
-                    continue;
-                }
-                if mode == "120000" || obj_type != "blob" {
-                    return None;
-                }
-                let pkg_rel = if pkg_prefix.is_empty() {
-                    path_str.to_string()
-                } else {
-                    path_str
-                        .strip_prefix(&format!("{}/", pkg_prefix.trim_end_matches('/')))?
-                        .to_string()
-                };
-                oids_to_fetch.insert(oid.to_string());
-                matched.push((pkg_rel, oid.to_string()));
-                continue;
-            }
-            if inp.is_dir && path_str.starts_with(&inp_dir_prefix) {
-                if mode == "040000" && obj_type == "tree" {
-                    continue;
-                }
-                if mode == "120000" || obj_type != "blob" {
-                    return None;
-                }
-                let pkg_rel = if pkg_prefix.is_empty() {
-                    path_str
-                } else {
-                    path_str.strip_prefix(&format!("{}/", pkg_prefix.trim_end_matches('/')))?
-                };
-                let ext = Path::new(path_str).extension();
-                if !inp.matches_extension(ext) {
-                    continue;
-                }
-                oids_to_fetch.insert(oid.to_string());
-                matched.push((pkg_rel.to_string(), oid.to_string()));
-            }
-        }
-        if !inp.is_dir && matched.len() != 1 {
-            return None;
-        }
-        if inp.is_dir && !saw_dir_tree {
-            return None;
-        }
-        matched.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
         per_input_files.push(matched);
     }
 
@@ -14000,22 +14210,32 @@ allow = [
         assert!(classify()?.modified_files.is_empty());
 
         // Symlinks inside `input_dir`:
-        // - In-package symlink (`Data/link.sol -> a.sol`, even if committed as mode 120000 in git)
-        //   causes `lake_input_files_changed_since_base` to conservatively mark inputs changed
-        //   (`modified_files == ["Smoke/A.lean"]`), because git stores the link target path at
-        //   120000 rather than the dereferenced target bytes.
+        // - Unchanged committed in-package symlink (`Data/link.sol -> a.sol`, mode 120000 in git)
+        //   resolves identically in both base git tree and worktree -> 0 modified files!
+        //   Editing its target (`Data/a.sol`) or adding/removing the symlink triggers re-verification.
         // - Out-of-package symlink fails closed (`Err`) during `try_project_lake_inputs_tag`.
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink("a.sol", canon_dir.join("Data/link.sol"))?;
-            git_commit_all(&canon_dir, "commit in-package symlink")?;
             crate::module_builder::reset_lake_inputs_tag_memo();
             assert_eq!(
                 classify()?.modified_files,
                 vec!["Smoke/A.lean"],
-                "committed symlink inside input_dir must conservatively re-verify against base_ref"
+                "uncommitted in-package symlink added inside input_dir must trigger re-verification"
+            );
+            git_commit_all(&canon_dir, "commit in-package symlink")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            assert!(
+                classify()?.modified_files.is_empty(),
+                "unchanged committed in-package symlink inside input_dir must NOT force full re-verification"
             );
             fs::remove_file(canon_dir.join("Data/link.sol"))?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            assert_eq!(
+                classify()?.modified_files,
+                vec!["Smoke/A.lean"],
+                "removing committed in-package symlink inside input_dir must trigger re-verification"
+            );
             git_commit_all(&canon_dir, "remove in-package symlink")?;
 
             let outside_sol = tmp_dir.join("outside.sol");
@@ -14243,8 +14463,8 @@ allow = [
         );
         let mut base_pkg1 = parse_staged_base_package_config(&store, &canon1, lf_sub, false, true)?;
         assert!(
-            hash_package_inputs_from_git_tree(&canon1, &base1, &mut base_pkg1).is_none(),
-            "hash_package_inputs_from_git_tree must fail closed on symlinked subdir Data/sub"
+            hash_package_inputs_from_git_tree(&canon1, &base1, &mut base_pkg1).is_some(),
+            "in-package symlinked subdir Data/sub -> ../Shared must resolve cleanly in base tree"
         );
         let base_tag1 = resolve_base_lake_inputs_tag(
             &store,
@@ -14256,13 +14476,12 @@ allow = [
             false,
         )?
         .expect("base lake inputs tag");
-        assert!(
-            base_tag1.starts_with("\u{0}lake-inputs-uncacheable:"),
-            "resolve_base_lake_inputs_tag must return uncacheable sentinel, got {base_tag1:?}"
-        );
         let cur_tag1 = crate::module_builder::try_project_lake_inputs_tag(&canon1)?
             .expect("current empty Data/.keep still produces a concrete lake_inputs tag");
-        assert_ne!(base_tag1, cur_tag1);
+        assert_ne!(
+            base_tag1, cur_tag1,
+            "removing Data/sub -> ../Shared (which held A.sol) must produce a different lake_inputs tag"
+        );
         let (classified1, _, _, _) = load_and_classify_pr_from_git(&store, &canon1, &base1, tc)?;
         assert_eq!(classified1.modified_files, vec!["Smoke/A.lean"]);
 
@@ -14385,6 +14604,282 @@ allow = [
                 "{label} must report changed in lake_input_files_changed_since_base"
             );
         }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_base_lake_input_in_package_symlinks_kernel_resolution_and_parity() -> Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_inpkg_symlink_quorum_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+        let tc = "leanprover/lean4:v4.35.0";
+
+        let assert_git_matches_worktree =
+            |canon_repo: &Path, sha: &str, lakefile: &str| -> Result<()> {
+                let mut base_pkg =
+                    parse_staged_base_package_config(&store, canon_repo, lakefile, false, true)?;
+                assert!(
+                    hash_package_inputs_from_git_tree(canon_repo, sha, &mut base_pkg).is_some(),
+                    "hash_package_inputs_from_git_tree must succeed on valid in-package symlinks"
+                );
+                for inp in &base_pkg.inputs {
+                    let (wt_b3, wt_lh) =
+                        crate::module_builder::hash_input_target(canon_repo, inp)?;
+                    assert_eq!(
+                        (inp.blake3.as_str(), inp.lake_hash.as_str()),
+                        (wt_b3.as_str(), wt_lh.as_str()),
+                        "git-tree hash must match worktree hash_input_target bit-for-bit for input `{}`",
+                        inp.name
+                    );
+                }
+                Ok(())
+            };
+
+        // (a) Kernel-style component-by-component `d/..` resolution (NOT lexical collapsing!):
+        //     `Data/x.sol -> d/../y.txt`, `Data/d -> ../sub/deep`, `sub/y.txt = "KERNEL"`,
+        //     `Data/y.txt = "LEXICAL_WRONG"`, with `filter := .extension "sol"`.
+        let repo_a = tmp_dir.join("repo_kernel_dotdot");
+        fs::create_dir_all(repo_a.join("Smoke"))?;
+        fs::create_dir_all(repo_a.join("Data"))?;
+        fs::create_dir_all(repo_a.join("sub/deep"))?;
+        let lf_sol = "import Lake\nopen Lake DSL\npackage demo\ninput_dir smokeSources where\n  path := \"Data\"\n  filter := .extension \"sol\"\n  text := true\n@[default_target]\nlean_lib Smoke where\n  globs := #[.one `Smoke.A]\n  needs := #[smokeSources]\n";
+        fs::write(repo_a.join("lakefile.lean"), lf_sol)?;
+        fs::write(repo_a.join("Smoke/A.lean"), "theorem t : 1 = 1 := rfl\n")?;
+        fs::write(repo_a.join("sub/deep/.keep"), "")?;
+        fs::write(repo_a.join("sub/y.txt"), "KERNEL_TARGET\r\n")?;
+        fs::write(repo_a.join("Data/y.txt"), "LEXICAL_WRONG\n")?;
+        std::os::unix::fs::symlink("../sub/deep", repo_a.join("Data/d"))?;
+        std::os::unix::fs::symlink("d/../y.txt", repo_a.join("Data/x.sol"))?;
+        git_init_and_commit(&repo_a, "base kernel dotdot")?;
+        let canon_a = fs::canonicalize(&repo_a)?;
+        let base_a = resolve_git_commit_sha(&canon_a, "HEAD")?;
+        assert_git_matches_worktree(&canon_a, &base_a, lf_sol)?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg_a = crate::module_builder::resolve_project_config(&canon_a)?;
+        assert!(
+            !lake_input_files_changed_since_base(
+                &canon_a,
+                "",
+                &cfg_a.root_pkg,
+                &cfg_a.dep_pkgs,
+                &base_a,
+            ),
+            "unchanged kernel d/.. symlink must report unchanged"
+        );
+        // Editing the lexical decoy `Data/y.txt` does NOT change `Data/x.sol`!
+        fs::write(canon_a.join("Data/y.txt"), "LEXICAL_EDITED\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg_a_decoy = crate::module_builder::resolve_project_config(&canon_a)?;
+        assert!(
+            !lake_input_files_changed_since_base(
+                &canon_a,
+                "",
+                &cfg_a_decoy.root_pkg,
+                &cfg_a_decoy.dep_pkgs,
+                &base_a,
+            ),
+            "editing lexical decoy Data/y.txt must not mark Data/x.sol -> d/../y.txt changed"
+        );
+        // Editing the real kernel target `sub/y.txt` MUST be detected!
+        fs::write(canon_a.join("sub/y.txt"), "KERNEL_EDITED\r\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg_a_edit = crate::module_builder::resolve_project_config(&canon_a)?;
+        assert!(
+            lake_input_files_changed_since_base(
+                &canon_a,
+                "",
+                &cfg_a_edit.root_pkg,
+                &cfg_a_edit.dep_pkgs,
+                &base_a,
+            ),
+            "editing real target sub/y.txt reached via d/.. MUST be detected"
+        );
+
+        // (b) Target outside `input_dir` but inside `pkg_root`: unchanged -> 0 modified files;
+        //     editing the external-to-input_dir target -> detected!
+        let repo_b = tmp_dir.join("repo_outside_input_dir");
+        fs::create_dir_all(repo_b.join("Smoke"))?;
+        fs::create_dir_all(repo_b.join("Data"))?;
+        fs::create_dir_all(repo_b.join("Shared"))?;
+        fs::write(repo_b.join("lakefile.lean"), lf_sol)?;
+        fs::write(repo_b.join("Smoke/A.lean"), "theorem t : 1 = 1 := rfl\n")?;
+        fs::write(repo_b.join("Shared/real.sol"), "contract RealV1 {}\n")?;
+        std::os::unix::fs::symlink("../Shared/real.sol", repo_b.join("Data/link.sol"))?;
+        git_init_and_commit(&repo_b, "base outside input_dir")?;
+        let canon_b = fs::canonicalize(&repo_b)?;
+        let base_b = resolve_git_commit_sha(&canon_b, "HEAD")?;
+        assert_git_matches_worktree(&canon_b, &base_b, lf_sol)?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let (cls_b0, _, _, _) = load_and_classify_pr_from_git(&store, &canon_b, &base_b, tc)?;
+        assert!(
+            cls_b0.altered_interface_files.is_empty() && cls_b0.modified_files.is_empty(),
+            "unchanged in-package symlink must report 0 modified/altered files"
+        );
+        fs::write(canon_b.join("Shared/real.sol"), "contract RealV2 {}\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let (cls_b1, _, _, _) = load_and_classify_pr_from_git(&store, &canon_b, &base_b, tc)?;
+        assert_eq!(
+            cls_b1.modified_files,
+            vec!["Smoke/A.lean"],
+            "editing Shared/real.sol behind Data/link.sol must invalidate Smoke/A.lean"
+        );
+
+        // (c) Diamond directory symlinks (`Data/left -> ../Shared`, `Data/right -> ../Shared`):
+        //     both logical paths expand, matching WalkDir::follow_links(true) bit-for-bit.
+        let repo_c = tmp_dir.join("repo_diamond");
+        fs::create_dir_all(repo_c.join("Smoke"))?;
+        fs::create_dir_all(repo_c.join("Data"))?;
+        fs::create_dir_all(repo_c.join("Shared"))?;
+        fs::write(repo_c.join("lakefile.lean"), lf_sol)?;
+        fs::write(repo_c.join("Smoke/A.lean"), "theorem t : 1 = 1 := rfl\n")?;
+        fs::write(repo_c.join("Shared/D.sol"), "contract Diamond {}\n")?;
+        std::os::unix::fs::symlink("../Shared", repo_c.join("Data/left"))?;
+        std::os::unix::fs::symlink("../Shared", repo_c.join("Data/right"))?;
+        git_init_and_commit(&repo_c, "base diamond")?;
+        let canon_c = fs::canonicalize(&repo_c)?;
+        let base_c = resolve_git_commit_sha(&canon_c, "HEAD")?;
+        assert_git_matches_worktree(&canon_c, &base_c, lf_sol)?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg_c = crate::module_builder::resolve_project_config(&canon_c)?;
+        assert!(!lake_input_files_changed_since_base(
+            &canon_c,
+            "",
+            &cfg_c.root_pkg,
+            &cfg_c.dep_pkgs,
+            &base_c,
+        ));
+        fs::write(canon_c.join("Shared/D.sol"), "contract DiamondV2 {}\n")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg_c2 = crate::module_builder::resolve_project_config(&canon_c)?;
+        assert!(lake_input_files_changed_since_base(
+            &canon_c,
+            "",
+            &cfg_c2.root_pkg,
+            &cfg_c2.dep_pkgs,
+            &base_c,
+        ));
+
+        // (d) Fail-closed cases: escaping, escaping-then-returning, absolute, dangling, cyclic.
+        let outside_file = tmp_dir.join("outside_secret.sol");
+        fs::write(&outside_file, "contract Secret {}\n")?;
+        let fail_cases: [(&str, &str); 5] = [
+            ("escaping", "../../outside_secret.sol"),
+            ("bounce_escape", "../../repo_fail_bounce_escape/Data/ok.sol"),
+            ("absolute", "/etc/hosts"),
+            ("dangling", "does_not_exist.sol"),
+            ("cyclic", "."),
+        ];
+        for (tag, target) in fail_cases {
+            let repo_f = tmp_dir.join(format!("repo_fail_{tag}"));
+            fs::create_dir_all(repo_f.join("Smoke"))?;
+            fs::create_dir_all(repo_f.join("Data"))?;
+            fs::write(repo_f.join("lakefile.lean"), lf_sol)?;
+            fs::write(repo_f.join("Smoke/A.lean"), "theorem t : 1 = 1 := rfl\n")?;
+            fs::write(repo_f.join("Data/ok.sol"), "contract Ok {}\n")?;
+            std::os::unix::fs::symlink(target, repo_f.join("Data/bad.sol"))?;
+            git_init_and_commit(&repo_f, &format!("fail {tag}"))?;
+            let canon_f = fs::canonicalize(&repo_f)?;
+            let base_f = resolve_git_commit_sha(&canon_f, "HEAD")?;
+            let mut base_pkg_f =
+                parse_staged_base_package_config(&store, &canon_f, lf_sol, false, true)?;
+            assert!(
+                hash_package_inputs_from_git_tree(&canon_f, &base_f, &mut base_pkg_f).is_none(),
+                "fail-closed case `{tag}` ({target}) must return None from hash_package_inputs_from_git_tree"
+            );
+            assert!(
+                package_input_files_changed_in_git_repo(
+                    &canon_f,
+                    "",
+                    &base_pkg_f,
+                    &canon_f,
+                    &base_f,
+                ),
+                "fail-closed case `{tag}` ({target}) must return true from package_input_files_changed_in_git_repo"
+            );
+        }
+
+        // (e) Verity#3007 remapping-fixtures symlink layout + workflow-only PR edit:
+        //     bit-for-bit parity with hash_input_target and 0 modified/altered Lean files!
+        let repo_v = tmp_dir.join("repo_verity_3007");
+        fs::create_dir_all(repo_v.join(".github/workflows"))?;
+        fs::create_dir_all(repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-root-config/cfg"))?;
+        fs::create_dir_all(repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-config-file/deps/dep"))?;
+        fs::create_dir_all(repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-written-noslash/deps/other"))?;
+        fs::create_dir_all(repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-written-noslash/vendor/real/src"))?;
+        fs::create_dir_all(repo_v.join("Compiler/SolidityImport"))?;
+        let lf_v = r#"import Lake
+open Lake DSL
+package verity
+input_dir solidityImportRemappingFixtures where
+  path := "Contracts/SolidityImportSmoke/remapping-fixtures"
+  text := true
+@[default_target]
+lean_lib SolidityImportSmoke where
+  globs := #[.one `Compiler.SolidityImport.AbiByteLanes]
+  needs := #[solidityImportRemappingFixtures]
+"#;
+        fs::write(repo_v.join("lakefile.lean"), lf_v)?;
+        fs::write(
+            repo_v.join("Compiler/SolidityImport/AbiByteLanes.lean"),
+            "theorem abi_ok : 1 = 1 := rfl\n",
+        )?;
+        fs::write(
+            repo_v.join(".github/workflows/turbo-lean-cache.yml"),
+            "name: cache-v1\n",
+        )?;
+        fs::write(
+            repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-root-config/cfg/foundry.toml"),
+            "[profile.default]\n",
+        )?;
+        std::os::unix::fs::symlink(
+            "cfg/foundry.toml",
+            repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-root-config/foundry.toml"),
+        )?;
+        fs::write(
+            repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-config-file/elsewhere.txt"),
+            "dep/=src/\n",
+        )?;
+        std::os::unix::fs::symlink(
+            "../../elsewhere.txt",
+            repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-config-file/deps/dep/remappings.txt"),
+        )?;
+        fs::write(
+            repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-written-noslash/vendor/real/src/R.sol"),
+            "contract R {}\n",
+        )?;
+        std::os::unix::fs::symlink(
+            "../../vendor/real",
+            repo_v.join("Contracts/SolidityImportSmoke/remapping-fixtures/symlink-written-noslash/deps/other/link"),
+        )?;
+        git_init_and_commit(&repo_v, "verity base")?;
+        let canon_v = fs::canonicalize(&repo_v)?;
+        let base_v = resolve_git_commit_sha(&canon_v, "HEAD")?;
+
+        // Workflow-only PR edit (0 .lean and 0 fixture files changed):
+        fs::write(
+            canon_v.join(".github/workflows/turbo-lean-cache.yml"),
+            "name: cache-v2\n",
+        )?;
+        git_commit_all(&canon_v, "workflow only edit")?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        assert_git_matches_worktree(&canon_v, &base_v, lf_v)?;
+        let (cls_v, _, _, _) = load_and_classify_pr_from_git(&store, &canon_v, &base_v, tc)?;
+        assert!(
+            cls_v.modified_files.is_empty() && cls_v.altered_interface_files.is_empty(),
+            "verity#3007 workflow-only PR must have 0 modified and 0 altered_interface_files, got modified={:?} altered={:?}",
+            cls_v.modified_files,
+            cls_v.altered_interface_files
+        );
 
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())

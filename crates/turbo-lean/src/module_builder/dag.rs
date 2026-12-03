@@ -6864,7 +6864,7 @@ pub(super) fn checked_input_path(path: &Path) -> Result<PathBuf> {
 ///
 /// Both are deliberately stricter than Lake: they can only reject a configuration, never accept one
 /// Lake would reject, and neither can trigger for an input made of ordinary files.
-pub(super) fn check_input_file_is_contained_regular_file(canon_pkg_root: &Path, path: &Path) -> Result<()> {
+pub(crate) fn check_input_file_is_contained_regular_file(canon_pkg_root: &Path, path: &Path) -> Result<()> {
     let target = fs::canonicalize(path).with_context(|| {
         format!(
             "Lake input `{}` does not resolve: fail-closed static Lake config gate",
@@ -6913,7 +6913,7 @@ pub(super) fn check_input_file_is_contained_regular_file(canon_pkg_root: &Path, 
 /// restored timestamp to fool, and it is cleared at every command and request boundary. Nothing
 /// that gates an `.olean` on a *stat* was reintroduced; this function still re-reads every byte
 /// every time it runs.
-pub(super) fn hash_input_target(pkg_root: &Path, input: &InputTargetConfig) -> Result<(String, String)> {
+pub(crate) fn hash_input_target(pkg_root: &Path, input: &InputTargetConfig) -> Result<(String, String)> {
     let root = pkg_root.join(checked_input_path(&input.path)?);
     let canon_pkg_root = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
     let mut files = vec![root.clone()];

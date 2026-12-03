@@ -2600,6 +2600,118 @@ pub(super) fn compute_project_dependent_closure_inner(
     }
 }
 
+/// Partition `standalone_modules` into topological compilation waves using `spec.imports`
+/// restricted to the slice. Fails closed on duplicate module names, self-imports, or import cycles.
+pub(super) fn partition_standalone_modules_into_waves<'a>(
+    standalone_modules: &'a [StandaloneModuleSpec],
+) -> Result<Vec<Vec<&'a StandaloneModuleSpec>>> {
+    let mut remaining: BTreeMap<&'a str, &'a StandaloneModuleSpec> = BTreeMap::new();
+    for spec in standalone_modules {
+        anyhow::ensure!(
+            remaining
+                .insert(spec.module_name.as_str(), spec)
+                .is_none(),
+            "Duplicate standalone module `{}` in standalone re-check set",
+            spec.module_name
+        );
+        anyhow::ensure!(
+            !spec.imports.iter().any(|dep| dep == &spec.module_name),
+            "Module import cycle detected: {} -> {}",
+            spec.module_name,
+            spec.module_name
+        );
+    }
+    let mut waves: Vec<Vec<&'a StandaloneModuleSpec>> = Vec::new();
+    while !remaining.is_empty() {
+        let ready: Vec<&'a str> = remaining
+            .iter()
+            .filter(|(name, spec)| {
+                !spec
+                    .imports
+                    .iter()
+                    .any(|dep| dep.as_str() != **name && remaining.contains_key(dep.as_str()))
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        anyhow::ensure!(
+            !ready.is_empty(),
+            "Module import cycle detected among standalone Lean files: {:?}",
+            remaining.keys().collect::<Vec<_>>()
+        );
+        let mut wave = Vec::with_capacity(ready.len());
+        for name in ready {
+            let spec = remaining.remove(name).expect("ready module present");
+            wave.push(spec);
+        }
+        waves.push(wave);
+    }
+    Ok(waves)
+}
+
+/// Bounded worker count for a standalone compilation wave: reads `TURBO_LEAN_JOBS` (>= 1),
+/// capped by host CPU count and available memory divided by 4 GiB.
+pub(super) fn standalone_recheck_worker_count(wave_len: usize) -> usize {
+    if wave_len <= 1 {
+        return 1;
+    }
+    let cpu_cap = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let mem_cap = crate::shm_cache::MemoryBudgetGovernor::detect()
+        .recommended_parallel_workers(4096)
+        .max(1);
+    let host_cap = cpu_cap.min(mem_cap).max(1);
+    let env_jobs = std::env::var("TURBO_LEAN_JOBS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    let limit = match env_jobs {
+        Some(j) => j.min(host_cap).max(1),
+        None => host_cap,
+    };
+    wave_len.min(limit).max(1)
+}
+
+/// Publish one staged standalone module's `.olean` and sidecars from `work_dir` into
+/// `olean_out_dir` at a wave barrier, clearing stale outputs first and rejecting symlinks.
+fn publish_staged_standalone_artifacts(
+    work_dir: &Path,
+    olean_out_dir: &Path,
+    module_name: &str,
+) -> Result<()> {
+    const ALL_SUFFIXES: [&str; 5] = [".olean", ".olean.server", ".olean.private", ".ilean", ".ir"];
+    const SIDECAR_SUFFIXES: [&str; 4] = [".olean.server", ".olean.private", ".ilean", ".ir"];
+
+    let rel_slash = crate::module_builder::module_name_to_rel_slash(module_name);
+    let staged_olean = work_dir.join(format!("{rel_slash}.olean"));
+    let meta = fs::symlink_metadata(&staged_olean).with_context(|| {
+        format!("Standalone compilation produced no `.olean` for `{module_name}`")
+    })?;
+    anyhow::ensure!(
+        !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0,
+        "Standalone `.olean` for `{module_name}` is missing, empty, or a symlink"
+    );
+    for suffix in ALL_SUFFIXES {
+        let _ = fs::remove_file(olean_out_dir.join(format!("{rel_slash}{suffix}")));
+    }
+    let published_olean = olean_out_dir.join(format!("{rel_slash}.olean"));
+    if let Some(parent) = published_olean.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(&staged_olean, &published_olean)?;
+    for suffix in SIDECAR_SUFFIXES {
+        let side_src = work_dir.join(format!("{rel_slash}{suffix}"));
+        if let Ok(sm) = fs::symlink_metadata(&side_src) {
+            if !sm.file_type().is_symlink() && sm.file_type().is_file() {
+                let side_dst = olean_out_dir.join(format!("{rel_slash}{suffix}"));
+                let _ = fs::copy(&side_src, &side_dst);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn topologically_order_standalone_modules(
     all_standalone: &BTreeMap<String, StandaloneModuleSpec>,
     selected: &std::collections::BTreeSet<String>,
@@ -3248,10 +3360,15 @@ pub(super) fn check_and_audit_standalone_modules(
     // #441: the per-module compile timeout follows `TURBO_LEAN_MODULE_TIMEOUT_SECS`
     // (`module_compile_timeout_secs`) instead of a hard-coded 300 s; announce the phase so
     // hung/failing standalone compiles are attributable in CI logs.
+    let waves = partition_standalone_modules_into_waves(standalone_modules)?;
+    let max_wave_len = waves.iter().map(Vec::len).max().unwrap_or(1);
+    let max_workers = standalone_recheck_worker_count(max_wave_len);
     let compile_timeout = standalone_recheck_compile_timeout(is_untrusted);
     eprintln!(
-        "[turbo-lean] standalone re-check: compiling {} standalone module(s), per-module timeout {}s (untrusted={})",
+        "[turbo-lean] standalone re-check: compiling {} standalone module(s) in {} wave(s) (workers={}), per-module timeout {}s (untrusted={})",
         standalone_modules.len(),
+        waves.len(),
+        max_workers,
         compile_timeout.as_secs(),
         is_untrusted
     );
@@ -3286,135 +3403,177 @@ pub(super) fn check_and_audit_standalone_modules(
             &base_lp,
             &ld_library_path_env,
         )?;
-        for (idx, spec) in standalone_modules.iter().enumerate() {
-            let src_text = fs::read_to_string(&spec.src_path)?;
-            let split = splitter::split_lean_source(&src_text, &[]);
-            anyhow::ensure!(
-                !split.hygiene.has_checking_weakening,
-                "Soundness hygiene violation in {}: {:?}",
-                spec.src_path.display(),
-                split.hygiene.disallowed_items()
-            );
-            anyhow::ensure!(
-                !split.hygiene.native_violation(),
-                "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
-                spec.src_path.display()
-            );
-            let file_args = crate::module_builder::resolve_file_lean_args_in_package(
-                &cfg.root_pkg,
-                &spec.src_path,
-            );
-            crate::module_builder::validate_lean_args(&file_args)?;
+        let compile_one_untrusted =
+            |wave_idx: usize, mod_idx: usize, spec: &StandaloneModuleSpec| -> Result<PathBuf> {
+                let src_text = fs::read_to_string(&spec.src_path)?;
+                let split = splitter::split_lean_source(&src_text, &[]);
+                anyhow::ensure!(
+                    !split.hygiene.has_checking_weakening,
+                    "Soundness hygiene violation in {}: {:?}",
+                    spec.src_path.display(),
+                    split.hygiene.disallowed_items()
+                );
+                anyhow::ensure!(
+                    !split.hygiene.native_violation(),
+                    "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
+                    spec.src_path.display()
+                );
+                let file_args = crate::module_builder::resolve_file_lean_args_in_package(
+                    &cfg.root_pkg,
+                    &spec.src_path,
+                );
+                crate::module_builder::validate_lean_args(&file_args)?;
 
-            let work_dir = staging_dir.join(format!("work_{idx}"));
-            fs::create_dir_all(&work_dir)?;
-            let rel_slash = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
-            let staged_olean = work_dir.join(format!("{}.olean", rel_slash));
-            if let Some(parent) = staged_olean.parent() {
-                fs::create_dir_all(parent)?;
-            }
-
-            let mut cmd = Command::new(&bwrap_path);
-            cmd.args([
-                "--unshare-all",
-                "--new-session",
-                "--die-with-parent",
-                "--clearenv",
-                "--setenv",
-                "PATH",
-                "/usr/bin:/bin",
-                "--setenv",
-                "LEAN_PATH",
-                &combined_lp,
-                "--setenv",
-                "LEAN_STACK_SIZE_KB",
-                "262144",
-            ]);
-            if !ld_library_path_env.is_empty() {
-                cmd.args(["--setenv", "LD_LIBRARY_PATH", &ld_library_path_env]);
-            }
-            cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
-            for sys_p in [
-                "/usr",
-                "/bin",
-                "/lib",
-                "/lib64",
-                "/etc/ld.so.cache",
-                "/etc/localtime",
-            ] {
-                cmd.args(["--ro-bind-try", sys_p, sys_p]);
-            }
-            cmd.arg("--ro-bind").arg(tc_prefix).arg(tc_prefix);
-            cmd.arg("--ro-bind")
-                .arg(&cfg.root_pkg.pkg_root)
-                .arg(&cfg.root_pkg.pkg_root);
-            for dp in &cfg.dep_pkgs {
-                if !dp.pkg_root.starts_with(&cfg.root_pkg.pkg_root) {
-                    cmd.arg("--ro-bind").arg(&dp.pkg_root).arg(&dp.pkg_root);
+                let work_dir = staging_dir.join(format!("work_w{wave_idx}_m{mod_idx}"));
+                fs::create_dir_all(&work_dir)?;
+                let rel_slash =
+                    crate::module_builder::module_name_to_rel_slash(&spec.module_name);
+                let staged_olean = work_dir.join(format!("{}.olean", rel_slash));
+                if let Some(parent) = staged_olean.parent() {
+                    fs::create_dir_all(parent)?;
                 }
-            }
-            cmd.arg("--ro-bind").arg(&olean_out_dir).arg(&olean_out_dir);
-            cmd.arg("--bind").arg(&work_dir).arg(&work_dir);
-            cmd.arg("--chdir").arg(&cfg.root_pkg.pkg_root);
-            cmd.arg(&cfg.lean_bin);
-            crate::module_builder::scrub_untrusted_env(&mut cmd);
-            cmd.args(["-M", "4096"]);
-            for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
-                cmd.arg(arg);
-            }
-            cmd.arg("-Dwarn.sorry=true")
-                .arg("-Ddebug.skipKernelTC=false")
-                .arg(&spec.src_path)
-                .arg("-R")
-                .arg(&spec.src_root)
-                .arg("-o")
-                .arg(&staged_olean);
 
-            let out =
-                crate::module_builder::run_command_with_timeout(&mut cmd, compile_timeout, true)?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "Untrusted standalone Lean module `{}` failed compilation:\n{}\n{}",
-                    spec.module_name,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            }
-            let stdout_str = String::from_utf8_lossy(&out.stdout);
-            let stderr_str = String::from_utf8_lossy(&out.stderr);
-            if stdout_str.contains("declaration uses ") || stderr_str.contains("declaration uses ")
-            {
-                anyhow::bail!(
-                    "Untrusted standalone module `{}` rejected due to `sorry` axiom usage",
-                    spec.module_name
-                );
-            }
-            let meta = fs::symlink_metadata(&staged_olean).with_context(|| {
-                format!(
-                    "Untrusted standalone compilation produced no `.olean` for `{}`",
-                    spec.module_name
-                )
-            })?;
-            anyhow::ensure!(
-                !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0,
-                "Untrusted standalone `.olean` for `{}` is missing, empty, or a symlink",
-                spec.module_name
-            );
-            let published_olean = olean_out_dir.join(format!("{}.olean", rel_slash));
-            let _ = fs::remove_file(&published_olean);
-            if let Some(parent) = published_olean.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&staged_olean, &published_olean)?;
-            for suffix in [".olean.server", ".olean.private"] {
-                let side_dst = olean_out_dir.join(format!("{}{}", rel_slash, suffix));
-                let _ = fs::remove_file(&side_dst);
-                let side_src = work_dir.join(format!("{}{}", rel_slash, suffix));
-                if let Ok(sm) = fs::symlink_metadata(&side_src) {
-                    if !sm.file_type().is_symlink() && sm.file_type().is_file() {
-                        let _ = fs::copy(&side_src, &side_dst);
+                let mut cmd = Command::new(&bwrap_path);
+                cmd.args([
+                    "--unshare-all",
+                    "--new-session",
+                    "--die-with-parent",
+                    "--clearenv",
+                    "--setenv",
+                    "PATH",
+                    "/usr/bin:/bin",
+                    "--setenv",
+                    "LEAN_PATH",
+                    &combined_lp,
+                    "--setenv",
+                    "LEAN_STACK_SIZE_KB",
+                    "262144",
+                ]);
+                if !ld_library_path_env.is_empty() {
+                    cmd.args(["--setenv", "LD_LIBRARY_PATH", &ld_library_path_env]);
+                }
+                cmd.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp"]);
+                for sys_p in [
+                    "/usr",
+                    "/bin",
+                    "/lib",
+                    "/lib64",
+                    "/etc/ld.so.cache",
+                    "/etc/localtime",
+                ] {
+                    cmd.args(["--ro-bind-try", sys_p, sys_p]);
+                }
+                cmd.arg("--ro-bind").arg(tc_prefix).arg(tc_prefix);
+                cmd.arg("--ro-bind")
+                    .arg(&cfg.root_pkg.pkg_root)
+                    .arg(&cfg.root_pkg.pkg_root);
+                for dp in &cfg.dep_pkgs {
+                    if !dp.pkg_root.starts_with(&cfg.root_pkg.pkg_root) {
+                        cmd.arg("--ro-bind").arg(&dp.pkg_root).arg(&dp.pkg_root);
                     }
                 }
+                cmd.arg("--ro-bind").arg(&olean_out_dir).arg(&olean_out_dir);
+                cmd.arg("--bind").arg(&work_dir).arg(&work_dir);
+                cmd.arg("--chdir").arg(&cfg.root_pkg.pkg_root);
+                cmd.arg(&cfg.lean_bin);
+                crate::module_builder::scrub_untrusted_env(&mut cmd);
+                cmd.args(["-M", "4096"]);
+                for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
+                    cmd.arg(arg);
+                }
+                cmd.arg("-Dwarn.sorry=true")
+                    .arg("-Ddebug.skipKernelTC=false")
+                    .arg(&spec.src_path)
+                    .arg("-R")
+                    .arg(&spec.src_root)
+                    .arg("-o")
+                    .arg(&staged_olean);
+
+                let out = crate::module_builder::run_command_with_timeout(
+                    &mut cmd,
+                    compile_timeout,
+                    true,
+                )?;
+                if !out.status.success() {
+                    anyhow::bail!(
+                        "Untrusted standalone Lean module `{}` failed compilation:\n{}\n{}",
+                        spec.module_name,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                let stdout_str = String::from_utf8_lossy(&out.stdout);
+                let stderr_str = String::from_utf8_lossy(&out.stderr);
+                if stdout_str.contains("declaration uses ")
+                    || stderr_str.contains("declaration uses ")
+                {
+                    anyhow::bail!(
+                        "Untrusted standalone module `{}` rejected due to `sorry` axiom usage",
+                        spec.module_name
+                    );
+                }
+                let meta = fs::symlink_metadata(&staged_olean).with_context(|| {
+                    format!(
+                        "Untrusted standalone compilation produced no `.olean` for `{}`",
+                        spec.module_name
+                    )
+                })?;
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0,
+                    "Untrusted standalone `.olean` for `{}` is missing, empty, or a symlink",
+                    spec.module_name
+                );
+                Ok(work_dir)
+            };
+
+        for (wave_idx, wave) in waves.iter().enumerate() {
+            let workers = standalone_recheck_worker_count(wave.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let mut results: Vec<(usize, Result<PathBuf>)> = if workers <= 1 {
+                wave.iter()
+                    .enumerate()
+                    .map(|(i, spec)| (i, compile_one_untrusted(wave_idx, i, spec)))
+                    .collect()
+            } else {
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let next_ref = &next_idx;
+                        let compile_ref = &compile_one_untrusted;
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= wave.len() {
+                                    break;
+                                }
+                                local.push((i, compile_ref(wave_idx, i, wave[i])));
+                            }
+                            local
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(wave.len());
+                    for h in handles {
+                        all.extend(h.join().unwrap_or_else(|_| {
+                            vec![(
+                                usize::MAX,
+                                Err(anyhow::anyhow!(
+                                    "untrusted standalone compile worker panicked"
+                                )),
+                            )]
+                        }));
+                    }
+                    all
+                })
+            };
+            results.sort_by_key(|(i, _)| *i);
+            let mut staged_dirs = Vec::with_capacity(wave.len());
+            for (i, res) in results {
+                let wd = res?;
+                staged_dirs.push((i, wd));
+            }
+            for (i, wd) in staged_dirs {
+                publish_staged_standalone_artifacts(&wd, &olean_out_dir, &wave[i].module_name)?;
             }
         }
         let mod_names: Vec<String> = standalone_modules
@@ -3444,89 +3603,143 @@ pub(super) fn check_and_audit_standalone_modules(
             &cfg.root_pkg,
             &allowed,
         );
-        for spec in standalone_modules {
-            let src_text = fs::read_to_string(&spec.src_path)?;
-            let split = splitter::split_lean_source(&src_text, &[]);
-            let canon_spec = spec
-                .src_path
-                .canonicalize()
-                .unwrap_or_else(|_| spec.src_path.clone());
-            let is_assurance = !split.hygiene.has_checking_weakening_option
-                && split.shards.is_empty()
-                && assurance.canon_paths.contains(&canon_spec);
-            anyhow::ensure!(
-                !split.hygiene.has_checking_weakening || is_assurance,
-                "Soundness hygiene violation in {}: {:?}",
-                spec.src_path.display(),
-                split.hygiene.disallowed_items_under(&allowed)
-            );
-            anyhow::ensure!(
-                !split.hygiene.native_violation_under(&allowed),
-                "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
-                spec.src_path.display()
-            );
-            let file_args = crate::module_builder::resolve_file_lean_args_in_package(
-                &cfg.root_pkg,
-                &spec.src_path,
-            );
-            crate::module_builder::validate_lean_args(&file_args)?;
+        let compile_one_trusted =
+            |wave_idx: usize, mod_idx: usize, spec: &StandaloneModuleSpec| -> Result<PathBuf> {
+                let src_text = fs::read_to_string(&spec.src_path)?;
+                let split = splitter::split_lean_source(&src_text, &[]);
+                let canon_spec = spec
+                    .src_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| spec.src_path.clone());
+                let is_assurance = !split.hygiene.has_checking_weakening_option
+                    && split.shards.is_empty()
+                    && assurance.canon_paths.contains(&canon_spec);
+                anyhow::ensure!(
+                    !split.hygiene.has_checking_weakening || is_assurance,
+                    "Soundness hygiene violation in {}: {:?}",
+                    spec.src_path.display(),
+                    split.hygiene.disallowed_items_under(&allowed)
+                );
+                anyhow::ensure!(
+                    !split.hygiene.native_violation_under(&allowed),
+                    "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
+                    spec.src_path.display()
+                );
+                let file_args = crate::module_builder::resolve_file_lean_args_in_package(
+                    &cfg.root_pkg,
+                    &spec.src_path,
+                );
+                crate::module_builder::validate_lean_args(&file_args)?;
 
-            let rel_slash = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
-            let published_olean = olean_out_dir.join(format!("{}.olean", rel_slash));
-            for suffix in [".olean", ".olean.server", ".olean.private", ".ilean"] {
-                let _ = fs::remove_file(olean_out_dir.join(format!("{}{}", rel_slash, suffix)));
-            }
-            if let Some(parent) = published_olean.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut cmd = crate::module_builder::verifier_command(&cfg.lean_bin, &env_vars)?;
-            cmd.current_dir(canon_dir);
-            for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
-                cmd.arg(arg);
-            }
-            cmd.arg(if allow_sorry {
-                "-Dwarn.sorry=false"
+                let work_dir = staging_dir.join(format!("work_w{wave_idx}_m{mod_idx}"));
+                fs::create_dir_all(&work_dir)?;
+                let rel_slash =
+                    crate::module_builder::module_name_to_rel_slash(&spec.module_name);
+                let staged_olean = work_dir.join(format!("{}.olean", rel_slash));
+                if let Some(parent) = staged_olean.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut cmd = crate::module_builder::verifier_command(&cfg.lean_bin, &env_vars)?;
+                cmd.current_dir(canon_dir);
+                for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
+                    cmd.arg(arg);
+                }
+                cmd.arg(if allow_sorry {
+                    "-Dwarn.sorry=false"
+                } else {
+                    "-Dwarn.sorry=true"
+                })
+                .arg("-Ddebug.skipKernelTC=false")
+                .arg(&spec.src_path)
+                .arg("-R")
+                .arg(&spec.src_root)
+                .arg("-o")
+                .arg(&staged_olean);
+                let out = crate::module_builder::run_command_with_timeout(
+                    &mut cmd,
+                    compile_timeout,
+                    false,
+                )?;
+                if !out.status.success() {
+                    anyhow::bail!(
+                        "Standalone Lean module `{}` failed compilation:\n{}\n{}",
+                        spec.module_name,
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                let stdout_str = String::from_utf8_lossy(&out.stdout);
+                let stderr_str = String::from_utf8_lossy(&out.stderr);
+                if !allow_sorry
+                    && (stdout_str.contains("declaration uses ")
+                        || stderr_str.contains("declaration uses "))
+                {
+                    anyhow::bail!(
+                        "Standalone module `{}` rejected due to `sorry` axiom usage",
+                        spec.module_name
+                    );
+                }
+                let meta = fs::symlink_metadata(&staged_olean).with_context(|| {
+                    format!(
+                        "Standalone compilation produced no `.olean` for `{}`",
+                        spec.module_name
+                    )
+                })?;
+                anyhow::ensure!(
+                    !meta.file_type().is_symlink() && meta.file_type().is_file() && meta.len() > 0,
+                    "Standalone `.olean` for `{}` is missing, empty, or a symlink",
+                    spec.module_name
+                );
+                Ok(work_dir)
+            };
+
+        for (wave_idx, wave) in waves.iter().enumerate() {
+            let workers = standalone_recheck_worker_count(wave.len());
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let mut results: Vec<(usize, Result<PathBuf>)> = if workers <= 1 {
+                wave.iter()
+                    .enumerate()
+                    .map(|(i, spec)| (i, compile_one_trusted(wave_idx, i, spec)))
+                    .collect()
             } else {
-                "-Dwarn.sorry=true"
-            })
-            .arg("-Ddebug.skipKernelTC=false")
-            .arg(&spec.src_path)
-            .arg("-R")
-            .arg(&spec.src_root)
-            .arg("-o")
-            .arg(&published_olean);
-            let out =
-                crate::module_builder::run_command_with_timeout(&mut cmd, compile_timeout, false)?;
-            if !out.status.success() {
-                anyhow::bail!(
-                    "Standalone Lean module `{}` failed compilation:\n{}\n{}",
-                    spec.module_name,
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let next_ref = &next_idx;
+                        let compile_ref = &compile_one_trusted;
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let i = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= wave.len() {
+                                    break;
+                                }
+                                local.push((i, compile_ref(wave_idx, i, wave[i])));
+                            }
+                            local
+                        }));
+                    }
+                    let mut all = Vec::with_capacity(wave.len());
+                    for h in handles {
+                        all.extend(h.join().unwrap_or_else(|_| {
+                            vec![(
+                                usize::MAX,
+                                Err(anyhow::anyhow!("standalone compile worker panicked")),
+                            )]
+                        }));
+                    }
+                    all
+                })
+            };
+            results.sort_by_key(|(i, _)| *i);
+            let mut staged_dirs = Vec::with_capacity(wave.len());
+            for (i, res) in results {
+                let wd = res?;
+                staged_dirs.push((i, wd));
             }
-            let stdout_str = String::from_utf8_lossy(&out.stdout);
-            let stderr_str = String::from_utf8_lossy(&out.stderr);
-            if !allow_sorry
-                && (stdout_str.contains("declaration uses ")
-                    || stderr_str.contains("declaration uses "))
-            {
-                anyhow::bail!(
-                    "Standalone module `{}` rejected due to `sorry` axiom usage",
-                    spec.module_name
-                );
+            for (i, wd) in staged_dirs {
+                publish_staged_standalone_artifacts(&wd, &olean_out_dir, &wave[i].module_name)?;
             }
-            let meta = fs::symlink_metadata(&published_olean).with_context(|| {
-                format!(
-                    "Standalone compilation produced no `.olean` for `{}`",
-                    spec.module_name
-                )
-            })?;
-            anyhow::ensure!(
-                meta.file_type().is_file() && meta.len() > 0,
-                "Standalone `.olean` for `{}` is missing or empty",
-                spec.module_name
-            );
         }
         let mod_names: Vec<String> = standalone_modules
             .iter()
@@ -6836,6 +7049,187 @@ mod tests {
             probe(true),
             "CAS-hardlinked `.olean` must be fresh by content hash under --no-rebuild-upstream"
         );
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_wave_partitioning_levels_cycle_and_duplicate_fail_closed() -> Result<()> {
+        let mk = |name: &str, imports: &[&str]| StandaloneModuleSpec {
+            module_name: name.to_string(),
+            src_root: PathBuf::from("/tmp/root"),
+            src_path: PathBuf::from(format!("/tmp/root/{name}.lean")),
+            is_module: false,
+            imports: imports.iter().map(|s| s.to_string()).collect(),
+            import_visibilities: HashMap::new(),
+        };
+
+        // Multi-level diamond DAG (external non-standalone imports like `Init` / `Verity.Core` ignored):
+        // Wave 0: A, B
+        // Wave 1: C (imports A, B)
+        // Wave 2: D (imports C, A)
+        let specs = vec![
+            mk("D", &["C", "A", "Verity.Core"]),
+            mk("C", &["B", "A"]),
+            mk("B", &["Init"]),
+            mk("A", &[]),
+        ];
+        let waves = partition_standalone_modules_into_waves(&specs)?;
+        let wave_names: Vec<Vec<&str>> = waves
+            .iter()
+            .map(|w| w.iter().map(|s| s.module_name.as_str()).collect())
+            .collect();
+        assert_eq!(wave_names, vec![vec!["A", "B"], vec!["C"], vec!["D"]]);
+
+        // Cycle fails closed.
+        let cycle = vec![mk("X", &["Y"]), mk("Y", &["X"])];
+        let err = partition_standalone_modules_into_waves(&cycle).unwrap_err();
+        assert!(
+            err.to_string().contains("cycle"),
+            "expected cycle error, got: {err}"
+        );
+
+        // Self-import fails closed.
+        let self_imp = vec![mk("SelfMod", &["SelfMod"])];
+        let err = partition_standalone_modules_into_waves(&self_imp).unwrap_err();
+        assert!(
+            err.to_string().contains("cycle"),
+            "expected self-import cycle error, got: {err}"
+        );
+
+        // Duplicate module name fails closed.
+        let dup = vec![mk("Dup", &[]), mk("Dup", &[])];
+        let err = partition_standalone_modules_into_waves(&dup).unwrap_err();
+        assert!(
+            err.to_string().contains("Duplicate"),
+            "expected duplicate error, got: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_wave_parallel_compile_publishes_all_waves_and_fails_atomically() -> Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let saved_jobs = std::env::var_os("TURBO_LEAN_JOBS");
+        let saved_mem = std::env::var_os("TURBO_LEAN_MAX_MEMORY_MB");
+        struct EnvGuard {
+            jobs: Option<std::ffi::OsString>,
+            mem: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match self.jobs.take() {
+                    Some(v) => std::env::set_var("TURBO_LEAN_JOBS", v),
+                    None => std::env::remove_var("TURBO_LEAN_JOBS"),
+                }
+                match self.mem.take() {
+                    Some(v) => std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", v),
+                    None => std::env::remove_var("TURBO_LEAN_MAX_MEMORY_MB"),
+                }
+            }
+        }
+        let _env_restore = EnvGuard {
+            jobs: saved_jobs,
+            mem: saved_mem,
+        };
+        std::env::set_var("TURBO_LEAN_JOBS", "2");
+        std::env::set_var("TURBO_LEAN_MAX_MEMORY_MB", "16384");
+        if std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1) >= 2 {
+            assert_eq!(standalone_recheck_worker_count(2), 2);
+        }
+
+        let dir = tmp_dir("standalone_waves_parallel");
+        let _ = fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        let store_dir = dir.join("store");
+        fs::create_dir_all(&proj)?;
+        fs::create_dir_all(&store_dir)?;
+        fs::write(
+            proj.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            proj.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\n",
+        )?;
+        fs::write(proj.join("S0A.lean"), "def s0a : Nat := 10\n")?;
+        fs::write(proj.join("S0B.lean"), "def s0b : Nat := 20\n")?;
+        fs::write(
+            proj.join("S1.lean"),
+            "import S0A\nimport S0B\ntheorem s1_sum : s0a + s0b = 30 := rfl\n",
+        )?;
+
+        let canon_proj = fs::canonicalize(&proj)?;
+        let Ok(cfg) = crate::module_builder::resolve_project_config(&canon_proj) else {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        };
+        if cfg.lean_githash.len() != 40 || cfg.lean_githash == "lean-not-installed" {
+            let _ = fs::remove_dir_all(&dir);
+            return Ok(());
+        }
+        let store = TurboStore::open(Some(&store_dir))?;
+
+        // Pass modules out of topological order to confirm internal wave recomputation works:
+        // Wave 0 = [S0A, S0B] (compiled in parallel), Wave 1 = [S1].
+        let mk_spec = |name: &str, imports: &[&str]| StandaloneModuleSpec {
+            module_name: name.to_string(),
+            src_root: canon_proj.clone(),
+            src_path: canon_proj.join(format!("{name}.lean")),
+            is_module: false,
+            imports: imports.iter().map(|s| s.to_string()).collect(),
+            import_visibilities: HashMap::new(),
+        };
+        let specs = vec![
+            mk_spec("S1", &["S0A", "S0B"]),
+            mk_spec("S0B", &[]),
+            mk_spec("S0A", &[]),
+        ];
+        let (files, overlay_opt) = check_and_audit_standalone_modules(
+            Some(&store),
+            &canon_proj,
+            &specs,
+            false,
+            None,
+            None,
+            true,
+            false,
+        )?;
+        assert_eq!(files.len(), 3);
+        let overlay = overlay_opt.expect("retain_oleans=true must return overlay");
+        for m in ["S0A", "S0B", "S1"] {
+            assert!(
+                overlay.olean_dir.join(format!("{m}.olean")).is_file(),
+                "published overlay must contain {m}.olean"
+            );
+        }
+        drop(overlay);
+
+        // Failed wave must fail closed and publish nothing from the wave.
+        fs::write(
+            canon_proj.join("Bad.lean"),
+            "theorem bad : 1 = 2 := rfl\n",
+        )?;
+        let failing_specs = vec![mk_spec("S0A", &[]), mk_spec("Bad", &[])];
+        let err = check_and_audit_standalone_modules(
+            Some(&store),
+            &canon_proj,
+            &failing_specs,
+            false,
+            None,
+            None,
+            true,
+            false,
+        )
+        .err()
+        .expect("wave containing Bad.lean must fail");
+        assert!(
+            err.to_string().contains("Bad"),
+            "error must name failing module Bad, got: {err}"
+        );
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
