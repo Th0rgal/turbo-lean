@@ -16,7 +16,7 @@ with a `lakefile.lean`/`lakefile.toml` (Lake's default `srcDir`), so nested pack
 of matching modules (e.g. a nested package's own `turbo-lean.toml` listing just its bindings).
 
 The list is the project's claim, not a proof: the worker still checks that each entry is a safe
-`@[extern]` opaque defined in that exact module and bound to that exact symbol.
+`@[extern]` declaration defined in that exact module and bound to that exact symbol.
 """
 from __future__ import annotations
 
@@ -31,12 +31,16 @@ EXTERN = re.compile(
     r'@\[(?:[^\]"]*,\s*)?extern\s+"([^"]+)"[^\]]*\]\s*'
     r"(?:(?:private|protected|noncomputable|unsafe|partial)\s+)*(?:opaque|def)\s+([^\s(:{\[]+)"
 )
-SCOPE = re.compile(r"^(namespace|section|end)\b[ \t]*([^\s-]*)", re.M)
+SCOPE = re.compile(r"^[ \t]*(namespace|section|end)\b[ \t]*([^\s-]*)", re.M)
+SRC_DIR = re.compile(r'\bsrcDir\s*(?::=|=)\s*"([^"]*)"')
+RAW_STRING = re.compile(r'r(#*)"')
+CHAR_LIT = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|.)|[^\\'])'")
 
 
 def strip_comments(src: str) -> str:
-    """Blank out (nested) block comments and line comments,
-    keeping offsets, so a commented-out `@[extern]` or a `namespace` in a docstring is ignored."""
+    """Blank out (nested) block comments and line comments, keeping offsets, so a commented-out
+    `@[extern]` or a `namespace` in a docstring is ignored. String, raw-string and character
+    literals are skipped intact (a `"/-"` in a string does not open a comment)."""
     out, i, depth, n = list(src), 0, 0, len(src)
     while i < n:
         if src.startswith("/-", i):
@@ -54,45 +58,73 @@ def strip_comments(src: str) -> str:
             while i < n and src[i] != "\n":
                 out[i] = " "
                 i += 1
+        elif src[i] == '"':
+            i += 1
+            while i < n and src[i] != '"':
+                i += 2 if src[i] == "\\" else 1
+            i += 1
+        elif (m := RAW_STRING.match(src, i)) and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'.")):
+            close = src.find('"' + m.group(1), m.end())
+            i = n if close < 0 else close + 1 + len(m.group(1))
+        elif src[i] == "'" and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] in "_'.")) and (m := CHAR_LIT.match(src, i)):
+            i = m.end()
         else:
             i += 1
     return "".join(out)
 
 
-def package_root(path: pathlib.Path, project: pathlib.Path) -> pathlib.Path:
+def source_roots(path: pathlib.Path, project: pathlib.Path) -> list[pathlib.Path]:
+    """Directories module names are relative to: the nearest package's directory, its `srcDir`
+    and each library's `srcDir` (relative to the package's). A computed `srcDir` is refused."""
     for d in path.parents:
-        if (d / "lakefile.lean").exists() or (d / "lakefile.toml").exists():
-            return d
+        for lakefile in (d / "lakefile.lean", d / "lakefile.toml"):
+            if lakefile.exists():
+                text = lakefile.read_text(encoding="utf-8")
+                literal = SRC_DIR.findall(text)
+                if len(literal) != len(re.findall(r"\bsrcDir\b", text)):
+                    raise SystemExit(f"{lakefile}: srcDir is not a string literal; cannot name modules")
+                # A package's own srcDir precedes its first library; the libraries' are relative to it.
+                first_lib = re.search(r"\blean_lib\b", text)
+                cut = first_lib.start() if first_lib else len(text)
+                pkg = [m.group(1) for m in SRC_DIR.finditer(text) if m.start() < cut]
+                libs = [m.group(1) for m in SRC_DIR.finditer(text) if m.start() >= cut]
+                pkg_src = d / pkg[0] if pkg else d
+                return [d, pkg_src] + [pkg_src / s for s in libs]
         if d == project:
             break
-    return project
+    return [project]
+
+
+def module_name(path: pathlib.Path, project: pathlib.Path) -> str:
+    roots = [r.resolve() for r in source_roots(path, project)]
+    root = max((r for r in roots if path.is_relative_to(r)), key=lambda r: len(r.parts))
+    return ".".join(path.relative_to(root).with_suffix("").parts)
 
 
 def module_entries(path: pathlib.Path, project: pathlib.Path) -> list[str]:
     src = strip_comments(path.read_text(encoding="utf-8"))
     if "extern" not in src:
         return []
-    mod = ".".join(path.relative_to(package_root(path, project)).with_suffix("").parts)
+    mod = module_name(path.resolve(), project)
     events = [(m.start(), m.group(1), m.group(2)) for m in SCOPE.finditer(src)]
     events += [(m.start(), "extern", m) for m in EXTERN.finditer(src)]
-    scopes: list[tuple[str, str]] = []  # (namespace|section, name)
+    # One scope per name component: `namespace A.B` opens `A` then `B`, `end B` closes `B` alone,
+    # `end A.B` closes both, and a bare `end` closes an anonymous section.
+    scopes: list[tuple[str, str]] = []  # (namespace|section, component)
     out = []
     for _, kind, val in sorted(events, key=lambda e: e[0]):
         if kind in ("namespace", "section"):
-            scopes.append((kind, val))
+            scopes += [(kind, c) for c in val.split(".")] if val else [(kind, "")]
         elif kind == "end":
-            # `end X` closes the innermost scope named X (`end A.B` closes `namespace A.B`),
-            # a bare `end` closes an anonymous section.
-            for k in range(len(scopes) - 1, -1, -1):
-                if scopes[k][1] == val:
-                    del scopes[k:]
-                    break
+            parts = val.split(".") if val else [""]
+            if [c for _, c in scopes[len(scopes) - len(parts):]] == parts:
+                del scopes[len(scopes) - len(parts):]
         else:
             sym, name = val.group(1), val.group(2)
             if name.startswith("_root_."):
                 full = name[len("_root_."):]
             else:
-                full = ".".join([s for k, s in scopes if k == "namespace" and s] + [name])
+                full = ".".join([c for k, c in scopes if k == "namespace"] + [name])
             out.append(f"{mod}={full}={sym}")
     return out
 
@@ -106,19 +138,34 @@ def entries(project: pathlib.Path, exclude: list[pathlib.Path]) -> list[str]:
     return out
 
 
+TABLE_HEADER = re.compile(r"^[ \t]*\[\[?[^\[\]]+\]\]?[ \t]*(#.*)?$")
+FFI_HEADER = re.compile(r"^[ \t]*\[[ \t]*ffi[ \t]*\][ \t]*(#.*)?$")
+
+
 def splice(toml: str, allow: list[str]) -> str:
-    """Replace the `[ffi]` table (and the generator's header line) or append one."""
+    """Replace the `[ffi]` table (and the generator's header line) or append one. The result is
+    checked with `tomllib`: every other table must come out unchanged."""
     table = HEADER + "[ffi]\nallow = [\n" + "".join(f'  "{e}",\n' for e in allow) + "]\n"
     lines = toml.splitlines(keepends=True)
-    start = next((i for i, l in enumerate(lines) if l.strip() == "[ffi]"), None)
+    start = next((i for i, l in enumerate(lines) if FFI_HEADER.match(l)), None)
     if start is None:
         sep = "" if not toml or toml.endswith("\n\n") else ("\n" if toml.endswith("\n") else "\n\n")
-        return toml + sep + table
-    end = next((i for i in range(start + 1, len(lines)) if re.match(r"\s*\[[^\]]+\]\s*$", lines[i])), len(lines))
-    if start > 0 and lines[start - 1] == HEADER:
-        start -= 1
-    tail = "".join(lines[end:])
-    return "".join(lines[:start]) + table + ("\n" + tail if tail else "")
+        new = toml + sep + table
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if TABLE_HEADER.match(lines[i])), len(lines))
+        if start > 0 and lines[start - 1] == HEADER:
+            start -= 1
+        tail = "".join(lines[end:])
+        new = "".join(lines[:start]) + table + ("\n" + tail if tail else "")
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python < 3.11: no parser to check against
+        return new
+    old_doc, new_doc = tomllib.loads(toml), tomllib.loads(new)
+    old_doc.pop("ffi", None)
+    if new_doc.pop("ffi", None) != {"allow": allow} or new_doc != old_doc:
+        raise SystemExit("turbo-lean.toml: cannot replace [ffi] without changing other tables; edit it by hand")
+    return new
 
 
 def run(project: pathlib.Path, check: bool, exclude: list[str], prefixes: list[str]) -> int:
@@ -195,6 +242,32 @@ def self_test() -> int:
             '[audit_spec]\npolicy = "default"\n\n' + HEADER + '[ffi]\nallow = [\n  "Lib.FFI=Lib.f=lib_f",\n]\n'
         )
         assert run(root, True, [], ["Lib."]) == 0
+    # Review cases: dotted and indented scopes, literals that look like comments, srcDir, and
+    # tables around [ffi] that a splice must keep.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        (root / "lakefile.lean").write_text(
+            'package p where\n  srcDir := "src"\n\nlean_lib Q where\n  srcDir := "lib"\n'
+        )
+        (root / "src" / "lib" / "Q").mkdir(parents=True)
+        (root / "src" / "App.lean").write_text(
+            'namespace A.B\nend B\n@[extern "g"] opaque g : IO Unit\nend A\n'
+            'namespace A\n  namespace B\n  @[extern "f"] opaque f : IO Unit\n  end B\nend A\n'
+            'def marker := "/-"\ndef quote := \'"\'\ndef raw := r#"-- "# \n'
+            '@[extern "h"] opaque h : IO Unit\n'
+        )
+        (root / "src" / "lib" / "Q" / "X.lean").write_text('@[extern "q"] opaque q : IO Unit\n')
+        got = entries(root, [])
+        assert got == ["App=A.g=g", "App=A.B.f=f", "App=h=h", "Q.X=q=q"], got
+        toml = '[ffi] # trusted\nallow = []\n[csimp] # keep\nallow = ["x"]\n[[other]]\na = 1\n'
+        new = splice(toml, got)
+        assert new.count("[ffi]") == 1 and new.endswith('[csimp] # keep\nallow = ["x"]\n[[other]]\na = 1\n'), new
+        (root / "lakefile.lean").write_text('package p where\n  srcDir := dir ++ "src"\n')
+        try:
+            entries(root, [])
+            raise AssertionError("a computed srcDir must be refused")
+        except SystemExit:
+            pass
     print("ffi_allowlist self-test: ok")
     return 0
 
