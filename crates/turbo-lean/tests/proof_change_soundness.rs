@@ -798,6 +798,16 @@ fn cli_allow_sorry_rejects_broken_def_after_sorry_and_never_caches_statement_sor
 fn assert_whole_file_saw_sorry(out: &Output, what: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
+    // The unrelated-failure markers named above must be ABSENT in every accepted shape: the
+    // pre-fix fixtures died on exactly these before reaching the sorry policy, and such
+    // diagnostics can themselves print `sorry` (a mismatch prints the expected type), so the
+    // substring check below cannot tell them apart on its own.
+    for marker in ["unexpected token", "Type mismatch"] {
+        assert!(
+            !stdout.contains(marker) && !stderr.contains(marker),
+            "{what}: the run failed for an unrelated reason (`{marker}`) instead of reaching the sorry policy; stdout={stdout} stderr={stderr}"
+        );
+    }
     if let Ok(j) = serde_json::from_slice::<Value>(&out.stdout) {
         if j["used_sorry"] == true {
             return;
