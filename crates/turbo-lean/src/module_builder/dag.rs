@@ -2314,8 +2314,17 @@ pub(super) fn compute_package_config_digest(pkg: &PackageConfig, raw_config_hash
     for ext in &pkg.extern_libs {
         update_hasher_lp(&mut h, ext.name.as_bytes());
         h.update(&[u8::from(ext.is_dynamic_recipe)]);
-        match ext.static_artifact_blake3 {
-            Some(ref bh) => {
+        // A dynamic `extern_lib` recipe is always materialized by `materialize_lake_recipes`
+        // (trusted mode) and folded by `fold_materialized_recipe_config_digests` (both trusted
+        // and untrusted modes). Hashing whatever pre-build archive happened to sit on disk
+        // before materialization makes cold vs. warm `pre_recipe_config_digest` disagree.
+        let static_blake3 = if ext.is_dynamic_recipe {
+            None
+        } else {
+            ext.static_artifact_blake3.as_deref()
+        };
+        match static_blake3 {
+            Some(bh) => {
                 h.update(&[1]);
                 update_hasher_lp(&mut h, bh.as_bytes());
             }
@@ -7289,6 +7298,55 @@ pub(crate) fn fold_materialized_recipe_config_digests<'a>(
     is_untrusted: bool,
 ) -> String {
     let mut pkgs: Vec<&mut PackageConfig> = pkgs.collect();
+    if is_untrusted {
+        let has_dynamic_extern = pkgs
+            .iter()
+            .any(|p| p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
+        if !has_dynamic_extern {
+            return base_canonical_config_digest.to_string();
+        }
+        let mut workspace = blake3::Hasher::new();
+        workspace.update(b"turbo-lean-untrusted-extern-libs-v1\n");
+        for pkg in pkgs.iter_mut() {
+            let dyn_exts: Vec<(&str, Option<&str>)> = pkg
+                .extern_libs
+                .iter()
+                .filter(|e| e.is_dynamic_recipe)
+                .map(|e| (e.name.as_str(), e.static_artifact_blake3.as_deref()))
+                .collect();
+            if dyn_exts.is_empty() {
+                continue;
+            }
+            let mut digest = blake3::Hasher::new();
+            update_hasher_lp(&mut digest, pkg.pre_recipe_config_digest.as_bytes());
+            for (name, hash_opt) in dyn_exts {
+                update_hasher_lp(&mut digest, name.as_bytes());
+                match hash_opt {
+                    Some(bh) => {
+                        digest.update(&[1]);
+                        update_hasher_lp(&mut digest, bh.as_bytes());
+                    }
+                    None => {
+                        digest.update(&[0]);
+                    }
+                }
+            }
+            pkg.config_digest = digest.finalize().to_hex().to_string();
+            update_hasher_lp(&mut workspace, pkg.config_digest.as_bytes());
+        }
+        let native_digest = workspace.finalize();
+        let mut canonical = blake3::Hasher::new();
+        update_hasher_lp(&mut canonical, base_canonical_config_digest.as_bytes());
+        update_hasher_lp(&mut canonical, native_digest.as_bytes());
+        let out_canonical = canonical.finalize().to_hex().to_string();
+        for pkg in pkgs.iter_mut() {
+            let mut digest = blake3::Hasher::new();
+            update_hasher_lp(&mut digest, pkg.config_digest.as_bytes());
+            update_hasher_lp(&mut digest, native_digest.as_bytes());
+            pkg.config_digest = digest.finalize().to_hex().to_string();
+        }
+        return out_canonical;
+    }
     if pkgs
         .iter()
         .all(|p| required_lake_recipe_names(root_pkg_root, p, is_untrusted).is_empty())
@@ -9232,9 +9290,14 @@ pub(crate) fn required_lake_recipe_names(
 
 pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) -> Result<ProjectConfig> {
     let root_pkg_root = cfg.root_pkg.pkg_root.clone();
-    if std::iter::once(&cfg.root_pkg)
-        .chain(&cfg.dep_pkgs)
-        .all(|p| required_lake_recipe_names(&root_pkg_root, p, is_untrusted).is_empty())
+    let needs_untrusted_extern_fold = is_untrusted
+        && std::iter::once(&cfg.root_pkg)
+            .chain(&cfg.dep_pkgs)
+            .any(|p| p.extern_libs.iter().any(|e| e.is_dynamic_recipe));
+    if !needs_untrusted_extern_fold
+        && std::iter::once(&cfg.root_pkg)
+            .chain(&cfg.dep_pkgs)
+            .all(|p| required_lake_recipe_names(&root_pkg_root, p, is_untrusted).is_empty())
     {
         return Ok(cfg.clone());
     }

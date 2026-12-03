@@ -2068,6 +2068,37 @@ fn pkg_matches_manifest_name(pkg: &crate::module_builder::PackageConfig, mp_name
                 || crate::module_builder::clean_lake_ident(&pkg.name) == clean_mp))
 }
 
+fn find_cur_dep_for_manifest_name<'a>(
+    cur_dep_pkgs: &'a [crate::module_builder::PackageConfig],
+    mp_name: &str,
+) -> Option<&'a crate::module_builder::PackageConfig> {
+    let clean_mp = crate::module_builder::clean_lake_ident(mp_name);
+    if !clean_mp.is_empty() {
+        if let Some(exact) = cur_dep_pkgs.iter().find(|d| d.base_name == clean_mp) {
+            return Some(exact);
+        }
+    }
+    cur_dep_pkgs
+        .iter()
+        .find(|d| pkg_matches_manifest_name(d, mp_name))
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
 fn find_pinned_git_dep_for_pkg<'a, V>(
     map: &'a std::collections::HashMap<String, V>,
     pkg: &crate::module_builder::PackageConfig,
@@ -2653,10 +2684,17 @@ fn resolve_base_lake_inputs_tag(
         None => (Vec::new(), None),
     };
     if base_manifest_hash.is_some() || !base_manifest_packages.is_empty() {
+        let mut seen_dep_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for mp in &base_manifest_packages {
-            let in_repo = mp.dir.starts_with(&canon_repo_root)
-                && mp
-                    .dir
+            let dep_dir = mp
+                .dir
+                .canonicalize()
+                .unwrap_or_else(|_| normalize_lexical_path(&mp.dir));
+            if !seen_dep_dirs.insert(dep_dir.clone()) {
+                continue;
+            }
+            let in_repo = dep_dir.starts_with(&canon_repo_root)
+                && dep_dir
                     .strip_prefix(&canon_repo_root)
                     .ok()
                     .is_some_and(|rel| {
@@ -2665,7 +2703,7 @@ fn resolve_base_lake_inputs_tag(
                         })
                     });
             if in_repo {
-                let dep_prefix = rel_path_from_dir(&mp.dir, &canon_repo_root);
+                let dep_prefix = rel_path_from_dir(&dep_dir, &canon_repo_root);
                 let cfg_rel = mp.config_file.as_deref().unwrap_or("lakefile");
                 let cand_paths: Vec<(String, bool)> = if Path::new(cfg_rel).extension().is_some() {
                     let is_toml =
@@ -2689,7 +2727,7 @@ fn resolve_base_lake_inputs_tag(
                 for (cand_p, is_toml) in cand_paths {
                     if let Some(raw_dep) = dep_blobs.remove(&cand_p) {
                         let mut dep_cfg =
-                            parse_staged_base_package_config(store, &mp.dir, &raw_dep, is_toml, false)
+                            parse_staged_base_package_config(store, &dep_dir, &raw_dep, is_toml, false)
                                 .with_context(|| {
                                     format!(
                                         "Failed to parse base dependency Lake config at {base_ref}:{cand_p}"
@@ -2714,15 +2752,14 @@ fn resolve_base_lake_inputs_tag(
                             );
                         }
                         if !dep_recipe_names.is_empty() {
-                            let Ok(canon_dep_dir) = fs::canonicalize(&mp.dir) else {
+                            let Ok(canon_dep_dir) = fs::canonicalize(&dep_dir) else {
                                 return unresolved(
                                     "base-in-repo-dep-recipes-uncanonicalizable",
                                     &format!("dep={}", mp.name),
                                 );
                             };
-                            let Some(cur_dep) = cur_dep_pkgs
-                                .iter()
-                                .find(|d| pkg_matches_manifest_name(d, &mp.name))
+                            let Some(cur_dep) =
+                                find_cur_dep_for_manifest_name(cur_dep_pkgs, &mp.name)
                             else {
                                 return unresolved(
                                     "base-in-repo-dep-recipes-unmaterialized",
@@ -2775,10 +2812,7 @@ fn resolve_base_lake_inputs_tag(
             {
                 let dep_rev = mp.rev.as_deref().unwrap();
                 let (dep_git_dir, _) = cur_manifest_revs.get(&mp.name).unwrap();
-                if let Some(cur_dep) = cur_dep_pkgs
-                    .iter()
-                    .find(|d| pkg_matches_manifest_name(d, &mp.name))
-                {
+                if let Some(cur_dep) = find_cur_dep_for_manifest_name(cur_dep_pkgs, &mp.name) {
                     if cur_dep.unsupported.is_some()
                         || cur_dep.inputs.iter().any(|i| i.unsupported.is_some())
                     {
@@ -2850,10 +2884,7 @@ fn resolve_base_lake_inputs_tag(
                 // unsupported Lake constructs), it contributes nothing to the workspace Lake-inputs
                 // digest; otherwise we cannot reconstruct its `base_ref` inputs from git and return
                 // the uncacheable sentinel.
-                if let Some(cur_dep) = cur_dep_pkgs
-                    .iter()
-                    .find(|d| pkg_matches_manifest_name(d, &mp.name))
-                {
+                if let Some(cur_dep) = find_cur_dep_for_manifest_name(cur_dep_pkgs, &mp.name) {
                     if cur_dep.unsupported.is_none()
                         && cur_dep.inputs.is_empty()
                         && cur_dep.custom_targets.is_empty()
@@ -2874,9 +2905,11 @@ fn resolve_base_lake_inputs_tag(
             }
         }
     } else if !cur_dep_pkgs.is_empty()
-        && cur_dep_pkgs.iter().any(|d| {
-            !d.inputs.is_empty() || !d.custom_targets.is_empty() || !d.extern_libs.is_empty()
-        })
+        && (!root_pkg.custom_targets.is_empty()
+            || !root_pkg.extern_libs.is_empty()
+            || cur_dep_pkgs.iter().any(|d| {
+                !d.inputs.is_empty() || !d.custom_targets.is_empty() || !d.extern_libs.is_empty()
+            }))
     {
         return unresolved(
             "base-no-manifest-with-dep-inputs",
@@ -24281,5 +24314,393 @@ end ParityNs
         let res = run();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[test]
+    fn test_pr_verify_root_extern_lib_recipe_and_non_recipe_git_dep_cold_start() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_pr_verify_root_extern_cold_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            let plain_origin = dir.join("plainlib_origin");
+            let repo = dir.join("monorepo");
+            let proj = repo.join("proj");
+            let pkgs_dir = proj.join(".lake/packages");
+            let plain_in_pkgs = pkgs_dir.join("plainlib");
+            let local_dep = proj.join("deps/localdep");
+
+            let git_head_sha = |repo: &Path| -> Result<String> {
+                let out = crate::trusted_tools::git(repo)?
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["rev-parse", "HEAD"])
+                    .output()?;
+                anyhow::ensure!(out.status.success(), "git rev-parse HEAD failed");
+                Ok(String::from_utf8(out.stdout)?.trim().to_string())
+            };
+
+            let tc = include_str!("../../../lean/lean-toolchain");
+
+            // 1. Non-recipe pinned git dependency (`plainlib`).
+            fs::create_dir_all(&plain_origin)?;
+            fs::write(plain_origin.join("lean-toolchain"), tc)?;
+            fs::write(
+                plain_origin.join("lakefile.toml"),
+                "name = \"plainlib\"\ndefaultTargets = [\"PlainLib\"]\n[[lean_lib]]\nname = \"PlainLib\"\n",
+            )?;
+            fs::write(plain_origin.join("PlainLib.lean"), "def plainConst : Nat := 1\n")?;
+            git_init_and_commit(&plain_origin, "plain_base")?;
+            let plain_rev = git_head_sha(&plain_origin)?;
+
+            fs::create_dir_all(&pkgs_dir)?;
+            let st = crate::trusted_tools::git(&proj)?
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args(["clone", "--quiet", "--"])
+                .arg(&plain_origin)
+                .arg(&plain_in_pkgs)
+                .status()?;
+            anyhow::ensure!(st.success(), "git clone plainlib failed");
+
+            // 2. In-repo path dependency referenced with a leading `./` in `lake-manifest.json`.
+            fs::create_dir_all(&local_dep)?;
+            fs::write(local_dep.join("lean-toolchain"), tc)?;
+            fs::write(local_dep.join("data.txt"), "local-v1\n")?;
+            fs::write(
+                local_dep.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\n\npackage localdep where\n\ninput_file localData where\n  path := \"data.txt\"\n  text := true\n\n@[default_target]\nlean_lib LocalDep where\n  needs := #[localData]\n",
+            )?;
+            fs::write(local_dep.join("LocalDep.lean"), "def localVal : Nat := 7\n")?;
+
+            // 3. Root package with a dynamic `extern_lib` recipe building `.lake/build/lib/librootffi.a`
+            //    (cold start: `.lake/build/lib/librootffi.a` does NOT exist yet!).
+            fs::create_dir_all(proj.join("native"))?;
+            fs::create_dir_all(repo.join(".github/workflows"))?;
+            fs::write(repo.join(".gitignore"), "proj/.lake/\n")?;
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            fs::write(proj.join("native/libpre.a"), b"!<arch>\nroot-v1\n")?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                format!(
+                    "import Lake\nopen Lake DSL System\n\npackage rootproj where\n\nrequire plainlib from git {:?}@{:?}\nrequire localdep from \"./deps/localdep\"\n\nextern_lib librootffi pkg := do\n  let dst := pkg.staticLibDir / nameToStaticLib \"rootffi\"\n  IO.FS.createDirAll pkg.staticLibDir\n  let bytes ← IO.FS.readBinFile (pkg.dir / \"native\" / \"libpre.a\")\n  IO.FS.writeBinFile dst bytes\n  return Job.pure dst\n\n@[default_target]\nlean_lib RootMod\n",
+                    plain_origin.to_string_lossy(),
+                    plain_rev,
+                ),
+            )?;
+            fs::write(
+                proj.join("lake-manifest.json"),
+                serde_json::json!({
+                    "version": "1.2.0",
+                    "packagesDir": ".lake/packages",
+                    "packages": [
+                        {
+                            "type": "git",
+                            "scope": "",
+                            "name": "plainlib",
+                            "manifestFile": "lake-manifest.json",
+                            "rev": plain_rev,
+                            "inherited": false,
+                            "configFile": "lakefile.toml",
+                            "inputRev": plain_rev,
+                            "url": plain_origin.to_string_lossy()
+                        },
+                        {
+                            "type": "path",
+                            "name": "localdep",
+                            "dir": "deps/localdep",
+                            "manifestFile": "lake-manifest.json",
+                            "inherited": false,
+                            "configFile": "lakefile.lean"
+                        }
+                    ]
+                })
+                .to_string(),
+            )?;
+            fs::write(proj.join("RootMod.lean"), "theorem root_ok : True := trivial\n")?;
+            fs::write(repo.join(".github/workflows/ci.yml"), "name: ci v1\n")?;
+            git_init_and_commit(&repo, "base")?;
+            let base_sha = git_head_sha(&repo)?;
+
+            // Workflow-only PR commit outside `proj/` (zero Lean, lakefile, manifest, or input changes).
+            fs::write(repo.join(".github/workflows/ci.yml"), "name: ci v2\n")?;
+            let add_st = crate::trusted_tools::git(&repo)?
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", ".github/workflows/ci.yml"])
+                .status()?;
+            anyhow::ensure!(add_st.success(), "git add workflow failed");
+            let cm_st = crate::trusted_tools::git(&repo)?
+                .arg("-C")
+                .arg(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@e",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "workflow_only",
+                ])
+                .status()?;
+            anyhow::ensure!(cm_st.success(), "git commit workflow failed");
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon_repo = repo.canonicalize()?;
+            let canon_proj = proj.canonicalize()?;
+            let lib_archive = canon_proj.join(".lake/build/lib/librootffi.a");
+            assert!(
+                !lib_archive.exists(),
+                "precondition: cold checkout must not have prebuilt librootffi.a"
+            );
+
+            // Case 1: Cold `load_and_classify_pr_from_git_scoped` (parses base_pkg_cfg BEFORE
+            // `try_project_lake_inputs_tag` materializes `.lake/build/lib/librootffi.a`).
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let (classified, _, _, _) = load_and_classify_pr_from_git_scoped(
+                &store,
+                &canon_proj,
+                &base_sha,
+                tc.trim(),
+                None,
+                false,
+                None,
+            )?;
+            assert!(
+                classified.modified_files.is_empty()
+                    && classified.altered_interface_files.is_empty(),
+                "cold-start workflow-only PR with root extern_lib + non-recipe git dep + `./` path dep must not trigger lake_inputs_changed (modified={:?}, altered={:?})",
+                classified.modified_files,
+                classified.altered_interface_files,
+            );
+
+            // Case 2: Cold single `resolve_project_config` followed by `base_revision_package_config`
+            // + `resolve_base_lake_inputs_tag` (the exact `statement_inputs_identical` call sequence).
+            let _ = fs::remove_file(&lib_archive);
+            assert!(!lib_archive.exists());
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cold_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            assert!(lib_archive.is_file(), "materialize_lake_recipes must create librootffi.a");
+            let warm_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            assert_eq!(
+                cold_cfg.canonical_config_digest, warm_cfg.canonical_config_digest,
+                "cold and warm resolve_project_config must produce identical canonical_config_digest"
+            );
+            let base_pkg = base_revision_package_config(&store, &canon_repo, &canon_proj, &base_sha)?;
+            let base_tag = resolve_base_lake_inputs_tag(
+                &store,
+                &canon_repo,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&cold_cfg),
+                false,
+            )?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                &crate::module_builder::workspace_lake_inputs_digest(&cold_cfg)?,
+            );
+            assert_eq!(
+                base_tag, cur_tag,
+                "base_tag and cur_tag must match after cold single resolve_project_config"
+            );
+
+            // Negative control: mutating the in-repo path dep's `input_file` MUST rotate cur_tag.
+            fs::write(local_dep.join("data.txt"), "local-v2\n")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let edited_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            let edited_cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                &crate::module_builder::workspace_lake_inputs_digest(&edited_cfg)?,
+            );
+            let edited_base_tag = resolve_base_lake_inputs_tag(
+                &store,
+                &canon_repo,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&edited_cfg),
+                false,
+            )?;
+            assert_ne!(
+                edited_base_tag, edited_cur_tag,
+                "editing in-repo `./` path dep input_file must rotate cur_tag vs base_tag"
+            );
+
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_pr_verify_in_repo_path_dep_curdir_and_manifest_dedup() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_pr_verify_path_curdir_dedup_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            let repo = dir.join("monorepo");
+            let proj = repo.join("proj");
+            let local_dep = proj.join("deps/localdep");
+            let tc = include_str!("../../../lean/lean-toolchain");
+
+            fs::create_dir_all(&local_dep)?;
+            fs::write(local_dep.join("lean-toolchain"), tc)?;
+            fs::write(local_dep.join("data.txt"), "local-v1\n")?;
+            fs::write(
+                local_dep.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\n\npackage localdep where\n\ninput_file localData where\n  path := \"data.txt\"\n  text := true\n\n@[default_target]\nlean_lib LocalDep where\n  needs := #[localData]\n",
+            )?;
+            fs::write(local_dep.join("LocalDep.lean"), "def localVal : Nat := 7\n")?;
+
+            fs::create_dir_all(proj.join("native"))?;
+            fs::write(repo.join(".gitignore"), "proj/.lake/\n")?;
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            fs::write(proj.join("native/payload"), "p1\n")?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL System\n\npackage rootproj where\n\nrequire localdep from \"./deps/localdep\"\n\ntarget generated pkg : FilePath := do\n  inputTextFile (pkg.dir / \"native\" / \"payload\")\n\n@[default_target]\nlean_lib RootMod\n",
+            )?;
+            // Manifest references `./deps/localdep` AND duplicates the same canonical directory
+            // (matching Lake's `seen_dep_dirs` deduplication in `resolve_project_config_with_trust`).
+            fs::write(
+                proj.join("lake-manifest.json"),
+                serde_json::json!({
+                    "version": "1.2.0",
+                    "packagesDir": ".lake/packages",
+                    "packages": [
+                        {
+                            "type": "path",
+                            "name": "localdep",
+                            "dir": "./deps/localdep",
+                            "manifestFile": "lake-manifest.json",
+                            "inherited": false,
+                            "configFile": "lakefile.lean"
+                        },
+                        {
+                            "type": "path",
+                            "name": "localdep_alias",
+                            "dir": "deps/localdep",
+                            "manifestFile": "lake-manifest.json",
+                            "inherited": true,
+                            "configFile": "lakefile.lean"
+                        }
+                    ]
+                })
+                .to_string(),
+            )?;
+            fs::write(proj.join("RootMod.lean"), "theorem root_ok : True := trivial\n")?;
+            git_init_and_commit(&repo, "base")?;
+            let base_sha = git_head_sha_for_test(&repo)?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon_repo = repo.canonicalize()?;
+            let canon_proj = proj.canonicalize()?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon_proj)?;
+            assert_eq!(
+                cur_cfg.dep_pkgs.len(),
+                1,
+                "resolve_project_config deduplicates duplicate canonical dep dirs"
+            );
+            let base_pkg = base_revision_package_config(&store, &canon_repo, &canon_proj, &base_sha)?;
+            let base_tag = resolve_base_lake_inputs_tag(
+                &store,
+                &canon_repo,
+                &canon_proj,
+                &base_sha,
+                base_pkg.as_ref(),
+                Some(&cur_cfg),
+                false,
+            )?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(
+                &crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?,
+            );
+            assert_eq!(
+                base_tag, cur_tag,
+                "base_tag must match cur_tag for `./` in-repo path dep with duplicate manifest dir"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_pr_verify_untrusted_prebuilt_dynamic_extern_lib_rotates_digest() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_pr_verify_untrusted_dyn_ext_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            let lib_dir = proj.join(".lake/build/lib");
+            fs::create_dir_all(&lib_dir)?;
+            let tc = include_str!("../../../lean/lean-toolchain");
+            fs::write(proj.join(".gitignore"), "/.lake/\n")?;
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage uproj where\nextern_lib libu pkg := do\n  pure ()\n@[default_target]\nlean_lib UMod\n",
+            )?;
+            fs::write(proj.join("UMod.lean"), "theorem u_ok : True := trivial\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_head_sha_for_test(&proj)?;
+
+            fs::write(lib_dir.join("libu.a"), b"!<arch>\nv1\n")?;
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon_proj = proj.canonicalize()?;
+
+            let cfg1 = crate::module_builder::resolve_project_config_with_trust(&canon_proj, true)?;
+            let digest1 = crate::module_builder::workspace_lake_inputs_digest(&cfg1)?;
+            let cur_tag1 = crate::module_builder::lake_inputs_tag_from_digest(&digest1);
+            let base_pkg1 = base_revision_package_config(&store, &canon_proj, &canon_proj, &base_sha)?;
+            let base_tag1 = resolve_base_lake_inputs_tag(
+                &store,
+                &canon_proj,
+                &canon_proj,
+                &base_sha,
+                base_pkg1.as_ref(),
+                Some(&cfg1),
+                true,
+            )?;
+            assert_eq!(
+                base_tag1, cur_tag1,
+                "untrusted prebuilt dynamic extern_lib base_tag must match cur_tag when unchanged"
+            );
+
+            // Mutating the prebuilt archive MUST rotate both canonical_config_digest and workspace_lake_inputs_digest.
+            fs::write(lib_dir.join("libu.a"), b"!<arch>\nv2-tampered\n")?;
+            let cfg2 = crate::module_builder::resolve_project_config_with_trust(&canon_proj, true)?;
+            let digest2 = crate::module_builder::workspace_lake_inputs_digest(&cfg2)?;
+            assert_ne!(
+                cfg1.canonical_config_digest, cfg2.canonical_config_digest,
+                "untrusted prebuilt dynamic extern_lib archive edit must rotate canonical_config_digest"
+            );
+            assert_ne!(
+                digest1, digest2,
+                "untrusted prebuilt dynamic extern_lib archive edit must rotate workspace_lake_inputs_digest"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn git_head_sha_for_test(repo: &Path) -> Result<String> {
+        let out = crate::trusted_tools::git(repo)?
+            .arg("-C")
+            .arg(repo)
+            .args(["rev-parse", "HEAD"])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git rev-parse HEAD failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
     }
 }
