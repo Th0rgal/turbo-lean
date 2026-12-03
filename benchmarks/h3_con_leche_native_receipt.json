@@ -18,13 +18,13 @@
     "blocking_buckets": {
       "string": 11,
       "signed_int": 307,
-      "big_nat": 827,
-      "closure_pap": 1943,
-      "erased_arg": 897,
-      "non_scalar_object": 3022,
-      "external_call": 91,
+      "big_nat": 778,
+      "closure_pap": 750,
+      "erased_arg": 929,
+      "non_scalar_object": 3069,
+      "external_call": 94,
       "reset_reuse": 1,
-      "other": 41
+      "other": 42
     },
     "timeouts": [],
     "installed_lean_native": "/opt/orb/bin/lean-native cannot read the v4.35.0 Init.olean (incompatible header); not used"

@@ -21,6 +21,8 @@ structure BridgeState where
   localDeclNames   : Array Lean.Name := #[]
   arch             : TargetArch := .x86_64
   allowStage1DHeap : Bool := false
+  /-- H3.2-C1a: closure parameters, `pap` and `lean_apply_k` calls are admitted (Stage 1D only). -/
+  allowClosures    : Bool := false
   inJoinPointBody  : Bool := false
   /-- C1.2: constructor known for a heap var (fresh `allocCtor` or enclosing `cases` alt). -/
   activeCtor       : Std.HashMap VarId Lean.Name := {}
@@ -35,7 +37,8 @@ def lowerBridgeType (e : Lean.Expr) : BridgeM LNIRType := do
 
 def checkBridgeType (ctx : String) (rawTy : Lean.Expr) (ty : LNIRType)
     (allowInternalObj : Bool := false) (allowSlice : Bool := false) : BridgeM Unit := do
-  validateSupportedTypeM ctx rawTy ty (← get).arch allowInternalObj allowSlice true
+  let st ← get
+  validateSupportedTypeM ctx rawTy ty st.arch allowInternalObj allowSlice true false st.allowClosures
 
 def internFVar (fvarId : Lean.FVarId) (ty : LNIRType := .objPtr) (authoritative : Bool := false) : BridgeM VarId := do
   let st ← get

@@ -318,6 +318,76 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
                   | ok pk =>
                     rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
                     exact hStepMono _ (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)) (ih _ pk.2 (.inl k) pk.1 hk)
+        | fvar f args =>
+          rw [hdv] at h; dsimp only at h
+          split at h
+          · cases hw : lowerClosureApplyPure ctx st f args.toList decl.fvarId rawDeclTy with
+            | error _ => rw [hw] at h; exact nomatch h
+            | ok pw =>
+              rw [hw] at h; dsimp only at h
+              have hwm := lowerClosureApplyPure_mono ctx st pw.2 f args.toList decl.fvarId rawDeclTy pw.1 hw
+              cases hk : lowerImpureStepPure fuel ctx pw.2 (.inl k) with
+              | error _ => rw [hk] at h; exact nomatch h
+              | ok pk =>
+                rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                exact hStepMono _ ⟨hwm.1, hwm.2.2⟩ (ih _ pk.2 (.inl k) pk.1 hk)
+          · cases hl : lowerImpureLetValuePure ctx st _ rawDeclTy with
+            | error _ => rw [hl] at h; exact nomatch h
+            | ok p1 =>
+              rw [hl] at h; rcases p1 with ⟨rhs, st1⟩
+              have hst1 := lowerImpureLetValuePure_st_eq ctx st st1 _ rawDeclTy rhs hl; subst st1
+              dsimp only at h
+              split at h
+              · cases hk : lowerImpureStepPure fuel ctx ((st.allocFreshFVar decl.fvarId _).2.freshVar .i1).2 (.inl k) with
+                | error _ => rw [hk] at h; exact nomatch h
+                | ok pk =>
+                  rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                  refine hStepMono _ ⟨?_, fun u hu => ?_⟩ (ih _ pk.2 (.inl k) pk.1 hk)
+                  · exact Nat.lt_trans (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)).1 (Nat.lt_succ_self _)
+                  · rw [(freshVar_spec _ .i1).2.2.1 u,
+                        nat_beq_false (Nat.ne_of_lt (Nat.lt_trans hu (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)).1)),
+                        getVarType_allocFresh, nat_beq_false (Nat.ne_of_lt hu)]
+                    rfl
+              · cases hk : lowerImpureStepPure fuel ctx (st.allocFreshFVar decl.fvarId _).2 (.inl k) with
+                | error _ => rw [hk] at h; exact nomatch h
+                | ok pk =>
+                  rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                  exact hStepMono _ (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)) (ih _ pk.2 (.inl k) pk.1 hk)
+        | pap fn args _ =>
+          rw [hdv] at h; dsimp only at h
+          split at h
+          · cases hw : lowerPapPure ctx st fn args.toList decl.fvarId rawDeclTy with
+            | error _ => rw [hw] at h; exact nomatch h
+            | ok pw =>
+              rw [hw] at h; dsimp only at h
+              have hwm := lowerPapPure_mono ctx st pw.2 fn args.toList decl.fvarId rawDeclTy pw.1 hw
+              cases hk : lowerImpureStepPure fuel ctx pw.2 (.inl k) with
+              | error _ => rw [hk] at h; exact nomatch h
+              | ok pk =>
+                rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                exact hStepMono _ ⟨hwm.1, hwm.2.2⟩ (ih _ pk.2 (.inl k) pk.1 hk)
+          · cases hl : lowerImpureLetValuePure ctx st _ rawDeclTy with
+            | error _ => rw [hl] at h; exact nomatch h
+            | ok p1 =>
+              rw [hl] at h; rcases p1 with ⟨rhs, st1⟩
+              have hst1 := lowerImpureLetValuePure_st_eq ctx st st1 _ rawDeclTy rhs hl; subst st1
+              dsimp only at h
+              split at h
+              · cases hk : lowerImpureStepPure fuel ctx ((st.allocFreshFVar decl.fvarId _).2.freshVar .i1).2 (.inl k) with
+                | error _ => rw [hk] at h; exact nomatch h
+                | ok pk =>
+                  rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                  refine hStepMono _ ⟨?_, fun u hu => ?_⟩ (ih _ pk.2 (.inl k) pk.1 hk)
+                  · exact Nat.lt_trans (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)).1 (Nat.lt_succ_self _)
+                  · rw [(freshVar_spec _ .i1).2.2.1 u,
+                        nat_beq_false (Nat.ne_of_lt (Nat.lt_trans hu (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)).1)),
+                        getVarType_allocFresh, nat_beq_false (Nat.ne_of_lt hu)]
+                    rfl
+              · cases hk : lowerImpureStepPure fuel ctx (st.allocFreshFVar decl.fvarId _).2 (.inl k) with
+                | error _ => rw [hk] at h; exact nomatch h
+                | ok pk =>
+                  rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                  exact hStepMono _ (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)) (ih _ pk.2 (.inl k) pk.1 hk)
         | _ =>
           rw [hdv] at h; dsimp only at h
           cases hl : lowerImpureLetValuePure ctx st _ rawDeclTy with

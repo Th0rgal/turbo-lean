@@ -207,7 +207,7 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
         rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
         exact ⟨rfl, evalExpr_scalar venv hst (.var vid) val (evalScalar_var venv vid val hvalV),
           by simp [inferImpureRhsTypePure, htyL], fun _ _ _ hc => nomatch hc⟩
-    · simp [hemp] at h_eval
+    · simp only [hemp, ↓reduceIte] at h_lower; exact nomatch h_lower
   | ctor info args h =>
     dsimp only [lowerImpureLetValuePure] at h_lower
     dsimp only [evalLetValue] at h_eval
@@ -444,7 +444,7 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
           refine ⟨rfl, heval, ?_, fun _ _ _ hc => nomatch hc⟩
           rw [inferRhs_scalar_nonVar stA se rawTy hnv]; simp only [hnloc]; rfl
   | pap fn _ _ =>
-    dsimp only [evalLetValue] at h_eval; exact nomatch h_eval
+    dsimp only [lowerImpureLetValuePure] at h_lower; exact nomatch h_lower
   | proj _ _ _ h | const _ _ _ h => cases h
   | box _ x _ =>
     dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower

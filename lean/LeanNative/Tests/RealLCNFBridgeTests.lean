@@ -12,6 +12,7 @@ import LeanNative.Backend.LLVM
 import LeanNative.Runtime.String
 import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H3.ArrayBridge
+import LeanNative.Proofs.H3.ClosureBridge
 
 namespace LeanNative.Tests.RealLCNFBridgeTests
 
@@ -605,6 +606,178 @@ private def arrUsetDecl : Decl .impure :=
 
 -- The LLVM backend stays fail-closed on the shims.
 #guard match lowerRealLCNFDecl 64 arrCtx arrGetDecl with
+  | .ok d => (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome
+  | .error _ => false
+
+/-! ## H3.2-C1a: closure application and partial application
+
+With `allowClosures`, `let x := f a₁ … aₙ` on a closure variable lowers to `lean_apply_n` and
+`let x := pap g a₁ … aₙ` to `lean_alloc_closure` plus one `lean_closure_set` per argument, through
+the shims of the synthetic callees. Erased arguments are boxed as `lean_box(0)`, never dropped.
+Parity runs the source under `closureCalleeSem?` and the lowered body under `closureBridgeFuncTable`. -/
+
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_closure"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_closure_rt"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridge.funcsRel_closure"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_nat_arr_closure"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerClosureApply_sound"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerPap_sound"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_closure"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerRealLCNFDecl_sound_closure"
+
+-- The synthetic callees name their entries; `lean_apply_17` does not exist.
+#guard LeanNative.Proofs.H3.ClosureBridge.closureCalleeShim? closureAllocCallee == some "lean_native_rt_alloc_closure"
+#guard LeanNative.Proofs.H3.ClosureBridge.closureCalleeShim? closureSetCallee == some "lean_native_rt_closure_set"
+#guard LeanNative.Proofs.H3.ClosureBridge.closureCalleeShim? (closureApplyCallee 2) == some "lean_native_rt_apply_2"
+#guard LeanNative.Proofs.H3.ClosureBridge.closureCalleeShim? (closureApplyCallee 17) == none
+#guard LeanNative.Proofs.H3.ClosureBridge.closureCalleeShim? (closureApplyCallee 0) == none
+#guard LeanNative.Runtime.ClosureRtSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
+
+private def closCallees : List (Lean.Name × String) :=
+  [(closureAllocCallee, "lean_native_rt_alloc_closure"), (closureSetCallee, "lean_native_rt_closure_set")] ++
+    (List.range 16).map fun i => (closureApplyCallee (i + 1), s!"lean_native_rt_apply_{i + 1}")
+
+/-- `test_f3` (a local declaration of arity 3) is closure function `7`. -/
+private def closCtx : RealBridgeCtx :=
+  { arch := .x86_64, allowStage1DHeap := true, allowClosures := true
+    localCallees := closCallees, papTargets := [(`test_f3, 7, 3)] }
+
+/-- The boxed entry of `test_f3` returns its arguments, so the result shows each slot. -/
+private def closFns : LeanNative.Runtime.ClosureFnTable := fun i =>
+  if i == 7 then some { funId := 7, sym := "test_f3___boxed", arity := 3, sem := fun as st => .ok (.tuple as, st) }
+  else none
+
+private def closSrc (fns : LeanNative.Runtime.ClosureFnTable) := LeanNative.Proofs.H3.ClosureBridge.closureCalleeSem? 16 fns
+private def closTgt (fns : LeanNative.Runtime.ClosureFnTable) :=
+  LeanNative.Proofs.H3.ClosureBridge.closureBridgeFuncTable 16 fns
+
+/-- `pap test_f3 x ◾` then apply the closure to `x`: `lean_apply_1` saturates to `[x, box 0, x]`. -/
+private def papDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_pap #[mkParam 1 obj] obj <|
+    .let (mkLet 2 obj (.pap `test_f3 #[.fvar (fv 1), .erased] rfl)) <|
+    .let (mkLet 3 obj (.fvar (fv 2) #[.fvar (fv 1)])) <|
+    .return (fv 3)
+
+/-- `f ◾ x` on a closure parameter `f` with one fixed slot: `lean_apply_2` with the erased boxed. -/
+private def apply2Decl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_apply2 #[mkParam 1 obj, mkParam 2 obj] obj <|
+    .let (mkLet 3 obj (.fvar (fv 1) #[.erased, .fvar (fv 2)])) <|
+    .return (fv 3)
+
+private def xv : Val := .u64 (LeanNative.Runtime.tagSmallWord 5)
+
+/-- A closure of `test_f3` with one fixed slot `11`. -/
+private def closHeap : Nat × HeapState :=
+  match LeanNative.Runtime.allocClosureWithFixed HeapState.empty 7 3 [.u64 11] with
+  | .ok p => p
+  | .error _ => (0, HeapState.empty)
+
+private def checkClosParityWith (lower : LNIRCode → LNIRCode) (ctx : RealBridgeCtx) (decl : Decl .impure)
+    (args : List Val) (hst : HeapState) (expected : Val) : Bool :=
+  match lowerRealLCNFDecl 64 ctx decl, evalRealLCNFDecl 64 ctx decl args hst (closSrc closFns) with
+  | .ok lnir, .ok (vSrc, hstSrc) =>
+    match evalDeclWith 64 (closTgt closFns) { lnir with body := lower lnir.body } args hst with
+    | .ok (vTgt, hstTgt) => vSrc == expected && vTgt == expected && hstSrc == hstTgt
+    | .error _ => false
+  | _, _ => false
+
+private def checkClosParity := checkClosParityWith id
+
+-- Parity: the erased argument reaches the function as `lean_box(0)` (the model `0`) in its slot.
+#guard checkClosParity closCtx papDecl [xv] HeapState.empty (.tuple [xv, .u64 0, xv])
+#guard checkClosParity closCtx apply2Decl [.objPtr closHeap.1, xv] closHeap.2 (.tuple [.u64 11, .u64 0, xv])
+
+-- The lowered calls: `lean_box(0)` then `alloc_closure(fun, arity, n)`, one `closure_set` per
+-- argument, and `apply_n` with the closure plus every argument, erased ones included.
+#guard match lowerRealLCNFDecl 64 closCtx papDecl with
+  | .ok d => callArities d.body == [("lean_native_box_u64", 1), ("lean_native_rt_alloc_closure", 3),
+      ("lean_native_rt_closure_set", 3), ("lean_native_rt_closure_set", 3), ("lean_native_rt_apply_1", 2)]
+  | .error _ => false
+#guard match lowerRealLCNFDecl 64 closCtx apply2Decl with
+  | .ok d => callArities d.body == [("lean_native_box_u64", 1), ("lean_native_rt_apply_2", 3)]
+  | .error _ => false
+
+/-- Mutant (drop erased): remove the `lean_box(0)` bindings and their variables from the calls,
+    re-targeting `apply_n` to `apply_{n-1}` and `alloc_closure` keeps its count. -/
+private partial def dropErased (boxed : List VarId) : LNIRCode → LNIRCode
+  | .letBind z _ (.scalar (.constU64 0)) (.letBind b _ (.call "lean_native_box_u64" [z'] _ _) k) =>
+    if z == z' then dropErased (b :: boxed) k else
+      .letBind z .i64 (.scalar (.constU64 0)) (dropErased boxed (.letBind b .objPtr (.call "lean_native_box_u64" [z'] .objPtr false) k))
+  | .letBind dst ty (.call f as r e) k =>
+    let as' := as.filter (fun a => !boxed.contains a)
+    let f' := if f.startsWith "lean_native_rt_apply_" && as'.length < as.length then
+      s!"lean_native_rt_apply_{as'.length - 1}" else f
+    if f == "lean_native_rt_closure_set" && as'.length < as.length then dropErased boxed k
+    else .letBind dst ty (.call f' as' r e) (dropErased boxed k)
+  | .letBind dst ty v k => .letBind dst ty v (dropErased boxed k)
+  | c => c
+
+#guard !checkClosParityWith (dropErased []) closCtx apply2Decl [.objPtr closHeap.1, xv] closHeap.2
+  (.tuple [.u64 11, .u64 0, xv])
+#guard !checkClosParityWith (dropErased []) closCtx papDecl [xv] HeapState.empty (.tuple [xv, .u64 0, xv])
+-- `rtApplyK` rejects the dropped arity.
+#guard match (LeanNative.Runtime.ClosureRtSym.apply2.sem 16 closFns) [.objPtr closHeap.1, xv] closHeap.2 with
+  | .error _ => true
+  | .ok _ => false
+
+/-- Mutant (pap lowering): drop every `closure_set`, leaving the fixed slots uninitialized. -/
+private partial def dropSets : LNIRCode → LNIRCode
+  | .letBind _ _ (.call "lean_native_rt_closure_set" _ _ _) k => dropSets k
+  | .letBind dst ty v k => .letBind dst ty v (dropSets k)
+  | c => c
+#guard !checkClosParityWith dropSets closCtx papDecl [xv] HeapState.empty (.tuple [xv, .u64 0, xv])
+
+/-- Mutant (pap lowering): the wrong arity in the pap target table is killed by parity. -/
+private def closCtxBadArity : RealBridgeCtx := { closCtx with papTargets := [(`test_f3, 7, 4)] }
+#guard !checkClosParity closCtxBadArity papDecl [xv] HeapState.empty (.tuple [xv, .u64 0, xv])
+
+/-- Mutant (builtin collision): `apply_2` bound to the builtin `lean_native_box_u64` is intercepted by
+    the builtin path, not the shim table, and parity is killed. -/
+private def closCtxBuiltin : RealBridgeCtx :=
+  { closCtx with localCallees := closCtx.localCallees.map fun (n, s) =>
+      if n == closureApplyCallee 2 then (n, "lean_native_box_u64") else (n, s) }
+private def closSrcBuiltin : Lean.Name → Option FnSem := fun n =>
+  if n == closureApplyCallee 2 then some (LeanNative.Runtime.ClosureRtSym.apply2.sem 16 closFns) else closSrc closFns n
+#guard match lowerRealLCNFDecl 64 closCtxBuiltin apply2Decl,
+    evalRealLCNFDecl 64 closCtxBuiltin apply2Decl [.objPtr closHeap.1, xv] closHeap.2 closSrcBuiltin with
+  | .ok lnir, .ok (vSrc, _) =>
+    match evalDeclWith 64 (fun s => if s == "lean_native_box_u64" then some (LeanNative.Runtime.ClosureRtSym.apply2.sem 16 closFns)
+        else closTgt closFns s) lnir [.objPtr closHeap.1, xv] closHeap.2 with
+    | .ok (vTgt, _) => vTgt != vSrc
+    | .error _ => true
+  | _, _ => false
+
+-- Fail closed: without `allowClosures`, an unknown (external) target, a saturated pap, or 17 args.
+private def closCtxOff : RealBridgeCtx := { closCtx with allowClosures := false }
+#guard (lowerRealLCNFDecl 64 closCtxOff papDecl).isOk == false
+#guard (lowerRealLCNFDecl 64 closCtxOff apply2Decl).isOk == false
+
+private def papExtDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_pap_ext #[mkParam 1 obj] obj <|
+    .let (mkLet 2 obj (.pap ``Nat.add #[.fvar (fv 1)] rfl)) <|
+    .return (fv 2)
+#guard (lowerRealLCNFDecl 64 closCtx papExtDecl).isOk == false
+
+private def papSatDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_pap_sat #[mkParam 1 obj] obj <|
+    .let (mkLet 2 obj (.pap `test_f3 #[.fvar (fv 1), .fvar (fv 1), .fvar (fv 1)] rfl)) <|
+    .return (fv 2)
+#guard (lowerRealLCNFDecl 64 closCtx papSatDecl).isOk == false
+
+private def apply17Decl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_apply17 #[mkParam 1 obj, mkParam 2 obj] obj <|
+    .let (mkLet 3 obj (.fvar (fv 1) (Array.replicate 17 (.fvar (fv 2))))) <|
+    .return (fv 3)
+#guard (lowerRealLCNFDecl 64 closCtx apply17Decl).isOk == false
+
+-- The LLVM backend stays fail-closed on the closure shims.
+#guard match lowerRealLCNFDecl 64 closCtx papDecl with
   | .ok d => (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome
   | .error _ => false
 

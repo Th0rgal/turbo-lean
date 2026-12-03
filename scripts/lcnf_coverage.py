@@ -156,28 +156,28 @@ RATCHET_TOP_BLOCKERS = 10
 _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
-    "lean/LeanNative/IR/Bridge.lean": "7b120631a25dbd1ef27bbf41b413488aa364c1ab40d5535ee96e74d02ee5ba93",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "f56bfe477b195ceb1f7060f693f759a8ea35dda22cf42a3ef902397242b16ea8",
-    "lean/LeanNative/IR/RealLCNFSemantics.lean": "4efd2919309afe8f1b563a2a7ffb8a1df80027c7cd9004df1e02cf29a769ed23",
+    "lean/LeanNative/IR/Bridge.lean": "1b09cf7cda05692b2672d8a2c04b826e92ee73a88180cfc186aa8aea6987658e",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "827c6a5605ecd673f773bae903e8e53d16cf1ba40679524b49ce3441fb0aba7e",
+    "lean/LeanNative/IR/RealLCNFSemantics.lean": "dd28dea553fdb7453bd4f8fea398e611c0d6474c215ce9ecf08523be385f6d9b",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "19c8f2857d4c1dc4b80c9561f51fb4c1dc329396bbfdf6a69d7391a0838e3231",
     "lean/LeanNative/Proofs/RealLCNFBridge/CallTable.lean": "96ae1e930d1d93e5e26f74683c2625c9099ba9936e7b9eb37181568391d2eadb",
     "lean/LeanNative/Proofs/RealLCNFBridge/CtorIntrinsic.lean": "df7693a7c0d0dbc9f52b472b49a676bccbb8928fe36a4977b897ece60cd71876",
-    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "dd167f8f6fea703946dc1f8a92f0b399bd9ad6e097148873cbf787f5eca8c114",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "0f7e0b638b183c255430dca851bc10677748384a7f07b4dd8ffff60aa55b3b20",
     "lean/LeanNative/Proofs/RealLCNFBridge/JpTag.lean": "875b89032c21622531296cffa198da49c76812d5847f3399cb7d6a9dd9b7adfc",
-    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "d53664326f93f7bad9539b9c291cd45c2a3a4a23e6c7eb6baaa3a040b5df7439",
+    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "01e70f385b8b64a8db89f4c73974ddc704cd6def0bac74e6af2eb5eb58dedd89",
     "lean/LeanNative/Proofs/RealLCNFBridge/LocalCall.lean": "6543365d284bde86042ad4971fe656a12e89a24dbeaf30f05d02a2f612ce34d6",
     "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "af339f3f7973175264d0a99a9248b1974aaa8081750ee1b7adeddc180889f4fc",
-    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "6b0d9410a9ee079e2154658942775aeb5537e0d503ae745fbe3b9866b9a68a5e",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "c3e07a90c52061ed3c96ba47bb22c1defc1ce4b9874e0785fbe679d68fca07de",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepCases.lean": "cbd9f23cb0132b409a1a0ac917b4824d1c462aa8694e5a639222487d406b5fb1",
-    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "d3975dcc2a401321471619d21545c6c3806eb31487cdaa442e557de52797e51d",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "187c1f0c91c9dd202fe781102d8c24fb338e35bb0ff10c6ee2b6d1788dcd99fc",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "719675735882506a8bbfaf897909efc58759f773a62dcf16dbd2f00f9ddcdfba",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "8a85da07900d72d208a8148124bcafe4deef34bc3f1ff48f6ef670f5985fba70",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
-    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "a33fd43557bd23a1477ce0cfefde64d529adc298662c4dbe7604f13034d00840",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "3243be13975307b9f06e748cb4470ef3383e1c01b7fe33c9cf98b6ffdc8bbc33",
+    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "7f2728f8839eee6289da06230b5ce304f4d521fc385a31fcc02b3077dcbbe9f5",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "1d124c142850e84e05866174ce7e28b4486b93f35b49c0500cd527cc0997cf98",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -700,6 +700,23 @@ partial def callsArrRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
+-- H3.2-C1a: does the body apply a closure or build a partial application (a closure shim callee)?
+-- Covered by `lowerRealLCNFDecl_sound_nat_arr_closure`, not by `lowerRealLCNFDecl_sound`. This
+-- driver lowers with `allowClosures := false`, so such a body is rejected; the check keeps it
+-- out of `proved` should that default ever change.
+partial def callsClosureRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fvar _ args => !args.isEmpty
+      | .pap _ _ _ => true
+      | _ => false) || callsClosureRuntime k
+  | .fun d k _ | .jp d k => callsClosureRuntime d.value || callsClosureRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsClosureRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsClosureRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
 -- `target` is in a mutual cycle iff it is reachable from its own callees (self-edges are
 -- removed before the graph is built). Same search as a list-based walk, but the visited
 -- set is a hash set and the frontier an array stack, so one query is O(V + E): the
@@ -789,7 +806,7 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
       | .ok _ =>
         lowered := lowered.insert d.name
         let hasCall := match d.value with | .code c => codeHasLocalCall localSet c | .extern _ => false
-        let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c | .extern _ => false
+        let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsClosureRuntime c | .extern _ => false
         if hasCall then callers := callers.push d.name
         else if usesNat then unp := unp + 1 else prv := prv + 1
       | .error e =>
@@ -806,7 +823,7 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
   -- (`callGraph` drops self-edges, so "self calls only" is an empty in-group callee list.)
   for n in callers do
     let usesNat := match corpusDecls.find? (·.2.name == n) with
-      | some (_, d) => (match d.value with | .code c => callsNatRuntime c || callsArrRuntime c | .extern _ => false)
+      | some (_, d) => (match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsClosureRuntime c | .extern _ => false)
       | none => false
     if (callGraph.getD n []).isEmpty && lowered.contains n && !usesNat then prv := prv + 1 else unp := unp + 1
   return (tot, prv, unp, rej, cyc)
