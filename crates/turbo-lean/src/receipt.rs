@@ -38,6 +38,12 @@ pub struct VerificationReceipt {
     pub action_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_csimp_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_diff_base_tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement_diff_head_tree: Option<String>,
     pub files_audited: usize,
     pub theorem_shards: usize,
     pub forbidden_constructs_found: usize,
@@ -262,6 +268,38 @@ fn bind_active_csimp_digest(legacy_hash: &str, digest: Option<&str>) -> String {
     h.finalize().to_hex().to_string()
 }
 
+fn bind_statement_diff_metadata(
+    base_hash: &str,
+    statement_diff: Option<&str>,
+    base_tree: Option<&str>,
+    head_tree: Option<&str>,
+) -> String {
+    if statement_diff.is_none() && base_tree.is_none() && head_tree.is_none() {
+        return base_hash.to_owned();
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-statement-diff-v1\n");
+    let mut field = |tag: &str, val: Option<&str>| {
+        h.update(tag.as_bytes());
+        match val {
+            None => {
+                h.update(b":none\n");
+            }
+            Some(s) => {
+                h.update(b":some:");
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+                h.update(b"\n");
+            }
+        }
+    };
+    field("base", Some(base_hash));
+    field("statement_diff", statement_diff);
+    field("statement_diff_base_tree", base_tree);
+    field("statement_diff_head_tree", head_tree);
+    h.finalize().to_hex().to_string()
+}
+
 impl VerificationReceipt {
     /// Bind observed entries before signing. A changed digest invalidates any old
     /// signature, so the caller must sign the updated receipt again.
@@ -298,8 +336,66 @@ impl VerificationReceipt {
                 &self.per_file_interfaces,
             ),
         };
-        self.receipt_blake3 = bind_active_csimp_digest(&legacy_hash, Some(&digest));
+        let csimp_bound = bind_active_csimp_digest(&legacy_hash, Some(&digest));
+        self.receipt_blake3 = bind_statement_diff_metadata(
+            &csimp_bound,
+            self.statement_diff.as_deref(),
+            self.statement_diff_base_tree.as_deref(),
+            self.statement_diff_head_tree.as_deref(),
+        );
         self.active_csimp_digest = Some(digest);
+        self.signature_alg = None;
+        self.ed25519_pubkey = None;
+        self.ed25519_signature = None;
+        Ok(())
+    }
+
+    /// Bind identical-statement-inputs fast-path metadata into the receipt hash before signing.
+    pub fn bind_statement_diff(
+        &mut self,
+        statement_diff: String,
+        base_tree: Option<String>,
+        head_tree: Option<String>,
+    ) -> Result<()> {
+        verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
+        let base_hash = match self.schema_version {
+            1 => bind_active_csimp_digest(
+                &compute_receipt_blake3_v1(
+                    self.schema_version,
+                    &self.mode,
+                    &self.interface_hash,
+                    &self.action_key,
+                    self.files_audited,
+                    self.theorem_shards,
+                    self.forbidden_constructs_found,
+                    &self.per_file_interfaces,
+                ),
+                self.active_csimp_digest.as_deref(),
+            ),
+            _ => compute_receipt_blake3(
+                self.schema_version,
+                &self.mode,
+                self.kernel_engine.as_deref().unwrap_or_default(),
+                self.lean_toolchain.as_deref().unwrap_or_default(),
+                self.con_leche_rev.as_deref(),
+                self.active_csimp_digest.as_deref(),
+                &self.interface_hash,
+                &self.action_key,
+                self.files_audited,
+                self.theorem_shards,
+                self.forbidden_constructs_found,
+                &self.per_file_interfaces,
+            ),
+        };
+        self.receipt_blake3 = bind_statement_diff_metadata(
+            &base_hash,
+            Some(statement_diff.as_str()),
+            base_tree.as_deref(),
+            head_tree.as_deref(),
+        );
+        self.statement_diff = Some(statement_diff);
+        self.statement_diff_base_tree = base_tree;
+        self.statement_diff_head_tree = head_tree;
         self.signature_alg = None;
         self.ed25519_pubkey = None;
         self.ed25519_signature = None;
@@ -436,6 +532,9 @@ pub fn build_verification_receipt_with_provenance(
         interface_hash: interface_hash.to_string(),
         action_key: action_key.to_string(),
         active_csimp_digest,
+        statement_diff: None,
+        statement_diff_base_tree: None,
+        statement_diff_head_tree: None,
         files_audited,
         theorem_shards,
         forbidden_constructs_found,
@@ -620,7 +719,15 @@ fn verify_single_receipt_integrity_and_provenance(
                 )
             }),
         _ => None,
-    };
+    }
+    .map(|base_hash| {
+        bind_statement_diff_metadata(
+            &base_hash,
+            receipt.statement_diff.as_deref(),
+            receipt.statement_diff_base_tree.as_deref(),
+            receipt.statement_diff_head_tree.as_deref(),
+        )
+    });
     let blake3_matches = expected_blake3_opt
         .as_deref()
         .is_some_and(|exp| receipt.receipt_blake3 == exp);
