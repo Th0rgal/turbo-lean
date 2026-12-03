@@ -1,6 +1,8 @@
 import LeanNative.IR.BridgeHelpers.HeapAndConstructors
 import LeanNative.Runtime.NatConvLowering
 import LeanNative.Runtime.ArrayRuntime
+import LeanNative.Runtime.StrCallee
+import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
 
 set_option autoImplicit true
@@ -307,6 +309,14 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
       let nRt := (args.toList.filter RealLCNFBridge.isRuntimeArg).length
       if !LeanNative.Runtime.arrCallArityOk fn nRt then
         throwError s!"[lean-native] Unsupported `Array` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.arrRuntimeArity? fn).getD 0}"
+      if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
+        if !LeanNative.Runtime.strCallArityOk fn args.size then
+          throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
+            s!"lean.h arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if retTy != LeanNative.Runtime.strCalleeRetTy r then
+          throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: result `{reprStr retTy}` " ++
+            s!"is not `{reprStr (LeanNative.Runtime.strCalleeRetTy r)}`")
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type
@@ -380,7 +390,7 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
   let mut localCallees : List (Lean.Name × String) := []
   for fn in localNames do
     -- H3.2-X: only a `leanBody` constant is compiled from its Lean body as a local callee.
-    if LeanNative.Runtime.initClassOf env fn == .leanBody &&
+    if !st.libDeclNames.contains fn && LeanNative.Runtime.initClassOf env fn == .leanBody &&
        (RealLCNFBridge.lowerCanonicalIntrinsicPure? fn [0, 1] .i64 [.i64, .i64] true st.arch gfSimdIntrinsics).isNone &&
        (trustedGfSimdIntrinsicOp env fn).isNone then
       if !localCallees.any (fun (n, _) => n == fn) then
@@ -390,6 +400,26 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     if let some sym := LeanNative.Runtime.natRuntimeCalleeShim? fn then
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-X 10a′: an admitted `String` operation (`runtime_table` reason for its own symbol and the
+  -- exact `lean.h` borrow flags in its impure signature) calls its H3.2-S1 forwarder.
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.strSymOfLCNFName? fn).isSome then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+        pure (some (sig.params.toList.map (·.borrow))))
+      if let some sym := LeanNative.Runtime.strCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
+        if !localCallees.any (fun (n, _) => n == fn) then
+          localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-X 10b: `mixHash` calls its exact non-extern forwarder on its two `UInt64` arguments.
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.mixHashCalleeShim? fn then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-X 10a: a copied library constant (`leanBody` only) calls its private module copy.
+  for fn in st.libDeclNames do
+    if LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env fn) then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, LeanNative.Runtime.libSymbol fn)]
   -- H3.2-A1: admitted `Array` operations call their non-extern runtime shims on the runtime arguments.
   let mut erasedDropCallees : List Lean.Name := []
   for fn in calleeSeeds do
@@ -627,27 +657,39 @@ def collectRecordParamCtorsM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : Ta
       out := out ++ [(p.fvarId, ctorName)]
   return out
 
+/-- H3.2-X 10a: metadata of a module-private library copy. Its symbol is `libSymbol` (never the
+    stock `l_<c>`), and it is never a simple ground (persistent, statically initialised) value: a
+    copied closed term is recomputed by its copy at each use. -/
+def libCopyMetadata (m : LCNFDeclMetadata) : LCNFDeclMetadata :=
+  { m with mangledSymbol := LeanNative.Runtime.libSymbol m.declName, isSimpleGround := false }
+
 /-- Delegate `Decl .impure` lowering to `RealLCNFBridge.lowerRealLCNFDeclWithState`, whose declaration is
     `lowerRealLCNFDecl`'s (`lowerRealLCNFDeclWithState_fst`, backed by `lowerRealLCNFDecl_sound`). -/
 def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64)
-    (allowRcAdt : Bool := false) (allowClosures : Bool := false) : Lean.CoreM LNIRDecl := do
+    (allowRcAdt : Bool := false) (allowClosures : Bool := false)
+    (libDeclNames : Array Lean.Name := #[]) (libCopy : Bool := false) : Lean.CoreM LNIRDecl := do
   let env ← getEnv
   if ← declUsesSignedScalarTransitively decl then
     Lean.throwError s!"[lean-native] Unsupported signed integer type (`Int*` / `ISize`) in `{decl.name}`"
-  let metaInfo := getLCNFDeclMetadata env decl.name
+  let metaInfo0 := getLCNFDeclMetadata env decl.name
+  let metaInfo := if libCopy then libCopyMetadata metaInfo0 else metaInfo0
+  if libCopy && !LeanNative.Runtime.libCalleeAdmit metaInfo.initReason then
+    Lean.throwError (s!"[lean-native] Library callee `{decl.name}` is not compiled from its Lean body " ++
+      s!"({metaInfo.initReason.tag})")
   if metaInfo.isExtern then
     Lean.throwError s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
   if metaInfo.hasForeignImpl then
     Lean.throwError s!"[lean-native] Unsupported declaration `{decl.name}` with a foreign implementation ({metaInfo.initReason.tag}) in Stage 1B"
-  let isExported := (Lean.getExportNameFor? env decl.name).isSome
+  let isExported := !libCopy && (Lean.getExportNameFor? env decl.name).isSome
   let isStage1DHeap ← if allowRcAdt && !isExported then declQualifiesForStage1DHeapM decl arch (allowClosures && allowRcAdt) else pure false
   let closuresOn := allowClosures && isStage1DHeap
   checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap closuresOn
   let recordParamCtors ← if isStage1DHeap then collectRecordParamCtorsM decl arch else pure []
   let initSt : BridgeState := {
     mangledSymbol := metaInfo.mangledSymbol, isSimpleGround := metaInfo.isSimpleGround,
-    selfDeclName := decl.name, localDeclNames := localDeclNames, arch := arch,
+    selfDeclName := decl.name, localDeclNames := if libCopy then #[] else localDeclNames,
+    libDeclNames := libDeclNames, arch := arch,
     allowStage1DHeap := isStage1DHeap, allowClosures := closuresOn }
   let action : BridgeM LNIRDecl := do
     let envParamTys ← collectDeclExplicitParamTypesM env decl.name

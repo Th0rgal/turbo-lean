@@ -19,6 +19,8 @@ structure BridgeState where
   isSimpleGround   : Bool := false
   selfDeclName     : Lean.Name := .anonymous
   localDeclNames   : Array Lean.Name := #[]
+  /-- H3.2-X 10a: library constants copied into the module (`libSymbol` callees). -/
+  libDeclNames     : Array Lean.Name := #[]
   arch             : TargetArch := .x86_64
   allowStage1DHeap : Bool := false
   /-- H3.2-C1a: closure parameters, `pap` and `lean_apply_k` calls are admitted (Stage 1D only). -/

@@ -212,6 +212,36 @@ def verifiedTheoremRegistry : List String :=
     "boxed_entry_ne_unboxed", "funId_injective", "external_boxed_rejected",
     "uint64_ofNat_boxed_rejected", "lowerRealLCNFDecl_sound_closure_c1b"
   ]
+  let mixHashBridge := [
+    "funcsRel_or", "mixHashShim_not_builtin", "funcsRel_mixHash",
+    "lowerRealLCNFDecl_sound_mixHash", "mixHashSem_u64", "mixHashExact_eq",
+    "mixHashSem_obj_rejected", "mixHashSem_arity_rejected", "mixHash_r48_mutant_killed",
+    "mixHash_swap_mutant_killed", "mixHashExact_vec00", "mixHashExact_vecMax",
+    "mixHashSig_scalar", "mixHashCalleeShim_only"
+  ]
+  let strBridge := [
+    "strSym_shim_not_builtin", "strSym_find_shim", "strBridgeFuncTable_sym", "funcsRel_str",
+    "lowerRealLCNFDecl_sound_str_callee", "strSym_shim_ne_mixHash", "strBridgeFuncTable_shim",
+    "funcsRel_str_mix", "lowerRealLCNFDecl_sound_str_mix", "strMixBridgeFuncTable_shim",
+    "natArrClosureBridgeFuncTable_none_of", "notOldShim_str", "notOldShim_mix",
+    "natArrClosureBridgeFuncTable_str_none", "natArrClosureBridgeFuncTable_mix_none",
+    "funcsRel_rt", "lowerRealLCNFDecl_sound_rt_all", "strCalleeRetTy_utf8ByteSize",
+    "strCalleeRetTy_length", "utf8ByteSize_i64_mutant_rejected", "strCalleeRetTy_decEq",
+    "strBoxNat_small", "strBoxNat_big_rejected", "strSigBorrows_append",
+    "append_owned_mutant_rejected", "append_admitted", "str_leanBody_reason_rejected",
+    "str_unknown_rejected", "strCalleeAdmit_shim"
+  ]
+  let libClosure := [
+    "libSymbol_head", "ne_of_head?", "libSymbol_ne_stock", "libSymbol_ne_lean",
+    "libSymbol_not_builtin", "stock_symbol_mutant_killed", "libCalleeAdmit_iff",
+    "implementedBy_not_admitted", "extern_not_admitted", "libCalleeAdmit_noForeign",
+    "libClosureAccepts_sound", "implementedBy_member_rejected", "unlowered_member_rejected",
+    "open_closure_rejected", "transitive_mutant_killed", "libCopyMetadata_fresh",
+    "closed_copy_not_global", "moduleCallees_lib", "lowerRealLCNFDecl_sound_lib",
+    "moduleFuncTableWith_isSome_name", "lowerRealLCNFModule_names", "funcsRel_libRec",
+    "lowerRealLCNFDecl_sound_lib_over", "shim_find_none", "rtPrefix_head",
+    "rtBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt"
+  ]
   let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
   let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
@@ -247,7 +277,10 @@ def verifiedTheoremRegistry : List String :=
   (arrA2Step.map ("LeanNative.Proofs." ++ ·)) ++
   (arrA2Bridge.map ("LeanNative.Proofs.H3.ArrayBridgeA2." ++ ·)) ++
   (boxedWrapper.map ("LeanNative.Proofs.RealLCNFBridge.BoxedWrapper." ++ ·)) ++
-  (closureC1b.map ("LeanNative.Proofs.H3.ClosureBridgeC1b." ++ ·))
+  (closureC1b.map ("LeanNative.Proofs.H3.ClosureBridgeC1b." ++ ·)) ++
+  (mixHashBridge.map ("LeanNative.Proofs.H3.MixHashBridge." ++ ·)) ++
+  (strBridge.map ("LeanNative.Proofs.H3.StrBridge." ++ ·)) ++
+  (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=
