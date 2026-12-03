@@ -678,4 +678,94 @@ theorem applyJpParamMapPure_mono (base : VarId) :
     rw [getVarType_setVarType, nat_beq_false (Nat.ne_of_lt (Nat.lt_of_lt_of_le hu hfvGe))]; rfl
 
 
+/-- H3.2-C1a: `st1` extends `st` (more variables, earlier types unchanged). -/
+def StMono (st st1 : RealBridgeState) : Prop :=
+  st.nextVarId ≤ st1.nextVarId ∧ ∀ u, u < st.nextVarId → st1.getVarType u = st.getVarType u
+
+theorem StMono.trans {a b c : RealBridgeState} (h1 : StMono a b) (h2 : StMono b c) : StMono a c :=
+  ⟨Nat.le_trans h1.1 h2.1, fun u hu => (h2.2 u (Nat.lt_of_lt_of_le hu h1.1)).trans (h1.2 u hu)⟩
+
+theorem StMono.freshVar (st : RealBridgeState) (ty : LNIRType) : StMono st (st.freshVar ty).2 := by
+  rcases freshVar_spec st ty with ⟨_, hn, ht, _, _, _⟩
+  refine ⟨by rw [hn]; exact Nat.le_succ _, fun u hu => ?_⟩
+  rw [ht u, nat_beq_false (Nat.ne_of_lt hu)]; rfl
+
+theorem StMono.allocFresh (st : RealBridgeState) (x : Lean.FVarId) (ty : LNIRType) :
+    StMono st (st.allocFreshFVar x ty).2 := by
+  refine ⟨by unfold RealBridgeState.allocFreshFVar; exact Nat.le_succ _, fun u hu => ?_⟩
+  rw [getVarType_allocFresh, nat_beq_false (Nat.ne_of_lt hu)]; rfl
+
+theorem lowerClosureArgsPure_mono (ctx : RealBridgeCtx) :
+    ∀ (args : List (Lean.Compiler.LCNF.Arg .impure)) (st st1 : RealBridgeState)
+      (vs : List VarId) (bs : List (VarId × VarId)),
+      lowerClosureArgsPure ctx st args = .ok (vs, bs, st1) → StMono st st1
+  | [], st, st1, _, _, h => by
+    injection h with hp; rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+    exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
+  | a :: rest, st, st1, vs, bs, h => by
+    unfold lowerClosureArgsPure at h
+    cases a with
+    | erased | type _ _ =>
+      dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+      cases hr : lowerClosureArgsPure ctx ((st.freshVar .i64).2.freshVar .objPtr).2 rest with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok pr =>
+        rw [hr] at h; dsimp only at h; injection h with hp
+        rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+        exact ((StMono.freshVar _ _).trans (StMono.freshVar _ _)).trans
+          (lowerClosureArgsPure_mono ctx rest _ pr.2.2 pr.1 pr.2.1 hr)
+    | fvar x =>
+      dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+      cases ha : lowerRealArg ctx st (.fvar x) true with
+      | error _ => rw [ha] at h; exact nomatch h
+      | ok pa =>
+        rw [ha] at h; rcases pa with ⟨v0, stA⟩
+        have hstA := lowerRealArg_st_eq ctx st stA (.fvar x) true v0 ha; subst stA
+        dsimp only at h
+        cases hr : lowerClosureArgsPure ctx st rest with
+        | error _ => rw [hr] at h; exact nomatch h
+        | ok pr =>
+          rw [hr] at h; dsimp only at h; injection h with hp
+          rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+          exact lowerClosureArgsPure_mono ctx rest st pr.2.2 pr.1 pr.2.1 hr
+
+theorem papSetSlotsPure_mono : ∀ (vs : List VarId) (st : RealBridgeState) (i : Nat),
+    StMono st (papSetSlotsPure st i vs).2
+  | [], st, _ => ⟨Nat.le_refl _, fun _ _ => rfl⟩
+  | _ :: rest, st, i => by
+    unfold papSetSlotsPure
+    exact ((StMono.freshVar _ _).trans (StMono.freshVar _ _)).trans (papSetSlotsPure_mono rest _ _)
+
+theorem lowerClosureApplyPure_mono (ctx : RealBridgeCtx) (st st1 : RealBridgeState) (f : Lean.FVarId)
+    (args : List (Lean.Compiler.LCNF.Arg .impure)) (x : Lean.FVarId) (ty : LNIRType)
+    (wrap : LNIRCode → LNIRCode)
+    (h : lowerClosureApplyPure ctx st f args x ty = .ok (wrap, st1)) :
+    st.nextVarId < st1.nextVarId ∧ StMono st st1 := by
+  unfold lowerClosureApplyPure at h
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe,
+    throw] at h
+  repeat' (first | contradiction | split at h)
+  rename_i pa ha
+  injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
+  have hm := lowerClosureArgsPure_mono ctx args st pa.2.2 pa.1 pa.2.1 ha
+  refine ⟨Nat.lt_of_le_of_lt hm.1 ?_, hm.trans (StMono.allocFresh _ _ _)⟩
+  unfold RealBridgeState.allocFreshFVar; exact Nat.lt_succ_self _
+
+theorem lowerPapPure_mono (ctx : RealBridgeCtx) (st st1 : RealBridgeState) (fn : Lean.Name)
+    (args : List (Lean.Compiler.LCNF.Arg .impure)) (x : Lean.FVarId) (ty : LNIRType)
+    (wrap : LNIRCode → LNIRCode)
+    (h : lowerPapPure ctx st fn args x ty = .ok (wrap, st1)) :
+    st.nextVarId < st1.nextVarId ∧ StMono st st1 := by
+  unfold lowerPapPure at h
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe,
+    throw] at h
+  repeat' (first | contradiction | split at h)
+  rename_i pa ha
+  injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
+  have hm := (lowerClosureArgsPure_mono ctx args st pa.2.2 pa.1 pa.2.1 ha).trans
+    (((((StMono.freshVar _ .i64).trans (StMono.freshVar _ .i64)).trans (StMono.freshVar _ .i64)).trans
+      (StMono.freshVar _ .objPtr)).trans (papSetSlotsPure_mono pa.1 _ 0))
+  refine ⟨Nat.lt_of_le_of_lt hm.1 ?_, hm.trans (StMono.allocFresh _ _ _)⟩
+  unfold RealBridgeState.allocFreshFVar; exact Nat.lt_succ_self _
+
 end LeanNative.Proofs

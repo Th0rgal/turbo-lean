@@ -34,20 +34,23 @@ def tryLowerIntrinsicCall (env : Lean.Environment) (fnName : Lean.Name) (argVars
     | _ => RealLCNFBridge.lowerCanonicalIntrinsicPure? fnName argVars retTy argTys isLocal arch
 
 def ingestLCNFImpureDecl (decl : Lean.Compiler.LCNF.Decl .impure)
-    (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) : Lean.CoreM LNIRDecl :=
-  ingestImpureDeclViaReal decl localDeclNames arch allowRcAdt
+    (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false)
+    (allowClosures : Bool := false) : Lean.CoreM LNIRDecl :=
+  ingestImpureDeclViaReal decl localDeclNames arch allowRcAdt allowClosures
 
 def ingestModuleDecls (declNames : Array Lean.Name) (moduleName : String := "LeanNative.Ingested")
-    (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) : Lean.CoreM LNIRModule :=
-  ingestModuleDeclsWith (fun d ns a => ingestLCNFImpureDecl d ns a allowRcAdt) declNames moduleName arch
+    (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false) :
+    Lean.CoreM LNIRModule :=
+  ingestModuleDeclsWith (fun d ns a => ingestLCNFImpureDecl d ns a allowRcAdt allowClosures) declNames moduleName arch
 
 def ingestAllLocalDecls (moduleName : String := "LeanNative.Ingested")
-    (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) : Lean.CoreM LNIRModule := do
+    (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false) :
+    Lean.CoreM LNIRModule := do
   let impureNames ← Lean.Compiler.LCNF.getLocalImpureDecls
   let env ← getEnv
   let filteredImpure := impureNames.filter (fun n => !isCompilerGeneratedAuxDecl env n)
   let extraNames := env.constants.map₂.foldl (fun acc name _ =>
     if impureNames.contains name || isCompilerGeneratedAuxDecl env name then acc else acc.push name) #[]
-  ingestModuleDecls (filteredImpure ++ extraNames) moduleName arch allowRcAdt
+  ingestModuleDecls (filteredImpure ++ extraNames) moduleName arch allowRcAdt allowClosures
 
 end LeanNative.IR

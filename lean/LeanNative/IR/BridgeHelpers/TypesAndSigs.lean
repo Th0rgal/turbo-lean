@@ -152,6 +152,12 @@ def isClosureOrRuntimeNatExpr (e : Lean.Expr) : Bool :=
     | .forallE .. | .lam .. => true
     | _ => false
 
+/-- H3.2-C1a: the type is a function type (a closure object at runtime). -/
+def isClosureTypeExpr (e : Lean.Expr) : Bool :=
+  match e.consumeMData.getAppFn with
+  | .forallE .. | .lam .. => true
+  | _ => false
+
 /-- H3.2-N1: the type is exactly `Nat` (not a closure, not an opaque tagged object). -/
 def isRuntimeNatTypeExpr (e : Lean.Expr) : Bool :=
   match e.consumeMData with
@@ -440,8 +446,10 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
     requiring Stage 1D (a scalar/tuple, or a runtime `Nat`, which Stage 1B already lowers). -/
-def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr) : Option Bool :=
+def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
+    (allowClosures : Bool := false) : Option Bool :=
   if dom.hasLooseBVars then none
+  else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
   else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
@@ -450,28 +458,31 @@ def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean
 /-- H3.1 Slice 5: `some hasHeap` when every explicit parameter and the return type of `type` are
     admissible Stage 1D slots (`stage1DSigSlotClass`), `hasHeap` telling whether one of them is a
     heap object; `none` otherwise. -/
-def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : Lean.Expr) : Option Bool :=
+def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : Lean.Expr)
+    (allowClosures : Bool := false) : Option Bool :=
   let rec go (hasHeap : Bool) : Lean.Expr → Option Bool
     | .forallE _ dom body bi =>
       if dom.isSort || bi == .instImplicit || bi == .implicit then go hasHeap body
-      else match stage1DSigSlotClass env arch dom with
+      else match stage1DSigSlotClass env arch dom allowClosures with
         | some h => go (hasHeap || h) body
         | none => none
-    | retExpr => (stage1DSigSlotClass env arch retExpr).map (hasHeap || ·)
+    | retExpr => (stage1DSigSlotClass env arch retExpr allowClosures).map (hasHeap || ·)
   go false type
 
-def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch) : Bool :=
+def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
+    (allowClosures : Bool := false) : Bool :=
   if (Lean.getExportNameFor? env declName).isSome || LeanNative.Runtime.hasForeignImpl env declName then false
   else
     match env.find? declName with
     | none => false
-    | some cinfo => stage1DSignatureClass env arch cinfo.type == some true
+    | some cinfo => stage1DSignatureClass env arch cinfo.type allowClosures == some true
 
 def validateSupportedTypeM (ctx : String) (rawTy : Lean.Expr) (ty : LNIRType) (arch : TargetArch)
     (allowInternalObj : Bool := false) (allowSlice : Bool := false) (allowFloat : Bool := true)
-    (allowNat : Bool := false) : Lean.CoreM Unit := do
+    (allowNat : Bool := false) (allowClosure : Bool := false) : Lean.CoreM Unit := do
   -- H3.2-N1: a non-exported `Nat` is the runtime tagged word / `LeanMPZ` object (`.taggedPtr`).
   if allowNat && isRuntimeNatTypeExpr rawTy && ty == .taggedPtr then return
+  if allowClosure && isClosureTypeExpr rawTy && ty == .objPtr then return
   if isClosureOrRuntimeNatExpr rawTy && !(allowInternalObj && (rawTy == ImpureType.tobject || rawTy == ImpureType.tagged)) then
     Lean.throwError s!"[lean-native] Unsupported {ctx} type `{rawTy}` (runtime Nat, tagged object, or function/closure type)"
   if tyContainsUSize ty && !archSupportsUSize arch then
@@ -495,8 +506,9 @@ def getRcCtorLayoutSpecM (ctorName : Lean.Name) : Lean.CoreM RcCtorLayoutSpec :=
              (scalars.qsort (·.1 < ·.1)).toList.map fun (off, ty) => (some off, ty) }
 
 def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
-    (isExported : Bool) (isStage1D : Bool := !isExported && declQualifiesForStage1DHeap env declName arch) :
-    Lean.CoreM Unit := do
+    (isExported : Bool) (isStage1D : Bool := !isExported && declQualifiesForStage1DHeap env declName arch)
+    (allowClosures : Bool := false) : Lean.CoreM Unit := do
+  let allowClosure := allowClosures && !isExported
   let some cinfo := env.find? declName | return ()
   let rec go (idx : Nat) (t : Lean.Expr) : Lean.CoreM Unit := do
     match t with
@@ -509,8 +521,8 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported parameter `{pName}` of `{declName}`" dom dTy arch false arch.isFreestandingEmbedded false
           if dTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple parameter `{pName}` in `{declName}`"
-        else if !(isStage1D && stage1DSigSlotClass env arch dom == some true) then
-          validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true
+        else if !(isStage1D && stage1DSigSlotClass env arch dom allowClosure == some true) then
+          validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true allowClosure
         go (idx + 1) body
     | retExpr =>
       if !retExpr.hasLooseBVars then
@@ -519,8 +531,8 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported return type of `{declName}`" retExpr rTy arch false false false
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
-        else if !(isStage1D && stage1DSigSlotClass env arch retExpr == some true) then
-          validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true
+        else if !(isStage1D && stage1DSigSlotClass env arch retExpr allowClosure == some true) then
+          validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true allowClosure
   go 0 cinfo.type
 
 def collectEnvExplicitParamTypes (env : Lean.Environment) (declName : Lean.Name) : List LNIRType :=

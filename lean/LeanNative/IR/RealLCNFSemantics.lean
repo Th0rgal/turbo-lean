@@ -493,6 +493,14 @@ def strLitVal (s : String) : Val := .tuple ((strLitBytes s).map fun b => .u64 b.
 def localCallRetOk (ctx : RealBridgeCtx) (ty : LNIRType) : Bool :=
   isUnboxedScalarOrTuple ty || lnirTypeEq ty .taggedPtr || (ctx.allowStage1DHeap && isHeapPtrType ty)
 
+/-- H3.2-C1a: `lean_closure_set(cl, i, v)` for each argument `v` of a `pap`, from slot `i`. -/
+def papSetAll (fs : FnSem) (cl : Val) : Nat → List Val → HeapState → Except UBError HeapState
+  | _, [], st => .ok st
+  | i, v :: vs, st =>
+    match fs [cl, .u64 i.toUInt64, v] st with
+    | .ok (_, st') => papSetAll fs cl (i + 1) vs st'
+    | .error e => .error e
+
 /-- One `let` right-hand side. H3.2-S1: a string literal is a fresh `rc = 1` string object (tag 249,
     the UTF-8 bytes and the NUL). H3.2-N1: a big `Nat` literal (`isBigNatLit`) is a fresh `rc = 1`
     `LeanMPZ` cell (`encodeNat`); a small one is its tagged word (`evalLit`). -/
@@ -512,7 +520,15 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
   | .lit lit => (evalLit ctx.arch lit ty true).map (·, st, none)
   | .erased => .ok (.u64 0, st, none)
   | .fvar x args =>
-    if !args.isEmpty then .error (.unsupportedCall "higher-order fvar")
+    if !args.isEmpty then
+      if !ctx.allowClosures then .error (.unsupportedCall "higher-order fvar")
+      else match ctx.findLocalCallee? (closureApplyCallee args.toList.length),
+          env.funcs (closureApplyCallee args.toList.length) with
+        | some _, some g =>
+          match evalJpArgs env.vals (.fvar x :: args.toList) with
+          | .error e => .error e
+          | .ok vs => (g vs st).map fun (v, st') => (v, st', none)
+        | _, _ => .error (.unsupportedCall "higher-order fvar")
     else match env.vals x with | some v => .ok (v, st, none) | none => .error (.unboundVar 0)
   | .ctor info args _ =>
     if ctx.allowStage1DHeap && (info.usize > 0 || info.ssize > 0) then
@@ -654,7 +670,18 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     | none => .error (.unboundVar 0)
   | .box _ x _ | .unbox x _ | .reset _ x _ =>
     match env.vals x with | some v => .ok (v, st, none) | none => .error (.unboundVar 0)
-  | .pap fn _ _ => .error (.unsupportedCall s!"pap {fn}")
+  | .pap fn args _ =>
+    if !ctx.allowClosures then .error (.unsupportedCall s!"pap {fn}")
+    else match ctx.findPapTarget? fn, ctx.findLocalCallee? closureAllocCallee, env.funcs closureAllocCallee,
+        ctx.findLocalCallee? closureSetCallee, env.funcs closureSetCallee with
+      | some (funId, arity), some _, some fa, some _, some fs =>
+        match evalJpArgs env.vals args.toList with
+        | .error e => .error e
+        | .ok vs =>
+          match fa [.u64 funId.toUInt64, .u64 arity.toUInt64, .u64 args.toList.length.toUInt64] st with
+          | .error e => .error e
+          | .ok (cl, st1) => (papSetAll fs cl 0 vs st1).map fun st2 => (cl, st2, none)
+      | _, _, _, _, _ => .error (.unsupportedCall s!"pap {fn}")
 
 def applyRc (isInc : Bool) (env : LEnv) (st : HeapState) (x : Lean.FVarId) (n : Nat) :
     Except UBError HeapState :=

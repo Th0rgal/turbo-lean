@@ -392,9 +392,27 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
         erasedDropCallees := erasedDropCallees ++ [fn]
+  let mut papTargets : List (Lean.Name × Nat × Nat) := []
+  if st.allowClosures then
+    for r in LeanNative.Runtime.ClosureRtSym.all do
+      let key? : Option Lean.Name := match r with
+        | .allocClosure => some RealLCNFBridge.closureAllocCallee
+        | .closureSet => some RealLCNFBridge.closureSetCallee
+        | _ => r.fixedApplyArity?.map RealLCNFBridge.closureApplyCallee
+      if let some key := key? then
+        if !localCallees.any (fun (n, _) => n == key) then
+          localCallees := localCallees ++ [(key, r.shim)]
+    for fn in calleeSeeds do
+      if let some funId := st.localDeclNames.idxOf? fn then
+        if !papTargets.any (fun (n, _, _) => n == fn) then
+          if let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn then
+            if 0 < sig.params.size && sig.params.size ≤ 65535 then
+              papTargets := papTargets ++ [(fn, funId, sig.params.size)]
   return {
     arch := st.arch
     allowStage1DHeap := st.allowStage1DHeap
+    allowClosures := st.allowClosures
+    papTargets := papTargets
     ctorLayouts := ctorLayouts
     nullaryCtors := nullaryCtors
     tupleStructCtors := tupleStructCtors
@@ -528,7 +546,8 @@ def stage1DQualifies (sigClass : Option Bool) (bodyHasHeapOp : Bool) : Bool :=
     `none` if a parameter or the return type lowers to a slice or a scalar tuple, or is otherwise not
     a Stage 1D slot. Erased parameters (types, proofs, `lcErased`) are skipped. `none` too when the
     mono declaration is unavailable. -/
-def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) : Lean.CoreM (Option Bool) := do
+def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) (allowClosures : Bool := false) :
+    Lean.CoreM (Option Bool) := do
   let env ← getEnv
   let some md ← Lean.Compiler.LCNF.getMonoDecl? declName | return none
   let slot (e : Lean.Expr) : Option Bool :=
@@ -537,7 +556,7 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) : Lean.Co
     else if ty == .unit || isErasedFieldExpr env e then some false
     else if ty == .objPtr || ty == .taggedPtr then
       if isRuntimeNatTypeExpr e then some false else some true
-    else stage1DSigSlotClass env arch e
+    else stage1DSigSlotClass env arch e allowClosures
   let paramClasses := md.params.toList.map fun p => slot p.type
   let all := paramClasses ++ [slot md.type.getForallBody]
   return all.foldl (fun acc c => acc.bind fun h => c.map (h || ·)) (some false)
@@ -546,8 +565,8 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) : Lean.Co
     caller). A kernel declaration qualifies by its signature (`declQualifiesForStage1DHeap`), or by
     an admissible heap-free signature together with a heap ADT operation in its body; a
     compiler-synthesised one by its mono-phase signature (`auxDeclStage1DSigClassM`) the same way. -/
-def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch) :
-    Lean.CoreM Bool := do
+def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch)
+    (allowClosures : Bool := false) : Lean.CoreM Bool := do
   let env ← getEnv
   if (Lean.getExportNameFor? env decl.name).isSome || LeanNative.Runtime.hasForeignImpl env decl.name then
     return false
@@ -555,8 +574,8 @@ def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch 
     | .code c => codeHasHeapAdtOp env c
     | .extern _ => false
   match env.find? decl.name with
-  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type) bodyHeap
-  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch) bodyHeap
+  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures) bodyHeap
+  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures) bodyHeap
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
     kernel-signature type `envTy?`. A `ByteArray`/`FloatArray` slice always recovers its `.sarray`
@@ -604,7 +623,7 @@ def collectRecordParamCtorsM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : Ta
     `lowerRealLCNFDecl`'s (`lowerRealLCNFDeclWithState_fst`, backed by `lowerRealLCNFDecl_sound`). -/
 def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64)
-    (allowRcAdt : Bool := false) : Lean.CoreM LNIRDecl := do
+    (allowRcAdt : Bool := false) (allowClosures : Bool := false) : Lean.CoreM LNIRDecl := do
   let env ← getEnv
   if ← declUsesSignedScalarTransitively decl then
     Lean.throwError s!"[lean-native] Unsupported signed integer type (`Int*` / `ISize`) in `{decl.name}`"
@@ -614,13 +633,14 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
   if metaInfo.hasForeignImpl then
     Lean.throwError s!"[lean-native] Unsupported declaration `{decl.name}` with a foreign implementation ({metaInfo.initReason.tag}) in Stage 1B"
   let isExported := (Lean.getExportNameFor? env decl.name).isSome
-  let isStage1DHeap ← if allowRcAdt && !isExported then declQualifiesForStage1DHeapM decl arch else pure false
-  checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap
+  let isStage1DHeap ← if allowRcAdt && !isExported then declQualifiesForStage1DHeapM decl arch (allowClosures && allowRcAdt) else pure false
+  let closuresOn := allowClosures && isStage1DHeap
+  checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap closuresOn
   let recordParamCtors ← if isStage1DHeap then collectRecordParamCtorsM decl arch else pure []
   let initSt : BridgeState := {
     mangledSymbol := metaInfo.mangledSymbol, isSimpleGround := metaInfo.isSimpleGround,
     selfDeclName := decl.name, localDeclNames := localDeclNames, arch := arch,
-    allowStage1DHeap := isStage1DHeap }
+    allowStage1DHeap := isStage1DHeap, allowClosures := closuresOn }
   let action : BridgeM LNIRDecl := do
     let envParamTys ← collectDeclExplicitParamTypesM env decl.name
     let mut paramTypeMap : List (Lean.FVarId × LNIRType) := []

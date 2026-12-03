@@ -16,11 +16,14 @@ module list, so a call to another con-leche declaration is a local call.
 
 stdout, one line per declaration:
   `D\t<module>\t<name>\t<status>\t<reason>` with status
-  `proved` | `proved_nat` | `proved_arr` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
+  `proved` | `proved_nat` | `proved_arr` | `proved_closure` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
 `proved_nat` = no local callee, but admitted `Nat` operation/conversion calls: covered by
 `lowerRealLCNFDecl_sound_nat` (the `Nat` reference/shim tables), not by `lowerRealLCNFDecl_sound`.
 `proved_arr` = no local callee, but admitted `Array` operation calls (and possibly `Nat` ones):
 covered by `lowerRealLCNFDecl_sound_nat_arr` (the `Nat` + `Array` tables).
+`proved_closure` = no local callee, but closure applications (`lean_apply_n`), possibly with `Nat`
+and `Array` calls: covered by `lowerRealLCNFDecl_sound_nat_arr_closure`. A `pap` of a local
+declaration names a local callee, so it stays `lowered_unproved`.
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
 Names listed in the skip file (already recorded, or timed out) are not lowered.
@@ -67,6 +70,20 @@ partial def callsArrRuntime (c : Code .impure) : Bool :=
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsArrRuntime k
   | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- H3.2-C1a: does the body apply a closure or build a partial application (a closure shim callee)? -/
+partial def callsClosureRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fvar _ args => !args.isEmpty
+      | .pap _ _ _ => true
+      | _ => false) || callsClosureRuntime k
+  | .fun d k _ | .jp d k => callsClosureRuntime d.value || callsClosureRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsClosureRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsClosureRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
 partial def declInMutualCycle (declMap : Std.HashMap Name (List Name)) (target : Name) : Bool :=
@@ -136,11 +153,13 @@ unsafe def main (args : List String) : IO Unit := do
       continue
     err.putStrLn s!"L\t{m}\t{n}"; err.flush
     let callees := (callGraph.getD d.name []).toArray
-    match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true) with
+    match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true true) with
     | .ok _ =>
       let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
       let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
+      let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
       let st := if !callees.isEmpty then "lowered_unproved"
+        else if usesClosure then "proved_closure"
         else if usesArr then "proved_arr"
         else if usesNat then "proved_nat" else "proved"
       IO.println s!"D\t{m}\t{n}\t{st}\t"

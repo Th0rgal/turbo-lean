@@ -518,6 +518,10 @@ structure RealBridgeCtx where
   gfSimdIntrinsics : List (Lean.Name × BinOp) := []
   knownFVarCtors   : List (Lean.FVarId × Lean.Name) := []
   erasedDropCallees : List Lean.Name := []
+  /-- H3.2-C1a: lower `pap` and higher-order `fvar` calls through the closure runtime shims. -/
+  allowClosures    : Bool := false
+  /-- H3.2-C1a: `pap` targets `(fn, funId, arity)` with a known impure arity. -/
+  papTargets       : List (Lean.Name × Nat × Nat) := []
   deriving Inhabited
 
 def RealBridgeCtx.findLayout? (ctx : RealBridgeCtx) (ctorName : Lean.Name) : Option RcCtorLayoutSpec :=
@@ -553,6 +557,19 @@ def isRuntimeArg : Lean.Compiler.LCNF.Arg .impure → Bool
 def localCallArgs (ctx : RealBridgeCtx) (fnName : Lean.Name)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) : List (Lean.Compiler.LCNF.Arg .impure) :=
   if ctx.dropsErasedArgs fnName then args.filter isRuntimeArg else args
+
+/-- H3.2-C1a: synthetic local-callee name of `lean_apply_n` (never an LCNF constant). -/
+def closureApplyCallee (n : Nat) : Lean.Name := .num `_lean_native.closure.apply n
+
+/-- H3.2-C1a: synthetic local-callee name of `lean_alloc_closure`. -/
+def closureAllocCallee : Lean.Name := `_lean_native.closure.alloc
+
+/-- H3.2-C1a: synthetic local-callee name of `lean_closure_set`. -/
+def closureSetCallee : Lean.Name := `_lean_native.closure.set
+
+/-- H3.2-C1a: `(funId, arity)` of an admitted `pap` target. -/
+def RealBridgeCtx.findPapTarget? (ctx : RealBridgeCtx) (fn : Lean.Name) : Option (Nat × Nat) :=
+  (ctx.papTargets.find? (fun (n, _, _) => n == fn)).map fun (_, i, a) => (i, a)
 
 def RealBridgeCtx.findGfSimd? (ctx : RealBridgeCtx) (fnName : Lean.Name) : Option BinOp :=
   (ctx.gfSimdIntrinsics.find? (fun (n, _) => n == fnName)).map Prod.snd
@@ -945,6 +962,91 @@ def lowerCallArgsWithErasedPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
       let (vs, zs, st2) ← lowerCallArgsWithErasedPure ctx st1 rest
       return (v :: vs, zs, st2)
 
+/-- H3.2-C1a: lower closure-call arguments. An erased or type argument is `lean_box(0)` (as in
+    `EmitC`): a fresh `0` passed through `lean_native_box_u64`. -/
+def lowerClosureArgsPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
+    List (Lean.Compiler.LCNF.Arg .impure) →
+    Except String (List VarId × List (VarId × VarId) × RealBridgeState)
+  | [] => .ok ([], [], st)
+  | a :: rest =>
+    match a with
+    | .erased | .type .. => do
+      let (z, st1) := st.freshVar .i64
+      let (b, st2) := st1.freshVar .objPtr
+      let (vs, bs, st3) ← lowerClosureArgsPure ctx st2 rest
+      return (b :: vs, (z, b) :: bs, st3)
+    | _ => do
+      let (v, st1) ← lowerRealArg ctx st a true
+      let (vs, bs, st2) ← lowerClosureArgsPure ctx st1 rest
+      return (v :: vs, bs, st2)
+
+/-- H3.2-C1a: the `lean_box(0)` bindings of `lowerClosureArgsPure`. -/
+def wrapBoxedErasedPure : List (VarId × VarId) → LNIRCode → LNIRCode
+  | [], body => body
+  | (z, b) :: rest, body =>
+    .letBind z .i64 (.scalar (.constU64 0))
+      (.letBind b .objPtr (.call "lean_native_box_u64" [z] .objPtr false) (wrapBoxedErasedPure rest body))
+
+/-- H3.2-C1a: fresh index and result variables of each `lean_closure_set` of a `pap`. -/
+def papSetSlotsPure (st : RealBridgeState) (idx : Nat) :
+    List VarId → List (VarId × VarId × Nat × VarId) × RealBridgeState
+  | [] => ([], st)
+  | a :: rest =>
+    let (ti, st1) := st.freshVar .i64
+    let (tu, st2) := st1.freshVar .unit
+    let (bs, st3) := papSetSlotsPure st2 (idx + 1) rest
+    ((ti, tu, idx, a) :: bs, st3)
+
+/-- H3.2-C1a: the `lean_closure_set(cl, i, a)` sequence of a `pap`. -/
+def wrapPapSetsPure (cl : VarId) (setSym : String) :
+    List (VarId × VarId × Nat × VarId) → LNIRCode → LNIRCode
+  | [], body => body
+  | (ti, tu, i, a) :: rest, body =>
+    .letBind ti .i64 (.scalar (.constU64 i.toUInt64))
+      (.letBind tu .unit (.call setSym [cl, ti, a] .unit false) (wrapPapSetsPure cl setSym rest body))
+
+/-- H3.2-C1a: `let x := f args` for a closure `f` lowers to `lean_apply_n(f, args)` (`n = args.size`,
+    erased arguments boxed) through the shim the context records for `closureApplyCallee n`. -/
+def lowerClosureApplyPure (ctx : RealBridgeCtx) (st : RealBridgeState) (f : Lean.FVarId)
+    (args : List (Lean.Compiler.LCNF.Arg .impure)) (fvarId : Lean.FVarId) (ty : LNIRType) :
+    Except String ((LNIRCode → LNIRCode) × RealBridgeState) := do
+  let some sym := ctx.findLocalCallee? (closureApplyCallee args.length)
+    | throw s!"[lean-native] unsupported higher-order fvar call with {args.length} arguments"
+  if !isHeapPtrType ty then throw "[lean-native] closure application with a non-object result"
+  let fv ← st.lookupBoundFVar f
+  if !isHeapPtrType (st.getVarType fv) then throw "[lean-native] closure application of a non-object"
+  let (argVars, binds, st1) ← lowerClosureArgsPure ctx st args
+  let (dst, st2) := st1.allocFreshFVar fvarId ty
+  return (fun kCode => wrapBoxedErasedPure binds (.letBind dst ty (.call sym (fv :: argVars) ty false) kCode), st2)
+
+/-- H3.2-C1a: `let x := pap fn args` lowers to `lean_alloc_closure(funId, arity, args.size)` and one
+    `lean_closure_set` per argument (erased arguments boxed), for a known target of `ctx.papTargets`. -/
+def lowerPapPure (ctx : RealBridgeCtx) (st : RealBridgeState) (fn : Lean.Name)
+    (args : List (Lean.Compiler.LCNF.Arg .impure)) (fvarId : Lean.FVarId) (ty : LNIRType) :
+    Except String ((LNIRCode → LNIRCode) × RealBridgeState) := do
+  let some (funId, arity) := ctx.findPapTarget? fn
+    | throw s!"[lean-native] Unsupported partial application (`pap {fn}`) of an unknown target"
+  let some allocSym := ctx.findLocalCallee? closureAllocCallee
+    | throw "[lean-native] closure runtime unavailable"
+  let some setSym := ctx.findLocalCallee? closureSetCallee
+    | throw "[lean-native] closure runtime unavailable"
+  if !isHeapPtrType ty then throw "[lean-native] partial application with a non-object result"
+  if !(0 < args.length && args.length < arity) then
+    throw s!"[lean-native] Unsupported partial application (`pap {fn}`) arity"
+  let (argVars, binds, st1) ← lowerClosureArgsPure ctx st args
+  let (tFun, st2) := st1.freshVar .i64
+  let (tAr, st3) := st2.freshVar .i64
+  let (tNF, st4) := st3.freshVar .i64
+  let (tCl, st5) := st4.freshVar .objPtr
+  let (sets, st6) := papSetSlotsPure st5 0 argVars
+  let (dst, st7) := st6.allocFreshFVar fvarId ty
+  return (fun kCode => wrapBoxedErasedPure binds
+    (.letBind tFun .i64 (.scalar (.constU64 funId.toUInt64))
+      (.letBind tAr .i64 (.scalar (.constU64 arity.toUInt64))
+        (.letBind tNF .i64 (.scalar (.constU64 args.length.toUInt64))
+          (.letBind tCl .objPtr (.call allocSym [tFun, tAr, tNF] .objPtr false)
+            (wrapPapSetsPure tCl setSym sets (.letBind dst ty (.scalar (.var tCl)) kCode)))))), st7)
+
 /-- Allocate fresh SSA variables for a join-point call site, returning `(paramFVar, freshVid, pTy, argVid?)` tuples. -/
 def bindJpCallArgsPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     List (Lean.Compiler.LCNF.Param .impure) → List (Lean.Compiler.LCNF.Arg .impure) →
@@ -1111,6 +1213,42 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
             let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
             return (wrapConstWordsPure limbVars
               (.letBind dst .objPtr (.allocCtor LeanNative.Runtime.leanMPZTag [] (limbVars.map Prod.fst)) kCode), st3)
+          else
+            let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
+            let isBox := match decl.value with | .box _ _ _ => true | _ => false
+            let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
+            let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+            match rhs with
+            | .isExclusive _ =>
+              let (exclVar, st3) := st2.freshVar .i1
+              let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
+              return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
+            | _ =>
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+              return (.letBind dst ty rhs kCode, st3)
+        | .fvar f args =>
+          if ctx.allowClosures && !args.isEmpty then
+            let (wrap, st2) ← lowerClosureApplyPure ctx st f args.toList decl.fvarId rawDeclTy
+            let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+            return (wrap kCode, st3)
+          else
+            let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
+            let isBox := match decl.value with | .box _ _ _ => true | _ => false
+            let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
+            let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+            match rhs with
+            | .isExclusive _ =>
+              let (exclVar, st3) := st2.freshVar .i1
+              let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
+              return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
+            | _ =>
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+              return (.letBind dst ty rhs kCode, st3)
+        | .pap fn args _ =>
+          if ctx.allowClosures then
+            let (wrap, st2) ← lowerPapPure ctx st fn args.toList decl.fvarId rawDeclTy
+            let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+            return (wrap kCode, st3)
           else
             let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
             let isBox := match decl.value with | .box _ _ _ => true | _ => false

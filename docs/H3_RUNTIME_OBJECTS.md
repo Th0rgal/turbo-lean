@@ -676,16 +676,19 @@ conversion (H3.2-N1, below). It is covered by `lowerRealLCNFDecl_sound_nat`, not
 `lowerRealLCNFDecl_sound`, and is never folded into `proved`. `proved_arr` is the same rule for a
 declaration that calls an admitted `Array` operation (H3.2-A1, below), possibly with `Nat` ones. It is
 covered by `lowerRealLCNFDecl_sound_nat_arr`, and is never folded into `proved` or `proved_nat`.
+`proved_closure` is the same rule for a declaration that applies a closure (H3.2-C1a, below), possibly
+with `Nat` and `Array` calls. It is covered by `lowerRealLCNFDecl_sound_nat_arr_closure`, and is never
+folded into the other `proved*` statuses.
 
-| view | LCNF decls | proved | proved_nat | proved_arr | lowered_unproved | rejected | mutual_cycle | timeout |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 3,325 | 100 | 21 | 30,896 | 7,140 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 21 | 3,909 | 7,140 | 96 | 0 |
+| view | LCNF decls | proved | proved_nat | proved_arr | proved_closure | lowered_unproved | rejected | mutual_cycle | timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| all 124 modules | 41,578 | 3,325 | 100 | 21 | 924 | 31,131 | 5,981 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 21 | 924 | 4,144 | 5,981 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 3,022, closure/pap 1,943, erased argument 897, big
-`Nat` 827, signed integer 307, external call 91, other 41, string 11, reset/reuse (`isShared`) 1.
+bucket (without pin tables): non-scalar object 3,069, erased argument 929, big `Nat` 778,
+closure/pap 750, signed integer 307, external call 94, other 42, string 11, reset/reuse (`isShared`) 1.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -695,9 +698,9 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 507 are fully lowered
+Attributed to the 1,875 source-level computational declarations of the census: 526 are fully lowered
 (every LCNF declaration they generate lowered), 107 of them fully proved (137 counting `proved_nat`,
-152 counting `proved_nat` and `proved_arr`), and 641 partly lowered.
+152 counting `proved_nat` and `proved_arr`, 154 also counting `proved_closure`), and 834 partly lowered.
 The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
 not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
@@ -801,6 +804,33 @@ erased-argument bucket fell from 1,153 to 897; the declarations left in it conta
 operations (`ptrAddrUnsafe` in 246, `mkEmpty` 223, `ugetBorrowed` 179, `replicate` 133, `uset` 101)
 or erased `jmp` arguments (179). Declarations that get past their `Array` call and fail on a later
 construct moved to non-scalar object (+64), external call (+27), closure/pap (+27) and other (+1).
+
+**H3.2-C1a Slice 7: closure parameters, `pap` and closure application.** Under the opt-in
+`allowClosures` (default `false`; effective only for a non-exported Stage 1D heap declaration), a
+function-typed parameter or let is a closure object (`.objPtr`). `let x := f a₁ … aₙ` on a closure
+`f` (1 ≤ n ≤ 16) lowers to a call of the synthetic callee `closureApplyCallee n`, mapped to the
+non-extern shim `lean_native_rt_apply_n` (`ClosureRtSym`, `rtApplyK`). `let x := pap g a₁ … aₙ` for a
+local target `g` of known impure arity `k` (`ctx.papTargets`, `0 < n < k ≤ 65535`, `funId` = index in
+the local declaration list) lowers to `lean_alloc_closure(funId, k, n)` followed by one
+`lean_closure_set` per argument. Erased arguments are boxed as `lean_box(0)`, not dropped, matching
+stock `EmitC` and `evalJpArg`, so `apply_n` counts every argument. External `pap` targets (no known
+signature arity), saturated or empty `pap`s and `apply_n` with n > 16 stay fail-closed, and the LLVM
+backend has no lowering for the closure shims. `lowerClosureApply_sound` and `lowerPap_sound`
+(`Proofs/RealLCNFBridge/ClosureStep.lean`) are new arms of `lowerLetStep_sound`, used only when the
+closure condition holds; `RealLCNFBridgeProofs.lean` is byte-identical.
+`lowerRealLCNFDecl_sound_closure` / `_closure_rt` and `_nat_arr_closure` / `_nat_arr_closure_rt`
+(`Proofs/H3/ClosureBridge.lean`) prove refinement under `closureCalleeSem?` and under its union with
+the `Nat` + `Array` tables (closure first, disjoint), given `ClosureCalleesWF`. A declaration that
+builds a `pap` of a local declaration has that declaration as a local callee, so it stays
+`lowered_unproved`. Without pin tables, 1,159 declarations left `rejected` (7,140 → 5,981): 924 are
+`proved_closure` and 235 `lowered_unproved` (3,909 → 4,144). None regressed, and
+`proved`/`proved_nat`/`proved_arr` are unchanged. Fully lowered source declarations rose from 507
+to 526. The closure/pap bucket fell from 1,943 to 750. What is left is mostly `pap` of an external
+target (518), `pap` arity outside `0 < n < k` (128) and `pap` in a Stage 1B (scalar) declaration
+(95). Declarations that get past their closure and fail on a later construct moved to non-scalar
+object (+43), erased argument (+20), external call (+2) and other (+1). `scripts/lcnf_coverage.py`
+runs with `allowClosures := false`; its counts are unchanged, and its `callsClosureRuntime` check
+keeps closure-calling declarations out of `proved` should the default change.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before

@@ -1,4 +1,4 @@
-import LeanNative.Proofs.RealLCNFBridge.LocalCall
+import LeanNative.Proofs.RealLCNFBridge.ClosureStep
 
 namespace LeanNative.Proofs
 
@@ -742,6 +742,30 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
           cases hrhs : rhs
           all_goals (try exact False.elim (hnotEx _ hrhs))
           all_goals (rw [hrhs] at h_lower; exact h_lower)
+  | fvar f args =>
+    subst hlv; dsimp only at h_lower
+    cases hc : (ctx.allowClosures && !args.isEmpty)
+    · rw [hc] at h_lower; simp only [Bool.false_eq_true, ↓reduceIte] at h_lower
+      exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
+        ⟨fvarId, binderName, declTy, _⟩ k code hinv
+        (fun _ _ _ h => by cases h) h_lower h_eval hrel
+    · rw [hc] at h_lower; simp only [↓reduceIte] at h_lower
+      have hne : args.isEmpty = false := by
+        cases he : args.isEmpty
+        · rfl
+        · rw [he] at hc; simp at hc
+      exact lowerClosureApply_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy f args k
+        code hinv hne h_lower h_eval hrel
+  | pap fn args himp =>
+    subst hlv; dsimp only at h_lower
+    cases hc : ctx.allowClosures
+    · rw [hc] at h_lower; simp only [Bool.false_eq_true, ↓reduceIte] at h_lower
+      exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
+        ⟨fvarId, binderName, declTy, _⟩ k code hinv
+        (fun _ _ _ h => by cases h) h_lower h_eval hrel
+    · rw [hc] at h_lower; simp only [↓reduceIte] at h_lower
+      exact lowerPap_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy fn args himp k
+        code hinv h_lower h_eval hrel
   | _ =>
     subst hlv
     exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
