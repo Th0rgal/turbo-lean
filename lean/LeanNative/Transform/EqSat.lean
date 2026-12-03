@@ -207,11 +207,15 @@ partial def inlineLocalHelperCallsM (helpers : List LNIRDecl)
       | some hDecl =>
         let effTy := match inferReturnedType hDecl.body with | some (.tuple fs) => .tuple fs | _ => ty
         let unboxed' := if effTy.isUnboxedScalar || effTy matches (.tuple _) then dst :: unboxedVars else unboxedVars
-        if codeHasIte hDecl.body && codeNodeSize hDecl.body * codeNodeSize k > 65536 then
+        -- A call to a tuple-returning helper cannot remain in a validated module (a live
+        -- tuple-returning declaration fails the scalar-signature gate), so the size budgets
+        -- below never keep one; they only bound branch-duplication for scalar helpers.
+        let mustInline := hDecl.retTy matches (.tuple _)
+        if !mustInline && codeHasIte hDecl.body && codeNodeSize hDecl.body * codeNodeSize k > 65536 then
           return .letBind dst ty (.call callee args retTy isExt) (← inlineLocalHelperCallsM helpers tupleAliases unboxedVars k)
         let aliases' := match effTy with | .tuple _ => (dst, effTy) :: tupleAliases | _ => tupleAliases
         let k' ← inlineLocalHelperCallsM helpers aliases' unboxed' k
-        if codeHasIte hDecl.body && codeNodeSize hDecl.body * codeNodeSize k' > 65536 then
+        if !mustInline && codeHasIte hDecl.body && codeNodeSize hDecl.body * codeNodeSize k' > 65536 then
           let kUnaliased ← inlineLocalHelperCallsM helpers tupleAliases unboxedVars k
           return .letBind dst ty (.call callee args retTy isExt) kUnaliased
         let curOffset ← get
@@ -500,8 +504,13 @@ def normalizeAndInlineLocalDefs (m : LNIRModule) : LNIRModule :=
       { cur with decls := cur.decls.map fun d =>
         let initUb := d.params.filterMap fun p => if p.ty.isUnboxedScalar || p.ty matches (.tuple _) then some p.id else none
         let cand := inlineLocalHelperCalls helpers initUb (maxVarIdInDecl d + 1000) d.body
+        -- A call to a tuple-returning helper cannot remain in a validated module (a live
+        -- tuple-returning declaration fails the scalar-signature gate), so such a call is
+        -- inlined whatever the size budget says.
+        let mustInline := helpers.any fun hd =>
+          (hd.retTy matches (.tuple _)) && codeCallsDecl hd.name d.body
         let d' :=
-          if cand == d.body || codeNodeSize cand > 16384 then d
+          if cand == d.body || (!mustInline && codeNodeSize cand > 16384) then d
           else if codeCallsDecl d.name d.body && !codeCallsDecl d.name cand then d
           else { d with body := cand }
         flattenInlinedHelperBody d' }

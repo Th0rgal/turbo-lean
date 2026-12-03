@@ -384,6 +384,9 @@ theorem normSymIteStep_same_branch (c t : SymExpr) :
   cases c with
   | constBool b => cases b <;> rfl
   | binOp op l r => cases op <;> simp [normSymIteStep, atomDefinitelyBool] at h ⊢
+  | unaryOp op a =>
+    cases op <;> simp only [atomDefinitelyBool] at h <;> try exact absurd h (by decide)
+    simp [normSymIteStep, atomDefinitelyBool, h]
   | ite c1 t1 e1 => simp [normSymIteStep, h]
   | _ => simp [atomDefinitelyBool] at h
 
