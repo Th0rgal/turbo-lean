@@ -32,9 +32,20 @@ What differs from CallsF:
 * A resolved call runs its callee one fuel level down, so the monotone step lemma
   (`evalCodeR_fuel_mono_step`) is proved through the callee slot of `evalCodeRAux`, not per
   arm at a fixed fuel.
-* The reserved-name predicate is L2's `reservedRuntimeName` (`CallsF.lean`), shared with
-  `LowerRec.lean`'s `reservedRuntimeCallee`, so the non-capture hypotheses read
-  `∀ ld ∈ Φ, reservedRuntimeName ld.name = false`.
+* Call resolution is FILTERED: the call arm of `evalCodeRAux` resolves through
+  `lookupFuncRecCall?`, the intrinsic-filtered `lookupFuncRec?`, which refuses a
+  `builtinCallNames` member under EVERY environment (`lookupFuncRecCall?_builtin`,
+  `Semantics/EvalRec.lean`). The base (unfiltered) lookup appears in this file only inside
+  miss hypotheses stated upstream of the filter, which `callHeadMiss_of_base` transports.
+  The non-capture hypotheses `∀ ld ∈ Φ, reservedRuntimeName ld.name = false` (L2's
+  `reservedRuntimeName` from `CallsF.lean`, shared with `LowerRec.lean`'s
+  `reservedRuntimeCallee`) are load-bearing for those base-form statements only — the
+  evaluator's own resolution never needs them.
+* The step-simulation hypothesis `ih` takes NO `hfuncs` premise: `evalStepR` resolves a
+  local callee only in its own environment and never consults `lenv.funcs`
+  (`IR/RealLCNFRecSemantics.lean`), so the `∀ f, lenv.funcs f = none` binder that
+  `CallsF.lean`'s `ih` threads through every use is absent from the four `ih`-taking
+  lemmas here. A port between the twins adds or drops that argument first.
 * The `.let` arm of `evalStepR` takes its call path on `ctx.findLocalCallee?`, so the
   source-side "this value is not a local call" hypothesis is a statement about the context
   (`evalStepR_let_evalLetValue`), not about the environment.
@@ -774,8 +785,10 @@ theorem lowerStepInr_soundR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealB
 
 /-- Mirror of `evalCtorWriteStep_soundF` (itself a mirror of `evalCtorWriteStep_sound`,
     StepCases) at a fixed `Φ` with `DeclEnvLowersR`-admitted names: the two wrapped bindings
-    peel through `evalCodeR_letBind_evalExpr` (`.scalar` by constructor mismatch, the
-    `lean_native_ctor_set*` intrinsic by the reserved-name non-capture fact). -/
+    peel through `evalCodeR_letBind_evalExpr` (`.scalar` by constructor mismatch; the
+    `lean_native_ctor_set*` intrinsic through the base-form head miss the reserved-name
+    hypothesis supplies — the filtered lookup itself refuses builtins under every `Φ`, so
+    the hypothesis serves only this base-form detour; see the file header). -/
 theorem evalCtorWriteStep_soundR (Φ : List LNIRDecl)
     (hres : ∀ ld ∈ Φ, reservedRuntimeName ld.name = false)
     (fuel : Nat) (st : RealBridgeState) (venv : VarEnv)

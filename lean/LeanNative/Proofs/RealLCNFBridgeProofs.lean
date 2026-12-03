@@ -60,18 +60,22 @@ post-pass.
    `compressedBodyRetTy`, the producer file `ScalarDagAndJoinPoints.lean`
    (`compressScalarCode`, `gateCodeWithSymbolicTV` and their collectors), the dead state
    converters (`bridgeStateToRealM`, `syncRealToBridgeStateM`), and the `BridgeState`
-   fields only those read. Zero-reference sweeps with planted positive controls are in
-   the PR's commit history; `lean/LeanNative/Tests/BridgeHelpersSplitPin.lean` pins the
-   surviving inventory.
+   fields only those read. Zero-reference sweeps with planted positive controls were run
+   at deletion time; the evidence that survives any squash is in the tree:
+   `lean/LeanNative/Tests/BridgeHelpersSplitPin.lean` pins the surviving inventory and
+   fails the build on a deleted, renamed, or leftover helper declaration.
 3. A declaration explicitly requested with compiled code fails closed by name instead of
    being dropped silently; a constant with no compiled code is skipped. Specifically,
    "has compiled code" is the constant kind (a computable
    `defnInfo`/`opaqueInfo`), not base/mono LCNF visibility, and an imported name gets its
    own message — `ingestModuleDeclsWith` throws
-   `[lean-native] Unsupported declaration ...: no impure LCNF form` for a local name and
-   `...: imported declarations are outside the Stage 1B ingest ...` for an imported one
-   (each fixed red-first, with regressions in
-   `Tests/RealLCNFBridgeTests.lean`).
+   `[lean-native] Unsupported declaration ...: no impure LCNF form` for a local name,
+   `...: imported declarations are outside the Stage 1B ingest ...` for an imported one,
+   and `[lean-native] Unknown constant ...` for a request that names no environment
+   constant at all (each fixed red-first, with regressions in
+   `Tests/RealLCNFBridgeTests.lean`). A local `opaque` is compiled code WITH an impure
+   LCNF form (Lean implements it through its `Inhabited` default), so it lowers rather
+   than failing closed — pinned in the same test block.
 4. The axiom audit keeps `lowerRealLCNFCode_sound` / `lowerRealLCNFDecl_sound` /
    `lowerRealLCNFDecl_driver_sound` in its required set
    (`lean/LeanNative/Proofs/AxiomAudit.lean`, exact count pinned).
@@ -92,10 +96,24 @@ does not infer coverage:
 - `attachBaseDeclFactsM` — attaches `retainedFacts` metadata to the emitted declaration,
   matching base-declaration parameters to LNIR parameters by position; it changes neither
   `body` nor `params`, but downstream Transform passes may consume the facts.
+- `localCallBindTy`'s recovered-type emission — when a local call's `let` type is an
+  erased boxed object (`isHeapPtrType`, not `taggedPtr`) outside the Stage 1D heap opt-in,
+  the lowering binds the emitted `.call` at the callee's recorded declared return type
+  instead of the `let` type (`IR/RealLCNFShared.lean`). `localCallRetOk` is false on
+  exactly those `let`s, so every `evalStep` run is refused at that step
+  (`evalLocalCall_inv`, `RealLCNFBridge/LocalCall.lean`) and the soundness theorems are
+  vacuous there: the recovered-type call reaches the backend lowered-but-unproved. Under
+  `localCallRetOk` the recovery is the identity (`localCallBindTy_of_retOk`), so the
+  proved statements are unaffected. The recovered emission is pinned by test, not proved:
+  `Tests/EvalCallsTests.lean`'s bind-type recovery block pins the `evalStep` refusal and a
+  value-level parity between the environment mirrors (whose call rule carries no
+  `localCallRetOk` gate, so they run the call) and the lowered declaration.
 - `normalizeAndInlineLocalDefs` — OPEN: an unproved
   LNIR-level inlining rewrite that `ingestModuleDeclsWith` applies to every lowered body on
-  the module path, so `lowerRealLCNFDecl_driver_sound` covers `ingestImpureDeclViaReal`
-  output, not `ingestModuleDecls` output. It has already had one shadowing bug (the test-6
+  the module path. The per-declaration theorems therefore say nothing about
+  `ingestModuleDecls` output, and what they say about `ingestImpureDeclViaReal` output
+  rests on the TESTED (not proved) driver link — see `lowerRealLCNFDecl_driver_sound`'s
+  docstring. It has already had one shadowing bug (the test-6
   regression in `Tests/RealLCNFBridgeTests.lean` pins the fix). Proving it, gating it per
   declaration behind the kernel-proved `runSymbolicValidatedDecl`, or removing it is a
   later rung's unit — recorded here, not silently kept.
@@ -108,8 +126,10 @@ does not infer coverage:
   `lowerImpureStepPure`) is the only `LCNF → LNIR` lowering callee in the tree.
 - "`ΔLOC < 0`" over the leaf.
 - Gates: `(cd lean && lake build TurboLean LeanNative)`;
-  `turbo-lean --json audit-spec lean/TurboLean/Spec.lean` (98/98) and
-  `lean/LeanNative/Spec.lean` (124/124);
+  `turbo-lean --json audit-spec lean/TurboLean/Spec.lean` and
+  `lean/LeanNative/Spec.lean` (the tight-spec counts live in `AGENTS.md`'s synced
+  inventory markers, kept current by `scripts/sync_docs_inventory.py --check` below —
+  a plain-text copy here would drift, and did);
   `turbo-lean --json audit-spec --policy strict-proofs lean/LeanNative/Proofs/
   lean/LeanNative/Transform/ lean/TurboLean/ConLeche.lean lean/TurboLean/ElabAudit.lean`
   (ok; 0 vacuous, 0 trivial, 0 stub_defs, 0 forbidden_scope_decls);
@@ -617,12 +637,16 @@ theorem lowerRealLCNFDecl_sound (fuel : Nat) (ctx : RealBridgeCtx)
   lowerRealLCNFDecl_sound_with fuel ctx decl args hst hst' v d mangled _ _ (funcsRel_empty ctx _) h_lower h_eval
 
 
-/-- L1 (`roadmap/HORIZONS.md` rung L1): the driver-named soundness statement.
-    `ingestImpureDeclViaReal` calls exactly one lowering function and applies no body
-    transformation afterwards (the checker-gated compression was removed: its
-    candidates provably never passed the kernel-proved gate), so the
-    driver pipeline's statement is `lowerRealLCNFDecl_sound` itself, restated under the
-    name the L1 contract exports to the L2 layer. -/
+/-- L1 (`roadmap/HORIZONS.md` rung L1): the L1-contract export name for
+    `lowerRealLCNFDecl_sound` — statement and proof are that theorem, applied. What the
+    name says about the driver is TESTED, not proved: no Lean statement relates
+    `ingestImpureDeclViaReal` (or `lowerRealLCNFDeclWithState`, the function the driver
+    calls) to `lowerRealLCNFDecl`. The link is pinned executably — the jp-chain `#guard`
+    in `Tests/RealLCNFBridgeTests.lean` checks `lowerRealLCNFDeclWithState` returns
+    exactly `lowerRealLCNFDecl`'s declaration — and the driver steps the theorem does not
+    cover are the Named exclusions above. Like `lowerRealLCNFDecl_sound`, this is the
+    empty-call-table instance (vacuous on local calls); `_sound_with` and `_sound_rt` are
+    the non-vacuous forms. -/
 theorem lowerRealLCNFDecl_driver_sound (fuel : Nat) (ctx : RealBridgeCtx)
     (decl : Lean.Compiler.LCNF.Decl .impure) (args : List Val) (hst hst' : HeapState)
     (v : Val) (d : LNIRDecl) (mangled : String)
