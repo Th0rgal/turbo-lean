@@ -46,7 +46,13 @@ DECL_BODY = (
 DECL = re.compile(r"\s*" + DECL_BODY)
 ATTR_CMD = re.compile(r"\battribute\s*\[")
 # Scope commands anywhere a command may start (`namespace A namespace B` is two of them).
-SCOPE = re.compile(r"(?<![\w.'«])(namespace|section|end|mutual)(?![\w.'!?»])[ \t]*((?:«[^»\n]*»|[^\s«])*)")
+# `namespace` always takes a name and may be separated from it by newlines/comments.
+SCOPE = re.compile(
+    r"(?<![\w.'«])(?:"
+    r"(namespace)(?![\w.'!?»])\s+((?:«[^»\n]*»|[^\s«])+)"
+    r"|(namespace|section|end|mutual)(?![\w.'!?»])[ \t]*((?:«[^»\n]*»|[^\s«])*)"
+    r")"
+)
 # Words that start a command: an `attribute [extern ...]` target list stops at them.
 COMMANDS = set(
     "def theorem lemma opaque abbrev instance structure inductive class namespace section end open "
@@ -214,7 +220,10 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
         raise ScanError(f"{where}: {e}") from None
     if not re.search(r"\bextern\b", masked):
         return []
-    events: list[tuple[int, str, object]] = [(m.start(), m.group(1), m.group(2)) for m in SCOPE.finditer(masked)]
+    events: list[tuple[int, str, object]] = [
+        (m.start(), m.group(1) or m.group(3), m.group(2) if m.group(1) else m.group(4))
+        for m in SCOPE.finditer(masked)
+    ]
     for m in re.finditer(r"@\[", masked):
         events.append((m.start(), "attr", (m.end(), bracket_end(masked, m.start() + 1) - 1)))
     for m in ATTR_CMD.finditer(masked):
@@ -243,6 +252,8 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
             declared[full_name(d.group(2))] = "unsafe" in d.group(1).split()
             continue
         if kind in ("namespace", "section"):
+            if kind == "namespace" and (not val or val in COMMANDS):
+                raise ScanError(f"{loc}: `namespace` has no name")
             # `namespace A.B` opens `A` then `B`; `end B` closes `B` alone, `end A.B` both.
             scopes += [(kind, c) for c in components(str(val), loc)] if val else [(kind, "")]
         elif kind == "mutual":
@@ -281,7 +292,11 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
                 # Targets run until the next command: Lean reads them across lines.
                 names = []
                 for tok in masked[b + 1 :].split():
-                    if tok in COMMANDS or not re.fullmatch(NAME, tok):
+                    if tok in COMMANDS:
+                        break
+                    if "«" in tok or "»" in tok:
+                        raise ScanError(f"{loc}: a quoted («») attribute target `{tok}` is not supported; list it by hand")
+                    if not re.fullmatch(NAME, tok):
                         break
                     names.append(tok)
                 if not names or any("$" in nm for nm in names):
@@ -468,6 +483,11 @@ def self_test() -> int:
         "T=g=sym",
     ]
     assert scan('namespace A namespace B\n@[extern "sym"] opaque f : IO Unit\n') == ["T=A.B.f=sym"]
+    assert scan('namespace\n  Foo\n@[extern "sym"] opaque f : IO Unit\nend Foo\n') == ["T=Foo.f=sym"]
+    assert scan('namespace -- comment\n  A.B\n@[extern "sym"] opaque f : IO Unit\nend A.B\n') == ["T=A.B.f=sym"]
+    assert refused(lambda: scan('namespace\nend A\n@[extern "sym"] opaque f : IO Unit\n'))
+    assert refused(lambda: scan('opaque f : IO Unit\nopaque «g» : IO Unit\nattribute [extern "sym"] f «g»\n'))
+    assert scan('opaque f : IO Unit\nattribute [extern "sym"] f\ntheorem «g» : True := trivial\n') == ["T=f=sym"]
     # Strings nested in interpolations, syntax quotations, unterminated comments, odd TOML.
     assert scan('def b (xs : List String) : String := s!"open: {String.intercalate "/-" xs}"\n'
                 '@[extern "lost_c"] opaque lost : IO Unit\n') == ["T=lost=lost_c"]
