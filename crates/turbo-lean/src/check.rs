@@ -910,15 +910,11 @@ pub(crate) fn run_check_command_inner(
                         .collect();
                     // Execution runs EXACTLY the binary selection
                     // resolved and stored in the provenance. No second discovery after the
-                    // build, which could otherwise pick up a binary created mid-flow.
-                    let Some(resolved_binary) = kernel_prov.con_leche_binary.clone() else {
-                        anyhow::bail!(
-                            "Kernel routing invariant violated: `{}` resolved without a resolved `con-leche` binary (fail-closed)",
-                            kernel_prov.kernel_engine.as_str()
-                        );
-                    };
+                    // build, which could otherwise pick up a binary created mid-flow; the
+                    // runner re-verifies the selection digest before the spawn.
+                    let resolved_binary = kernel_prov.resolved_con_leche_binary()?;
                     let rep = crate::kernel::verify_olean_modules_with_con_leche(
-                        &resolved_binary,
+                        resolved_binary,
                         &search_paths,
                         std::slice::from_ref(&mod_spec.module_name),
                         &[],

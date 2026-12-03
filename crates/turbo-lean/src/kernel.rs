@@ -199,7 +199,27 @@ impl KernelProvenance {
                 "con_leche_rev".to_string(),
                 serde_json::json!(self.con_leche_rev),
             );
+            // The selection-time byte digest, so a verdict can be tied to the executed
+            // bytes after the fact (the runners refuse to execute anything else).
+            if let Some(resolved) = &self.con_leche_binary {
+                obj.insert(
+                    "con_leche_binary_blake3".to_string(),
+                    serde_json::json!(resolved.blake3_hex),
+                );
+            }
         }
+    }
+
+    /// The pinned binary a con-leche engine resolved at selection. The routing invariant
+    /// (`ConLeche`/`Both` always carry one on the pinned-selection path) is enforced HERE, so
+    /// every executing site shares one accessor instead of restating the invariant bail.
+    pub fn resolved_con_leche_binary(&self) -> Result<&ResolvedConLecheBinary> {
+        self.con_leche_binary.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Kernel routing invariant violated: `{}` resolved without a resolved `con-leche` binary (fail-closed)",
+                self.kernel_engine.as_str()
+            )
+        })
     }
 
     /// Kernel-audit digest bound into theorem-shard cache keys (roadmap G1a).
@@ -238,32 +258,7 @@ pub fn probe_con_leche_support(_lean_toolchain: &str) -> Option<String> {
     None
 }
 
-pub fn probe_con_leche_support_for_selection(
-    requested: KernelEngineSelection,
-    lean_toolchain: &str,
-    workspace_root: Option<&Path>,
-    no_git: BridgeNoGitPolicy,
-) -> Option<String> {
-    if !matches!(
-        requested,
-        KernelEngineSelection::Auto
-            | KernelEngineSelection::ConLeche
-            | KernelEngineSelection::Both
-    ) {
-        return probe_con_leche_support(lean_toolchain);
-    }
-    discover_con_leche_binary_for_workspace_selection(
-        requested,
-        lean_toolchain,
-        workspace_root,
-        no_git,
-    )
-    .ok()
-    .flatten()
-    .map(|resolved| resolved.provenance.recorded_rev())
-}
-
-/// The selection-time binary resolution behind [`probe_con_leche_support_for_selection`] and
+/// The selection-time binary resolution behind
 /// [`resolve_kernel_engine_in_workspace_with_policy`]: the pinned-toolchain gate, then the ONE shared
 /// discovery, returning the accepted binary with its provenance. The resolved binary this returns (path, provenance and selection-time
 /// digest) is stored in [`KernelProvenance`] so the executing sites run exactly this binary,
@@ -1127,26 +1122,34 @@ fn open_nofollow_and_hash(path: &Path) -> Result<(std::fs::File, String)> {
 /// The capability probe for the bundled candidate:
 /// selection accepts a toolchain-bundled binary only when `--help` EXITS 0 and advertises the
 /// `--olean` mode the executing sites require (`verify_olean_modules_with_con_leche`), matched
-/// as a whole token so `--olean-dir` does not pass. The spawn is bounded by a
+/// as a whole token so `--olean-dir` does not pass. The probe runs the EXACT bytes execution
+/// will run: the candidate is pinned (hashed) at resolution, then re-opened, digest-checked
+/// and SEALED through the same verified-execution route the runners use
+/// ([`ResolvedConLecheBinary::open_execution_verified`]), and `--help` is spawned from that
+/// sealed copy. A binary that cannot run from the sealed in-memory copy (a self-locating
+/// loader that derives `$ORIGIN` from `/proc/self/exe`, a host that blocks `memfd` exec)
+/// fails the probe exactly the way it would fail execution, so `auto` falls back to standard
+/// instead of selecting a binary that later cannot run. The spawn is bounded by a
 /// 10 s kill. There is deliberately NO memo: a (path, mtime)-keyed cache is the memo shape this
 /// repo rejects (same-length writes with a restored mtime poison it; see
 /// `module_builder/dag.rs:6836-6841`), and one spawn per resolution is cheap next to a build.
 /// Measured live on 2026-11-26:
 /// the v4.35.0 toolchain ships a con-leche whose usage has no `--olean` ("unknown option
 /// --olean", exit 3), so on such a host `auto` falls back to standard, the pre-G1c behavior.
-fn con_leche_help_advertises_olean(binary_path: &Path) -> bool {
-    let canon = binary_path
-        .canonicalize()
-        .unwrap_or_else(|_| binary_path.to_path_buf());
-    con_leche_help_probe_once(&canon)
+fn con_leche_help_advertises_olean(resolved: &ResolvedConLecheBinary) -> bool {
+    let Ok(verified) = resolved.open_execution_verified() else {
+        return false;
+    };
+    con_leche_help_probe_once(verified.command())
 }
 
-/// One bounded `--help` spawn: exit 0 required; `--olean` as a whole token over stdout+stderr.
+/// One bounded `--help` spawn through the caller's prepared command: exit 0 required; `--olean`
+/// as a whole token over stdout+stderr.
 /// The output is read after exit, so a (hypothetical) help text larger than the pipe buffer
 /// would stall the child into the timeout kill and read as incapable: fail-closed.
-fn con_leche_help_probe_once(binary_path: &Path) -> bool {
+fn con_leche_help_probe_once(mut cmd: Command) -> bool {
     use std::io::Read;
-    let Ok(mut child) = Command::new(binary_path)
+    let Ok(mut child) = cmd
         .arg("--help")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1221,8 +1224,10 @@ fn bridge_binary_is_tracked(checkout: &Path, no_git: BridgeNoGitPolicy) -> Resul
     }
     // Git is resolved through the trusted-tools resolver (`TURBO_LEAN_GIT`, the
     // vetted system paths, the MIN_GIT floor), never a bare PATH lookup.
-    let mut git_cmd = crate::trusted_tools::git(checkout)
-        .context("failed to resolve a trusted git for the bridge-binary tracked check")?;
+    let mut git_cmd = crate::trusted_tools::git(checkout).context(
+        "failed to resolve a trusted git for the bridge-binary tracked check (a system git \
+         older than the `MIN_GIT` floor is refused; point `TURBO_LEAN_GIT` at a newer git)",
+    )?;
     let out = git_cmd
         .current_dir(checkout)
         .args(["ls-files", "--error-unmatch", "--", BRIDGE_CON_LECHE_BIN_REL])
@@ -1278,7 +1283,7 @@ fn discover_con_leche_binary_for_selection_impl(
     provisioned: Result<PathBuf>,
     env_provisioned: bool,
     elan_home: Option<&Path>,
-    bundled_olean_capable: &dyn Fn(&Path) -> bool,
+    bundled_olean_capable: &dyn Fn(&ResolvedConLecheBinary) -> bool,
     bridge_tracked_in_checkout: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<ResolvedConLecheBinary> {
     // The checkout the identity and containment gates measure against. A workspace root that
@@ -1322,16 +1327,32 @@ fn discover_con_leche_binary_for_selection_impl(
                 return Err(err);
             }
         }
+        // Pin the candidate's bytes FIRST, then probe the EXACT pinned bytes through the
+        // sealed execution route, so the probe-accepted bytes are the executed bytes by
+        // construction. A candidate whose bytes cannot be pinned reads as not capable:
+        // `auto` falls back to standard instead of failing later.
+        let resolved = match ResolvedConLecheBinary::resolve(
+            &canon,
+            ConLecheBinaryProvenance::ToolchainBundledProbed,
+        ) {
+            Ok(resolved) => resolved,
+            Err(pin_err) => {
+                return Err(err.context(format!(
+                    "toolchain-bundled `con-leche` at `{}` rejected: could not pin its bytes for the capability probe: {pin_err:#} (`auto` falls back to standard)",
+                    canon.display()
+                )));
+            }
+        };
         // Capability gate: the bundled binary is
         // accepted only when it advertises the `--olean` mode the executing sites require;
         // otherwise `auto` falls back to standard, the pre-G1c behavior.
-        if !bundled_olean_capable(&canon) {
+        if !bundled_olean_capable(&resolved) {
             return Err(err.context(format!(
-                "toolchain-bundled `con-leche` at `{}` rejected: its `--help` does not advertise `--olean` (capability probe; `auto` falls back to standard)",
+                "toolchain-bundled `con-leche` at `{}` rejected: its `--help` does not advertise `--olean` (capability probe over the sealed execution copy; `auto` falls back to standard)",
                 canon.display()
             )));
         }
-        ResolvedConLecheBinary::resolve(&canon, ConLecheBinaryProvenance::ToolchainBundledProbed)
+        Ok(resolved)
     };
     let bin = match provisioned {
         Ok(bin) => bin,
@@ -2773,8 +2794,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&bin_dir).unwrap();
         let not_found = || anyhow::anyhow!("no provisioned con-leche");
-        let olean_capable: &dyn Fn(&Path) -> bool = &|_| true;
-        let olean_incapable: &dyn Fn(&Path) -> bool = &|_| false;
+        let olean_capable: &dyn Fn(&ResolvedConLecheBinary) -> bool = &|_| true;
+        let olean_incapable: &dyn Fn(&ResolvedConLecheBinary) -> bool = &|_| false;
         let bridge_untracked: &dyn Fn(&Path) -> anyhow::Result<bool> = &|_| Ok(false);
         let write_exec = |p: &Path| {
             std::fs::write(p, b"#!/bin/sh\nexit 0\n").unwrap();
@@ -2914,7 +2935,7 @@ mod tests {
             Err(not_found()),
             false,
             Some(&elan2),
-            &|_: &Path| -> bool {
+            &|_: &ResolvedConLecheBinary| -> bool {
                 panic!("the in-checkout rejection must run before the capability probe")
             },
             bridge_untracked,
@@ -3433,7 +3454,7 @@ mod tests {
             discover_con_leche_binary_with_bin_env(Some(&ws), None),
             false,
             None,
-            &|_: &Path| true,
+            &|_: &ResolvedConLecheBinary| true,
             &|_| Ok(false),
         )
         .unwrap_err();
@@ -3472,13 +3493,85 @@ mod tests {
             Ok(found),
             false,
             None,
-            &|_: &Path| true,
+            &|_: &ResolvedConLecheBinary| true,
             &|_| Ok(false),
         )
         .unwrap();
         assert_eq!(
             resolved.provenance,
             ConLecheBinaryProvenance::ProvisionedPinnedRev
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The capability probe runs the EXACT bytes execution will run, through the same sealed
+    /// in-memory copy the runners spawn. A binary that behaves differently when started from
+    /// its on-disk path than from the sealed fd (the real-world shape is a self-locating
+    /// `$ORIGIN` loader) must fail the probe the way it would fail execution, so `auto` falls
+    /// back to standard instead of selecting a binary that cannot run.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_bundled_probe_runs_the_sealed_execution_copy_not_the_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_lean_probe_sealed_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = tmp.join("ws");
+        let elan = tmp.join("elan");
+        let bin_dir = elan.join("toolchains/leanprover--lean4---v4.35.0/bin");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bundled = bin_dir.join("con-leche");
+        // Capable from its on-disk path, incapable from the sealed execution copy: the probe
+        // must see the second, exactly what execution would see.
+        std::fs::write(
+            &bundled,
+            b"#!/bin/sh\ncase \"$0\" in\n  */proc/self/fd/*) exit 3 ;;\nesac\necho 'usage: con-leche --olean'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = discover_con_leche_binary_for_selection_impl(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Err(anyhow::anyhow!("no provisioned con-leche")),
+            false,
+            Some(&elan),
+            &con_leche_help_advertises_olean,
+            &|_| Ok(false),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not advertise"),
+            "a path-only-capable binary must fail the sealed-copy probe: {err:#}"
+        );
+
+        // Positive control: a binary capable from the sealed copy is selected and probed.
+        std::fs::write(
+            &bundled,
+            b"#!/bin/sh\necho 'usage: con-leche --olean'\nexit 0\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bundled, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let resolved = discover_con_leche_binary_for_selection_impl(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Err(anyhow::anyhow!("no provisioned con-leche")),
+            false,
+            Some(&elan),
+            &con_leche_help_advertises_olean,
+            &|_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.provenance,
+            ConLecheBinaryProvenance::ToolchainBundledProbed
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
