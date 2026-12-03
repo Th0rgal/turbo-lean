@@ -27,8 +27,14 @@ No code/instruction lowering lives here: `lowerImpureStepPure`, `lowerRealLCNFCo
 `RealBridgeCtx.lowerParamType`) does live here and is deliberately shared: the lowerer and
 `RealLCNFSemantics` must agree on how LCNF types map to `LNIRType` (parameter binding,
 projection typing, C1.2 layout slots), so the type mapping is a shared trusted component of
-the differential — the independence claim covers the instruction semantics, not the type
-lowering.
+the differential. So are the other tables both sides read: the scalar op name tables
+(`canonicalScalarBinOpTypedTable`, `canonicalScalarBinOpTable`) with their width and shift
+masks, `orderAltsPure`, `casesOnBool` and `hasJmpToPure`, the call routing (`localCallArgs`,
+`localCallBindTy`, `outsideCallFragment`), and the literal layouts (`strLitTag`,
+`strLitBytes`, `isBigNatLit`). A wrong row in a shared table moves the lowerer and the
+semantics in lockstep, where no soundness theorem can see it — the independence claim
+covers only the per-instruction evaluation logic that stays in `RealLCNFSemantics.lean`,
+not these shared tables.
 -/
 
 /-- Canonical `Lean.Name` lookup table with explicit operand width (`LNIRType`).

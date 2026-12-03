@@ -30,6 +30,12 @@ so it carries no `env.funcs`: a call inside it to a local callee that only `env.
 is refused with `.unsupportedCall`. The `.jp` clause differs from `evalStep` in one respect: a
 join point whose own body jumps back to it (`hasJmpToPure`) is refused with
 `.unsupportedCall "recursive join point"`, where `evalStep` unfolds it once per `Code.jmp`.
+The `.let` clause also differs, for every `Δ`: a value `outsideCallFragment` flags
+(string-literal objects, big-`Nat` cells, closure applies and `pap` allocation under the
+closure opt-in) is refused with `.unsupportedCall` where `evalStep` evaluates it. And a
+resolved call evaluates its arguments with `evalArgs`, which errors on `.erased`/`.type`
+arguments, so a local call that passes an erased argument is refused here while
+`evalStep`'s `env.funcs` route accepts it — a stated scope limit of the F/R fragment.
 Every other clause at `Δ = []` is `evalStep`'s. The environment is stratified: a callee body
 runs under the STRICT SUFFIX after its entry, so inside an environment-run callee a self
 or backward call misses when the entry names are pairwise distinct. A TOP-LEVEL

@@ -6,10 +6,13 @@ import LeanNative.Semantics.EvalCalls
 /-!
 # L2 helpers: environment-aware mirrors of the step-level L1 lemmas
 
-Contract: `lean/LeanNative/Proofs/LowerCalls.lean` ("Expected helper lemmas landing with
-the proofs"). `evalCodeF` and `evalStepF` mirror `evalCode`/`evalStep` clause for clause
-with one new rule each, so every lemma here mirrors its L1 original with the environment
-threaded through. What is parameterized is the resolved-call OBLIGATION and the induction
+Contract: `lean/LeanNative/Proofs/LowerCalls.lean` ("The helper lemmas landed as
+expected"). `evalCodeF` and `evalStepF` mirror `evalCode`/`evalStep` clause for clause
+with one new rule each, plus `evalStepF`'s two refusals: the `.jp` guard
+(`hasJmpToPure`) and the `outsideCallFragment` gate ahead of the `.let` value dispatch
+(string-literal and big-`Nat` lets, closure applies and `pap` error there, so the
+soundness statements here say nothing about a run that reaches one). Every lemma here
+mirrors its L1 original with the environment threaded through. What is parameterized is the resolved-call OBLIGATION and the induction
 hypothesis (`lowerLetStep_soundF`'s `hcall` and the `ih` binders), NOT the evaluator
 pair: each statement fixes `evalStepF Δ`/`evalCodeF Φ`, so a sibling rung re-instantiates
 this file's SHAPE with its own evaluators (as L3's `CallsR.lean` does) rather than these
@@ -192,9 +195,11 @@ theorem evalCodeF_fuel_mono_step (Φ : FuncEnv) (f : Nat) :
   | .unreachable, venv, hst, v, hst', h => by
     unfold evalCodeF at h ⊢; exact h
 
-/-- Reserved runtime symbols: exactly the names `evalExpr` interprets as intrinsics —
-    `builtinCallNames`, BY DEFINITION, so the reserved set and the interpreted set cannot
-    drift apart. A lowered local callee must not shadow them (clause of `DeclEnvLowers`
+/-- Reserved runtime symbols: `builtinCallNames` BY DEFINITION in one direction
+    (reserved IS that list). That every name `evalExpr` interprets is in
+    `builtinCallNames` holds because `FuncEnv.callTarget?_of_evalExpr_ok`'s name chain
+    would stop compiling otherwise; nothing here checks the reverse inclusion. A lowered
+    local callee must not shadow them (clause of `DeclEnvLowers`
     in `Proofs/LowerCalls.lean`, which uses THIS definition) — not to protect intrinsic
     calls, which the intrinsic filter inside `callTarget?` already refuses under every
     environment (`FuncEnv.callTarget?_builtin` below), but so no lowered callee's OWN
@@ -733,10 +738,11 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
                 h_lower h_eval
         · exact nomatch h_lower
 
-/-- Mirror of `evalCtorWriteStep_sound` (StepCases) at a fixed `Φ` with
-    `DeclEnvLowers`-admitted names: the two wrapped bindings peel through the unfolding
-    equation (`.scalar` by `rfl`, the `lean_native_ctor_set*` intrinsic by the
-    reserved-name non-capture fact). -/
+/-- Mirror of `evalCtorWriteStep_sound` (StepCases) at a fixed `Φ`: the two wrapped
+    bindings peel through the unfolding equation (`.scalar` by `rfl`, the
+    `lean_native_ctor_set*` intrinsic by the unconditional builtin-filter fact
+    `FuncEnv.callTarget?_builtin`) — no admitted-names hypothesis is needed here; the R
+    twin is the one that takes `hres`. -/
 theorem evalCtorWriteStep_soundF (Φ : FuncEnv)
     (fuel : Nat) (st : RealBridgeState) (venv : VarEnv)
     (hst hst1 hst' : HeapState) (v : Val) (objVid valVid : VarId) (objId : Nat)
@@ -1253,11 +1259,14 @@ theorem lowerScalarSlotCtor_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (c
 
 /-- Mirror of `lowerLetStep_sound` (CtorScalarCall), parameterized over the call rule:
     `hcall` carries the WHOLE obligation of the resolved-local-call arm (the one arm L1's
-    semantics deliberately errors on), so this lemma stays mechanical and the L2 (and a
-    later L3) instantiation supplies the alignment machinery. `proj`/`const` are
-    impossible at `.impure`; the 12 remaining non-`ctor`/`fap` value constructors share
-    one `all_goals` closer — each supplies its own source-side callTarget? miss and
-    not-a-scalar-ctor witness, elaborated per goal (`by rfl` / `by cases h`). -/
+    semantics deliberately errors on), so this lemma stays mechanical and its caller
+    supplies the alignment machinery (per the header, a sibling rung re-proves this
+    SHAPE with its own evaluators rather than instantiating it). `proj`/`const` are
+    impossible at `.impure`; of the remaining non-`ctor`/`fap` value constructors, the
+    gate-refused shapes (`lit`, `fvar`, `pap`) close against the evaluator's refusal,
+    and the rest share one `all_goals` closer — each supplies its own source-side
+    callTarget? miss and not-a-scalar-ctor witness, elaborated per goal
+    (`by rfl` / `by cases h`). -/
 theorem lowerLetStep_soundF (Δ : DeclEnv) (Φ : FuncEnv)
     (fuel : Nat) (ctx : RealBridgeCtx)
     (ih : ∀ (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
@@ -1413,12 +1422,14 @@ theorem lowerLetStep_soundF (Δ : DeclEnv) (Φ : FuncEnv)
           all_goals (rw [hrhs] at h_lower; exact h_lower)
   case proj a b c hpu => exact nomatch hpu
   case const a b c hpu => exact nomatch hpu
-  -- The 12 remaining value constructors share one closer: none is a scalar-slot
+  -- The remaining value constructors share one closer: none is a scalar-slot
   -- constructor (`by cases h`), each misses the source-side `callTarget?` (`by rfl`),
   -- and the non-scalar-ctor mirror does the rest. Shapes with their own H3.2 emitters
   -- (string/big-`Nat` literals, closure applies, `pap`) are outside the fragment: the
-  -- evaluator's refusal gate closes them, and the live sub-shapes (small-`Nat` literal,
-  -- closures off) reduce to the generic let-value path the mirror covers.
+  -- evaluator's refusal gate closes them HERE, which means the soundness statements say
+  -- nothing about a run that reaches one (the coverage handoff keeps such declarations
+  -- lowered-but-unproved); the live sub-shapes (small-`Nat` literal, closures off)
+  -- reduce to the generic let-value path the mirror covers.
   case lit lv' =>
     subst hlv
     cases lv'

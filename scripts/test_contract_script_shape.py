@@ -83,7 +83,7 @@ EXPECTED_FRAGMENT_HASHES = {
     "30_axiom_gate.sh": "8b64dccbe4c0b848e6841b3bc29fd886fdcedda138d89d525aeb646418612994",
     "35_lcnf_coverage_ratchet.sh": "bb1f17f2c3495ed52b7c793613a65b21531cb62984fe031c4d81a99c985ff27b",
     "36_h3_runtime_table.sh": "5549961ee1664f0d8d51307b16ec08df161d59f20aa1a8a2d1dac7c6705bc1f0",
-    "40_verified_pass_hygiene.sh": "7cbb8ca4782a952d9a2e31466de6d6677273a9f7a49e9386cb3be086d1d997e0",
+    "40_verified_pass_hygiene.sh": "e8f205dffaae69b18b3640516ebe95f6b48bad8c8b7e3221f142a01591d5d003",
     "50_plugin_mutant_gate.sh": "d7463ec4943426b4e235e6706eac9e49f4def2e2eec02437c8b510948763ea43",
     "60_conformance_fuzz_trust.sh": "fdb3048842442b9a5a3b2f7ee69bcf743afbef69e7f921470c28cfcc688ec10f",
     "70_llvm_alive2_leanmlir.sh": "78bdb696aa1e89b2300de270d9284902a58dd5a5aeb5bee78ed79cb1b89e0ca2",

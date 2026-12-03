@@ -28,9 +28,12 @@ landed WITH the definitions. H1.F's pin (`SpecLocked.lean`) freezes
 
 `lowerRealLCNFDecl` already lowers a call to another local user function
 (`LetValue.fap fn args` with `ctx.findLocalCallee? fn = some sym`, emitted as
-`.letBind dst rawDeclTy (.call sym argVars rawDeclTy false) k`,
-`IR/RealLCNFBridge.lean:723-729`), but `RealLCNFSemantics.evalLetValue` deliberately
-returns `.error (.unsupportedCall fn.toString)` whenever `(ctx.findLocalCallee? fn).isSome`,
+`wrapZeroScalarSlotsPure zeroBinds (.letBind dst callTy (.call sym argVars callTy false) kCode)`
+with `callTy = localCallBindTy ctx fn rawDeclTy` and the arguments routed through
+`localCallArgs` — the resolved-call arm of `lowerImpureStepPure`,
+`IR/RealLCNFBridge.lean`), but `RealLCNFSemantics.evalLetValue` deliberately
+returns `.error (.unsupportedCall fn.toString)` whenever `(ctx.findLocalCallee? fn).isSome`
+and `lenv.funcs fn = none` (the bridge never populates `lenv.funcs`),
 so `lowerRealLCNFDecl_sound`'s forward simulation is vacuous for every declaration that
 calls a local helper (`scripts/lcnf_coverage.py` methodology:
 `lowered_vacuous_local_call`, classified under `lowered_unproved` "until rung L2 adds a
@@ -79,13 +82,18 @@ H1.1 separation pin is preserved; a new file rather than an append because
 `DeclEnv := List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx × Nat)`;
 `DeclEnv.lookup?`; `DeclEnv.callTarget?`; `evalStepF (Δ : DeclEnv) (fuel : Nat)
 (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState) (target : ...)`, mirroring `evalStep`
-clause for clause with ONE new rule, replacing exactly the arm the old semantics
-deliberately errors on: a `.let` whose value is `.fap fn args _` with
+clause for clause with ONE new rule and two refusals `evalStep` does not have (the `.jp`
+guard `hasJmpToPure`, and the fragment gate `outsideCallFragment` ahead of the `.let`
+call matcher: string-literal objects, big-`Nat` cells, closure applies and `pap`
+allocation under the closure opt-in). The new rule replaces exactly the arm the old
+semantics deliberately errors on: a `.let` whose value is `.fap fn args _` with
 `(ctx.findLocalCallee? fn).isSome` (the call site's gate is the CALLER's map — the map
 the lowerer consulted when it emitted the call) and `fn` bound in `Δ` runs the callee
 declaration under the ENTRY's own context and fuel and the strict suffix
 (`bindParams ctxD true LEnv.empty`, the declaration-entry convention; `.extern` errors).
-A lookup miss keeps the old `.error (.unsupportedCall fn.toString)` byte for byte.
+A lookup miss keeps the old `.error (.unsupportedCall fn.toString)` byte for byte when
+`lenv.funcs fn = none` (the hypothesis the proofs rewrite with; the bridge never
+populates `lenv.funcs`).
 Termination is lexicographic on `(Δ.length, fuel)`. `evalRealLCNFCodeF` /
 `evalRealLCNFDeclF` mirror the entry points.
 
@@ -125,8 +133,9 @@ Conservativity — the old semantics is the empty-environment instance (landed w
 definitions, per review F6). On this substrate the LNIR side keeps the full equality;
 the source side is scoped FORWARD (successful runs), because `evalStepF`'s `.jp` clause
 refuses a recursive join point (`hasJmpToPure`, the S1 guard) where `evalStep` unfolds
-it once per `Code.jmp` — the one asymmetry, and a refused run is `.error`, so the `.ok`
-hypothesis names exactly the agreeing runs:
+it once per `Code.jmp`, and its `.let` clause refuses the shapes `outsideCallFragment`
+flags where `evalStep` evaluates them — the asymmetries; a refused run is `.error`, so
+the `.ok` hypothesis names exactly the agreeing runs:
 
 ```
 theorem evalCodeF_nil (fuel : Nat) (env : VarEnv) (st : HeapState) (c : LNIRCode) :
@@ -218,8 +227,9 @@ theorem lowerRealLCNFDecl_soundF (fuel : Nat) (ctx : RealBridgeCtx)
 stated the honest way round: L1 IMPLIES L2 at `Δ = Φ = []` (`evalRealLCNFDeclF_nil` turns
 the empty-instance hypothesis into L1's, `evalCodeF_nil` converts the conclusion, and
 `DeclEnvLowers [] []` / `CtxMapsEnv ctx [] []` hold trivially); the converse does NOT
-hold — a run `evalStep` accepts but `evalStepF` refuses (the `.jp`/`hasJmpToPure`
-asymmetry under Conservativity above) is outside the empty instance's hypothesis, and L2
+hold — a run `evalStep` accepts but `evalStepF` refuses (the `.jp`/`hasJmpToPure` and
+`outsideCallFragment` asymmetries under Conservativity above) is outside the empty
+instance's hypothesis, and L2
 (which assumes `∀ f, lenv.funcs f = none` and runs `evalCodeF` on `evalExpr`'s default
 empty `FuncTable`) does not cover L1's `lenv.funcs`/`tf` route
 (`lowerRealLCNFDecl_sound_with`, `Proofs/RealLCNFBridgeProofs.lean`). So L2 is a sibling
@@ -240,7 +250,7 @@ suffixes). The three headline theorems are PROVED at the end of this file. Two
 byte-level findings recorded while proving the call case:
 `lowerCallArgsWithErasedPure` preserves argument counts in general (each arm conses
 exactly one variable; an erased argument contributes a fresh zero-bound `.unit`
-variable — `RealLCNFBridge.lean:576-589`), and `evalArg` ERRORS on an erased/`type`
+variable — `lowerCallArgsWithErasedPure`, `IR/RealLCNFBridge.lean`), and `evalArg` ERRORS on an erased/`type`
 argument (`.typeError "erased runtime argument"`) rather than producing `.u64 0`, so a
 source-side `evalArgs` success forces every argument of a resolved call to be `.fvar`
 and the zero-bind list empty — `lowerCallArgs_align` below therefore covers exactly the
@@ -260,25 +270,29 @@ placeholder semantics, which would be a semantics change outside this unit).
 - "matrix moves": the semantics and proofs landed here are the condition
   `scripts/lcnf_coverage.py`'s methodology names for reclassifying
   `lowered_vacuous_local_call` rows out of `lowered_unproved`. Coverage handoff — the
-  criterion is exactly what the theorem covers, which is three conditions, not one:
-  the matrix owner reclassifies only rows whose declaration sits on an ACYCLIC
-  local-call chain with all-`.fvar` arguments THROUGHOUT the chain (the environment is
-  stratified, so a self or backward call errors past its first resolution, and a
-  callee's own erased/`type`-argument call errors whenever it runs), and for which an
-  admissible environment EXISTS — `DeclEnvLowers`/`CtxMapsEnv` for the module's lowered
-  entries: callers ordered before callees, unreserved pairwise-distinct mangled names,
-  per-entry context coherence (no lemma or decidable checker builds that witness from
-  per-declaration lowering results yet, so admissibility is argued per module). Rows
-  outside any of the three stay `lowered_unproved`. That script and its committed
+  criterion is what the theorem covers, three conditions, not one: every reachable
+  `let` of the declaration and of every callee on the chain is inside `evalStepF`'s
+  accepted fragment (no `outsideCallFragment` shape), and every resolved call names a
+  `Δ` entry on an ACYCLIC local-call chain with all-`.fvar` arguments THROUGHOUT the
+  chain (the environment is stratified, so a self or backward call errors past its
+  first resolution, and a callee's own erased/`type`-argument call errors whenever it
+  runs), and an admissible environment EXISTS — `DeclEnvLowers`/`CtxMapsEnv` for the
+  module's lowered entries: callers ordered before callees, unreserved
+  pairwise-distinct mangled names, per-entry context coherence (no lemma or decidable
+  checker builds that witness from per-declaration lowering results yet, so
+  admissibility is argued per module). A run that reaches a runtime shim routed through
+  `findLocalCallee?` (the `Nat`/`Array`/closure callees `lenv.funcs` would carry)
+  misses `Δ` and errors, so such rows are outside the criterion too. Rows outside any
+  of the conditions stay `lowered_unproved`. That script and its committed
   results are H1.0's files; the handoff is lead-accepted and the commit is the matrix
   owner's, once this leaf merges.
 - Gates: `(cd lean && lake build TurboLean LeanNative)` (the new modules are in the
   `LeanNative` lib's `.andSubmodules` glob);
   `turbo-lean --json audit-spec lean/TurboLean/Spec.lean` and
   `lean/LeanNative/Spec.lean` — both files untouched by this leaf; the tight-spec
-  counts of record are the synced inventory markers (`AGENTS.md`: 100/100 and 124/124
-  at this snapshot, CI-checked by `python3 scripts/sync_docs_inventory.py --check`; an
-  earlier revision of this block hard-coded 98/98 from a pre-snapshot run);
+  counts of record are the synced inventory markers in `AGENTS.md`, CI-checked by
+  `python3 scripts/sync_docs_inventory.py --check` (an earlier revision of this block
+  hard-coded counts from a pre-snapshot run, which drift without the markers);
   `turbo-lean --json audit-spec --policy strict-proofs lean/LeanNative/Proofs/LowerCalls.lean`
   (ok; 0 vacuous, 0 trivial, 0 droppable hypotheses) — this file is added to
   `scripts/ci_verify.sh`'s strict-proofs loop in this leaf (one-line list addition, lead's
@@ -403,8 +417,10 @@ local macro "nil_clause_sweep" h:ident ih:ident : tactic =>
     this stack): a SUCCESSFUL empty-environment run is an `evalStep` run with the same
     result. The fork's unconditional equality is false on this substrate: the `.jp`
     clause of `evalStepF` refuses a recursive join point at binding time (`hasJmpToPure`)
-    where `evalStep` unfolds it once per `Code.jmp`, so the two agree exactly on the runs
-    the guard admits — the runs the `.ok` hypothesis names. Every other clause at
+    where `evalStep` unfolds it once per `Code.jmp`, and the `.let` clause refuses the
+    shapes `outsideCallFragment` flags where `evalStep` evaluates them, so the two agree
+    exactly on the runs the guards admit — the runs the `.ok` hypothesis names. Every
+    other clause at
     `Δ = []` is `evalStep`'s, and the proof threads the success hypothesis clause by
     clause (a guard-refused run is `.error`, refuting the hypothesis). -/
 theorem evalStepF_nil (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
@@ -426,9 +442,11 @@ theorem evalStepF_nil (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : Heap
     | inl code =>
       cases code
       case «let» decl k =>
-        -- Split the `callTarget?` matcher of the hypothesis (it cannot be rewritten
-        -- under its `hc` binder) and refute the some-branch with the nil lemma; the
-        -- none-branch mirrors `evalStep`'s `evalLetValue` clause.
+        -- Two splits. The first is the fragment-refusal `ite` (`outsideCallFragment`),
+        -- whose refused branch contradicts the `.ok` hypothesis. The second is the
+        -- `callTarget?` matcher (it cannot be rewritten under its `hc` binder): refute
+        -- the some-branch with the nil lemma; the none-branch mirrors `evalStep`'s
+        -- `evalLetValue` clause.
         simp only at h ⊢
         split at h
         · exact nomatch h
@@ -438,7 +456,7 @@ theorem evalStepF_nil (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : Heap
             exact nomatch hc
           · nil_clause_sweep h ih
       case jp decl k =>
-        -- The one asymmetric clause: the guard admits the run, or refutes `h`.
+        -- The `.jp` asymmetry: the guard admits the run, or refutes `h`.
         simp only at h ⊢
         cases hrec : hasJmpToPure fuel decl.fvarId (.inl decl.value) <;>
           simp only [hrec, Bool.false_eq_true, ↓reduceIte] at h
@@ -566,8 +584,9 @@ environment length) at the strictly shorter aligned suffixes. The per-entry fuel
 the callee's obligation exactly the declaration-level statement at `(fuelD, ctxD)` — no
 source-side fuel monotonicity. -/
 
-/-- Every lowered declaration an admitted environment carries is unreserved — the
-    `hres` input of the CallsF mirrors, read off `DeclEnvLowers` clause by clause. -/
+/-- Every lowered declaration an admitted environment carries is unreserved — read off
+    `DeclEnvLowers` clause by clause; the aux proof consumes it through its `hct`
+    call-table step, not as a direct `hres` input of the CallsF mirrors. -/
 theorem declEnvLowers_reserved : ∀ (Δ : DeclEnv) (Φ : FuncEnv), DeclEnvLowers Δ Φ →
     ∀ p ∈ Φ, reservedRuntimeName p.1.name = false
   | [], [], _, _, hp => nomatch hp

@@ -10,11 +10,16 @@ PAIR each declaration with its own `RealBridgeCtx`, because the driver builds a
 per-declaration context — and its body runs at the step's decremented fuel under that
 paired context, so self and mutual recursion evaluate, bounded by the step budget
 `evalStep` already carries. The caller's `ctx` binder governs only the caller's own
-clauses. Two differences from `evalStep` remain at `Δ = []`: a lookup miss errors
+clauses. Three differences from `evalStep` remain at `Δ = []`: a lookup miss errors
 `.unsupportedCall` without consulting `env.funcs`, where `evalStep` runs a `ctx`-local
-callee that `env.funcs` binds; and a join point whose own body jumps back to it
+callee that `env.funcs` binds; a join point whose own body jumps back to it
 (`hasJmpToPure`) is refused with `.unsupportedCall "recursive join point"`, as in
-`evalStepF`, where `evalStep` unfolds it once per `Code.jmp`. Every other clause is
+`evalStepF`, where `evalStep` unfolds it once per `Code.jmp`; and a `.let` whose value
+`outsideCallFragment` flags (string-literal objects, big-`Nat` cells, closure shapes) is
+refused where `evalStep` evaluates it. A resolved call also evaluates its arguments with
+`evalArgs`, which errors on `.erased`/`.type` arguments, so a local call that passes an
+erased argument is refused here while `evalStep`'s `env.funcs` route accepts it — a
+stated scope limit of the F/R fragment. Every other clause is
 `evalStep`'s. With `Δ` nonempty, a name bound in both `Δ` and `env.funcs` resolves to the
 `Δ` entry, and the callee body starts from `LEnv.empty`, so it carries no `env.funcs`.
 
@@ -125,12 +130,15 @@ def letStoredR (ctx : RealBridgeCtx) (env : LEnv)
     (same fuel-structural recursion, same `evalLetValue`, same stored-type machinery via
     `letStoredR`, same `cases`, rc and mutation handling, every recursive occurrence at
     the step's decremented fuel, the same `Δ` and — on the caller's own clauses — the
-    same `ctx`; the `.jp` clause refuses a recursive join point, see the module
-    docstring) with ONE new rule: a `.let` whose value is a `.fap` to a `ctx`-local
+    same `ctx`; the `.jp` clause refuses a recursive join point, and the `.let` clause
+    first refuses values `outsideCallFragment` flags, see the module docstring) with ONE
+    new rule: a `.let` whose value is a `.fap` to a `ctx`-local
     callee resolves the callee in the FULL `Δ` and runs its body at the decremented fuel
     under the CALLEE'S OWN paired context and the declaration-entry binding convention,
-    and binds the result at the caller's declared lowered type `rawTy` (the type the
-    lowering allocates the destination at); a lookup miss is
+    and binds the result at `localCallBindTy ctx fn rawTy` (the type the resolved-call
+    lowering allocates the destination at: the caller's declared lowered type, or the
+    callee's declared return for an erased boxed-object call-site `let` outside the
+    Stage 1D opt-in); a lookup miss is
     `.error (.unsupportedCall ...)`, the error `evalLetValue` gives a local callee that
     `env.funcs` does not bind. A resolved `.extern` entry errors before its parameters are
     bound and names the call (`fn.toString`); `evalStepF` binds the parameters first and

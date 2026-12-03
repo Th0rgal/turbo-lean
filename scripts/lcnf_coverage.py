@@ -110,7 +110,7 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # so they count as `lowered_unproved` (222 -> 259); the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
-# vacuous_local_call) left the bucket, so the denominator moved from (1093, 3696,
+# vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
 # max 2582) to the measurement over the remaining eight frontend batch tests.
 # The `c1` row was re-derived again when pass 2 stopped counting self-call-only
 # declarations as proved (review 074ffbc0 F1: the depth-indexed-tables lemma behind
@@ -123,6 +123,10 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # closures) over the eight frontend batch tests; two declarations sit in a mutual cycle
 # the per-declaration audit cannot run (`rejected_not_lowered`), while module-level
 # lowering accepts such cycles.
+# The `external_batteries` committed counts predate this reclassification: without a
+# Batteries tree, `--check` publishes the committed measurement offline, so any rows the
+# pass-2 rule would move there surface on the first `TURBO_REQUIRE_EXTERNAL_BATTERIES=1`
+# live run, which re-derives the corpus and moves the floors with it.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
@@ -201,10 +205,28 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "cf6be170a2a86529d6782d0364dd703c199b084ede6cfe7c721ffcf3dab8e0b4",
     "lean/LeanNative/IR/RealLCNFBridge.lean": "bfce07da0e7d387e466b07c21a941471c491ad4674cacc7da92d3da5e8f51a8c",
     "lean/LeanNative/IR/RealLCNFSemantics.lean": "63532bf2396952098efcabe980b743b5ae77d1f6421b94b0c70b0e2f5440ae11",
-    "lean/LeanNative/IR/RealLCNFShared.lean": "39c81c538665c1754a97bdbadaf142b54bdeed9c4824adb159ae0ffe624241c7",
-    "lean/LeanNative/IR/RealLCNFCallSemantics.lean": "91fd6776b9cbf441339e185914979c8508a8d11c38668ea71d33217734ebd1fd",
-    "lean/LeanNative/IR/RealLCNFRecSemantics.lean": "5f3a5604ac09909fb92c05173638c6a0013c5ea7de8b3af1404d5d9e7711065b",
+    "lean/LeanNative/IR/RealLCNFShared.lean": "71bedceb71fe24f5ba04e5bfc3cd291dd5c31c7db718f0bc990601dd5e794ffc",
+    "lean/LeanNative/IR/RealLCNFCallSemantics.lean": "8f1c6facbb263d4d9a41f9d6679cc2b0c20c385a0ca68a49311e84e5e77535e2",
+    "lean/LeanNative/IR/RealLCNFRecSemantics.lean": "4203d790bf75044e9ee7ae131ecdf5cf860fa534284d393231c2a67c28abadf7",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "d4c8517d8eb6add5d963e97aba9741c82c593a374507ff0bd8b0d5c07b937c12",
+    "lean/LeanNative/Proofs/LowerCalls.lean": "f1a110d7b575cfec829aa654f2e1d86bd2b8cd3a822455dbb14638a1522718e3",
+    "lean/LeanNative/Proofs/LowerRec.lean": "5363454ab95e9a8e924e368cb9e1fd8d9826e72a5585c23baf88211358cc2ac7",
+    "lean/LeanNative/Proofs/LowerRefines.lean": "bbc2c3f6a8aba0fe0e69ecf629d15b0f108e5a0107181e9369d584184ae10338",
+    "lean/LeanNative/Proofs/RealLCNFBridge/ArrA2Step.lean": "bd438bcc811555e11971c4a3da909837697e769423923c9533c4d8db20247c06",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CallTable.lean": "96ae1e930d1d93e5e26f74683c2625c9099ba9936e7b9eb37181568391d2eadb",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CallsF.lean": "8c4d190505d3d3f6eb47c61fe813b4da4ab1a0825a69da5f1bd1b29f7eabf8b0",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CallsR.lean": "b1b21a7ed537a5c395d0d38c19e93d5235134c50e1157bf87231372b738f0d06",
+    "lean/LeanNative/Proofs/RealLCNFBridge/ClosureStep.lean": "b6fea984d65037cacdb7a9f9a49b27a6b787bb6cd6fc6f136d0547f54ec5e16c",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CtorIntrinsic.lean": "df7693a7c0d0dbc9f52b472b49a676bccbb8928fe36a4977b897ece60cd71876",
+    "lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.lean": "0f7e0b638b183c255430dca851bc10677748384a7f07b4dd8ffff60aa55b3b20",
+    "lean/LeanNative/Proofs/RealLCNFBridge/JpTag.lean": "751614820e9836646214a2f10f6b5982c249fe0c1b92bfa31f96786be487aebf",
+    "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "01e70f385b8b64a8db89f4c73974ddc704cd6def0bac74e6af2eb5eb58dedd89",
+    "lean/LeanNative/Proofs/RealLCNFBridge/LocalCall.lean": "b38c140416204189b031e4ece14a966f45ad8e09d990d351f4855406610d5377",
+    "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "af339f3f7973175264d0a99a9248b1974aaa8081750ee1b7adeddc180889f4fc",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "c3e07a90c52061ed3c96ba47bb22c1defc1ce4b9874e0785fbe679d68fca07de",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StepCases.lean": "cbd9f23cb0132b409a1a0ac917b4824d1c462aa8694e5a639222487d406b5fb1",
+    "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "d8d8d3f22d884694eb5bf0354e56ed72e288b7e63cb06327e3718d3646fecd07",
+    "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "1216446277d18a33a142b93126a706e065d08fdf821d87d223dffc5a59c9a0ef",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "a66286000354d5fe54cf37d2fe8409a831083836795e8b4532b4bfadc17e4cf0",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
@@ -649,8 +671,8 @@ CORPUS_SCOPES: dict[str, str] = {
         "`C2CryptoSipHash`); subcorpora `std_init_data` and `c2_lake_packages` split the totals."
     ),
     "c1_corpus": (
-        "Non-aux compiled LCNF declarations of the 9 blocking Tier C1 3-way run test suites "
-        "(`C1_CORPUS_TESTS` in `scripts/test_scalar_frontend.py`): generated seed declaration "
+        "Non-aux compiled LCNF declarations of the eight blocking Tier C1 3-way run test suites "
+        "(`C1_CORPUS_TESTS` in `scripts/run_conformance_suite.py`): generated seed declaration "
         "batches, preamble helper declarations, Stage-1B declarations, and negative fail-closed "
         "boundary declarations. Compiler-generated auxiliary declarations matching "
         "`isCompilerGeneratedAuxDecl` (e.g. `_boxed`, `ctorIdx`, `recOn`, `casesOn`, `noConfusion`) "
@@ -673,17 +695,6 @@ import LeanNative.IR.Bridge
 import LeanNative.Runtime.NatConvLowering
 
 open Lean Lean.Compiler.LCNF LeanNative.IR
-
-partial def codeHasLocalCall (localSet : Std.HashSet Name) (c : Code .impure) : Bool :=
-  match c with
-  | .let d k =>
-    let hit := match d.value with
-      | .fap fn _ _ => localSet.contains fn
-      | _ => false
-    hit || codeHasLocalCall localSet k
-  | .jp j k => codeHasLocalCall localSet j.value || codeHasLocalCall localSet k
-  | .cases cs => cs.alts.any (fun a => codeHasLocalCall localSet a.getCode)
-  | _ => false
 
 -- One-pass equivalent of `collectCodeLocalCallees localNames c`: the same traversal as
 -- `codeHasSelfTailCall` (a `.fap` / `.pap` / `.const` let value names the callee), returning
@@ -837,7 +848,13 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
       let r ← runCoreOnEnv env (ingestLCNFImpureDecl d localCallees .x86_64 true)
       match r with
       | .ok _ =>
-        let hasCall := match d.value with | .code c => codeHasLocalCall localSet c | .extern _ => false
+        -- The call test is the full traversal (`collectLocalCalleesInto`, no self-edge
+        -- filter): it descends `.fun` and every RC/mutation continuation and counts
+        -- `.pap`/`.const` references beside `.fap`, so a declaration whose run can take a
+        -- local call never counts `proved` because of a walk gap (review F1, part 3).
+        let hasCall := match d.value with
+          | .code c => !(collectLocalCalleesInto localSet {} c).isEmpty
+          | .extern _ => false
         let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsClosureRuntime c | .extern _ => false
         if hasCall then callers := callers.push d.name
         else if usesNat then unp := unp + 1 else prv := prv + 1
@@ -3480,6 +3497,37 @@ class TestLcnfCoverage(unittest.TestCase):
         self.assertEqual(res["rejected_not_lowered"], 0, res)
         self.assertEqual(res["proved"], 0, res)
         self.assertEqual(res["lowered_unproved"], 1, res)
+
+    def test_local_call_on_heap_value_is_lowered_unproved(self) -> None:
+        # Review F1 (walk completeness): the pass-2 call test is the full
+        # `collectLocalCalleesInto` traversal, which descends `.fun` and every
+        # RC/mutation continuation (`.inc`/`.dec`/`.del`/`.oset`/`.uset`/`.sset`/
+        # `.setTag`) and counts `.pap`/`.const` references beside `.fap`, so a
+        # declaration whose run can take a local call never counts `proved`
+        # because an instruction preceded the call. This fixture pins the heap
+        # shape (an owned Stage-1D record projected and dropped before the
+        # call); on today's impure-phase input its call is visible to a
+        # `.let`-only walk too, so the pin guards against the audit's input
+        # phase moving under it rather than reproducing a live miscount.
+        res = measure_fixture_corpus(
+            ROOT_DIR,
+            "structure HPair where\n"
+            "  a : UInt64\n"
+            "  b : UInt64\n"
+            "\n"
+            "def hcallee (x : UInt64) : UInt64 := x + 1\n"
+            "\n"
+            "def hcaller (x : UInt64) : UInt64 :=\n"
+            "  let p := HPair.mk x x\n"
+            "  let n := p.a\n"
+            "  hcallee n\n",
+            mod_name="RcCallFixture",
+        )
+        self.assertEqual(res["total_declarations"], 2, res)
+        self.assertEqual(res["rejected"], 0, res)
+        self.assertEqual(res["rejected_not_lowered"], 0, res)
+        self.assertEqual(res["proved"], 1, res)  # the callee itself
+        self.assertEqual(res["lowered_unproved"], 1, res)  # the caller takes the call
 
     def test_audit_driver_never_silently_drops_a_module(self) -> None:
         # A module whose IR conversion fails must fail the audit loudly (never

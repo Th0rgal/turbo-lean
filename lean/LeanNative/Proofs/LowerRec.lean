@@ -2,6 +2,7 @@ import LeanNative.Semantics.EvalRec
 import LeanNative.IR.RealLCNFRecSemantics
 import LeanNative.Proofs.RealLCNFBridgeProofs
 import LeanNative.Proofs.RealLCNFBridge.CallsF
+import LeanNative.Proofs.RealLCNFBridge.CallsR
 
 /-!
 ## L3 contract (roadmap/HORIZONS.md, H1 rung L3 "Recursion and loops")
@@ -20,9 +21,10 @@ leaf. Part II freezes the recursion-headline signatures H1.4 builds against; its
 are sequenced after L2's F-proofs merge (the reason is named there — it is a
 pipeline-sequencing fact at the bytes, not an unprovability).
 
-Status (2026-11-26): Part I is PROVED at the end of this file — the 14 theorems
-with the statements below plus the four lemmas amendment 2 adds, registered in
-`AxiomAudit.lean` (874 → 892; L2's raise landed first), each depending only on `propext`,
+Status (2026-11-26): Part I is PROVED at the end of this file — the theorems with the
+statements below plus the lemmas amendment 2 adds. On this tree 17 of this file's
+theorems are registered in `AxiomAudit.lean` (the 18th of the original set, the
+semantics-side jp theorem, is not ported, per the port note), each depending only on `propext`,
 `Classical.choice` and `Quot.sound`; the executable guards are in
 `Tests/RealLCNFRecTests.lean`. Two shape notes. `DeclEnvLowersR` is a conjunction of
 recursive `Prop`s (the positional clauses `DeclEnvLowersPosR` and per-entry `CtxMapsEnvR`
@@ -75,9 +77,9 @@ of this contract did exactly that. Amended shape: `DeclEnvLowersR` is indexed by
 `Δ : List (Decl .impure × RealBridgeCtx)` (`declEnvR` projects the lowering environment
 onto it) and run a callee's body under ITS OWN paired context, the caller's `ctx` binder
 governing only the caller's own clauses; the EVALUATION fuel stays the single step budget
-— distinct from the per-entry LOWERING fuel, never per-entry. `CodeRefinesR` (the LNIR
-side carries no `RealBridgeCtx`) and `lowerRealLCNFDecl_soundR_base` (already one
-declaration with its own context and the pointwise freshness hypothesis) are unchanged;
+— distinct from the per-entry LOWERING fuel, never per-entry. The LNIR side carries no
+`RealBridgeCtx`, and `lowerRealLCNFDecl_soundR_base` (already one
+declaration with its own context and the pointwise freshness hypothesis) is unchanged;
 every Part II frozen name stays. L2 applied the same-shape correction to its
 `DeclEnv`/`DeclEnvLowers` (entries `Decl × RealBridgeCtx × Nat`), so the two layers stay
 parallel and the fold meets one entry shape.
@@ -147,8 +149,11 @@ because the semantics it described were wrong. Its continuation was
 `evalStepR Δ fuel ctx (env.bind decl.fvarId v none (some (if isUnboxedScalarOrTuple
 (lowerGroundImpureTypeWith ctx decl.type) then lowerGroundImpureTypeWith ctx decl.type
 else .i64))) st' (.inl k)` and is now
-`evalStepR Δ fuel ctx (env.bind decl.fvarId v none (some (lowerGroundImpureTypeWith ctx
-decl.type))) st' (.inl k)`. Nothing else moved, and the build of the amendment's commit
+`evalStepR Δ fuel ctx (env.bind decl.fvarId v none (some (localCallBindTy ctx fn
+(lowerGroundImpureTypeWith ctx decl.type)))) st' (.inl k)` — `localCallBindTy` keeps the
+caller's declared lowered type except for an erased boxed-object call-site `let` outside
+the Stage 1D opt-in, where it binds at the callee's declared return (the call-boundary
+recovery). Nothing else moved, and the build of the amendment's commit
 checked it: `evalStepR_nil` never reaches the arm (an empty `Δ` misses),
 `evalStepR_fuel_mono`'s unchanged proof script re-ran green against the new rule, and
 every earlier guard's call result is `UInt64`, whose lowered type the old rule kept.
@@ -296,8 +301,9 @@ def evalRealLCNFDeclR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeC
 `.error .fuelExhausted` at `0`, same `evalLetValue`, same `storedTy`/`storedCtor`
 machinery, same join-point, `cases`, rc and mutation handling, every recursive occurrence
 at the step's decremented fuel, the same `Δ` and — on the caller's own clauses — the same
-`ctx`) with ONE new rule, replacing exactly the arm the old semantics deliberately errors
-on: on `.let decl k` with `decl.value = .fap fn args _` and
+`ctx`) with ONE new rule and a refusal gate (`outsideCallFragment` ahead of the `.let`
+value dispatch, as in `evalStepF`), the rule replacing exactly the arm the old semantics
+deliberately errors on: on `.let decl k` with `decl.value = .fap fn args _` and
 `(ctx.findLocalCallee? fn).isSome`,
 
 - `lookupDeclRec? Δ fn = some (sd, sdCtx)`: `evalArgs env.vals args.toList`; `sd.value`
@@ -307,10 +313,12 @@ on: on `.let decl k` with `decl.value = .fap fn args _` and
   as `evalStepR Δ fuel sdCtx env' st (.inl c)` at the step's decremented fuel UNDER THE
   FULL `Δ` and the callee's paired `sdCtx` — the differences from L2's rule, and what
   makes a self or mutual call evaluate under the context the driver actually builds for
-  that callee; its `.ok (v, st')` binds into the caller at `storedTy := rawTy`, no ctor
-  (`rawTy` from the CALLER'S `ctx`: the type the lowering allocates the destination at,
-  as L2's `evalStepF` binds; amendment 3), and continues with `k` at the decremented fuel
-  under `Δ` and the caller's `ctx`.
+  that callee; its `.ok (v, st')` binds into the caller at
+  `storedTy := localCallBindTy ctx fn rawTy`, no ctor (the type the resolved-call
+  lowering allocates the destination at: the caller's declared `rawTy`, or the callee's
+  declared return for an erased boxed-object call-site `let` outside the Stage 1D
+  opt-in, as L2's `evalStepF` binds; amendment 3), and continues with `k` at the
+  decremented fuel under `Δ` and the caller's `ctx`.
 - lookup miss: `.error (.unsupportedCall fn.toString)` — the error `evalLetValue` gives a
   ctx-local callee the legacy table does not bind, so a successful `Δ = []` run is an
   `evalStep` run (theorem `evalStepR_nil`, scoped forward on this substrate).
@@ -371,13 +379,9 @@ def DeclEnvLowersR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx 
     (Φ : List LNIRDecl) : Prop :=
   DeclEnvLowersPosR Δ Φ ∧ ∀ e ∈ Δ, CtxMapsEnvR e.2.1 Δ Φ
 
-/-- `CodeRefines` with the recursion-capable environment (the L3 form of refinement). -/
-def CodeRefinesR (Φ : List LNIRDecl) (src tgt : LNIRCode) : Prop :=
-  ∀ fuel env st v st', evalCodeR Φ fuel env st src = .ok (v, st') →
-    evalCodeR Φ fuel env st tgt = .ok (v, st')
 ```
 
-### Part I — theorems proved by this leaf (14, plus amendment 2's four; appended to `AxiomAudit.lean`, 874 → 892 at the proving tip)
+### Part I — theorems proved by this leaf (17 registered in `AxiomAudit.lean` on this tree)
 
 Conservativity — the old semantics is the empty-environment instance (the LNIR side keeps
 the full equality; the LCNF-side statements are scoped FORWARD on this substrate, per the
@@ -459,7 +463,8 @@ theorem evalStepR_localCall_unfold (Δ : List (Lean.Compiler.LCNF.Decl .impure �
             | .error e => .error e
             | .ok (v, st') =>
               evalStepR Δ fuel ctx
-                (env.bind decl.fvarId v none (some (lowerGroundImpureTypeWith ctx decl.type)))
+                (env.bind decl.fvarId v none
+                  (some (localCallBindTy ctx fn (lowerGroundImpureTypeWith ctx decl.type))))
                 st' (.inl k)
 
 theorem evalStepR_localCall_miss (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx))
@@ -530,8 +535,8 @@ theorem lowerImpureStepPure_recursive_jp_rejected (fuel : Nat) (ctx : RealBridge
       .error s!"[lean-native] unsupported recursive join point `{decl.fvarId.name}`: no qualified loop lowering"
 ```
 
-Amendment 2's four, registered with the 14 (F2: fuel monotonicity of the LCNF evaluator;
-F1: the lookup alignment the coherence hypotheses buy):
+Amendment 2's lemmas, registered with the rest (F2: fuel monotonicity of the LCNF
+evaluator; F1: the lookup alignment the coherence hypotheses buy):
 
 ```
 theorem hasJmpToPure_false_succ :
@@ -700,8 +705,10 @@ rested on. What stands, each point pinned by a committed guard of
 `Tests/RealLCNFRecTests.lean`:
 
 1. The headline's counterexample no longer applies. It was a heap-typed local-call result
-   stored at `.i64` on the source side and at `rawTy` on the LNIR side, so a `dec` freed
-   the object on the LNIR side only. With the result bound at `rawTy`, the source run,
+   stored at `.i64` on the source side and at the destination type on the LNIR side, so a
+   `dec` freed the object on the LNIR side only. With the result bound at
+   `localCallBindTy ctx fn rawTy` (the declared type, or the callee's declared return for
+   the erased call-site shape), the source run,
    L2's run and the lowered run of that module agree exactly on value and heap (family 6).
    The headline is not proved; no counterexample to it is known at these bytes.
 2. `evalRealLCNFDeclF_toR` as written is false for fuel. L2's per-entry amendment runs an
@@ -747,10 +754,13 @@ The open work, for the fold owner:
   (`IR/RealLCNFBridge.lean`, `IR/RealLCNFSemantics.lean`), and every LNIR backend,
   `canonicalDeBruijn`/`freshenBinders`/`nodeSize`, and the SymbolicTV stack case over
   `LNIRCode`, so the constructor alone ripples through the audited proof surface. This
-  leaf pins the fail-closed behavior instead (the two `_recursive_jp_` theorems) and
+  leaf pins the fail-closed behavior instead (the lowering-side `_recursive_jp_` theorem;
+  its semantics-side twin is the unported 18th, per the port note) and
   records the loop IR as the follow-up that starts with the matrix owner's re-pin. The
   `Code.jp.recursive` matrix row therefore stays `rejected` — honestly — in this leaf.
-- E3 `LetValue.pap` and higher-order `.fvar` calls: closures; rejected at the bytes; H3.
+- E3 `LetValue.pap` and higher-order `.fvar` calls: the LOWERING lowers them under the
+  closure opt-in (H3.2-C1a), and the F/R SEMANTICS exclude them (`outsideCallFragment`),
+  so the statements here say nothing about a run that reaches one; H3.
 - E4 Erased arguments at local-call sites: `evalArgs` errors on `.erased`, so the R-run
   hypothesis covers call sites whose arguments are all runtime fvars — the same bound
   L2's F-rule has. The lowering zero-binds erased positions
@@ -765,13 +775,11 @@ The open work, for the fold owner:
 - E6 Driver-shaped R-forms: none stated. L1 removed the driver's compression
   post-pass (a review proved it never changes any declaration), so the driver-shaped
   statement is `lowerRealLCNFDecl_sound`, whose R-form IS Part II's
-  `lowerRealLCNFDecl_soundR`. One standing caution for consumers of
-  `CodeRefinesR`: the generic transfer `CodeRefines src tgt → CodeRefinesR Φ src tgt` is
-  FALSE — `src = .letBind x ty (.call f [] ty false) (.ret x)` with `f` bound in `Φ` has
-  no env-free `.ok` run, so env-free `CodeRefines src tgt` holds for EVERY `tgt`, while
-  `CodeRefinesR Φ src tgt` fails for any `tgt` that disagrees with the call's result. An
-  env-free certificate transfers only along call-free runs; `evalCodeR_extend_of_ok` is
-  the sound direction.
+  `lowerRealLCNFDecl_soundR`. The R-form of `CodeRefines` was dropped this round: nothing
+  consumed it (the reasoning that dropped `CodeRefinesF` on L2), and the generic env-free
+  transfer into such a form is false (an env-free certificate transfers only along
+  call-free runs), so the definition returns when a theorem needs it;
+  `evalCodeR_extend_of_ok` is the sound extension direction.
 
 ### Acceptance (quoted) and gates
 
@@ -786,8 +794,9 @@ The open work, for the fold owner:
   owner's, once the headline lands (a handoff, not silently claimed; this leaf edits no
   sha-pinned coverage input). `Code.jp.recursive` stays `rejected` per E2.
 - Gates: `(cd lean && lake build TurboLean LeanNative)` ("Build completed successfully");
-  `turbo-lean --json audit-spec lean/TurboLean/Spec.lean` (98/98) and
-  `lean/LeanNative/Spec.lean` (124/124) — both files untouched by this leaf;
+  `turbo-lean --json audit-spec lean/TurboLean/Spec.lean` and
+  `lean/LeanNative/Spec.lean` — both files untouched by this leaf (the tight-spec counts
+  of record are the synced inventory markers, CI-checked);
   `turbo-lean --json audit-spec --policy strict-proofs lean/TurboLean/ConLeche.lean` (7/7);
   the contract.d batch
   `turbo-lean --json audit-spec --policy strict-proofs lean/LeanNative/Proofs/
@@ -861,11 +870,6 @@ def DeclEnvLowersPosR :
 def DeclEnvLowersR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx × Nat))
     (Φ : List LNIRDecl) : Prop :=
   DeclEnvLowersPosR Δ Φ ∧ ∀ e ∈ Δ, CtxMapsEnvR e.2.1 Δ Φ
-
-/-- `CodeRefines` with the recursion-capable environment (the L3 form of refinement). -/
-def CodeRefinesR (Φ : List LNIRDecl) (src tgt : LNIRCode) : Prop :=
-  ∀ fuel env st v st', evalCodeR Φ fuel env st src = .ok (v, st') →
-    evalCodeR Φ fuel env st tgt = .ok (v, st')
 
 /-! ### Helpers on the LNIR side -/
 
@@ -1019,11 +1023,13 @@ theorem evalLetValue_fap_local (ctx : RealBridgeCtx) (env : LEnv) (st : HeapStat
 
 /-- Δ = [] conservativity, scoped forward (the established forward-content pattern of
     this stack): a SUCCESSFUL empty-environment run is an `evalStep` run with the same
-    result. The unconditional equality is false on this substrate, twice over: the `.jp`
-    clause of `evalStepR` refuses a recursive join point at binding time (`hasJmpToPure`)
-    where `evalStep` unfolds it once per `Code.jmp`, and on a `ctx`-local `.fap` the empty
-    `Δ` misses and errors where `evalStep` runs a callee the legacy `env.funcs` table
-    binds. A refused run is `.error`, refuting the `.ok` hypothesis, so the two agree
+    result. The unconditional equality is false on this substrate, three times over: the
+    `.jp` clause of `evalStepR` refuses a recursive join point at binding time
+    (`hasJmpToPure`) where `evalStep` unfolds it once per `Code.jmp`; on a `ctx`-local
+    `.fap` the empty `Δ` misses and errors where `evalStep` runs a callee the legacy
+    `env.funcs` table binds; and the `.let` clause refuses the shapes
+    `outsideCallFragment` flags where `evalStep` evaluates them.
+    A refused run is `.error`, refuting the `.ok` hypothesis, so the two agree
     exactly on the runs the hypothesis names, and the proof threads it clause by clause
     (the shape of L2's `evalStepF_nil`). -/
 theorem evalStepR_nil (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
@@ -1089,7 +1095,7 @@ theorem evalStepR_nil (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : Heap
                | exact ih _ _ _ _ _ h
                | (split at h <;> (try simp only [*, Bool.false_eq_true, ↓reduceIte] at h) <;> (try simp only [*, Bool.false_eq_true, ↓reduceIte])))
       case jp decl k =>
-        -- The asymmetric clause: the guard admits the run, or refutes `h`.
+        -- The `.jp` asymmetry: the guard admits the run, or refutes `h`.
         simp only at h ⊢
         cases hrec : hasJmpToPure fuel decl.fvarId (.inl decl.value) <;>
           simp only [hrec, Bool.false_eq_true, ↓reduceIte] at h
@@ -1462,24 +1468,10 @@ theorem evalExpr_call_ok_reserved (env : VarEnv) (st : HeapState) (fn : String)
     (h : evalExpr env st (.call fn args retTy isExt) = .ok r) :
     reservedRuntimeCallee fn = true := by
   cases isExt
-  · -- L2's non-capture lemma, applied to a one-entry environment named `fn`: such an
-    -- environment captures the call unless `fn` is reserved, and an environment of
-    -- unreserved names captures no call `evalExpr` succeeds on.
-    cases hres : reservedRuntimeCallee fn with
-    | true => rfl
-    | false =>
-      have hnone := FuncEnv.callTarget?_of_evalExpr_ok
-        (Φ := [({ name := fn, params := [], retTy := retTy, body := .unreachable }, 0)]) h
-      -- The substrate's `callTarget?` carries the intrinsic filter; an unreserved name is
-      -- no builtin (`reservedRuntimeName_of_builtin`), so the filter passes the hit through.
-      have hnb : builtinCallNames.contains fn = false := by
-        cases hcb : builtinCallNames.contains fn
-        · rfl
-        · have hres' : reservedRuntimeName fn = false := hres
-          rw [reservedRuntimeName_of_builtin hcb] at hres'
-          exact nomatch hres'
-      simp only [FuncEnv.callTarget?, FuncEnv.lookup?, BEq.rfl, ↓reduceIte, Option.map_some,
-        Option.bind, hnb, Bool.false_eq_true, reduceCtorEq] at hnone
+  · -- The non-extern fact is CallsR's `evalExpr_call_ok_reservedName`, applied through
+    -- the definitional `reservedRuntimeCallee` alias — one proof, not two (amendment 5's
+    -- own rule).
+    exact evalExpr_call_ok_reservedName env st fn args retTy r h
   · -- `evalExpr` refuses every extern call.
     dsimp only [evalExpr] at h
     cases hvl : evalVarList env args <;> rw [hvl] at h <;> simp only [↓reduceIte, reduceCtorEq] at h
