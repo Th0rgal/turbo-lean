@@ -8321,7 +8321,27 @@ mod tests {
     #[test]
     fn test_gc_skips_held_singleflight_lease_and_concurrent_open_flock_shares_inode() -> Result<()>
     {
+        // Isolate `TURBO_LEAN_STAGING_DIR` under `env_test_lock()` so `run_gc` neither sweeps
+        // >=30s-old files / `eval_shm_cache` entries written by parallel tests into shared
+        // `/dev/shm/turbo-lean-staging-*` (which would inflate `rep_dup.freed_reclaimable_bytes`
+        // beyond 2048) nor deletes another test's active staging files, while keeping
+        // `fast_staging_dir()` distinct from `<store>/staging` (`shared_fast_separate == true`).
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct StagingEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for StagingEnvGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+                    None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+                }
+            }
+        }
         let (dir, mut store) = tmp_store("gc_lease_and_open_flock")?;
+        let isolated_fast_staging = dir.join("isolated_fast_staging");
+        let _staging_guard = StagingEnvGuard(std::env::var_os("TURBO_LEAN_STAGING_DIR"));
+        std::env::set_var("TURBO_LEAN_STAGING_DIR", &isolated_fast_staging);
         let tc = "leanprover/lean4:v4.35.0";
 
         // 1. Completed action whose singleflight lock is currently held by a peer (e.g. follower

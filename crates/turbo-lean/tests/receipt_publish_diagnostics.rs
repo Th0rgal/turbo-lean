@@ -58,6 +58,7 @@ fn drain(mut pipe: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
 impl Server {
     fn start() -> Self {
         let dir = std::env::temp_dir().join(format!("turbo_receipt_diag_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -99,19 +100,24 @@ impl Server {
         String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
     }
 
-    /// The rest of the first stderr line that starts with `prefix`, waiting up to 10 seconds for
-    /// the server to write it (the hit counter is bumped after the reply has gone out).
+    /// The rest of the first complete (`\n`-terminated) stderr line that starts with `prefix`,
+    /// waiting up to 15 seconds for the server to write and flush it (the hit counter is bumped
+    /// after the reply has gone out, and unbuffered stderr writes must not be matched mid-line).
     fn logged(&self, prefix: &str) -> Option<String> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            let found = self
-                .stderr_text()
-                .lines()
-                .find_map(|line| line.strip_prefix(prefix).map(str::to_string));
+            let found = {
+                let buf = self.stderr.lock().unwrap();
+                buf.iter().rposition(|&b| b == b'\n').and_then(|last_nl| {
+                    String::from_utf8_lossy(&buf[..=last_nl])
+                        .lines()
+                        .find_map(|line| line.strip_prefix(prefix).map(str::to_string))
+                })
+            };
             if found.is_some() || Instant::now() >= deadline {
                 return found;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 
