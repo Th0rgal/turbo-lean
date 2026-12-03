@@ -2237,6 +2237,10 @@ fn lake_input_files_changed_since_base(
     base_ref: &str,
 ) -> bool {
     let Ok(canon_repo_root) = fs::canonicalize(repo_root) else {
+        eprintln!(
+            "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:repo_root_uncanonicalizable ({})",
+            repo_root.display()
+        );
         return true;
     };
     let all_pkgs: Vec<(bool, &crate::module_builder::PackageConfig)> = std::iter::once((true, pkg))
@@ -2251,7 +2255,12 @@ fn lake_input_files_changed_since_base(
     } else {
         match fs::canonicalize(canon_repo_root.join(proj_prefix.trim_matches('/'))) {
             Ok(d) => d,
-            Err(_) => return true,
+            Err(_) => {
+                eprintln!(
+                    "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:proj_dir_uncanonicalizable (prefix={proj_prefix})"
+                );
+                return true;
+            }
         }
     };
     let pinned_git_deps = if dep_pkgs.iter().any(|d| !d.inputs.is_empty()) {
@@ -2262,23 +2271,41 @@ fn lake_input_files_changed_since_base(
 
     for (is_root, p) in all_pkgs {
         if p.unsupported.is_some() || p.inputs.iter().any(|i| i.unsupported.is_some()) {
+            eprintln!(
+                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:unsupported_inputs (pkg={})",
+                p.name
+            );
             return true;
         }
         if p.inputs.is_empty() {
             continue;
         }
         let Ok(canon_pkg_root) = fs::canonicalize(&p.pkg_root) else {
+            eprintln!(
+                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:pkg_root_uncanonicalizable (pkg={}, path={})",
+                p.name,
+                p.pkg_root.display()
+            );
             return true;
         };
         let (decl_pkg, recipe_inputs) = strip_materialized_recipe_inputs(&pkg.pkg_root, p, false);
         if !is_root {
             if let Some((dep_git_dir, dep_rev)) = find_pinned_git_dep_for_pkg(&pinned_git_deps, p) {
                 let Ok(canon_dep_git_root) = fs::canonicalize(dep_git_dir) else {
+                    eprintln!(
+                        "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:dep_git_dir_uncanonicalizable (pkg={})",
+                        p.name
+                    );
                     return true;
                 };
                 if !canon_dep_git_root.join(".git").exists()
                     || !canon_pkg_root.starts_with(&canon_dep_git_root)
                 {
+                    eprintln!(
+                        "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:dep_missing_git_checkout (pkg={}, git_dir={})",
+                        p.name,
+                        canon_dep_git_root.display()
+                    );
                     return true;
                 }
                 // Reject symlinks between the dependency's git root and `subDir` (if any), while
@@ -2291,6 +2318,11 @@ fn lake_input_files_changed_since_base(
                             .map(|m| m.file_type().is_symlink())
                             .unwrap_or(true)
                         {
+                            eprintln!(
+                                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:dep_subdir_symlink (pkg={}, path={})",
+                                p.name,
+                                cur.display()
+                            );
                             return true;
                         }
                     }
@@ -2303,6 +2335,10 @@ fn lake_input_files_changed_since_base(
                             Some(&p_for_pin),
                         )
                     {
+                        eprintln!(
+                            "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:dep_dirty_pinned_recipe_checkout (pkg={}, rev={dep_rev})",
+                            p.name
+                        );
                         return true;
                     }
                     let dep_prefix = rel_sub.to_string_lossy().replace('\\', "/");
@@ -2315,15 +2351,28 @@ fn lake_input_files_changed_since_base(
                             dep_rev,
                         )
                     {
+                        eprintln!(
+                            "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:dep_declarative_inputs_changed (pkg={}, rev={dep_rev})",
+                            p.name
+                        );
                         return true;
                     }
                     continue;
                 }
+                eprintln!(
+                    "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:dep_strip_prefix_failed (pkg={})",
+                    p.name
+                );
                 return true;
             }
         }
 
         if !canon_pkg_root.starts_with(&canon_repo_root) {
+            eprintln!(
+                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:pkg_outside_repo_root (pkg={}, is_root={is_root}, path={})",
+                p.name,
+                canon_pkg_root.display()
+            );
             return true;
         }
         // Reject symlinks anywhere along `repo_root -> pkg_root`.
@@ -2335,6 +2384,11 @@ fn lake_input_files_changed_since_base(
                     .map(|m| m.file_type().is_symlink())
                     .unwrap_or(true)
                 {
+                    eprintln!(
+                        "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:pkg_path_symlink (pkg={}, path={})",
+                        p.name,
+                        cur.display()
+                    );
                     return true;
                 }
             }
@@ -2342,9 +2396,17 @@ fn lake_input_files_changed_since_base(
         if !recipe_inputs.is_empty()
             && !in_repo_pkg_non_lake_files_unchanged(&canon_repo_root, &canon_pkg_root, p, base_ref)
         {
+            eprintln!(
+                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:in_repo_recipe_files_changed (pkg={})",
+                p.name
+            );
             return true;
         }
         let Ok(pkg_repo_rel) = canon_pkg_root.strip_prefix(&canon_repo_root) else {
+            eprintln!(
+                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:in_repo_strip_prefix_failed (pkg={})",
+                p.name
+            );
             return true;
         };
         let pkg_prefix = pkg_repo_rel.to_string_lossy().replace('\\', "/");
@@ -2357,6 +2419,10 @@ fn lake_input_files_changed_since_base(
                 base_ref,
             )
         {
+            eprintln!(
+                "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base:in_repo_declarative_inputs_changed (pkg={}, is_root={is_root})",
+                p.name
+            );
             return true;
         }
     }
@@ -2493,6 +2559,14 @@ fn resolve_base_lake_inputs_tag(
     cur_project_cfg: Option<&crate::module_builder::ProjectConfig>,
     is_untrusted: bool,
 ) -> Result<Option<String>> {
+    let unresolved = |reason: &str, detail: &str| -> Result<Option<String>> {
+        eprintln!(
+            "[turbo-lean] lake_inputs_changed=true: resolve_base_lake_inputs_tag:{reason} ({detail})"
+        );
+        Ok(Some(
+            crate::module_builder::fresh_unresolved_lake_inputs_tag(reason),
+        ))
+    };
     let cur_dep_pkgs: &[crate::module_builder::PackageConfig] = cur_project_cfg
         .map(|cfg| cfg.dep_pkgs.as_slice())
         .unwrap_or(&[]);
@@ -2500,11 +2574,10 @@ fn resolve_base_lake_inputs_tag(
         return Ok(None);
     };
     let Ok(canon_repo_root) = fs::canonicalize(repo_root) else {
-        return Ok(Some(
-            crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                "base-repo-root-uncanonicalizable",
-            ),
-        ));
+        return unresolved(
+            "base-repo-root-uncanonicalizable",
+            &repo_root.display().to_string(),
+        );
     };
     let sha = resolve_git_commit_sha(&canon_repo_root, base_ref)?;
     let prefix = rel_path_from_dir(canon_dir, &canon_repo_root);
@@ -2533,35 +2606,27 @@ fn resolve_base_lake_inputs_tag(
     let root_recipe_names =
         crate::module_builder::required_lake_recipe_names(canon_dir, &root_pkg, is_untrusted);
     if hash_package_inputs_from_git_tree(&canon_repo_root, &sha, &mut root_pkg).is_none() {
-        return Ok(Some(
-            crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                "base-root-inputs-unresolvable",
-            ),
-        ));
+        return unresolved("base-root-inputs-unresolvable", &format!("pkg={}", root_pkg.name));
     }
     if !root_recipe_names.is_empty() {
         let Some(cur_cfg) = cur_project_cfg else {
-            return Ok(Some(
-                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                    "base-root-recipes-missing-cur-cfg",
-                ),
-            ));
+            return unresolved("base-root-recipes-missing-cur-cfg", &format!("pkg={}", root_pkg.name));
         };
         if !in_repo_pkg_non_lake_files_unchanged(&canon_repo_root, canon_dir, &root_pkg, base_ref) {
-            return Ok(Some(
-                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                    "base-root-recipes-files-changed",
-                ),
-            ));
+            return unresolved("base-root-recipes-files-changed", &format!("pkg={}", root_pkg.name));
         }
         let (_, cur_recipes) =
             strip_materialized_recipe_inputs(canon_dir, &cur_cfg.root_pkg, is_untrusted);
         if cur_recipes.len() != root_recipe_names.len() {
-            return Ok(Some(
-                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                    "base-root-recipes-unmaterialized",
+            return unresolved(
+                "base-root-recipes-unmaterialized",
+                &format!(
+                    "pkg={}, expected={}, materialized={}",
+                    root_pkg.name,
+                    root_recipe_names.len(),
+                    cur_recipes.len()
                 ),
-            ));
+            );
         }
         root_pkg.inputs.extend(cur_recipes);
     }
@@ -2643,29 +2708,26 @@ fn resolve_base_lake_inputs_tag(
                         if hash_package_inputs_from_git_tree(&canon_repo_root, &sha, &mut dep_cfg)
                             .is_none()
                         {
-                            return Ok(Some(
-                                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                    "base-dep-inputs-unresolvable",
-                                ),
-                            ));
+                            return unresolved(
+                                "base-dep-inputs-unresolvable",
+                                &format!("dep={}", mp.name),
+                            );
                         }
                         if !dep_recipe_names.is_empty() {
                             let Ok(canon_dep_dir) = fs::canonicalize(&mp.dir) else {
-                                return Ok(Some(
-                                    crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                        "base-in-repo-dep-recipes-uncanonicalizable",
-                                    ),
-                                ));
+                                return unresolved(
+                                    "base-in-repo-dep-recipes-uncanonicalizable",
+                                    &format!("dep={}", mp.name),
+                                );
                             };
                             let Some(cur_dep) = cur_dep_pkgs
                                 .iter()
                                 .find(|d| pkg_matches_manifest_name(d, &mp.name))
                             else {
-                                return Ok(Some(
-                                    crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                        "base-in-repo-dep-recipes-unmaterialized",
-                                    ),
-                                ));
+                                return unresolved(
+                                    "base-in-repo-dep-recipes-unmaterialized",
+                                    &format!("dep={}", mp.name),
+                                );
                             };
                             if !in_repo_pkg_non_lake_files_unchanged(
                                 &canon_repo_root,
@@ -2673,20 +2735,23 @@ fn resolve_base_lake_inputs_tag(
                                 &dep_cfg,
                                 base_ref,
                             ) {
-                                return Ok(Some(
-                                    crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                        "base-in-repo-dep-recipes-files-changed",
-                                    ),
-                                ));
+                                return unresolved(
+                                    "base-in-repo-dep-recipes-files-changed",
+                                    &format!("dep={}", mp.name),
+                                );
                             }
                             let (_, cur_recipes) =
                                 strip_materialized_recipe_inputs(canon_dir, cur_dep, is_untrusted);
                             if cur_recipes.len() != dep_recipe_names.len() {
-                                return Ok(Some(
-                                    crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                        "base-in-repo-dep-recipes-mismatch",
+                                return unresolved(
+                                    "base-in-repo-dep-recipes-mismatch",
+                                    &format!(
+                                        "dep={}, expected={}, materialized={}",
+                                        mp.name,
+                                        dep_recipe_names.len(),
+                                        cur_recipes.len()
                                     ),
-                                ));
+                                );
                             }
                             dep_cfg.inputs.extend(cur_recipes);
                         }
@@ -2697,11 +2762,10 @@ fn resolve_base_lake_inputs_tag(
                 if let Some(dep_cfg) = parsed_dep {
                     base_dep_pkgs.push(dep_cfg);
                 } else {
-                    return Ok(Some(
-                        crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                            "base-in-repo-dep-missing-config",
-                        ),
-                    ));
+                    return unresolved(
+                        "base-in-repo-dep-missing-config",
+                        &format!("dep={}", mp.name),
+                    );
                 }
             } else if mp.pkg_type != "path"
                 && mp.rev.as_deref().is_some_and(is_full_hex_git_oid)
@@ -2718,11 +2782,10 @@ fn resolve_base_lake_inputs_tag(
                     if cur_dep.unsupported.is_some()
                         || cur_dep.inputs.iter().any(|i| i.unsupported.is_some())
                     {
-                        return Ok(Some(
-                            crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                "base-git-dep-unsupported-inputs",
-                            ),
-                        ));
+                        return unresolved(
+                            "base-git-dep-unsupported-inputs",
+                            &format!("dep={}", mp.name),
+                        );
                     }
                     let (mut base_dep, dep_recipes) =
                         strip_materialized_recipe_inputs(canon_dir, cur_dep, is_untrusted);
@@ -2731,20 +2794,18 @@ fn resolve_base_lake_inputs_tag(
                             fs::canonicalize(dep_git_dir),
                             fs::canonicalize(&base_dep.pkg_root),
                         ) else {
-                            return Ok(Some(
-                                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                    "base-git-dep-uncanonicalizable",
-                                ),
-                            ));
+                            return unresolved(
+                                "base-git-dep-uncanonicalizable",
+                                &format!("dep={}", mp.name),
+                            );
                         };
                         if !canon_dep_git_root.join(".git").exists()
                             || !canon_dep_pkg_root.starts_with(&canon_dep_git_root)
                         {
-                            return Ok(Some(
-                                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                    "base-git-dep-missing-git-checkout",
-                                ),
-                            ));
+                            return unresolved(
+                                "base-git-dep-missing-git-checkout",
+                                &format!("dep={}, git_dir={}", mp.name, canon_dep_git_root.display()),
+                            );
                         }
                         let mut cur_dep_for_pin = cur_dep.clone();
                         cur_dep_for_pin.pkg_root = canon_dep_pkg_root.clone();
@@ -2755,11 +2816,10 @@ fn resolve_base_lake_inputs_tag(
                                 Some(&cur_dep_for_pin),
                             )
                         {
-                            return Ok(Some(
-                                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                    "base-git-dep-dirty-recipe-checkout",
-                                ),
-                            ));
+                            return unresolved(
+                                "base-git-dep-dirty-recipe-checkout",
+                                &format!("dep={}, rev={dep_rev}", mp.name),
+                            );
                         }
                         base_dep.pkg_root = canon_dep_pkg_root;
                         if !base_dep.inputs.is_empty()
@@ -2770,21 +2830,19 @@ fn resolve_base_lake_inputs_tag(
                             )
                             .is_none()
                         {
-                            return Ok(Some(
-                                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                                    "base-git-dep-inputs-unresolvable",
-                                ),
-                            ));
+                            return unresolved(
+                                "base-git-dep-inputs-unresolvable",
+                                &format!("dep={}, rev={dep_rev}", mp.name),
+                            );
                         }
                         base_dep.inputs.extend(dep_recipes);
                     }
                     base_dep_pkgs.push(base_dep);
                 } else if !cur_dep_pkgs.is_empty() {
-                    return Ok(Some(
-                        crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                            "base-git-dep-not-materialized",
-                        ),
-                    ));
+                    return unresolved(
+                        "base-git-dep-not-materialized",
+                        &format!("dep={}", mp.name),
+                    );
                 }
             } else {
                 // Unpinned `type: path` dependency under `.lake/packages/...` or outside the git
@@ -2809,11 +2867,10 @@ fn resolve_base_lake_inputs_tag(
                         continue;
                     }
                 }
-                return Ok(Some(
-                    crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                        "base-external-dep-unpinned",
-                    ),
-                ));
+                return unresolved(
+                    "base-external-dep-unpinned",
+                    &format!("dep={}, pkg_type={}, base_rev={:?}", mp.name, mp.pkg_type, mp.rev),
+                );
             }
         }
     } else if !cur_dep_pkgs.is_empty()
@@ -2821,11 +2878,10 @@ fn resolve_base_lake_inputs_tag(
             !d.inputs.is_empty() || !d.custom_targets.is_empty() || !d.extern_libs.is_empty()
         })
     {
-        return Ok(Some(
-            crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                "base-no-manifest-with-dep-inputs",
-            ),
-        ));
+        return unresolved(
+            "base-no-manifest-with-dep-inputs",
+            &format!("cur_dep_pkgs={}", cur_dep_pkgs.len()),
+        );
     }
 
     let mut digest = String::new();
@@ -2834,11 +2890,7 @@ fn resolve_base_lake_inputs_tag(
         .any(|p| !p.custom_targets.is_empty() || !p.extern_libs.is_empty())
     {
         let Some(cur_cfg) = cur_project_cfg else {
-            return Ok(Some(
-                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                    "base-native-digest-missing-cur-cfg",
-                ),
-            ));
+            return unresolved("base-native-digest-missing-cur-cfg", "cur_project_cfg=None");
         };
         let base_tc_raw = fetch_git_blobs_batch(
             &canon_repo_root,
@@ -2859,11 +2911,10 @@ fn resolve_base_lake_inputs_tag(
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cur_cfg.toolchain.clone());
         if base_toolchain != cur_cfg.toolchain {
-            return Ok(Some(
-                crate::module_builder::fresh_unresolved_lake_inputs_tag(
-                    "base-native-digest-toolchain-changed",
-                ),
-            ));
+            return unresolved(
+                "base-native-digest-toolchain-changed",
+                &format!("base={base_toolchain}, cur={}", cur_cfg.toolchain),
+            );
         }
         let pre_recipe_canon = crate::module_builder::compute_canonical_project_config_digest(
             &base_toolchain,
@@ -2897,7 +2948,22 @@ fn resolve_base_lake_inputs_tag(
             digest.push_str(&format!("{}/{}:{}\n", p.name, i.name, i.blake3));
         }
     }
-    Ok(crate::module_builder::lake_inputs_tag_from_digest(&digest))
+    let resolved_tag = crate::module_builder::lake_inputs_tag_from_digest(&digest);
+    if let Some(cur_cfg) = cur_project_cfg {
+        if let Ok(cur_digest) = crate::module_builder::workspace_lake_inputs_digest(cur_cfg) {
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
+            if resolved_tag != cur_tag {
+                let base_lines: std::collections::BTreeSet<&str> = digest.lines().collect();
+                let cur_lines: std::collections::BTreeSet<&str> = cur_digest.lines().collect();
+                let only_base: Vec<&str> = base_lines.difference(&cur_lines).copied().collect();
+                let only_cur: Vec<&str> = cur_lines.difference(&base_lines).copied().collect();
+                eprintln!(
+                    "[turbo-lean] lake_inputs_changed=true: resolve_base_lake_inputs_tag:digest_mismatch (only_in_base={only_base:?}, only_in_cur={only_cur:?})"
+                );
+            }
+        }
+    }
+    Ok(resolved_tag)
 }
 
 /// Parse the base revision's config without executing Lake or using worktree options/inputs.
@@ -3031,8 +3097,9 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
         None if !is_untrusted => crate::module_builder::try_project_lake_inputs_tag(canon_dir)?,
         None => None,
     };
-    let lake_inputs_changed = base_lake_inputs_tag != cur_lake_inputs_tag
-        || untrusted_cfg
+    let lake_inputs_tag_mismatch = base_lake_inputs_tag != cur_lake_inputs_tag;
+    let lake_input_files_changed = !lake_inputs_tag_mismatch
+        && untrusted_cfg
             .or(owned_project_cfg.as_ref())
             .is_some_and(|cfg| {
                 lake_input_files_changed_since_base(
@@ -3042,13 +3109,36 @@ pub(crate) fn load_and_classify_pr_from_git_scoped(
                     &cfg.dep_pkgs,
                     base_ref,
                 )
-            })
-        || (!is_untrusted
-            && owned_project_cfg.is_none()
-            && (owned_pkg_cfg
+            });
+    let lake_inputs_unresolved_cfg = !lake_inputs_tag_mismatch
+        && !lake_input_files_changed
+        && !is_untrusted
+        && owned_project_cfg.is_none()
+        && (owned_pkg_cfg
+            .as_ref()
+            .is_some_and(|pkg| !pkg.inputs.is_empty())
+            || crate::module_builder::workspace_may_declare_lake_inputs(canon_dir));
+    if lake_inputs_tag_mismatch {
+        eprintln!(
+            "[turbo-lean] lake_inputs_changed=true: base_lake_inputs_tag_mismatch (base_present={}, cur_present={})",
+            base_lake_inputs_tag.is_some(),
+            cur_lake_inputs_tag.is_some()
+        );
+    } else if lake_input_files_changed {
+        eprintln!(
+            "[turbo-lean] lake_inputs_changed=true: lake_input_files_changed_since_base (base={base_ref})"
+        );
+    } else if lake_inputs_unresolved_cfg {
+        eprintln!(
+            "[turbo-lean] lake_inputs_changed=true: unresolved_project_config (owned_pkg_has_inputs={}, workspace_may_declare_lake_inputs={})",
+            owned_pkg_cfg
                 .as_ref()
-                .is_some_and(|pkg| !pkg.inputs.is_empty())
-                || crate::module_builder::workspace_may_declare_lake_inputs(canon_dir)));
+                .is_some_and(|pkg| !pkg.inputs.is_empty()),
+            crate::module_builder::workspace_may_declare_lake_inputs(canon_dir)
+        );
+    }
+    let lake_inputs_changed =
+        lake_inputs_tag_mismatch || lake_input_files_changed || lake_inputs_unresolved_cfg;
     if lake_inputs_changed && base_lake_inputs_tag == cur_lake_inputs_tag {
         base_lake_inputs_tag = Some(crate::module_builder::fresh_unresolved_lake_inputs_tag(
             "base-lake-inputs-changed-conservative",
@@ -5088,6 +5178,7 @@ struct StatementPolicy {
     unsafe_decls: Vec<String>,
     implemented_by: Vec<String>,
     excludes: Vec<String>,
+    host_effects: Vec<String>,
 }
 
 impl StatementPolicy {
@@ -5116,6 +5207,8 @@ impl StatementPolicy {
             )
             .unwrap_or_default(),
             excludes: splitter::configured_exclude_patterns(&cfg_excludes),
+            host_effects: crate::accelerators::toml_string_array(&config, "host_effects", "trust")
+                .unwrap_or_default(),
         }
     }
 
@@ -6376,7 +6469,10 @@ fn package_has_lean_elab_host_effects(pkg: &crate::module_builder::PackageConfig
     false
 }
 
-fn package_may_read_host_state(pkg: &crate::module_builder::PackageConfig) -> bool {
+fn package_may_read_host_state(
+    cfg: &crate::module_builder::ProjectConfig,
+    pkg: &crate::module_builder::PackageConfig,
+) -> bool {
     let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
         return true;
     };
@@ -6412,6 +6508,7 @@ fn package_may_read_host_state(pkg: &crate::module_builder::PackageConfig) -> bo
     }
     lib_roots.sort();
     lib_roots.dedup();
+    lib_roots.sort_by_key(|r| std::cmp::Reverse(r.components().count()));
     let mut stack = vec![dep_root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -6449,7 +6546,24 @@ fn package_may_read_host_state(pkg: &crate::module_builder::PackageConfig) -> bo
                 let Ok(src) = fs::read_to_string(&p) else {
                     return true;
                 };
-                if splitter::source_may_read_host_state(&src) {
+                let mod_name = lib_roots
+                    .iter()
+                    .find_map(|lr| p.strip_prefix(lr).ok())
+                    .map(|rel| {
+                        crate::module_builder::format_lean_module_name_from_parts(
+                            rel.with_extension("")
+                                .components()
+                                .filter_map(|c| c.as_os_str().to_str()),
+                        )
+                    })
+                    .unwrap_or_default();
+                if crate::module_builder::source_ineligible_for_stamp_reuse(
+                    cfg,
+                    &pkg.pkg_root,
+                    &mod_name,
+                    &p,
+                    &src,
+                ) {
                     return true;
                 }
             }
@@ -6485,7 +6599,7 @@ fn dep_package_has_disallowed_elab_host_effects(
     dep: &crate::module_builder::PackageConfig,
 ) -> bool {
     if is_pinned_git_manifest_dep(cfg, dep) {
-        package_may_read_host_state(dep)
+        package_may_read_host_state(cfg, dep)
     } else {
         package_has_lean_elab_host_effects(dep)
     }
@@ -6903,24 +7017,24 @@ fn stock_statement_build_with_trust(
 
 fn standalone_source_has_host_effects(src_text: &str) -> bool {
     splitter::source_may_execute_elab_host_effects(src_text, true)
-        || splitter::contains_lean_word(&splitter::strip_lean_comments(src_text), "include_str")
+        || crate::module_builder::source_uses_include_str(src_text)
 }
 
 fn imported_module_source_for_standalone(
     cfg: &crate::module_builder::ProjectConfig,
     mod_name: &str,
-) -> Option<PathBuf> {
+) -> Option<(PathBuf, PathBuf)> {
     let mut specs = Vec::new();
     if let Some(root_spec) =
         crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, mod_name)
     {
-        specs.push(root_spec.src_path);
+        specs.push((cfg.root_pkg.pkg_root.clone(), root_spec.src_path));
     }
     for dp in &cfg.dep_pkgs {
         if let Some(dep_spec) =
             crate::module_builder::resolve_module_in_package(dp, false, mod_name)
         {
-            specs.push(dep_spec.src_path);
+            specs.push((dp.pkg_root.clone(), dep_spec.src_path));
         }
     }
     if specs.len() == 1 {
@@ -6953,7 +7067,10 @@ fn imported_module_source_for_standalone(
         .map(|r| r.join(format!("{rel_slash}.lean")))
         .filter(|p| p.is_file())
         .collect();
-    (cands.len() == 1).then(|| cands.pop()).flatten()
+    (cands.len() == 1)
+        .then(|| cands.pop())
+        .flatten()
+        .map(|p| (cfg.root_pkg.pkg_root.clone(), p))
 }
 
 fn standalone_statement_olean_action_key(
@@ -6990,9 +7107,15 @@ fn standalone_statement_olean_action_key(
         ) {
             continue;
         }
-        let dep_src_path = imported_module_source_for_standalone(cfg, &m)?;
+        let (dep_pkg_root, dep_src_path) = imported_module_source_for_standalone(cfg, &m)?;
         let dep_src = fs::read_to_string(&dep_src_path).ok()?;
-        if standalone_source_has_host_effects(&dep_src) {
+        if crate::module_builder::source_ineligible_for_stamp_reuse(
+            cfg,
+            &dep_pkg_root,
+            &m,
+            &dep_src_path,
+            &dep_src,
+        ) {
             return None;
         }
         let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(&path).ok()?;
@@ -7001,8 +7124,9 @@ fn standalone_statement_olean_action_key(
         dep_digests.insert(m, art_dig);
         worklist.extend(imps.into_iter().map(|i| i.module));
     }
+    let policy_digest = splitter::current_kernel_policy_digest();
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean:standalone-stmt-olean:v6\0");
+    h.update(b"turbo-lean:standalone-stmt-olean:v7\0");
     h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
     h.update(b"\0");
     h.update(cfg.lean_githash.as_bytes());
@@ -7010,6 +7134,8 @@ fn standalone_statement_olean_action_key(
     h.update(pkg.config_digest.as_bytes());
     h.update(b"\0");
     h.update(ws_inputs_digest.as_bytes());
+    h.update(b"\0");
+    h.update(policy_digest.as_bytes());
     h.update(b"\0");
     for arg in &pkg.more_lean_args {
         h.update(arg.as_bytes());
@@ -7941,6 +8067,7 @@ struct StatementPolicyEnvGuard(
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 impl StatementPolicyEnvGuard {
@@ -7951,6 +8078,7 @@ impl StatementPolicyEnvGuard {
             std::env::var("TURBO_LEAN_ALLOWED_UNSAFE").ok(),
             std::env::var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY").ok(),
             std::env::var(splitter::EXCLUDE_ENV).ok(),
+            std::env::var(splitter::TRUSTED_HOST_EFFECTS_ENV).ok(),
         );
         std::env::set_var(splitter::ALLOWED_AXIOMS_ENV, policy.axioms.join(","));
         std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", policy.csimp.join(","));
@@ -7960,6 +8088,10 @@ impl StatementPolicyEnvGuard {
             policy.implemented_by.join(","),
         );
         std::env::set_var(splitter::EXCLUDE_ENV, policy.excludes.join(","));
+        std::env::set_var(
+            splitter::TRUSTED_HOST_EFFECTS_ENV,
+            policy.host_effects.join(","),
+        );
         guard
     }
 }
@@ -7972,6 +8104,7 @@ impl Drop for StatementPolicyEnvGuard {
             ("TURBO_LEAN_ALLOWED_UNSAFE", &self.2),
             ("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY", &self.3),
             (splitter::EXCLUDE_ENV, &self.4),
+            (splitter::TRUSTED_HOST_EFFECTS_ENV, &self.5),
         ] {
             match val {
                 Some(v) => std::env::set_var(k, v),
@@ -8003,6 +8136,15 @@ impl Drop for ExcludeRootEnvGuard {
 
 #[cfg(test)]
 static HEAD_OVERLAY_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static OVERLAY_STANDALONE_CAS_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static OVERLAY_STANDALONE_COMPILES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static IDENTICAL_STMT_FASTPATH_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 #[allow(clippy::too_many_arguments)]
 fn certify_head_statement_modules_and_replay(
@@ -8594,6 +8736,18 @@ fn hash_deterministic_file_tree(
 }
 
 fn git_tree_has_no_elab_host_effects(repo: &Path, tree_oid: &str) -> Option<()> {
+    git_tree_has_no_elab_host_effects_inner(repo, tree_oid, false)
+}
+
+fn git_tree_has_no_elab_host_effects_for_fastpath(repo: &Path, tree_oid: &str) -> Option<()> {
+    git_tree_has_no_elab_host_effects_inner(repo, tree_oid, true)
+}
+
+fn git_tree_has_no_elab_host_effects_inner(
+    repo: &Path,
+    tree_oid: &str,
+    allow_csimp: bool,
+) -> Option<()> {
     use std::io::{BufRead, BufReader, Read, Write};
     let ls = crate::trusted_tools::git(repo)
         .ok()?
@@ -8659,7 +8813,12 @@ fn git_tree_has_no_elab_host_effects(repo: &Path, tree_oid: &str) -> Option<()> 
                 return None;
             }
             let src = std::str::from_utf8(&bytes).ok()?;
-            if splitter::source_may_execute_elab_host_effects(src, false) {
+            let has_effects = if allow_csimp {
+                splitter::source_may_execute_elab_host_effects_for_fastpath(src)
+            } else {
+                splitter::source_may_execute_elab_host_effects(src, false)
+            };
+            if has_effects {
                 return None;
             }
         }
@@ -9072,6 +9231,727 @@ fn write_cached_json_blob<T: serde::Serialize>(
     }
 }
 
+#[derive(Debug, Clone)]
+struct StatementDiffFastPathMeta {
+    base_tree_oid: Option<String>,
+    head_tree_oid: Option<String>,
+}
+
+fn normalize_lexical_abs_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(s) => out.push(s),
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+fn parse_git_diff_raw_z(stdout: &[u8]) -> Option<Vec<(String, String, String)>> {
+    if stdout.is_empty() {
+        return Some(Vec::new());
+    }
+    if *stdout.last()? != 0 {
+        return None;
+    }
+    let tokens: Vec<&[u8]> = stdout[..stdout.len() - 1].split(|&b| b == 0).collect();
+    if !tokens.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tokens.len() / 2);
+    for pair in tokens.chunks_exact(2) {
+        let meta = std::str::from_utf8(pair[0]).ok()?.strip_prefix(':')?;
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+        if parts.len() != 5 {
+            return None;
+        }
+        let status = parts[4];
+        if status.starts_with('R') || status.starts_with('C') {
+            return None;
+        }
+        let path = std::str::from_utf8(pair[1]).ok()?;
+        out.push((parts[0].to_string(), parts[1].to_string(), path.to_string()));
+    }
+    Some(out)
+}
+
+fn parse_git_status_porcelain_z(stdout: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < stdout.len() {
+        let rel_end = stdout[i..].iter().position(|&b| b == 0)?;
+        let rec = &stdout[i..i + rel_end];
+        i += rel_end + 1;
+        if rec.len() < 4 || rec[2] != b' ' {
+            return None;
+        }
+        let x = rec[0];
+        let y = rec[1];
+        let path = std::str::from_utf8(&rec[3..]).ok()?;
+        out.push(path.to_string());
+        if x == b'R' || x == b'C' || y == b'R' || y == b'C' {
+            let rel_end2 = stdout[i..].iter().position(|&b| b == 0)?;
+            let orig = std::str::from_utf8(&stdout[i..i + rel_end2]).ok()?;
+            i += rel_end2 + 1;
+            out.push(orig.to_string());
+        }
+    }
+    Some(out)
+}
+
+fn is_disallowed_git_mode_for_fastpath(mode: &str) -> bool {
+    !matches!(mode, "000000" | "100644" | "100755")
+}
+
+fn build_fastpath_git_pathspecs(
+    canon_repo: &Path,
+    proj_rel: &Path,
+    cur_cfg: &crate::module_builder::ProjectConfig,
+) -> Vec<String> {
+    let proj_prefix = proj_rel.to_string_lossy().replace('\\', "/");
+    let proj_prefix = proj_prefix.trim_matches('/').to_string();
+    if proj_prefix.is_empty() {
+        return Vec::new();
+    }
+    let mut specs = vec![proj_prefix];
+    for dp in &cur_cfg.dep_pkgs {
+        if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
+            if let Ok(rel_dp) = canon_dp.strip_prefix(canon_repo) {
+                let s = rel_dp.to_string_lossy().replace('\\', "/");
+                let s = s.trim_matches('/').to_string();
+                if !s.is_empty() {
+                    specs.push(s);
+                }
+            }
+        }
+    }
+    let mut anc = proj_rel.parent();
+    while let Some(dir) = anc {
+        let dir_s = dir.to_string_lossy().replace('\\', "/");
+        let dir_s = dir_s.trim_matches('/');
+        for fname in ["lean-toolchain", "turbo-lean.toml"] {
+            if dir_s.is_empty() {
+                specs.push(fname.to_string());
+            } else {
+                specs.push(format!("{dir_s}/{fname}"));
+            }
+        }
+        anc = dir.parent();
+    }
+    specs.sort();
+    specs.dedup();
+    specs
+}
+
+fn run_git_diff_tree_raw_z(
+    canon_repo: &Path,
+    base: &str,
+    head: &str,
+    pathspecs: &[String],
+) -> Option<Vec<(String, String, String)>> {
+    let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
+    cmd.args([
+        "--no-optional-locks",
+        "-C",
+        &canon_repo.to_string_lossy(),
+        "diff-tree",
+        "-r",
+        "--raw",
+        "-z",
+        "--no-renames",
+        base,
+        head,
+    ]);
+    if !pathspecs.is_empty() {
+        cmd.arg("--");
+        cmd.args(pathspecs);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_git_diff_raw_z(&out.stdout)
+}
+
+fn run_git_diff_index_cached_raw_z(
+    canon_repo: &Path,
+    pathspecs: &[String],
+) -> Option<Vec<(String, String, String)>> {
+    let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
+    cmd.args([
+        "--no-optional-locks",
+        "-C",
+        &canon_repo.to_string_lossy(),
+        "diff-index",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "HEAD",
+    ]);
+    if !pathspecs.is_empty() {
+        cmd.arg("--");
+        cmd.args(pathspecs);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_git_diff_raw_z(&out.stdout)
+}
+
+fn run_git_diff_worktree_raw_z(
+    canon_repo: &Path,
+    pathspecs: &[String],
+) -> Option<Vec<(String, String, String)>> {
+    let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
+    cmd.args([
+        "--no-optional-locks",
+        "-C",
+        &canon_repo.to_string_lossy(),
+        "diff",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        crate::trusted_tools::NO_SUBMODULES,
+        "HEAD",
+    ]);
+    if !pathspecs.is_empty() {
+        cmd.arg("--");
+        cmd.args(pathspecs);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_git_diff_raw_z(&out.stdout)
+}
+
+fn run_git_status_porcelain_z(canon_repo: &Path, pathspecs: &[String]) -> Option<Vec<String>> {
+    let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
+    cmd.args([
+        "--no-optional-locks",
+        "-C",
+        &canon_repo.to_string_lossy(),
+        "status",
+        "--porcelain",
+        "-z",
+        "--untracked-files=all",
+        crate::trusted_tools::NO_SUBMODULES,
+    ]);
+    if !pathspecs.is_empty() {
+        cmd.arg("--");
+        cmd.args(pathspecs);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_git_status_porcelain_z(&out.stdout)
+}
+
+/// Enumerate untracked gitignored files under `pathspecs` (excluding `.lake/` trees so Mathlib
+/// checkouts under `.lake/packages` are never descended into), using isolated `trusted_tools::git`.
+fn run_git_ls_files_ignored_z(
+    canon_repo: &Path,
+    pathspecs: &[String],
+    extra_excludes: &[String],
+) -> Option<Vec<String>> {
+    let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
+    cmd.args([
+        "--no-optional-locks",
+        "-C",
+        &canon_repo.to_string_lossy(),
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+    ]);
+    if pathspecs.is_empty() {
+        cmd.arg(".");
+    } else {
+        cmd.args(pathspecs);
+    }
+    cmd.args([":(exclude).lake", ":(exclude,glob)**/.lake/**"]);
+    for ex in extra_excludes {
+        cmd.arg(format!(":(exclude){ex}"));
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut res = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        res.push(std::str::from_utf8(entry).ok()?.to_string());
+    }
+    Some(res)
+}
+
+/// Verify every mode-`160000` gitlink recorded in the index under `pathspecs` is either
+/// uninitialized (absent or empty directory) or a clean checkout at its exact pinned OID,
+/// inspected via isolated `trusted_tools::git` (never running untrusted submodule hooks/filters).
+fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[String]) -> Option<bool> {
+    let mut cmd = crate::trusted_tools::git(canon_repo).ok()?;
+    cmd.args([
+        "--no-optional-locks",
+        "-C",
+        &canon_repo.to_string_lossy(),
+        "ls-files",
+        "--stage",
+        "-z",
+    ]);
+    if !pathspecs.is_empty() {
+        cmd.arg("--");
+        cmd.args(pathspecs);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let tab = entry.iter().position(|&b| b == b'\t')?;
+        let header = std::str::from_utf8(&entry[..tab]).ok()?;
+        let mut fields = header.split_whitespace();
+        let mode = fields.next()?;
+        let oid = fields.next()?;
+        let _stage = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        if mode != "160000" {
+            continue;
+        }
+        let rel_path = std::str::from_utf8(&entry[tab + 1..]).ok()?;
+        let submod_abs = canon_repo.join(rel_path);
+        match fs::symlink_metadata(&submod_abs) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Some(false),
+            Ok(md) => {
+                if md.file_type().is_symlink() || !md.is_dir() {
+                    return Some(false);
+                }
+            }
+        }
+        if !submod_abs.join(".git").exists() {
+            if fs::read_dir(&submod_abs).ok()?.next().is_some() {
+                return Some(false);
+            }
+            continue;
+        }
+        let Ok(canon_sub) = fs::canonicalize(&submod_abs) else {
+            return Some(false);
+        };
+        if crate::trusted_tools::reject_gitlinks(&canon_sub, &[oid], Path::new(".")).is_err() {
+            return Some(false);
+        }
+        let head_out = crate::trusted_tools::git(&canon_sub)
+            .ok()?
+            .args([
+                "--no-optional-locks",
+                "-C",
+                &canon_sub.to_string_lossy(),
+                "rev-parse",
+                "--verify",
+                "HEAD",
+            ])
+            .output()
+            .ok()?;
+        if !head_out.status.success() {
+            return Some(false);
+        }
+        let actual_oid = String::from_utf8(head_out.stdout).ok()?.trim().to_string();
+        if !actual_oid.eq_ignore_ascii_case(oid) {
+            return Some(false);
+        }
+        let sub_dirty = run_git_status_porcelain_z(&canon_sub, &[])?;
+        if !sub_dirty.is_empty() {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Fail-closed check proving that `base` and `HEAD` (including the live worktree) have
+/// identical statement inputs in trusted mode, allowing `pr-verify` to skip the `base`
+/// disposable-snapshot build while still auditing `HEAD` and computing `csimp_entries`.
+///
+/// Any git, IO, or parse error returns `None` (treated as `false`). Never used in
+/// `--mode untrusted`.
+fn statement_inputs_identical(
+    store: &TurboStore,
+    repo: &Path,
+    project: &Path,
+    base: &str,
+    cur_cfg: &crate::module_builder::ProjectConfig,
+) -> Option<bool> {
+    if base.is_empty() || base.starts_with('-') {
+        return Some(false);
+    }
+    if cur_cfg.root_pkg.unsupported.is_some()
+        || cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
+    {
+        return Some(false);
+    }
+    let canon_repo = fs::canonicalize(repo).ok()?;
+    let canon_project = fs::canonicalize(project).ok()?;
+    let proj_rel = canon_project.strip_prefix(&canon_repo).ok()?;
+    let proj_prefix = proj_rel.to_string_lossy().replace('\\', "/");
+
+    // Guard (a): Lake inputs unchanged and workspace_lake_inputs_digest matches base.
+    let base_pkg_cfg = base_revision_package_config(store, &canon_repo, &canon_project, base).ok()?;
+    let base_lake_inputs_tag = resolve_base_lake_inputs_tag(
+        store,
+        &canon_repo,
+        &canon_project,
+        base,
+        base_pkg_cfg.as_ref(),
+        Some(cur_cfg),
+        false,
+    )
+    .ok()?;
+    let cur_digest = crate::module_builder::workspace_lake_inputs_digest(cur_cfg).ok()?;
+    let cur_lake_inputs_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
+    if base_lake_inputs_tag != cur_lake_inputs_tag {
+        return Some(false);
+    }
+    if lake_input_files_changed_since_base(
+        &canon_repo,
+        &proj_prefix,
+        &cur_cfg.root_pkg,
+        &cur_cfg.dep_pkgs,
+        base,
+    ) {
+        return Some(false);
+    }
+
+    let pathspecs = build_fastpath_git_pathspecs(&canon_repo, proj_rel, cur_cfg);
+
+    // Guard (b): Committed tree diff `<base> HEAD` (`diff-tree` always emits 160000/120000
+    // without entering submodules), staged index diff (`diff-index --cached`), and tracked
+    // worktree diff vs `HEAD`.
+    let base_head_diff = run_git_diff_tree_raw_z(&canon_repo, base, "HEAD", &pathspecs)?;
+    let head_idx_diff = run_git_diff_index_cached_raw_z(&canon_repo, &pathspecs)?;
+    let head_wt_diff = run_git_diff_worktree_raw_z(&canon_repo, &pathspecs)?;
+
+    let mut all_changed_repo_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for entries in [&base_head_diff, &head_wt_diff, &head_idx_diff] {
+        for (old_mode, new_mode, rel_path) in entries {
+            if is_disallowed_git_mode_for_fastpath(old_mode)
+                || is_disallowed_git_mode_for_fastpath(new_mode)
+            {
+                return Some(false);
+            }
+            all_changed_repo_paths.insert(rel_path.clone());
+        }
+    }
+
+    // Guard (e): Worktree status (including ALL untracked files) + untracked gitignored files
+    // outside `.lake/`/`packages_dir` + isolated verification of every mode-160000 submodule.
+    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)? {
+        return Some(false);
+    }
+    let dirty_paths = run_git_status_porcelain_z(&canon_repo, &pathspecs)?;
+    for rel_path in &dirty_paths {
+        let abs = canon_repo.join(rel_path);
+        if let Ok(md) = fs::symlink_metadata(&abs) {
+            if md.file_type().is_symlink() || md.is_dir() {
+                return Some(false);
+            }
+        }
+        all_changed_repo_paths.insert(rel_path.clone());
+    }
+
+    // Build package directories and resolved Lake input roots for Guards (b), (c), (e).
+    let mut pkg_roots: Vec<PathBuf> = Vec::new();
+    let mut ignored_pkg_excludes: Vec<String> = Vec::new();
+    for p in [
+        cur_cfg.root_pkg.pkg_root.join(&cur_cfg.root_pkg.packages_dir),
+        canon_project.join(&cur_cfg.root_pkg.packages_dir),
+        canon_project.join(".lake/packages"),
+    ] {
+        if let Some(norm) = normalize_lexical_abs_path(&p) {
+            if let Ok(rel_ex) = norm.strip_prefix(&canon_repo) {
+                let s = rel_ex.to_string_lossy().replace('\\', "/");
+                let s = s.trim_matches('/').to_string();
+                if !s.is_empty() && !s.starts_with(".lake/") && s != ".lake" {
+                    ignored_pkg_excludes.push(s);
+                }
+            }
+            pkg_roots.push(norm);
+        }
+        if let Ok(c) = fs::canonicalize(&p) {
+            pkg_roots.push(c);
+        }
+    }
+    ignored_pkg_excludes.sort();
+    ignored_pkg_excludes.dedup();
+    // Only `.lake/packages` / `packages_dir` roots are skipped when enumerating gitignored
+    // files; in-repo path dependencies (`dep_pkgs[*].pkg_root`) MUST NOT be skipped so any
+    // gitignored `.lean` file inside an in-repo path dep falls through and fails closed.
+    let lake_packages_roots = pkg_roots.clone();
+    for dp in &cur_cfg.dep_pkgs {
+        if let Some(norm) = normalize_lexical_abs_path(&dp.pkg_root) {
+            pkg_roots.push(norm);
+        }
+        if let Ok(c) = fs::canonicalize(&dp.pkg_root) {
+            pkg_roots.push(c);
+        }
+    }
+
+    // Gitignored untracked files outside `.lake/` and `packages_dir` (e.g. generated `.lean`
+    // modules not tracked in Git, including inside in-repo path deps): reject any `.lean`,
+    // symlink, config file, or input overlap, and feed into Guard (d) (`include_str`/`include_bin`).
+    let ignored_paths =
+        run_git_ls_files_ignored_z(&canon_repo, &pathspecs, &ignored_pkg_excludes)?;
+    for rel_path in &ignored_paths {
+        let p = Path::new(rel_path);
+        if p.components().any(|c| c.as_os_str() == ".lake") {
+            continue;
+        }
+        let Some(abs) = normalize_lexical_abs_path(&canon_repo.join(p)) else {
+            return Some(false);
+        };
+        let canon_abs = fs::canonicalize(&abs).ok();
+        if lake_packages_roots.iter().any(|pr| {
+            paths_overlap(&abs, pr) || canon_abs.as_ref().is_some_and(|ca| paths_overlap(ca, pr))
+        }) {
+            continue;
+        }
+        if let Ok(md) = fs::symlink_metadata(&abs) {
+            if md.file_type().is_symlink() || md.is_dir() {
+                return Some(false);
+            }
+        }
+        all_changed_repo_paths.insert(rel_path.clone());
+    }
+
+    let mut input_roots: Vec<PathBuf> = Vec::new();
+    for pkg in std::iter::once(&cur_cfg.root_pkg)
+        .chain(cur_cfg.dep_pkgs.iter())
+        .chain(base_pkg_cfg.iter())
+    {
+        for inp in &pkg.inputs {
+            if inp.unsupported.is_some() {
+                return Some(false);
+            }
+            let inp_abs = pkg.pkg_root.join(&inp.path);
+            let Some(norm) = normalize_lexical_abs_path(&inp_abs) else {
+                return Some(false);
+            };
+            input_roots.push(norm);
+            if let Ok(c) = fs::canonicalize(&inp_abs) {
+                input_roots.push(c);
+            }
+        }
+    }
+
+    let mut all_changed_abs: Vec<(PathBuf, Option<PathBuf>)> =
+        Vec::with_capacity(all_changed_repo_paths.len());
+    for rel_path in &all_changed_repo_paths {
+        let p = Path::new(rel_path);
+        if p.file_name().and_then(|s| s.to_str()).is_some_and(|fname| {
+            matches!(
+                fname,
+                "lakefile.lean"
+                    | "lakefile.toml"
+                    | "lake-manifest.json"
+                    | "lean-toolchain"
+                    | "turbo-lean.toml"
+            )
+        }) {
+            return Some(false);
+        }
+        let Some(abs) = normalize_lexical_abs_path(&canon_repo.join(p)) else {
+            return Some(false);
+        };
+        if p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+        {
+            return Some(false);
+        }
+        let canon_abs = fs::canonicalize(&abs).ok();
+        if pkg_roots.iter().any(|pr| {
+            paths_overlap(&abs, pr) || canon_abs.as_ref().is_some_and(|ca| paths_overlap(ca, pr))
+        }) {
+            return Some(false);
+        }
+        // Guard (c): No changed path under any resolved Lake `input_file` / `input_dir`.
+        if input_roots.iter().any(|ir| {
+            paths_overlap(&abs, ir) || canon_abs.as_ref().is_some_and(|ca| paths_overlap(ca, ir))
+        }) {
+            return Some(false);
+        }
+        all_changed_abs.push((abs, canon_abs));
+    }
+
+    // Guard (d) & host-effects soundness gate:
+    // 1. Verify no dependency package has untrusted elaboration host effects.
+    // 2. Verify the `--base` project tree has no elaboration host effects (matching
+    //    `base_statement_cache_action_key`, while allowing pure `@[csimp]` theorems audited by
+    //    `policy.audit(&after)`).
+    // 3. Scan every HEAD working-tree `.lean` file under the project (and in-repo deps):
+    //    reject any elaboration host effect or host-state read (`IO.FS.readFile`, `#eval`,
+    //    `initialize`, `elab`, etc.), and if any non-Lean file changed/is dirty, reject any
+    //    dynamic/unresolvable or overlapping `include_str`/`include_bin` target.
+    if cur_cfg
+        .dep_pkgs
+        .iter()
+        .any(|dp| dep_package_has_disallowed_elab_host_effects(cur_cfg, dp))
+    {
+        return Some(false);
+    }
+    let base_tree_spec = if proj_rel.as_os_str().is_empty() {
+        format!("{base}^{{tree}}")
+    } else {
+        format!("{base}:{}", proj_rel.to_string_lossy())
+    };
+    let base_tree_out = crate::trusted_tools::git(&canon_repo)
+        .ok()?
+        .args([
+            "--no-optional-locks",
+            "-C",
+            &canon_repo.to_string_lossy(),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &base_tree_spec,
+        ])
+        .output()
+        .ok()?;
+    if !base_tree_out.status.success() {
+        return None;
+    }
+    let base_tree_oid = String::from_utf8(base_tree_out.stdout)
+        .ok()?
+        .trim()
+        .to_string();
+    if !is_full_hex_git_oid(&base_tree_oid) {
+        return None;
+    }
+    if git_tree_has_no_elab_host_effects_for_fastpath(&canon_repo, &base_tree_oid).is_none() {
+        return Some(false);
+    }
+
+    let mut lean_files = crate::lake_build::collect_project_lean_files(&canon_project, false, None);
+    for dp in &cur_cfg.dep_pkgs {
+        if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
+            if canon_dp.starts_with(&canon_repo) && !canon_dp.starts_with(&canon_project) {
+                lean_files.extend(crate::lake_build::collect_project_lean_files(
+                    &canon_dp, false, None,
+                ));
+            }
+        }
+    }
+    for lean_path in lean_files {
+        let src = fs::read_to_string(&lean_path).ok()?;
+        if crate::splitter::source_may_execute_elab_host_effects_for_fastpath(&src) {
+            return Some(false);
+        }
+        if !all_changed_abs.is_empty() && crate::module_builder::source_uses_include_str(&src) {
+            let Some(rel_targets) = crate::splitter::extract_include_relative_paths(&src) else {
+                return Some(false);
+            };
+            let lean_parent = lean_path.parent()?;
+            for rel_target in rel_targets {
+                for base_dir in [lean_parent, canon_project.as_path()] {
+                    let Some(cand) = normalize_lexical_abs_path(&base_dir.join(&rel_target)) else {
+                        return Some(false);
+                    };
+                    if !cand.starts_with(&canon_project) {
+                        return Some(false);
+                    }
+                    let canon_cand = fs::canonicalize(&cand).ok();
+                    for (changed_abs, changed_canon) in &all_changed_abs {
+                        if paths_overlap(&cand, changed_abs)
+                            || canon_cand
+                                .as_ref()
+                                .is_some_and(|cc| paths_overlap(cc, changed_abs))
+                            || changed_canon
+                                .as_ref()
+                                .is_some_and(|ca| paths_overlap(&cand, ca))
+                            || canon_cand
+                                .as_ref()
+                                .zip(changed_canon.as_ref())
+                                .is_some_and(|(cc, ca)| paths_overlap(cc, ca))
+                        {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Some(true)
+}
+
+fn clean_git_tree_oids(
+    repo: &Path,
+    proj_rel: &Path,
+    cur_cfg: &crate::module_builder::ProjectConfig,
+    base: &str,
+) -> Option<(String, String)> {
+    if base.is_empty() || base.starts_with('-') {
+        return None;
+    }
+    let canon_repo = fs::canonicalize(repo).ok()?;
+    let pathspecs = build_fastpath_git_pathspecs(&canon_repo, proj_rel, cur_cfg);
+    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)? {
+        return None;
+    }
+    let dirty = run_git_status_porcelain_z(&canon_repo, &pathspecs)?;
+    if !dirty.is_empty() {
+        return None;
+    }
+    let rev_tree = |spec: &str| -> Option<String> {
+        let mut cmd = crate::trusted_tools::git(&canon_repo).ok()?;
+        let out = cmd
+            .args([
+                "--no-optional-locks",
+                "-C",
+                &canon_repo.to_string_lossy(),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                spec,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let oid = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        is_full_hex_git_oid(&oid).then_some(oid)
+    };
+    let base_tree = rev_tree(&format!("{base}^{{tree}}"))?;
+    let head_tree = rev_tree("HEAD^{tree}")?;
+    Some((base_tree, head_tree))
+}
+
+#[derive(Debug)]
+struct KernelStatementDiffOutcome {
+    statement_edited_theorems: Vec<String>,
+    active_csimp_entries: Vec<(String, String, String)>,
+    fast_path_meta: Option<StatementDiffFastPathMeta>,
+}
+
 #[cfg(test)]
 fn kernel_statement_changes_with_trust(
     store: &TurboStore,
@@ -9089,7 +9969,7 @@ fn kernel_statement_changes_with_trust(
         untrusted_cfg,
         proof_only_project_rel_files,
     )?
-    .0)
+    .statement_edited_theorems)
 }
 
 fn kernel_statement_changes_and_csimp_with_trust(
@@ -9099,7 +9979,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
     scope: Option<&Path>,
     untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
     proof_only_project_rel_files: &[String],
-) -> Result<(Vec<String>, Vec<(String, String, String)>)> {
+) -> Result<KernelStatementDiffOutcome> {
     let repo = resolve_git_toplevel(project)?;
     let proj_rel_in_repo = project.strip_prefix(&repo)?.to_path_buf();
     let relative_scope = scope
@@ -9309,10 +10189,22 @@ fn kernel_statement_changes_and_csimp_with_trust(
         }
         Ok(())
     };
-    let base_cache_key = trusted_cfg.as_ref().and_then(|cfg| {
-        base_statement_cache_action_key(&repo, base, &proj_rel_in_repo, statement_scope, cfg)
-    });
-    let before: BTreeMap<String, String> = if let Some(cached) = base_cache_key
+    let identical_statement_inputs = !is_untrusted
+        && trusted_cfg.as_ref().is_some_and(|cfg| {
+            statement_inputs_identical(store, &repo, project, base, cfg) == Some(true)
+        });
+    let base_cache_key = if identical_statement_inputs {
+        None
+    } else {
+        trusted_cfg.as_ref().and_then(|cfg| {
+            base_statement_cache_action_key(&repo, base, &proj_rel_in_repo, statement_scope, cfg)
+        })
+    };
+    let before: BTreeMap<String, String> = if identical_statement_inputs {
+        #[cfg(test)]
+        IDENTICAL_STMT_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        BTreeMap::new()
+    } else if let Some(cached) = base_cache_key
         .as_deref()
         .and_then(|k| read_cached_json_blob::<BTreeMap<String, String>>(store, k))
     {
@@ -9566,7 +10458,6 @@ fn kernel_statement_changes_and_csimp_with_trust(
             let mut rebuilt_hint: std::collections::HashSet<String> =
                 dirty_mods.iter().cloned().collect();
             if !standalone.is_empty() {
-                let base_lib_dir = head_project.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
                 let (base_lp, _) = crate::module_builder::build_lean_search_path(cfg, true);
                 let ov_lp = format!("{}:{base_lp}", ov_lib.display());
                 let host_cores = std::thread::available_parallelism()
@@ -9594,77 +10485,79 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     if ready.is_empty() {
                         return None;
                     }
-                    let mut wave_compiles: Vec<(PathBuf, PathBuf, PathBuf, bool)> = Vec::new();
+                    struct StandaloneWaveCompile {
+                        source: PathBuf,
+                        root: PathBuf,
+                        output: PathBuf,
+                        is_mod: bool,
+                        cache_key: Option<String>,
+                    }
+                    let mut wave_compiles: Vec<StandaloneWaveCompile> = Vec::new();
                     for name in ready {
                         let (source, root, src_str, imps, is_mod) = pending.remove(&name)?;
                         let rel = source.strip_prefix(&root).ok()?;
-                        let existing_olean = base_lib_dir.join(rel).with_extension("olean");
-                        let touches_rebuilt =
-                            imps.iter().any(|m| rebuilt_hint.contains(m.as_str()));
-                        let fresh_unchanged = !touches_rebuilt
-                            && standalone_artifacts_present_on_disk(&existing_olean, is_mod)
-                            && standalone_statement_olean_action_key(
-                                cfg,
-                                &pkg,
-                                &name,
-                                rel,
-                                &src_str,
-                                &imps,
-                                Some(&ov_lib),
-                            )
-                            .and_then(|key| store.get_cached_action(&key, "trusted").ok().flatten())
+                        let dst_olean = ov_lib.join(rel).with_extension("olean");
+                        let cache_key = standalone_statement_olean_action_key(
+                            cfg,
+                            &pkg,
+                            &name,
+                            rel,
+                            &src_str,
+                            &imps,
+                            Some(&ov_lib),
+                        );
+                        let restored_from_cas = cache_key
+                            .as_deref()
+                            .and_then(|key| store.get_cached_action(key, "trusted").ok().flatten())
                             .is_some_and(|outs| {
-                                let Some(mapped) = validate_standalone_artifact_outputs(
-                                    &outs,
-                                    &base_lib_dir,
-                                    rel,
-                                    is_mod,
-                                ) else {
+                                let Some(mapped) =
+                                    validate_standalone_artifact_outputs(&outs, &ov_lib, rel, is_mod)
+                                else {
                                     return false;
                                 };
-                                crate::module_builder::olean_artifact_paths(&existing_olean)
-                                    .into_iter()
-                                    .all(|(_, cand)| {
-                                        mapped.values().any(|p| p == &cand)
-                                            || fs::symlink_metadata(&cand).is_err()
-                                    })
-                                    && outs.iter().all(|entry| {
-                                        mapped
-                                            .get(&entry.rel_path)
-                                            .and_then(|p| fs::read(p).ok())
-                                            .is_some_and(|b| {
+                                for (_, cand) in
+                                    crate::module_builder::olean_artifact_paths(&dst_olean)
+                                {
+                                    if fs::symlink_metadata(&cand).is_ok() {
+                                        let _ = fs::remove_file(&cand);
+                                    }
+                                }
+                                let ok = outs.iter().all(|entry| {
+                                    mapped.get(&entry.rel_path).is_some_and(|dest| {
+                                        store.restore_blob_to_path(&entry.blob_hash, dest).is_ok()
+                                            && fs::read(dest).ok().is_some_and(|b| {
                                                 blake3::hash(&b).to_hex().as_str()
                                                     == entry.blob_hash
                                             })
                                     })
-                            });
-                        if fresh_unchanged {
-                            let dst_olean = ov_lib.join(rel).with_extension("olean");
-                            for (_, src_art) in
-                                crate::module_builder::olean_artifact_paths(&existing_olean)
-                            {
-                                if src_art.is_file() {
-                                    let file_name = src_art.file_name()?;
-                                    let dst_art = dst_olean
-                                        .parent()
-                                        .map(|p| p.join(file_name))
-                                        .unwrap_or_else(|| ov_lib.join(file_name));
-                                    if let Some(parent) = dst_art.parent() {
-                                        fs::create_dir_all(parent).ok()?;
-                                    }
-                                    if !dst_art.exists() {
-                                        crate::zygote::copy_file_reflink(&src_art, &dst_art)
-                                            .ok()?;
+                                }) && standalone_artifacts_present_on_disk(&dst_olean, is_mod);
+                                if !ok {
+                                    for (_, cand) in
+                                        crate::module_builder::olean_artifact_paths(&dst_olean)
+                                    {
+                                        if fs::symlink_metadata(&cand).is_ok() {
+                                            let _ = fs::remove_file(&cand);
+                                        }
                                     }
                                 }
-                            }
+                                ok
+                            });
+                        if restored_from_cas {
+                            #[cfg(test)]
+                            OVERLAY_STANDALONE_CAS_HITS
+                                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         } else {
                             rebuilt_hint.insert(name);
-                            let output = ov_lib.join(rel).with_extension("olean");
-                            if let Some(parent) = output.parent() {
+                            if let Some(parent) = dst_olean.parent() {
                                 fs::create_dir_all(parent).ok()?;
                             }
-                            wave_compiles.push((source, root, output, is_mod));
+                            wave_compiles.push(StandaloneWaveCompile {
+                                source,
+                                root,
+                                output: dst_olean,
+                                is_mod,
+                                cache_key,
+                            });
                         }
                     }
                     if !wave_compiles.is_empty() {
@@ -9677,6 +10570,9 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             );
                         let compile_ok = std::sync::atomic::AtomicBool::new(true);
                         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                        let durations: Vec<std::sync::atomic::AtomicI64> = (0..wave_compiles.len())
+                            .map(|_| std::sync::atomic::AtomicI64::new(0))
+                            .collect();
                         std::thread::scope(|s| {
                             for _ in 0..wave_workers {
                                 s.spawn(|| loop {
@@ -9688,8 +10584,15 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                     if idx >= wave_compiles.len() {
                                         break;
                                     }
-                                    let (ref source, ref root, ref output, is_mod) =
-                                        wave_compiles[idx];
+                                    let item = &wave_compiles[idx];
+                                    let source = &item.source;
+                                    let root = &item.root;
+                                    let output = &item.output;
+                                    let is_mod = item.is_mod;
+                                    #[cfg(test)]
+                                    OVERLAY_STANDALONE_COMPILES
+                                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                    let t0 = std::time::Instant::now();
                                     let ok = (|| -> Option<bool> {
                                         let mut cmd =
                                             statement_lean_command(&head_project, false).ok()?;
@@ -9722,6 +10625,10 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                         )
                                     })()
                                     .unwrap_or(false);
+                                    durations[idx].store(
+                                        t0.elapsed().as_millis() as i64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
                                     if !ok {
                                         compile_ok
                                             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -9732,6 +10639,74 @@ fn kernel_statement_changes_and_csimp_with_trust(
                         });
                         if !compile_ok.load(std::sync::atomic::Ordering::Relaxed) {
                             return None;
+                        }
+                        if let Ok(mut pub_store) = TurboStore::open(Some(&store.root)) {
+                            for (idx, item) in wave_compiles.into_iter().enumerate() {
+                                let Some(key) = item.cache_key else {
+                                    continue;
+                                };
+                                let output = item.output;
+                                let Ok(crate::db::SingleflightOutcome::Leader(lease)) = pub_store
+                                    .acquire_singleflight(
+                                        &key,
+                                        &cfg.toolchain,
+                                        "standalone_stmt_olean",
+                                        "trusted",
+                                    )
+                                else {
+                                    continue;
+                                };
+                                let mut blob_items = Vec::new();
+                                let mut read_ok = true;
+                                for (kind, abs_path) in
+                                    crate::module_builder::olean_artifact_paths(&output)
+                                {
+                                    if is_regular_nonempty_standalone_artifact(&abs_path) {
+                                        match (fs::read(&abs_path), abs_path.strip_prefix(&ov_lib))
+                                        {
+                                            (Ok(bytes), Ok(rel_p)) => {
+                                                let sz = bytes.len() as u64;
+                                                let rel_str =
+                                                    rel_p.to_string_lossy().replace('\\', "/");
+                                                blob_items.push((
+                                                    String::new(),
+                                                    bytes,
+                                                    kind.to_string(),
+                                                    rel_str,
+                                                    sz,
+                                                ));
+                                            }
+                                            _ => {
+                                                read_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                let dur_ms =
+                                    durations[idx].load(std::sync::atomic::Ordering::Relaxed);
+                                if read_ok && !blob_items.is_empty() {
+                                    let pub_res: Result<()> = (|| {
+                                        let _pub_guard = crate::db::acquire_cas_publication_guard(
+                                            &pub_store.root,
+                                        )?;
+                                        let entries = pub_store.batch_store_immutable_blobs(
+                                            &blob_items,
+                                            "trusted",
+                                            0,
+                                        )?;
+                                        pub_store.publish_action(
+                                            &lease, &entries, dur_ms, 0, 0, "trusted",
+                                        )?;
+                                        Ok(())
+                                    })();
+                                    if pub_res.is_err() {
+                                        pub_store.remove_singleflight_done(&lease.action_key);
+                                    }
+                                } else {
+                                    pub_store.remove_singleflight_done(&lease.action_key);
+                                }
+                            }
                         }
                     }
                 }
@@ -9883,10 +10858,27 @@ fn kernel_statement_changes_and_csimp_with_trust(
         }
     };
     policy.audit(&after)?;
-    Ok((
-        compare_kernel_statements(&before, &after.statements),
-        after.csimp_entries,
-    ))
+    let changed = if identical_statement_inputs {
+        Vec::new()
+    } else {
+        compare_kernel_statements(&before, &after.statements)
+    };
+    let fast_path_meta = if identical_statement_inputs {
+        let tree_oids = trusted_cfg
+            .as_ref()
+            .and_then(|cfg| clean_git_tree_oids(&repo, &proj_rel_in_repo, cfg, base));
+        Some(StatementDiffFastPathMeta {
+            base_tree_oid: tree_oids.as_ref().map(|(b, _)| b.clone()),
+            head_tree_oid: tree_oids.map(|(_, h)| h),
+        })
+    } else {
+        None
+    };
+    Ok(KernelStatementDiffOutcome {
+        statement_edited_theorems: changed,
+        active_csimp_entries: after.csimp_entries,
+        fast_path_meta,
+    })
 }
 
 fn compare_kernel_statements(
@@ -10361,15 +11353,18 @@ pub fn run_pr_verify_command(
         .filter(|f| !classification.altered_interface_files.contains(f))
         .cloned()
         .collect();
-    let (statement_edited_theorems, active_csimp_entries) =
-        kernel_statement_changes_and_csimp_with_trust(
-            store,
-            &canon_dir,
-            &base,
-            scope.as_deref(),
-            untrusted_pr_cfg.as_ref(),
-            &proof_only_rel_files,
-        )?;
+    let KernelStatementDiffOutcome {
+        statement_edited_theorems,
+        active_csimp_entries,
+        fast_path_meta: stmt_fast_path_meta,
+    } = kernel_statement_changes_and_csimp_with_trust(
+        store,
+        &canon_dir,
+        &base,
+        scope.as_deref(),
+        untrusted_pr_cfg.as_ref(),
+        &proof_only_rel_files,
+    )?;
     classification.statement_edited_theorems = statement_edited_theorems;
     let statement_digest_ms = statement_digest_t0.elapsed().as_millis();
     let is_statement_edit = |source_name: &String| {
@@ -11438,6 +12433,13 @@ pub fn run_pr_verify_command(
     if !base_policy.csimp.is_empty() {
         ver_receipt.bind_active_csimp(&base_policy.csimp, &active_csimp_entries)?;
     }
+    if let Some(ref fp) = stmt_fast_path_meta {
+        ver_receipt.bind_statement_diff(
+            "skipped_identical_statement_inputs".to_string(),
+            fp.base_tree_oid.clone(),
+            fp.head_tree_oid.clone(),
+        )?;
+    }
     emit_verification_receipt_with_signing_key(
         receipt.as_deref(),
         &mut ver_receipt,
@@ -11533,6 +12535,15 @@ pub fn run_pr_verify_command(
             "elapsed_ms": elapsed_ms
         });
         kernel_prov.insert_json_fields(&mut out_json);
+        if let Some(ref fp) = stmt_fast_path_meta {
+            out_json["statement_diff"] = serde_json::json!("skipped_identical_statement_inputs");
+            if let Some(ref base_tree) = fp.base_tree_oid {
+                out_json["statement_diff_base_tree"] = serde_json::json!(base_tree);
+            }
+            if let Some(ref head_tree) = fp.head_tree_oid {
+                out_json["statement_diff_head_tree"] = serde_json::json!(head_tree);
+            }
+        }
         if cone_stats {
             out_json["cone_stats"] = serde_json::json!({
                 "total_project_theorems": total_project_theorems,
@@ -13159,6 +14170,7 @@ end Fixture
             unsafe_decls: vec!["*".into()],
             implemented_by: vec!["*".into()],
             excludes: Vec::new(),
+            host_effects: Vec::new(),
         };
         report.csimp.clear();
         for forbidden in ["sorryAx", "Lean.trustCompiler"] {
@@ -21682,6 +22694,1588 @@ end ParityNs
             );
             fs::write(&root_sol, orig_root_sol)?;
 
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn git_rev_head(dir: &Path) -> Result<String> {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git rev-parse HEAD failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    fn git_reset_hard(dir: &Path, rev: &str) -> Result<()> {
+        let st = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "reset", "--hard", "-q", rev])
+            .status()?;
+        anyhow::ensure!(st.success(), "git reset --hard {rev} failed");
+        Ok(())
+    }
+
+    /// Helper creating a workspace with a clean pinned git dep `dep_pkg` (whose `DepPkg/Elab.lean`
+    /// uses `elab` + `IO.FS.readFile`) and root library `P`, plus a standalone `Standalone/Check.lean`.
+    fn setup_pinned_host_effect_dep_workspace(
+        label: &str,
+        dep_elab_src: &str,
+        root_lib_src: &str,
+        standalone_src: &str,
+        turbo_toml: Option<&str>,
+        run_lake_build: bool,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, String)> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_ktest_{label}_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        let dep_origin = dir.join("dep_origin");
+        fs::create_dir_all(dep_origin.join("DepPkg"))?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_origin.join("lean-toolchain"), tc)?;
+        fs::write(dep_origin.join(".gitignore"), ".lake/\n")?;
+        fs::write(
+            dep_origin.join("lakefile.toml"),
+            "name = \"dep_pkg\"\ndefaultTargets = [\"DepPkg\"]\n[[lean_lib]]\nname = \"DepPkg\"\nglobs = [\"DepPkg.+\"]\n",
+        )?;
+        fs::write(dep_origin.join("DepPkg/Elab.lean"), dep_elab_src)?;
+        git_init_and_commit(&dep_origin, "dep_init")?;
+        let dep_rev = git_rev_head(&dep_origin)?;
+
+        fs::create_dir_all(proj.join(".lake/packages"))?;
+        let dep_in_pkgs = proj.join(".lake/packages/dep_pkg");
+        let clone_st = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                &dep_origin.to_string_lossy(),
+                &dep_in_pkgs.to_string_lossy(),
+            ])
+            .status()?;
+        anyhow::ensure!(clone_st.success(), "git clone dep_pkg failed");
+
+        fs::create_dir_all(proj.join("P"))?;
+        fs::create_dir_all(proj.join("Standalone"))?;
+        fs::write(proj.join("lean-toolchain"), tc)?;
+        fs::write(proj.join(".gitignore"), ".lake/\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            format!(
+                "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep_pkg\"\ngit = \"{}\"\nrev = \"{}\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+                dep_origin.to_string_lossy(),
+                dep_rev
+            ),
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "scope": "",
+                        "name": "dep_pkg",
+                        "manifestFile": "lake-manifest.json",
+                        "rev": dep_rev,
+                        "inherited": false,
+                        "configFile": "lakefile.toml",
+                        "inputRev": dep_rev,
+                        "url": dep_origin.to_string_lossy()
+                    }
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(proj.join("P/Lib.lean"), root_lib_src)?;
+        fs::write(proj.join("Standalone/Check.lean"), standalone_src)?;
+        if let Some(toml_txt) = turbo_toml {
+            fs::write(proj.join("turbo-lean.toml"), toml_txt)?;
+        }
+        if run_lake_build {
+            let out = Command::new("lake")
+                .args(["build", "P"])
+                .current_dir(&proj)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "lake build P failed:\n{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        } else {
+            let dep_olean = dep_in_pkgs.join(".lake/build/lib/lean/DepPkg/Elab.olean");
+            fs::create_dir_all(dep_olean.parent().unwrap())?;
+            fs::write(&dep_olean, b"mock-dep-olean-v1")?;
+            let root_olean = proj.join(".lake/build/lib/lean/P/Lib.olean");
+            fs::create_dir_all(root_olean.parent().unwrap())?;
+            fs::write(&root_olean, b"mock-root-olean-v1")?;
+        }
+        git_init_and_commit(&proj, "base")?;
+        let base_sha = git_rev_head(&proj)?;
+        Ok((dir, proj, dep_in_pkgs, base_sha))
+    }
+
+    /// T1: docs/workflow-only PR takes the identical-statement-inputs fast path, skips the base
+    /// build, records `statement_diff = "skipped_identical_statement_inputs"` + clean tree OIDs in
+    /// a `verify-receipt`-valid receipt, reports empty `statement_edited_theorems`, and preserves
+    /// `csimp_entries` identically to the slow path.
+    #[test]
+    fn test_fastpath_t1_docs_only_pr_skips_base_build_and_matches_csimp() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t1_docs_only",
+            &[(
+                "P/Main.lean",
+                "def slowAdd (n : Nat) : Nat := n + 0\ndef fastAdd (n : Nat) : Nat := n\n@[csimp] theorem slowAdd_eq_fastAdd : @slowAdd = @fastAdd := by\n  funext n\n  exact Nat.add_zero n\ntheorem ok_thm : fastAdd 1 = 1 := rfl\n",
+            )],
+        )?;
+        fs::write(
+            tree.project.join("turbo-lean.toml"),
+            "[csimp]\nallow = [\"slowAdd_eq_fastAdd\"]\n",
+        )?;
+        fs::create_dir_all(tree.project.join(".github/workflows"))?;
+        fs::write(tree.project.join("README.md"), "# v1\n")?;
+        fs::write(tree.project.join(".github/workflows/ci.yml"), "name: ci v1\n")?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        // Docs + workflow-only PR commit (zero Lean edits).
+        fs::write(tree.project.join("README.md"), "# v2\n")?;
+        fs::write(tree.project.join(".github/workflows/ci.yml"), "name: ci v2\n")?;
+        git_commit_all(&tree.project, "docs_workflow_only")?;
+
+        let mut store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let receipt_path = tree.root.join("receipt.json");
+        let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        run_pr_verify_command(
+            &mut store,
+            true,
+            tree.project.clone(),
+            base_sha.clone(),
+            "trusted".into(),
+            true,
+            Some(receipt_path.clone()),
+            None,
+            None,
+            None,
+            false,
+            0,
+            None,
+        )?;
+        let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hits_after,
+            hits_before + 1,
+            "docs/workflow-only PR must hit identical-statement-inputs fast path"
+        );
+
+        // Receipt must carry `statement_diff` + clean base/head tree OIDs and pass `verify-receipt`.
+        let receipt_val: serde_json::Value = serde_json::from_slice(&fs::read(&receipt_path)?)?;
+        assert_eq!(
+            receipt_val["statement_diff"].as_str(),
+            Some("skipped_identical_statement_inputs")
+        );
+        assert!(
+            receipt_val["statement_diff_base_tree"]
+                .as_str()
+                .is_some_and(is_full_hex_git_oid),
+            "expected clean base tree OID in receipt: {receipt_val}"
+        );
+        assert!(
+            receipt_val["statement_diff_head_tree"]
+                .as_str()
+                .is_some_and(is_full_hex_git_oid),
+            "expected clean head tree OID in receipt: {receipt_val}"
+        );
+        crate::receipt::verify_receipt_file(&receipt_path, None, None)
+            .context("verify-receipt must accept fast-path receipt")?;
+
+        // Tampering with `statement_diff` must fail cryptographic receipt verification.
+        let mut tampered_val = receipt_val.clone();
+        tampered_val["statement_diff"] = serde_json::json!("forged");
+        let tampered_path = tree.root.join("receipt_tampered.json");
+        fs::write(&tampered_path, serde_json::to_vec_pretty(&tampered_val)?)?;
+        assert!(
+            crate::receipt::verify_receipt_file(&tampered_path, None, None).is_err(),
+            "tampered statement_diff must fail receipt BLAKE3 check"
+        );
+
+        // Verify `csimp_entries` returned by fast path matches the slow path (`HEAD` with a
+        // synthetic untracked `.lean` ignored? Compare fast path vs slow path after a no-op
+        // comment edit in `lakefile.toml`).
+        let KernelStatementDiffOutcome {
+            statement_edited_theorems: fast_changed,
+            active_csimp_entries: fast_csimp,
+            fast_path_meta: fast_meta,
+        } = kernel_statement_changes_and_csimp_with_trust(
+            &store,
+            &tree.project,
+            &base_sha,
+            None,
+            None,
+            &[],
+        )?;
+        assert!(fast_changed.is_empty());
+        assert!(fast_meta.is_some());
+        assert!(
+            !fast_csimp.is_empty(),
+            "fast path must still populate active csimp_entries"
+        );
+
+        // Trigger slow path via benign comment in `lakefile.toml` and confirm identical csimp_entries.
+        let orig_lakefile = fs::read_to_string(tree.project.join("lakefile.toml"))?;
+        fs::write(
+            tree.project.join("lakefile.toml"),
+            format!("{orig_lakefile}# trigger slow path\n"),
+        )?;
+        let KernelStatementDiffOutcome {
+            statement_edited_theorems: slow_changed,
+            active_csimp_entries: slow_csimp,
+            fast_path_meta: slow_meta,
+        } = kernel_statement_changes_and_csimp_with_trust(
+            &store,
+            &tree.project,
+            &base_sha,
+            None,
+            None,
+            &[],
+        )?;
+        assert!(slow_meta.is_none(), "lakefile.toml edit must take slow path");
+        assert!(slow_changed.is_empty());
+        assert_eq!(
+            fast_csimp, slow_csimp,
+            "fast path and slow path must produce identical csimp_entries"
+        );
+        Ok(())
+    }
+
+    /// T2: docs-only PR with a disallowed axiom present in BOTH base and HEAD must still fail
+    /// KernelGate (`policy.audit(&after)?` is never skipped by the fast path).
+    #[test]
+    fn test_fastpath_t2_docs_only_pr_with_disallowed_axiom_still_fails_kernel_gate() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t2_disallowed_ax",
+            &[(
+                "P/Main.lean",
+                "axiom forbiddenInBoth : False\ntheorem t : True := trivial\n",
+            )],
+        )?;
+        // Non-empty allowlist (not naming `forbiddenInBoth`) defers syntax hygiene so the test
+        // specifically proves `policy.audit(&after)?` runs on the fast path and rejects `forbiddenInBoth`.
+        fs::write(
+            tree.project.join("turbo-lean.toml"),
+            "[axioms]\nallow = [\"someOtherAllowedAx\"]\n",
+        )?;
+        fs::write(tree.project.join("README.md"), "# v1\n")?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        fs::write(tree.project.join("README.md"), "# v2\n")?;
+        git_commit_all(&tree.project, "docs_only")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(true),
+            "docs-only PR must satisfy statement_inputs_identical"
+        );
+        let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let err = kernel_statement_changes_and_csimp_with_trust(
+            &store,
+            &tree.project,
+            &base_sha,
+            None,
+            None,
+            &[],
+        )
+        .expect_err("disallowed axiom must still fail KernelGate even on fast path");
+        let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hits_after,
+            hits_before + 1,
+            "fast path was entered before policy.audit rejected the disallowed axiom"
+        );
+        assert!(
+            format!("{err:#}").contains("forbiddenInBoth"),
+            "expected error naming forbiddenInBoth, got: {err:#}"
+        );
+        Ok(())
+    }
+
+    /// T3: edits to `lakefile.lean`, `lakefile.toml`, `lake-manifest.json`, `lean-toolchain`, or
+    /// `turbo-lean.toml` must each fail `statement_inputs_identical` and take the slow path.
+    #[test]
+    fn test_fastpath_t3_config_and_manifest_edits_take_slow_path() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_fastpath_t3_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            let tc = include_str!("../../../lean/lean-toolchain");
+            fs::write(proj.join("lean-toolchain"), tc)?;
+            fs::write(proj.join(".gitignore"), ".lake/\n")?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage fixture\nlean_lib P\n",
+            )?;
+            fs::write(
+                proj.join("lake-manifest.json"),
+                r#"{"version":"1.2.0","packagesDir":".lake/packages","packages":[]}"#,
+            )?;
+            fs::write(proj.join("turbo-lean.toml"), "[axioms]\nallow = []\n")?;
+            fs::write(proj.join("P/Main.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(proj.join("README.md"), "v1\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_rev_head(&proj)?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+
+            // Control: docs-only commit passes.
+            fs::write(proj.join("README.md"), "v2\n")?;
+            git_commit_all(&proj, "docs")?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_sha, &cfg),
+                Some(true)
+            );
+            git_reset_hard(&proj, &base_sha)?;
+
+            let cases: &[(&str, &str)] = &[
+                (
+                    "lakefile.lean",
+                    "import Lake\nopen Lake DSL\npackage fixture\nlean_lib P\n-- edited\n",
+                ),
+                (
+                    "lake-manifest.json",
+                    "{\"version\":\"1.2.0\",\"packagesDir\":\".lake/packages\",\"packages\":[]}\n",
+                ),
+                ("lean-toolchain", &format!("{}\n", tc.trim())),
+                ("turbo-lean.toml", "[axioms]\nallow = []\n# edited\n"),
+            ];
+            for (fname, new_content) in cases {
+                // Ensure content actually differs from base so git commits it.
+                let orig = fs::read_to_string(proj.join(fname))?;
+                let patched = if orig == *new_content {
+                    format!("{new_content} ")
+                } else {
+                    (*new_content).to_string()
+                };
+                fs::write(proj.join(fname), patched)?;
+                git_commit_all(&proj, &format!("edit_{fname}"))?;
+                let cur_cfg = crate::module_builder::resolve_project_config(&proj)?;
+                assert_eq!(
+                    statement_inputs_identical(&store, &proj, &proj, &base_sha, &cur_cfg),
+                    Some(false),
+                    "editing {fname} must force slow path"
+                );
+                git_reset_hard(&proj, &base_sha)?;
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// T4: modifying a non-Lean Lake `input_file` must fail `statement_inputs_identical` and take
+    /// the slow path.
+    #[test]
+    fn test_fastpath_t4_non_lean_lake_input_file_takes_slow_path() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_fastpath_t4_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::create_dir_all(proj.join("data"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(proj.join(".gitignore"), ".lake/\n")?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage fixture\nlean_lib P\ninput_file specData where\n  path := \"data/spec.txt\"\n",
+            )?;
+            fs::write(proj.join("P/Main.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(proj.join("data/spec.txt"), "v1\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_rev_head(&proj)?;
+
+            fs::write(proj.join("data/spec.txt"), "v2\n")?;
+            git_commit_all(&proj, "edit_input_file")?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_sha, &cfg),
+                Some(false),
+                "modifying Lake input_file data/spec.txt must force slow path"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// T5: a `.lean` file using `include_str` on a non-Lean file must force the slow path when
+    /// that file is modified AND detect the resulting kernel statement change!
+    #[test]
+    fn test_fastpath_t5_include_str_target_edit_takes_slow_path_and_detects_stmt_change(
+    ) -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t5_include_str",
+            &[
+                ("P/data.txt", "hello"),
+                (
+                    "P/Main.lean",
+                    "theorem include_stmt : (include_str \"data.txt\") = (include_str \"data.txt\") := rfl\n",
+                ),
+            ],
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        // Modify ONLY the non-Lean `include_str` target `P/data.txt`.
+        fs::write(tree.project.join("P/data.txt"), "world")?;
+        git_commit_all(&tree.project, "edit_include_str_target")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "modifying include_str target must fail statement_inputs_identical"
+        );
+
+        let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let KernelStatementDiffOutcome {
+            statement_edited_theorems: changed,
+            fast_path_meta: fp_meta,
+            ..
+        } = kernel_statement_changes_and_csimp_with_trust(
+            &store,
+            &tree.project,
+            &base_sha,
+            None,
+            None,
+            &[],
+        )?;
+        let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hits_after, hits_before,
+            "include_str target edit must NOT hit identical-statement-inputs fast path"
+        );
+        assert!(fp_meta.is_none());
+        assert!(
+            changed.iter().any(|c| c.contains("include_stmt")),
+            "slow path must detect kernel statement change in include_stmt, got: {changed:?}"
+        );
+        Ok(())
+    }
+
+    /// T6: ANY untracked `.lean` file in the worktree (outside `.lake/`, even if listed in
+    /// `[project] exclude`) with an identical committed tree must force the slow path
+    /// (`statement_inputs_identical == Some(false)`).
+    #[test]
+    fn test_fastpath_t6_untracked_lean_file_in_worktree_takes_slow_path() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t6_untracked",
+            &[("P/Main.lean", "theorem ok : True := trivial\n")],
+        )?;
+        fs::write(
+            tree.project.join("turbo-lean.toml"),
+            "[project]\nexclude = [\"scripts\", \"PrintAxioms.lean\"]\n",
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(true),
+            "clean worktree at base must pass statement_inputs_identical"
+        );
+
+        // Even untracked `.lean` files matched by `[project] exclude` must fail closed (F4: a
+        // tracked module could import them).
+        let excl_root = tree.project.join("PrintAxioms.lean");
+        fs::write(&excl_root, "theorem gen_print : True := trivial\n")?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "untracked .lean file must fail closed even when matched by [project] exclude"
+        );
+        fs::remove_file(&excl_root)?;
+
+        let untracked = tree.project.join("P/Untracked.lean");
+        fs::write(&untracked, "axiom sneak : False\n")?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "untracked .lean file in worktree must fail statement_inputs_identical"
+        );
+
+        fs::remove_file(&untracked)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(true)
+        );
+        Ok(())
+    }
+
+    /// T7: a gitlink/submodule entry (mode `160000`) or symlink change (mode `120000`) must force
+    /// the slow path.
+    #[test]
+    fn test_fastpath_t7_gitlink_submodule_and_symlink_take_slow_path() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t7_gitlink",
+            &[("P/Main.lean", "theorem ok : True := trivial\n")],
+        )?;
+        fs::write(tree.project.join("README.md"), "base\n")?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+
+        // Commit a mode-160000 gitlink entry.
+        let fake_oid = "1111111111111111111111111111111111111111";
+        let st_idx = Command::new("git")
+            .args([
+                "-C",
+                &tree.project.to_string_lossy(),
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{fake_oid},submod"),
+            ])
+            .status()?;
+        anyhow::ensure!(st_idx.success(), "git update-index 160000 failed");
+        let st_cm = Command::new("git")
+            .args([
+                "-C",
+                &tree.project.to_string_lossy(),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "add_gitlink",
+            ])
+            .status()?;
+        anyhow::ensure!(st_cm.success(), "git commit gitlink failed");
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "mode-160000 gitlink commit must fail statement_inputs_identical"
+        );
+
+        // F3 hardening: empty or flag-like `--base` must fail closed immediately.
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, "", &cfg),
+            Some(false)
+        );
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, "--all", &cfg),
+            Some(false)
+        );
+
+        // Reset and test a mode-120000 symlink commit.
+        git_reset_hard(&tree.project, &base_sha)?;
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("README.md", tree.project.join("README_LINK.md"))?;
+            git_commit_all(&tree.project, "add_symlink")?;
+            assert_eq!(
+                statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+                Some(false),
+                "mode-120000 symlink commit must fail statement_inputs_identical"
+            );
+        }
+
+        // F2: submodule unchanged in git between base and HEAD, but checked out at a different
+        // commit locally (or dirty locally) -> must take slow path!
+        git_reset_hard(&tree.project, &base_sha)?;
+        let sub_origin = tree.root.join("sub_origin");
+        fs::create_dir_all(&sub_origin)?;
+        fs::write(sub_origin.join("data.txt"), "sub_v1\n")?;
+        git_init_and_commit(&sub_origin, "sub_v1")?;
+        let sub_v1 = git_rev_head(&sub_origin)?;
+        fs::write(sub_origin.join("data.txt"), "sub_v2\n")?;
+        git_commit_all(&sub_origin, "sub_v2")?;
+        let sub_v2 = git_rev_head(&sub_origin)?;
+
+        let sub_work = tree.project.join("submod");
+        let st_clone = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                &sub_origin.to_string_lossy(),
+                &sub_work.to_string_lossy(),
+            ])
+            .status()?;
+        anyhow::ensure!(st_clone.success(), "git clone submod failed");
+        let st_co1 = Command::new("git")
+            .args(["-C", &sub_work.to_string_lossy(), "checkout", "-q", &sub_v1])
+            .status()?;
+        anyhow::ensure!(st_co1.success(), "git checkout sub_v1 failed");
+        let st_idx2 = Command::new("git")
+            .args([
+                "-C",
+                &tree.project.to_string_lossy(),
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_v1},submod"),
+            ])
+            .status()?;
+        anyhow::ensure!(st_idx2.success(), "git update-index submod failed");
+        let st_cm2 = Command::new("git")
+            .args([
+                "-C",
+                &tree.project.to_string_lossy(),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "base_with_submod",
+            ])
+            .status()?;
+        anyhow::ensure!(st_cm2.success(), "git commit base_with_submod failed");
+        let base_with_sub = git_rev_head(&tree.project)?;
+
+        // Docs-only commit leaving `submod` unchanged in git.
+        fs::write(tree.project.join("README.md"), "docs v2\n")?;
+        let st_add_rm = Command::new("git")
+            .args(["-C", &tree.project.to_string_lossy(), "add", "README.md"])
+            .status()?;
+        anyhow::ensure!(st_add_rm.success(), "git add README.md failed");
+        let st_cm_docs = Command::new("git")
+            .args([
+                "-C",
+                &tree.project.to_string_lossy(),
+                "commit",
+                "-q",
+                "--no-gpg-sign",
+                "-m",
+                "docs_only_with_submod",
+            ])
+            .status()?;
+        anyhow::ensure!(st_cm_docs.success(), "git commit docs_only_with_submod failed");
+
+        // Control: submodule clean at its exact pinned OID (`sub_v1`) passes.
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_with_sub, &cfg),
+            Some(true),
+            "clean submodule at exact pinned OID must pass statement_inputs_identical"
+        );
+
+        // Locally move submodule to `sub_v2` (unchanged in git between base and HEAD!) -> fail closed.
+        let st_co2 = Command::new("git")
+            .args(["-C", &sub_work.to_string_lossy(), "checkout", "-q", &sub_v2])
+            .status()?;
+        anyhow::ensure!(st_co2.success(), "git checkout sub_v2 failed");
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_with_sub, &cfg),
+            Some(false),
+            "locally moved submodule (different HEAD commit) must force slow path"
+        );
+
+        // Move back to `sub_v1` and dirty a file inside the submodule -> fail closed.
+        let st_co1_back = Command::new("git")
+            .args(["-C", &sub_work.to_string_lossy(), "checkout", "-q", &sub_v1])
+            .status()?;
+        anyhow::ensure!(st_co1_back.success(), "git checkout sub_v1 back failed");
+        fs::write(sub_work.join("data.txt"), "dirty_local\n")?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_with_sub, &cfg),
+            Some(false),
+            "locally dirty submodule must force slow path"
+        );
+        Ok(())
+    }
+
+    /// T8: `--mode untrusted` must NEVER take the identical-statement-inputs fast path even on a
+    /// docs-only PR where trusted mode would take it.
+    #[test]
+    fn test_fastpath_t8_untrusted_mode_never_takes_fast_path() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t8_untrusted",
+            &[("P/Main.lean", "theorem ok : 1 + 1 = 2 := rfl\n")],
+        )?;
+        fs::write(tree.project.join("README.md"), "# v1\n")?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        fs::write(tree.project.join("README.md"), "# v2\n")?;
+        git_commit_all(&tree.project, "docs_only")?;
+
+        let mut store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(true),
+            "fixture must qualify in trusted mode so T8 proves untrusted mode explicitly refuses it"
+        );
+
+        let fake_bwrap =
+            crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(&tree.root)?;
+        let _bwrap =
+            crate::module_builder::ScopedTestBwrapOverride::set(fake_bwrap.to_string_lossy());
+        let receipt_path = tree.root.join("untrusted_receipt.json");
+        let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        run_pr_verify_command(
+            &mut store,
+            true,
+            tree.project.clone(),
+            base_sha,
+            "untrusted".into(),
+            true,
+            Some(receipt_path.clone()),
+            None,
+            None,
+            None,
+            false,
+            0,
+            None,
+        )?;
+        let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hits_after, hits_before,
+            "--mode untrusted must NEVER take the identical-statement-inputs fast path"
+        );
+        let receipt_val: serde_json::Value = serde_json::from_slice(&fs::read(&receipt_path)?)?;
+        assert!(
+            receipt_val.get("statement_diff").is_none(),
+            "untrusted receipt must not carry skipped statement_diff metadata: {receipt_val}"
+        );
+        Ok(())
+    }
+
+    /// T9 (F1): an elaborator reads an undeclared non-Lean data file via `IO.FS.readFile`; a PR
+    /// modifying ONLY that file must NOT take the fast path and must detect the resulting kernel
+    /// statement change!
+    #[test]
+    fn test_fastpath_t9_elab_io_read_undeclared_file_takes_slow_path_and_detects_stmt_change(
+    ) -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t9_elab_io_read",
+            &[
+                ("spec/table.json", "v1\n"),
+                (
+                    "P/Main.lean",
+                    "import Lean\nopen Lean Elab Term\nelab \"read_table_str\" : term => do\n  let s ← IO.FS.readFile \"spec/table.json\"\n  return mkStrLit s\ntheorem table_stmt : (read_table_str) = (read_table_str) := rfl\n",
+                ),
+            ],
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        // PR modifies ONLY the undeclared `spec/table.json` file (0 Lean edits, 0 Lake inputs).
+        fs::write(tree.project.join("spec/table.json"), "v2\n")?;
+        git_commit_all(&tree.project, "edit_undeclared_table")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "project with elab calling IO.FS.readFile must fail closed in statement_inputs_identical"
+        );
+
+        let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let KernelStatementDiffOutcome {
+            statement_edited_theorems: changed,
+            fast_path_meta,
+            ..
+        } = kernel_statement_changes_and_csimp_with_trust(
+            &store,
+            &tree.project,
+            &base_sha,
+            None,
+            None,
+            &[],
+        )?;
+        let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hits_after, hits_before,
+            "T9: elab IO.FS.readFile edit must NOT hit identical-statement-inputs fast path"
+        );
+        assert!(fast_path_meta.is_none());
+        assert!(
+            changed.iter().any(|c| c.contains("table_stmt")),
+            "T9: slow path must detect kernel statement change in table_stmt, got: {changed:?}"
+        );
+        Ok(())
+    }
+
+    /// T10 (F4): a gitignored generated `.lean` file (e.g., `P/Generated.lean` imported by tracked
+    /// `P/Main.lean`, or a `.lean` file inside a gitignored directory) must force the slow path
+    /// (`statement_inputs_identical == Some(false)`) rather than falsely skipping statement diffing.
+    #[test]
+    fn test_fastpath_t10_gitignored_generated_lean_file_takes_slow_path() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "fastpath_t10_gitignored_lean",
+            &[
+                (
+                    "P/Main.lean",
+                    "import P.Generated\ntheorem gen_stmt : genVal = genVal := rfl\n",
+                ),
+                ("P/Generated.lean", "def genVal : Nat := 1\n"),
+            ],
+        )?;
+        // Gitignore `P/Generated.lean` and `gen/` so `git status --porcelain` omits them.
+        fs::write(
+            tree.project.join(".gitignore"),
+            ".lake/\nP/Generated.lean\ngen/\n",
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        // Regenerate gitignored `P/Generated.lean` with a different definition (`1` -> `2`) while
+        // committing only a docs change.
+        fs::write(tree.project.join("P/Generated.lean"), "def genVal : Nat := 2\n")?;
+        fs::write(tree.project.join("README.md"), "# docs v2\n")?;
+        git_commit_all(&tree.project, "docs_only_with_gitignored_gen")?;
+
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "T10: gitignored P/Generated.lean must force slow path"
+        );
+        let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let res = kernel_statement_changes_and_csimp_with_trust(
+            &store,
+            &tree.project,
+            &base_sha,
+            None,
+            None,
+            &[],
+        );
+        let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            hits_after, hits_before,
+            "T10: gitignored P/Generated.lean must NEVER hit fast path"
+        );
+        assert!(
+            res.is_err(),
+            "T10: slow path base build must fail closed when tracked P/Main.lean imports untracked gitignored P/Generated.lean instead of returning false green"
+        );
+
+        // Also test a `.lean` file inside a gitignored directory (`gen/Auto.lean`) when tracked
+        // `P/Main.lean` is self-contained: must still fail `statement_inputs_identical` and take
+        // the slow path (`fast_path_meta.is_none()`).
+        fs::remove_file(tree.project.join("P/Generated.lean"))?;
+        fs::write(
+            tree.project.join("P/Main.lean"),
+            "theorem self_ok : 1 + 1 = 2 := rfl\n",
+        )?;
+        git_commit_all(&tree.project, "self_contained_base")?;
+        let base_sha2 = git_rev_head(&tree.project)?;
+        tree.lake(&["build", "P"])?;
+
+        // Clean control passes.
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha2, &cfg),
+            Some(true)
+        );
+        fs::create_dir_all(tree.project.join("gen"))?;
+        fs::write(
+            tree.project.join("gen/Auto.lean"),
+            "theorem auto_gen : 1 = 1 := rfl\n",
+        )?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha2, &cfg),
+            Some(false),
+            "T10: gitignored directory containing .lean file must force slow path"
+        );
+        let hits_before2 = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+        let KernelStatementDiffOutcome { fast_path_meta, .. } =
+            kernel_statement_changes_and_csimp_with_trust(
+                &store,
+                &tree.project,
+                &base_sha2,
+                None,
+                None,
+                &[],
+            )?;
+        assert_eq!(
+            IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst),
+            hits_before2
+        );
+        assert!(fast_path_meta.is_none());
+
+        // F5: gitignored `.lean` file inside an in-repo path dependency (`deps/foo/Foo/Gen.lean`)
+        // MUST NOT be skipped by the `packages_dir` filter and must fail closed (`Some(false)`).
+        fs::remove_dir_all(tree.project.join("gen"))?;
+        let dep_dir = tree.project.join("deps/foo");
+        fs::create_dir_all(dep_dir.join("Foo"))?;
+        fs::write(
+            dep_dir.join("lean-toolchain"),
+            include_str!("../../../lean/lean-toolchain"),
+        )?;
+        fs::write(
+            dep_dir.join("lakefile.toml"),
+            "name = \"foo\"\n[[lean_lib]]\nname = \"Foo\"\nglobs = [\"Foo.+\"]\n",
+        )?;
+        fs::write(dep_dir.join("Foo/Base.lean"), "def fooBase : Nat := 1\n")?;
+        fs::write(
+            tree.project.join("lakefile.toml"),
+            "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"foo\"\npath = \"deps/foo\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+        )?;
+        fs::write(
+            tree.project.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "path",
+                        "scope": "",
+                        "name": "foo",
+                        "dir": "deps/foo",
+                        "manifestFile": "lake-manifest.json",
+                        "inherited": false,
+                        "configFile": "lakefile.toml"
+                    }
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            tree.project.join(".gitignore"),
+            ".lake/\ndeps/foo/Foo/Gen.lean\n",
+        )?;
+        git_commit_all(&tree.project, "add_in_repo_path_dep")?;
+        let base_sha3 = git_rev_head(&tree.project)?;
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let cfg3 = crate::module_builder::resolve_project_config(&tree.project)?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha3, &cfg3),
+            Some(true),
+            "T10 (F5): clean in-repo path dep control must pass"
+        );
+        fs::write(dep_dir.join("Foo/Gen.lean"), "def fooGen : Nat := 99\n")?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha3, &cfg3),
+            Some(false),
+            "T10 (F5): gitignored .lean file inside in-repo path dep must fail closed"
+        );
+        Ok(())
+    }
+
+    /// K1: toggling `[host_effects] trust` changes `standalone_statement_olean_action_key` (v7 +
+    /// `current_kernel_policy_digest()`), and unlisted modules remain fail-closed (`None`).
+    #[test]
+    fn test_standalone_cas_k1_host_effects_trust_changes_key_v7() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, _base_sha) = setup_pinned_host_effect_dep_workspace(
+            "k1",
+            "import Lean\nelab \"io_mac\" : term => do let _ : System.FilePath → IO String := IO.FS.readFile; pure (Lean.mkNatLit 1)\ndef depVal : Nat := 1\n",
+            "import DepPkg.Elab\ndef libVal : Nat := depVal\n",
+            "import P.Lib\ntheorem check_ok : libVal = 1 := rfl\n",
+            None,
+            true,
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+            let src_str = fs::read_to_string(proj.join("Standalone/Check.lean"))?;
+            let imps = vec!["P.Lib".to_string()];
+
+            let prev = std::env::var_os(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            let k_untrusted = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.Check",
+                Path::new("Standalone/Check.lean"),
+                &src_str,
+                &imps,
+                None,
+            );
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "DepPkg.*");
+            let k_trust1 = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.Check",
+                Path::new("Standalone/Check.lean"),
+                &src_str,
+                &imps,
+                None,
+            );
+            std::env::set_var(
+                crate::splitter::TRUSTED_HOST_EFFECTS_ENV,
+                "DepPkg.*,OtherDep.*",
+            );
+            let k_trust2 = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.Check",
+                Path::new("Standalone/Check.lean"),
+                &src_str,
+                &imps,
+                None,
+            );
+            match prev {
+                Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+            }
+
+            assert!(
+                k_untrusted.is_none(),
+                "untrusted dep with elab IO.FS.readFile must fail closed (None)"
+            );
+            let k1 = k_trust1.expect("trusted clean pinned dep must yield standalone CAS key");
+            let k2 = k_trust2.expect("expanded trust list must also yield standalone CAS key");
+            assert_ne!(
+                k1, k2,
+                "toggling [host_effects] trust must change standalone v7 action key via policy digest"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// K2: root-package dep with `elab` doing `IO.FS.readFile` -> `None` (even when glob matches);
+    /// pure `macro` in root-package dep -> `Some`.
+    #[test]
+    fn test_standalone_cas_k2_root_pkg_elab_io_none_vs_pure_macro_some() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_k2_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::create_dir_all(proj.join("Standalone"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+            )?;
+            fs::write(
+                proj.join("P/ElabIo.lean"),
+                "import Lean\nelab \"bad_root_io\" : term => do let _ : System.FilePath → IO String := IO.FS.readFile; pure (Lean.mkNatLit 1)\n",
+            )?;
+            fs::write(
+                proj.join("P/PureMacro.lean"),
+                "macro \"pure_one\" : term => `(1)\n",
+            )?;
+            let built = Command::new("lake")
+                .args(["build", "P"])
+                .current_dir(&proj)
+                .output()?;
+            anyhow::ensure!(
+                built.status.success(),
+                "lake build P failed in K2:\n{}\n{}",
+                String::from_utf8_lossy(&built.stdout),
+                String::from_utf8_lossy(&built.stderr)
+            );
+
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+
+            let prev = std::env::var_os(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "P.*");
+            let k_io = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.CheckIo",
+                Path::new("Standalone/CheckIo.lean"),
+                "import P.ElabIo\ntheorem t : True := trivial\n",
+                &["P.ElabIo".to_string()],
+                None,
+            );
+            let k_macro = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.CheckMacro",
+                Path::new("Standalone/CheckMacro.lean"),
+                "import P.PureMacro\ntheorem t : True := trivial\n",
+                &["P.PureMacro".to_string()],
+                None,
+            );
+            match prev {
+                Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+            }
+
+            assert!(
+                k_io.is_none(),
+                "root-package module with elab IO.FS.readFile must NEVER be trusted -> None"
+            );
+            assert!(
+                k_macro.is_some(),
+                "root-package module with pure macro (no host effects) must return Some"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// K3: trusted glob on a dirty pinned checkout must fail closed (`None` in standalone key AND
+    /// `dep_package_has_disallowed_elab_host_effects == true` in Gate A).
+    #[test]
+    fn test_standalone_cas_k3_dirty_pinned_checkout_fails_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, dep_dir, _base_sha) = setup_pinned_host_effect_dep_workspace(
+            "k3",
+            "import Lean\nelab \"io_mac\" : term => do let _ : System.FilePath → IO String := IO.FS.readFile; pure (Lean.mkNatLit 1)\ndef depVal : Nat := 1\n",
+            "import DepPkg.Elab\ndef libVal : Nat := depVal\n",
+            "import P.Lib\ntheorem check_ok : libVal = 1 := rfl\n",
+            None,
+            true,
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+            let src_str = fs::read_to_string(proj.join("Standalone/Check.lean"))?;
+            let imps = vec!["P.Lib".to_string()];
+
+            let prev = std::env::var_os(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "DepPkg.*");
+
+            let clean_key = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.Check",
+                Path::new("Standalone/Check.lean"),
+                &src_str,
+                &imps,
+                None,
+            );
+            let clean_gate_a = dep_package_has_disallowed_elab_host_effects(&cfg, &cfg.dep_pkgs[0]);
+
+            // Dirty the pinned dependency checkout and advance the memo window (as a fresh CLI run does).
+            fs::write(dep_dir.join("DepPkg/ExtraDirty.lean"), "def dirty := 1\n")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let dirty_key = standalone_statement_olean_action_key(
+                &cfg,
+                &pkg,
+                "Standalone.Check",
+                Path::new("Standalone/Check.lean"),
+                &src_str,
+                &imps,
+                None,
+            );
+            let dirty_gate_a = dep_package_has_disallowed_elab_host_effects(&cfg, &cfg.dep_pkgs[0]);
+
+            match prev {
+                Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+            }
+
+            assert!(clean_key.is_some(), "clean pinned dep must yield Some");
+            assert!(!clean_gate_a, "clean pinned dep must pass Gate A");
+            assert!(
+                dirty_key.is_none(),
+                "dirty pinned dep must fail closed (None) even when glob matches"
+            );
+            assert!(
+                dirty_gate_a,
+                "dirty pinned dep must fail closed in Gate A even when glob matches"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// K4: `[host_effects] trust` added only in HEAD `turbo-lean.toml` (not at `--base`) must have
+    /// no effect in `pr-verify` (`StatementPolicy::at` pins `--base`).
+    #[test]
+    fn test_standalone_cas_k4_head_only_host_effects_trust_has_no_effect() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, base_sha) = setup_pinned_host_effect_dep_workspace(
+            "k4",
+            "import Lean\nelab \"io_mac\" : term => do let _ : System.FilePath → IO String := IO.FS.readFile; pure (Lean.mkNatLit 1)\ndef depVal : Nat := 1\n",
+            "import DepPkg.Elab\ndef libVal : Nat := depVal\n",
+            "import P.Lib\ntheorem check_ok : libVal = 1 := rfl\n",
+            Some("[axioms]\nallow = []\n"),
+            true,
+        )?;
+        let run = || -> Result<()> {
+            // HEAD PR tries to add `[host_effects] trust = ["DepPkg.*"]` in `turbo-lean.toml`.
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[axioms]\nallow = []\n[host_effects]\ntrust = [\"DepPkg.*\"]\n",
+            )?;
+            git_commit_all(&proj, "head_adds_host_effects_trust")?;
+
+            let policy = StatementPolicy::at(&proj, &base_sha);
+            assert!(
+                policy.host_effects.is_empty(),
+                "StatementPolicy::at(base) must ignore HEAD-only [host_effects] trust"
+            );
+            let prev = std::env::var_os(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "DepPkg.*");
+            let key_under_base_policy = {
+                let _policy_guard = StatementPolicyEnvGuard::enter(&policy);
+                assert!(
+                    !crate::splitter::host_effects_trusted("DepPkg.Elab"),
+                    "StatementPolicyEnvGuard must scrub process env when base has no host_effects trust"
+                );
+                let cfg = crate::module_builder::resolve_project_config(&proj)?;
+                let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+                let src_str = fs::read_to_string(proj.join("Standalone/Check.lean"))?;
+                standalone_statement_olean_action_key(
+                    &cfg,
+                    &pkg,
+                    "Standalone.Check",
+                    Path::new("Standalone/Check.lean"),
+                    &src_str,
+                    &["P.Lib".to_string()],
+                    None,
+                )
+            };
+            match prev {
+                Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+            }
+            assert!(
+                key_under_base_policy.is_none(),
+                "HEAD-only [host_effects] trust must not enable standalone CAS key"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// K5: a standalone module that itself uses `include_str` / `include_str?` / `include_bin` /
+    /// `include_bin?` must always return `None` (never trusted, never cached).
+    #[test]
+    fn test_standalone_cas_k5_standalone_self_include_str_and_bin_always_none() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_k5_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+            )?;
+            fs::write(proj.join("P/Lib.lean"), "def x : Nat := 1\n")?;
+            let built = Command::new("lake")
+                .args(["build", "P"])
+                .current_dir(&proj)
+                .output()?;
+            anyhow::ensure!(
+                built.status.success(),
+                "lake build P failed in K5:\n{}\n{}",
+                String::from_utf8_lossy(&built.stdout),
+                String::from_utf8_lossy(&built.stderr)
+            );
+
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+            let prev = std::env::var_os(crate::splitter::TRUSTED_HOST_EFFECTS_ENV);
+            std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, "*");
+
+            // Positive control: clean standalone module importing P.Lib returns Some.
+            assert!(
+                standalone_statement_olean_action_key(
+                    &cfg,
+                    &pkg,
+                    "Standalone.Clean",
+                    Path::new("Standalone/Clean.lean"),
+                    "import P.Lib\ntheorem clean_ok : x = 1 := rfl\n",
+                    &["P.Lib".to_string()],
+                    None,
+                )
+                .is_some(),
+                "clean standalone module without include_str/include_bin must return Some"
+            );
+
+            for (label, src) in [
+                ("include_str", "import P.Lib\ndef s := include_str \"a.txt\"\n"),
+                (
+                    "include_str?",
+                    "import P.Lib\ndef s := include_str? \"a.txt\"\n",
+                ),
+                ("include_bin", "import P.Lib\ndef b := include_bin \"a.bin\"\n"),
+                (
+                    "include_bin?",
+                    "import P.Lib\ndef b := include_bin? \"a.bin\"\n",
+                ),
+            ] {
+                let k = standalone_statement_olean_action_key(
+                    &cfg,
+                    &pkg,
+                    "Standalone.SelfInclude",
+                    Path::new("Standalone/SelfInclude.lean"),
+                    src,
+                    &["P.Lib".to_string()],
+                    None,
+                );
+                assert!(
+                    k.is_none(),
+                    "standalone module using {label} must always return None"
+                );
+            }
+
+            match prev {
+                Some(v) => std::env::set_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                None => std::env::remove_var(crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// K6 & K7: fresh `.lake/build` (zero on-disk standalone `.olean`s) with Gate A trusted pinned
+    /// dep:
+    /// - Run 1 compiles standalone module in `ov_lib` and publishes to CAS;
+    /// - Run 2 (K6) restores standalone `.olean` directly from CAS (`OVERLAY_STANDALONE_CAS_HITS`
+    ///   increments, `OVERLAY_STANDALONE_COMPILES` stays 0);
+    /// - Run 3 (K7) after tampering with the CAS blob on disk fails blake3 verification and falls
+    ///   back cleanly to compiling (`OVERLAY_STANDALONE_COMPILES` increments and succeeds).
+    #[test]
+    fn test_standalone_cas_k6_and_k7_overlay_cas_restore_and_tampered_blob_fallback() -> Result<()>
+    {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, base_sha) = setup_pinned_host_effect_dep_workspace(
+            "k6_k7",
+            "import Lean\nelab \"noop_io_val\" : term => do let _ : System.FilePath → IO String := IO.FS.readFile; pure (Lean.mkNatLit 42)\ndef depVal : Nat := 42\n",
+            "import DepPkg.Elab\ndef libVal : Nat := depVal\n",
+            "import P.Lib\ntheorem standalone_ok : libVal = 42 := rfl\n",
+            Some("[host_effects]\ntrust = [\"DepPkg.*\"]\n"),
+            true,
+        )?;
+        let run = || -> Result<()> {
+            // Ensure NO standalone `.olean` exists on disk in `.lake/build`.
+            let disk_standalone_olean = proj.join(".lake/build/lib/lean/Standalone/Check.olean");
+            assert!(
+                !disk_standalone_olean.exists(),
+                "test requires no on-disk standalone .olean in .lake/build"
+            );
+            // Docs-only PR commit so fast path + head overlay both run cleanly.
+            fs::write(proj.join("README.md"), "# docs change\n")?;
+            git_commit_all(&proj, "docs_only")?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+
+            // Run 1: cold CAS -> compiles standalone module once and publishes to CAS.
+            let ov_before1 = HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst);
+            let cas_before1 = OVERLAY_STANDALONE_CAS_HITS.load(std::sync::atomic::Ordering::SeqCst);
+            let cmp_before1 = OVERLAY_STANDALONE_COMPILES.load(std::sync::atomic::Ordering::SeqCst);
+            let KernelStatementDiffOutcome {
+                statement_edited_theorems: changed1,
+                fast_path_meta: fp1,
+                ..
+            } = kernel_statement_changes_and_csimp_with_trust(
+                &store,
+                &proj,
+                &base_sha,
+                None,
+                None,
+                &[],
+            )?;
+            assert!(changed1.is_empty());
+            assert!(fp1.is_some());
+            assert_eq!(
+                HEAD_OVERLAY_HITS.load(std::sync::atomic::Ordering::SeqCst),
+                ov_before1 + 1,
+                "Gate A must allow head overlay with trusted clean pinned dep"
+            );
+            assert_eq!(
+                OVERLAY_STANDALONE_CAS_HITS.load(std::sync::atomic::Ordering::SeqCst),
+                cas_before1,
+                "cold CAS must not report a standalone CAS hit"
+            );
+            assert_eq!(
+                OVERLAY_STANDALONE_COMPILES.load(std::sync::atomic::Ordering::SeqCst),
+                cmp_before1 + 1,
+                "cold CAS must compile standalone module once"
+            );
+            assert!(
+                !disk_standalone_olean.exists(),
+                "overlay must not pollute .lake/build with standalone .olean"
+            );
+
+            // Run 2 (K6): warm CAS, still zero on-disk standalone `.olean`s -> restores from CAS!
+            let cas_before2 = OVERLAY_STANDALONE_CAS_HITS.load(std::sync::atomic::Ordering::SeqCst);
+            let cmp_before2 = OVERLAY_STANDALONE_COMPILES.load(std::sync::atomic::Ordering::SeqCst);
+            let KernelStatementDiffOutcome {
+                statement_edited_theorems: changed2,
+                ..
+            } = kernel_statement_changes_and_csimp_with_trust(
+                &store,
+                &proj,
+                &base_sha,
+                None,
+                None,
+                &[],
+            )?;
+            assert!(changed2.is_empty());
+            assert_eq!(
+                OVERLAY_STANDALONE_CAS_HITS.load(std::sync::atomic::Ordering::SeqCst),
+                cas_before2 + 1,
+                "K6: warm CAS must restore standalone .olean directly into ov_lib"
+            );
+            assert_eq!(
+                OVERLAY_STANDALONE_COMPILES.load(std::sync::atomic::Ordering::SeqCst),
+                cmp_before2,
+                "K6: warm CAS hit must NOT recompile standalone module"
+            );
+
+            // K7: tamper with the stored standalone CAS blob on disk and verify blake3 check fails
+            // closed and falls back cleanly to compiling.
+            let policy = StatementPolicy::at(&proj, &base_sha);
+            let key = {
+                let _pg = StatementPolicyEnvGuard::enter(&policy);
+                let cfg = crate::module_builder::resolve_project_config(&proj)?;
+                let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+                let src_str = fs::read_to_string(proj.join("Standalone/Check.lean"))?;
+                standalone_statement_olean_action_key(
+                    &cfg,
+                    &pkg,
+                    "Standalone.Check",
+                    Path::new("Standalone/Check.lean"),
+                    &src_str,
+                    &["P.Lib".to_string()],
+                    None,
+                )
+                .expect("expected standalone CAS key under base policy")
+            };
+            let outs = store
+                .get_cached_action(&key, "trusted")?
+                .expect("expected cached standalone action in CAS");
+            let olean_entry = outs
+                .iter()
+                .find(|e| e.rel_path.ends_with(".olean"))
+                .expect("expected .olean entry in cached standalone outputs");
+            let blob_file = store.blob_path(&olean_entry.blob_hash);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&blob_file)?.permissions();
+                perms.set_mode(0o644);
+                fs::set_permissions(&blob_file, perms)?;
+            }
+            fs::write(&blob_file, b"TAMPERED_CORRUPT_OLEAN_BYTES")?;
+
+            let cas_before3 = OVERLAY_STANDALONE_CAS_HITS.load(std::sync::atomic::Ordering::SeqCst);
+            let cmp_before3 = OVERLAY_STANDALONE_COMPILES.load(std::sync::atomic::Ordering::SeqCst);
+            let KernelStatementDiffOutcome {
+                statement_edited_theorems: changed3,
+                ..
+            } = kernel_statement_changes_and_csimp_with_trust(
+                &store,
+                &proj,
+                &base_sha,
+                None,
+                None,
+                &[],
+            )?;
+            assert!(changed3.is_empty());
+            assert_eq!(
+                OVERLAY_STANDALONE_CAS_HITS.load(std::sync::atomic::Ordering::SeqCst),
+                cas_before3,
+                "K7: tampered CAS blob must fail blake3 check and NOT count as CAS hit"
+            );
+            assert_eq!(
+                OVERLAY_STANDALONE_COMPILES.load(std::sync::atomic::Ordering::SeqCst),
+                cmp_before3 + 1,
+                "K7: tampered CAS blob must fall back to compiling standalone module"
+            );
             Ok(())
         };
         let res = run();

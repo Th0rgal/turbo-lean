@@ -1632,9 +1632,30 @@ fn unquoted_has_elab_exec_trigger(unquoted: &str) -> bool {
 /// raw `Syntax.node*` ASTs). When `reject_pure_macros` is true, pure `MacroM` (`macro`,
 /// `macro_rules`, `@[macro]`) is also rejected.
 pub(crate) fn source_may_execute_elab_host_effects(src: &str, reject_pure_macros: bool) -> bool {
+    source_may_execute_elab_host_effects_inner(src, reject_pure_macros, false)
+}
+
+/// Like [`source_may_execute_elab_host_effects`] (`reject_pure_macros = false`), plus
+/// [`source_may_read_host_state`], while permitting pure `@[csimp]` theorems when no elaboration
+/// execution trigger, FFI/unsafe escape, or host-state read is present. Used by `pr-verify`'s
+/// identical-statement-inputs fast path where `policy.audit(&after)` still audits `[csimp]`.
+pub(crate) fn source_may_execute_elab_host_effects_for_fastpath(src: &str) -> bool {
+    source_may_execute_elab_host_effects_inner(src, false, true) || source_may_read_host_state(src)
+}
+
+fn source_may_execute_elab_host_effects_inner(
+    src: &str,
+    reject_pure_macros: bool,
+    allow_csimp: bool,
+) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let unquoted = clean.replace(['«', '»'], "");
+    let forbidden_attrs: &[&str] = if allow_csimp {
+        &["extern", "implemented_by"]
+    } else {
+        &["extern", "implemented_by", "csimp"]
+    };
     if unquoted_has_elab_exec_trigger(&unquoted)
         || [
             "unsafeCast",
@@ -1646,7 +1667,7 @@ pub(crate) fn source_may_execute_elab_host_effects(src: &str, reject_pure_macros
         ]
         .iter()
         .any(|w| contains_lean_ident_segment(&unquoted, w))
-        || contains_lean_attribute_word(&unquoted, &["extern", "implemented_by", "csimp"])
+        || contains_lean_attribute_word(&unquoted, forbidden_attrs)
     {
         return true;
     }
