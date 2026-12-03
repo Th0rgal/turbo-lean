@@ -281,6 +281,79 @@ def isStage1DHeapFieldExpr (env : Lean.Environment) (arch : TargetArch) (e : Lea
     if tyContainsUSize ty && !archSupportsUSize arch then false
     else isSupportedStage1BScalarOrTuple ty arch
 
+/-- H3.1-C1: a constructor field that has no runtime slot: a type former, a proposition or a type
+    lowering to `unit`. -/
+def isErasedFieldExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool :=
+  let dom := dom.consumeMData.headBeta
+  dom.getForallBody.isSort || exprCodomainIsProp (some env) dom || lowerImpureType dom (some env) == .unit
+
+/-- H3.1-C1: the relevant (runtime) field types of `cval` at parameters `args`, in order. Earlier
+    fields are instantiated with `lcErased`, so a dependent proof field (`isLt : val < n`) is
+    classified by its head. `none` when a field type cannot be classified: a field mentioning a
+    bound variable after instantiation, or a field whose head is not a constant, sort or `forall`. -/
+def relevantCtorFieldTypes? (env : Lean.Environment) (us : List Lean.Level) (args : List Lean.Expr)
+    (cval : Lean.ConstructorVal) : Option (List Lean.Expr) :=
+  let rec go : Nat → Lean.Expr → Option (List Lean.Expr)
+    | 0, _ => some []
+    | k + 1, .forallE _ dom body _ =>
+      let dom := dom.consumeMData.headBeta
+      let rest := go k (body.instantiate1 (Lean.mkConst ``lcErased))
+      if dom.hasLooseBVars then none
+      else if isErasedFieldExpr env dom then rest
+      else match dom.getAppFn with
+        | .const .. | .forallE .. => rest.map (dom :: ·)
+        | _ => none
+    | _, _ => none
+  let ty := if us.length == cval.levelParams.length then cval.type.instantiateLevelParams cval.levelParams us
+    else cval.type
+  go cval.numFields (instantiateInductExprParams args cval.numParams ty)
+
+/-- H3.1-C1: a field the Stage 1D record stores as an opaque boxed object slot: a fully applied,
+    safe inductive living in `Type` (never `Prop`, never a type former) whose lowered type is
+    `objPtr`/`taggedPtr`, and which is not a closure or signed integer. A single-constructor
+    non-recursive wrapper is unboxed by Lean when it has one relevant field (`Char`, `Fin n`,
+    `Subtype p`), so it is accepted only when that field is itself an opaque object (`Fin n` is
+    `Nat`; `Char` is `UInt32` and is rejected); a wrapper with no relevant field is rejected. -/
+def isStage1DOpaqueObjFieldExprAux (env : Lean.Environment) : Nat → Lean.Expr → Bool
+  | 0, _ => false
+  | fuel + 1, e =>
+    let e := e.consumeMData
+    if e.hasLooseBVars || isSignedScalarTypeExpr e ||
+       (isClosureOrRuntimeNatExpr e && !isRuntimeNatTypeExpr e) then false
+    else match e.getAppFn with
+      | .const declName _ =>
+        match env.find? declName with
+        | some (.inductInfo ival) =>
+          let inType := match ival.type.getForallBody with
+            | .sort u => u.isNeverZero
+            | _ => false
+          if !inType || ival.isUnsafe || e.getAppNumArgs != ival.numParams + ival.numIndices ||
+             ![LNIRType.objPtr, .taggedPtr].contains (lowerImpureType e (some env)) then false
+          else if Lean.Compiler.LCNF.isRuntimeBuiltinType declName then true
+          else if ival.ctors.length == 1 && !ival.isRec then
+            if ival.numIndices != 0 then false
+            else match ival.ctors.head?.bind env.find? with
+              | some (.ctorInfo cval) =>
+                let us := match e.getAppFn with | .const _ us => us | _ => []
+                match relevantCtorFieldTypes? env us e.getAppArgs.toList cval with
+                | some [] | none => false
+                | some [dom] => isStage1DOpaqueObjFieldExprAux env fuel dom
+                | some _ => true
+              | _ => false
+          else true
+        | some (.defnInfo dval) =>
+          -- A type abbreviation (`HashMap`, `IO.Ref`): unfold it once, within fuel.
+          if dval.levelParams.length != (match e.getAppFn with | .const _ us => us.length | _ => 0) then false
+          else
+            let us := match e.getAppFn with | .const _ us => us | _ => []
+            let body := (dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs
+            isStage1DOpaqueObjFieldExprAux env fuel body
+        | _ => false
+      | _ => false
+
+def isStage1DOpaqueObjFieldExpr (env : Lean.Environment) (e : Lean.Expr) : Bool :=
+  isStage1DOpaqueObjFieldExprAux env 4 e
+
 /-- Fuel-bounded H3.1 recogniser of a Stage 1D heap ADT. `fuel` bounds how many distinct
     inductives a field chain may visit; `seen` holds the inductives under inspection, so a
     recursive field (`MyList.cons _ (t : MyList)`) or a field of a sibling in the same mutual
@@ -305,7 +378,10 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
         match env.find? declName with
         | some (.inductInfo ival) =>
           if ival.numNested != 0 || ival.numIndices != 0 ||
-             ival.ctors.length < 2 || ival.ctors.length > 255 || args.length != ival.numParams then
+             ival.ctors.isEmpty || ival.ctors.length > 255 || args.length != ival.numParams ||
+             (ival.ctors.length == 1 &&
+              (lowerImpureType e (some env) != .objPtr || ival.isUnsafe || ival.isRec ||
+               !(match ival.type.getForallBody with | .sort u => u.isNeverZero | _ => false))) then
             false
           else
             let seen' := ival.all ++ declName :: seen
@@ -325,13 +401,22 @@ def isSupportedStage1DHeapAdtExprAux (env : Lean.Environment) (arch : TargetArch
                    -- C1.2: direct `UIntN`/`USize` fields live in `scalarFields` (`getCtorLayout` usize/scalar slots)
                    (isStage1DHeapFieldExpr env arch dom &&
                     [LNIRType.i8, .i16, .i32, .i64, .usize].contains (lowerImpureType dom (some env))) ||
-                   heapAdtField dom)
+                   heapAdtField dom || isStage1DOpaqueObjFieldExpr env dom)
               | _, _ => false
             let hasPayload := ival.ctors.any fun cName =>
               match env.find? cName with
               | some (.ctorInfo cval) => cval.numFields ≥ 1
               | _ => false
-            hasPayload && ival.ctors.all fun cName =>
+            -- H3.1-C1: Lean unboxes a single-constructor type with at most one relevant field.
+            let notTrivialRecord := ival.ctors.length ≥ 2 || ival.ctors.all fun cName =>
+              match env.find? cName with
+              | some (.ctorInfo cval) =>
+                let us := match fn with | .const _ us => us | _ => []
+                match relevantCtorFieldTypes? env us args cval with
+                | some fs => fs.length ≥ 2
+                | none => false
+              | _ => false
+            hasPayload && notTrivialRecord && ival.ctors.all fun cName =>
               match env.find? cName with
               | some (.ctorInfo cval) =>
                 cval.numFields ≤ 8 &&

@@ -346,8 +346,19 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         if ival.ctors.length == 1 && !ival.isRec && ival.numIndices == 0 && cval.numFields ≥ 1 && cval.numFields ≤ 8 then
           tupleStructCtors := tupleStructCtors ++ [(cname, cval.numFields)]
       if st.allowStage1DHeap && cval.numFields ≥ 1 && cval.numFields ≤ 8 then
-        if let some spec ← (try some <$> getRcCtorLayoutSpecM cname catch _ => pure none) then
-          ctorLayouts := ctorLayouts ++ [(cname, spec)]
+        -- H3.1-C1: a heap layout only for a constructor Lean really boxes; a trivial structure
+        -- (unboxed to its one relevant field) or an unknown verdict gets none.
+        let single := match env.find? cval.induct with
+          | some (.inductInfo ival) => ival.ctors.length == 1
+          | _ => false
+        let boxed ← if !single then pure true else try
+            let mono ← Lean.Compiler.LCNF.hasTrivialStructure? cval.induct
+            let imp ← Lean.Compiler.LCNF.hasTrivialImpureStructure? cval.induct
+            pure (mono.isNone && imp.isNone)
+          catch _ => pure false
+        if boxed then
+          if let some spec ← (try some <$> getRcCtorLayoutSpecM cname catch _ => pure none) then
+            ctorLayouts := ctorLayouts ++ [(cname, spec)]
   let mut typeOverrides : List (Lean.Expr × LNIRType) := []
   for e in typeExprs do
     let tyEnv := lowerImpureType e (some env)
