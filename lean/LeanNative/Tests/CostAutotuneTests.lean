@@ -289,4 +289,18 @@ def twoDeclMod : LNIRModule := { moduleName := "LeanNative.Tests.TwoSiteAblation
 #guard isRegisteredTheorem "LeanNative.Proofs.autotuneSuperoptModule_sound" == true
 #guard isRegisteredTheorem "LeanNative.Proofs.costAutotune_amdahl_gate_nonvacuous" == true
 
+-- Parity-harness target coverage: the emitted module set carries the requested target's
+-- triple rather than a hardcoded x86_64 one (`--emit-parity-harness` on arm64 hosts).
+#guard (let m := mkCanonicalBenchmarkModule8
+        let files := LeanNative.Driver.CostAutotuneCLI.parityHarnessFiles m (runDefaultPipeline m).1 false .arm64
+        files.length == 3 &&
+        files.all (fun (_, ir) => (ir.splitOn "aarch64-unknown-linux-gnu").length > 1) &&
+        files.all (fun (_, ir) => (ir.splitOn "x86_64-unknown-linux-gnu").length == 1))
+
+#guard (let m := mkCanonicalBenchmarkModule8
+        let files := LeanNative.Driver.CostAutotuneCLI.parityHarnessFiles m (runDefaultPipeline m).1 false .x86_64
+        files.length == 3 &&
+        files.all (fun (_, ir) => (ir.splitOn "x86_64-unknown-linux-gnu").length > 1) &&
+        files.all (fun (_, ir) => (ir.splitOn "aarch64-unknown-linux-gnu").length == 1))
+
 end LeanNative.Tests.CostAutotuneTests
