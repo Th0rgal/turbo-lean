@@ -76,6 +76,26 @@ def mask(src: str, toml: bool = False) -> str:
     def ident_before(k: int) -> bool:
         return k > 0 and (src[k - 1].isalnum() or src[k - 1] in "_'.!?")
 
+    def string_end(k: int, interp: bool) -> int:
+        """Index of the quote closing a string whose contents start at `k`. In an interpolated
+        string (`s!"..{e}.."`), `{...}` is code and may hold strings of its own."""
+        braces = 0
+        while k < n:
+            c = src[k]
+            if c == "\\":
+                k += 2
+                continue
+            if c == '"':
+                if braces == 0:
+                    return k
+                k = string_end(k + 1, src[k - 1] == "!")
+            elif interp and c == "{":
+                braces += 1
+            elif interp and c == "}" and braces:  # a `}` in the text itself is just a character
+                braces -= 1
+            k += 1
+        raise ScanError("unterminated string literal")
+
     while i < n:
         if depth or (not toml and src.startswith("/-", i)):
             if src.startswith("/-", i) and not toml:
@@ -95,10 +115,8 @@ def mask(src: str, toml: bool = False) -> str:
             fill(i, j, " ")
             i = j
         elif src[i] == '"':
-            j = i + 1
-            while j < n and src[j] != '"':
-                j += 2 if src[j] == "\\" else 1
-            fill(i + 1, min(j, n), FILL)
+            j = string_end(i + 1, not toml and i > 0 and src[i - 1] == "!")
+            fill(i + 1, j, FILL)
             i = j + 1
         elif not toml and (m := re.compile(r'r(#*)"').match(src, i)) and not ident_before(i):
             close = src.find('"' + m.group(1), m.end())
@@ -115,6 +133,8 @@ def mask(src: str, toml: bool = False) -> str:
             i = m.end()
         else:
             i += 1
+    if depth:
+        raise ScanError("unterminated block comment")
     return "".join(out)
 
 
@@ -188,7 +208,10 @@ def components(name: str, loc: str) -> list[str]:
 
 
 def scan_module(src: str, mod: str, where: str) -> list[str]:
-    masked = mask(src)
+    try:
+        masked = mask(src)
+    except ScanError as e:
+        raise ScanError(f"{where}: {e}") from None
     if not re.search(r"\bextern\b", masked):
         return []
     events: list[tuple[int, str, object]] = [(m.start(), m.group(1), m.group(2)) for m in SCOPE.finditer(masked)]
@@ -247,6 +270,8 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
                 d = DECL.match(masked, b + 1)
                 if not d:
                     raise ScanError(f"{loc}: an extern attribute not followed by opaque/def/abbrev")
+                if "$" in d.group(2):
+                    raise ScanError(f"{loc}: an extern declaration inside a syntax quotation; list it by hand")
                 if masked[d.end() : d.end() + 1] == "«" or masked[d.start(2) - 1 : d.start(2)] == "«":
                     raise ScanError(f"{loc}: a quoted («») declaration name is not supported; list it by hand")
                 if sym is None or "unsafe" in d.group(1).split():
@@ -259,8 +284,8 @@ def scan_module(src: str, mod: str, where: str) -> list[str]:
                     if tok in COMMANDS or not re.fullmatch(NAME, tok):
                         break
                     names.append(tok)
-                if not names:
-                    raise ScanError(f"{loc}: `attribute [extern ...]` names no declaration")
+                if not names or any("$" in nm for nm in names):
+                    raise ScanError(f"{loc}: `attribute [extern ...]` names no declaration it can read")
                 for nm in names:
                     # Lean resolves `nm` from the innermost namespace outwards; only declarations
                     # of this file can be resolved here, anything else is refused, not guessed.
@@ -343,9 +368,12 @@ def splice(toml: str, allow: list[str]) -> str:
         new = "".join(lines[:start]) + table + ("\n" + tail if tail else "")
     try:
         import tomllib
-    except ModuleNotFoundError:  # Python < 3.11: nothing to check against
-        return new
-    old_doc, new_doc = tomllib.loads(toml), tomllib.loads(new)
+    except ModuleNotFoundError:
+        raise ScanError("Python 3.11+ (tomllib) is needed to check the rewritten turbo-lean.toml") from None
+    try:
+        old_doc, new_doc = tomllib.loads(toml), tomllib.loads(new)
+    except tomllib.TOMLDecodeError as e:
+        raise ScanError(f"turbo-lean.toml: {e}; edit it by hand") from None
     old_doc.pop("ffi", None)
     if new_doc.pop("ffi", None) != {"allow": allow} or new_doc != old_doc:
         raise ScanError("turbo-lean.toml: cannot replace [ffi] without changing other tables; edit it by hand")
@@ -440,6 +468,15 @@ def self_test() -> int:
         "T=g=sym",
     ]
     assert scan('namespace A namespace B\n@[extern "sym"] opaque f : IO Unit\n') == ["T=A.B.f=sym"]
+    # Strings nested in interpolations, syntax quotations, unterminated comments, odd TOML.
+    assert scan('def b (xs : List String) : String := s!"open: {String.intercalate "/-" xs}"\n'
+                '@[extern "lost_c"] opaque lost : IO Unit\n') == ["T=lost=lost_c"]
+    assert scan('def b : String := s!"x {"\nnamespace Fake\n"} y"\n@[extern "f"] opaque f : IO Unit\n') == ["T=f=f"]
+    assert refused(lambda: scan('macro "ffi" n:ident : command => `(@[extern "lit"] opaque $n : IO Unit)\n'))
+    assert refused(lambda: scan('/- open\n@[extern "x"] opaque x : IO Unit\n'))
+    assert scan('@[expose] public section\n@[extern "e"] opaque e : IO Unit\nend\n') == ["T=e=e"]
+    assert scan('def j (x : Nat) : String := s!"\\{\\"a\\":{x}}"\n@[extern "k"] opaque k : IO Unit\n') == ["T=k=k"]
+    assert refused(lambda: splice('[\"ffi\"]\nallow = [1\n', ["a=b=c"]))
 
     with tempfile.TemporaryDirectory() as tmp:
         root = pathlib.Path(tmp)
