@@ -157,6 +157,44 @@ def ingestModuleDeclsWith (ingestImpure : Lean.Compiler.LCNF.Decl .impure → Ar
   validateIngestedModule rawMod
   filterNonInternalHelperDecls env rawPairs arch (normalizeAndInlineLocalDefs rawMod)
 
+/-- H3.2-C1b: the targets of every `pap` in `c`, in first-occurrence order. -/
+partial def collectPapTargets (acc : List Lean.Name) (c : Lean.Compiler.LCNF.Code .impure) : List Lean.Name :=
+  match c with
+  | .let d k =>
+    let acc := match d.value with
+      | .pap fn _ _ => if acc.contains fn then acc else acc ++ [fn]
+      | _ => acc
+    collectPapTargets acc k
+  | .fun d k _ | .jp d k => collectPapTargets (collectPapTargets acc d.value) k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => collectPapTargets acc k
+  | .cases cs => cs.alts.foldl (fun a alt => collectPapTargets a alt.getCode) acc
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
+/-- H3.2-C1b: the `closureBoxedSym funId` wrapper of every local declaration that some declaration
+    of `declNames` partially applies (as `F` or `F._boxed`), `funId` = index of `F` in `declNames`.
+    A target whose signature the wrapper cannot carry fails closed. -/
+def boxedWrapperDeclsM (declNames : Array Lean.Name) : Lean.CoreM (List LNIRDecl) := do
+  let env ← getEnv
+  let localList := declNames.toList
+  let mut bases : List Lean.Name := []
+  for name in declNames do
+    if let some d ← Lean.Compiler.LCNF.getLocalImpureDecl? name then
+      if let .code c := d.value then
+        for fn in collectPapTargets [] c do
+          if let some base := RealLCNFBridge.papTargetBase? localList fn then
+            if !bases.contains base then bases := bases ++ [base]
+  let mut out : List LNIRDecl := []
+  for base in bases do
+    let some sig ← Lean.Compiler.LCNF.getImpureSignature? base
+      | Lean.throwError s!"[lean-native] `pap {base}`: no impure signature for its boxed wrapper"
+    let ps := sig.params.toList.map fun p => ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
+    let funId := localList.idxOf base
+    match RealLCNFBridge.mkBoxedWrapperDecl? funId (mangleDeclNameInEnv env base) ps (lowerImpureType sig.type (some env)) with
+    | some w => out := out ++ [w]
+    | none => Lean.throwError s!"[lean-native] Unsupported boxed wrapper signature of `{base}`"
+  return out
+
 private def u64Param : LNIRParam := { id := 0, name := "x", ty := .i64 }
 
 /-- `f` calls itself and `g`, and `g` calls `f`: a recursive module passes the gate. -/

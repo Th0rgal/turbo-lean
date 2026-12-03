@@ -23,7 +23,9 @@ stdout, one line per declaration:
 covered by `lowerRealLCNFDecl_sound_nat_arr` (the `Nat` + `Array` tables).
 `proved_closure` = no local callee, but closure applications (`lean_apply_n`), possibly with `Nat`
 and `Array` calls: covered by `lowerRealLCNFDecl_sound_nat_arr_closure`. A `pap` of a local
-declaration names a local callee, so it stays `lowered_unproved`.
+declaration names a local callee, so it stays `lowered_unproved`. Since H3.2-C1b, `pap F._boxed`
+of a local `F` names `F` (the closure reuses `F`'s `funId`, its code is the `F___boxed` wrapper);
+a closure is not a call, so the `mutual_cycle` graph keeps the call edges only.
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
 Names listed in the skip file (already recorded, or timed out) are not lowered.
@@ -31,19 +33,24 @@ Names listed in the skip file (already recorded, or timed out) are not lowered.
 
 open Lean Lean.Compiler.LCNF LeanNative.IR
 
+/-- Local callees of `c`. With `boxedAlias`, `pap F._boxed` of a local `F` names `F` (H3.2-C1b). -/
 partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.HashSet Name)
-    (c : Code .impure) : Std.HashSet Name :=
+    (c : Code .impure) (boxedAlias : Bool := false) : Std.HashSet Name :=
   match c with
   | .let d k =>
     let acc := match d.value with
+      | .pap (.str f "_boxed") _ _ =>
+        if boxedAlias && localSet.contains f then acc.insert f
+        else if localSet.contains (.str f "_boxed") then acc.insert (.str f "_boxed") else acc
       | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => if localSet.contains fn then acc.insert fn else acc
       | _ => acc
-    collectLocalCalleesInto localSet acc k
-  | .fun d k _ | .jp d k => collectLocalCalleesInto localSet (collectLocalCalleesInto localSet acc d.value) k
+    collectLocalCalleesInto localSet acc k boxedAlias
+  | .fun d k _ | .jp d k =>
+    collectLocalCalleesInto localSet (collectLocalCalleesInto localSet acc d.value boxedAlias) k boxedAlias
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
-    collectLocalCalleesInto localSet acc k
-  | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode) acc
+    collectLocalCalleesInto localSet acc k boxedAlias
+  | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode boxedAlias) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
 
 /-- H3.2-N1: does the body call an admitted `Nat` operation/conversion (a bridge shim callee)? -/
@@ -141,9 +148,12 @@ unsafe def main (args : List String) : IO Unit := do
   let mut localSet : Std.HashSet Name := {}
   for (_, d) in group do localSet := localSet.insert d.name
   let mut callGraph : Std.HashMap Name (List Name) := {}
+  let mut calleeMap : Std.HashMap Name (List Name) := {}
   for (_, d) in group do
     if let .code c := d.value then
       callGraph := callGraph.insert d.name ((collectLocalCalleesInto localSet {} c).toList.filter (· != d.name))
+      calleeMap := calleeMap.insert d.name
+        ((collectLocalCalleesInto localSet {} c (boxedAlias := true)).toList.filter (· != d.name))
   err.putStrLn s!"G\t{group.size}"; err.flush
   for (m, d) in group do
     let n := d.name.toString
@@ -152,7 +162,7 @@ unsafe def main (args : List String) : IO Unit := do
       IO.println s!"D\t{m}\t{n}\tmutual_cycle\t"
       continue
     err.putStrLn s!"L\t{m}\t{n}"; err.flush
-    let callees := (callGraph.getD d.name []).toArray
+    let callees := (calleeMap.getD d.name []).toArray
     match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true true) with
     | .ok _ =>
       let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false

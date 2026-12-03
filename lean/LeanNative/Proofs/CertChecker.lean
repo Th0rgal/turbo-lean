@@ -190,6 +190,28 @@ def verifiedTheoremRegistry : List String :=
   let closureBridge := ["lowerRealLCNFDecl_sound_closure", "lowerRealLCNFDecl_sound_closure_rt",
     "funcsRel_closure", "lowerRealLCNFDecl_sound_nat_arr_closure", "lowerRealLCNFDecl_sound_nat_arr_closure_rt",
     "funcsRel_nat_arr_closure"]
+  let boxedWrapper := [
+    "decRefVars_wrapBorrowDec", "decRefVars_wrapUnbox", "boxedWrapperBody_decRefVars",
+    "idxWhere_ge", "idxWhere_nodup", "mem_idxWhere", "decBox_decAfter_disjoint",
+    "boxedWrapperBody_decRef_nodup", "boxedWrapperBody_decs_borrowed",
+    "boxedWrapperBody_owned_not_dec", "boxClsOf_i64", "boxClsOf_usize", "boxClsOf_f64",
+    "boxClsOf_f32", "boxClsOf_i8", "boxClsOf_i16", "boxClsOf_i32", "boxClsOf_i1",
+    "wide_result_heap_boxed", "narrow_result_tagged", "wide_param_box_released",
+    "narrow_param_no_release", "boxedWrapperBody_tail", "mkBoxedWrapperDecl_params_length",
+    "boxedWrapper_call_args_length", "mkBoxedWrapperDecl_name", "mkBoxedWrapperDecl_decode",
+    "mkBoxedWrapperDecl_direct", "mkBoxedWrapperDecl_name_ne", "mkBoxedWrapperDecl?_some",
+    "mkBoxedWrapperDecl?_nil", "papTargetBase?_boxed_local", "papTargetBase?_boxed_external",
+    "papTargetEntry?_boxed_external", "papTargetEntry?_eq", "papTargetEntry?_boxed_alias",
+    "papTargetBase?_mem", "papTargetEntry?_inv", "papTargetEntry?_funId",
+    "papTargetEntry?_funId_lt", "papTargetEntry?_arity"
+  ]
+  let closureC1b := [
+    "lowerPapPure_arity", "lowerPapPure_saturated_rejected", "lowerPapPure_zero_arity_rejected",
+    "lowerPapPure_empty_ok", "allocClosureRaw_empty_ok", "allocClosureRaw_saturated_rejected",
+    "allocClosureRaw_zero_arity_rejected", "boxed_alias_enters_wrapper",
+    "boxed_entry_ne_unboxed", "funId_injective", "external_boxed_rejected",
+    "uint64_ofNat_boxed_rejected", "lowerRealLCNFDecl_sound_closure_c1b"
+  ]
   let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
   let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
@@ -223,7 +245,9 @@ def verifiedTheoremRegistry : List String :=
   (closureStep.map ("LeanNative.Proofs." ++ ·)) ++
   (closureBridge.map ("LeanNative.Proofs.H3.ClosureBridge." ++ ·)) ++
   (arrA2Step.map ("LeanNative.Proofs." ++ ·)) ++
-  (arrA2Bridge.map ("LeanNative.Proofs.H3.ArrayBridgeA2." ++ ·))
+  (arrA2Bridge.map ("LeanNative.Proofs.H3.ArrayBridgeA2." ++ ·)) ++
+  (boxedWrapper.map ("LeanNative.Proofs.RealLCNFBridge.BoxedWrapper." ++ ·)) ++
+  (closureC1b.map ("LeanNative.Proofs.H3.ClosureBridgeC1b." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=

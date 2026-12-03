@@ -14,6 +14,8 @@ import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H3.ArrayBridge
 import LeanNative.Proofs.H3.ClosureBridge
 import LeanNative.Proofs.H3.ArrayBridgeA2
+import LeanNative.Proofs.H3.ClosureBridgeC1b
+import LeanNative.IR.BoxedWrapper
 
 namespace LeanNative.Tests.RealLCNFBridgeTests
 
@@ -954,6 +956,182 @@ private def apply17Decl : Decl .impure :=
 #guard match lowerRealLCNFDecl 64 closCtx papDecl with
   | .ok d => (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome
   | .error _ => false
+
+/-! ## H3.2-C1b: empty `pap` and local `pap F._boxed`
+
+An empty `pap` (`num_fixed = 0`) of a positive-arity target lowers to `lean_alloc_closure(funId, k, 0)`;
+a saturated `pap` and a zero-arity target stay rejected. `pap F._boxed` of a local `F` reuses `F`'s
+`funId` and arity, and the closure code is the LNIR wrapper `closureBoxedSym funId`. -/
+
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_empty_ok"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_saturated_rejected"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ClosureBridgeC1b.external_boxed_rejected"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decRef_nodup"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_params_length"
+
+/-- `pap test_f3` with no argument, then apply it to three arguments. -/
+private def papEmptyDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_pap_empty #[mkParam 1 obj] obj <|
+    .let (mkLet 2 obj (.pap `test_f3 #[] rfl)) <|
+    .let (mkLet 3 obj (.fvar (fv 2) #[.fvar (fv 1), .fvar (fv 1), .fvar (fv 1)])) <|
+    .return (fv 3)
+
+#guard checkClosParity closCtx papEmptyDecl [xv] HeapState.empty (.tuple [xv, xv, xv])
+#guard match lowerRealLCNFDecl 64 closCtx papEmptyDecl with
+  | .ok d => callArities d.body == [("lean_native_rt_alloc_closure", 3), ("lean_native_rt_apply_3", 4)]
+  | .error _ => false
+
+-- M1: a saturated `pap` (`n = arity`) and a zero-arity target stay rejected.
+#guard (lowerRealLCNFDecl 64 closCtx papSatDecl).isOk == false
+private def closCtxZero : RealBridgeCtx := { closCtx with papTargets := [(`test_f3, 7, 0)] }
+#guard (lowerRealLCNFDecl 64 closCtxZero papEmptyDecl).isOk == false
+#guard match LeanNative.Runtime.allocClosureRaw HeapState.empty 7 3 3 with
+  | .error _ => true | .ok _ => false
+#guard match LeanNative.Runtime.allocClosureRaw HeapState.empty 7 3 0 with
+  | .ok _ => true | .error _ => false
+
+/-! ### `pap F._boxed`: target resolution (M4, M5, M7) -/
+
+private def c1bLocals : List Lean.Name := [`test_g, `test_f3, `test_h]
+private def c1bArity : Lean.Name → Option Nat := fun n =>
+  if n == `test_f3 then some 3 else if n == `test_g then some 2 else if n == `test_h then some 1 else none
+
+-- `F._boxed` gets `F`'s own funId (its index) and arity; no funId is allocated or shifted.
+#guard papTargetEntry? c1bLocals c1bArity `test_f3._boxed == some (`test_f3._boxed, 1, 3)
+#guard papTargetEntry? c1bLocals c1bArity `test_f3 == some (`test_f3, 1, 3)
+#guard papTargetEntry? c1bLocals c1bArity `test_h._boxed == some (`test_h._boxed, 2, 1)
+#guard papTargetEntry? c1bLocals c1bArity `test_g == some (`test_g, 0, 2)
+-- M7: external `._boxed` targets stay unknown.
+#guard papTargetEntry? c1bLocals c1bArity `UInt64.ofNat._boxed == none
+#guard papTargetEntry? c1bLocals c1bArity `Nat.decEq._boxed == none
+#guard papTargetEntry? c1bLocals c1bArity ``Nat.add == none
+
+/-- The `papTargets` the context builder produces for `c1bLocals`. -/
+private def c1bTargets (fns : List Lean.Name) : List (Lean.Name × Nat × Nat) :=
+  fns.filterMap (papTargetEntry? c1bLocals c1bArity)
+
+/-- M5 mutant: allocate a fresh funId for each `._boxed` alias after the locals. -/
+private def c1bTargetsFresh (fns : List Lean.Name) : List (Lean.Name × Nat × Nat) :=
+  (fns.zip (List.range fns.length)).filterMap fun (fn, i) =>
+    (papTargetEntry? c1bLocals c1bArity fn).map fun (n, f, a) =>
+      if papTargetBase? c1bLocals fn != some fn then (n, c1bLocals.length + i, a) else (n, f, a)
+
+/-- M5 mutant: off-by-one funId. -/
+private def c1bTargetsShift (fns : List Lean.Name) : List (Lean.Name × Nat × Nat) :=
+  (c1bTargets fns).map fun (n, f, a) => (n, f + 1, a)
+
+/-- The pap of `test_f3._boxed` must name the same closure code as `test_f3`. -/
+private def sameCode (tgts : List (Lean.Name × Nat × Nat)) : Bool :=
+  (tgts.find? (·.1 == `test_f3._boxed)).map (·.2) == (tgts.find? (·.1 == `test_f3)).map (·.2) &&
+  (tgts.find? (·.1 == `test_f3)).map (·.2.1) == some (c1bLocals.idxOf `test_f3)
+
+#guard sameCode (c1bTargets [`test_f3._boxed, `test_f3])
+#guard !sameCode (c1bTargetsFresh [`test_f3._boxed, `test_f3])
+#guard !sameCode (c1bTargetsShift [`test_f3._boxed, `test_f3])
+
+/-- `pap test_f3._boxed x` in a context whose targets come from `papTargetEntry?`. -/
+private def papBoxedDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_pap_boxed #[mkParam 1 obj] obj <|
+    .let (mkLet 2 obj (.pap `test_f3._boxed #[.fvar (fv 1)] rfl)) <|
+    .let (mkLet 3 obj (.fvar (fv 2) #[.fvar (fv 1), .fvar (fv 1)])) <|
+    .return (fv 3)
+
+private def closCtxBoxed : RealBridgeCtx :=
+  { closCtx with papTargets := [(`test_f3._boxed, 7, 3), (`test_f3, 7, 3)] }
+#guard checkClosParity closCtxBoxed papBoxedDecl [xv] HeapState.empty (.tuple [xv, xv, xv])
+#guard match lowerRealLCNFDecl 64 closCtxBoxed papBoxedDecl with
+  | .ok d => callArities d.body == [("lean_native_rt_alloc_closure", 3), ("lean_native_rt_closure_set", 3),
+      ("lean_native_rt_apply_2", 3)]
+  | .error _ => false
+-- M4: a wrong funId for the alias changes the closure code and is killed by parity.
+private def closCtxBoxedBad : RealBridgeCtx :=
+  { closCtx with papTargets := [(`test_f3._boxed, 8, 3), (`test_f3, 7, 3)] }
+#guard !checkClosParity closCtxBoxedBad papBoxedDecl [xv] HeapState.empty (.tuple [xv, xv, xv])
+-- M7: without an entry, `pap UInt64.ofNat._boxed` fails closed.
+private def papBoxedExtDecl : Decl .impure :=
+  let obj := ImpureType.object
+  mkDecl `test_pap_boxed_ext #[] obj <|
+    .let (mkLet 2 obj (.pap `UInt64.ofNat._boxed #[] rfl)) <|
+    .return (fv 2)
+#guard (lowerRealLCNFDecl 64 closCtxBoxed papBoxedExtDecl).isOk == false
+
+/-! ### The wrapper body (M2, M3, M4, M6) -/
+
+/-- `F (a : @& Obj) (b : Obj) (◾ : erased obj) (c : UInt64) (d : UInt8) : UInt64`. -/
+private def wPs : List WParam :=
+  [⟨.objPtr, true⟩, ⟨.objPtr, false⟩, ⟨.objPtr, false⟩, ⟨.i64, false⟩, ⟨.i8, false⟩]
+
+private def wDecl : LNIRDecl := mkBoxedWrapperDecl 7 "l_F" wPs .i64
+
+-- M6: arity counts the erased parameter; M4: the entry name is the funId's boxed symbol.
+#guard wDecl.params.length == 5
+#guard wDecl.name == LeanNative.Runtime.closureBoxedSym 7
+#guard LeanNative.Runtime.decodeClosureBoxedSym? wDecl.name == some 7
+#guard wDecl.name != "l_F"
+-- M3: a `UInt64` result is heap boxed (`objPtr`), a `UInt8` one tagged.
+#guard wDecl.retTy == .objPtr
+#guard (mkBoxedWrapperDecl 7 "l_F" wPs .i8).retTy == .taggedPtr
+#guard boxedTyOf .usize == .objPtr && boxedTyOf .f64 == .objPtr && boxedTyOf .f32 == .objPtr
+#guard boxedTyOf .i1 == .taggedPtr && boxedTyOf .i32 == .taggedPtr
+-- M2: released exactly once each: the `UInt64` box (var 3) then the borrowed `a` (var 0).
+#guard LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decRefVars wDecl.body == [3, 0]
+#guard mkBoxedWrapperDecl? 7 "l_F" [] .i64 == none
+
+/-- Run the wrapper with `F` recording its arguments. -/
+private def wFuncs (fSym : String) : String → Option FnSem := fun s =>
+  if s == fSym then some (fun as st => .ok (.u64 (as.length.toUInt64 * 100), st)) else none
+
+/-- Heap with the three object arguments and the `UInt64` box allocated (rc 1 each). -/
+private def wHeap : List Nat × HeapState :=
+  let (a, st) := HeapState.empty.allocHeapCtor 0 [] []
+  let (b, st) := st.allocHeapCtor 0 [] []
+  let (e, st) := st.allocHeapCtor 0 [] []
+  let (c, st) := st.allocHeapCtor 0 [] [.u64 9]
+  ([a, b, e, c], st)
+
+private def wArgs : List Val :=
+  match wHeap.1 with
+  | [a, b, e, c] => [.objPtr a, .objPtr b, .objPtr e, .objPtr c, .u64 (LeanNative.Runtime.tagSmallWord 3)]
+  | _ => []
+
+/-- Reference counts of `[a, b, ◾, c]` after the wrapper ran: `a` and the box freed, `b`/`◾` owned by `F`. -/
+private def wRcs (d : LNIRDecl) : Option (Val × List Nat) :=
+  match evalDeclWith 64 (wFuncs "l_F") d wArgs wHeap.2 with
+  | .ok (v, st) => some (v, wHeap.1.map st.getObjRefCount)
+  | .error _ => none
+
+#guard wRcs wDecl == some (.u64 500, [0, 1, 1, 0])
+
+/-- M2 mutant: skip the release of the borrowed argument. -/
+private def wSkipDec : LNIRDecl :=
+  mkBoxedWrapperDecl 7 "l_F" (wPs.map fun p => { p with borrow := false }) .i64
+#guard wRcs wSkipDec != wRcs wDecl
+
+/-- M2 mutant: release the borrowed argument twice. -/
+private def wDoubleDec : LNIRDecl :=
+  { wDecl with body := .decRef 0 1 wDecl.body }
+#guard wRcs wDoubleDec != wRcs wDecl
+
+/-- M3 mutant: treat `UInt64` as tagged (no box release). -/
+private def wTagged : LNIRDecl :=
+  { wDecl with body := match wDecl.body with
+    | .letBind a b c (.letBind d e f (.letBind g h i (.letBind j k l (.decRef _ _ rest)))) =>
+      .letBind a b c (.letBind d e f (.letBind g h i (.letBind j k l rest)))
+    | b => b }
+#guard wRcs wTagged != wRcs wDecl
+
+/-- M6 mutant: drop the erased parameter from the call. -/
+private def wDropErased : LNIRDecl :=
+  mkBoxedWrapperDecl 7 "l_F" (wPs.eraseIdx 2) .i64
+#guard wDropErased.params.length != wDecl.params.length
+#guard (match evalDeclWith 64 (wFuncs "l_F") wDropErased wArgs wHeap.2 with
+  | .ok (v, _) => v != .u64 500 | .error _ => true)
+
+/-- M4 mutant: the closure entry calls the boxed symbol itself instead of unboxed `F`. -/
+private def wSelf : LNIRDecl := mkBoxedWrapperDecl 7 (LeanNative.Runtime.closureBoxedSym 7) wPs .i64
+#guard wRcs wSelf == none
 
 /-! ## H3.1-C1: single-constructor Stage 1D records with opaque object fields
 
