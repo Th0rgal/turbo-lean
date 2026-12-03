@@ -1,3 +1,4 @@
+import LeanNative.IR.RealLCNFBridge
 import LeanNative.IR.RealLCNFCallSemantics
 import LeanNative.IR.RealLCNFRecSemantics
 import LeanNative.Semantics.EvalCalls
@@ -23,7 +24,12 @@ clauses of `evalCode` and `evalStep` and add a call rule. The checks here run th
    environment and reports a miss.
 4. Two-declaration real-LCNF environments run through `evalRealLCNFDeclF` and
    `evalRealLCNFDeclR`.
-5. A join point whose body jumps back to it. Both real-LCNF evaluators refuse it, and
+5. The `localCallBindTy` recovery. On a local-call `let` whose type is erased to a boxed
+   object outside the Stage 1D heap opt-in, the lowering binds the emitted `.call` at the
+   callee's recorded declared return type. `evalStep` refuses that step (the soundness
+   theorems are vacuous there — the Named exclusion of `RealLCNFBridgeProofs.lean`); the
+   environment mirrors run it, giving the value-level parity pinned here.
+6. A join point whose body jumps back to it. Both real-LCNF evaluators refuse it, and
    `evalStep` does not.
 -/
 
@@ -44,9 +50,12 @@ def isFuelExhausted (r : Except UBError (Val × HeapState)) : Bool :=
   | .error .fuelExhausted => true
   | _ => false
 
-def isUnsupportedCall (r : Except UBError (Val × HeapState)) : Bool :=
+/-- The run ended on the refusal of the NAMED call — never on some other refusal or error
+    a mutant could produce (the sibling suites' shape, `RealLCNFCallTests.lean` /
+    `RealLCNFRecTests.lean`). -/
+def isUnsupportedCall (fn : String) (r : Except UBError (Val × HeapState)) : Bool :=
   match r with
-  | .error (.unsupportedCall _) => true
+  | .error (.unsupportedCall s) => s == fn
   | _ => false
 
 def st0 : HeapState := HeapState.empty
@@ -102,8 +111,8 @@ def mainEntry : LNIRDecl :=
 #guard okVal (evalCodeR [mainEntry, helperEntry] 1 env5 st0 mainEntry.body) == some (.u64 6)
 #guard isFuelExhausted (evalCodeR [mainEntry, helperEntry] 0 env5 st0 mainEntry.body)
 -- A name bound by no entry keeps `evalExpr`'s error in both evaluators.
-#guard isUnsupportedCall (evalCodeF [(helperEntry, 8)] 8 env5 st0 (callProg "l_other"))
-#guard isUnsupportedCall (evalCodeR [helperEntry] 8 env5 st0 (callProg "l_other"))
+#guard isUnsupportedCall "l_other" (evalCodeF [(helperEntry, 8)] 8 env5 st0 (callProg "l_other"))
+#guard isUnsupportedCall "l_other" (evalCodeR [helperEntry] 8 env5 st0 (callProg "l_other"))
 -- Call-free code never consults the environment: `evalCodeF` runs it as `evalCode` does.
 #guard (LNIRExpr.call "l_helper" [0] .i64 false).isCall
 #guard callFreeCode helperEntry.body
@@ -161,6 +170,10 @@ def agree (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState) (code : Code .impu
 #guard agree {} (flagEnv (.bool true)) st0 (boolAlts ``UInt8)
 #guard agree {} (flagEnv (.bool false)) st0 (boolAlts ``UInt8)
 #guard agree {} (flagEnv (.u64 1)) st0 (boolAlts ``UInt8)
+-- The mirrors take the same `casesOnBool` dispatch UNDER the opt-in too — the previous
+-- guards ran only `evalStep` there, so "and so do both mirrors" was asserted, not run.
+#guard agree { allowStage1DHeap := true } (flagEnv (.bool true)) st0 (boolAlts ``UInt8)
+#guard agree { allowStage1DHeap := true } (flagEnv (.bool false)) st0 (boolAlts ``UInt8)
 
 /-- `let x : ProbeObj := probeFn(); cases x`: dispatches on the heap object's tag when `x` is
     recorded as a heap variable. -/
@@ -192,10 +205,14 @@ def probeCtx (heap : Bool) : RealBridgeCtx :=
 -- leaves the call to `evalLetValue`, as `evalStep` does, so the two agree. `evalStepR`
 -- resolves a local callee only in its own environment and reports a miss, although
 -- `env.funcs` binds `probeFn`.
-#guard isUnsupportedCall (evalStepR [] 20 (probeCtx false) callEnv callState (.inl callCases))
-#guard isUnsupportedCall (evalStepR [] 20 (probeCtx true) callEnv callState (.inl callCases))
+#guard isUnsupportedCall "probeFn" (evalStepR [] 20 (probeCtx false) callEnv callState (.inl callCases))
+#guard isUnsupportedCall "probeFn" (evalStepR [] 20 (probeCtx true) callEnv callState (.inl callCases))
 #guard showRun (evalStep 20 (probeCtx false) callEnv callState (.inl callCases))
     == showRun (evalStepF [] 20 (probeCtx false) callEnv callState (.inl callCases))
+-- …and off the heap path the agreed result IS the local-call refusal (`localCallRetOk`
+-- rejects the `.objPtr` bind), pinned by name so a shared wrong `.ok` cannot pass the
+-- comparison above.
+#guard isUnsupportedCall "probeFn" (evalStep 20 (probeCtx false) callEnv callState (.inl callCases))
 #guard showRun (evalStep 20 (probeCtx true) callEnv callState (.inl callCases))
     == showRun (evalStepF [] 20 (probeCtx true) callEnv callState (.inl callCases))
 -- With the heap opt-in on, `evalStep` binds the call's result as a heap variable
@@ -238,9 +255,9 @@ def mainCtx : RealBridgeCtx := { localCallees := [(`helper, "l_helper")] }
 #guard okVal (evalRealLCNFDecl 8 mainCtx mainDecl [.u64 7, .u64 9] st0
     (moduleFuncEnv 8 mainCtx [helperDecl])) == some (.u64 9)
 -- Without it the local call is unsupported, in the old evaluator and in both new ones.
-#guard isUnsupportedCall (evalRealLCNFDecl 8 mainCtx mainDecl [.u64 7, .u64 9] st0)
-#guard isUnsupportedCall (evalRealLCNFDeclF [] 8 mainCtx mainDecl [.u64 7, .u64 9] st0)
-#guard isUnsupportedCall (evalRealLCNFDeclR [] 8 mainCtx mainDecl [.u64 7, .u64 9] st0)
+#guard isUnsupportedCall "helper" (evalRealLCNFDecl 8 mainCtx mainDecl [.u64 7, .u64 9] st0)
+#guard isUnsupportedCall "helper" (evalRealLCNFDeclF [] 8 mainCtx mainDecl [.u64 7, .u64 9] st0)
+#guard isUnsupportedCall "helper" (evalRealLCNFDeclR [] 8 mainCtx mainDecl [.u64 7, .u64 9] st0)
 
 /-- The body of `main`. -/
 def mainCode : Code .impure :=
@@ -264,10 +281,82 @@ def runMainWithTable
     == some (.u64 9)
 #guard okVal (runMainWithTable fun ctx env st c => evalStepF [] 20 ctx env st (.inl c))
     == some (.u64 9)
-#guard isUnsupportedCall
+#guard isUnsupportedCall "helper"
     (runMainWithTable fun ctx env st c => evalStepR [] 20 ctx env st (.inl c))
 
-/-! ### 5. A join point that jumps to itself -/
+/-! ### 5. The `localCallBindTy` recovery fires only where the theorems say nothing
+
+`recCallerDecl` binds a local call at a `let` whose type is erased to a boxed object
+(`ProbeObj` lowers to `.objPtr` through `typeOverrides`) while the callee's recorded
+declared return type is `.i64` and the Stage 1D heap opt-in is off. `localCallRetOk` is
+false there, so `evalStep` — the semantics the soundness theorems quantify over — REFUSES
+the step and the theorems are vacuous on this declaration: the Named exclusion in
+`RealLCNFBridgeProofs.lean`. The ENVIRONMENT mirrors' own call rule carries no
+`localCallRetOk` gate (measured): with the callee in their environment, `evalRealLCNFDeclF`
+and `evalRealLCNFDeclR` RUN the recovery-class call — a divergence from `evalStep` of the
+same family this file already records for jp loops and local-callee misses. That is what
+makes a value-level parity oracle for the recovered emission constructible at all: the
+guards below pin that the recovery fired (and that the raw type is what fires without the
+recorded entry), that the gated evaluators refuse by name, and that the mirrors and the
+lowered declaration under `evalDeclWith` agree on the callee's value end to end. -/
+
+/-- `recCallee (a : UInt64) : UInt64 := a` — an unboxed scalar return, recorded in the ctx. -/
+def recCalleeDecl : Decl .impure :=
+  { name := `recCallee, levelParams := [], type := u64E
+    params := #[param 50 `a]
+    value := .code (.return (fv 50))
+    inlineAttr? := none }
+
+/-- `recCaller (x : UInt64) : UInt64 := let r : ProbeObj := recCallee x; r` — the call-site
+    `let` type erased to a boxed object. -/
+def recCallerDecl : Decl .impure :=
+  { name := `recCaller, levelParams := [], type := u64E
+    params := #[param 60 `x]
+    value := .code (.let { fvarId := fv 61, binderName := `r, type := .const `ProbeObj [],
+                           value := .fap `recCallee #[.fvar (fv 60)] }
+      (.return (fv 61)))
+    inlineAttr? := none }
+
+def recCtx : RealBridgeCtx :=
+  { localCallees := [(`recCallee, "rec_callee")]
+    typeOverrides := [(.const `ProbeObj [], .objPtr)]
+    localCalleeRetTys := [(`recCallee, .i64)] }
+
+-- The recovery fires: the lowered `let` binds the call at the recorded `.i64`.
+#guard match lowerRealLCNFDecl 32 recCtx recCallerDecl "rec_caller" with
+  | .ok d => match d.body with
+    | .letBind _ .i64 (.call "rec_callee" _ .i64 false) _ => true
+    | _ => false
+  | .error _ => false
+-- Without the recorded return type the same `let` binds at the raw `.objPtr` (the `getD`
+-- fallback), so the guard above pins the recovery, not the raw type.
+#guard match lowerRealLCNFDecl 32 { recCtx with localCalleeRetTys := [] } recCallerDecl "rec_caller" with
+  | .ok d => match d.body with
+    | .letBind _ .objPtr (.call "rec_callee" _ .objPtr false) _ => true
+    | _ => false
+  | .error _ => false
+-- The PROVED semantics refuses the step by name (`localCallRetOk` false): `evalStep` under
+-- the module call table, and the F mirror with no environment (it falls to the same rule).
+#guard isUnsupportedCall "recCallee"
+    (evalRealLCNFDecl 8 recCtx recCallerDecl [.u64 5] st0
+      (moduleFuncEnv 8 recCtx [recCalleeDecl]))
+#guard isUnsupportedCall "recCallee"
+    (evalRealLCNFDeclF [] 8 recCtx recCallerDecl [.u64 5] st0)
+-- The environment mirrors run the recovery-class call (no `localCallRetOk` gate in their
+-- call rule — measured): the source-side half of the parity.
+#guard okVal (evalRealLCNFDeclF [(recCalleeDecl, {}, 8)] 8 recCtx recCallerDecl [.u64 5] st0)
+    == some (.u64 5)
+#guard okVal (evalRealLCNFDeclR [(recCalleeDecl, {})] 8 recCtx recCallerDecl [.u64 5] st0)
+    == some (.u64 5)
+-- Target side: the lowered caller runs against the lowered callee to the same value — the
+-- recovered-type call agrees with the mirrors end to end on this fixture.
+#guard match lowerRealLCNFDecl 32 recCtx recCallerDecl "rec_caller",
+             lowerRealLCNFDecl 32 recCtx recCalleeDecl "rec_callee" with
+  | .ok d, .ok dc =>
+    okVal (evalDeclWith 8 (moduleFuncTable 8 [dc]) d [.u64 5] st0) == some (.u64 5)
+  | _, _ => false
+
+/-! ### 6. A join point that jumps to itself -/
 
 /-- `jp j () := jmp j (); jmp j ()`. -/
 def loopJp : FunDecl .impure := .mk (fv 9) `j #[] u64E (.jmp (fv 9) #[])

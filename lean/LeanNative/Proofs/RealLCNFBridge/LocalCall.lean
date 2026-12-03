@@ -3,8 +3,13 @@ import LeanNative.Proofs.RealLCNFBridge.StepCases
 /-!
 # W2-L2: a `let` bound to a first-order local call (`LocalCall.lean`)
 
-`lowerImpureStepPure` lowers `let x := fn args` for a `ctx.localCallees` entry `fn ↦ sym` to
-`.call sym argVars ty false`, binding every erased argument to a fresh `.unit` variable holding `0`.
+`lowerImpureStepPure` lowers `let x : ty := fn args` for a `ctx.localCallees` entry `fn ↦ sym` to
+`.call sym argVars (localCallBindTy ctx fn ty) false`, binding every erased argument to a fresh
+`.unit` variable holding `0`. The bind type is `ty` itself whenever the spec-side success
+condition `localCallRetOk` holds (`localCallBindTy_of_retOk`); on the erased-boxed-object `let`s
+the semantics refuse, it is the callee's recorded declared return type — an emission the theorems
+here say nothing about (a Named exclusion in `RealLCNFBridgeProofs.lean`, pinned by test in
+`Tests/EvalCallsTests.lean`).
 `lowerLocalCall_sound` shows the lowered code runs to the source result whenever the source callee
 `lenv.funcs fn` succeeds and `FuncsRel` relates it to the LNIR callee `tf sym`.
 -/
