@@ -226,11 +226,12 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
                 rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
                 exact hStepMono _ hst2 (ih _ pk.2 (.inl k) pk.1 hk)
           · rename_i sym; dsimp only at h
-            cases hca : lowerCallArgsWithErasedPure ctx st args.toList with
+            cases hca : lowerCallArgsWithErasedPure ctx st (localCallArgs ctx fnName args.toList) with
             | error _ => rw [hca] at h; exact nomatch h
             | ok pca =>
               rw [hca] at h; rcases pca with ⟨argVars, zeroBinds, st1⟩; dsimp only at h
-              rcases lowerCallArgsWithErasedPure_mono ctx args.toList st st1 argVars zeroBinds hca with ⟨hn1, ht1⟩
+              rcases lowerCallArgsWithErasedPure_mono ctx (localCallArgs ctx fnName args.toList)
+                st st1 argVars zeroBinds hca with ⟨hn1, ht1⟩
               have hst2 := hInternMono st1 rawDeclTy hn1 ht1
               cases hk : lowerImpureStepPure fuel ctx (st1.allocFreshFVar decl.fvarId rawDeclTy).2 (.inl k) with
               | error _ => rw [hk] at h; exact nomatch h

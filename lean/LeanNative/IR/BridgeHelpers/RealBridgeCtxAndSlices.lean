@@ -1,5 +1,6 @@
 import LeanNative.IR.BridgeHelpers.HeapAndConstructors
 import LeanNative.Runtime.NatConvLowering
+import LeanNative.Runtime.ArrayRuntime
 
 set_option autoImplicit true
 
@@ -384,6 +385,13 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     if let some sym := LeanNative.Runtime.natRuntimeCalleeShim? fn then
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-A1: admitted `Array` operations call their non-extern runtime shims on the runtime arguments.
+  let mut erasedDropCallees : List Lean.Name := []
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.arrRuntimeCalleeShim? fn then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
+        erasedDropCallees := erasedDropCallees ++ [fn]
   return {
     arch := st.arch
     allowStage1DHeap := st.allowStage1DHeap
@@ -396,6 +404,7 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     localCallees := localCallees
     gfSimdIntrinsics := gfSimdIntrinsics
     knownFVarCtors := knownFVarCtors
+    erasedDropCallees := erasedDropCallees
   }
 
 partial def pureCodeAstFuel : Lean.Compiler.LCNF.Code .pure → Nat

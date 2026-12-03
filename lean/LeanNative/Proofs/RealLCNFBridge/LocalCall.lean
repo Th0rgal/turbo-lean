@@ -105,7 +105,7 @@ theorem evalLocalCall_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (hst 
     (k : Lean.Compiler.LCNF.Code .impure) (sym : String) (hloc : ctx.findLocalCallee? fn = some sym)
     (h_eval : evalStep (fuel + 1) ctx lenv hst
       (.inl (.let ⟨fvarId, binderName, declTy, .fap fn args himp⟩ k)) = .ok (v, hst')) :
-    ∃ f vs r hst1, lenv.funcs fn = some f ∧ evalJpArgs lenv.vals args.toList = .ok vs ∧
+    ∃ f vs r hst1, lenv.funcs fn = some f ∧ evalJpArgs lenv.vals (localCallArgs ctx fn args.toList) = .ok vs ∧
       f vs hst = .ok (r, hst1) ∧
       evalStep fuel ctx (lenv.bind fvarId r none (some (lowerGroundImpureTypeWith ctx declTy))) hst1
         (.inl k) = .ok (v, hst') := by
@@ -118,7 +118,7 @@ theorem evalLocalCall_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (hst 
     cases hsc : localCallRetOk ctx (lowerGroundImpureTypeWith ctx declTy) <;>
       simp only [hsc, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte] at h_eval
     · exact nomatch h_eval
-    cases hj : evalJpArgs lenv.vals args.toList with
+    cases hj : evalJpArgs lenv.vals (localCallArgs ctx fn args.toList) with
     | error _ => rw [hj] at h_eval; exact nomatch h_eval
     | ok vs =>
       rw [hj] at h_eval; dsimp only at h_eval
@@ -131,9 +131,9 @@ theorem evalLocalCall_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (hst 
 
 /-- The `.fap` arm of `lowerImpureStepPure` for `let x : declTy := fn args` with `fn ↦ sym` in `ctx.localCallees`. -/
 def lowerLocalCallStep (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState) (fvarId : Lean.FVarId)
-    (declTy : Lean.Expr) (args : Array (Lean.Compiler.LCNF.Arg .impure)) (k : Lean.Compiler.LCNF.Code .impure)
+    (declTy : Lean.Expr) (fn : Lean.Name) (args : Array (Lean.Compiler.LCNF.Arg .impure)) (k : Lean.Compiler.LCNF.Code .impure)
     (sym : String) : Except String (LNIRCode × RealBridgeState) := do
-  let (argVars, zeroBinds, st1) ← lowerCallArgsWithErasedPure ctx st args.toList
+  let (argVars, zeroBinds, st1) ← lowerCallArgsWithErasedPure ctx st (localCallArgs ctx fn args.toList)
   let (dst, st2) := st1.allocFreshFVar fvarId (lowerGroundImpureTypeWith ctx declTy)
   let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
   return (wrapZeroScalarSlotsPure zeroBinds (.letBind dst (lowerGroundImpureTypeWith ctx declTy)
@@ -146,7 +146,7 @@ theorem lowerLocalCall_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx)
     (args : Array (Lean.Compiler.LCNF.Arg .impure)) (himp : Lean.Compiler.LCNF.Purity.impure = .impure)
     (k : Lean.Compiler.LCNF.Code .impure) (code : LNIRCode) (sym : String) (hinv : BridgeStateInv st lenv venv)
     (hloc : ctx.findLocalCallee? fn = some sym)
-    (h_lower : lowerLocalCallStep fuel ctx st fvarId declTy args k sym = .ok (code, st'))
+    (h_lower : lowerLocalCallStep fuel ctx st fvarId declTy fn args k sym = .ok (code, st'))
     (h_eval : evalStep (fuel + 1) ctx lenv hst
       (.inl (.let ⟨fvarId, binderName, declTy, .fap fn args himp⟩ k)) = .ok (v, hst'))
     (hrel : FuncsRel ctx lenv.funcs tf) :
@@ -155,11 +155,11 @@ theorem lowerLocalCall_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx)
     with ⟨f, vs, r, hst1, hf, hj, hc, hk⟩
   rcases hrel fn sym f hloc hf with ⟨hb, g, hg, hfg⟩
   dsimp only [lowerLocalCallStep, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
-  cases ha : lowerCallArgsWithErasedPure ctx st args.toList with
+  cases ha : lowerCallArgsWithErasedPure ctx st (localCallArgs ctx fn args.toList) with
   | error _ => rw [ha] at h_lower; exact nomatch h_lower
   | ok pa =>
     rw [ha] at h_lower; rcases pa with ⟨vids, zs, st1⟩; dsimp only at h_lower
-    rcases callArgsSound ctx (fuel + 1) hst tf args.toList st st1 lenv venv vids zs vs hinv ha hj with
+    rcases callArgsSound ctx (fuel + 1) hst tf (localCallArgs ctx fn args.toList) st st1 lenv venv vids zs vs hinv ha hj with
       ⟨venvZ, hinvZ, -, hvl, hwrap⟩
     cases hkl : lowerImpureStepPure fuel ctx (st1.allocFreshFVar fvarId (lowerGroundImpureTypeWith ctx declTy)).2
         (.inl k) with

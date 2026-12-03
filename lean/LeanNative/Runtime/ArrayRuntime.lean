@@ -359,4 +359,42 @@ def mutantFsetNoDec (arch : TargetArch) : FnSem
     | none => .error (.typeError "mutant")
   | _, _ => .error (.typeError "mutant")
 
+/-! ## Bridge callee table (H3.2-A1 in the real LCNF bridge)
+
+`buildRealBridgeCtxM` records each admitted `Array` operation that a declaration calls as a
+`localCallees` entry `fn ↦ shim` and an `erasedDropCallees` entry `fn`: the lowered
+`.call shim … false` passes only the runtime (`.fvar`) arguments, the exact `lean.h` arity of
+`ArrSym.sem`. `arrBridgeFuncTable` maps every shim to its reference semantics. Only names whose
+`@[extern]` symbol is an `ArrSym` entry with the same argument convention are admitted:
+`Array.mkEmpty`/`emptyWithCapacity` (`lean_mk_empty_array_with_capacity`, a capacity argument),
+`Array.uget`/`uset`/`ugetBorrowed`/`usize` (raw `size_t` index or result), `Array.replicate`
+(`lean_mk_array`), `Array.get!Internal` (`lean_array_get`) and `ptrAddrUnsafe` stay fail-closed. -/
+
+/-- Closed classification table from `Init` LCNF constant names to H3.2-A1 `ArrSym`. -/
+def arrLCNFTable : List (Lean.Name × ArrSym) :=
+  [ (``Array.size,                 .getSize)
+  , (``Array.getInternal,          .fget)
+  , (``Array.getInternalBorrowed,  .fgetBorrowed)
+  , (``Array.get!InternalBorrowed, .getBorrowed)
+  , (``Array.set,                  .fset)
+  , (``Array.set!,                 .set)
+  , (``Array.push,                 .push)
+  ]
+
+/-- Look up the H3.2-A1 `ArrSym` of an `Init` LCNF constant (`none` = fail-closed). -/
+def arrSymOfLCNFName? (n : Lean.Name) : Option ArrSym :=
+  (arrLCNFTable.find? (fun p => p.1 == n)).map Prod.snd
+
+/-- Non-extern shim symbol of an admitted `Array` operation (`none` = fail-closed). -/
+def arrRuntimeCalleeShim? (n : Lean.Name) : Option String :=
+  (arrSymOfLCNFName? n).map ArrSym.shim
+
+/-- Reference semantics of an admitted `Array` operation, on its runtime arguments only. -/
+def arrRuntimeCalleeSem? (arch : TargetArch) (n : Lean.Name) : Option FnSem :=
+  (arrSymOfLCNFName? n).map (ArrSym.sem arch)
+
+/-- LNIR call table of the `Array` shims. -/
+def arrBridgeFuncTable (arch : TargetArch) : String → Option FnSem := fun s =>
+  (ArrSym.all.find? (·.shim == s)).map (ArrSym.sem arch)
+
 end LeanNative.Runtime
