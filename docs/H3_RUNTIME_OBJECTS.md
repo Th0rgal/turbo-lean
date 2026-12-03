@@ -674,13 +674,13 @@ non-auxiliary impure LCNF declaration of the 124 `exe_closure` modules to `inges
 
 | view | LCNF decls | proved | proved_nat | lowered_unproved | rejected | mutual_cycle | timeout |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 3,052 | 32 | 28,183 | 10,215 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 2,880 | 32 | 1,459 | 9,948 | 96 | 0 |
+| all 124 modules | 41,578 | 3,325 | 100 | 30,780 | 7,277 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 3,793 | 7,277 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 6,943, closure/pap 1,035, big `Nat` 827, erased argument
-590, signed integer 307, reset/reuse (`isShared`) 118, external call 48, string 43, other 37.
+bucket (without pin tables): non-scalar object 2,958, closure/pap 1,916, erased argument 1,153, big
+`Nat` 827, signed integer 307, external call 64, other 40, string 11, reset/reuse (`isShared`) 1.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -690,9 +690,9 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 251 are fully lowered
-(every LCNF declaration they generate lowered), 90 of them fully proved (104 counting `proved_nat`), and
-606 partly lowered.
+Attributed to the 1,875 source-level computational declarations of the census: 477 are fully lowered
+(every LCNF declaration they generate lowered), 107 of them fully proved (137 counting `proved_nat`),
+and 622 partly lowered.
 The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
 not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
@@ -749,6 +749,31 @@ both `none`). Without pin tables, `non_scalar_object` rejections dropped from 7,
 from 10,290 to 9,948 (-342), and source-level `fully_lowered` jumped from 75 to 251 (`fully_proved`
 63 → 90, `fully_proved_with_nat` 70 → 104, `partly_lowered` 567 → 606). Existing bridge soundness
 theorems cover every admitted constructor and projection unchanged.
+
+**H3.1 Slice 5: Stage 1D gate and record polish.** Records may now carry `Bool` fields (an `i8`
+scalar slot, as `getCtorLayout` places it) and up to `stage1DMaxCtorFields` = 32 fields, which keeps
+`objSlots ≤ 255` and `8 · scalarSlots ≤ 1024`. `Prod`/`MProd`/`PProd` are records only when they lower
+to `objPtr` (`stage1DRecordBoxed`), so `Prod UInt64 UInt64` stays a Stage 1B `.tuple`. A parameter of
+a non-trivial single-constructor record type is seeded into `knownFVarCtors`
+(`collectRecordParamCtorsM`, `recordParamSeedable`), so `.sproj`/`.uproj` on it lowers without an
+enclosing `cases`. The Stage 1D gate classifies each signature slot (`stage1DSigSlotClass`): a heap ADT
+or an opaque boxed object (`String`, `Array α`, …) makes the declaration Stage 1D; a scalar, tuple or
+runtime `Nat` is admissible but heap-free; anything else (closure, signed integer, slice) is not. A
+declaration with an admissible heap-free signature also qualifies when its body builds or dispatches on
+a payload sum type (`codeHasHeapAdtOp`). A compiler-synthesised declaration (`_redArg`, `_closed_N`,
+`_lam_N`, …), which has no kernel constant, is classified the same way from its mono-phase LCNF
+signature (`auxDeclStage1DSigClassM`), only under `allowRcAdt` and never when exported. A `ByteArray`
+or `FloatArray` parameter always keeps `.sarray` (`recoverParamType`), and such declarations stay
+Stage 1B. `checkEnvConstSignatureM` admits opaque-object parameters and returns of a Stage 1D
+declaration. Again only the gate changes: `RealLCNFBridge.lean`, `RealLCNFSemantics.lean` and
+`RealLCNFBridgeProofs.lean` are byte-identical, and `lowerRealLCNFDecl_sound` is unchanged. Without pin
+tables, `proved` rose from 2,880 to 3,149 (+269), `proved_nat` from 32 to 100 (+68) and
+`lowered_unproved` from 1,459 to 3,793 (+2,334); 2,671 declarations left `rejected` and none regressed
+(whole-row comparison on `(module, name)`). 2,407 of them are compiler-synthesised declarations. Fully
+lowered source declarations rose from 251 to 477, fully proved ones from 90 to 107 (104 to 137 with
+`proved_nat`). `non_scalar_object` fell by 3,985 and `reset_reuse` by 117 (their `isShared` checks
+now lower). Declarations that get past their signature and fail on a later construct moved to
+closure/pap (+881), erased argument (+563) and external call (+16).
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before
