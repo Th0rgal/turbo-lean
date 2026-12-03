@@ -3208,7 +3208,12 @@ fn write_json_response(
 /// only turns the next request into a cache miss.
 fn log_deferred_store_error(what: &str, result: Result<()>) {
     if let Err(error) = result {
-        eprintln!("{what} failed: {error:#}");
+        // Format the full line before writing so pipe readers observe a single atomic `write(2)`
+        // (up to PIPE_BUF) rather than unbuffered format fragments.
+        let line = format!("{what} failed: {error:#}\n");
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+        let _ = stderr.flush();
     }
 }
 

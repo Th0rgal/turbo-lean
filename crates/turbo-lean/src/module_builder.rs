@@ -13581,7 +13581,7 @@ root = "Main"
                 Some(512),
             )
         };
-        let mut drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
+        let drive = |per_mod: &mut super::host_effects::AuditBatchWorkerOutcome| {
             let chunk_err = run(&chunk).expect_err("the stub fails every multi-module run");
             let mut run_half = |half: &[String]| run(half);
             let mut record_pass =
