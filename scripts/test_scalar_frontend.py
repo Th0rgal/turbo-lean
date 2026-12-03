@@ -878,7 +878,7 @@ def wasm_usize_probe (x : USize) (y : USize) : UInt64 :=
         core_bin = engines["core_bin"]
         full_bin = engines["full_bin"]
         rejected_snippets = {
-            "nat_param": "def bad_nat (n : Nat) : UInt64 := n.toUInt64\n",
+            "closure_app": "def hoApply (f : UInt64 → UInt64) : UInt64 := f 1\ndef bad_clos_app (x : UInt64) : UInt64 := hoApply (· + x)\n",
             "closure_param": "def bad_clos (f : UInt64 → UInt64) (x : UInt64) : UInt64 := f x\n",
             "heap_adt": "inductive Boxed where | mk (x : UInt64) (s : String)\ndef bad_adt (b : Boxed) : UInt64 := match b with | .mk x _ => x\n",
             "string_lit": "def bad_str (x : UInt64) : String := if x == 0 then \"zero\" else \"nonzero\"\n",

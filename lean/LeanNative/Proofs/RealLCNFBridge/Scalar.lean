@@ -250,6 +250,23 @@ theorem lowerLitValuePure_str_error (s : String) (retTy : LNIRType) (arch : Targ
   · exact nomatch h
   · exact nomatch h
 
+/-- H3.2-N1: the scalar literal lowering rejects every big `Nat` literal at a heap type (the let step
+    lowers them to a `LeanMPZ` allocation). -/
+theorem lowerLitValuePure_bigNat_error (arch : TargetArch) (retTy : LNIRType) (n : Nat)
+    (hbig : isBigNatLit arch retTy n = true) (e : LNIRExpr) :
+    lowerLitValuePure (.nat n) retTy arch true ≠ .ok e := by
+  intro h
+  unfold isBigNatLit at hbig
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_false_iff_not] at hbig
+  rcases hbig with ⟨hheap, hgt⟩
+  have hheap' : (lnirTypeEq retTy .taggedPtr || lnirTypeEq retTy .objPtr) = true := by
+    cases retTy <;> simp_all [isHeapPtrType] <;> decide
+  have hus : (lnirTypeEq retTy .usize && !archSupportsUSize arch) = false := by
+    cases retTy <;> simp_all [isHeapPtrType] <;>
+      (intro hc; exact absurd hc (by decide))
+  unfold lowerLitValuePure at h
+  simp [hus, hheap', hgt, throw, throwThe, MonadExceptOf.throw, bind, Except.bind] at h
+
 /-- `lowerLitValuePure` agrees with the independent `evalLit` and emits a constant scalar expression. -/
 theorem lowerLitValuePure_sound (arch : TargetArch) (lit : Lean.Compiler.LCNF.LitValue)
     (retTy : LNIRType) (allowObj : Bool) (expr : LNIRExpr) (v : Val)
@@ -280,14 +297,22 @@ theorem lowerLitValuePure_sound (arch : TargetArch) (lit : Lean.Compiler.LCNF.Li
           subst h_lower <;> subst h_eval <;>
           exact ⟨rfl, _, rfl, fun _ h => nomatch h⟩
     | nat n =>
-      cases h_nat : ((lnirTypeEq retTy .taggedPtr || lnirTypeEq retTy .objPtr) && !allowObj)
-      · rw [h_nat] at h_lower h_eval; dsimp only [↓reduceIte] at h_lower h_eval
+      cases h_heap : (lnirTypeEq retTy .taggedPtr || lnirTypeEq retTy .objPtr)
+      · simp only [h_heap, Bool.false_eq_true, ↓reduceIte] at h_lower h_eval
         have hbv : BitVec.ofNat 64 (n % 2 ^ 64) = (n % 2 ^ 64).toUInt64.toBitVec := rfl
         rw [hbv] at h_eval
         cases h_m : scalarWidthMask? retTy arch <;> cases h_i1 : lnirTypeEq retTy .i1 <;>
           simp [h_m, h_i1, u64_and_allOnes, u64_and_idem] at h_lower h_eval <;>
           subst h_lower <;> subst h_eval <;> exact ⟨rfl, _, rfl, fun _ h => nomatch h⟩
-      · rw [h_nat] at h_eval; simp at h_eval
+      · simp only [h_heap, ↓reduceIte] at h_lower h_eval
+        cases allowObj
+        · simp [throw, throwThe, MonadExceptOf.throw] at h_lower
+        · cases h_small : decide (n ≤ LeanNative.Runtime.maxSmallNat arch)
+          · simp [h_small, throw, throwThe, MonadExceptOf.throw] at h_lower
+          · simp only [h_small, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h_lower h_eval
+            cases h_m : scalarWidthMask? retTy arch <;> cases h_i1 : lnirTypeEq retTy .i1 <;>
+              simp [h_m, h_i1] at h_lower h_eval <;>
+              subst h_lower <;> subst h_eval <;> exact ⟨rfl, _, rfl, fun _ h => nomatch h⟩
   · rw [h_usize] at h_eval; simp at h_eval
 
 /-- `lowerRealArg` on an `.fvar` returns the value and static type bound in `lenv` without mutating `st`. -/

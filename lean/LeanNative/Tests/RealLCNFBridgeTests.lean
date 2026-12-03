@@ -10,6 +10,7 @@ import LeanNative.Proofs.SymbolicTV
 import LeanNative.Proofs.CertChecker
 import LeanNative.Backend.LLVM
 import LeanNative.Runtime.String
+import LeanNative.Proofs.H3.NatBridge
 
 namespace LeanNative.Tests.RealLCNFBridgeTests
 
@@ -387,5 +388,68 @@ private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impur
 #guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_oracle"
 #guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_empty"
 #guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerRealLCNFDecl_sound_str"
+
+/-! ## H3.2-N1: `Nat` literals and `Nat` callees -/
+
+-- The H3.2-N1 theorems are registered under their real namespaces, and nowhere else.
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_nat"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_nat_rt"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.NatBridge.funcsRel_nat"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerLetBigNatLit_sound"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerRealLCNFDecl_sound_nat"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.PeepholeProofs.lowerRealLCNFDecl_sound_nat"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.PeepholeProofs.lowerLetBigNatLit_sound"
+#guard !LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound"
+
+-- Small literals at a heap type are tagged words; scalar literals are unchanged; big ones are
+-- rejected by the scalar path (the let step allocates them) and every internal-object Nat is gated.
+#guard match lowerLitValuePure (.nat 5) .objPtr .x86_64 true with
+  | .ok (.scalar (.constU64 w)) => w == LeanNative.Runtime.tagSmallWord 5 && w == 11
+  | _ => false
+#guard match lowerLitValuePure (.nat 5) .taggedPtr .x86_64 true with
+  | .ok (.scalar (.constU64 w)) => w == 11
+  | _ => false
+#guard match lowerLitValuePure (.nat 5) .i64 .x86_64 true with
+  | .ok (.scalar (.constU64 w)) => w == 5
+  | _ => false
+#guard match lowerLitValuePure (.nat 5) .objPtr .x86_64 false with
+  | .error _ => true
+  | _ => false
+#guard match lowerLitValuePure (.nat (2 ^ 70)) .objPtr .x86_64 true with
+  | .error _ => true
+  | _ => false
+#guard isBigNatLit .x86_64 .objPtr (2 ^ 70)
+#guard isBigNatLit .x86_64 .objPtr (LeanNative.Runtime.maxSmallNat .x86_64 + 1)
+#guard !isBigNatLit .x86_64 .objPtr (LeanNative.Runtime.maxSmallNat .x86_64)
+#guard !isBigNatLit .x86_64 .i64 (2 ^ 70)
+
+-- The source and the lowered evaluator agree on the small-literal word.
+#guard match evalLit .x86_64 (.nat 5) .objPtr true with
+  | .ok (.u64 w) => w == 11
+  | _ => false
+
+-- Big literal limbs: one `.i64` constant per limb, then the tag-250 allocation.
+#guard (allocConstWordsPure {} (LeanNative.Runtime.natToLimbs (2 ^ 70))).1.length == 2
+#guard match wrapConstWordsPure (allocConstWordsPure {} [7, 9]).1 (.ret 0) with
+  | .letBind _ .i64 (.scalar (.constU64 7)) (.letBind _ .i64 (.scalar (.constU64 9)) (.ret 0)) => true
+  | _ => false
+
+-- The shim table: every admitted `Nat` op/conversion has a non-extern, non-builtin shim with its
+-- reference semantics; unsupported names stay fail-closed.
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.add == some "lean_native_rt_nat_add"
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.decEq == some "lean_native_rt_nat_dec_eq"
+#guard (LeanNative.Runtime.natRuntimeCalleeShim? ``UInt64.ofNat).isSome
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.shiftLeft == none
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.pow == none
+#guard (LeanNative.Runtime.natBridgeFuncTable .x86_64 "lean_native_rt_nat_add").isSome
+#guard (LeanNative.Runtime.natBridgeFuncTable .x86_64 "lean_nat_add").isNone
+#guard LeanNative.Runtime.NatRtSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
+
+-- Reference semantics through the shim table: 2 + 3 = 5 as tagged words.
+#guard match LeanNative.Runtime.natBridgeFuncTable .x86_64 "lean_native_rt_nat_add" with
+  | some f => match f [.u64 (LeanNative.Runtime.tagSmallWord 2), .u64 (LeanNative.Runtime.tagSmallWord 3)] { buffers := [], nextId := 0 } with
+    | .ok (.u64 w, _) => w == LeanNative.Runtime.tagSmallWord 5
+    | _ => false
+  | none => false
 
 end LeanNative.Tests.RealLCNFBridgeTests

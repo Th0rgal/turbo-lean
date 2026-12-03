@@ -182,6 +182,8 @@ def verifiedTheoremRegistry : List String :=
     , "lowerRealLCNFDecl_sound_str_oracle"
     , "lowerRealLCNFDecl_sound_str_empty"
     ]
+  let natStep := ["lowerLetBigNatLit_sound", "allocConstWordsPure_rel"]
+  let natBridge := ["lowerRealLCNFDecl_sound_nat", "lowerRealLCNFDecl_sound_nat_rt", "funcsRel_nat"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.PeepholeProofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.LoopOptProofs." ++ ·)) ++
@@ -206,7 +208,9 @@ def verifiedTheoremRegistry : List String :=
   (accelCert.map ("LeanNative.Proofs.H3.AccelCertSoundness." ++ ·)) ++
   (accelRule.map ("LeanNative.Proofs.H3.AccelRuleSoundness." ++ ·)) ++
   (accel.map ("LeanNative.Transform.Accel." ++ ·)) ++
-  (strLit.map ("LeanNative.Proofs.H3.StrLit." ++ ·))
+  (strLit.map ("LeanNative.Proofs.H3.StrLit." ++ ·)) ++
+  (natStep.map ("LeanNative.Proofs." ++ ·)) ++
+  (natBridge.map ("LeanNative.Proofs.H3.NatBridge." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=

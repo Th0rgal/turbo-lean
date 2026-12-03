@@ -259,6 +259,40 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
             | ok pk =>
               rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
               exact hStepMono _ hst3 (ih _ pk.2 (.inl k) pk.1 hk)
+          | nat n =>
+            rw [hdv] at h; dsimp only at h
+            split at h
+            rotate_left
+            · cases hl : lowerImpureLetValuePure ctx st (.lit (.nat n)) rawDeclTy with
+              | error _ => rw [hl] at h; exact nomatch h
+              | ok p1 =>
+                rw [hl] at h; rcases p1 with ⟨rhs, st1⟩
+                have hst1 := lowerImpureLetValuePure_st_eq ctx st st1 (.lit (.nat n)) rawDeclTy rhs hl; subst st1
+                dsimp only at h
+                split at h
+                · cases hk : lowerImpureStepPure fuel ctx ((st.allocFreshFVar decl.fvarId _).2.freshVar .i1).2 (.inl k) with
+                  | error _ => rw [hk] at h; exact nomatch h
+                  | ok pk =>
+                    rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                    refine hStepMono _ ⟨?_, fun u hu => ?_⟩ (ih _ pk.2 (.inl k) pk.1 hk)
+                    · exact Nat.lt_trans (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)).1 (Nat.lt_succ_self _)
+                    · rw [(freshVar_spec _ .i1).2.2.1 u,
+                          nat_beq_false (Nat.ne_of_lt (Nat.lt_trans hu (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)).1)),
+                          getVarType_allocFresh, nat_beq_false (Nat.ne_of_lt hu)]
+                      rfl
+                · cases hk : lowerImpureStepPure fuel ctx (st.allocFreshFVar decl.fvarId _).2 (.inl k) with
+                  | error _ => rw [hk] at h; exact nomatch h
+                  | ok pk =>
+                    rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                    exact hStepMono _ (hInternMono st _ (Nat.le_refl _) (fun _ _ => rfl)) (ih _ pk.2 (.inl k) pk.1 hk)
+            · rcases allocConstWordsPure_mono (LeanNative.Runtime.natToLimbs n) st with ⟨hnW, htW, _, _, _⟩
+              let stW := (allocConstWordsPure st (LeanNative.Runtime.natToLimbs n)).2
+              have hst3 := hInternMono stW .objPtr hnW htW
+              cases hk : lowerImpureStepPure fuel ctx (stW.allocFreshFVar decl.fvarId .objPtr).2 (.inl k) with
+              | error _ => rw [hk] at h; exact nomatch h
+              | ok pk =>
+                rw [hk] at h; injection h with hp2; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+                exact hStepMono _ hst3 (ih _ pk.2 (.inl k) pk.1 hk)
           | _ =>
               rw [hdv] at h; dsimp only at h
               cases hl : lowerImpureLetValuePure ctx st _ rawDeclTy with

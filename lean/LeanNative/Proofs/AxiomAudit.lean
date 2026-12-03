@@ -10,6 +10,7 @@ import LeanNative.Proofs.PeepholeProofs
 import LeanNative.Proofs.LoopOptProofs
 import LeanNative.Proofs.RealLCNFBridgeProofs
 import LeanNative.Proofs.H3.StrLitBridge
+import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H1.SpecLocked
 import LeanNative.Proofs.H1.LowerSound
 import LeanNative.Proofs.H1.FirstOrderCalls
@@ -711,6 +712,18 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str
   , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_oracle
   , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_empty
+  , ``LeanNative.Proofs.allocConstWordsPure_rel, ``LeanNative.Proofs.lowerLetBigNatLit_sound
+  , ``LeanNative.Proofs.lowerLitValuePure_bigNat_error, ``LeanNative.Proofs.allocConstWordsPure_mono
+  , ``LeanNative.Proofs.H3.NatBridge.natRtSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.NatBridge.natConvSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.NatBridge.natBridgeFuncTable_rt
+  , ``LeanNative.Proofs.H3.NatBridge.natBridgeFuncTable_conv
+  , ``LeanNative.Proofs.H3.NatBridge.funcsRel_nat
+  , ``LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_nat
+  , ``LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_nat_rt
+  , ``LeanNative.Proofs.H3.NatBridge.natCalleesWF_of_none
+  , ``LeanNative.Proofs.H3.NatBridge.bigNatLit_alloc_eq_encodeNat
+  , ``LeanNative.Proofs.H3.NatBridge.smallNatLit_eq_encodeNat
   , ``LeanNative.Proofs.H1.lowerRealLCNFRecModule_sound, ``LeanNative.Proofs.H1.w3Module_callees
   , ``LeanNative.Proofs.H1.sumDown_lowered_body, ``LeanNative.Proofs.H1.sumDown_src
   , ``LeanNative.Proofs.H1.sumDown_tgt, ``LeanNative.Proofs.H1.posWitnessSelfRec
@@ -914,7 +927,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
   ]
 
-#guard auditedTheoremNames.length == 964
+#guard auditedTheoremNames.length == 978
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

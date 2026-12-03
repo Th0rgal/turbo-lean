@@ -8,6 +8,9 @@ the pinned con-leche commit is passed to `LeanNative.IR.ingestLCNFImpureDecl` by
 
   proved            lowered, no call to another con-leche declaration (H3.1 rule of
                     `lcnf_coverage.py`: `lowerRealLCNFDecl_sound_rt` + `recRefinement`)
+  proved_nat        lowered, no call to another con-leche declaration, but calls an admitted
+                    `Nat` operation/conversion (H3.2-N1 shim): `lowerRealLCNFDecl_sound_nat`
+                    under the `Nat` reference table, not `lowerRealLCNFDecl_sound`
   lowered_unproved  lowered, but calls another con-leche declaration (vacuous conclusion)
   rejected          the bridge refused it; the reason is bucketed by `REASON_BUCKETS`
   mutual_cycle      in a mutual cycle of the con-leche call graph (not lowered)
@@ -57,8 +60,8 @@ DEFAULT_DECL_TIMEOUT = 20.0
 # Generated certificate-pin tables (thousands of `_closed_N` ground constants), excluded from the
 # headline view exactly as `scripts/lcnf_coverage.py` excludes them from CON_LECHE_MODULE_PREFIXES.
 PIN_TABLE_MODULES = ("ConLeche.Kernel.NatOpPins",)
-STATUSES = ("proved", "lowered_unproved", "rejected", "mutual_cycle", "timeout")
-LOWERED = ("proved", "lowered_unproved")
+STATUSES = ("proved", "proved_nat", "lowered_unproved", "rejected", "mutual_cycle", "timeout")
+LOWERED = ("proved", "proved_nat", "lowered_unproved")
 
 # First-line bridge errors -> blocker bucket (first match wins); ordered most specific first.
 REASON_BUCKETS = (
@@ -219,7 +222,7 @@ def summarize(rows: list[dict]) -> dict:
     return {
         "total_declarations": len(rows),
         "counts": {s: counts[s] for s in STATUSES},
-        "lowered": counts["proved"] + counts["lowered_unproved"],
+        "lowered": sum(counts[s] for s in LOWERED),
         "rejected_buckets": {b: buckets[b] for b in BUCKETS},
         "top_reasons": [{"reason": k, "declarations": v}
                         for k, v in sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:15]],
@@ -243,6 +246,7 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
             unattributed += 1
     fully = sum(1 for st in by_owner.values() if all(s in LOWERED for s in st))
     fully_proved = sum(1 for st in by_owner.values() if all(s == "proved" for s in st))
+    fully_proved_nat = sum(1 for st in by_owner.values() if all(s in ("proved", "proved_nat") for s in st))
     partly = sum(1 for st in by_owner.values() if any(s in LOWERED for s in st)) - fully
     per_module = {}
     for m in modules:
@@ -255,7 +259,9 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
         "bridge": "LeanNative.IR.ingestLCNFImpureDecl (lean/LeanNative/IR/Bridge.lean), "
                   "arch x86_64, allowRcAdt true, local callees = in-closure con-leche callees",
         "proved_rule": "lowered and calls no other con-leche declaration "
-                       "(lowerRealLCNFDecl_sound_rt + recRefinement, as scripts/lcnf_coverage.py)",
+                       "(lowerRealLCNFDecl_sound_rt + recRefinement, as scripts/lcnf_coverage.py); "
+                       "proved_nat: the same, but calling admitted Nat operations/conversions "
+                       "(lowerRealLCNFDecl_sound_nat under natRuntimeCalleeSem?/natBridgeFuncTable)",
         "con_leche": {"rev": PINNED_CON_LECHE_REV, "toolchain": PINNED_TOOLCHAIN, "scope": "exe_closure",
                       "exe_root_module": EXE_ROOT_MODULE, "modules": len(modules)},
         "decl_timeout_seconds": decl_timeout,
@@ -268,6 +274,7 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
             "attributed": len(by_owner),
             "fully_lowered": fully,
             "fully_proved": fully_proved,
+            "fully_proved_with_nat": fully_proved_nat,
             "partly_lowered": partly,
             "unattributed_lcnf_declarations": unattributed,
         },
@@ -307,8 +314,8 @@ def check_doc(doc: Any) -> list[str]:
     total = lc.get("total_declarations")
     if not _nat(total) or total <= 0 or sum(counts.values()) != total:
         errors.append(f"`lcnf.counts` sum {sum(counts.values())} != total_declarations {total!r}")
-    if lc.get("lowered") != counts["proved"] + counts["lowered_unproved"]:
-        errors.append("`lcnf.lowered` != proved + lowered_unproved")
+    if lc.get("lowered") != sum(counts[s] for s in LOWERED):
+        errors.append("`lcnf.lowered` != proved + proved_nat + lowered_unproved")
     rb = lc.get("rejected_buckets")
     if not isinstance(rb, dict) or set(rb) != set(BUCKETS) or sum(rb.values()) != counts["rejected"]:
         errors.append("`lcnf.rejected_buckets` must cover BUCKETS and sum to the rejected count")
@@ -331,7 +338,7 @@ def check_doc(doc: Any) -> list[str]:
         if names != sorted(names) or len(set(names)) != len(names):
             errors.append("`lowered_declarations` must be sorted and unique")
         c = Counter(r.get("status") for r in low if isinstance(r, dict))
-        if c["proved"] != counts["proved"] or c["lowered_unproved"] != counts["lowered_unproved"]:
+        if any(c[s] != counts[s] for s in LOWERED):
             errors.append("`lowered_declarations` statuses disagree with `lcnf.counts`")
     nb = doc.get("non_rejected_blockers")
     if not isinstance(nb, list) or len(nb) != counts["mutual_cycle"] + counts["timeout"]:
@@ -347,9 +354,10 @@ def check_doc(doc: Any) -> list[str]:
     if not isinstance(src, dict) or src.get("census_computational") != CENSUS_COMPUTATIONAL:
         errors.append(f"`source.census_computational` must be {CENSUS_COMPUTATIONAL} (census exe_closure)")
     else:
-        if not src.get("fully_proved", -1) <= src.get("fully_lowered", -1) <= src.get("attributed", -1) \
-                <= src.get("named_computational", -1) <= CENSUS_COMPUTATIONAL:
-            errors.append("`source` must satisfy fully_proved <= fully_lowered <= attributed <= named <= census")
+        if not src.get("fully_proved", -1) <= src.get("fully_proved_with_nat", -1) <= src.get("fully_lowered", -1) \
+                <= src.get("attributed", -1) <= src.get("named_computational", -1) <= CENSUS_COMPUTATIONAL:
+            errors.append("`source` must satisfy fully_proved <= fully_proved_with_nat <= fully_lowered "
+                          "<= attributed <= named <= census")
     try:
         census = json.loads(CENSUS_PATH.read_text(encoding="utf-8"))
         if census["scopes"]["exe_closure"]["declarations"]["computational"] != CENSUS_COMPUTATIONAL or \
@@ -426,6 +434,14 @@ class SelfTest(unittest.TestCase):
 
     def test_inflated_proved_fails(self):
         d = self.good(); d["lcnf"]["counts"]["proved"] += 1
+        self.assertTrue(check_doc(d))
+
+    def test_relabelled_proved_nat_as_proved_fails(self):
+        d = self.good(); d["lcnf"]["counts"]["proved_nat"] -= 1; d["lcnf"]["counts"]["proved"] += 1
+        self.assertTrue(check_doc(d))
+
+    def test_proved_nat_overclaim_in_source_fails(self):
+        d = self.good(); d["source"]["fully_proved"] = d["source"]["fully_proved_with_nat"] + 1
         self.assertTrue(check_doc(d))
 
     def test_moved_reject_to_lowered_fails(self):
