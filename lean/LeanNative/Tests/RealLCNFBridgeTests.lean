@@ -452,4 +452,172 @@ private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impur
     | _ => false
   | none => false
 
+/-! ## H3.1-C1: single-constructor Stage 1D records with opaque object fields
+
+`Rec.mk (name : String) (n : Nat) (tag : UInt64)`: one constructor, two object slots (`String`,
+`Nat`) and one 8-byte scalar slot. Built by `allocCtor`, read by `.oproj` / `.sproj`, updated
+by `.sset`, and dispatched by a single-alternative `cases`. Parity compares value and heap. -/
+
+private def recSpec : RealLCNFBridge.RcCtorLayoutSpec :=
+  { ctorName := `Rec.mk, cidx := 0, objSlots := 2, usizeSlots := 0, scalarSlots := [(some 0, .i64)] }
+
+private def recCtx : RealBridgeCtx :=
+  { arch := .x86_64, allowStage1DHeap := true, ctorLayouts := [(`Rec.mk, recSpec)] }
+
+private def recCi : CtorInfo := { name := `Rec.mk, cidx := 0, size := 2, usize := 0, ssize := 8 }
+
+/-- `Rec.mk "ab" 5 x`, then `.sset` the tag to `y`, a single-alt `cases`, `.sproj` the tag and
+    `.oproj` the `Nat` field, returning `tag + unbox n` (`unbox` keeps the slot word). -/
+private def recDecl : Decl .impure :=
+  let obj := ImpureType.object
+  let tob := ImpureType.tobject
+  let u64 := ImpureType.uint64
+  let alt : Code .impure :=
+    .let (mkLet 7 u64 (.sproj 2 0 (fv 5) rfl)) <|
+    .let (mkLet 8 tob (.oproj 1 (fv 5) rfl)) <|
+    .let (mkLet 9 u64 (.unbox (fv 8) rfl)) <|
+    .let (mkLet 10 u64 (.fap ``UInt64.add #[.fvar (fv 7), .fvar (fv 9)] rfl)) <|
+    .dec (fv 5) 1 true false none (.return (fv 10)) rfl
+  mkDecl `test_rec_record #[mkParam 1 u64, mkParam 2 u64] u64 <|
+    .let (mkLet 3 (mkConst ``String) (.lit (.str "ab"))) <|
+    .let (mkLet 4 tob (.lit (.nat 5))) <|
+    .let (mkLet 5 obj (.ctor recCi #[.fvar (fv 3), .fvar (fv 4)] rfl)) <|
+    .sset (fv 5) 2 0 (fv 2) u64
+      (.cases (Cases.mk `Rec u64 (fv 5) #[.ctorAlt recCi alt rfl])) rfl
+
+-- The `Nat` slot holds the tagged word of `5` (`2 * 5 + 1 = 11`); `unbox` reads the slot word.
+#guard checkDeclParity 64 recCtx recDecl [.u64 1, .u64 37] (.u64 48)
+#guard checkDeclParity 64 recCtx recDecl [.u64 1, .u64 0] (.u64 11)
+
+-- `allocCtor` arity: the lowered allocation has exactly `objSlots` object arguments.
+private partial def allocArities : LNIRCode → List (Nat × Nat)
+  | .letBind _ _ (.allocCtor t os _) k => (t, os.length) :: allocArities k
+  | .letBind _ _ _ k | .incRef _ _ k | .decRef _ _ k => allocArities k
+  | .rawStore _ _ _ _ k | .parFor _ _ _ _ _ k => allocArities k
+  | .ite _ t e | .seqFor _ _ _ _ _ _ t e => allocArities t ++ allocArities e
+  | _ => []
+
+#guard match lowerRealLCNFDecl 64 recCtx recDecl with
+  | .ok d => (allocArities d.body).contains (0, recSpec.objSlots)
+  | .error _ => false
+
+-- Fail-closed: an object-argument count that differs from the layout is rejected.
+private def recBadArityDecl : Decl .impure :=
+  let u64 := ImpureType.uint64
+  mkDecl `test_rec_bad_arity #[mkParam 1 u64] u64 <|
+    .let (mkLet 3 (mkConst ``String) (.lit (.str "ab"))) <|
+    .let (mkLet 5 ImpureType.object (.ctor recCi #[.fvar (fv 3)] rfl)) <|
+    .dec (fv 5) 1 true false none (.return (fv 1)) rfl
+
+#guard (lowerRealLCNFDecl 64 recCtx recBadArityDecl).isOk == false
+
+/-! Mutants of the lowered record body, each killed by value/heap parity. -/
+
+/-- Read scalar slot `1` instead of `0`. -/
+private def mutScalarSlot : LNIRCode → LNIRCode
+  | .letBind d ty (.ctorGetScalar o _ sty) k => .letBind d ty (.ctorGetScalar o 1 sty) k
+  | .letBind d ty v k => .letBind d ty v (mutScalarSlot k)
+  | c => c
+
+/-- Read object field `0` (the `String`) where `1` (the `Nat`) is read. -/
+private def mutObjField : LNIRCode → LNIRCode
+  | .letBind d ty (.ctorGetObj o 1) k => .letBind d ty (.ctorGetObj o 0) k
+  | .letBind d ty v k => .letBind d ty v (mutObjField k)
+  | c => c
+
+/-- Drop the `.sset` (the `lean_native_ctor_set_scalar` call). -/
+private def mutDropSset : LNIRCode → LNIRCode
+  | .letBind _ _ (.call "lean_native_ctor_set_scalar" _ _ _) k => k
+  | .letBind d ty v k => .letBind d ty v (mutDropSset k)
+  | c => c
+
+/-- Swap the two object arguments of the allocation. -/
+private def mutSwapObjs : LNIRCode → LNIRCode
+  | .letBind d ty (.allocCtor t [a, b] ss) k => .letBind d ty (.allocCtor t [b, a] ss) k
+  | .letBind d ty v k => .letBind d ty v (mutSwapObjs k)
+  | c => c
+
+private def recMutantKilled (mutate : LNIRCode → LNIRCode) (args : List Val) : Bool :=
+  match lowerRealLCNFDecl 64 recCtx recDecl, evalRealLCNFDecl 64 recCtx recDecl args with
+  | .ok lnir, .ok src =>
+    match evalLoweredDecl 64 { lnir with body := mutate lnir.body } args with
+    | .ok tgt => !(src == tgt)
+    | .error _ => true
+  | _, _ => false
+
+#guard recMutantKilled mutScalarSlot [.u64 1, .u64 37]
+#guard recMutantKilled mutObjField [.u64 1, .u64 37]
+#guard recMutantKilled mutDropSset [.u64 1, .u64 37]
+#guard recMutantKilled mutSwapObjs [.u64 1, .u64 37]
+#guard !recMutantKilled id [.u64 1, .u64 37]
+
+/-! Classification of single-constructor types (`isSupportedStage1DHeapAdtExpr`) and of opaque
+    object fields (`isStage1DOpaqueObjFieldExpr`) on real environment types. -/
+
+structure C1Pair where
+  name : String
+  n : Nat
+  tag : UInt64
+
+structure C1OneData where
+  x : UInt64
+  h : x < 10
+
+structure C1OneDataNat where
+  x : Nat
+  h : x < 10
+
+structure C1Wrap where
+  s : String
+
+structure C1Unit where
+
+/-- `(heap?, opaque?)` of a type in the elaborated environment. -/
+private def classifyC1 (e : Expr) : Lean.CoreM (Bool × Bool) := do
+  let env ← getEnv
+  return (isSupportedStage1DHeapAdtExpr env .x86_64 e, isStage1DOpaqueObjFieldExpr env e)
+
+private def subtypeOf (t : Expr) : Expr :=
+  mkApp2 (mkConst ``Subtype [1]) t (.lam `x t (mkConst ``True) .default)
+
+#eval show Lean.CoreM Unit from do
+  let pair := mkConst ``LeanNative.Tests.RealLCNFBridgeTests.C1Pair
+  let cases : List (String × Expr × Bool × Bool) := [
+    -- a two-data-field record with `String`/`Nat`/scalar fields is a heap record and an object
+    ("C1Pair", pair, true, true),
+    ("String", mkConst ``String, false, true),
+    ("Nat", mkConst ``Nat, false, true),
+    ("List Nat", mkApp (mkConst ``List [0]) (mkConst ``Nat), true, true),
+    -- trivial structures Lean unboxes to their one relevant field
+    ("Char", mkConst ``Char, false, false),
+    ("Fin 3", mkApp (mkConst ``Fin) (mkNatLit 3), false, true),
+    ("Subtype UInt64", subtypeOf (mkConst ``UInt64), false, false),
+    ("Subtype Nat", subtypeOf (mkConst ``Nat), false, true),
+    ("C1OneData", mkConst ``LeanNative.Tests.RealLCNFBridgeTests.C1OneData, false, false),
+    ("C1OneDataNat", mkConst ``LeanNative.Tests.RealLCNFBridgeTests.C1OneDataNat, false, true),
+    ("C1Wrap", mkConst ``LeanNative.Tests.RealLCNFBridgeTests.C1Wrap, false, true),
+    ("C1Unit", mkConst ``LeanNative.Tests.RealLCNFBridgeTests.C1Unit, false, false),
+    -- a partially applied type former is never a field type
+    ("List", mkConst ``List [0], false, false),
+    ("Prop", mkSort 0, false, false)]
+  for (n, e, heap, opq) in cases do
+    let got ← classifyC1 e
+    unless got == (heap, opq) do
+      Lean.throwError s!"C1 classification of {n}: expected {(heap, opq)}, got {got}"
+
+-- The relevant-field count drops the proof field of `C1OneData` (one data field), so the
+-- single-constructor gate never treats it as a two-field record.
+#eval show Lean.CoreM Unit from do
+  let env ← getEnv
+  let some (.ctorInfo cv) := env.find? ``LeanNative.Tests.RealLCNFBridgeTests.C1OneData.mk
+    | Lean.throwError "C1OneData.mk missing"
+  match relevantCtorFieldTypes? env [] [] cv with
+  | some [_] => pure ()
+  | r => Lean.throwError s!"C1OneData relevant fields: {r.map (·.length)}"
+  let some (.ctorInfo cp) := env.find? ``LeanNative.Tests.RealLCNFBridgeTests.C1Pair.mk
+    | Lean.throwError "C1Pair.mk missing"
+  match relevantCtorFieldTypes? env [] [] cp with
+  | some [_, _, _] => pure ()
+  | r => Lean.throwError s!"C1Pair relevant fields: {r.map (·.length)}"
+
 end LeanNative.Tests.RealLCNFBridgeTests

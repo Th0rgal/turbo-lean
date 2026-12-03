@@ -674,13 +674,13 @@ non-auxiliary impure LCNF declaration of the 124 `exe_closure` modules to `inges
 
 | view | LCNF decls | proved | proved_nat | lowered_unproved | rejected | mutual_cycle | timeout |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 2,990 | 21 | 27,793 | 10,678 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 2,818 | 21 | 1,190 | 10,290 | 96 | 0 |
+| all 124 modules | 41,578 | 3,052 | 32 | 28,183 | 10,215 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 2,880 | 32 | 1,459 | 9,948 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 7,420, closure/pap 987, big `Nat` 827, erased argument
-522, signed integer 307, reset/reuse (`isShared`) 118, string 43, external call 35, other 31.
+bucket (without pin tables): non-scalar object 6,943, closure/pap 1,035, big `Nat` 827, erased argument
+590, signed integer 307, reset/reuse (`isShared`) 118, external call 48, string 43, other 37.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -690,9 +690,9 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 75 are fully lowered
-(every LCNF declaration they generate lowered), 63 of them fully proved (70 counting `proved_nat`), and
-567 partly lowered.
+Attributed to the 1,875 source-level computational declarations of the census: 251 are fully lowered
+(every LCNF declaration they generate lowered), 90 of them fully proved (104 counting `proved_nat`), and
+606 partly lowered.
 The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
 not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
@@ -735,6 +735,20 @@ rose from 2,795 to 2,818 (+23), `proved_nat` reached 21, and source-level `fully
 43 to 75 (`fully_proved` 40 → 63, `fully_proved_with_nat` 70). As with S1, `leanMPZTag` = 250 exceeds
 the LLVM leaf gate (`tag ≤ 244`) and the shim symbols require the runtime shim library, so native
 emission for big `Nat` literals and `Nat` shims remains refused fail-closed by the LLVM gate.
+
+**H3.1-C1 Stage-1D single-constructor records & opaque object fields.** `isSupportedStage1DHeapAdtExprAux`
+(`TypesAndSigs.lean`) now admits non-recursive, safe `Type`-living single-constructor records with at
+least two relevant runtime fields (`relevantCtorFieldTypes?`, excluding erased type-former/`Prop`/`unit`
+fields so trivial unboxed wrappers stay rejected), and admits opaque boxed object fields
+(`isStage1DOpaqueObjFieldExpr`: safe `Type`-living boxed inductives and unfolded type abbreviations
+like `HashMap`/`IO.Ref`, rejecting closures, signed ints, and unboxed scalar wrappers like `Char`).
+`buildRealBridgeCtxM` (`RealBridgeCtxAndSlices.lean`) populates heap `ctorLayouts` for a single-ctor
+inductive only when Lean genuinely boxes it (`hasTrivialStructure?` and `hasTrivialImpureStructure?`
+both `none`). Without pin tables, `non_scalar_object` rejections dropped from 7,420 to 6,943 (-477),
+`proved` rose from 2,818 to 2,880 (+62), `proved_nat` rose from 21 to 32 (+11), total rejections fell
+from 10,290 to 9,948 (-342), and source-level `fully_lowered` jumped from 75 to 251 (`fully_proved`
+63 → 90, `fully_proved_with_nat` 70 → 104, `partly_lowered` 567 → 606). Existing bridge soundness
+theorems cover every admitted constructor and projection unchanged.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before
