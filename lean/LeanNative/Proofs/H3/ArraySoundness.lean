@@ -8,7 +8,7 @@ import LeanNative.Proofs.H3.NatSoundness
 
 Kernel-checked properties of `LeanNative.Runtime.ArrSym` (`ArrayRuntime.lean`):
 
-* **Table (R1/R2).** `arrayRuntimeTable` resolves exactly the 9 `ArrSym` names, which are pairwise
+* **Table (R1/R2).** `arrayRuntimeTable` resolves exactly the 16 `ArrSym` names (9 A1 + 7 A2), which are pairwise
   distinct and disjoint from `RtSym`, `NatRtSym`, `ClosureRtSym` and `StrSym`; `withArrays`
   resolves them and otherwise defers to the base table; a lowered call runs its entry through
   `evalExprRt`.
@@ -42,7 +42,7 @@ open LeanNative.Proofs.H3.Nat (isValidSmallWordBool_tagSmallWord untagSmallWord_
 
 /-! ## Table -/
 
-theorem arrSym_count : ArrSym.all.length = 9 := by decide
+theorem arrSym_count : ArrSym.all.length = 16 := by decide
 
 theorem arrSym_sym_nodup : (ArrSym.all.map ArrSym.sym).Nodup := by decide
 
@@ -98,12 +98,14 @@ theorem withArrays_base (arch : TargetArch) (b : RtSym) :
     withArrays arch leanRuntimeTable b.sym = some b.entry :=
   (withArrays_other arch _ fun r => arrSym_disjoint_base r b).trans (leanRuntimeTable_sym b)
 
-/-- ABI shape: only `fset`/`set`/`push`/`copy_expand` take owned arguments; every other entry
-borrows all arguments; every entry's C prototype in pinned `v4.35.0` `lean.h` returns
-`lean_obj_res` / `lean_object *` (`.owned` in `AbiSig`). -/
+/-- ABI shape: only `fset`/`set`/`push`/`copy_expand` and the A2 `uset`/`mk_array`/`pop` take
+owned arguments; every other entry borrows its object arguments; every entry's C prototype in
+pinned `v4.35.0` `lean.h` returns `lean_obj_res` / `lean_object *` (`.owned` in `AbiSig`) except
+`lean_array_size` (`size_t`) and `lean_array_uget_borrowed` (`b_lean_obj_res`). -/
 theorem arrSym_sig_modes (r : ArrSym) :
-    (.owned ∈ r.sig.args ↔ r = .fset ∨ r = .set ∨ r = .push ∨ r = .copyExpand) ∧
-      r.sig.ret = .owned := by
+    (.owned ∈ r.sig.args ↔ r = .fset ∨ r = .set ∨ r = .push ∨ r = .copyExpand ∨ r = .uset ∨
+        r = .mkArray ∨ r = .pop) ∧
+      (r.sig.ret = .owned ↔ r ≠ .usize ∧ r ≠ .ugetBorrowed) := by
   cases r <;> decide
 
 /-! ## Evaluation and lowering (R1, R2) -/

@@ -13,6 +13,7 @@ import LeanNative.Runtime.String
 import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H3.ArrayBridge
 import LeanNative.Proofs.H3.ClosureBridge
+import LeanNative.Proofs.H3.ArrayBridgeA2
 
 namespace LeanNative.Tests.RealLCNFBridgeTests
 
@@ -474,11 +475,10 @@ runs the source under `arrRuntimeCalleeSem?` and the lowered body under `arrBrid
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.set! == some "lean_native_rt_array_set"
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.getInternalBorrowed == some "lean_native_rt_array_fget_borrowed"
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``ptrAddrUnsafe == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.uget == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.uset == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.replicate == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.mkEmpty == none
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.get!Internal == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.toList == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.mk == none
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.propagateMark == none
 #guard LeanNative.Runtime.arrLCNFTable.all fun (n, _) => (LeanNative.Runtime.natRuntimeCalleeShim? n).isNone
 #guard LeanNative.Runtime.ArrSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
 #guard (LeanNative.Runtime.arrBridgeFuncTable .x86_64 "lean_array_get_size").isNone
@@ -581,31 +581,205 @@ private def ptrAddrDecl : Decl .impure :=
     .return (fv 2)
 #guard (lowerRealLCNFDecl 64 arrCtx ptrAddrDecl).isOk == false
 
--- `Array.uget` / `Array.uset` take a raw `size_t` index, which no `ArrSym` entry models: they stay
--- outside the table and their calls stay rejected, with or without the erased arguments.
-private def arrUgetDecl : Decl .impure :=
-  let obj := ImpureType.object
-  let tob := ImpureType.tobject
-  mkDecl `test_arr_uget #[mkParam 1 obj (borrow := true), mkParam 2 ImpureType.usize] tob <|
-    .let (mkLet 3 tob (.fap ``Array.uget #[.erased, .fvar (fv 1), .fvar (fv 2), .erased] rfl)) <|
-    .return (fv 3)
-
-private def arrUsetDecl : Decl .impure :=
-  let obj := ImpureType.object
-  let tob := ImpureType.tobject
-  mkDecl `test_arr_uset #[mkParam 1 obj, mkParam 2 ImpureType.usize, mkParam 4 tob] obj <|
-    .let (mkLet 3 obj (.fap ``Array.uset #[.erased, .fvar (fv 1), .fvar (fv 2), .fvar (fv 4), .erased] rfl)) <|
-    .return (fv 3)
-
-#guard (LeanNative.Runtime.arrRuntimeCalleeSem? .x86_64 ``Array.uget).isNone
-#guard (LeanNative.Runtime.arrRuntimeCalleeSem? .x86_64 ``Array.uset).isNone
-#guard (lowerRealLCNFDecl 64 arrCtx arrUgetDecl).isOk == false
-#guard (lowerRealLCNFDecl 64 arrCtx arrUsetDecl).isOk == false
-#guard (lowerRealLCNFDecl 64 arrCtxNoDrop arrUgetDecl).isOk == false
-#guard (lowerRealLCNFDecl 64 arrCtxNoDrop arrUsetDecl).isOk == false
 
 -- The LLVM backend stays fail-closed on the shims.
 #guard match lowerRealLCNFDecl 64 arrCtx arrGetDecl with
+  | .ok d => (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome
+  | .error _ => false
+
+/-! ## H3.2-A2: raw `size_t` and allocation `Array` shims
+
+`Array.mkEmpty`/`emptyWithCapacity`, `usize`, `uget`, `ugetBorrowed`, `uset`, `replicate` and `pop`
+join `arrLCNFTable`; the erased arguments are dropped and the runtime ones (capacity, raw index,
+`(n, v)`) are kept in `lean.h` order. Mutants M1-M6 are killed below. -/
+
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.H3.ArrayBridgeA2.lowerRealLCNFDecl_sound_nat_arr_a2"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.lowerArrA2Call_sound"
+#guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.localCallArgs_arr_length"
+
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.mkEmpty == some "lean_native_rt_mk_empty_array_with_capacity"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.emptyWithCapacity == some "lean_native_rt_mk_empty_array_with_capacity"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.usize == some "lean_native_rt_array_size"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.uget == some "lean_native_rt_array_uget"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.ugetBorrowed == some "lean_native_rt_array_uget_borrowed"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.uset == some "lean_native_rt_array_uset"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.replicate == some "lean_native_rt_mk_array"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.pop == some "lean_native_rt_array_pop"
+#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.size == some "lean_native_rt_array_get_size"
+#guard LeanNative.Runtime.arrLCNFTable.length == 15
+
+private def a2Names : List Name :=
+  [``Array.mkEmpty, ``Array.emptyWithCapacity, ``Array.usize, ``Array.uget, ``Array.ugetBorrowed,
+    ``Array.uset, ``Array.replicate, ``Array.pop]
+
+private def a2Ctx : RealBridgeCtx :=
+  { arch := .x86_64, allowStage1DHeap := true
+    localCallees := a2Names.filterMap fun n => (LeanNative.Runtime.arrRuntimeCalleeShim? n).map (n, ·)
+    erasedDropCallees := a2Names }
+
+private def a2CtxNoDrop : RealBridgeCtx := { a2Ctx with erasedDropCallees := [] }
+
+private def a2Heap : Nat × HeapState :=
+  HeapState.empty.allocArr [.u64 (LeanNative.Runtime.tagSmallWord 7), .u64 (LeanNative.Runtime.tagSmallWord 9)] 4
+
+private def checkA2Parity (ctx : RealBridgeCtx) (decl : Decl .impure) (args : List Val)
+    (ok : Val → HeapState → Bool) : Bool :=
+  let funcsS := LeanNative.Proofs.H3.ArrayBridge.natArrCalleeSem? ctx.arch
+  let funcsT := LeanNative.Proofs.H3.ArrayBridge.natArrBridgeFuncTable ctx.arch
+  match lowerRealLCNFDecl 64 ctx decl, evalRealLCNFDecl 64 ctx decl args a2Heap.2 funcsS with
+  | .ok lnir, .ok (vSrc, hstSrc) =>
+    match evalDeclWith 64 funcsT lnir args a2Heap.2 with
+    | .ok (vTgt, hstTgt) => vSrc == vTgt && hstSrc == hstTgt && ok vSrc hstSrc
+    | .error _ => false
+  | _, _ => false
+
+private def lowersWith (ctx : RealBridgeCtx) (decl : Decl .impure) : Option (List (String × Nat)) :=
+  match lowerRealLCNFDecl 64 ctx decl with
+  | .ok d => some (callArities d.body)
+  | .error _ => none
+
+private def a2Arr (st : HeapState) (v : Val) : Option (List Val × UInt64) :=
+  match v with
+  | .objPtr id => (st.readArr id).toOption
+  | _ => none
+
+/-- `Array.uget ◾ xs i ◾` (raw `size_t` index). -/
+private def a2UgetDecl : Decl .impure :=
+  mkDecl `test_a2_uget #[mkParam 1 ImpureType.object (borrow := true), mkParam 2 ImpureType.usize] ImpureType.tobject <|
+    .let (mkLet 3 ImpureType.tobject (.fap ``Array.uget #[.erased, .fvar (fv 1), .fvar (fv 2), .erased] rfl)) <|
+    .return (fv 3)
+
+/-- `Array.ugetBorrowed ◾ xs i ◾`. -/
+private def a2UgetBDecl : Decl .impure :=
+  mkDecl `test_a2_ugetb #[mkParam 1 ImpureType.object (borrow := true), mkParam 2 ImpureType.usize] ImpureType.tobject <|
+    .let (mkLet 3 ImpureType.tobject (.fap ``Array.ugetBorrowed #[.erased, .fvar (fv 1), .fvar (fv 2), .erased] rfl)) <|
+    .return (fv 3)
+
+/-- `Array.uset ◾ xs i v ◾`. -/
+private def a2UsetDecl : Decl .impure :=
+  mkDecl `test_a2_uset #[mkParam 1 ImpureType.object, mkParam 2 ImpureType.usize, mkParam 4 ImpureType.tobject] ImpureType.object <|
+    .let (mkLet 3 ImpureType.object (.fap ``Array.uset #[.erased, .fvar (fv 1), .fvar (fv 2), .fvar (fv 4), .erased] rfl)) <|
+    .return (fv 3)
+
+/-- `Array.usize ◾ xs` (raw `size_t` result). -/
+private def a2UsizeDecl : Decl .impure :=
+  mkDecl `test_a2_usize #[mkParam 1 ImpureType.object (borrow := true)] ImpureType.usize <|
+    .let (mkLet 2 ImpureType.usize (.fap ``Array.usize #[.erased, .fvar (fv 1)] rfl)) <|
+    .return (fv 2)
+
+/-- `Array.replicate ◾ n v`. -/
+private def a2ReplDecl : Decl .impure :=
+  mkDecl `test_a2_repl #[mkParam 1 ImpureType.tobject, mkParam 2 ImpureType.tobject] ImpureType.object <|
+    .let (mkLet 3 ImpureType.object (.fap ``Array.replicate #[.erased, .fvar (fv 1), .fvar (fv 2)] rfl)) <|
+    .return (fv 3)
+
+/-- `Array.mkEmpty ◾ c` and `Array.emptyWithCapacity ◾ c`. -/
+private def a2MkEmptyDecl (fn : Name) : Decl .impure :=
+  mkDecl `test_a2_mkempty #[mkParam 1 ImpureType.tobject (borrow := true)] ImpureType.object <|
+    .let (mkLet 2 ImpureType.object (.fap fn #[.erased, .fvar (fv 1)] rfl)) <|
+    .return (fv 2)
+
+/-- `Array.pop ◾ xs`. -/
+private def a2PopDecl : Decl .impure :=
+  mkDecl `test_a2_pop #[mkParam 1 ImpureType.object] ImpureType.object <|
+    .let (mkLet 2 ImpureType.object (.fap ``Array.pop #[.erased, .fvar (fv 1)] rfl)) <|
+    .return (fv 2)
+
+private def tw (n : Nat) : Val := .u64 (LeanNative.Runtime.tagSmallWord n)
+
+-- Parity on every A2 entry.
+#guard checkA2Parity a2Ctx a2UgetDecl [.objPtr a2Heap.1, .u64 1] fun v _ => v == tw 9
+#guard checkA2Parity a2Ctx a2UgetBDecl [.objPtr a2Heap.1, .u64 0] fun v _ => v == tw 7
+#guard checkA2Parity a2Ctx a2UsizeDecl [.objPtr a2Heap.1] fun v _ => v == .u64 2
+#guard checkA2Parity a2Ctx a2UsetDecl [.objPtr a2Heap.1, .u64 1, tw 4] fun v st =>
+  a2Arr st v == some ([tw 7, tw 4], 4)
+#guard checkA2Parity a2Ctx a2ReplDecl [tw 3, tw 5] fun v st => a2Arr st v == some ([tw 5, tw 5, tw 5], 3)
+#guard checkA2Parity a2Ctx (a2MkEmptyDecl ``Array.mkEmpty) [tw 8] fun v st => a2Arr st v == some ([], 8)
+#guard checkA2Parity a2Ctx (a2MkEmptyDecl ``Array.emptyWithCapacity) [tw 16] fun v st => a2Arr st v == some ([], 16)
+#guard checkA2Parity a2Ctx a2PopDecl [.objPtr a2Heap.1] fun v st => a2Arr st v == some ([tw 7], 4)
+
+-- Exact `lean.h` arities: erased args dropped, capacity / index / `(n, v)` kept.
+#guard lowersWith a2Ctx a2UgetDecl == some [("lean_native_rt_array_uget", 2)]
+#guard lowersWith a2Ctx a2UgetBDecl == some [("lean_native_rt_array_uget_borrowed", 2)]
+#guard lowersWith a2Ctx a2UsetDecl == some [("lean_native_rt_array_uset", 3)]
+#guard lowersWith a2Ctx a2UsizeDecl == some [("lean_native_rt_array_size", 1)]
+#guard lowersWith a2Ctx a2ReplDecl == some [("lean_native_rt_mk_array", 2)]
+#guard lowersWith a2Ctx (a2MkEmptyDecl ``Array.mkEmpty) == some [("lean_native_rt_mk_empty_array_with_capacity", 1)]
+#guard lowersWith a2Ctx a2PopDecl == some [("lean_native_rt_array_pop", 1)]
+
+-- M1 (boxed `size_t` index): a tagged-`Nat` index word reads a different slot than the raw index,
+-- and a boxed object index is rejected.
+#guard !checkA2Parity a2Ctx a2UgetDecl [.objPtr a2Heap.1, tw 1] fun v _ => v == tw 9
+#guard match (LeanNative.Runtime.ArrSym.uget.sem .x86_64 [.objPtr a2Heap.1, .objPtr a2Heap.1] a2Heap.2) with
+  | .error _ => true | .ok _ => false
+#guard (LeanNative.Proofs.H3.ArrayBridgeA2.mutantUgetBoxed .x86_64 [.objPtr a2Heap.1, .u64 1] a2Heap.2).toOption.map (·.1) !=
+  (LeanNative.Runtime.ArrSym.uget.sem .x86_64 [.objPtr a2Heap.1, .u64 1] a2Heap.2).toOption.map (·.1)
+#guard LeanNative.Runtime.ArrSym.uget.sig.args == [.borrowed, .scalar .usize]
+#guard LeanNative.Runtime.ArrSym.uset.sig.args == [.owned, .scalar .usize, .owned]
+
+-- M2 (swapped `replicate (n, v)`): the swapped argument order is a different array.
+private def a2ReplSwappedDecl : Decl .impure :=
+  mkDecl `test_a2_repl_sw #[mkParam 1 ImpureType.tobject, mkParam 2 ImpureType.tobject] ImpureType.object <|
+    .let (mkLet 3 ImpureType.object (.fap ``Array.replicate #[.erased, .fvar (fv 2), .fvar (fv 1)] rfl)) <|
+    .return (fv 3)
+#guard !checkA2Parity a2Ctx a2ReplSwappedDecl [tw 3, tw 5] fun v st => a2Arr st v == some ([tw 5, tw 5, tw 5], 3)
+#guard (LeanNative.Proofs.H3.ArrayBridgeA2.mutantReplicateSwapped .x86_64 [tw 3, tw 5] a2Heap.2).toOption.map (·.1) !=
+  (LeanNative.Runtime.ArrSym.mkArray.sem .x86_64 [tw 3, tw 5] a2Heap.2).toOption.map (·.1) ||
+  (match LeanNative.Proofs.H3.ArrayBridgeA2.mutantReplicateSwapped .x86_64 [tw 3, tw 5] a2Heap.2,
+      LeanNative.Runtime.ArrSym.mkArray.sem .x86_64 [tw 3, tw 5] a2Heap.2 with
+    | .ok (v₁, s₁), .ok (v₂, s₂) => a2Arr s₁ v₁ != a2Arr s₂ v₂
+    | _, _ => true)
+
+-- M3 (RC): `ugetBorrowed` adds no reference while `uget` adds one; shared `uset` copies.
+private def a2ObjHeap : HeapState :=
+  let (leaf, st₁) := HeapState.empty.allocHeapCtor 0 [] []
+  let (_, st₂) := st₁.allocArr [.objPtr leaf] 4
+  st₂
+private def a2RcAfter (r : Except UBError (Val × HeapState)) (id : Nat) : Option Nat :=
+  match r with | .ok (_, st) => some (st.getObjRefCount id) | .error _ => none
+#guard a2RcAfter (LeanNative.Runtime.ArrSym.ugetBorrowed.sem .x86_64 [.objPtr 2, .u64 0] a2ObjHeap) 1 == some 1
+#guard a2RcAfter (LeanNative.Runtime.ArrSym.uget.sem .x86_64 [.objPtr 2, .u64 0] a2ObjHeap) 1 == some 2
+#guard a2RcAfter (LeanNative.Proofs.H3.ArrayBridgeA2.mutantUgetBorrowedInc .x86_64 [.objPtr 2, .u64 0] a2ObjHeap) 1 != some 1
+private def a2Shared : HeapState := a2Heap.2.setObjRc a2Heap.1 2
+#guard match LeanNative.Runtime.ArrSym.uset.sem .x86_64 [.objPtr a2Heap.1, .u64 0, tw 1] a2Shared with
+  | .ok (.objPtr r, st) => r != a2Heap.1 && (st.readArr a2Heap.1).toOption == some ([tw 7, tw 9], 4)
+  | _ => false
+#guard match LeanNative.Proofs.H3.ArrayBridgeA2.mutantUsetNoCow [.objPtr a2Heap.1, .u64 0, tw 1] a2Shared with
+  | .ok (_, st) => (st.readArr a2Heap.1).toOption != some ([tw 7, tw 9], 4)
+  | _ => false
+#guard match LeanNative.Runtime.ArrSym.pop.sem .x86_64 [.objPtr a2Heap.1] a2Shared with
+  | .ok (.objPtr r, st) => r != a2Heap.1 && (st.readArr a2Heap.1).toOption == some ([tw 7, tw 9], 4)
+  | _ => false
+
+-- M4: `ptrAddrUnsafe` and the excluded names stay fail-closed.
+#guard (LeanNative.Runtime.arrRuntimeArity? ``ptrAddrUnsafe).isNone
+#guard (lowerRealLCNFDecl 64 a2Ctx ptrAddrDecl).isOk == false
+#guard [``ptrAddrUnsafe, ``Array.toList, ``Array.mk, ``Array.propagateMark, ``Array.get!Internal].all
+  fun n => (LeanNative.Runtime.arrRuntimeCalleeShim? n).isNone
+
+-- M5 (capacity dropped): the arity gate rejects a capacity-less call; the 0-ary `lean_mk_empty_array`
+-- is a different entry.
+#guard !LeanNative.Runtime.arrCallArityOk ``Array.mkEmpty 0
+#guard !LeanNative.Runtime.arrCallArityOk ``Array.emptyWithCapacity 0
+#guard LeanNative.Runtime.arrCallArityOk ``Array.mkEmpty 1
+#guard LeanNative.Runtime.ArrSym.mkEmpty.sig.args.length == 0
+#guard LeanNative.Runtime.ArrSym.mkEmptyCap.sig.args.length == 1
+#guard match LeanNative.Runtime.ArrSym.mkEmptyCap.sem .x86_64 [] a2Heap.2 with
+  | .error _ => true | .ok _ => false
+
+-- M6 (erased arg left in place): without the drop the arities mismatch and parity is killed; the
+-- gate rejects the erased-inclusive count.
+#guard !checkA2Parity a2CtxNoDrop a2UgetDecl [.objPtr a2Heap.1, .u64 1] fun v _ => v == tw 9
+#guard !checkA2Parity a2CtxNoDrop a2UsetDecl [.objPtr a2Heap.1, .u64 1, tw 4] fun _ _ => true
+#guard !checkA2Parity a2CtxNoDrop a2ReplDecl [tw 3, tw 5] fun _ _ => true
+#guard !LeanNative.Runtime.arrCallArityOk ``Array.uget 4
+#guard !LeanNative.Runtime.arrCallArityOk ``Array.uset 5
+#guard !LeanNative.Runtime.arrCallArityOk ``Array.replicate 3
+#guard LeanNative.Runtime.arrCallArityOk ``Array.uset 3
+
+-- The LLVM backend stays fail-closed on the A2 shims.
+#guard [a2UgetDecl, a2UsetDecl, a2ReplDecl, a2PopDecl, a2UsizeDecl].all fun decl =>
+  match lowerRealLCNFDecl 64 a2Ctx decl with
   | .ok d => (LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d).isSome
   | .error _ => false
 

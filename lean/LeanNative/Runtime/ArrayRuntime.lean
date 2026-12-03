@@ -146,6 +146,35 @@ def pushCore (st : HeapState) (a : Nat) (es : List Val) (c : UInt64) (v : Val) :
     else .error (.arithmeticOverflow "lean_array_push: capacity overflow")
   | .error e => .error e
 
+/-- `lean_array_pop` after `ensureExclusive`: `lean_dec` the last element, `m_size - 1`. -/
+def popCore (st : HeapState) (a : Nat) (es : List Val) (c : UInt64) :
+    Except UBError (Val × HeapState) :=
+  match ensureExclusive st a es c with
+  | .ok (r, st₁) =>
+    if es = [] then .ok (.objPtr r, st₁)
+    else
+      match decRefVal st₁ (es.getLastD .unit) with
+      | .ok st₂ => .ok (.objPtr r, st₂.writeArr r es.dropLast c)
+      | .error e => .error e
+  | .error e => .error e
+
+/-- `lean_inc_n(v, k)`: `k` successive `lean_inc` of `v`. -/
+def incRefValN (st : HeapState) (v : Val) : Nat → Except UBError HeapState
+  | 0 => .ok st
+  | k + 1 =>
+    match incRefVal st v with
+    | .ok st₁ => incRefValN st₁ v k
+    | .error e => .error e
+
+/-- `lean_mk_array(n, v)` on an unboxed size `sz` (`object.cpp`): `sz` copies of `v` with
+capacity `sz`; `lean_dec(v)` when `sz = 0`, `lean_inc_n(v, sz - 1)` when `sz > 1`. -/
+def mkArrayCore (st : HeapState) (sz : Nat) (v : Val) : Except UBError (Val × HeapState) :=
+  let st₁ : Except UBError HeapState :=
+    if sz = 0 then decRefVal st v else incRefValN st v (sz - 1)
+  match st₁ with
+  | .ok st₂ => let (id, st₃) := st₂.allocArr (List.replicate sz v) sz.toUInt64; .ok (.objPtr id, st₃)
+  | .error e => .error e
+
 /-! ## Arguments -/
 
 /-- `lean_unbox` of a tagged small `Nat` index on `arch`; `none` for a non-scalar (big) or
@@ -159,6 +188,16 @@ def boxSize (arch : TargetArch) (n : Nat) : Except UBError Val :=
   if n ≤ maxSmallNat arch then .ok (.u64 (tagSmallWord n))
   else .error (.arithmeticOverflow "array size exceeds small nat")
 
+/-- `lean_array_size` result: the raw `size_t` `m_size` (never boxed); it fits the target word. -/
+def rawSize (arch : TargetArch) (n : Nat) : Except UBError Val :=
+  if n < sizeMod arch then .ok (.u64 n.toUInt64)
+  else .error (.arithmeticOverflow "array size exceeds size_t")
+
+/-- A raw `size_t` index (`USize`, never a tagged `Nat`). -/
+def rawIdx : Val → Option Nat
+  | .u64 w => some w.toNat
+  | _ => none
+
 /-- Continue with the elements and capacity of array `a` (errors propagate). -/
 def withArr (st : HeapState) (a : Nat)
     (k : List Val → UInt64 → Except UBError (Val × HeapState)) : Except UBError (Val × HeapState) :=
@@ -168,9 +207,11 @@ def withArr (st : HeapState) (a : Nat)
 
 /-! ## Entries -/
 
-/-- Closed enumeration of the H3.2-A1 array entries. -/
+/-- Closed enumeration of the H3.2-A1 array entries and the H3.2-A2 raw-`size_t` / allocation
+entries (`mkEmptyCap` … `pop`). -/
 inductive ArrSym where
   | mkEmpty | getSize | fget | fgetBorrowed | getBorrowed | fset | set | push | copyExpand
+  | mkEmptyCap | usize | uget | ugetBorrowed | uset | mkArray | pop
   deriving Repr, DecidableEq, Inhabited
 
 namespace ArrSym
@@ -181,6 +222,9 @@ def stem : ArrSym → String
   | .fgetBorrowed => "array_fget_borrowed" | .getBorrowed => "array_get_borrowed"
   | .fset => "array_fset" | .set => "array_set" | .push => "array_push"
   | .copyExpand => "copy_expand_array"
+  | .mkEmptyCap => "mk_empty_array_with_capacity" | .usize => "array_size"
+  | .uget => "array_uget" | .ugetBorrowed => "array_uget_borrowed" | .uset => "array_uset"
+  | .mkArray => "mk_array" | .pop => "array_pop"
 
 def sym (r : ArrSym) : String := "lean_" ++ r.stem
 
@@ -199,10 +243,18 @@ def sig : ArrSym → AbiSig
   | .fset | .set => ⟨[.owned, .borrowed, .owned], .owned⟩
   | .push => ⟨[.owned, .owned], .owned⟩
   | .copyExpand => ⟨[.owned, .scalar .bool], .owned⟩
+  | .mkEmptyCap => ⟨[.borrowed], .owned⟩
+  | .usize => ⟨[.borrowed], .scalar .usize⟩
+  | .uget => ⟨[.borrowed, .scalar .usize], .owned⟩
+  | .ugetBorrowed => ⟨[.borrowed, .scalar .usize], .borrowed⟩
+  | .uset => ⟨[.owned, .scalar .usize, .owned], .owned⟩
+  | .mkArray => ⟨[.owned, .owned], .owned⟩
+  | .pop => ⟨[.owned], .owned⟩
 
 /-- LNIR result type of the lowered call. -/
 def retTy : ArrSym → LNIRType
-  | .getSize | .fget | .fgetBorrowed | .getBorrowed => .taggedPtr
+  | .getSize | .fget | .fgetBorrowed | .getBorrowed | .uget | .ugetBorrowed => .taggedPtr
+  | .usize => .usize
   | _ => .objPtr
 
 /-- Reference semantics: the `lean.h` / `object.cpp` bodies on the heap model. -/
@@ -240,12 +292,38 @@ def sem (arch : TargetArch) : ArrSym → FnSem
       .error (.arithmeticOverflow "lean_copy_expand_array: capacity overflow")
     else
       (copyArr st a es c').map fun (r, st') => (.objPtr r, st')
+  | .mkEmptyCap, [n], st =>
+    match idxOf arch n with
+    | some c => let (id, st') := st.allocArr [] c.toUInt64; .ok (.objPtr id, st')
+    | none => .error (.typeError "lean_mk_empty_array_with_capacity: non-scalar capacity")
+  | .usize, [.objPtr a], st => withArr st a fun es _ => (rawSize arch es.length).map (·, st)
+  | .uget, [.objPtr a, i], st => withArr st a fun es _ =>
+    match rawIdx i with
+    | some n => if n < es.length then (incRefVal st (es.getD n .unit)).map (es.getD n .unit, ·)
+      else .error (.outOfBounds n es.length)
+    | none => .error (.typeError "lean_array_uget: non-size_t index")
+  | .ugetBorrowed, [.objPtr a, i], st => withArr st a fun es _ =>
+    match rawIdx i with
+    | some n => if n < es.length then .ok (es.getD n .unit, st)
+      else .error (.outOfBounds n es.length)
+    | none => .error (.typeError "lean_array_uget_borrowed: non-size_t index")
+  | .uset, [.objPtr a, i, v], st => withArr st a fun es c =>
+    match rawIdx i with
+    | some n => if n < es.length then fsetCore st a es c n v
+      else .error (.outOfBounds n es.length)
+    | none => .error (.typeError "lean_array_uset: non-size_t index")
+  | .mkArray, [n, v], st =>
+    match idxOf arch n with
+    | some sz => mkArrayCore st sz v
+    | none => .error (.typeError "lean_mk_array: non-scalar size")
+  | .pop, [.objPtr a], st => withArr st a fun es c => popCore st a es c
   | r, _, _ => .error (.typeError s!"{r.sym}: bad arguments")
 
 def entry (arch : TargetArch) (r : ArrSym) : RuntimeEntry := ⟨r.sym, r.shim, r.sig, r.sem arch⟩
 
 def all : List ArrSym :=
-  [.mkEmpty, .getSize, .fget, .fgetBorrowed, .getBorrowed, .fset, .set, .push, .copyExpand]
+  [.mkEmpty, .getSize, .fget, .fgetBorrowed, .getBorrowed, .fset, .set, .push, .copyExpand,
+    .mkEmptyCap, .usize, .uget, .ugetBorrowed, .uset, .mkArray, .pop]
 
 theorem mem_all (r : ArrSym) : r ∈ all := by cases r <;> decide
 
@@ -365,10 +443,11 @@ def mutantFsetNoDec (arch : TargetArch) : FnSem
 `localCallees` entry `fn ↦ shim` and an `erasedDropCallees` entry `fn`: the lowered
 `.call shim … false` passes only the runtime (`.fvar`) arguments, the exact `lean.h` arity of
 `ArrSym.sem`. `arrBridgeFuncTable` maps every shim to its reference semantics. Only names whose
-`@[extern]` symbol is an `ArrSym` entry with the same argument convention are admitted:
-`Array.mkEmpty`/`emptyWithCapacity` (`lean_mk_empty_array_with_capacity`, a capacity argument),
-`Array.uget`/`uset`/`ugetBorrowed`/`usize` (raw `size_t` index or result), `Array.replicate`
-(`lean_mk_array`), `Array.get!Internal` (`lean_array_get`) and `ptrAddrUnsafe` stay fail-closed. -/
+`@[extern]` symbol is an `ArrSym` entry with the same argument convention are admitted; H3.2-A2
+adds `Array.mkEmpty`/`emptyWithCapacity` (borrowed tagged capacity), `Array.usize` (raw `size_t`
+result), `Array.uget`/`ugetBorrowed`/`uset` (raw `size_t` index), `Array.replicate` (`(n, v)`)
+and `Array.pop`. `Array.get!Internal` (`lean_array_get`), `Array.toList`, `Array.mk`,
+`Array.propagateMark` and `ptrAddrUnsafe` stay fail-closed. -/
 
 /-- Closed classification table from `Init` LCNF constant names to H3.2-A1 `ArrSym`. -/
 def arrLCNFTable : List (Lean.Name × ArrSym) :=
@@ -379,6 +458,14 @@ def arrLCNFTable : List (Lean.Name × ArrSym) :=
   , (``Array.set,                  .fset)
   , (``Array.set!,                 .set)
   , (``Array.push,                 .push)
+  , (``Array.mkEmpty,              .mkEmptyCap)
+  , (``Array.emptyWithCapacity,    .mkEmptyCap)
+  , (``Array.usize,                .usize)
+  , (``Array.uget,                 .uget)
+  , (``Array.ugetBorrowed,         .ugetBorrowed)
+  , (``Array.uset,                 .uset)
+  , (``Array.replicate,            .mkArray)
+  , (``Array.pop,                  .pop)
   ]
 
 /-- Look up the H3.2-A1 `ArrSym` of an `Init` LCNF constant (`none` = fail-closed). -/
@@ -392,6 +479,17 @@ def arrRuntimeCalleeShim? (n : Lean.Name) : Option String :=
 /-- Reference semantics of an admitted `Array` operation, on its runtime arguments only. -/
 def arrRuntimeCalleeSem? (arch : TargetArch) (n : Lean.Name) : Option FnSem :=
   (arrSymOfLCNFName? n).map (ArrSym.sem arch)
+
+/-- H3.2-A2: the `lean.h` arity of an admitted `Array` operation (`none` = not admitted). -/
+def arrRuntimeArity? (n : Lean.Name) : Option Nat :=
+  (arrSymOfLCNFName? n).map (·.sig.args.length)
+
+/-- H3.2-A2 arity gate: an admitted call passes exactly its `lean.h` arity in runtime arguments
+(after the erased/type drop); any other name is unconstrained here. -/
+def arrCallArityOk (n : Lean.Name) (runtimeArgs : Nat) : Bool :=
+  match arrRuntimeArity? n with
+  | some k => runtimeArgs == k
+  | none => true
 
 /-- LNIR call table of the `Array` shims. -/
 def arrBridgeFuncTable (arch : TargetArch) : String → Option FnSem := fun s =>

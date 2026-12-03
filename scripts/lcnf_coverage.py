@@ -81,13 +81,16 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # rejected (1461 -> 1417). Each calls an admitted `Array` operation, covered by
 # `lowerRealLCNFDecl_sound_arr` / `_nat_arr`, not by `lowerRealLCNFDecl_sound`, so all 44 count
 # as `lowered_unproved` (178 -> 222); the proved floors are unchanged.
+# H3.2-A2 (raw `size_t` and allocation Array shims): `batteries` moves 37 more declarations out
+# of rejected (1417 -> 1380), all calling an A2 entry covered by `lowerRealLCNFDecl_sound_nat_arr_a2`,
+# so they count as `lowered_unproved` (222 -> 259); the proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 222,
+            "max_lowered_unproved": 259,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2582},
         "c2": {
@@ -174,7 +177,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "223552ea889239dd90f8b8e8ecec17ca6017e482314c05c909b63d5261f28660",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "f97d9dfec9f690a8ce11e29f1cd533201c144cd03eee8c8248ac69664137d886",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "8a85da07900d72d208a8148124bcafe4deef34bc3f1ff48f6ef670f5985fba70",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "c8a9e3c2dfceb32c016df747f27f9762f6f3df5e954a27687c6767e1f05b1417",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "7f2728f8839eee6289da06230b5ce304f4d521fc385a31fcc02b3077dcbbe9f5",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "1d124c142850e84e05866174ce7e28b4486b93f35b49c0500cd527cc0997cf98",

@@ -72,7 +72,10 @@ theorem natRuntimeCalleeSem?_of_arr (arch : TargetArch) {fn : Lean.Name} {r : Ar
       subst hr
       exact hm
   simp only [arrLCNFTable, List.mem_cons, Prod.mk.injEq, List.not_mem_nil, or_false] at hmem
-  rcases hmem with ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ <;> rfl
+  rcases hmem with
+    ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ |
+    ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ |
+    ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ | ⟨rfl, _⟩ <;> rfl
 
 /-- `arrBridgeFuncTable` refines `arrRuntimeCalleeSem?` (with equal semantics) at every local callee. -/
 theorem funcsRel_arr (ctx : RealBridgeCtx) (hwf : ArrCalleesWF ctx) :
