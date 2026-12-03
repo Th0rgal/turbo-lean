@@ -28,6 +28,28 @@ mod lake_build {
     }
 }
 
+mod pack {
+    pub mod tests {
+        // Stub matching `crate::pack::tests::env_test_lock()` so the #[path]-included
+        // `kernel.rs` tests module compiles in this integration crate. The env-mutating
+        // integration tests below take the same lock, so included and local tests that
+        // touch process env serialize against each other.
+        pub fn env_test_lock() -> &'static std::sync::Mutex<()> {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            &LOCK
+        }
+    }
+}
+
+mod trusted_tools {
+    // Stub matching `crate::trusted_tools::git(...)` so the #[path]-included `kernel.rs`
+    // compiles in this integration crate; the fixtures here are repo-local temp checkouts,
+    // so the PATH `git` is the right tool for them.
+    pub fn git(_project: &std::path::Path) -> anyhow::Result<std::process::Command> {
+        Ok(std::process::Command::new("git"))
+    }
+}
+
 mod shm_cache {
     pub(crate) fn record_child_exit_status(_: std::process::ExitStatus) {}
 }
