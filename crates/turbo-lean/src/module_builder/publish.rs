@@ -106,7 +106,6 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
         .join(&dst_cfg.root_pkg.build_dir)
         .join(&dst_cfg.root_pkg.ir_dir);
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(dst_cfg.lean_githash.as_bytes()));
-    let nil_hex = format!("{LAKE_NIL_HASH:016x}");
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let mut dirty_mods: HashSet<String> = HashSet::new();
     let copy_artifact = |src_p: &Path, dst_p: &Path| -> Result<()> {
@@ -217,6 +216,20 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                 dirty_mods.insert(mod_name.clone());
                 continue;
             }
+            let Some(candidates) = resolve_trace_target_candidates(
+                &dst_cfg,
+                &node.pkg_root,
+                &node.target_name,
+                node.is_exe_target,
+                &node.module_name,
+                node.platform_independent,
+                &node.lean_options,
+                &node.strong_args,
+                &[],
+            ) else {
+                dirty_mods.insert(mod_name.clone());
+                continue;
+            };
             if lake_trace_inputs(&tv).is_none() {
                 let raw_imp_dynlibs = compute_module_raw_import_dynlibs(&dst_dag, node);
                 let actual_dep_h = tv
@@ -224,85 +237,39 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                     .and_then(|v| v.as_str())
                     .filter(|s| is_valid_16hex_hash(s))
                     .and_then(|s| u64::from_str_radix(s, 16).ok());
-                let expected_dep_h = compute_expected_lake_module_dep_hash(
-                    &dst_cfg,
-                    &node.pkg_root,
-                    &node.pkg_name,
-                    &node.pkg_base_name,
-                    &node.target_name,
-                    node.is_exe_target,
-                    &node.module_name,
-                    node.is_module,
-                    node.platform_independent,
-                    &node.lean_options,
-                    &node.strong_args,
-                    &src_cfg.root_pkg.pkg_root.join(
-                        node.src_path
-                            .strip_prefix(&dst_cfg.root_pkg.pkg_root)
-                            .unwrap_or(&node.src_path),
-                    ),
-                    lake_hash_text(&dst_src_raw),
-                    import_entries,
-                    &raw_imp_dynlibs,
+                let src_src_path = src_cfg.root_pkg.pkg_root.join(
+                    node.src_path
+                        .strip_prefix(&dst_cfg.root_pkg.pkg_root)
+                        .unwrap_or(&node.src_path),
                 );
-                if actual_dep_h.is_none() || actual_dep_h != expected_dep_h {
+                let dst_src_h = lake_hash_text(&dst_src_raw);
+                let dep_matched = actual_dep_h.is_some_and(|actual| {
+                    candidates.iter().any(|cand| {
+                        !cand.has_custom_target_needs
+                            && compute_expected_lake_module_dep_hash_for_candidate(
+                                &dst_cfg,
+                                &node.pkg_name,
+                                &node.pkg_base_name,
+                                cand,
+                                &node.module_name,
+                                node.is_module,
+                                &src_src_path,
+                                dst_src_h,
+                                import_entries.clone(),
+                                &raw_imp_dynlibs,
+                            ) == Some(actual)
+                    })
+                });
+                if !dep_matched {
                     dirty_mods.insert(mod_name.clone());
                     continue;
                 }
             } else {
                 let nested = lake_trace_uses_nested_mod_deps(&dst_cfg.toolchain);
-                let base_idx = if nested {
-                    1usize
-                } else if node.platform_independent == Some(false) {
-                    3usize
-                } else {
-                    2usize
-                };
-                if tv
-                    .pointer(&format!("/inputs/{}/1", base_idx))
-                    .and_then(|v| v.as_str())
-                    != Some(expected_lean_gh_h.as_str())
-                {
-                    dirty_mods.insert(mod_name.clone());
-                    continue;
-                }
-                if tv
-                    .pointer(&format!("/inputs/{}/0", base_idx + 2))
-                    .and_then(|v| v.as_str())
-                    != Some("options")
-                    || tv
-                        .pointer(&format!("/inputs/{}/1", base_idx + 2))
-                        .is_none_or(|v| !verify_trace_options_value(&node.lean_options, v))
-                {
-                    dirty_mods.insert(mod_name.clone());
-                    continue;
-                }
                 let expected_is_mod_h = format!(
                     "{:016x}",
                     lake_mix_hash(LAKE_NIL_HASH, if node.is_module { 11 } else { 13 })
                 );
-                if tv
-                    .pointer(&format!("/inputs/{}/1", base_idx + 3))
-                    .and_then(|v| v.as_str())
-                    != Some(expected_is_mod_h.as_str())
-                {
-                    dirty_mods.insert(mod_name.clone());
-                    continue;
-                }
-                let expected_lean_args_h = format!(
-                    "{:016x}",
-                    node.strong_args.iter().fold(LAKE_NIL_HASH, |acc, a| {
-                        lake_mix_hash(acc, lake_hash_bytes(a.as_bytes()))
-                    })
-                );
-                if tv
-                    .pointer(&format!("/inputs/{}/1", base_idx + 6))
-                    .and_then(|v| v.as_str())
-                    != Some(expected_lean_args_h.as_str())
-                {
-                    dirty_mods.insert(mod_name.clone());
-                    continue;
-                }
                 let base_pkg_name = if node.pkg_base_name.is_empty() {
                     &node.pkg_name
                 } else {
@@ -313,22 +280,71 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                 } else {
                     base_pkg_name.clone()
                 };
-                let mut extra_dep_entries = vec![serde_json::json!([
-                    format!("@{}:extraDep", pkg_base_ident),
-                    nil_hex
-                ])];
-                extra_dep_entries.extend(lake_needs_trace_entries(&dst_cfg, node));
-                let expected_extra_h =
-                    lake_input_hash(&serde_json::Value::Array(extra_dep_entries)).ok();
                 let actual_extra_ptr = if nested {
                     "/inputs/0/1/0/1/0/1"
                 } else {
                     "/inputs/0/1/0/1"
                 };
-                let actual_extra_h = tv
+                let Some(actual_extra_h) = tv
                     .pointer(actual_extra_ptr)
-                    .and_then(|v| lake_input_hash(v).ok());
-                if expected_extra_h.is_none() || expected_extra_h != actual_extra_h {
+                    .and_then(|v| lake_input_hash(v).ok())
+                else {
+                    dirty_mods.insert(mod_name.clone());
+                    continue;
+                };
+                let cand_matched = candidates.iter().any(|cand| {
+                    if cand.has_custom_target_needs {
+                        return false;
+                    }
+                    let Some(base_idx) = verify_full_lake_trace_platform_entry(
+                        &dst_cfg,
+                        &tv,
+                        nested,
+                        cand.platform_independent,
+                    ) else {
+                        return false;
+                    };
+                    if tv
+                        .pointer(&format!("/inputs/{}/1", base_idx))
+                        .and_then(|v| v.as_str())
+                        != Some(expected_lean_gh_h.as_str())
+                    {
+                        return false;
+                    }
+                    if tv
+                        .pointer(&format!("/inputs/{}/0", base_idx + 2))
+                        .and_then(|v| v.as_str())
+                        != Some("options")
+                        || tv
+                            .pointer(&format!("/inputs/{}/1", base_idx + 2))
+                            .is_none_or(|v| !verify_trace_options_value(&cand.lean_options, v))
+                    {
+                        return false;
+                    }
+                    if tv
+                        .pointer(&format!("/inputs/{}/1", base_idx + 3))
+                        .and_then(|v| v.as_str())
+                        != Some(expected_is_mod_h.as_str())
+                    {
+                        return false;
+                    }
+                    let expected_lean_args_h = format!(
+                        "{:016x}",
+                        cand.strong_args.iter().fold(LAKE_NIL_HASH, |acc, a| {
+                            lake_mix_hash(acc, lake_hash_bytes(a.as_bytes()))
+                        })
+                    );
+                    if tv
+                        .pointer(&format!("/inputs/{}/1", base_idx + 6))
+                        .and_then(|v| v.as_str())
+                        != Some(expected_lean_args_h.as_str())
+                    {
+                        return false;
+                    }
+                    expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
+                        == Some(actual_extra_h)
+                });
+                if !cand_matched {
                     dirty_mods.insert(mod_name.clone());
                     continue;
                 }

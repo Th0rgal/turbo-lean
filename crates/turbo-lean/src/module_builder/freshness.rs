@@ -1041,8 +1041,9 @@ pub(super) fn verify_trace_options_value(lean_options: &LeanOptionsMap, opt_val:
     seen.len() == expected.len()
 }
 
-pub(super) fn verify_lake_trace_options_and_args(
-    spec: &DiscoveredModuleSpec,
+pub(super) fn verify_lake_trace_options_and_args_values(
+    lean_options: &LeanOptionsMap,
+    strong_args: &[String],
     tv: &serde_json::Value,
     opt_idx: usize,
 ) -> bool {
@@ -1054,7 +1055,7 @@ pub(super) fn verify_lake_trace_options_and_args(
     };
     if opt_pair.len() != 2
         || opt_pair[0].as_str() != Some("options")
-        || !verify_trace_options_value(&spec.lean_options, &opt_pair[1])
+        || !verify_trace_options_value(lean_options, &opt_pair[1])
     {
         return false;
     }
@@ -1064,14 +1065,14 @@ pub(super) fn verify_lake_trace_options_and_args(
     if args_pair.len() != 2 {
         return false;
     }
-    let expected_args_cap = if spec.strong_args.is_empty() {
+    let expected_args_cap = if strong_args.is_empty() {
         "Module.leanArgs: #[]".to_string()
     } else {
-        format!("Module.leanArgs: #[{}]", spec.strong_args.join(", "))
+        format!("Module.leanArgs: #[{}]", strong_args.join(", "))
     };
     let expected_args_h = format!(
         "{:016x}",
-        spec.strong_args
+        strong_args
             .iter()
             .fold(LAKE_NIL_HASH, |acc, a| lake_mix_hash(
                 acc,
@@ -1080,6 +1081,210 @@ pub(super) fn verify_lake_trace_options_and_args(
     );
     args_pair[0].as_str() == Some(expected_args_cap.as_str())
         && args_pair[1].as_str() == Some(expected_args_h.as_str())
+}
+
+/// For a non-exe module `mod_name` in `pkg`, return the `lean_lib` targets that can build
+/// `mod_name` and soundly cover every declarative `input_file`/`input_dir` needed by *any*
+/// `lean_lib` in `pkg` that can build `mod_name`.
+///
+/// - Returns `None` (fail closed) if any required declarative input has `unsupported.is_some()`,
+///   or if at least one `lean_lib` can build `mod_name` yet no single `lean_lib` covers every
+///   required input (e.g., two libraries declare disjoint non-empty `needs`).
+/// - Returns `Some(Vec::new())` only when no `lean_lib` in `pkg` can build `mod_name` (e.g., a
+///   target-less package); callers fall back to the resolved target in that case.
+pub(super) fn sound_extra_dep_candidate_libs<'a>(
+    pkg: &'a PackageConfig,
+    mod_name: &str,
+) -> Option<Vec<&'a LeanLibConfig>> {
+    let l_mod: Vec<&LeanLibConfig> = pkg
+        .libs
+        .iter()
+        .filter(|l| lib_can_build_module(l, mod_name))
+        .collect();
+    if l_mod.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut required_inputs: BTreeSet<&str> = BTreeSet::new();
+    for lib in &l_mod {
+        for need in &lib.needs {
+            if let Some(inp) = pkg.inputs.iter().find(|i| &i.name == need) {
+                if inp.unsupported.is_some() {
+                    return None;
+                }
+                required_inputs.insert(inp.name.as_str());
+            }
+        }
+    }
+    let covering: Vec<&LeanLibConfig> = l_mod
+        .into_iter()
+        .filter(|lib| {
+            required_inputs
+                .iter()
+                .all(|req| lib.needs.iter().any(|n| n == req))
+        })
+        .collect();
+    if covering.is_empty() {
+        None
+    } else {
+        Some(covering)
+    }
+}
+
+pub(super) struct TraceTargetCandidate {
+    pub(super) target_name: String,
+    pub(super) platform_independent: Option<bool>,
+    pub(super) lean_options: LeanOptionsMap,
+    pub(super) strong_args: Vec<String>,
+    pub(super) needs_entries: Vec<serde_json::Value>,
+    pub(super) has_custom_target_needs: bool,
+}
+
+pub(super) fn needs_trace_entries_for_names(
+    pkg: &PackageConfig,
+    needs: &[String],
+) -> Vec<serde_json::Value> {
+    needs
+        .iter()
+        .filter_map(|n| pkg.inputs.iter().find(|i| &i.name == n))
+        .map(|i| serde_json::json!([pkg.pkg_root.join(&i.path).to_string_lossy(), i.lake_hash]))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_trace_target_candidates(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    target_name: &str,
+    is_exe_target: bool,
+    module_name: &str,
+    platform_independent: Option<bool>,
+    lean_options: &LeanOptionsMap,
+    strong_args: &[String],
+    custom_target_needs: &[String],
+) -> Option<Vec<TraceTargetCandidate>> {
+    let Some(pkg) = package_by_root(cfg, pkg_root) else {
+        return Some(vec![TraceTargetCandidate {
+            target_name: target_name.to_string(),
+            platform_independent,
+            lean_options: lean_options.clone(),
+            strong_args: strong_args.to_vec(),
+            needs_entries: Vec::new(),
+            has_custom_target_needs: !custom_target_needs.is_empty(),
+        }]);
+    };
+    if is_exe_target {
+        let exe_opt = pkg
+            .exes
+            .iter()
+            .find(|e| e.name == target_name && e.root == module_name);
+        if let Some(exe) = exe_opt {
+            for need in &exe.needs {
+                if pkg
+                    .inputs
+                    .iter()
+                    .find(|i| &i.name == need)
+                    .is_some_and(|i| i.unsupported.is_some())
+                {
+                    return None;
+                }
+            }
+        }
+        let needs_entries = exe_opt
+            .map(|e| needs_trace_entries_for_names(pkg, &e.needs))
+            .unwrap_or_default();
+        return Some(vec![TraceTargetCandidate {
+            target_name: target_name.to_string(),
+            platform_independent,
+            lean_options: lean_options.clone(),
+            strong_args: strong_args.to_vec(),
+            needs_entries,
+            has_custom_target_needs: !custom_target_needs.is_empty(),
+        }]);
+    }
+    let libs = sound_extra_dep_candidate_libs(pkg, module_name)?;
+    if libs.is_empty() {
+        return Some(vec![TraceTargetCandidate {
+            target_name: target_name.to_string(),
+            platform_independent,
+            lean_options: lean_options.clone(),
+            strong_args: strong_args.to_vec(),
+            needs_entries: Vec::new(),
+            has_custom_target_needs: !custom_target_needs.is_empty(),
+        }]);
+    }
+    let mut out = Vec::with_capacity(libs.len());
+    for lib in libs {
+        let (eff_opts, eff_strong, _eff_weak) = compose_effective_args(
+            pkg,
+            &lib.lean_options,
+            &lib.more_lean_args,
+            &lib.weak_lean_args,
+        );
+        out.push(TraceTargetCandidate {
+            target_name: lib.name.clone(),
+            platform_independent: lib.platform_independent.or(pkg.platform_independent),
+            lean_options: eff_opts,
+            strong_args: eff_strong,
+            needs_entries: needs_trace_entries_for_names(pkg, &lib.needs),
+            has_custom_target_needs: !lib.custom_target_needs.is_empty(),
+        });
+    }
+    Some(out)
+}
+
+pub(super) fn expected_extra_dep_hash_for_candidate(
+    pkg_base_ident: &str,
+    cand: &TraceTargetCandidate,
+) -> Option<u64> {
+    let mut extra_dep_entries = vec![serde_json::json!([
+        format!("@{}:extraDep", pkg_base_ident),
+        format!("{LAKE_NIL_HASH:016x}")
+    ])];
+    extra_dep_entries.extend(cand.needs_entries.iter().cloned());
+    lake_input_hash(&serde_json::Value::Array(extra_dep_entries)).ok()
+}
+
+pub(super) fn verify_full_lake_trace_platform_entry(
+    cfg: &ProjectConfig,
+    tv: &serde_json::Value,
+    nested: bool,
+    platform_independent: Option<bool>,
+) -> Option<usize> {
+    let has_plat_entry = platform_independent == Some(false);
+    if nested {
+        let expected_nested_len = match platform_independent {
+            Some(true) => 1usize,
+            Some(false) => 3usize,
+            None => 2usize,
+        };
+        if tv
+            .pointer("/inputs/0/1")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.len() != expected_nested_len)
+        {
+            return None;
+        }
+    }
+    if has_plat_entry {
+        let tc_spec = query_toolchain_native_spec(&cfg.lean_bin).ok()?;
+        if tc_spec.target.is_empty() {
+            return None;
+        }
+        let expected_plat_h = format!("{:016x}", lake_hash_bytes(tc_spec.target.as_bytes()));
+        let plat_pair = tv.pointer(if nested { "/inputs/0/1/2" } else { "/inputs/2" })?;
+        if plat_pair.get(0).and_then(|v| v.as_str()) != Some(tc_spec.target.as_str())
+            || plat_pair.get(1).and_then(|v| v.as_str()) != Some(expected_plat_h.as_str())
+        {
+            return None;
+        }
+    }
+    Some(if nested {
+        1usize
+    } else if has_plat_entry {
+        3usize
+    } else {
+        2usize
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1099,6 +1304,57 @@ pub(super) fn build_expected_lake_module_inputs_value(
     src_h: u64,
     import_entries: Vec<serde_json::Value>,
     raw_imp_dynlibs: &[PathBuf],
+) -> Option<serde_json::Value> {
+    let needs_entries = if let Some(pkg) = package_by_root(cfg, pkg_root) {
+        let needs: &[String] = if is_exe_target {
+            pkg.exes
+                .iter()
+                .find(|e| e.name == target_name && e.root == module_name)
+                .map_or(&[], |e| e.needs.as_slice())
+        } else {
+            pkg.libs
+                .iter()
+                .find(|l| l.name == target_name && lib_can_build_module(l, module_name))
+                .map_or(&[], |l| l.needs.as_slice())
+        };
+        needs_trace_entries_for_names(pkg, needs)
+    } else {
+        Vec::new()
+    };
+    build_expected_lake_module_inputs_value_with_needs(
+        cfg,
+        pkg_name,
+        pkg_base_name,
+        target_name,
+        module_name,
+        is_module,
+        platform_independent,
+        lean_options,
+        strong_args,
+        src_path,
+        src_h,
+        import_entries,
+        raw_imp_dynlibs,
+        needs_entries,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_expected_lake_module_inputs_value_with_needs(
+    cfg: &ProjectConfig,
+    pkg_name: &str,
+    pkg_base_name: &str,
+    target_name: &str,
+    module_name: &str,
+    is_module: bool,
+    platform_independent: Option<bool>,
+    lean_options: &LeanOptionsMap,
+    strong_args: &[String],
+    src_path: &Path,
+    src_h: u64,
+    import_entries: Vec<serde_json::Value>,
+    raw_imp_dynlibs: &[PathBuf],
+    needs_entries: Vec<serde_json::Value>,
 ) -> Option<serde_json::Value> {
     if cfg.lean_githash.is_empty() || cfg.lean_githash == "lean-not-installed" {
         return None;
@@ -1191,27 +1447,7 @@ pub(super) fn build_expected_lake_module_inputs_value(
         format!("@{}:extraDep", pkg_base_ident),
         format!("{LAKE_NIL_HASH:016x}")
     ])];
-    if let Some(pkg) = package_by_root(cfg, pkg_root) {
-        let needs: &[String] = if is_exe_target {
-            pkg.exes
-                .iter()
-                .find(|e| e.name == target_name && e.root == module_name)
-                .map_or(&[], |e| e.needs.as_slice())
-        } else {
-            pkg.libs
-                .iter()
-                .find(|l| l.name == target_name && lib_can_build_module(l, module_name))
-                .map_or(&[], |l| l.needs.as_slice())
-        };
-        extra_dep_entries.extend(
-            needs
-                .iter()
-                .filter_map(|n| pkg.inputs.iter().find(|i| &i.name == n))
-                .map(|i| {
-                    serde_json::json!([pkg.pkg_root.join(&i.path).to_string_lossy(), i.lake_hash])
-                }),
-        );
-    }
+    extra_dep_entries.extend(needs_entries);
     let deps_entry = serde_json::json!([
         "deps",
         [
@@ -1280,39 +1516,33 @@ pub(super) fn build_expected_lake_module_inputs_value(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn compute_expected_lake_module_dep_hash(
+pub(super) fn compute_expected_lake_module_dep_hash_for_candidate(
     cfg: &ProjectConfig,
-    pkg_root: &Path,
     pkg_name: &str,
     pkg_base_name: &str,
-    target_name: &str,
-    is_exe_target: bool,
+    cand: &TraceTargetCandidate,
     module_name: &str,
     is_module: bool,
-    platform_independent: Option<bool>,
-    lean_options: &LeanOptionsMap,
-    strong_args: &[String],
     src_path: &Path,
     src_h: u64,
     import_entries: Vec<serde_json::Value>,
     raw_imp_dynlibs: &[PathBuf],
 ) -> Option<u64> {
-    let inputs = build_expected_lake_module_inputs_value(
+    let inputs = build_expected_lake_module_inputs_value_with_needs(
         cfg,
-        pkg_root,
         pkg_name,
         pkg_base_name,
-        target_name,
-        is_exe_target,
+        &cand.target_name,
         module_name,
         is_module,
-        platform_independent,
-        lean_options,
-        strong_args,
+        cand.platform_independent,
+        &cand.lean_options,
+        &cand.strong_args,
         src_path,
         src_h,
         import_entries,
         raw_imp_dynlibs,
+        cand.needs_entries.clone(),
     )?;
     lake_input_hash(&inputs).ok()
 }
@@ -2318,37 +2548,51 @@ pub(super) fn lake_closure_export_info_inner(
             let tv: serde_json::Value =
                 serde_json::from_slice(&fs::read(olean_path.with_extension("trace")).ok()?).ok()?;
             let src_h = lake_hash_text(&src_raw);
+            let candidates = resolve_trace_target_candidates(
+                cfg,
+                &spec.pkg_root,
+                &spec.target_name,
+                spec.is_exe_target,
+                &spec.module_name,
+                spec.platform_independent,
+                &spec.lean_options,
+                &spec.strong_args,
+                &spec.custom_target_needs,
+            )?;
             if lake_trace_inputs(&tv).is_none() {
                 let actual_dep_h = tv
                     .get("depHash")
                     .and_then(|v| v.as_str())
                     .filter(|s| is_valid_16hex_hash(s))
                     .and_then(|s| u64::from_str_radix(s, 16).ok())?;
-                if !spec.custom_target_needs.is_empty() {
-                    if !spec_in_clean_git_pinned_manifest_package(cfg, spec, cache) {
-                        return None;
+                let mut dep_matched = false;
+                for cand in &candidates {
+                    if cand.has_custom_target_needs {
+                        if spec_in_clean_git_pinned_manifest_package(cfg, spec, cache) {
+                            dep_matched = true;
+                            break;
+                        }
+                        continue;
                     }
-                } else {
-                    let expected_dep_h = compute_expected_lake_module_dep_hash(
+                    if compute_expected_lake_module_dep_hash_for_candidate(
                         cfg,
-                        &spec.pkg_root,
                         &spec.pkg_name,
                         &spec.pkg_base_name,
-                        &spec.target_name,
-                        spec.is_exe_target,
+                        cand,
                         &spec.module_name,
                         is_mod,
-                        spec.platform_independent,
-                        &spec.lean_options,
-                        &spec.strong_args,
                         &spec.src_path,
                         src_h,
-                        import_entries,
+                        import_entries.clone(),
                         &[],
-                    )?;
-                    if actual_dep_h != expected_dep_h {
-                        return None;
+                    ) == Some(actual_dep_h)
+                    {
+                        dep_matched = true;
+                        break;
                     }
+                }
+                if !dep_matched {
+                    return None;
                 }
             } else {
                 let expected_gh = format!(
@@ -2377,6 +2621,9 @@ pub(super) fn lake_closure_export_info_inner(
                     return None;
                 }
                 let actual_imports_h = recorded_trace_imports_hash(&tv)?;
+                if actual_imports_h != expected_imports_h {
+                    return None;
+                }
                 let actual_extra_dep_h = tv
                     .pointer(if nested {
                         "/inputs/0/1/0/1/0/1"
@@ -2385,17 +2632,6 @@ pub(super) fn lake_closure_export_info_inner(
                     })
                     .and_then(|v| lake_input_hash(v).ok())?;
                 let empty_libs = (0..4).fold(1723u64, |acc, _| lake_mix_hash(acc, 1723));
-                let has_plat_entry = spec.platform_independent == Some(false);
-                let actual_libs_h = if nested && spec.platform_independent == Some(true) {
-                    empty_libs
-                } else {
-                    let libs_pair =
-                        tv.pointer(if nested { "/inputs/0/1/1" } else { "/inputs/1" })?;
-                    if libs_pair.get(0).and_then(|v| v.as_str()) != Some("libs") {
-                        return None;
-                    }
-                    lake_input_hash(libs_pair.get(1)?).ok()?
-                };
                 let base_pkg_name = if spec.pkg_base_name.is_empty() {
                     &spec.pkg_name
                 } else {
@@ -2406,116 +2642,75 @@ pub(super) fn lake_closure_export_info_inner(
                 } else {
                     base_pkg_name.clone()
                 };
-                let mut extra_dep_entries = vec![serde_json::json!([
-                    format!("@{}:extraDep", pkg_base_ident),
-                    format!("{LAKE_NIL_HASH:016x}")
-                ])];
-                if let Some(pkg) = package_by_root(cfg, &spec.pkg_root) {
-                    let needs: &[String] = if spec.is_exe_target {
-                        pkg.exes
-                            .iter()
-                            .find(|e| e.name == spec.target_name && e.root == spec.module_name)
-                            .map_or(&[], |e| e.needs.as_slice())
-                    } else {
-                        pkg.libs
-                            .iter()
-                            .find(|l| {
-                                l.name == spec.target_name
-                                    && lib_can_build_module(l, &spec.module_name)
-                            })
-                            .map_or(&[], |l| l.needs.as_slice())
-                    };
-                    extra_dep_entries.extend(
-                        needs
-                            .iter()
-                            .filter_map(|n| pkg.inputs.iter().find(|i| &i.name == n))
-                            .map(|i| {
-                                serde_json::json!([
-                                    pkg.pkg_root.join(&i.path).to_string_lossy(),
-                                    i.lake_hash
-                                ])
-                            }),
-                    );
-                }
-                let expected_extra_dep_h =
-                    lake_input_hash(&serde_json::Value::Array(extra_dep_entries)).ok()?;
-                let base_idx = if nested {
-                    1usize
-                } else if has_plat_entry {
-                    3usize
-                } else {
-                    2usize
-                };
-                if nested {
-                    let expected_nested_len = match spec.platform_independent {
-                        Some(true) => 1usize,
-                        Some(false) => 3usize,
-                        None => 2usize,
-                    };
-                    if tv
-                        .pointer("/inputs/0/1")
-                        .and_then(|v| v.as_array())
-                        .is_none_or(|a| a.len() != expected_nested_len)
-                    {
-                        return None;
-                    }
-                }
-                if has_plat_entry {
-                    let tc_spec = query_toolchain_native_spec(&cfg.lean_bin).ok()?;
-                    if tc_spec.target.is_empty() {
-                        return None;
-                    }
-                    let expected_plat_h =
-                        format!("{:016x}", lake_hash_bytes(tc_spec.target.as_bytes()));
-                    let plat_pair =
-                        tv.pointer(if nested { "/inputs/0/1/2" } else { "/inputs/2" })?;
-                    if plat_pair.get(0).and_then(|v| v.as_str()) != Some(tc_spec.target.as_str())
-                        || plat_pair.get(1).and_then(|v| v.as_str())
-                            != Some(expected_plat_h.as_str())
-                    {
-                        return None;
-                    }
-                }
-                let expected_len = base_idx + 7;
                 let inputs_arr = lake_trace_inputs(&tv).and_then(|v| v.as_array())?;
-                let expected_opts_and_args_ok =
-                    verify_lake_trace_options_and_args(spec, &tv, base_idx + 2);
-                let extra_dep_ok = if !spec.custom_target_needs.is_empty() {
-                    spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
-                } else {
-                    actual_extra_dep_h == expected_extra_dep_h
-                };
-                if actual_imports_h != expected_imports_h
-                    || !extra_dep_ok
-                    || actual_libs_h != empty_libs
-                    || inputs_arr
-                        .get(base_idx)
-                        .and_then(|v| v.get(1))
-                        .and_then(|v| v.as_str())
-                        != Some(expected_gh.as_str())
-                    || inputs_arr
-                        .get(base_idx + 1)
-                        .and_then(|v| v.get(1))
-                        .and_then(|v| v.as_str())
-                        != Some(expected_src.as_str())
-                    || !expected_opts_and_args_ok
-                    || inputs_arr
-                        .get(base_idx + 3)
-                        .and_then(|v| v.get(1))
-                        .and_then(|v| v.as_str())
-                        != Some(expected_is_mod.as_str())
-                    || inputs_arr
-                        .get(base_idx + 4)
-                        .and_then(|v| v.get(1))
-                        .and_then(|v| v.as_str())
-                        != Some(expected_mod_name.as_str())
-                    || inputs_arr
-                        .get(base_idx + 5)
-                        .and_then(|v| v.get(1))
-                        .and_then(|v| v.as_str())
-                        != Some(expected_pkg_id.as_str())
-                    || inputs_arr.len() != expected_len
-                {
+                let mut trace_matched = false;
+                for cand in &candidates {
+                    let Some(base_idx) = verify_full_lake_trace_platform_entry(
+                        cfg,
+                        &tv,
+                        nested,
+                        cand.platform_independent,
+                    ) else {
+                        continue;
+                    };
+                    let libs_ok = if nested && cand.platform_independent == Some(true) {
+                        true
+                    } else {
+                        tv.pointer(if nested { "/inputs/0/1/1" } else { "/inputs/1" })
+                            .filter(|p| p.get(0).and_then(|v| v.as_str()) == Some("libs"))
+                            .and_then(|p| p.get(1))
+                            .and_then(|v| lake_input_hash(v).ok())
+                            == Some(empty_libs)
+                    };
+                    if !libs_ok {
+                        continue;
+                    }
+                    let extra_dep_ok = if cand.has_custom_target_needs {
+                        spec_in_clean_git_pinned_manifest_package(cfg, spec, cache)
+                    } else {
+                        expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
+                            == Some(actual_extra_dep_h)
+                    };
+                    if !extra_dep_ok
+                        || inputs_arr.len() != base_idx + 7
+                        || inputs_arr
+                            .get(base_idx)
+                            .and_then(|v| v.get(1))
+                            .and_then(|v| v.as_str())
+                            != Some(expected_gh.as_str())
+                        || inputs_arr
+                            .get(base_idx + 1)
+                            .and_then(|v| v.get(1))
+                            .and_then(|v| v.as_str())
+                            != Some(expected_src.as_str())
+                        || !verify_lake_trace_options_and_args_values(
+                            &cand.lean_options,
+                            &cand.strong_args,
+                            &tv,
+                            base_idx + 2,
+                        )
+                        || inputs_arr
+                            .get(base_idx + 3)
+                            .and_then(|v| v.get(1))
+                            .and_then(|v| v.as_str())
+                            != Some(expected_is_mod.as_str())
+                        || inputs_arr
+                            .get(base_idx + 4)
+                            .and_then(|v| v.get(1))
+                            .and_then(|v| v.as_str())
+                            != Some(expected_mod_name.as_str())
+                        || inputs_arr
+                            .get(base_idx + 5)
+                            .and_then(|v| v.get(1))
+                            .and_then(|v| v.as_str())
+                            != Some(expected_pkg_id.as_str())
+                    {
+                        continue;
+                    }
+                    trace_matched = true;
+                    break;
+                }
+                if !trace_matched {
                     return None;
                 }
             }
@@ -3391,7 +3586,6 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
     proof_only_base_trace_src_hashes: &HashSet<(String, String)>,
 ) -> Option<Vec<String>> {
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
-    let nil_hex = format!("{LAKE_NIL_HASH:016x}");
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(cfg.lean_githash.as_bytes()));
     let nested = lake_trace_uses_nested_mod_deps(&cfg.toolchain);
     let allow_dirty = max_dirty > 0;
@@ -3501,6 +3695,17 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                 continue;
             }
             let src_h = lake_hash_text(&src_raw);
+            let candidates = resolve_trace_target_candidates(
+                cfg,
+                &node.pkg_root,
+                &node.target_name,
+                node.is_exe_target,
+                &node.module_name,
+                node.platform_independent,
+                &node.lean_options,
+                &node.strong_args,
+                &[],
+            )?;
             if lake_trace_inputs(&tv).is_none() {
                 let raw_imp_dynlibs = compute_module_raw_import_dynlibs(dag, node);
                 let actual_dep_h = tv
@@ -3508,24 +3713,24 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                     .and_then(|v| v.as_str())
                     .filter(|s| is_valid_16hex_hash(s))
                     .and_then(|s| u64::from_str_radix(s, 16).ok());
-                let expected_dep_h = compute_expected_lake_module_dep_hash(
-                    cfg,
-                    &node.pkg_root,
-                    &node.pkg_name,
-                    &node.pkg_base_name,
-                    &node.target_name,
-                    node.is_exe_target,
-                    &node.module_name,
-                    node.is_module,
-                    node.platform_independent,
-                    &node.lean_options,
-                    &node.strong_args,
-                    &node.src_path,
-                    src_h,
-                    import_entries,
-                    &raw_imp_dynlibs,
-                );
-                if actual_dep_h.is_none() || actual_dep_h != expected_dep_h {
+                let dep_matched = actual_dep_h.is_some_and(|actual| {
+                    candidates.iter().any(|cand| {
+                        !cand.has_custom_target_needs
+                            && compute_expected_lake_module_dep_hash_for_candidate(
+                                cfg,
+                                &node.pkg_name,
+                                &node.pkg_base_name,
+                                cand,
+                                &node.module_name,
+                                node.is_module,
+                                &node.src_path,
+                                src_h,
+                                import_entries.clone(),
+                                &raw_imp_dynlibs,
+                            ) == Some(actual)
+                    })
+                });
+                if !dep_matched {
                     mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
                 }
                 continue;
@@ -3543,54 +3748,10 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                 }
                 src_is_proof_only_dirty = true;
             }
-            let base_idx = if nested {
-                1usize
-            } else if node.platform_independent == Some(false) {
-                3usize
-            } else {
-                2usize
-            };
-            if tv
-                .pointer(&format!("/inputs/{}/1", base_idx))
-                .and_then(|v| v.as_str())
-                != Some(expected_lean_gh_h.as_str())
-            {
-                return None;
-            }
-            if tv
-                .pointer(&format!("/inputs/{}/0", base_idx + 2))
-                .and_then(|v| v.as_str())
-                != Some("options")
-                || tv
-                    .pointer(&format!("/inputs/{}/1", base_idx + 2))
-                    .is_none_or(|v| !verify_trace_options_value(&node.lean_options, v))
-            {
-                return None;
-            }
             let expected_is_mod_h = format!(
                 "{:016x}",
                 lake_mix_hash(LAKE_NIL_HASH, if node.is_module { 11 } else { 13 })
             );
-            if tv
-                .pointer(&format!("/inputs/{}/1", base_idx + 3))
-                .and_then(|v| v.as_str())
-                != Some(expected_is_mod_h.as_str())
-            {
-                return None;
-            }
-            let expected_lean_args_h = format!(
-                "{:016x}",
-                node.strong_args.iter().fold(LAKE_NIL_HASH, |acc, a| {
-                    lake_mix_hash(acc, lake_hash_bytes(a.as_bytes()))
-                })
-            );
-            if tv
-                .pointer(&format!("/inputs/{}/1", base_idx + 6))
-                .and_then(|v| v.as_str())
-                != Some(expected_lean_args_h.as_str())
-            {
-                return None;
-            }
             let base_pkg_name = if node.pkg_base_name.is_empty() {
                 &node.pkg_name
             } else {
@@ -3601,13 +3762,6 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
             } else {
                 base_pkg_name.clone()
             };
-            let mut extra_dep_entries = vec![serde_json::json!([
-                format!("@{}:extraDep", pkg_base_ident),
-                nil_hex
-            ])];
-            extra_dep_entries.extend(lake_needs_trace_entries(cfg, node));
-            let expected_extra_h =
-                lake_input_hash(&serde_json::Value::Array(extra_dep_entries)).ok();
             let actual_extra_ptr = if nested {
                 "/inputs/0/1/0/1/0/1"
             } else {
@@ -3615,8 +3769,60 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
             };
             let actual_extra_h = tv
                 .pointer(actual_extra_ptr)
-                .and_then(|v| lake_input_hash(v).ok());
-            if expected_extra_h.is_none() || expected_extra_h != actual_extra_h {
+                .and_then(|v| lake_input_hash(v).ok())?;
+            let cand_matched = candidates.iter().any(|cand| {
+                if cand.has_custom_target_needs {
+                    return false;
+                }
+                let Some(base_idx) = verify_full_lake_trace_platform_entry(
+                    cfg,
+                    &tv,
+                    nested,
+                    cand.platform_independent,
+                ) else {
+                    return false;
+                };
+                if tv
+                    .pointer(&format!("/inputs/{}/1", base_idx))
+                    .and_then(|v| v.as_str())
+                    != Some(expected_lean_gh_h.as_str())
+                {
+                    return false;
+                }
+                if tv
+                    .pointer(&format!("/inputs/{}/0", base_idx + 2))
+                    .and_then(|v| v.as_str())
+                    != Some("options")
+                    || tv
+                        .pointer(&format!("/inputs/{}/1", base_idx + 2))
+                        .is_none_or(|v| !verify_trace_options_value(&cand.lean_options, v))
+                {
+                    return false;
+                }
+                if tv
+                    .pointer(&format!("/inputs/{}/1", base_idx + 3))
+                    .and_then(|v| v.as_str())
+                    != Some(expected_is_mod_h.as_str())
+                {
+                    return false;
+                }
+                let expected_lean_args_h = format!(
+                    "{:016x}",
+                    cand.strong_args.iter().fold(LAKE_NIL_HASH, |acc, a| {
+                        lake_mix_hash(acc, lake_hash_bytes(a.as_bytes()))
+                    })
+                );
+                if tv
+                    .pointer(&format!("/inputs/{}/1", base_idx + 6))
+                    .and_then(|v| v.as_str())
+                    != Some(expected_lean_args_h.as_str())
+                {
+                    return false;
+                }
+                expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
+                    == Some(actual_extra_h)
+            });
+            if !cand_matched {
                 return None;
             }
             let expected_imps_val = if import_entries.is_empty() {
@@ -5043,60 +5249,6 @@ pub(crate) fn project_lake_inputs_tag(project_dir: &Path) -> Option<String> {
         // every shard, split, and zygote cache key. Each call gets a fresh unrepeatable nonce.
         Err(e) => Some(fresh_unresolved_lake_inputs_tag(&e.to_string())),
     }
-}
-
-/// Lake's `LeanLib.recBuildExtraDepTargets` mixes one trace entry per `needs` target into the
-/// library's `extraDep` job, in declaration order, captioned with the input's resolved path.
-/// Unlike the cache key above this follows a single attribution (`node.target_name`), because the
-/// `.trace` file has to reproduce one specific Lake computation bit-for-bit.
-///
-/// That attribution is `build_module_dag`'s -- the **first** library whose globs select the module,
-/// because it expands them in declaration order -- while `lake build <Mod>` would use Lake's
-/// `findModule?`, the **last** one. Deliberately left divergent, because for a module two libraries
-/// select, both choices are sound and neither is "right":
-///
-/// - Lake has no single answer to reproduce. `lake build <Mod>` uses the last library, `lake build
-///   <Lib>` uses `<Lib>`, and a bare `lake build` walks each default target separately -- so the
-///   same module legitimately has different `extraDep` traces depending on what was asked for.
-/// - Every mismatch fails safe. Writing *fewer* input entries than Lake expects, or *more*, both
-///   make Lake's recomputed trace differ from the file and rebuild the module. The only way to get
-///   a "nothing to do" out of Lake is to match exactly, which is correct at the moment this is
-///   written: the module was just elaborated natively against the bytes being recorded.
-/// - What is *not* safe is a later input edit that Lake's own attribution cannot see, and that is
-///   not a trace-writing problem. `lake_build::lake_refresh_targets` handles it by asking Lake for
-///   the input-bearing library instead of the module.
-///
-/// Changing it would also risk the `lake build --no-build` parity this was verified against, for no
-/// soundness gain. `test_lake_input_dir_needs_trace_differential_against_lake` pins the bytes, and
-/// `test_lake_input_digest_reaches_module_and_project_keys` pins both attributions explicitly.
-pub(super) fn lake_needs_trace_entries(cfg: &ProjectConfig, node: &ModuleNode) -> Vec<serde_json::Value> {
-    let Some(pkg) = package_by_root(cfg, &node.pkg_root) else {
-        return Vec::new();
-    };
-    let needs: &[String] = if node.is_exe_target {
-        let Some(exe) = pkg
-            .exes
-            .iter()
-            .find(|e| e.name == node.target_name && e.root == node.module_name)
-        else {
-            return Vec::new();
-        };
-        &exe.needs
-    } else {
-        let Some(lib) = pkg
-            .libs
-            .iter()
-            .find(|l| l.name == node.target_name && lib_can_build_module(l, &node.module_name))
-        else {
-            return Vec::new();
-        };
-        &lib.needs
-    };
-    needs
-        .iter()
-        .filter_map(|n| pkg.inputs.iter().find(|i| &i.name == n))
-        .map(|i| serde_json::json!([pkg.pkg_root.join(&i.path).to_string_lossy(), i.lake_hash]))
-        .collect()
 }
 
 #[allow(clippy::type_complexity)]
@@ -7178,30 +7330,40 @@ pub(super) fn probe_warm_on_disk_module_candidate(
         import_entries.extend(lake_import_trace_entries(node.is_module, imp, &exp_info));
     }
 
+    let candidates = resolve_trace_target_candidates(
+        cfg,
+        &node.pkg_root,
+        &node.target_name,
+        node.is_exe_target,
+        &node.module_name,
+        node.platform_independent,
+        &node.lean_options,
+        &node.strong_args,
+        &[],
+    )?;
+    let src_h = lake_hash_text(&src_raw);
     if lake_trace_inputs(&tv).is_none() {
         let actual_dep_h = tv
             .get("depHash")
             .and_then(|v| v.as_str())
             .filter(|s| is_valid_16hex_hash(s))
             .and_then(|s| u64::from_str_radix(s, 16).ok())?;
-        let expected_dep_h = compute_expected_lake_module_dep_hash(
-            cfg,
-            &node.pkg_root,
-            &node.pkg_name,
-            &node.pkg_base_name,
-            &node.target_name,
-            node.is_exe_target,
-            &node.module_name,
-            node.is_module,
-            node.platform_independent,
-            &node.lean_options,
-            &node.strong_args,
-            &node.src_path,
-            lake_hash_text(&src_raw),
-            import_entries,
-            raw_imp_dynlibs,
-        )?;
-        if actual_dep_h != expected_dep_h {
+        let dep_matched = candidates.iter().any(|cand| {
+            !cand.has_custom_target_needs
+                && compute_expected_lake_module_dep_hash_for_candidate(
+                    cfg,
+                    &node.pkg_name,
+                    &node.pkg_base_name,
+                    cand,
+                    &node.module_name,
+                    node.is_module,
+                    &node.src_path,
+                    src_h,
+                    import_entries.clone(),
+                    raw_imp_dynlibs,
+                ) == Some(actual_dep_h)
+        });
+        if !dep_matched {
             return None;
         }
         if !clean_stale_ltar_bc() {
@@ -7227,6 +7389,9 @@ pub(super) fn probe_warm_on_disk_module_candidate(
         return None;
     }
     let actual_imports_h = recorded_trace_imports_hash(&tv)?;
+    if actual_imports_h != expected_imports_h {
+        return None;
+    }
     let actual_extra_dep_h = tv
         .pointer(if nested {
             "/inputs/0/1/0/1/0/1"
@@ -7245,22 +7410,15 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     } else {
         base_pkg_name.clone()
     };
-    let mut extra_dep_entries = vec![serde_json::json!([
-        format!("@{}:extraDep", pkg_base_ident),
-        format!("{LAKE_NIL_HASH:016x}")
-    ])];
-    extra_dep_entries.extend(lake_needs_trace_entries(cfg, node));
-    let expected_extra_dep_h =
-        lake_input_hash(&serde_json::Value::Array(extra_dep_entries)).ok()?;
 
-    let expected_libs_json = if node.platform_independent == Some(true) {
-        serde_json::json!([
-            ["import dynlibs", "00000000000006bb"],
-            ["package external libraries", "00000000000006bb"],
-            ["module dynlibs", "00000000000006bb"],
-            ["module plugins", "00000000000006bb"]
-        ])
-    } else {
+    let empty_libs_h = lake_input_hash(&serde_json::json!([
+        ["import dynlibs", "00000000000006bb"],
+        ["package external libraries", "00000000000006bb"],
+        ["module dynlibs", "00000000000006bb"],
+        ["module plugins", "00000000000006bb"]
+    ]))
+    .ok()?;
+    let dynlib_libs_h = if candidates.iter().any(|c| c.platform_independent != Some(true)) {
         let mut import_dynlib_entries = Vec::with_capacity(raw_imp_dynlibs.len());
         for p in raw_imp_dynlibs {
             let h = verify_and_hash_artifact_bytes(p, false, false).ok()?;
@@ -7274,104 +7432,25 @@ pub(super) fn probe_warm_on_disk_module_candidate(
         } else {
             serde_json::Value::Array(import_dynlib_entries)
         };
-        serde_json::json!([
-            ["import dynlibs", import_dynlibs_json],
-            ["package external libraries", "00000000000006bb"],
-            ["module dynlibs", "00000000000006bb"],
-            ["module plugins", "00000000000006bb"]
-        ])
-    };
-    let expected_libs_h = lake_input_hash(&expected_libs_json).ok()?;
-    let actual_libs_h = if nested && node.platform_independent == Some(true) {
-        expected_libs_h
+        Some(
+            lake_input_hash(&serde_json::json!([
+                ["import dynlibs", import_dynlibs_json],
+                ["package external libraries", "00000000000006bb"],
+                ["module dynlibs", "00000000000006bb"],
+                ["module plugins", "00000000000006bb"]
+            ]))
+            .ok()?,
+        )
     } else {
-        let libs_pair = tv.pointer(if nested { "/inputs/0/1/1" } else { "/inputs/1" })?;
-        if libs_pair.get(0).and_then(|v| v.as_str()) != Some("libs") {
-            return None;
-        }
-        lake_input_hash(libs_pair.get(1)?).ok()?
+        None
     };
-
-    let has_plat_entry = node.platform_independent == Some(false);
-    let base_idx = if nested {
-        1usize
-    } else if has_plat_entry {
-        3usize
-    } else {
-        2usize
-    };
-    if nested {
-        let expected_nested_len = match node.platform_independent {
-            Some(true) => 1usize,
-            Some(false) => 3usize,
-            None => 2usize,
-        };
-        if tv
-            .pointer("/inputs/0/1")
-            .and_then(|v| v.as_array())
-            .is_none_or(|a| a.len() != expected_nested_len)
-        {
-            return None;
-        }
-    }
-    if has_plat_entry {
-        let tc_spec = query_toolchain_native_spec(&cfg.lean_bin).ok()?;
-        if tc_spec.target.is_empty() {
-            return None;
-        }
-        let expected_plat_h = format!("{:016x}", lake_hash_bytes(tc_spec.target.as_bytes()));
-        let plat_pair = tv.pointer(if nested { "/inputs/0/1/2" } else { "/inputs/2" })?;
-        if plat_pair.get(0).and_then(|v| v.as_str()) != Some(tc_spec.target.as_str())
-            || plat_pair.get(1).and_then(|v| v.as_str()) != Some(expected_plat_h.as_str())
-        {
-            return None;
-        }
-    }
 
     let inputs_arr = lake_trace_inputs(&tv).and_then(|v| v.as_array())?;
-    let expected_len = base_idx + 7;
-    if inputs_arr.len() != expected_len {
-        return None;
-    }
-
-    let opt_idx = base_idx + 2;
-    let opt_pair = inputs_arr.get(opt_idx).and_then(|v| v.as_array())?;
-    if opt_pair.len() != 2
-        || opt_pair[0].as_str() != Some("options")
-        || !verify_trace_options_value(&node.lean_options, &opt_pair[1])
-    {
-        return None;
-    }
-
-    let args_pair = inputs_arr.get(opt_idx + 4).and_then(|v| v.as_array())?;
-    if args_pair.len() != 2 {
-        return None;
-    }
-    let expected_args_cap = if node.strong_args.is_empty() {
-        "Module.leanArgs: #[]".to_string()
-    } else {
-        format!("Module.leanArgs: #[{}]", node.strong_args.join(", "))
-    };
-    let expected_args_h = format!(
-        "{:016x}",
-        node.strong_args
-            .iter()
-            .fold(LAKE_NIL_HASH, |acc, a| lake_mix_hash(
-                acc,
-                lake_hash_bytes(a.as_bytes())
-            ))
-    );
-    if args_pair[0].as_str() != Some(expected_args_cap.as_str())
-        || args_pair[1].as_str() != Some(expected_args_h.as_str())
-    {
-        return None;
-    }
-
     let expected_gh = format!(
         "{:016x}",
         lake_hash_bytes(cfg.lean_githash.trim().as_bytes())
     );
-    let expected_src = format!("{:016x}", lake_hash_text(&src_raw));
+    let expected_src = format!("{:016x}", src_h);
     let expected_is_mod = format!(
         "{:016x}",
         lake_mix_hash(LAKE_NIL_HASH, if node.is_module { 11 } else { 13 })
@@ -7379,35 +7458,75 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     let expected_mod_name = format!("{:016x}", lake_hash_name(&node.module_name));
     let expected_pkg_id = format!("{:016x}", lake_hash_pkg_id(&node.pkg_name));
 
-    if actual_imports_h != expected_imports_h
-        || actual_extra_dep_h != expected_extra_dep_h
-        || actual_libs_h != expected_libs_h
-        || inputs_arr
-            .get(base_idx)
-            .and_then(|v| v.get(1))
-            .and_then(|v| v.as_str())
-            != Some(expected_gh.as_str())
-        || inputs_arr
-            .get(base_idx + 1)
-            .and_then(|v| v.get(1))
-            .and_then(|v| v.as_str())
-            != Some(expected_src.as_str())
-        || inputs_arr
-            .get(base_idx + 3)
-            .and_then(|v| v.get(1))
-            .and_then(|v| v.as_str())
-            != Some(expected_is_mod.as_str())
-        || inputs_arr
-            .get(base_idx + 4)
-            .and_then(|v| v.get(1))
-            .and_then(|v| v.as_str())
-            != Some(expected_mod_name.as_str())
-        || inputs_arr
-            .get(base_idx + 5)
-            .and_then(|v| v.get(1))
-            .and_then(|v| v.as_str())
-            != Some(expected_pkg_id.as_str())
-    {
+    let trace_matched = candidates.iter().any(|cand| {
+        if cand.has_custom_target_needs {
+            return false;
+        }
+        let Some(base_idx) =
+            verify_full_lake_trace_platform_entry(cfg, &tv, nested, cand.platform_independent)
+        else {
+            return false;
+        };
+        if inputs_arr.len() != base_idx + 7 {
+            return false;
+        }
+        let expected_libs_h = if cand.platform_independent == Some(true) {
+            empty_libs_h
+        } else {
+            let Some(h) = dynlib_libs_h else {
+                return false;
+            };
+            h
+        };
+        let libs_ok = if nested && cand.platform_independent == Some(true) {
+            true
+        } else {
+            tv.pointer(if nested { "/inputs/0/1/1" } else { "/inputs/1" })
+                .filter(|p| p.get(0).and_then(|v| v.as_str()) == Some("libs"))
+                .and_then(|p| p.get(1))
+                .and_then(|v| lake_input_hash(v).ok())
+                == Some(expected_libs_h)
+        };
+        if !libs_ok
+            || expected_extra_dep_hash_for_candidate(&pkg_base_ident, cand)
+                != Some(actual_extra_dep_h)
+            || !verify_lake_trace_options_and_args_values(
+                &cand.lean_options,
+                &cand.strong_args,
+                &tv,
+                base_idx + 2,
+            )
+            || inputs_arr
+                .get(base_idx)
+                .and_then(|v| v.get(1))
+                .and_then(|v| v.as_str())
+                != Some(expected_gh.as_str())
+            || inputs_arr
+                .get(base_idx + 1)
+                .and_then(|v| v.get(1))
+                .and_then(|v| v.as_str())
+                != Some(expected_src.as_str())
+            || inputs_arr
+                .get(base_idx + 3)
+                .and_then(|v| v.get(1))
+                .and_then(|v| v.as_str())
+                != Some(expected_is_mod.as_str())
+            || inputs_arr
+                .get(base_idx + 4)
+                .and_then(|v| v.get(1))
+                .and_then(|v| v.as_str())
+                != Some(expected_mod_name.as_str())
+            || inputs_arr
+                .get(base_idx + 5)
+                .and_then(|v| v.get(1))
+                .and_then(|v| v.as_str())
+                != Some(expected_pkg_id.as_str())
+        {
+            return false;
+        }
+        true
+    });
+    if !trace_matched {
         return None;
     }
 
@@ -7494,6 +7613,1091 @@ mod tests {
         assert!(!olean_installed_as_cas_hardlink(&dir.join("missing.olean")));
 
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    fn make_test_lean_lib(name: &str, globs: Vec<GlobSpec>, needs: Vec<&str>) -> LeanLibConfig {
+        LeanLibConfig {
+            name: name.to_string(),
+            src_dir: None,
+            roots: Vec::new(),
+            globs,
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: LeanOptionsMap::new(),
+            precompile_modules: None,
+            platform_independent: None,
+            default_facets: Vec::new(),
+            is_default_target: false,
+            needs: needs.into_iter().map(str::to_string).collect(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        }
+    }
+
+    fn make_test_input(name: &str, path: &str, lake_hash: &str, unsupported: Option<&str>) -> InputTargetConfig {
+        InputTargetConfig {
+            name: name.to_string(),
+            path: PathBuf::from(path),
+            is_dir: true,
+            extension: Some("sol".to_string()),
+            extensions: None,
+            text: true,
+            blake3: format!("blake3_{name}"),
+            lake_hash: lake_hash.to_string(),
+            unsupported: unsupported.map(str::to_string),
+        }
+    }
+
+    fn make_test_pkg(
+        root: PathBuf,
+        libs: Vec<LeanLibConfig>,
+        inputs: Vec<InputTargetConfig>,
+    ) -> PackageConfig {
+        PackageConfig {
+            name: "verity".to_string(),
+            base_name: "verity".to_string(),
+            pkg_root: root,
+            config_file_kind: "lean".to_string(),
+            src_dir: PathBuf::from("."),
+            build_dir: PathBuf::from(".lake/build"),
+            bin_dir: PathBuf::from("bin"),
+            lean_lib_dir: PathBuf::from("lib/lean"),
+            native_lib_dir: PathBuf::from("lib"),
+            ir_dir: PathBuf::from("ir"),
+            packages_dir: PathBuf::from(".lake/packages"),
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: LeanOptionsMap::new(),
+            precompile_modules: false,
+            platform_independent: None,
+            default_targets: Vec::new(),
+            libs,
+            exes: Vec::new(),
+            extern_libs: Vec::new(),
+            custom_targets: Vec::new(),
+            inputs,
+            config_digest: "cfg_digest_test".to_string(),
+            pre_recipe_config_digest: "cfg_digest_test".to_string(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        }
+    }
+
+    fn write_synthetic_lake_artifacts(
+        olean_path: &Path,
+        fake_githash: &str,
+        inputs_val: serde_json::Value,
+        full_trace: bool,
+    ) -> Result<()> {
+        fs::create_dir_all(olean_path.parent().unwrap())?;
+        let mut olean_bytes = vec![0u8; 88];
+        olean_bytes[0..5].copy_from_slice(b"olean");
+        olean_bytes[5] = 2;
+        olean_bytes[6] = 1;
+        olean_bytes[7..13].copy_from_slice(b"4.31.0");
+        olean_bytes[40..80].copy_from_slice(fake_githash.as_bytes());
+        fs::write(olean_path, &olean_bytes)?;
+        let ilean_path = olean_path.with_extension("ilean");
+        fs::write(&ilean_path, b"{}")?;
+        let o_h = lake_hash_bytes(&olean_bytes);
+        let i_h = lake_hash_bytes(b"{}");
+        fs::write(
+            PathBuf::from(format!("{}.hash", olean_path.display())),
+            format!("{o_h:016x}"),
+        )?;
+        fs::write(
+            PathBuf::from(format!("{}.hash", ilean_path.display())),
+            format!("{i_h:016x}"),
+        )?;
+        let dep_h = lake_input_hash(&inputs_val)?;
+        let mut trace_obj = serde_json::json!({
+            "schemaVersion": "2025-09-10",
+            "depHash": format!("{dep_h:016x}"),
+            "outputs": {
+                "m": false,
+                "o": [format!("{o_h:016x}.olean")],
+                "i": format!("{i_h:016x}.ilean")
+            }
+        });
+        if full_trace {
+            trace_obj
+                .as_object_mut()
+                .unwrap()
+                .insert("inputs".to_string(), inputs_val);
+        }
+        fs::write(
+            olean_path.with_extension("trace"),
+            serde_json::to_vec(&trace_obj)?,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn sound_extra_dep_candidate_libs_dual_homed_covering_and_fail_closed() {
+        let mod_name = "Compiler.SolidityImport.AbiByteLanes";
+        let inputs = vec![
+            make_test_input("smokeSources", "Smoke/src", "1111111111111111", None),
+            make_test_input("remappingFixtures", "Smoke/remap", "2222222222222222", None),
+            make_test_input("importerSources", "Smoke/imp", "3333333333333333", None),
+        ];
+        let smoke = make_test_lean_lib(
+            "SolidityImportSmoke",
+            vec![GlobSpec::One(mod_name.to_string())],
+            vec!["smokeSources", "remappingFixtures", "importerSources"],
+        );
+        let compiler = make_test_lean_lib(
+            "Compiler",
+            vec![GlobSpec::AndSubmodules("Compiler".to_string())],
+            vec![],
+        );
+
+        // verity#3007 order (SolidityImportSmoke first, Compiler second): ONLY SolidityImportSmoke qualifies.
+        let pkg_a = make_test_pkg(
+            PathBuf::from("/tmp/fake_verity"),
+            vec![smoke.clone(), compiler.clone()],
+            inputs.clone(),
+        );
+        let cands_a: Vec<&str> = sound_extra_dep_candidate_libs(&pkg_a, mod_name)
+            .expect("covering lib must exist")
+            .into_iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(cands_a, vec!["SolidityImportSmoke"]);
+
+        // Reversed order (Compiler first, SolidityImportSmoke second): STILL only SolidityImportSmoke.
+        let pkg_b = make_test_pkg(
+            PathBuf::from("/tmp/fake_verity"),
+            vec![compiler.clone(), smoke.clone()],
+            inputs.clone(),
+        );
+        let cands_b: Vec<&str> = sound_extra_dep_candidate_libs(&pkg_b, mod_name)
+            .expect("covering lib must exist")
+            .into_iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(cands_b, vec!["SolidityImportSmoke"]);
+
+        // Disjoint non-empty needs across two libs -> fails closed (None).
+        let lib_x = make_test_lean_lib(
+            "LibX",
+            vec![GlobSpec::One(mod_name.to_string())],
+            vec!["smokeSources"],
+        );
+        let lib_y = make_test_lean_lib(
+            "LibY",
+            vec![GlobSpec::AndSubmodules("Compiler".to_string())],
+            vec!["remappingFixtures"],
+        );
+        let pkg_disjoint = make_test_pkg(
+            PathBuf::from("/tmp/fake_verity"),
+            vec![lib_x.clone(), lib_y],
+            inputs.clone(),
+        );
+        assert!(
+            sound_extra_dep_candidate_libs(&pkg_disjoint, mod_name).is_none(),
+            "disjoint non-empty needs must fail closed"
+        );
+
+        // Superset covering (LibX needs 1 input, SolidityImportSmoke needs all 3) -> ONLY SolidityImportSmoke.
+        let pkg_superset = make_test_pkg(
+            PathBuf::from("/tmp/fake_verity"),
+            vec![lib_x, smoke.clone()],
+            inputs,
+        );
+        let cands_sup: Vec<&str> = sound_extra_dep_candidate_libs(&pkg_superset, mod_name)
+            .expect("superset covering lib must qualify")
+            .into_iter()
+            .map(|l| l.name.as_str())
+            .collect();
+        assert_eq!(cands_sup, vec!["SolidityImportSmoke"]);
+
+        // Unsupported required input -> fails closed (None).
+        let bad_inputs = vec![
+            make_test_input("smokeSources", "Smoke/src", "1111111111111111", None),
+            make_test_input(
+                "remappingFixtures",
+                "Smoke/remap",
+                "2222222222222222",
+                Some("unsupported filter"),
+            ),
+            make_test_input("importerSources", "Smoke/imp", "3333333333333333", None),
+        ];
+        let pkg_unsupported = make_test_pkg(
+            PathBuf::from("/tmp/fake_verity"),
+            vec![smoke, compiler],
+            bad_inputs,
+        );
+        assert!(
+            sound_extra_dep_candidate_libs(&pkg_unsupported, mod_name).is_none(),
+            "unsupported required input must fail closed"
+        );
+    }
+
+    #[test]
+    fn dual_homed_trace_verification_accepts_covering_lib_and_rejects_stale_bypass() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_dual_homed_verity3007_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Compiler/SolidityImport"))?;
+        fs::create_dir_all(tmp.join("Smoke/src"))?;
+        fs::create_dir_all(tmp.join("Smoke/remap"))?;
+        fs::create_dir_all(tmp.join("Smoke/imp"))?;
+        fs::write(tmp.join("Smoke/src/a.sol"), "contract A {}\n")?;
+        fs::write(tmp.join("Smoke/remap/b.sol"), "contract B {}\n")?;
+        fs::write(tmp.join("Smoke/imp/c.sol"), "contract C {}\n")?;
+
+        let mod_name = "Compiler.SolidityImport.AbiByteLanes";
+        let src_path = tmp.join("Compiler/SolidityImport/AbiByteLanes.lean");
+        let src_raw = "prelude\ndef abiLane : Nat := 42\n";
+        fs::write(&src_path, src_raw)?;
+
+        let fake_githash = "0123456789abcdef0123456789abcdef01234567";
+        let inputs = vec![
+            make_test_input("smokeSources", "Smoke/src", "1111111111111111", None),
+            make_test_input("remappingFixtures", "Smoke/remap", "2222222222222222", None),
+            make_test_input("importerSources", "Smoke/imp", "3333333333333333", None),
+        ];
+        let smoke = make_test_lean_lib(
+            "SolidityImportSmoke",
+            vec![GlobSpec::One(mod_name.to_string())],
+            vec!["smokeSources", "remappingFixtures", "importerSources"],
+        );
+        let compiler = make_test_lean_lib(
+            "Compiler",
+            vec![GlobSpec::AndSubmodules("Compiler".to_string())],
+            vec![],
+        );
+
+        let build_cfg = |libs: Vec<LeanLibConfig>, inputs: Vec<InputTargetConfig>| ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: fake_githash.to_string(),
+            toolchain_lib_lean: tmp.join("tc_lib_lean"),
+            toolchain_lib: tmp.join("tc_lib"),
+            root_pkg: make_test_pkg(tmp.clone(), libs, inputs),
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "canon_test".to_string(),
+            is_untrusted: false,
+        };
+
+        // verity#3007 declaration order: SolidityImportSmoke first, Compiler second.
+        let cfg = build_cfg(vec![smoke.clone(), compiler.clone()], inputs.clone());
+        let spec = resolve_module_in_package(&cfg.root_pkg, true, mod_name)
+            .expect("AbiByteLanes must resolve");
+        assert_eq!(
+            spec.target_name, "Compiler",
+            "reproduces verity#3007: resolve_module_in_package picks last lib (Compiler, 0 needs)"
+        );
+
+        let olean_path = spec_olean_path(&spec);
+        let src_h = lake_hash_text(src_raw);
+        let smoke_inputs = build_expected_lake_module_inputs_value(
+            &cfg,
+            &spec.pkg_root,
+            &spec.pkg_name,
+            &spec.pkg_base_name,
+            "SolidityImportSmoke",
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &[],
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .expect("smoke inputs");
+        let compiler_inputs = build_expected_lake_module_inputs_value(
+            &cfg,
+            &spec.pkg_root,
+            &spec.pkg_name,
+            &spec.pkg_base_name,
+            "Compiler",
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &[],
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .expect("compiler inputs");
+
+        // Build DAG for both declaration orders (SolidityImportSmoke first vs Compiler first).
+        let make_dag = |c: &ProjectConfig| -> ModuleDag {
+            let targets: Vec<String> = c.root_pkg.libs.iter().map(|l| l.name.clone()).collect();
+            build_module_dag(c, &targets).expect("build_module_dag")
+        };
+        let cfg_rev = build_cfg(vec![compiler.clone(), smoke.clone()], inputs.clone());
+        let dag_fwd = make_dag(&cfg);
+        let dag_rev = make_dag(&cfg_rev);
+        assert_eq!(dag_fwd.nodes[mod_name].target_name, "SolidityImportSmoke");
+        assert_eq!(dag_rev.nodes[mod_name].target_name, "SolidityImportSmoke");
+
+        let ws_inputs = workspace_lake_inputs_digest(&cfg)?;
+
+        for full_trace in [true, false] {
+            // 1. Trace built by SolidityImportSmoke (with matching live input_dir hashes) MUST BE ACCEPTED
+            //    at Site 1 (lake_closure_export_info), Site 2 (are_dag_modules_fresh_by_lake_trace),
+            //    and Site 3 (probe_warm_on_disk_module_candidate) in BOTH declaration orders!
+            write_synthetic_lake_artifacts(
+                &olean_path,
+                fake_githash,
+                smoke_inputs.clone(),
+                full_trace,
+            )?;
+
+            let mut cache = LakeClosureCache {
+                ignore_mtime_skew: true,
+                post_lake_refresh: true,
+                ..Default::default()
+            };
+            let mut visiting = HashSet::new();
+            assert!(
+                lake_closure_export_info(&cfg, &spec, false, &mut cache, &mut visiting).is_some(),
+                "full_trace={full_trace}: trace built by SolidityImportSmoke must be accepted even though spec resolved to Compiler"
+            );
+            assert!(
+                are_dag_modules_fresh_by_lake_trace(&cfg, &dag_fwd),
+                "full_trace={full_trace}: DAG verifier (SolidityImportSmoke first) must accept SolidityImportSmoke trace"
+            );
+            assert!(
+                are_dag_modules_fresh_by_lake_trace(&cfg_rev, &dag_rev),
+                "full_trace={full_trace}: DAG verifier (Compiler first) must accept SolidityImportSmoke trace"
+            );
+            for (c, d, label) in [(&cfg, &dag_fwd, "fwd"), (&cfg_rev, &dag_rev, "rev")] {
+                let mut exp_memo = HashMap::new();
+                let mut probe_manifest_cache = HashMap::new();
+                assert!(
+                    probe_warm_on_disk_module_candidate(
+                        c,
+                        d,
+                        &d.nodes[mod_name],
+                        true,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &[],
+                        &mut exp_memo,
+                        &mut probe_manifest_cache,
+                        Some(&ws_inputs),
+                    )
+                    .is_some(),
+                    "full_trace={full_trace} ({label}): warm probe must accept SolidityImportSmoke trace"
+                );
+            }
+
+            // 2. Stale-cache attack: input-blind trace built by Compiler (0 needs) MUST BE REJECTED
+            //    at ALL sites in BOTH declaration orders!
+            write_synthetic_lake_artifacts(
+                &olean_path,
+                fake_githash,
+                compiler_inputs.clone(),
+                full_trace,
+            )?;
+
+            let mut cache = LakeClosureCache {
+                ignore_mtime_skew: true,
+                post_lake_refresh: true,
+                ..Default::default()
+            };
+            let mut visiting = HashSet::new();
+            assert!(
+                lake_closure_export_info(&cfg, &spec, false, &mut cache, &mut visiting).is_none(),
+                "full_trace={full_trace}: input-blind Compiler trace must be REJECTED (stale-cache bypass prevention)"
+            );
+            assert!(
+                !are_dag_modules_fresh_by_lake_trace(&cfg, &dag_fwd),
+                "full_trace={full_trace}: DAG verifier (fwd) must REJECT input-blind Compiler trace"
+            );
+            assert!(
+                !are_dag_modules_fresh_by_lake_trace(&cfg_rev, &dag_rev),
+                "full_trace={full_trace}: DAG verifier (rev) must REJECT input-blind Compiler trace"
+            );
+            for (c, d, label) in [(&cfg, &dag_fwd, "fwd"), (&cfg_rev, &dag_rev, "rev")] {
+                let mut exp_memo = HashMap::new();
+                let mut probe_manifest_cache = HashMap::new();
+                assert!(
+                    probe_warm_on_disk_module_candidate(
+                        c,
+                        d,
+                        &d.nodes[mod_name],
+                        true,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &[],
+                        &mut exp_memo,
+                        &mut probe_manifest_cache,
+                        Some(&ws_inputs),
+                    )
+                    .is_none(),
+                    "full_trace={full_trace} ({label}): warm probe must REJECT input-blind Compiler trace"
+                );
+            }
+        }
+
+        // 3. Stale input hash: if an input_dir changes on disk (new lake_hash), old SolidityImportSmoke
+        //    trace must be REJECTED!
+        write_synthetic_lake_artifacts(&olean_path, fake_githash, smoke_inputs, true)?;
+        let mut stale_inputs = inputs;
+        stale_inputs[0].lake_hash = "aaaaaaaaaaaaaaaa".to_string();
+        let cfg_edited = build_cfg(vec![smoke, compiler], stale_inputs);
+        let spec_edited = resolve_module_in_package(&cfg_edited.root_pkg, true, mod_name).unwrap();
+        let mut cache = LakeClosureCache {
+            ignore_mtime_skew: true,
+            post_lake_refresh: true,
+            ..Default::default()
+        };
+        let mut visiting = HashSet::new();
+        assert!(
+            lake_closure_export_info(&cfg_edited, &spec_edited, false, &mut cache, &mut visiting)
+                .is_none(),
+            "old SolidityImportSmoke trace must be rejected after an input_dir hash changes"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn dual_homed_disjoint_needs_and_mismatched_options_args_fail_closed() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_dual_homed_fail_closed_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Compiler/SolidityImport"))?;
+
+        let mod_name = "Compiler.SolidityImport.AbiByteLanes";
+        let src_path = tmp.join("Compiler/SolidityImport/AbiByteLanes.lean");
+        let src_raw = "prelude\ndef abiLane : Nat := 7\n";
+        fs::write(&src_path, src_raw)?;
+        let src_h = lake_hash_text(src_raw);
+        let fake_githash = "fedcba9876543210fedcba9876543210fedcba98";
+
+        let inputs = vec![
+            make_test_input("inA", "Smoke/a", "1111111111111111", None),
+            make_test_input("inB", "Smoke/b", "2222222222222222", None),
+        ];
+
+        let build_cfg = |libs: Vec<LeanLibConfig>| ProjectConfig {
+            toolchain: "leanprover/lean4:v4.31.0".to_string(),
+            lean_bin: PathBuf::from("/nonexistent/lean"),
+            lean_githash: fake_githash.to_string(),
+            toolchain_lib_lean: tmp.join("tc_lib_lean"),
+            toolchain_lib: tmp.join("tc_lib"),
+            root_pkg: make_test_pkg(tmp.clone(), libs, inputs.clone()),
+            manifest_packages: Vec::new(),
+            dep_pkgs: Vec::new(),
+            canonical_config_digest: "canon_test".to_string(),
+            is_untrusted: false,
+        };
+
+        // Case A: Disjoint non-empty needs across two libs -> fails closed on BOTH full & depHash-only traces.
+        let lib_a = make_test_lean_lib(
+            "LibA",
+            vec![GlobSpec::One(mod_name.to_string())],
+            vec!["inA"],
+        );
+        let lib_b = make_test_lean_lib(
+            "LibB",
+            vec![GlobSpec::AndSubmodules("Compiler".to_string())],
+            vec!["inB"],
+        );
+        let cfg_disjoint = build_cfg(vec![lib_a, lib_b]);
+        let spec_disjoint =
+            resolve_module_in_package(&cfg_disjoint.root_pkg, true, mod_name).unwrap();
+        let dag_disjoint = build_module_dag(&cfg_disjoint, &["LibB".to_string()])?;
+        let olean_path = spec_olean_path(&spec_disjoint);
+        let lib_a_trace = build_expected_lake_module_inputs_value(
+            &cfg_disjoint,
+            &spec_disjoint.pkg_root,
+            &spec_disjoint.pkg_name,
+            &spec_disjoint.pkg_base_name,
+            "LibA",
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &[],
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+        for full_trace in [true, false] {
+            write_synthetic_lake_artifacts(
+                &olean_path,
+                fake_githash,
+                lib_a_trace.clone(),
+                full_trace,
+            )?;
+            let mut cache = LakeClosureCache {
+                ignore_mtime_skew: true,
+                post_lake_refresh: true,
+                ..Default::default()
+            };
+            let mut visiting = HashSet::new();
+            assert!(
+                lake_closure_export_info(
+                    &cfg_disjoint,
+                    &spec_disjoint,
+                    false,
+                    &mut cache,
+                    &mut visiting
+                )
+                .is_none(),
+                "full_trace={full_trace}: disjoint non-empty needs must fail closed in lake_closure_export_info"
+            );
+            assert!(
+                !are_dag_modules_fresh_by_lake_trace(&cfg_disjoint, &dag_disjoint),
+                "full_trace={full_trace}: disjoint non-empty needs must fail closed in DAG verifier"
+            );
+        }
+
+        // Case B: Mismatched lean_options / strong_args on the covering lib MUST fail closed
+        //         even when extraDep matches!
+        let mut smoke_with_opts = make_test_lean_lib(
+            "SolidityImportSmoke",
+            vec![GlobSpec::One(mod_name.to_string())],
+            vec!["inA"],
+        );
+        smoke_with_opts.lean_options.insert(
+            LeanName(vec![
+                LeanNamePart::Str("pp".to_string()),
+                LeanNamePart::Str("all".to_string()),
+            ]),
+            LeanOptionValue::Bool(true),
+        );
+        smoke_with_opts.more_lean_args = vec!["--threads=2".to_string()];
+        let compiler_plain = make_test_lean_lib(
+            "Compiler",
+            vec![GlobSpec::AndSubmodules("Compiler".to_string())],
+            vec![],
+        );
+        let cfg_opts = build_cfg(vec![smoke_with_opts.clone(), compiler_plain]);
+        let spec_opts = resolve_module_in_package(&cfg_opts.root_pkg, true, mod_name).unwrap();
+        let dag_opts = build_module_dag(&cfg_opts, &["Compiler".to_string()])?;
+        let ws_inputs_opts = workspace_lake_inputs_digest(&cfg_opts)?;
+
+        // Matching covering lib options + args + extraDep -> ACCEPTED.
+        let good_opts_trace = build_expected_lake_module_inputs_value(
+            &cfg_opts,
+            &spec_opts.pkg_root,
+            &spec_opts.pkg_name,
+            &spec_opts.pkg_base_name,
+            "SolidityImportSmoke",
+            false,
+            mod_name,
+            false,
+            None,
+            &smoke_with_opts.lean_options,
+            &smoke_with_opts.more_lean_args,
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+        // Same extraDep (inA) + args, but WRONG lean_options (empty) -> REJECTED.
+        let wrong_opts_trace = build_expected_lake_module_inputs_value(
+            &cfg_opts,
+            &spec_opts.pkg_root,
+            &spec_opts.pkg_name,
+            &spec_opts.pkg_base_name,
+            "SolidityImportSmoke",
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &smoke_with_opts.more_lean_args,
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+        // Same extraDep (inA) + options, but WRONG strong_args (empty) -> REJECTED.
+        let wrong_args_trace = build_expected_lake_module_inputs_value(
+            &cfg_opts,
+            &spec_opts.pkg_root,
+            &spec_opts.pkg_name,
+            &spec_opts.pkg_base_name,
+            "SolidityImportSmoke",
+            false,
+            mod_name,
+            false,
+            None,
+            &smoke_with_opts.lean_options,
+            &[],
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+
+        for full_trace in [true, false] {
+            write_synthetic_lake_artifacts(
+                &olean_path,
+                fake_githash,
+                good_opts_trace.clone(),
+                full_trace,
+            )?;
+            let mut cache = LakeClosureCache {
+                ignore_mtime_skew: true,
+                post_lake_refresh: true,
+                ..Default::default()
+            };
+            let mut visiting = HashSet::new();
+            assert!(
+                lake_closure_export_info(&cfg_opts, &spec_opts, false, &mut cache, &mut visiting)
+                    .is_some(),
+                "full_trace={full_trace}: exact match of covering lib extraDep+options+args must be accepted"
+            );
+            assert!(are_dag_modules_fresh_by_lake_trace(&cfg_opts, &dag_opts));
+
+            for (label, bad_trace) in [
+                ("mismatched lean_options", wrong_opts_trace.clone()),
+                ("mismatched strong_args", wrong_args_trace.clone()),
+            ] {
+                write_synthetic_lake_artifacts(
+                    &olean_path,
+                    fake_githash,
+                    bad_trace,
+                    full_trace,
+                )?;
+                let mut cache = LakeClosureCache {
+                    ignore_mtime_skew: true,
+                    ..Default::default()
+                };
+                let mut visiting = HashSet::new();
+                assert!(
+                    lake_closure_export_info(
+                        &cfg_opts,
+                        &spec_opts,
+                        false,
+                        &mut cache,
+                        &mut visiting
+                    )
+                    .is_none(),
+                    "full_trace={full_trace} ({label}): must fail closed in lake_closure_export_info"
+                );
+                assert!(
+                    !are_dag_modules_fresh_by_lake_trace(&cfg_opts, &dag_opts),
+                    "full_trace={full_trace} ({label}): must fail closed in DAG verifier"
+                );
+                let mut exp_memo = HashMap::new();
+                let mut probe_manifest_cache = HashMap::new();
+                assert!(
+                    probe_warm_on_disk_module_candidate(
+                        &cfg_opts,
+                        &dag_opts,
+                        &dag_opts.nodes[mod_name],
+                        true,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &[],
+                        &mut exp_memo,
+                        &mut probe_manifest_cache,
+                        Some(&ws_inputs_opts),
+                    )
+                    .is_none(),
+                    "full_trace={full_trace} ({label}): must fail closed in warm probe"
+                );
+            }
+        }
+
+        // Case C: Mix-and-match options/args across two 0-needs covering libs must fail closed
+        //         (extraDep, lean_options, strong_args, platform_independent must match the SAME lib).
+        let mut opt_lib = make_test_lean_lib(
+            "OptLib",
+            vec![GlobSpec::One(mod_name.to_string())],
+            vec![],
+        );
+        opt_lib.lean_options.insert(
+            LeanName(vec![
+                LeanNamePart::Str("pp".to_string()),
+                LeanNamePart::Str("all".to_string()),
+            ]),
+            LeanOptionValue::Bool(true),
+        );
+        let mut arg_lib = make_test_lean_lib(
+            "ArgLib",
+            vec![GlobSpec::AndSubmodules("Compiler".to_string())],
+            vec![],
+        );
+        arg_lib.more_lean_args = vec!["--threads=4".to_string()];
+        let cfg_mix = build_cfg(vec![opt_lib.clone(), arg_lib.clone()]);
+        let spec_mix = resolve_module_in_package(&cfg_mix.root_pkg, true, mod_name).unwrap();
+        let dag_mix = build_module_dag(&cfg_mix, &["ArgLib".to_string()])?;
+
+        // Forged mix: OptLib's lean_options + ArgLib's strong_args -> REJECTED!
+        let mixed_trace = build_expected_lake_module_inputs_value(
+            &cfg_mix,
+            &spec_mix.pkg_root,
+            &spec_mix.pkg_name,
+            &spec_mix.pkg_base_name,
+            "OptLib",
+            false,
+            mod_name,
+            false,
+            None,
+            &opt_lib.lean_options,
+            &arg_lib.more_lean_args,
+            &src_path,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .unwrap();
+        write_synthetic_lake_artifacts(&olean_path, fake_githash, mixed_trace, true)?;
+        let mut cache = LakeClosureCache {
+            ignore_mtime_skew: true,
+            post_lake_refresh: true,
+            ..Default::default()
+        };
+        let mut visiting = HashSet::new();
+        assert!(
+            lake_closure_export_info(&cfg_mix, &spec_mix, false, &mut cache, &mut visiting)
+                .is_none(),
+            "mix-and-match options from OptLib + args from ArgLib must be rejected"
+        );
+        assert!(
+            !are_dag_modules_fresh_by_lake_trace(&cfg_mix, &dag_mix),
+            "mix-and-match options/args must be rejected in DAG verifier"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn dual_homed_seed_verified_fresh_modules_accepts_covering_lib_and_rejects_input_blind()
+    -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_dual_homed_seed_snap_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let src_proj = tmp.join("src_proj");
+        let dst_proj = tmp.join("dst_proj");
+
+        // Compiler declared FIRST so build_module_dag attributes AbiByteLanes to Compiler (0 needs),
+        // while SolidityImportSmoke declares needs := #[smokeSources].
+        let lakefile = r#"import Lake
+open Lake DSL
+package verity
+
+input_dir smokeSources where
+  path := "Smoke/src"
+  filter := .extension "sol"
+  text := true
+
+@[default_target]
+lean_lib Compiler where
+  globs := #[.andSubmodules `Compiler]
+
+@[default_target]
+lean_lib SolidityImportSmoke where
+  globs := #[.one `Compiler.SolidityImport.AbiByteLanes]
+  needs := #[smokeSources]
+"#;
+        let mod_name = "Compiler.SolidityImport.AbiByteLanes";
+        let src_raw = "prelude\ndef abiLane : Nat := 42\n";
+
+        for proj in [&src_proj, &dst_proj] {
+            fs::create_dir_all(proj.join("Compiler/SolidityImport"))?;
+            fs::create_dir_all(proj.join("Smoke/src"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../../lean/lean-toolchain"),
+            )?;
+            fs::write(proj.join("lakefile.lean"), lakefile)?;
+            fs::write(proj.join("Smoke/src/a.sol"), "contract A {}\n")?;
+            fs::write(
+                proj.join("Compiler/SolidityImport/AbiByteLanes.lean"),
+                src_raw,
+            )?;
+        }
+
+        let Ok(src_cfg) = resolve_project_config_with_trust(&src_proj, false) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return Ok(());
+        };
+        if src_cfg.lean_githash.len() != 40 || src_cfg.lean_githash == "lean-not-installed" {
+            let _ = fs::remove_dir_all(&tmp);
+            return Ok(());
+        }
+
+        let targets = vec!["Compiler".to_string(), "SolidityImportSmoke".to_string()];
+        let src_dag = build_module_dag_for_trusted_statement(&src_cfg, &targets)?;
+        assert_eq!(
+            src_dag.nodes[mod_name].target_name, "SolidityImportSmoke",
+            "DAG re-attributes module to covering SolidityImportSmoke even when Compiler (0 needs) is declared first"
+        );
+
+        let src_olean = src_proj.join(".lake/build/lib/lean/Compiler/SolidityImport/AbiByteLanes.olean");
+        let dst_olean = dst_proj.join(".lake/build/lib/lean/Compiler/SolidityImport/AbiByteLanes.olean");
+        let src_file = src_proj.join("Compiler/SolidityImport/AbiByteLanes.lean");
+        let src_h = lake_hash_text(src_raw);
+
+        let smoke_inputs = build_expected_lake_module_inputs_value(
+            &src_cfg,
+            &src_cfg.root_pkg.pkg_root,
+            &src_cfg.root_pkg.name,
+            &src_cfg.root_pkg.base_name,
+            "SolidityImportSmoke",
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &[],
+            &src_file,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .expect("smoke inputs");
+        let compiler_inputs = build_expected_lake_module_inputs_value(
+            &src_cfg,
+            &src_cfg.root_pkg.pkg_root,
+            &src_cfg.root_pkg.name,
+            &src_cfg.root_pkg.base_name,
+            "Compiler",
+            false,
+            mod_name,
+            false,
+            None,
+            &LeanOptionsMap::new(),
+            &[],
+            &src_file,
+            src_h,
+            Vec::new(),
+            &[],
+        )
+        .expect("compiler inputs");
+
+        for full_trace in [true, false] {
+            // 1. Trace built by SolidityImportSmoke -> MUST seed into dst_proj.
+            let _ = fs::remove_dir_all(dst_proj.join(".lake"));
+            write_synthetic_lake_artifacts(
+                &src_olean,
+                &src_cfg.lean_githash,
+                smoke_inputs.clone(),
+                full_trace,
+            )?;
+            seed_verified_fresh_modules_into_disposable_snapshot(&src_cfg, &dst_proj, &targets)?;
+            assert!(
+                dst_olean.is_file(),
+                "full_trace={full_trace}: snapshot seeder must accept covering SolidityImportSmoke trace"
+            );
+
+            // 2. Input-blind trace built by Compiler (0 needs) -> MUST NOT seed into dst_proj.
+            let _ = fs::remove_dir_all(dst_proj.join(".lake"));
+            write_synthetic_lake_artifacts(
+                &src_olean,
+                &src_cfg.lean_githash,
+                compiler_inputs.clone(),
+                full_trace,
+            )?;
+            seed_verified_fresh_modules_into_disposable_snapshot(&src_cfg, &dst_proj, &targets)?;
+            assert!(
+                !dst_olean.exists(),
+                "full_trace={full_trace}: snapshot seeder must REJECT input-blind Compiler trace"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn dual_homed_early_zero_needs_lib_native_write_then_verify() -> Result<()> {
+        let tmp = std::env::temp_dir().join(format!(
+            "turbo_dual_homed_early_write_verify_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("Smoke"))?;
+        fs::write(
+            tmp.join("lean-toolchain"),
+            include_str!("../../../../lean/lean-toolchain"),
+        )?;
+        // 0-needs `Early` declared BEFORE input-bearing `Smoke` (`needs := #[smokeSources]`).
+        let lakefile = r#"import Lake
+open Lake DSL
+package demo
+
+input_dir smokeSources where
+  path := "Smoke"
+  filter := .extension "sol"
+  text := true
+
+@[default_target]
+lean_lib Early where
+  globs := #[.one `Smoke.Both]
+
+@[default_target]
+lean_lib Smoke where
+  globs := #[.one `Smoke.Both]
+  leanOptions := #[⟨`pp.all, true⟩]
+  needs := #[smokeSources]
+"#;
+        let mod_name = "Smoke.Both";
+        let src_raw = "prelude\ndef both : Nat := 1\n";
+        fs::write(tmp.join("lakefile.lean"), lakefile)?;
+        fs::write(tmp.join("Smoke/a.sol"), "contract A {}\n")?;
+        fs::write(tmp.join("Smoke/Both.lean"), src_raw)?;
+
+        let Ok(cfg) = resolve_project_config_with_trust(&tmp, false) else {
+            let _ = fs::remove_dir_all(&tmp);
+            return Ok(());
+        };
+        if cfg.lean_githash.len() != 40 || cfg.lean_githash == "lean-not-installed" {
+            let _ = fs::remove_dir_all(&tmp);
+            return Ok(());
+        }
+
+        // Both default targets (`&[]`) and explicitly requesting `Early` must attribute `Smoke.Both`
+        // to the covering library `Smoke` (inheriting its `needs` and `leanOptions`).
+        let dag = build_module_dag(&cfg, &[])?;
+        let dag_early_only = build_module_dag(&cfg, &["Early".to_string()])?;
+        for (label, d) in [("default", &dag), ("Early-only", &dag_early_only)] {
+            let node = &d.nodes[mod_name];
+            assert_eq!(
+                node.target_name, "Smoke",
+                "{label}: build_module_dag must attribute Smoke.Both to covering lib Smoke, not Early"
+            );
+            assert_eq!(
+                node.lean_options.get(&LeanName(vec![
+                    LeanNamePart::Str("pp".to_string()),
+                    LeanNamePart::Str("all".to_string()),
+                ])),
+                Some(&LeanOptionValue::Bool(true)),
+                "{label}: build_module_dag must inherit covering lib Smoke's lean_options"
+            );
+        }
+
+        let node = &dag.nodes[mod_name];
+        fs::create_dir_all(node.olean_path.parent().unwrap())?;
+        let mut olean_bytes = vec![0u8; 88];
+        olean_bytes[0..5].copy_from_slice(b"olean");
+        olean_bytes[5] = 2;
+        olean_bytes[6] = 1;
+        olean_bytes[7..13].copy_from_slice(b"4.35.0");
+        olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+        fs::write(&node.olean_path, &olean_bytes)?;
+        fs::write(&node.ilean_path, b"{}")?;
+
+        let art_digest = compute_olean_artifact_set_digest(&node.olean_path)?;
+        let mut exp_memo = HashMap::new();
+        write_lake_module_hashes_and_trace_with_memo(
+            &cfg,
+            &dag,
+            node,
+            &art_digest,
+            Some(&art_digest),
+            true,
+            &[],
+            &mut exp_memo,
+        )?;
+
+        // Verify pure Lake trace freshness (no `.turbo_verified_sources.json` manifest!).
+        assert!(
+            are_dag_modules_fresh_by_lake_trace(&cfg, &dag),
+            "freshly written native trace for Smoke.Both (with Early declared before Smoke) must pass are_dag_modules_fresh_by_lake_trace"
+        );
+        let ws_inputs = workspace_lake_inputs_digest(&cfg)?;
+        let mut probe_exp_memo = HashMap::new();
+        let mut probe_manifest_cache = HashMap::new();
+        assert!(
+            probe_warm_on_disk_module_candidate(
+                &cfg,
+                &dag,
+                node,
+                true,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                &mut probe_exp_memo,
+                &mut probe_manifest_cache,
+                Some(&ws_inputs),
+            )
+            .is_some(),
+            "freshly written native trace for Smoke.Both must pass probe_warm_on_disk_module_candidate"
+        );
+        let spec = resolve_module_in_package(&cfg.root_pkg, true, mod_name).unwrap();
+        let mut cache = LakeClosureCache {
+            ignore_mtime_skew: true,
+            post_lake_refresh: true,
+            ..Default::default()
+        };
+        let mut visiting = HashSet::new();
+        assert!(
+            lake_closure_export_info(&cfg, &spec, false, &mut cache, &mut visiting).is_some(),
+            "freshly written native trace for Smoke.Both must pass lake_closure_export_info"
+        );
+
+        // Editing an `input_dir` file MUST invalidate the trace across all verifiers!
+        fs::write(tmp.join("Smoke/a.sol"), "contract A { uint x; }\n")?;
+        let cfg2 = resolve_project_config_with_trust(&tmp, false)?;
+        let dag2 = build_module_dag(&cfg2, &[])?;
+        let ws_inputs2 = workspace_lake_inputs_digest(&cfg2)?;
+        assert!(
+            !are_dag_modules_fresh_by_lake_trace(&cfg2, &dag2),
+            "edited input_dir must invalidate Smoke.Both in are_dag_modules_fresh_by_lake_trace"
+        );
+        let mut probe_exp_memo2 = HashMap::new();
+        let mut probe_manifest_cache2 = HashMap::new();
+        assert!(
+            probe_warm_on_disk_module_candidate(
+                &cfg2,
+                &dag2,
+                &dag2.nodes[mod_name],
+                true,
+                &HashMap::new(),
+                &HashMap::new(),
+                &[],
+                &mut probe_exp_memo2,
+                &mut probe_manifest_cache2,
+                Some(&ws_inputs2),
+            )
+            .is_none(),
+            "edited input_dir must invalidate Smoke.Both in probe_warm_on_disk_module_candidate"
+        );
+        let spec2 = resolve_module_in_package(&cfg2.root_pkg, true, mod_name).unwrap();
+        let mut cache2 = LakeClosureCache {
+            ignore_mtime_skew: true,
+            post_lake_refresh: true,
+            ..Default::default()
+        };
+        let mut visiting2 = HashSet::new();
+        assert!(
+            lake_closure_export_info(&cfg2, &spec2, false, &mut cache2, &mut visiting2).is_none(),
+            "edited input_dir must invalidate Smoke.Both in lake_closure_export_info"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
         Ok(())
     }
 }
