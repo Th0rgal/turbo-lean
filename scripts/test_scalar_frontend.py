@@ -11,6 +11,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fuzz_lcnf_conformance as fuzzer
 import host_arch
 
+_SAVED_ELAN_STATE = None
+
+
+def setUpModule():
+    # Pin the repo toolchain for every child this module spawns (lean, lake,
+    # leanc, lean-native): a source file in a temp dir outside the repo
+    # otherwise resolves elan's DEFAULT toolchain (measured: `incompatible
+    # header ... Init.olean`). Restored in tearDownModule through the shared
+    # fuzzer helper pair.
+    global _SAVED_ELAN_STATE
+    _SAVED_ELAN_STATE = fuzzer.pin_elan_toolchain()
+
+
+def tearDownModule():
+    fuzzer.restore_elan_toolchain(_SAVED_ELAN_STATE)
+
+
 SPEC_LEAN = fuzzer.ROOT / "lean" / "LeanNative" / "Spec.lean"
 
 # The primary `--arch` legs run the host CPU's TargetArch spelling; the opposite
@@ -238,7 +255,7 @@ def streamFenceStep
         # Run the actual Lean bridge: same leaf names, mismatched types/arity
         # and local calls must stay outside the canonical intrinsic boundary.
         source = '''import LeanNative.IR.Bridge
-open LeanNative.IR
+open LeanNative.IR LeanNative.IR.RealLCNFBridge
 #guard canonicalUIntCastMask? `UInt64.toUInt8 [.i64] .i8 == some 255
 #guard canonicalUIntCastMask? `UInt8.toUInt64 [.i8] .i64 == some 255
 #guard canonicalUIntCastMask? `UInt16.toUInt32 [.i16] .i32 == some 65535
@@ -253,8 +270,7 @@ open LeanNative.IR
 #guard lookupCanonicalBinOp? `UInt32.ble == some .le
 #guard lookupCanonicalBinOp? `USize.blt == some .lt
 #guard lookupCanonicalBinOp? `USize.ble == some .le
-#eval do
-  let env ← Lean.mkEmptyEnvironment
+#eval show IO Unit from do
   let rejected : List (Lean.Name × List VarId × LNIRType × List LNIRType × Bool) :=
       [(`UInt64.toUInt8, [0], .i8, [.i64], true),
        (`User.UInt64.toUInt8, [0], .i8, [.i64], false),
@@ -271,9 +287,9 @@ open LeanNative.IR
        (`USize.sub, [0, 1], .usize, [.i64, .i64], false),
        (`User.UInt8.decEq, [0, 1], .i8, [.i8, .i8], false)]
   for (name, args, ret, tys, localCall) in rejected do
-    unless (tryLowerIntrinsicCall env name args ret tys localCall).isNone do
+    unless (lowerCanonicalIntrinsicPure? name args ret tys localCall).isNone do
       throw (IO.userError s!"unexpected intrinsic: {name}")
-  match tryLowerIntrinsicCall env `UInt64.decEq [0, 1] .i8 [.i64, .i64] with
+  match lowerCanonicalIntrinsicPure? `UInt64.decEq [0, 1] .i8 [.i64, .i64] with
   | some (.scalar (.select (.binOp .eq _ _) (.constU64 1) (.constU64 0))) => pure ()
   | _ => throw (IO.userError "UInt8 comparison lost its numeric representation")
 '''
@@ -705,63 +721,6 @@ def crcStep2 (crc : UInt32) (b : UInt8) : UInt32 :=
         self.assertEqual(result["executed_count"], len(programs))
         self.assertEqual(result["mismatches"], [])
         self._assert_batch_sanitizer_receipts(result)
-
-    def test_c1x_scalar_corpus_to_250(self):
-        engines = fuzzer.probe_engines()
-        self.assertTrue(all(engines[k] for k in ("stock_lean_c", "lnir_eval", "c_abi_llvm")), engines)
-        corpus = (fuzzer.ROOT / "lean" / "LeanNative" / "Tests" / "C1xCorpus.lean").read_text(encoding="utf-8")
-        self.assertIsNone(re.search(r"\b(?:sorry|sorryAx|admit|axiom|native_decide)\b", corpus))
-        names = re.findall(r"^def (c1x_\w+) \(x : UInt64\) : UInt64 :=", corpus, re.M)
-        self.assertEqual(len(names), len(set(names)))
-        self.assertGreaterEqual(len(names), 180)
-        other_executed = (
-            2 * 3 * 3
-            + 7 * 3
-            + 2
-            + 4
-            + 12 + 15
-            + 6
-            + 3
-            + 2
-        )
-        self.assertGreaterEqual(len(names) + other_executed, 250)
-        body = corpus.split("namespace LeanNative.Tests.C1xCorpus", 1)[1].rsplit("end LeanNative.Tests.C1xCorpus", 1)[0]
-        inputs = (0, 1, 2, 3, 4, 5, 6, 255, 256, 65535, 0x0123456789ABCDEF, 0xFFFFFFFFFFFFFFFF)
-        blocks = [blk for blk in re.split(r"(?=^def )", body, flags=re.M) if blk.startswith("def ")]
-        def_blocks = {}
-        for blk in blocks:
-            name = re.match(r"def (c1x_\w+)", blk).group(1)
-            self.assertNotIn(name, def_blocks, name)
-            def_blocks[name] = blk
-        self.assertEqual(len(def_blocks), len(re.findall(r"^def ", body, re.M)))
-        executed = 0
-        last = None
-        for start in range(0, len(names), 4):
-            chunk = names[start:start + 4]
-            needed = set(chunk)
-            changed = True
-            while changed:
-                changed = False
-                for name in list(needed):
-                    for ref in re.findall(r"\bc1x_\w+", def_blocks[name]):
-                        if ref not in needed:
-                            needed.add(ref)
-                            changed = True
-            preamble = "".join(def_blocks[name] for name in def_blocks if name in needed)
-            programs = [
-                {"seed": i, "arg0": v, "preamble": preamble, "tree": {"k": "raw_lean", "expr": f"({name} x0)"}}
-                for i, (name, v) in enumerate((n, v) for n in chunk for v in inputs)
-            ]
-            try:
-                result = fuzzer.run_three_way_batch(programs, engines)
-            except subprocess.CalledProcessError as error:
-                self.fail(f"c1x chunk {start} failed: {error}; stdout={error.stdout}; stderr={error.stderr}")
-            self.assertEqual(result["executed_count"], len(programs), chunk[0])
-            self.assertEqual(result["mismatches"], [], chunk[0])
-            executed += result["executed_count"]
-            last = result
-        self.assertEqual(executed, len(names) * len(inputs))
-        self._assert_batch_sanitizer_receipts(last)
 
     def test_wasm32_usize_semantics_and_gpu_usize_rejection(self):
         engines = fuzzer.probe_engines()

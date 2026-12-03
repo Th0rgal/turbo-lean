@@ -511,17 +511,12 @@ def tree_to_lean_expr(node: dict[str, Any]) -> str:
 
 
 def find_lean_binary() -> str | None:
-    for cand in [
-        shutil.which("lean"),
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-    ]:
+    for cand in [shutil.which("lean"), *toolchain_bin_candidates("lean")]:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             try:
                 prefix = subprocess.run([cand, "--print-prefix"], cwd=ROOT / "lean",
-                                        check=True, capture_output=True, text=True).stdout.strip()
+                                        env=pinned_toolchain_env(), check=True,
+                                        capture_output=True, text=True).stdout.strip()
                 pinned = Path(prefix) / "bin" / "lean"
                 if pinned.is_file():
                     return str(pinned)
@@ -530,17 +525,208 @@ def find_lean_binary() -> str | None:
     return None
 
 
+LEAN_TOOLCHAIN_FILE = ROOT / "lean" / "lean-toolchain"
+# clang 15 cannot parse the `memory(none)` attribute groups the pinned toolchain
+# emits in its LLVM IR ("error: unterminated attribute group"), so a system clang
+# is usable only from LLVM 16 on.
+MIN_SYSTEM_CLANG_MAJOR = 16
+
+
+def repo_pinned_toolchain(toolchain_file: Path = LEAN_TOOLCHAIN_FILE) -> str | None:
+    """Read the repo's pinned toolchain name (e.g. `leanprover/lean4:v4.35.0`)."""
+    try:
+        text = toolchain_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
+
+
+def pin_elan_toolchain() -> tuple[bool, str | None]:
+    """Pin ELAN_TOOLCHAIN in os.environ to the repo pin; returns the saved
+    prior state for restore_elan_toolchain.
+
+    Shared by the test modules' setUpModule/tearDownModule: an elan-shimmed
+    child (lean, lake, leanc, lean-native) spawned on files in a temp dir
+    outside the repo otherwise resolves elan's DEFAULT toolchain, failing with
+    an incompatible Init.olean header. With no repo pin the environment is
+    left unchanged."""
+    saved = ("ELAN_TOOLCHAIN" in os.environ, os.environ.get("ELAN_TOOLCHAIN"))
+    pin = repo_pinned_toolchain()
+    if pin:
+        os.environ["ELAN_TOOLCHAIN"] = pin
+    return saved
+
+
+def restore_elan_toolchain(saved: tuple[bool, str | None]) -> None:
+    """Restore the state captured by pin_elan_toolchain: the previous value
+    when one existed, otherwise unset."""
+    had, value = saved
+    if had:
+        os.environ["ELAN_TOOLCHAIN"] = value
+    else:
+        os.environ.pop("ELAN_TOOLCHAIN", None)
+
+
+def elan_toolchain_dir_name(toolchain: str) -> str:
+    """elan stores `leanprover/lean4:v4.35.0` as `leanprover--lean4---v4.35.0`."""
+    return toolchain.replace("/", "--").replace(":", "---")
+
+
+def elan_homes() -> list[Path]:
+    """Candidate elan homes: `ELAN_HOME` first, then the known host layouts."""
+    homes: list[Path] = []
+    env_home = os.environ.get("ELAN_HOME")
+    if env_home:
+        homes.append(Path(env_home))
+    homes += [
+        Path.home() / ".elan",
+        Path("/root/.elan"),
+        Path("/var/lib/sandboxed-node/.elan"),
+        Path("/var/lib/sandboxed-node/caches/elan"),
+        Path("/opt/orb/elan"),
+    ]
+    seen: set[str] = set()
+    out: list[Path] = []
+    for h in homes:
+        if str(h) not in seen:
+            seen.add(str(h))
+            out.append(h)
+    return out
+
+
+def toolchain_bin_candidates(binary: str, toolchain: str | None = None) -> list[str]:
+    """`bin/<binary>` of a toolchain (default: the repo pin) under every elan home."""
+    pin = toolchain if toolchain is not None else repo_pinned_toolchain()
+    if not pin:
+        return []
+    name = elan_toolchain_dir_name(pin)
+    return [str(home / "toolchains" / name / "bin" / binary) for home in elan_homes()]
+
+
+def pinned_toolchain_clang_candidates() -> list[str]:
+    """`bin/clang` of the repo-pinned toolchain under every candidate elan home."""
+    return toolchain_bin_candidates("clang")
+
+
+def toolchain_version_token(toolchain: str | None) -> str | None:
+    """`leanprover/lean4:v4.35.0` -> `4.35.0` (the token `lean --version` prints).
+
+    A missing/empty toolchain, or a malformed one whose token is empty after
+    the rsplit/lstrip (`leanprover/lean4:`, `leanprover/lean4:v`), yields
+    None, never "": an empty token is a substring of every version banner, so
+    callers doing `token in ver` would silently pass the version check with no
+    pin at all. Callers must fail closed (a named error) when this returns
+    None.
+    """
+    if not toolchain:
+        return None
+    token = toolchain.rsplit(":", 1)[-1].lstrip("v")
+    return token or None
+
+
+def clang_version_major(clang_bin: str) -> int | None:
+    try:
+        out = subprocess.run(
+            [clang_bin, "--version"], check=True, capture_output=True, text=True
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r"clang version (\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def pinned_toolchain_env(
+    base: dict[str, str] | None = None, toolchain: str | None = None
+) -> dict[str, str]:
+    """Subprocess env with ELAN_TOOLCHAIN pinned to a toolchain (default: repo pin).
+
+    An elan-shimmed binary (`lean`, `lake`, `leanc`) invoked on files in a temp
+    dir outside the repo resolves elan's DEFAULT toolchain, not the repo pin
+    (measured as `incompatible header ... Init.olean` from a newer default).
+    ELAN_TOOLCHAIN overrides elan's directory-based resolution, so every
+    subprocess that may run a shimmed binary gets this env. The pin also wins
+    over an ambient ELAN_TOOLCHAIN: these scripts measure the repo. A caller
+    that measures against a different pinned toolchain (the conformance suite's
+    con-leche C2/C3 stages) names it with `toolchain=`."""
+    env = dict(os.environ if base is None else base)
+    pin = toolchain if toolchain is not None else repo_pinned_toolchain()
+    if pin:
+        env["ELAN_TOOLCHAIN"] = pin
+    return env
+
+
+_CLANG_IR_PROBE = (
+    "define void @turbo_lean_clang_probe() #0 {\n"
+    "entry:\n"
+    "  ret void\n"
+    "}\n"
+    "attributes #0 = { memory(none) }\n"
+)
+_clang_ir_probe_cache: dict[str, bool] = {}
+
+
+def clang_can_lower_pinned_ir(clang_bin: str) -> bool:
+    """Functional decider: compile a one-function `.ll` carrying a
+    `memory(none)` attribute group (what the pinned toolchain emits; LLVM 16+
+    syntax) to an object. Covers Apple clang (its banner major is not the LLVM
+    major) and ccache wrappers whose banner the version parse cannot read.
+    Cached per clang path in-process."""
+    cached = _clang_ir_probe_cache.get(clang_bin)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="turbo_clang_ir_probe_") as tmp:
+            ll = Path(tmp) / "probe.ll"
+            ll.write_text(_CLANG_IR_PROBE, encoding="utf-8")
+            res = subprocess.run(
+                [clang_bin, "-Wno-override-module", "-c", str(ll), "-o", os.devnull],
+                capture_output=True,
+                text=True,
+                # A wrapper (ccache, a site shim) that blocks on a lock would
+                # otherwise hang engine probing and the whole suite.
+                timeout=30,
+            )
+            ok = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _clang_ir_probe_cache[clang_bin] = ok
+    return ok
+
+
 def find_clang_binary() -> str | None:
+    """Resolve a clang able to lower the pinned toolchain's LLVM IR.
+
+    Precedence: a `TURBO_LEAN_CLANG` override (used as given; a broken override
+    fails closed instead of silently falling through to another clang), then a
+    system clang that can parse the pinned toolchain's IR (a banner major >=
+    `MIN_SYSTEM_CLANG_MAJOR` is the fast path; otherwise the functional
+    `memory(none)` probe decides), then the pinned toolchain's bundled clang as
+    the fallback (its bare driver is unproven for C drivers and for Mach-O
+    cross targets, so a usable system clang wins)."""
+    override = os.environ.get("TURBO_LEAN_CLANG")
+    if override:
+        if Path(override).is_file() and os.access(override, os.X_OK):
+            return override
+        return None
     for cand in [
         "/usr/bin/clang",
+        "/usr/bin/clang-16",
+        "/usr/bin/clang-17",
         "/usr/bin/clang-18",
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/clang"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
+        "/usr/bin/clang-19",
+        "/usr/bin/clang-20",
         shutil.which("clang"),
     ]:
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
+        if not (cand and Path(cand).is_file() and os.access(cand, os.X_OK)):
+            continue
+        major = clang_version_major(cand)
+        if major is not None and major >= MIN_SYSTEM_CLANG_MAJOR:
+            return cand
+        if clang_can_lower_pinned_ir(cand):
+            return cand
+    for cand in pinned_toolchain_clang_candidates():
+        if Path(cand).is_file() and os.access(cand, os.X_OK):
             return cand
     return None
 

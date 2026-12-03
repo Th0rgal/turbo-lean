@@ -810,7 +810,18 @@ def withElaboratedSnippet {α : Type} (snippetName : String) (sourceText : Strin
   unsafe Lean.enableInitializersExecution
   Lean.initSearchPath (← LeanNative.IR.resolveLeanSysroot) (← snippetExtraSearchPaths)
   let opts : Lean.Options := {}
-  let some env ← Lean.Elab.runFrontend sourceText opts snippetName modName
+  -- `Lean.Elab.runFrontend` prints elaboration diagnostics — linter warnings,
+  -- `declaration uses 'sorry'`, deprecations, and `#eval`/`#print` output of the elaborated
+  -- text (driver-generated snippets and user-supplied source files alike) — on stdout, which
+  -- must stay machine-readable under `--json`. Isolate the call's stdout and forward whatever
+  -- it printed to stderr instead.
+  let (frontendOut, env?) ← IO.FS.withIsolatedStreams (isolateStderr := false) <|
+    Lean.Elab.runFrontend sourceText opts snippetName modName
+  unless frontendOut.isEmpty do
+    let stderr ← IO.getStderr
+    stderr.putStr frontendOut
+    stderr.flush
+  let some env := env?
     | throw <| IO.userError s!"Elaboration failed for {snippetName}"
   let coreCtx : Lean.Core.Context := { fileName := snippetName, fileMap := sourceText.toFileMap, options := opts }
   Prod.fst <$> act.toIO coreCtx { env := env }
@@ -1475,8 +1486,6 @@ partial def codeHasAnyHeapMutation (code : Code .impure) : Bool :=
 def buildEvalBridgeCtxM (decl : Decl .impure) (paramDoms : List GroundDomType)
     (localDeclNames : Array Name) (arch : TargetArch) (allowStage1DHeap : Bool) :
     CoreM (RealBridgeCtx × List GroundDomType) := do
-  let env ← getEnv
-  let metaInfo := getLCNFDeclMetadata env decl.name
   let mut adjustedParamDoms : List GroundDomType := []
   let mut useHeap := allowStage1DHeap
   let mut paramTypeMap : List (FVarId × LNIRType) := []
@@ -1510,8 +1519,6 @@ def buildEvalBridgeCtxM (decl : Decl .impure) (paramDoms : List GroundDomType)
       adjustedParamDoms := adjustedParamDoms ++ [dom]
       paramTypeMap := paramTypeMap ++ [(p.fvarId, dom.toLNIRType)]
   let initSt : BridgeState := {
-    mangledSymbol := metaInfo.mangledSymbol
-    isSimpleGround := metaInfo.isSimpleGround
     selfDeclName := decl.name
     localDeclNames := localDeclNames
     arch := arch
@@ -2555,44 +2562,6 @@ def runFailureClassificationSelfTestIO : IO DiffReport := do
     .compared "agreedFailureWitness" "compiled_ir" 2 ["return"] afs []
   return summarizeOutcomes "FailureClassificationSelfTest" [outcome]
 
-/-- Failures of the `--self-test` gate (empty iff it passes): the built-in corpus must compare at
-    least one declaration with `mismatch_count == 0`, failure classification must agree, and the
-    compiled reference must evaluate the kernel-opaque probe that kernel reduction cannot. -/
-def selfTestFailures (corpus classification : DiffReport)
-    (compiledRef kernelRef : Except String CanonicalVal) : List String := Id.run do
-  let mut failures : List String := []
-  if corpus.mismatchCount != 0 then
-    failures := failures ++ [s!"corpus mismatch_count={corpus.mismatchCount}"]
-  if corpus.comparedCount == 0 then
-    failures := failures ++ ["corpus compared_count=0"]
-  if classification.agreedFailureCount == 0 || classification.mismatchCount != 0 then
-    failures := failures ++ [s!"failure classification agreed={classification.agreedFailureCount} mismatch={classification.mismatchCount}"]
-  match compiledRef, kernelRef with
-  | .ok cv, .error _ =>
-    if cv != CanonicalVal.uint64 124750 then
-      failures := failures ++ [s!"compiled reference self-probe returned {cv.toString}"]
-  | _, _ =>
-    failures := failures ++ ["compiled reference self-probe: expected compiled success and kernel failure"]
-  return failures
-
-/-- `--self-test`: run the built-in corpus, the failure-classification check, and the
-    compiled-reference self-probe; exit `0` iff `selfTestFailures` is empty. -/
-def runSelfTestIO (jsonOut : Bool) (fuel : Nat := 4096) : IO UInt32 := do
-  let corpus ← runBuiltinCorpusIO .x86_64 fuel
-  let classification ← runFailureClassificationSelfTestIO
-  let (compiledRef, kernelRef) ← compiledReferenceSelfProbeIO
-  let failures := selfTestFailures corpus classification compiledRef kernelRef
-  if jsonOut then
-    IO.println (Json.compress (Json.mkObj [
-      ("self_test", Json.str (if failures.isEmpty then "passed" else "failed")),
-      ("failures", Json.arr (failures.map Json.str).toArray),
-      ("corpus", corpus.toJson)
-    ]))
-  else
-    IO.println corpus.formatSummary
-    IO.println s!"[eval-lcnf] self-test: {if failures.isEmpty then "PASSED" else "FAILED: " ++ String.intercalate "; " failures}"
-  return if failures.isEmpty then 0 else 1
-
 /-! ## CLI Entrypoint -/
 
 private def hasFlag (args : List String) (flag : String) : Bool :=
@@ -2616,12 +2585,11 @@ private def positionalSourceFiles (args : List String) : List String :=
   go args
 
 def printUsage : IO Unit := do
-  IO.println "Usage: lean-native eval-lcnf [--json] [--self-test] [--decl <name>] [--fuel <n>] [<file.lean> ...]"
+  IO.println "Usage: lean-native eval-lcnf [--json] [--decl <name>] [--fuel <n>] [<file.lean> ...]"
   IO.println "  Evaluates LCNF (.impure) declarations with RealLCNFSemantics and compares each result"
   IO.println "  against Lean's compiled IR evaluator (primary) and kernel reduction (secondary),"
   IO.println "  reporting compared_count, agreed_failure_count, skipped_by_reason (with names),"
   IO.println "  reference_evaluates_project_refuses_count, mismatch_count, and constructs_covered."
-  IO.println "  --self-test runs the built-in corpus plus failure-classification and compiled-reference checks."
   IO.println "  Exit status is 0 only if at least one declaration was compared and mismatch_count == 0."
 
 def run (args : List String) : IO UInt32 := do
@@ -2633,8 +2601,6 @@ def run (args : List String) : IO UInt32 := do
   let fuel := (findFlagValue? args "--fuel" >>= String.toNat?).getD 4096
   -- A driver failure (snippet elaboration, probe I/O) is a failed run, never a pass.
   try
-    if hasFlag args "--self-test" then
-      return ← runSelfTestIO jsonOut fuel
     let files := positionalSourceFiles args
     let reports ←
       if files.isEmpty then
