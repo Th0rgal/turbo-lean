@@ -1750,8 +1750,13 @@ where
         entries.sort();
         entries.dedup();
         for import in &observation.imports {
-            let import = import.trim();
-            if !import.is_empty() && !modules.contains_key(import) {
+            let import = canonical_exported_import_module(import).with_context(|| {
+                format!(
+                    "[TurboLean.KernelGate] transitive compiled-import csimp scan of `{root}` \
+                     rejected import `{import}` recorded by module `{module}`"
+                )
+            })?;
+            if !modules.contains_key(import) {
                 frontier.insert(import.to_string());
             }
         }
@@ -1805,13 +1810,63 @@ pub fn compute_transitive_csimp_posture_digest(
     h.finalize().to_hex().to_string()
 }
 
+/// Canonical module name of one `exported_imports` token.
+///
+/// ZygoteWorker records each import as `Module:e=<bool>:m=<bool>:a=<bool>`. A bare module name
+/// (no `:` at all) is accepted as-is. Any `:` starts the metadata suffix, which must be exactly
+/// `:e=<bool>:m=<bool>:a=<bool>` — strict key order, no duplicate or unknown keys, no empty `::`
+/// segments. Empty, whitespace-only, or malformed tokens fail closed instead of being skipped or
+/// truncated, so a blank or spoofed import can never hide a hole in the closure.
+fn canonical_exported_import_module(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "[TurboLean.KernelGate] empty or whitespace-only exported import (fail-closed)"
+        );
+    }
+    if trimmed.chars().any(|c| c.is_whitespace()) {
+        anyhow::bail!(
+            "[TurboLean.KernelGate] exported import `{trimmed}` contains whitespace (fail-closed)"
+        );
+    }
+    let (name, meta) = match trimmed.split_once(':') {
+        None => (trimmed, None),
+        Some((name, meta)) => (name, Some(meta)),
+    };
+    if name.is_empty() {
+        anyhow::bail!(
+            "[TurboLean.KernelGate] exported import `{trimmed}` has an empty module name (fail-closed)"
+        );
+    }
+    if let Some(meta) = meta {
+        let fields: Vec<&str> = meta.split(':').collect();
+        let well_formed = fields.len() == 3
+            && fields
+                .iter()
+                .zip(["e", "m", "a"])
+                .all(|(field, expected_key)| {
+                    matches!(
+                        field.split_once('='),
+                        Some((key, "true" | "false")) if key == expected_key
+                    )
+                });
+        if !well_formed {
+            anyhow::bail!(
+                "[TurboLean.KernelGate] malformed exported-import metadata `{trimmed}`: \
+                 expected exactly `Module:e=<bool>:m=<bool>:a=<bool>` (fail-closed)"
+            );
+        }
+    }
+    Ok(name)
+}
+
 /// Parse one `csimp_entries` string from a compiled module's public signature, e.g.
 /// `global:slowGlob->fastGlob:slowGlob_eq` or `scoped:Ns:slowF->fastF:slowF_eq`.
 ///
 /// Malformed entries fail closed instead of being silently dropped, so a truncated or spoofed
 /// signature can never look like a clean posture.
 pub fn parse_public_signature_csimp_entry(raw: &str) -> Result<CompiledCsimpObservation> {
-    let parts = split_lean_csimp_fields(raw);
+    let parts = split_lean_csimp_fields(raw)?;
     let reject = |why: &str| {
         anyhow::anyhow!(
             "[TurboLean.KernelGate] malformed public-signature csimp entry `{raw}`: {why}"
@@ -1826,19 +1881,39 @@ pub fn parse_public_signature_csimp_entry(raw: &str) -> Result<CompiledCsimpObse
             ))
         }
     };
+    let reject_blank = |field: &str| {
+        if field.chars().all(|c| c.is_whitespace()) {
+            Some("whitespace-only field")
+        } else if field.chars().any(|c| c.is_whitespace()) {
+            Some("field contains whitespace")
+        } else {
+            None
+        }
+    };
     if let Some(scope) = scope {
         if scope.is_empty() {
             return Err(reject("empty scoped namespace"));
         }
+        if let Some(why) = reject_blank(scope) {
+            return Err(reject(why));
+        }
     }
     if theorem.is_empty() {
         return Err(reject("empty replacement theorem name"));
+    }
+    if let Some(why) = reject_blank(theorem) {
+        return Err(reject(why));
     }
     let arrow_split = split_lean_csimp_arrow(pair);
     let (from, to) = match arrow_split.as_slice() {
         [from, to] if !from.is_empty() && !to.is_empty() => (*from, *to),
         _ => return Err(reject("expected exactly one non-empty `<from>-><to>` replacement pair")),
     };
+    for field in [from, to] {
+        if let Some(why) = reject_blank(field) {
+            return Err(reject(why));
+        }
+    }
     Ok(CompiledCsimpObservation {
         theorem: theorem.to_string(),
         from: from.to_string(),
@@ -1847,15 +1922,41 @@ pub fn parse_public_signature_csimp_entry(raw: &str) -> Result<CompiledCsimpObse
     })
 }
 
+/// Parse a batch of public-signature `csimp` entry tokens, failing closed with the offending
+/// index in the error context so a malformed entry can never be silently dropped.
+pub fn parse_public_signature_csimp_entries(
+    raws: &[String],
+) -> Result<Vec<CompiledCsimpObservation>> {
+    raws.iter()
+        .enumerate()
+        .map(|(idx, raw)| {
+            parse_public_signature_csimp_entry(raw)
+                .with_context(|| format!("csimp entry #{idx} of the public signature"))
+        })
+        .collect()
+}
+
 /// Split a public-signature `csimp_entries` field on top-level `:` separators, ignoring separators
-/// inside a guillemet-quoted identifier (`«...»`).
-fn split_lean_csimp_fields(raw: &str) -> Vec<&str> {
+/// inside a guillemet-quoted identifier (`«...»`). An unclosed `«` fails closed.
+fn split_lean_csimp_fields(raw: &str) -> Result<Vec<&str>> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut in_guillemet = false;
     for (idx, ch) in raw.char_indices() {
         match ch {
+            '«' if in_guillemet => {
+                anyhow::bail!(
+                    "[TurboLean.KernelGate] malformed public-signature csimp entry `{raw}`: \
+                     nested `«` inside a guillemet-quoted identifier"
+                );
+            }
             '«' => in_guillemet = true,
+            '»' if !in_guillemet => {
+                anyhow::bail!(
+                    "[TurboLean.KernelGate] malformed public-signature csimp entry `{raw}`: \
+                     unmatched `»`"
+                );
+            }
             '»' => in_guillemet = false,
             ':' if !in_guillemet => {
                 out.push(&raw[start..idx]);
@@ -1864,8 +1965,13 @@ fn split_lean_csimp_fields(raw: &str) -> Vec<&str> {
             _ => {}
         }
     }
+    if in_guillemet {
+        anyhow::bail!(
+            "[TurboLean.KernelGate] malformed public-signature csimp entry `{raw}`: unclosed `«`"
+        );
+    }
     out.push(&raw[start..]);
-    out
+    Ok(out)
 }
 
 /// Split a `csimp` replacement pair on its single top-level `->`, ignoring any `->` inside a
@@ -3496,6 +3602,100 @@ mod tests {
             empty.to_string().contains("empty"),
             "an empty root module must be rejected: {empty}"
         );
+
+        // An empty or whitespace-only import must fail closed, not be skipped.
+        for blank in ["", "   ", "\t"] {
+            let err = scan_transitive_csimp_posture("Root", |m| {
+                if m == "Root" {
+                    Ok(Some(module_obs(&[blank], &[])))
+                } else {
+                    Ok(fixture.get(m).cloned())
+                }
+            })
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("empty") || msg.contains("whitespace") || msg.contains("rejected import"),
+                "blank import `{blank:?}` must fail closed: {msg}"
+            );
+        }
+
+        // Zygote `Module:e=<bool>:m=<bool>:a=<bool>` tags resolve to the bare module name.
+        let tagged = scan_transitive_csimp_posture("Root", |m| match m {
+            "Root" => Ok(Some(module_obs(
+                &["MidA:e=true:m=false:a=false", "MidB:e=false:m=true:a=false"],
+                &[],
+            ))),
+            other => Ok(fixture.get(other).cloned()),
+        })
+        .expect("tagged exported imports resolve to canonical module names");
+        assert!(tagged.modules.contains_key("MidA"));
+        assert!(tagged.modules.contains_key("MidB"));
+
+        for malformed in [
+            "MidA:e=yes:m=false:a=false",
+            "MidA:e=true",
+            ":e=true:m=false:a=false",
+            "Mid A:e=true:m=false:a=false",
+            "MidA:m=false:a=false",
+            "MidA:bogus",
+        ] {
+            let err = scan_transitive_csimp_posture("Root", |m| {
+                if m == "Root" {
+                    Ok(Some(module_obs(&[malformed], &[])))
+                } else {
+                    Ok(fixture.get(m).cloned())
+                }
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(malformed) || err.to_string().contains("malformed"),
+                "malformed exported import `{malformed}` must fail closed: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_canonical_exported_import_module_requires_exact_metadata_suffix() {
+        assert_eq!(canonical_exported_import_module("MidA").unwrap(), "MidA");
+        assert_eq!(
+            canonical_exported_import_module("Mathlib.Data.Nat").unwrap(),
+            "Mathlib.Data.Nat"
+        );
+        assert_eq!(
+            canonical_exported_import_module(" MidA:e=true:m=false:a=true ").unwrap(),
+            "MidA"
+        );
+        for malformed in [
+            // Missing `e=`: previously parsed as a bare module name `MidA:m=false:a=false`.
+            "MidA:m=false:a=false",
+            "MidA:bogus",
+            "MidA:",
+            // Wrong order, duplicates, unknown keys.
+            "MidA:m=false:e=true:a=false",
+            "MidA:a=false:m=false:e=true",
+            "MidA:e=true:e=true:m=false:a=false",
+            "MidA:e=true:m=false:m=false:a=false",
+            "MidA:e=true:m=false:x=false",
+            // Empty `::` segments anywhere.
+            "MidA::e=true:m=false:a=false",
+            "MidA:e=true::m=false:a=false",
+            "MidA:e=true:m=false::a=false",
+            "MidA:e=true:m=false:a=false:",
+            // Trailing junk or bad values.
+            "MidA:e=true:m=false:a=false:bogus",
+            "MidA:e=true:m=false:a=",
+            "MidA:e=TRUE:m=false:a=false",
+            "MidA:e:m=false:a=false",
+            ":e=true:m=false:a=false",
+        ] {
+            let err = canonical_exported_import_module(malformed).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("malformed") || msg.contains("empty module name"),
+                "malformed exported import `{malformed}` must fail closed: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -3527,12 +3727,41 @@ mod tests {
             "scoped:Ns:slowF->fastF",
             "scoped::slowF->fastF:thm",
             "kind:slowF->fastF:thm",
+            "global:slow Glob->fastGlob:slowGlob_eq",
+            "global:slowGlob->fastGlob:slowGlob eq",
+            "global:slowGlob-> :slowGlob_eq",
+            "scoped:Ns Space:slowF->fastF:slowF_eq",
+            "global:«unclosed->fastGlob:slowGlob_eq",
+            "scoped:«Ns:slowF->fastF:slowF_eq",
+            "global:slowGlob->fastGlob:thm»",
         ] {
             assert!(
                 parse_public_signature_csimp_entry(malformed).is_err(),
                 "malformed public-signature csimp entry must fail closed: {malformed:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_public_signature_csimp_entries_batch_and_fail_closed() {
+        let parsed = parse_public_signature_csimp_entries(&[
+            "global:slow->fast:slow_eq".to_string(),
+            "scoped:Ns:a->b:a_eq".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].theorem, "slow_eq");
+        assert_eq!(parsed[0].scope, None);
+        assert_eq!(parsed[1].scope.as_deref(), Some("Ns"));
+
+        // Malformed entries fail closed with the offending index.
+        let err = parse_public_signature_csimp_entries(&[
+            "global:slow->fast:ok".to_string(),
+            "garbage".to_string(),
+        ])
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("1"), "error must name the offending index: {msg}");
     }
 
 }
