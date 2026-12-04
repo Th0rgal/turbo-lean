@@ -286,6 +286,14 @@ def verifiedTheoremRegistry : List String :=
     "lowerRealLCNFDecl_sound_nat_arr_ba_int", "rtBaBridgeFuncTable_int_none", "funcsRel_rt_int", "lowerRealLCNFDecl_sound_rt_int",
     "rtIntBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_int", "intLCNF_closed", "intLCNF_shims",
     "intCallArity_exact"]
+  let reprNameBridge := [
+    "rnSym_shim_not_builtin", "rnSym_find_shim", "rnBridgeFuncTable_sym", "rnBridgeFuncTable_shim",
+    "funcsRel_rn", "lowerRealLCNFDecl_sound_rn", "rtIntBridgeFuncTable_rn_none", "funcsRel_rt_rn",
+    "lowerRealLCNFDecl_sound_rt_rn", "rtRnBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_rn",
+    "rnLCNF_closed", "rnLCNF_shims", "rnCallArity_exact", "rn_ownership_mutant_rejected",
+    "rn_symbol_mutant_rejected", "rn_admit_exact", "nbits_ilp32", "nbits_lp64", "natPow_spec",
+    "natPow_small_pure", "natPow_huge_rejected", "nameEq_spec", "nameEq_pure", "nameEq_anonymous",
+    "stringOfUSize_spec"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -376,6 +384,7 @@ def verifiedTheoremRegistry : List String :=
   (papClosed.map ("LeanNative.Proofs.H3.PapClosed." ++ ·)) ++
   (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
   (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
+  (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

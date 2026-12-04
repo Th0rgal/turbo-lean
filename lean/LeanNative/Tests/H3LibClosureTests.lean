@@ -20,6 +20,7 @@ def kw : List String := ["alpha", "beta"]
 def kwLen (_ : Unit) : Nat := kw.length
 def rng (n : Nat) : List Nat := List.range n
 def rep (n : Nat) : String := Nat.repr n
+def gcd' (a b : Nat) : Nat := Nat.gcd a b
 def bs (s : String) : Nat := s.utf8ByteSize
 def ap (a b : String) : String := a ++ b
 def mh (a b : UInt64) : UInt64 := mixHash a b
@@ -90,9 +91,15 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
   expect (match calls d.body with
     | [f] => f.startsWith libSymbolPrefix && f.endsWith "kwLen___closed__0" | _ => false) "kwLen calls its closed copy"
   expect (cs.length == 5) "kwLen copies five declarations"
-  -- M2: `Nat.repr` is `implemented_by` (`Nat.reprFast`): it is never copied, so `rep` stays rejected.
+  -- M2: `Nat.repr` is `implemented_by` (`Nat.reprFast`): its own body is never copied. Since
+  -- H3.2-REPR-NAME (Slice 24) the `Nat.reprFast` closure is fully served by shims, so `rep` calls
+  -- the copy of the implementation, never a copy of `Nat.repr`.
   expect (initReasonOf (← getEnv) ``Nat.repr != .leanBody) "Nat.repr is not a leanBody"
-  expect (← ingest ``rep).isNone "rep stays fail-closed"
+  let some (d, cs) ← ingest ``rep | throwError "rep rejected"
+  expect (calls d.body == [libSymbol ``Nat.reprFast]) "rep calls the Nat.reprFast copy"
+  expect (!(cs.any fun c => c.name == libSymbol ``Nat.repr)) "Nat.repr itself is never copied"
+  -- An unshimmed extern (`Nat.gcd`) still keeps its caller fail-closed.
+  expect (← ingest ``gcd').isNone "gcd' stays fail-closed"
 
 #guard !libCalleeAdmit (.implementedBy ``Nat.reprFast)
 #guard libCalleeAdmit .leanBody

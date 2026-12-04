@@ -3,6 +3,7 @@ import LeanNative.Runtime.NatConvLowering
 import LeanNative.Runtime.ArrayRuntime
 import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.IntLowering
+import LeanNative.Runtime.ReprNameLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -316,6 +317,16 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         throwError s!"[lean-native] Unsupported `ByteArray` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.baRuntimeArity? fn).getD 0}"
       if !LeanNative.Runtime.intCallArityOk fn nRt then
         throwError s!"[lean-native] Unsupported `Int` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.intRuntimeArity? fn).getD 0}"
+      -- H3.2-REPR-NAME: no erased argument, so all arguments are runtime arguments of the exact
+      -- `lean.h` arity, and the result type must be the shim's.
+      if let some r := LeanNative.Runtime.reprNameSymOfLCNFName? fn then
+        if !LeanNative.Runtime.reprNameCallArityOk fn args.size then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {args.size} arguments, " ++
+            s!"lean.h arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if retTy != LeanNative.Runtime.reprNameCalleeRetTy r then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            s!"is not `{reprStr (LeanNative.Runtime.reprNameCalleeRetTy r)}`")
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -420,6 +431,17 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
         pure (some (sig.params.toList.map (·.borrow))))
       if let some sym := LeanNative.Runtime.strCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
+        if !localCallees.any (fun (n, _) => n == fn) then
+          localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-REPR-NAME: `Nat.pow`, `String.ofList`, `USize.repr`, `Lean.Name.beq` and
+  -- `System.Platform.getNumBits` call their forwarders when the `runtime_table` reason names their
+  -- own symbol and the impure signature carries the exact `lean.h` borrow flags.
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.reprNameSymOfLCNFName? fn).isSome then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+        pure (some (sig.params.toList.map (·.borrow))))
+      if let some sym := LeanNative.Runtime.reprNameCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
         if !localCallees.any (fun (n, _) => n == fn) then
           localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-X 10b: `mixHash` calls its exact non-extern forwarder on its two `UInt64` arguments.
