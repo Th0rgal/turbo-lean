@@ -341,9 +341,14 @@ pub(crate) fn pure_elab_trusted_under(module: &str, patterns: &[String]) -> bool
         .any(|p| glob_match(p, module))
 }
 
+/// Sorted, deduplicated active `TURBO_LEAN_TRUSTED_PURE_ELAB` patterns (empty when unset).
+pub(crate) fn active_pure_elab_trust_patterns() -> Vec<String> {
+    normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV)
+}
+
 /// Whether active `TURBO_LEAN_TRUSTED_PURE_ELAB` env patterns cover `module`.
 pub(crate) fn pure_elab_trusted(module: &str) -> bool {
-    normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV)
+    active_pure_elab_trust_patterns()
         .iter()
         .any(|p| glob_match(p, module))
 }
@@ -1750,8 +1755,9 @@ fn source_may_execute_elab_host_effects_inner(
 /// `[host_effects] trust_pure_elab`:
 /// - Rejects any host-state read (`source_may_read_host_state`, including `#eval`/`#eval!`,
 ///   `IO.FS.readFile`, `IO.getEnv`, `System.Process`, out-of-package `include_str`, etc.).
-/// - Rejects `unsafeIO` / `unsafeBaseIO` / `unsafePerformIO`, `@[extern]`, and unallowlisted
-///   `@[implemented_by]` (plus `@[csimp]` when `!allow_csimp`).
+/// - Rejects `unsafeIO` / `unsafeBaseIO` / `unsafePerformIO` / `unsafeCast` / `ptrAddrUnsafe` /
+///   `lcProof`, `@[extern]`, and unallowlisted `@[implemented_by]` (plus `@[csimp]` when
+///   `!allow_csimp`).
 pub(crate) fn source_violates_pure_elab_defense_in_depth(
     src: &str,
     allow_csimp: bool,
@@ -1764,9 +1770,16 @@ pub(crate) fn source_violates_pure_elab_defense_in_depth(
     let clean = strip_string_literals_inner(&comment_free, true);
     let unquoted = clean.replace(['«', '»'], "");
     contains_lean_attribute_word(&unquoted, &["extern"])
-        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
-            .iter()
-            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || [
+            "unsafeIO",
+            "unsafeBaseIO",
+            "unsafePerformIO",
+            "unsafeCast",
+            "ptrAddrUnsafe",
+            "lcProof",
+        ]
+        .iter()
+        .any(|w| contains_lean_ident_segment(&unquoted, w))
         || (!has_implemented_by_allowlist
             && contains_lean_attribute_word(&unquoted, &["implemented_by"]))
         || (!allow_csimp && contains_lean_attribute_word(&unquoted, &["csimp"]))
@@ -1787,6 +1800,14 @@ pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str
             && contains_lean_attribute_word(&unquoted, &["implemented_by"]))
         || (!has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP")
             && contains_lean_attribute_word(&unquoted, &["csimp"]))
+}
+
+/// Returns true if comment- and string-stripped `src` references `include_dir`.
+pub(crate) fn source_uses_include_dir(src: &str) -> bool {
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let unquoted = clean.replace(['«', '»'], "");
+    contains_lean_ident_segment(&unquoted, "include_dir")
 }
 
 #[cfg(test)]

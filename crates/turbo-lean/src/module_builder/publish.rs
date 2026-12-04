@@ -72,6 +72,7 @@ pub fn run_seed_oleans_command(
     }
     Ok(())
 }
+#[cfg(test)]
 pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
     src_cfg: &ProjectConfig,
     dst_project: &Path,
@@ -85,6 +86,7 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_count(
     src_cfg: &ProjectConfig,
     dst_project: &Path,
@@ -4779,6 +4781,7 @@ pub fn build_project_modules_native(
         json_output,
         file_hashes_opt,
         true,
+        false,
     )
 }
 
@@ -4793,6 +4796,7 @@ pub(crate) fn build_project_modules_native_with_options(
     json_output: bool,
     _file_hashes_opt: Option<&BTreeMap<String, String>>,
     emit_lake_sidecars: bool,
+    allow_prebuilt_dep_pkgs: bool,
 ) -> Result<NativeBuildReport> {
     let canon_dir = project_dir
         .canonicalize()
@@ -4810,7 +4814,11 @@ pub(crate) fn build_project_modules_native_with_options(
     let cfg = resolve_project_config_with_trust(&canon_dir, is_untrusted)?;
     let cfg_ms = t_cfg.elapsed().as_millis();
     let t_dag = std::time::Instant::now();
-    let dag = build_module_dag_with_trust(&cfg, targets, is_untrusted)?;
+    let dag = if allow_prebuilt_dep_pkgs && !is_untrusted {
+        build_module_dag_for_trusted_statement(&cfg, targets)?
+    } else {
+        build_module_dag_with_trust(&cfg, targets, is_untrusted)?
+    };
     let dag_ms = t_dag.elapsed().as_millis();
     if profile_phases {
         eprintln!(

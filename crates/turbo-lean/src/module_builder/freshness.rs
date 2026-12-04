@@ -6786,6 +6786,20 @@ pub fn compute_module_cas_key_with_dynlibs(
     if allowed.len() > crate::splitter::STANDARD_AXIOMS.len() {
         update_lp(&mut h, b"axioms", allowed.join(",").as_bytes());
     }
+    // C4: bind ONLY the active sorted/deduped `trust_pure_elab` allowlist (empty when
+    // untrusted/unset) into every module CAS key so an entry built under
+    // `[host_effects] trust_pure_elab` can never collide with or poison a run under a different
+    // pure-elab allowlist, while leaving audit-only policy knobs (e.g. `TURBO_LEAN_ALLOWED_CSIMP`)
+    // free to hit CAS + re-audit.
+    if !cfg.is_untrusted {
+        let pure_elab_trust = crate::splitter::active_pure_elab_trust_patterns();
+        if !pure_elab_trust.is_empty() {
+            h.update(&(pure_elab_trust.len() as u64).to_le_bytes());
+            for pat in &pure_elab_trust {
+                update_lp(&mut h, b"pure_elab_trust", pat.as_bytes());
+            }
+        }
+    }
     Ok(h.finalize().to_hex().to_string())
 }
 pub(crate) fn record_verified_dep_source(

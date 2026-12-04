@@ -270,10 +270,18 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
     if source_ineligible_for_stamp_reuse(cfg, pkg_root, module_name, src_path, src_raw) {
         true
     } else if is_root_pkg {
-        crate::splitter::source_has_disallowed_root_runtime_replacement_attribute(src_raw)
+        if !cfg.is_untrusted && crate::splitter::pure_elab_trusted(module_name) {
+            crate::splitter::source_violates_pure_elab_defense_in_depth(
+                src_raw,
+                crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
+                crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
+            )
+        } else {
+            crate::splitter::source_has_disallowed_root_runtime_replacement_attribute(src_raw)
+        }
     } else if is_git_pinned {
         false
-    } else if crate::splitter::pure_elab_trusted(module_name) {
+    } else if !cfg.is_untrusted && crate::splitter::pure_elab_trusted(module_name) {
         crate::splitter::source_violates_pure_elab_defense_in_depth(
             src_raw,
             crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),

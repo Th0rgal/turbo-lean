@@ -1161,12 +1161,12 @@ fn run(cli: Cli) -> Result<()> {
         std::env::remove_var(splitter::TRUSTED_HOST_EFFECTS_ENV);
         std::env::remove_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG");
     }
-    let pure_elab_from_config =
-        std::env::var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG").as_deref() == Ok("1");
-    if pure_elab_from_config && dir.is_none() {
-        std::env::remove_var(splitter::TRUSTED_PURE_ELAB_ENV);
-        std::env::remove_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG");
-    }
+    // Always clear any inherited `TURBO_LEAN_TRUSTED_PURE_ELAB` / `TURBO_LEAN_PURE_ELAB_TRUST`
+    // environment variables: `[host_effects] trust_pure_elab` MUST come strictly from config
+    // (base-pinned in `pr-verify`, and forcibly disabled in `--mode untrusted`).
+    std::env::remove_var(splitter::TRUSTED_PURE_ELAB_ENV);
+    std::env::remove_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG");
+    std::env::remove_var("TURBO_LEAN_PURE_ELAB_TRUST");
     if impl_by_from_config && dir.is_none() {
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY_FROM_CONFIG");
@@ -1259,12 +1259,10 @@ fn run(cli: Cli) -> Result<()> {
             // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`.
             std::env::set_var(splitter::TRUSTED_PURE_ELAB_ENV, "");
             std::env::set_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG", "1");
-        } else if rev.is_some()
-            || std::env::var_os(splitter::TRUSTED_PURE_ELAB_ENV).is_none()
-            || pure_elab_from_config
-        {
-            // `[host_effects] trust_pure_elab = ["Verity.Macro.*", ...]`: base-pinned pure
-            // elaborator/macro module allowlist (still subject to mandatory defense-in-depth).
+        } else {
+            // `[host_effects] trust_pure_elab = ["Verity.Macro.*", ...]`: config-only pure
+            // elaborator/macro module allowlist (base-pinned in `pr-verify`; never inherited from
+            // caller env; still subject to mandatory defense-in-depth).
             let trust_pure =
                 accelerators::toml_string_array(&config, "host_effects", "trust_pure_elab");
             std::env::set_var(
