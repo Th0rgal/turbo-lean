@@ -692,7 +692,7 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     (allowRcAdt : Bool := false) (allowClosures : Bool := false)
     (libDeclNames : Array Lean.Name := #[]) (libCopy : Bool := false) : Lean.CoreM LNIRDecl := do
   let env ← getEnv
-  if ← declUsesSignedScalarTransitively decl then
+  if ← declUsesSignedScalarLocally decl then
     Lean.throwError s!"[lean-native] Unsupported signed integer type (`Int*` / `ISize`) in `{decl.name}`"
   let metaInfo0 := getLCNFDeclMetadata env decl.name
   let metaInfo := if libCopy then libCopyMetadata metaInfo0 else metaInfo0

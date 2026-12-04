@@ -1,9 +1,9 @@
 {
   "corpora": {
     "c1_corpus": {
-      "lowered_unproved": 2582,
+      "lowered_unproved": 2583,
       "proved": 1099,
-      "rejected": 18,
+      "rejected": 17,
       "rejected_not_lowered": 2,
       "rejected_not_lowered_reason": "mutual_cycle",
       "total_declarations": 3699
@@ -17,9 +17,9 @@
       "total_declarations": 10658
     },
     "std_init_and_c2": {
-      "lowered_unproved": 295,
+      "lowered_unproved": 296,
       "proved": 147,
-      "rejected": 1363,
+      "rejected": 1362,
       "rejected_not_lowered": 0,
       "rejected_not_lowered_reason": "mutual_cycle",
       "subcorpora": {
@@ -32,9 +32,9 @@
           "total_declarations": 32
         },
         "std_init_data": {
-          "lowered_unproved": 276,
+          "lowered_unproved": 277,
           "proved": 134,
-          "rejected": 1363,
+          "rejected": 1362,
           "rejected_not_lowered": 0,
           "rejected_not_lowered_reason": "mutual_cycle",
           "total_declarations": 1773
@@ -72,7 +72,7 @@
     },
     "repository": "https://github.com/leanprover-community/batteries.git"
   },
-  "measured_source_commit": "a2aa77dd352ee216da9e36c4cd2b7e167c44ae26",
+  "measured_source_commit": "c16134dffd9166dfc97d3eccc3528fa70df0947e",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
   "toolchain": "leanprover/lean4:v4.35.0"

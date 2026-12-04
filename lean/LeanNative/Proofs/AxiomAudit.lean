@@ -18,6 +18,7 @@ import LeanNative.Proofs.H3.ClosureBridgeC1b
 import LeanNative.Proofs.H3.MixHashBridge
 import LeanNative.Proofs.H3.PtrEqBridge
 import LeanNative.Proofs.H3.ByteArrayBridge
+import LeanNative.Proofs.H3.SignedGate
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1262,9 +1263,22 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_sigs
   , ``LeanNative.Proofs.H3.ByteArrayBridge.baLCNF_closed
   , ``LeanNative.Proofs.H3.ByteArrayBridge.baCallArity_erased_rejected
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let_type
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let_callee
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_cont
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_cases
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_alt
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_jp
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_fun
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_unreach
+  , ``LeanNative.Proofs.H3.SignedGate.letDeclSignedLocal_mono
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_mono
+  , ``LeanNative.Proofs.H3.SignedGate.letDeclSignedLocal_congr
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_callee_congr
   ]
 
-#guard auditedTheoremNames.length == 1312
+#guard auditedTheoremNames.length == 1325
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

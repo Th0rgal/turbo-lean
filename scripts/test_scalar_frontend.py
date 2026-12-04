@@ -283,14 +283,18 @@ def signedOuter (x : UInt64) : UInt64 := signedInner x + 1
 def signedOuter2 (x : UInt64) : UInt64 := signedOuter x * 3
 def unsignedInner (x : UInt64) : UInt64 := x / 3
 def unsignedOuter (x : UInt64) : UInt64 := unsignedInner x + 1
+def sigInner (x : Int) : Nat := x.toNat
+def sigCaller (n : Nat) : Nat := sigInner (n : Int) + 1
 #eval show Lean.CoreM Unit from do
   let env ← Lean.getEnv
-  let some outer := env.find? `signedOuter2 | Lean.throwError "missing signedOuter2"
-  if outer.value?.any exprUsesSignedScalarType then Lean.throwError "fixture is not transitive"
-  for (n, expected) in [(`signedOuter2, true), (`signedOuter, true), (`unsignedOuter, false)] do
+  let some outer := env.find? `signedOuter | Lean.throwError "missing signedOuter"
+  if outer.value?.any exprUsesSignedScalarType then Lean.throwError "fixture is not body-only signed"
+  -- Slice 19 local gate: own code + direct callee signatures, never callee bodies.
+  for (n, expected) in [(`signedInner, true), (`signedOuter, false), (`signedOuter2, false),
+      (`unsignedOuter, false), (`sigCaller, true)] do
     let some d ← Lean.Compiler.LCNF.getBaseDecl? n | Lean.throwError s!"no base decl {n}"
-    unless (← declUsesSignedScalarTransitively d) == expected do
-      Lean.throwError s!"transitive signed scan wrong for {n}"
+    unless (← declUsesSignedScalarLocally d) == expected do
+      Lean.throwError s!"local signed scan wrong for {n}"
 '''
         with tempfile.TemporaryDirectory(prefix="scalar_boundary_") as tmp:
             path = Path(tmp) / "Boundary.lean"

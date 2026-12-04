@@ -2,36 +2,36 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 276,
-      "lowered_unproved_share": 0.1557,
+      "lowered_unproved": 277,
+      "lowered_unproved_share": 0.1562,
       "proved": 134,
       "proved_share": 0.0756,
       "ratchet": {
-        "max_lowered_unproved": 276,
+        "max_lowered_unproved": 277,
         "proved_share_floor": {
           "proved": 134,
           "total_declarations": 1773
         }
       },
-      "rejected": 1363,
-      "rejected_share": 0.7688,
+      "rejected": 1362,
+      "rejected_share": 0.7682,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1773
     },
     "c1": {
-      "lowered_unproved": 2582,
-      "lowered_unproved_share": 0.698,
+      "lowered_unproved": 2583,
+      "lowered_unproved_share": 0.6983,
       "proved": 1099,
       "proved_share": 0.2971,
       "ratchet": {
-        "max_lowered_unproved": 2582,
+        "max_lowered_unproved": 2583,
         "proved_share_floor": {
           "proved": 1099,
           "total_declarations": 3699
         }
       },
-      "rejected": 18,
-      "rejected_share": 0.0049,
+      "rejected": 17,
+      "rejected_share": 0.0046,
       "source": "c1_corpus",
       "total_declarations": 3699
     },
