@@ -77,14 +77,45 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
     dst_project: &Path,
     targets: &[String],
 ) -> Result<()> {
+    let _ = seed_verified_fresh_modules_into_disposable_snapshot_with_count(
+        src_cfg,
+        dst_project,
+        targets,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_count(
+    src_cfg: &ProjectConfig,
+    dst_project: &Path,
+    targets: &[String],
+) -> Result<usize> {
+    seed_verified_fresh_modules_into_disposable_snapshot_with_diag(src_cfg, dst_project, targets)
+        .map(|(n, _)| n)
+}
+
+pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
+    src_cfg: &ProjectConfig,
+    dst_project: &Path,
+    targets: &[String],
+) -> Result<(usize, Option<String>)> {
     let dst_cfg = resolve_project_config_with_trust(dst_project, false)?;
     if dst_cfg.lean_githash != src_cfg.lean_githash
         || dst_cfg.toolchain != src_cfg.toolchain
         || dst_cfg.canonical_config_digest != src_cfg.canonical_config_digest
     {
-        return Ok(());
+        return Ok((
+            0,
+            Some(format!(
+                "config_mismatch(githash_eq={}, tc_eq={}, canon_eq={})",
+                dst_cfg.lean_githash == src_cfg.lean_githash,
+                dst_cfg.toolchain == src_cfg.toolchain,
+                dst_cfg.canonical_config_digest == src_cfg.canonical_config_digest
+            )),
+        ));
     }
     let dst_dag = build_module_dag_for_trusted_statement(&dst_cfg, targets)?;
+    let tainted_mods = compute_tainted_elab_host_effect_modules(&dst_cfg, &dst_dag);
     let src_root_lib = src_cfg
         .root_pkg
         .pkg_root
@@ -108,6 +139,13 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(dst_cfg.lean_githash.as_bytes()));
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let mut dirty_mods: HashSet<String> = HashSet::new();
+    let mut seeded_count = 0usize;
+    let mut first_skip_reason: Option<String> = None;
+    let mut note_skip = |m: &str, why: String| {
+        if first_skip_reason.is_none() {
+            first_skip_reason = Some(format!("{m}:{why}"));
+        }
+    };
     let copy_artifact = |src_p: &Path, dst_p: &Path| -> Result<()> {
         if let Some(parent) = dst_p.parent() {
             fs::create_dir_all(parent)?;
@@ -132,15 +170,33 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                 continue;
             }
             let Ok(dst_src_raw) = fs::read_to_string(&node.src_path) else {
+                note_skip(mod_name, "unreadable_dst_src".to_string());
                 dirty_mods.insert(mod_name.clone());
                 continue;
             };
-            if node_source_has_disallowed_elab_host_effects(&dst_cfg, node, &dst_src_raw) {
+            let src_src_path = src_cfg.root_pkg.pkg_root.join(
+                node.src_path
+                    .strip_prefix(&dst_cfg.root_pkg.pkg_root)
+                    .unwrap_or(&node.src_path),
+            );
+            if fs::read_to_string(&src_src_path).ok().as_deref() != Some(dst_src_raw.as_str()) {
+                note_skip(
+                    mod_name,
+                    format!("src_diff(src_path={})", src_src_path.display()),
+                );
+                dirty_mods.insert(mod_name.clone());
+                continue;
+            }
+            if tainted_mods.contains(mod_name)
+                || node_source_has_disallowed_elab_host_effects(&dst_cfg, node, &dst_src_raw)
+            {
+                note_skip(mod_name, "tainted_elab_host_effects".to_string());
                 dirty_mods.insert(mod_name.clone());
                 continue;
             }
             let header = parse_header_info(&dst_src_raw);
             if header.header_error.is_some() {
+                note_skip(mod_name, "header_error".to_string());
                 dirty_mods.insert(mod_name.clone());
                 continue;
             }
@@ -157,7 +213,8 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                 true,
                 !node.needs_c,
             );
-            if sidecars_ok.is_err() {
+            if let Err(err) = sidecars_ok {
+                note_skip(mod_name, format!("sidecars_err({err})"));
                 dirty_mods.insert(mod_name.clone());
                 continue;
             }
@@ -360,6 +417,8 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                     continue;
                 }
             }
+            let dst_olean = dst_root_lib.join(format!("{rel_slash}.olean"));
+            let newly_seeded = dst_olean.symlink_metadata().is_err();
             for suffix in [
                 ".olean",
                 ".olean.hash",
@@ -390,9 +449,12 @@ pub(crate) fn seed_verified_fresh_modules_into_disposable_snapshot(
                     }
                 }
             }
+            if newly_seeded && dst_olean.is_file() {
+                seeded_count += 1;
+            }
         }
     }
-    Ok(())
+    Ok((seeded_count, first_skip_reason))
 }
 
 /// Compile `dirty_mods` (already in topological wave order) into `overlay_root/{lib/lean,ir}`

@@ -3585,6 +3585,21 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
     max_dirty: usize,
     proof_only_base_trace_src_hashes: &HashSet<(String, String)>,
 ) -> Option<Vec<String>> {
+    find_dirty_modules_in_otherwise_fresh_dag_with_diag(
+        cfg,
+        dag,
+        max_dirty,
+        proof_only_base_trace_src_hashes,
+    )
+    .ok()
+}
+
+pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag_with_diag(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    max_dirty: usize,
+    proof_only_base_trace_src_hashes: &HashSet<(String, String)>,
+) -> std::result::Result<Vec<String>, String> {
     let mut exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let expected_lean_gh_h = format!("{:016x}", lake_hash_bytes(cfg.lean_githash.as_bytes()));
     let nested = lake_trace_uses_nested_mod_deps(&cfg.toolchain);
@@ -3593,16 +3608,29 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
     let mut cascading_dirty_mods: HashSet<String> = HashSet::new();
     for wave in &dag.waves {
         for mod_name in wave {
-            let node = dag.nodes.get(mod_name)?;
-            let src_raw = fs::read_to_string(&node.src_path).ok()?;
+            let Some(node) = dag.nodes.get(mod_name) else {
+                return Err(format!("missing_dag_node(first_offending_file={mod_name})"));
+            };
+            let rel_mod = node
+                .src_path
+                .strip_prefix(&cfg.root_pkg.pkg_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| mod_name.clone());
+            let Ok(src_raw) = fs::read_to_string(&node.src_path) else {
+                return Err(format!("unreadable_source(first_offending_file={rel_mod})"));
+            };
             if blake3::hash(src_raw.as_bytes()).to_hex().as_str() != node.src_blake3 {
-                return None;
+                return Err(format!(
+                    "source_hash_changed(first_offending_file={rel_mod})"
+                ));
             }
             let src_has_elab_host_effects =
                 node_source_has_disallowed_elab_host_effects(cfg, node, &src_raw);
             let header = parse_header_info(&src_raw);
             if header.header_error.is_some() || header.is_module != node.is_module {
-                return None;
+                return Err(format!(
+                    "header_error_or_module_flip(first_offending_file={rel_mod})"
+                ));
             }
             let rel_slash = module_name_to_rel_slash(mod_name);
             let ir_dir = node
@@ -3622,10 +3650,18 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
             );
             let mark_dirty = |dirty_mods: &mut Vec<String>,
                               cascading: &mut HashSet<String>,
-                              cascades: bool|
-             -> Option<()> {
+                              cascades: bool,
+                              why: &str|
+             -> std::result::Result<(), String> {
                 if !allow_dirty || dirty_mods.len() >= max_dirty {
-                    return None;
+                    let first = dirty_mods
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| rel_mod.clone());
+                    return Err(format!(
+                        "dirty_limit_exceeded(dirty_count>{}, reason={why}, first_offending_file={first})",
+                        dirty_mods.len()
+                    ));
                 }
                 if !dirty_mods.iter().any(|m| m == mod_name) {
                     dirty_mods.push(mod_name.clone());
@@ -3633,18 +3669,33 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                 if cascades {
                     cascading.insert(mod_name.clone());
                 }
-                Some(())
+                Ok(())
             };
             if src_has_elab_host_effects || sidecars_ok.is_err() {
-                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                let why = if src_has_elab_host_effects {
+                    "elab_host_effects"
+                } else {
+                    "missing_or_stale_sidecars"
+                };
+                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true, why)?;
                 continue;
             }
             let Ok(tb) = fs::read(node.olean_path.with_extension("trace")) else {
-                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                mark_dirty(
+                    &mut dirty_mods,
+                    &mut cascading_dirty_mods,
+                    true,
+                    "missing_trace",
+                )?;
                 continue;
             };
             let Ok(tv) = serde_json::from_slice::<serde_json::Value>(&tb) else {
-                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                mark_dirty(
+                    &mut dirty_mods,
+                    &mut cascading_dirty_mods,
+                    true,
+                    "invalid_trace_json",
+                )?;
                 continue;
             };
             let mut import_entries = Vec::new();
@@ -3673,7 +3724,10 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                     ) {
                         continue;
                     }
-                    return None;
+                    return Err(format!(
+                        "unresolved_import(import={}, first_offending_file={rel_mod})",
+                        imp.module
+                    ));
                 }
                 let exp_res = compute_lake_export_info_opts(
                     cfg,
@@ -3691,11 +3745,16 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                 import_entries.extend(lake_import_trace_entries(node.is_module, imp, &exp_info));
             }
             if imp_dirty {
-                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                mark_dirty(
+                    &mut dirty_mods,
+                    &mut cascading_dirty_mods,
+                    true,
+                    "import_dirty",
+                )?;
                 continue;
             }
             let src_h = lake_hash_text(&src_raw);
-            let candidates = resolve_trace_target_candidates(
+            let Some(candidates) = resolve_trace_target_candidates(
                 cfg,
                 &node.pkg_root,
                 &node.target_name,
@@ -3705,7 +3764,11 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                 &node.lean_options,
                 &node.strong_args,
                 &[],
-            )?;
+            ) else {
+                return Err(format!(
+                    "no_trace_target_candidates(first_offending_file={rel_mod})"
+                ));
+            };
             if lake_trace_inputs(&tv).is_none() {
                 let raw_imp_dynlibs = compute_module_raw_import_dynlibs(dag, node);
                 let actual_dep_h = tv
@@ -3731,7 +3794,12 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                     })
                 });
                 if !dep_matched {
-                    mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                    mark_dirty(
+                        &mut dirty_mods,
+                        &mut cascading_dirty_mods,
+                        true,
+                        "dep_hash_mismatch",
+                    )?;
                 }
                 continue;
             }
@@ -3743,7 +3811,12 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                     proof_only_base_trace_src_hashes.contains(&(mod_name.clone(), rec.to_string()))
                 });
                 if !matches_proof_only_base {
-                    mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                    mark_dirty(
+                        &mut dirty_mods,
+                        &mut cascading_dirty_mods,
+                        true,
+                        "src_hash_mismatch",
+                    )?;
                     continue;
                 }
                 src_is_proof_only_dirty = true;
@@ -3767,9 +3840,14 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
             } else {
                 "/inputs/0/1/0/1"
             };
-            let actual_extra_h = tv
+            let Some(actual_extra_h) = tv
                 .pointer(actual_extra_ptr)
-                .and_then(|v| lake_input_hash(v).ok())?;
+                .and_then(|v| lake_input_hash(v).ok())
+            else {
+                return Err(format!(
+                    "missing_trace_extra_hash(first_offending_file={rel_mod})"
+                ));
+            };
             let cand_matched = candidates.iter().any(|cand| {
                 if cand.has_custom_target_needs {
                     return false;
@@ -3823,7 +3901,9 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
                     == Some(actual_extra_h)
             });
             if !cand_matched {
-                return None;
+                return Err(format!(
+                    "trace_candidate_mismatch(first_offending_file={rel_mod})"
+                ));
             }
             let expected_imps_val = if import_entries.is_empty() {
                 serde_json::json!("00000000000006bb")
@@ -3833,16 +3913,26 @@ pub(crate) fn find_dirty_modules_in_otherwise_fresh_dag(
             let expected_imps_h = lake_input_hash(&expected_imps_val).ok();
             let actual_imps_h = recorded_trace_imports_hash(&tv);
             if expected_imps_h.is_none() || expected_imps_h != actual_imps_h {
-                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, true)?;
+                mark_dirty(
+                    &mut dirty_mods,
+                    &mut cascading_dirty_mods,
+                    true,
+                    "imports_trace_mismatch",
+                )?;
                 continue;
             }
             if src_is_proof_only_dirty {
-                mark_dirty(&mut dirty_mods, &mut cascading_dirty_mods, false)?;
+                mark_dirty(
+                    &mut dirty_mods,
+                    &mut cascading_dirty_mods,
+                    false,
+                    "proof_only_dirty",
+                )?;
                 continue;
             }
         }
     }
-    Some(dirty_mods)
+    Ok(dirty_mods)
 }
 
 pub(super) fn is_clean_git_pinned_pkg(

@@ -44,6 +44,14 @@ pub struct VerificationReceipt {
     pub statement_diff_base_tree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_diff_head_tree: Option<String>,
+    /// Base-pinned `[host_effects] trust_pure_elab` operator attestation patterns active during
+    /// `pr-verify` (omitted when empty or under `--mode untrusted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_pure_elab: Option<Vec<String>>,
+    /// Human-readable provenance note recording that `trust_pure_elab` is a base-pinned operator
+    /// attestation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust_pure_elab_attestation: Option<String>,
     pub files_audited: usize,
     pub theorem_shards: usize,
     pub forbidden_constructs_found: usize,
@@ -300,7 +308,82 @@ fn bind_statement_diff_metadata(
     h.finalize().to_hex().to_string()
 }
 
+pub const TRUST_PURE_ELAB_ATTESTATION_NOTE: &str =
+    "base-pinned operator attestation ([host_effects] trust_pure_elab; disabled in --mode untrusted)";
+
+fn bind_trust_pure_elab_metadata(
+    base_hash: &str,
+    patterns: Option<&[String]>,
+    attestation: Option<&str>,
+) -> String {
+    let has_patterns = patterns.is_some_and(|p| !p.is_empty());
+    if !has_patterns && attestation.is_none() {
+        return base_hash.to_owned();
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-trust-pure-elab-v1\n");
+    let field = |h: &mut blake3::Hasher, tag: &str, val: Option<&str>| {
+        h.update(tag.as_bytes());
+        match val {
+            None => {
+                h.update(b":none\n");
+            }
+            Some(s) => {
+                h.update(b":some:");
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+                h.update(b"\n");
+            }
+        }
+    };
+    field(&mut h, "base", Some(base_hash));
+    if let Some(pats) = patterns {
+        h.update(b"patterns:");
+        h.update(&(pats.len() as u64).to_le_bytes());
+        h.update(b"\n");
+        for p in pats {
+            field(&mut h, "pat", Some(p.as_str()));
+        }
+    } else {
+        h.update(b"patterns:none\n");
+    }
+    field(&mut h, "attestation", attestation);
+    h.finalize().to_hex().to_string()
+}
+
 impl VerificationReceipt {
+    fn base_receipt_hash_with_csimp(&self, active_csimp_digest: Option<&str>) -> String {
+        match self.schema_version {
+            1 => bind_active_csimp_digest(
+                &compute_receipt_blake3_v1(
+                    self.schema_version,
+                    &self.mode,
+                    &self.interface_hash,
+                    &self.action_key,
+                    self.files_audited,
+                    self.theorem_shards,
+                    self.forbidden_constructs_found,
+                    &self.per_file_interfaces,
+                ),
+                active_csimp_digest,
+            ),
+            _ => compute_receipt_blake3(
+                self.schema_version,
+                &self.mode,
+                self.kernel_engine.as_deref().unwrap_or_default(),
+                self.lean_toolchain.as_deref().unwrap_or_default(),
+                self.con_leche_rev.as_deref(),
+                active_csimp_digest,
+                &self.interface_hash,
+                &self.action_key,
+                self.files_audited,
+                self.theorem_shards,
+                self.forbidden_constructs_found,
+                &self.per_file_interfaces,
+            ),
+        }
+    }
+
     /// Bind observed entries before signing. A changed digest invalidates any old
     /// signature, so the caller must sign the updated receipt again.
     pub fn bind_active_csimp(
@@ -310,38 +393,17 @@ impl VerificationReceipt {
     ) -> Result<()> {
         verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
         let digest = compute_active_csimp_digest(policy, entries);
-        let legacy_hash = match self.schema_version {
-            1 => compute_receipt_blake3_v1(
-                self.schema_version,
-                &self.mode,
-                &self.interface_hash,
-                &self.action_key,
-                self.files_audited,
-                self.theorem_shards,
-                self.forbidden_constructs_found,
-                &self.per_file_interfaces,
-            ),
-            _ => compute_receipt_blake3(
-                self.schema_version,
-                &self.mode,
-                self.kernel_engine.as_deref().unwrap_or_default(),
-                self.lean_toolchain.as_deref().unwrap_or_default(),
-                self.con_leche_rev.as_deref(),
-                None,
-                &self.interface_hash,
-                &self.action_key,
-                self.files_audited,
-                self.theorem_shards,
-                self.forbidden_constructs_found,
-                &self.per_file_interfaces,
-            ),
-        };
-        let csimp_bound = bind_active_csimp_digest(&legacy_hash, Some(&digest));
-        self.receipt_blake3 = bind_statement_diff_metadata(
+        let csimp_bound = self.base_receipt_hash_with_csimp(Some(&digest));
+        let stmt_bound = bind_statement_diff_metadata(
             &csimp_bound,
             self.statement_diff.as_deref(),
             self.statement_diff_base_tree.as_deref(),
             self.statement_diff_head_tree.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+            &stmt_bound,
+            self.trust_pure_elab.as_deref(),
+            self.trust_pure_elab_attestation.as_deref(),
         );
         self.active_csimp_digest = Some(digest);
         self.signature_alg = None;
@@ -358,44 +420,52 @@ impl VerificationReceipt {
         head_tree: Option<String>,
     ) -> Result<()> {
         verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
-        let base_hash = match self.schema_version {
-            1 => bind_active_csimp_digest(
-                &compute_receipt_blake3_v1(
-                    self.schema_version,
-                    &self.mode,
-                    &self.interface_hash,
-                    &self.action_key,
-                    self.files_audited,
-                    self.theorem_shards,
-                    self.forbidden_constructs_found,
-                    &self.per_file_interfaces,
-                ),
-                self.active_csimp_digest.as_deref(),
-            ),
-            _ => compute_receipt_blake3(
-                self.schema_version,
-                &self.mode,
-                self.kernel_engine.as_deref().unwrap_or_default(),
-                self.lean_toolchain.as_deref().unwrap_or_default(),
-                self.con_leche_rev.as_deref(),
-                self.active_csimp_digest.as_deref(),
-                &self.interface_hash,
-                &self.action_key,
-                self.files_audited,
-                self.theorem_shards,
-                self.forbidden_constructs_found,
-                &self.per_file_interfaces,
-            ),
-        };
-        self.receipt_blake3 = bind_statement_diff_metadata(
+        let base_hash = self.base_receipt_hash_with_csimp(self.active_csimp_digest.as_deref());
+        let stmt_bound = bind_statement_diff_metadata(
             &base_hash,
             Some(statement_diff.as_str()),
             base_tree.as_deref(),
             head_tree.as_deref(),
         );
+        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+            &stmt_bound,
+            self.trust_pure_elab.as_deref(),
+            self.trust_pure_elab_attestation.as_deref(),
+        );
         self.statement_diff = Some(statement_diff);
         self.statement_diff_base_tree = base_tree;
         self.statement_diff_head_tree = head_tree;
+        self.signature_alg = None;
+        self.ed25519_pubkey = None;
+        self.ed25519_signature = None;
+        Ok(())
+    }
+
+    /// Bind active base-pinned `[host_effects] trust_pure_elab` operator attestation patterns into
+    /// the receipt hash before signing.
+    pub fn bind_trust_pure_elab(&mut self, patterns: &[String]) -> Result<()> {
+        let mut norm: Vec<String> = patterns
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        norm.sort();
+        norm.dedup();
+        if norm.is_empty() {
+            return Ok(());
+        }
+        verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
+        let base_hash = self.base_receipt_hash_with_csimp(self.active_csimp_digest.as_deref());
+        let stmt_bound = bind_statement_diff_metadata(
+            &base_hash,
+            self.statement_diff.as_deref(),
+            self.statement_diff_base_tree.as_deref(),
+            self.statement_diff_head_tree.as_deref(),
+        );
+        let note = TRUST_PURE_ELAB_ATTESTATION_NOTE.to_string();
+        self.receipt_blake3 = bind_trust_pure_elab_metadata(&stmt_bound, Some(&norm), Some(&note));
+        self.trust_pure_elab = Some(norm);
+        self.trust_pure_elab_attestation = Some(note);
         self.signature_alg = None;
         self.ed25519_pubkey = None;
         self.ed25519_signature = None;
@@ -535,6 +605,8 @@ pub fn build_verification_receipt_with_provenance(
         statement_diff: None,
         statement_diff_base_tree: None,
         statement_diff_head_tree: None,
+        trust_pure_elab: None,
+        trust_pure_elab_attestation: None,
         files_audited,
         theorem_shards,
         forbidden_constructs_found,
@@ -721,11 +793,16 @@ fn verify_single_receipt_integrity_and_provenance(
         _ => None,
     }
     .map(|base_hash| {
-        bind_statement_diff_metadata(
+        let stmt_bound = bind_statement_diff_metadata(
             &base_hash,
             receipt.statement_diff.as_deref(),
             receipt.statement_diff_base_tree.as_deref(),
             receipt.statement_diff_head_tree.as_deref(),
+        );
+        bind_trust_pure_elab_metadata(
+            &stmt_bound,
+            receipt.trust_pure_elab.as_deref(),
+            receipt.trust_pure_elab_attestation.as_deref(),
         )
     });
     let blake3_matches = expected_blake3_opt
@@ -1765,5 +1842,82 @@ open Lean TurboLean.ZygoteWorker
             .unwrap_err()
             .to_string()
             .contains("expected 1 or 2"));
+    }
+
+    #[test]
+    fn test_receipt_trust_pure_elab_binding_signing_and_tamper_detection() {
+        let mut files = BTreeMap::new();
+        files.insert("Verity/Spec.lean".to_string(), "ih_spec_v2".to_string());
+        let mut rec = build_verification_receipt_with_provenance(
+            "trusted",
+            "standard",
+            "leanprover/lean4:v4.35.0",
+            None,
+            "proj_ih",
+            "act_v2",
+            1,
+            4,
+            0,
+            files,
+        );
+        let initial_hash = rec.receipt_blake3.clone();
+
+        // Empty list is a no-op and preserves backward-compatible hash.
+        rec.bind_trust_pure_elab(&[]).unwrap();
+        assert_eq!(rec.receipt_blake3, initial_hash);
+        assert!(rec.trust_pure_elab.is_none());
+        assert!(rec.trust_pure_elab_attestation.is_none());
+
+        // Binding non-empty patterns normalizes, updates receipt_blake3, and composes with Ed25519.
+        rec.bind_trust_pure_elab(&[
+            " Verity.Macro.* ".to_string(),
+            "Verity.Extra.*".to_string(),
+            "Verity.Macro.*".to_string(),
+        ])
+        .unwrap();
+        assert_ne!(rec.receipt_blake3, initial_hash);
+        assert_eq!(
+            rec.trust_pure_elab.as_deref(),
+            Some(&["Verity.Extra.*".to_string(), "Verity.Macro.*".to_string()][..])
+        );
+        assert_eq!(
+            rec.trust_pure_elab_attestation.as_deref(),
+            Some(TRUST_PURE_ELAB_ATTESTATION_NOTE)
+        );
+
+        let sk = [0x42u8; 32];
+        let pk_hex = ed25519_verifying_key_hex(&sk);
+        attach_ed25519_signature(&mut rec, &sk);
+        let (_, sig_ok) =
+            verify_receipt_data_with_policy(&rec, Some("proj_ih"), None, Some(&pk_hex), true)
+                .unwrap();
+        assert_eq!(sig_ok, Some(true));
+
+        // Tampering with `trust_pure_elab` or its attestation note fails integrity verification.
+        let mut tampered_pat = rec.clone();
+        tampered_pat.trust_pure_elab = Some(vec!["Verity.Macro.*".to_string()]);
+        assert!(verify_receipt_data_with_policy(
+            &tampered_pat,
+            Some("proj_ih"),
+            None,
+            Some(&pk_hex),
+            true
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("BLAKE3 integrity check FAILED"));
+
+        let mut tampered_note = rec.clone();
+        tampered_note.trust_pure_elab_attestation = None;
+        assert!(verify_receipt_data_with_policy(
+            &tampered_note,
+            Some("proj_ih"),
+            None,
+            Some(&pk_hex),
+            true
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("BLAKE3 integrity check FAILED"));
     }
 }

@@ -1122,6 +1122,8 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG",
             splitter::TRUSTED_HOST_EFFECTS_ENV,
             "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
+            splitter::TRUSTED_PURE_ELAB_ENV,
+            "TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG",
         ] {
             std::env::remove_var(key);
         }
@@ -1158,6 +1160,12 @@ fn run(cli: Cli) -> Result<()> {
     if host_effects_from_config && dir.is_none() {
         std::env::remove_var(splitter::TRUSTED_HOST_EFFECTS_ENV);
         std::env::remove_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG");
+    }
+    let pure_elab_from_config =
+        std::env::var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG").as_deref() == Ok("1");
+    if pure_elab_from_config && dir.is_none() {
+        std::env::remove_var(splitter::TRUSTED_PURE_ELAB_ENV);
+        std::env::remove_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG");
     }
     if impl_by_from_config && dir.is_none() {
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
@@ -1242,6 +1250,28 @@ fn run(cli: Cli) -> Result<()> {
                 trust.unwrap_or_default().join(","),
             );
             std::env::set_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG", "1");
+        }
+        let pr_verify_untrusted = matches!(
+            &cli.command,
+            Commands::PrVerify { mode, .. } if mode == "untrusted"
+        );
+        if pr_verify_untrusted {
+            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`.
+            std::env::set_var(splitter::TRUSTED_PURE_ELAB_ENV, "");
+            std::env::set_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG", "1");
+        } else if rev.is_some()
+            || std::env::var_os(splitter::TRUSTED_PURE_ELAB_ENV).is_none()
+            || pure_elab_from_config
+        {
+            // `[host_effects] trust_pure_elab = ["Verity.Macro.*", ...]`: base-pinned pure
+            // elaborator/macro module allowlist (still subject to mandatory defense-in-depth).
+            let trust_pure =
+                accelerators::toml_string_array(&config, "host_effects", "trust_pure_elab");
+            std::env::set_var(
+                splitter::TRUSTED_PURE_ELAB_ENV,
+                trust_pure.unwrap_or_default().join(","),
+            );
+            std::env::set_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG", "1");
         }
         if rev.is_some() || std::env::var_os(splitter::ALLOWED_AXIOMS_ENV).is_none() || from_cfg_env
         {

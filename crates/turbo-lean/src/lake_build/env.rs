@@ -817,6 +817,7 @@ pub(crate) fn compute_shard_key_with_args(
         ("impl_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         ("ffi", "TURBO_LEAN_ALLOWED_FFI"),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+        ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
