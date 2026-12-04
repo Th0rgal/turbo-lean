@@ -19,7 +19,7 @@
       "string": 5,
       "signed_int": 0,
       "big_nat": 0,
-      "closure_pap": 285,
+      "closure_pap": 221,
       "erased_arg": 121,
       "non_scalar_object": 669,
       "external_call": 76,

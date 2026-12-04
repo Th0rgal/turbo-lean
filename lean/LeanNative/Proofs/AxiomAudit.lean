@@ -22,6 +22,7 @@ import LeanNative.Proofs.H3.IntBridge
 import LeanNative.Proofs.H3.SignedGate
 import LeanNative.Proofs.H3.BoxedStruct
 import LeanNative.Proofs.H3.ClosureSig
+import LeanNative.Proofs.H3.PapClosed
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1389,9 +1390,30 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_closed_known
   , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_closures_off
   , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_boxed_off
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_zero
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_succ_forall
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_succ_non_forall
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_curried_preserves_arrow
+  , ``LeanNative.Proofs.H3.PapClosed.impure_closure_obj_of_object
+  , ``LeanNative.Proofs.H3.PapClosed.impure_closure_obj_of_tobject
+  , ``LeanNative.Proofs.H3.PapClosed.impure_non_obj_not_closure_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_rejected_when_closures_off
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_rejected_when_impure_not_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_admitted_when_enabled
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_slice_rejected
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_tuple_rejected
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_arity_mismatch_none
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_peel_none_rejects
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_admitted
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_rejected_off
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_rejected_non_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_param_none_rejects
+  , ``LeanNative.Proofs.H3.PapClosed.stage1DQualifies_none_false
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_eq_s22_of_non_closure
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_eq_s22_of_non_closure
   ]
 
-#guard auditedTheoremNames.length == 1435
+#guard auditedTheoremNames.length == 1456
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

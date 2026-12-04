@@ -204,7 +204,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
     "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "dc4d7b0a0ecc3c1a717320a9f1092d8ccd2640ad4448ca109a4bac34d940b5b8",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "81a32e92a2ac6564dde637005bd92ab75eabff170b2232bf52a05d7c9d556838",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "f713f4dda3f9d9567b6df6723edb0fb7d84257d8f5cd4255e5c30986568b4d7d",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "68154e072cacc033920bc1bbd2dbbded5241fc61bca5c01c3e0d49db01235d44",
