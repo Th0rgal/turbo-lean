@@ -19,6 +19,9 @@
    `Name.anonymous`, and the derived `lean_native_rt_system_platform_nbits` (`lean_box` of the
    pointer width) agrees with the exported `lean_system_platform_nbits`, which has no `lean.h`
    prototype.
+9. H3.2-CONV-BA-EMPTY: `uint8_to_nat` (0, 255), `uint32_to_nat` (`2^32-1`, a scalar on 64-bit),
+   `mk_empty_byte_array` (size 0, capacity borrowed: no RC change) and the derived
+   `lean_native_rt_byte_array_empty` (size 0, built from `lean_mk_empty_byte_array`).
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -108,6 +111,18 @@ int main(void) {
   if (strcmp(lean_string_cstr(hs), "h") != 0) return 21;
   lean_dec(hs);
   if (lean_native_rt_name_eq(lean_box(0), lean_box(0)) != 1) return 22;
+  if (lean_unbox(lean_native_rt_uint8_to_nat(0)) != 0) return 23;
+  if (lean_unbox(lean_native_rt_uint8_to_nat(255)) != 255) return 24;
+  lean_object *u32 = lean_native_rt_uint32_to_nat(UINT32_MAX);
+  if (lean_usize_of_nat(u32) != UINT32_MAX) return 25;
+  lean_dec(u32);
+  lean_object *cap = lean_box(16);
+  lean_object *ba = lean_native_rt_mk_empty_byte_array(cap);
+  if (lean_sarray_size(ba) != 0 || !lean_is_exclusive(ba)) return 26;
+  lean_dec(ba);
+  lean_object *be = lean_native_rt_byte_array_empty();
+  if (lean_sarray_size(be) != 0 || lean_sarray_elem_size(be) != 1) return 27;
+  lean_dec(be);
   puts("ABI_PROBE_OK");
   return 0;
 }

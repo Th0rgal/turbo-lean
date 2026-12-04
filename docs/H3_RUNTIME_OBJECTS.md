@@ -1528,9 +1528,8 @@ lowering of compiler-generated `useClosedPap._closed_0`, `erasedCloParam._redArg
 `polyCloParam._redArg`, `makeCarrierAux._redArg`, `@[export]` unchanged, and LLVM fail-closed).
 
 Measured on pinned `con-leche` (onto Slice 22 `17756998`):
-- `rejected`: 1,218 → 1,154 (-64); `closure_pap` 285 → 221 (-64), eliminating all 94
-  `Unsupported partial application (_) in Stage 1B` rejections (64 lowered, 30 advancing to
-  Stage 1D body checks); all other buckets unchanged;
+- `rejected`: 1,218 → 1,154 (-64); `closure_pap` 285 → 221 (-64), eliminating 93 of 94 Stage-1B PAP rejections (64 lowered, 29 advancing; 1 surviving `ConLeche.Driver.clockMs`);
+  all other buckets unchanged;
 - `lowered_unproved`: 34,558 → 34,622 (+64; 7,571 → 7,635 without pin tables); all proved counts
   unchanged; `timeout` 0, 0 rows lost, 0 statuses changed, 64 rows added;
 - source `fully_lowered`: 1,287 → 1,298 / 1,875 (+11), `partly_lowered`: 375 → 367 (-8),
@@ -1580,6 +1579,51 @@ Measured on pinned `con-leche` (onto Slice 23 `ef10d0a6`):
   `fully_proved_with_lib`: 225 → 231 (+6);
 - `std_init_data`: `rejected` 1,363 → 1,362, `lowered_unproved` 276 → 277; proved unchanged.
 
+**Slice 25 (`H3.2-CONV-BA-EMPTY`, `UInt8.toNat` / `UInt32.toNat` / empty `ByteArray`).** After Slice 24
+the `external_call` bucket was dominated by three `externNotInTable` leaves and one `leanBody` constant
+(census of the Slice 24 rows: `UInt8.toNat` 28, `ByteArray.empty` 25, `UInt32.toNat` 6,
+`ByteArray.emptyWithCapacity` 1). Slice 25 adds a sibling family `CbSym`
+(`Runtime/ConvBaEmptyRuntime.lean`, `Runtime/ConvBaEmptyLowering.lean`); the `NatConvSym` and `BaSym`
+tables and the `ba_pure` theorem are untouched:
+
+| Lean name | C symbol | signature |
+|---|---|---|
+| `UInt8.toNat` | `lean_uint8_to_nat` | `uint8_t → tagged` |
+| `UInt32.toNat` | `lean_uint32_to_nat` | `uint32_t → tobj` |
+| `ByteArray.emptyWithCapacity` | `lean_mk_empty_byte_array` | `@& tobj → obj` |
+| `ByteArray.empty` | derived `lean_native_rt_byte_array_empty` | `void → obj` |
+
+`ByteArray.empty` is a `leanBody` constant (`emptyWithCapacity 0`), but a library copy of it cannot
+lower: a copied declaration may not return a `ByteArray` (`.sarray .i8` is not a Stage-1B return
+type). It is therefore served by a derived shim, `lean_mk_empty_byte_array(lean_box(0))`, admitted only
+with the `leanBody` reason and a parameterless signature; the test pins the `Init` body. Admission
+(`convBaEmptyCalleeAdmit?`) otherwise requires `runtimeTable sym` and the exact borrow vector
+(`[false]`, `[false]`, `[true]`); `UInt16.toNat` and every other neighbour stay fail-closed. The model
+boxes the zero-extended value (`encodeNat`: big on ILP32 for `uint32 ≥ 2^30`), rejects an out-of-range
+word, and allocates a fresh exclusive empty buffer (`.sarrayId`) for a scalar capacity; a non-scalar
+capacity, where `lean.h` panics, fails closed. The ABI probe checks `0`, `255`, `2^32-1`, size 0 and
+the derived shim.
+
+`Proofs/H3/ConvBaEmptyBridge.lean` (28 audited theorems, 28/28 `strict-proofs`, `AxiomAudit`
+1,482 → 1,510, `CertChecker`, `ci_verify.sh`) composes the family onto the Slice 24 table
+(`funcsRel_rt_cb`, `lowerRealLCNFDecl_sound_rt_cb`, `lowerRealLCNFDecl_sound_lib_rt_cb`) and proves
+the closed table, exact arity, ownership and symbol mutants, the `0`/`255`/`2^32-1` boundaries,
+range rejection, heap purity of the conversions, `mkEmpty_spec`, non-scalar rejection and
+`ByteArray.empty = emptyWithCapacity (box 0)`. `Tests/H3ConvBaEmptyTests.lean` kills ownership,
+symbol, neighbour (`UInt16.toNat`, `ByteArray.push`), boundary, empty-size and `@[export]` mutants
+(an exported `Nat` parameter is still "Unsupported exported parameter").
+
+Measured on pinned `con-leche` (onto Slice 24 `146dbfbe`):
+- `rejected`: 1,044 → 987 (-57); `external_call` 72 → 12 (-60), `non_scalar_object` 558 → 561
+  (+3 rows advancing to the body argument check); 0 `UInt8.toNat`/`UInt32.toNat`/`ByteArray.empty`/
+  `emptyWithCapacity` rejections remain;
+- `proved_str`: 32 → 41 (+9), `lowered_unproved`: 34,698 → 34,746 (+48; 7,711 → 7,759 without pin
+  tables); other proved counts unchanged; `timeout` 0, 0 rows lost, 0 regressions;
+- source `fully_lowered`: 1,322 → 1,351 / 1,875 (+29), `partly_lowered`: 345 → 332 (-13),
+  `fully_proved_with_lib`: 231 → 234 (+3);
+- `std_init_data`: `rejected` 1,362 → 1,358, `lowered_unproved` 277 → 281 (at the ceiling); proved
+  unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -1613,5 +1657,8 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
 - **T7 `Name.beq` (H3.2-REPR-NAME).** `lean_name_eq` computes `Lean.Name.beq` on well-formed names. The
   hash fast path relies on the cached hash matching `Name.hash`. `lean_system_platform_nbits` is the
   derived `lean_box(sizeof(void *) * 8)`. Both are probed by `h3_runtime_sig_check.py`.
+- **T8 Empty `ByteArray` (H3.2-CONV-BA-EMPTY).** `lean_native_rt_byte_array_empty` is the derived
+  `lean_mk_empty_byte_array(lean_box(0))`, matching the pinned `ByteArray.empty` body (pinned by
+  `Tests/H3ConvBaEmptyTests.lean`). It is probed by `h3_runtime_sig_check.py`.
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.
