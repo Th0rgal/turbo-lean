@@ -41,6 +41,8 @@ structure LEnv where
   ctors : Lean.FVarId → Option Lean.Name := fun _ => none
   jps   : Lean.FVarId → Option JpBody := fun _ => none
   funcs : Lean.Name → Option FnSem := fun _ => none
+  /-- H3.2-C12-SHARED: constructors ruled out for a heap scrutinee by failed `.ctorAlt` tests. -/
+  excl  : Lean.FVarId → List Lean.Name := fun _ => []
   deriving Inhabited
 
 def LEnv.empty : LEnv := {}
@@ -53,7 +55,8 @@ def LEnv.bind (env : LEnv) (x : Lean.FVarId) (v : Val) (ctor? : Option Lean.Name
   { env with
     vals  := fun y => if y == x then some v else env.vals y
     tys   := fun y => if y == x then ty? else env.tys y
-    ctors := fun y => if y == x then ctor? else env.ctors y }
+    ctors := fun y => if y == x then ctor? else env.ctors y
+    excl  := fun y => if y == x then [] else env.excl y }
 
 def bindParams (ctx : RealBridgeCtx) (isTopLevel : Bool) (env : LEnv) :
     List (Lean.Compiler.LCNF.Param .impure) → List Val → Except UBError LEnv
@@ -63,7 +66,8 @@ def bindParams (ctx : RealBridgeCtx) (isTopLevel : Bool) (env : LEnv) :
     let env1 : LEnv := { env with
       vals  := fun y => if y == p.fvarId then some v else env.vals y
       tys   := fun y => if y == p.fvarId then some pTy else env.tys y
-      ctors := fun y => if y == p.fvarId then none else env.ctors y }
+      ctors := fun y => if y == p.fvarId then none else env.ctors y
+      excl  := fun y => if y == p.fvarId then [] else env.excl y }
     bindParams ctx isTopLevel env1 ps vs
   | _, _ => .error (.typeError "join point arity mismatch")
 
@@ -85,18 +89,44 @@ def bindJpParams (ctx : RealBridgeCtx) (origTys : Lean.FVarId → Option LNIRTyp
     let env1 : LEnv := { env with
       vals  := fun y => if y == p.fvarId then some v else env.vals y
       tys   := fun y => if y == p.fvarId then some pTy else env.tys y
-      ctors := fun y => if y == p.fvarId then none else env.ctors y }
+      ctors := fun y => if y == p.fvarId then none else env.ctors y
+      excl  := fun y => if y == p.fvarId then [] else env.excl y }
     bindJpParams ctx origTys env1 ps as_ vs
   | _, _, _ => .error (.typeError "join point arity mismatch")
 
 def LEnv.withCtor (env : LEnv) (x : Lean.FVarId) (ctorName : Lean.Name) : LEnv :=
   { env with ctors := fun y => if y == x then some ctorName else env.ctors y }
 
+/-- `setTag` changes the constructor: the known constructor becomes `ctor?`, the exclusions are dropped. -/
 def LEnv.withCtorOpt (env : LEnv) (x : Lean.FVarId) (ctor? : Option Lean.Name) : LEnv :=
-  { env with ctors := fun y => if y == x then ctor? else env.ctors y }
+  { env with
+    ctors := fun y => if y == x then ctor? else env.ctors y
+    excl  := fun y => if y == x then [] else env.excl y }
 
 def LEnv.resolveCtor? (ctx : RealBridgeCtx) (env : LEnv) (x : Lean.FVarId) : Option Lean.Name :=
   env.ctors x <|> ctx.findKnownFVarCtor? x
+
+/-- H3.2-C12-SHARED: `x` is not built by `ctorName` (a failed `.ctorAlt` test). -/
+def LEnv.addExcl (env : LEnv) (x : Lean.FVarId) (ctorName : Lean.Name) : LEnv :=
+  { env with excl := fun y => if y == x then ctorName :: env.excl x else env.excl y }
+
+/-- H3.2-C12-SHARED: the "no" environment of a `.ctorAlt` test on the heap scrutinee `discr?`. -/
+def LEnv.ctorAltNo (env : LEnv) (discr? : Option Lean.FVarId) (ctorName : Lean.Name) : LEnv :=
+  match discr? with
+  | some dx => if (env.vals dx).isSome then env.addExcl dx ctorName else env
+  | none => env
+
+/-- H3.2-C12-SHARED: the environment of a catch-all `.default` alternative: the heap scrutinee
+    gets the shared-layout constructor `RealBridgeCtx.sharedDefaultCtor?`, if any. -/
+def LEnv.defaultEnv (ctx : RealBridgeCtx) (env : LEnv) (discr? : Option Lean.FVarId) : LEnv :=
+  match discr? with
+  | some dx =>
+    if (env.vals dx).isSome then
+      match ctx.sharedDefaultCtor? (env.resolveCtor? ctx dx) (env.excl dx) with
+      | some r => env.withCtor dx r
+      | none => env
+    else env
+  | none => env
 
 def LEnv.bindJp (env : LEnv) (x : Lean.FVarId) (body : JpBody) : LEnv :=
   { env with jps := fun y => if y == x then some body else env.jps y }
@@ -573,19 +603,18 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     | some (.tuple vs) =>
       if isTupleSrc then (fieldGet vs idx).map (·, st, none)
       else
-        let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? idx) with
-          | some (s, _) => s
-          | none => idx
-        match vs with
-        | _tag :: vals => (fieldGet vals slot).map (·, st, none)
-        | [] => .error (.outOfBounds slot 0)
+        match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? idx) with
+        | some (slot, _) =>
+          match vs with
+          | _tag :: vals => (fieldGet vals slot).map (·, st, none)
+          | [] => .error (.outOfBounds slot 0)
+        | none => .error (.typeError "uproj: no C1.2 usize slot of a statically known constructor")
     | some (.objPtr objId) =>
       if isTupleSrc then .error (.typeError "projTuple expects tuple value")
       else
-        let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? idx) with
-          | some (s, _) => s
-          | none => idx
-        (st.liveHeapObj objId).bind fun o => (fieldGet o.scalarFields slot).map (·, st, none)
+        match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? idx) with
+        | some (slot, _) => (st.liveHeapObj objId).bind fun o => (fieldGet o.scalarFields slot).map (·, st, none)
+        | none => .error (.typeError "uproj: no C1.2 usize slot of a statically known constructor")
     | some _ =>
       if isTupleSrc then .error (.typeError "projTuple expects tuple value")
       else .error (.typeError "ctorGet expects heap constructor or constructor tuple")
@@ -596,19 +625,18 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     | some (.tuple vs) =>
       if isTupleSrc then (fieldGet vs off).map (·, st, none)
       else
-        let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
-          | some (s, _) => s
-          | none => off
-        match vs with
-        | _tag :: vals => (fieldGet vals slot).map (·, st, none)
-        | [] => .error (.outOfBounds slot 0)
+        match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
+        | some (slot, _) =>
+          match vs with
+          | _tag :: vals => (fieldGet vals slot).map (·, st, none)
+          | [] => .error (.outOfBounds slot 0)
+        | none => .error (.typeError "sproj: no C1.2 scalar slot of a statically known constructor")
     | some (.objPtr objId) =>
       if isTupleSrc then .error (.typeError "projTuple expects tuple value")
       else
-        let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
-          | some (s, _) => s
-          | none => off
-        (st.liveHeapObj objId).bind fun o => (fieldGet o.scalarFields slot).map (·, st, none)
+        match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
+        | some (slot, _) => (st.liveHeapObj objId).bind fun o => (fieldGet o.scalarFields slot).map (·, st, none)
+        | none => .error (.typeError "sproj: no C1.2 scalar slot of a statically known constructor")
     | some _ =>
       if isTupleSrc then .error (.typeError "projTuple expects tuple value")
       else .error (.typeError "ctorGet expects heap constructor or constructor tuple")
@@ -709,8 +737,10 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
     | .inr (cond, isBool, idx, discr?, alts) =>
       match alts with
       | [] => .error (.typeError "reached unreachable code")
-      | [.alt _ _ code _] | [.default code] =>
+      | [.alt _ _ code _] =>
         evalStep fuel ctx env st (.inl code)
+      | [.default code] =>
+        evalStep fuel ctx (env.defaultEnv ctx discr?) st (.inl code)
       | [.ctorAlt info code _] =>
         let envIn := match discr? with
           | some dx => if (env.vals dx).isSome then env.withCtor dx info.name else env
@@ -718,27 +748,28 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
         evalStep fuel ctx envIn st (.inl code)
       | alt :: rest =>
         match alt with
-        | .default code => evalStep fuel ctx env st (.inl code)
+        | .default code => evalStep fuel ctx (env.defaultEnv ctx discr?) st (.inl code)
         | .ctorAlt info code _ =>
           let envIn := match discr? with
             | some dx => if (env.vals dx).isSome then env.withCtor dx info.name else env
             | none => env
+          let envNo := env.ctorAltNo discr? info.name
           if isBool then
             match asBool cond with
             | .ok b =>
               if info.cidx == 0 then
-                if b then evalStep fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
+                if b then evalStep fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
                 else evalStep fuel ctx envIn st (.inl code)
               else if info.cidx == 1 then
                 if b then evalStep fuel ctx envIn st (.inl code)
-                else evalStep fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
-              else evalStep fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
+                else evalStep fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
+              else evalStep fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
             | .error e => .error e
           else
             match cond with
             | .u64 n =>
               if n == info.cidx.toUInt64 then evalStep fuel ctx envIn st (.inl code)
-              else evalStep fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
+              else evalStep fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
             | _ => .error (.typeError "evalBinOp: invalid operand types")
         | .alt ctorName _ code _ =>
           let cidx := (ctx.findNullaryCtor? ctorName).getD idx
@@ -879,23 +910,23 @@ def evalStep (fuel : Nat) (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
       | .uset x i y k _ =>
         match env.vals x, env.vals y with
         | some (.objPtr objId), some v =>
-          let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? i) with
-            | some (s, _) => s
-            | none => i
-          match writeField st objId (slot.toUInt64).toNat v false with
-          | .ok st' => evalStep fuel ctx env st' (.inl k)
-          | .error e => .error e
+          match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? i) with
+          | some (slot, _) =>
+            match writeField st objId (slot.toUInt64).toNat v false with
+            | .ok st' => evalStep fuel ctx env st' (.inl k)
+            | .error e => .error e
+          | none => .error (.typeError "uset: no C1.2 usize slot of a statically known constructor")
         | none, _ | _, none => .error (.unboundVar 0)
         | _, _ => .error (.typeError "lean_native_ctor_set_scalar expects (objPtr, u64, val)")
       | .sset x n off y _ k _ =>
         match env.vals x, env.vals y with
         | some (.objPtr objId), some v =>
-          let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
-            | some (s, _) => s
-            | none => off
-          match writeField st objId (slot.toUInt64).toNat v false with
-          | .ok st' => evalStep fuel ctx env st' (.inl k)
-          | .error e => .error e
+          match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
+          | some (slot, _) =>
+            match writeField st objId (slot.toUInt64).toNat v false with
+            | .ok st' => evalStep fuel ctx env st' (.inl k)
+            | .error e => .error e
+          | none => .error (.typeError "sset: no C1.2 scalar slot of a statically known constructor")
         | none, _ | _, none => .error (.unboundVar 0)
         | _, _ => .error (.typeError "lean_native_ctor_set_scalar expects (objPtr, u64, val)")
       | .cases c =>

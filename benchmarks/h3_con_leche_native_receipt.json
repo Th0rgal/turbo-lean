@@ -21,7 +21,7 @@
       "big_nat": 0,
       "closure_pap": 277,
       "erased_arg": 220,
-      "non_scalar_object": 2282,
+      "non_scalar_object": 1069,
       "external_call": 42,
       "reset_reuse": 1,
       "other": 48
