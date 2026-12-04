@@ -2,8 +2,8 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 281,
-      "lowered_unproved_share": 0.1585,
+      "lowered_unproved": 276,
+      "lowered_unproved_share": 0.1557,
       "proved": 134,
       "proved_share": 0.0756,
       "ratchet": {
@@ -13,8 +13,8 @@
           "total_declarations": 1773
         }
       },
-      "rejected": 1358,
-      "rejected_share": 0.7659,
+      "rejected": 1363,
+      "rejected_share": 0.7688,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1773
     },

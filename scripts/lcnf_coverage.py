@@ -266,7 +266,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
     "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "dc4d7b0a0ecc3c1a717320a9f1092d8ccd2640ad4448ca109a4bac34d940b5b8",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "f70aa22cae371e0b8645cc4e7fd5912dcd93ec5423e7dcec36543d3b686106e2",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "ea7df01cfbac067d6e9ce1ec71ee390af914da1157b020cf8fd452f846cea5f9",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "9dd51a15f3b955c049bf7254c069adf40194e6a3fcc60ab676ef0dbb7ecb6c11",
 }
