@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-PINNED_TOOLCHAIN = "leanprover/lean4:v4.35.0"
+PINNED_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 PINNED_CON_LECHE_REV = "501589f5680d9599dee1bcef30a420bc8924c490"
 # Where a prebuilt, pinned con-leche `.olean` tree may be found. The pin is the
 # `verification/con-leche-bridge` one; nothing is fetched or built here.
@@ -108,15 +108,24 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `decLt`/`decLe`) pass the signed gate, so four `std_init_data` declarations (1362 -> 1358 rejected)
 # now lower. They are not covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved`
 # (batteries 277 -> 281); c1 and the proved floors are unchanged.
+# Lean v4.36.0 migration: the measured corpora themselves move with the toolchain, so every floor
+# is re-based to the new live counts (the one legitimate wholesale re-base; later commits ratchet
+# from here). `batteries` (`Init`/`Std` subcorpus of the new toolchain): 134/1773 -> 134/1768
+# proved, lowered_unproved 281 -> 280. `c1`: 1099/3699 -> 1089/3686 proved (the compiler emits a
+# slightly different declaration set; 13 declarations leave the corpus, 10 of them previously
+# proved), lowered_unproved 2583 -> 2580. `external_batteries` moves to the batteries tag matching
+# the toolchain (195 -> 187 library modules) and the new compiler lowers far more of it:
+# 59/10658 -> 2036/9838 proved, rejected 9539 -> 5166, lowered_unproved 1060 -> 2636. `c2` and the
+# matrix are unchanged (13/32 proved, 19; 34, 1).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 281,
+            "proved_share_floor": (134, 1768),
+            "max_lowered_unproved": 280,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1089, 3686), "max_lowered_unproved": 2580},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -124,8 +133,8 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         },
         "external_batteries": {
             "source": ("external_batteries", None),
-            "proved_share_floor": (59, 10658),
-            "max_lowered_unproved": 1060,
+            "proved_share_floor": (2036, 9838),
+            "max_lowered_unproved": 2636,
         },
     },
 }
@@ -157,17 +166,17 @@ _CON_LECHE_CACHE: dict[str, dict[str, Any]] = {}
 # measurement offline (revision, module count, sums, blocker breakdown) and reports the
 # corpus as `offline_verified`; `TURBO_REQUIRE_EXTERNAL_BATTERIES=1` makes the live run
 # mandatory (nightly). A present tree at another revision or a partial tree fails closed.
-PINNED_BATTERIES_REV = "66e469188fe07963e5cf666c7d4433f45b8131c5"
+PINNED_BATTERIES_REV = "b4b25a3886a16daacaf6615c2eea7170a6e8f458"
 BATTERIES_REPOSITORY = "https://github.com/leanprover-community/batteries.git"
 BATTERIES_PACKAGE_DIR = Path("verification") / "c2-lake-packages" / "batteries"
 BATTERIES_OLEANS_ENV = "TURBO_BATTERIES_OLEANS"
 REQUIRE_EXTERNAL_BATTERIES_ENV = "TURBO_REQUIRE_EXTERNAL_BATTERIES"
 EXTERNAL_BATTERIES = "external_batteries"
 # Pinned revision -> number of library modules: `Batteries` plus every `Batteries/**.lean` in
-# `git ls-tree -r --name-only 66e469188fe07963e5cf666c7d4433f45b8131c5` (194 + 1; the
+# `git ls-tree -r --name-only b4b25a3886a16daacaf6615c2eea7170a6e8f458` (186 + 1; the
 # `BatteriesTest` and `scripts` trees are not part of the `Batteries` library).
 BATTERIES_PINNED_MODULE_COUNTS: dict[str, int] = {
-    "66e469188fe07963e5cf666c7d4433f45b8131c5": 195,
+    "b4b25a3886a16daacaf6615c2eea7170a6e8f458": 187,
 }
 EXTERNAL_BATTERIES_SCOPE = (
     "Non-aux compiled LCNF declarations of every module of the external "
