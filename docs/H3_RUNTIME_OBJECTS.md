@@ -682,13 +682,13 @@ folded into the other `proved*` statuses.
 
 | view | LCNF decls | proved | proved_nat | proved_arr | proved_closure | proved_str | proved_lib | lowered_unproved | rejected | mutual_cycle | timeout |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 3,325 | 100 | 227 | 924 | 21 | 118 | 32,641 | 4,126 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 227 | 924 | 21 | 118 | 5,654 | 4,126 | 96 | 0 |
+| all 124 modules | 41,578 | 3,325 | 100 | 227 | 1,616 | 21 | 118 | 32,692 | 3,383 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 227 | 1,616 | 21 | 118 | 5,705 | 3,383 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 2,864, erased argument 451, closure/pap 404, signed
-integer 307, other 46, external call 42, string 11, reset/reuse (`isShared`) 1, big `Nat` 0.
+bucket (without pin tables): non-scalar object 2,250, erased argument 451, signed integer 307,
+closure/pap 280, other 46, external call 42, string 6, reset/reuse (`isShared`) 1, big `Nat` 0.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -698,10 +698,10 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 722 are fully lowered
+Attributed to the 1,875 source-level computational declarations of the census: 856 are fully lowered
 (every LCNF declaration they generate lowered), 107 of them fully proved (137 counting `proved_nat`,
-156 counting `proved_nat` and `proved_arr`, 158 also counting `proved_closure`, 160 also counting
-`proved_str`, 169 also counting `proved_lib`), and 790 partly lowered.
+156 counting `proved_nat` and `proved_arr`, 185 also counting `proved_closure`, 187 also counting
+`proved_str`, 198 also counting `proved_lib`), and 657 partly lowered.
 The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
 not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
@@ -1004,6 +1004,44 @@ row moved between `proved*`, `lowered_unproved` and `rejected`. The 778 former `
 
 Letting splitters lower needs closure parameters in the Stage 1D signature class (alternatives as
 `objPtr` closures) and is left to the next slice. `scripts/lcnf_coverage.py` counts are unchanged.
+
+**H3.2-C2 Slice 12: `match_N.splitter` signatures in the Stage 1D class.**
+
+A splitter has a kernel constant, so `declQualifiesForStage1DHeapM` classifies it by
+`stage1DSignatureClass`, not by its mono-phase signature. Its type is
+`(motive : α → Sort u) → (x : α) → ((n : β) → motive (C n)) → … → motive x`. Each alternative
+`h_i` and the return mention the motive, a loose bound variable, so `stage1DSigSlotClass` returned
+`none` for them and the splitter never qualified. With `allowClosures`, the signature walk now
+records the de Bruijn level of each erased `α → Sort u` motive binder (a bare `Type` binder is not a
+motive). Then:
+- `isMotiveAltDomain`: an alternative whose result, under its own binders, is a motive application
+  is a heap closure slot (`some true`). In impure LCNF it is a `tobj` closure.
+- `isMotiveApp`: a motive-typed return is admissible and adds no heap. It lowers as `tobj`.
+
+The motive itself stays `lcErased` and lowers to `.unit`. With `allowClosures := false`, the walk is
+unchanged, as are `scripts/lcnf_coverage.py` counts. Exported declarations stay fail-closed (the
+export check precedes the classification). The LLVM backend stays fail-closed on the closure
+application (`findUnsupportedLLVMCallInDecl`). `RealLCNFBridgeProofs.lean`, `ClosureBridge.lean`,
+`ClosureStep.lean`, `RealLCNFSemantics.lean` and the axiom audit (1,206) are unchanged.
+
+`Tests/H3SplitterTests.lean` kills the quorum mutants on splitters compiled in that file (`sel`, an
+`E` discriminant, and `pick`, a scalar enum discriminant):
+- M1: deleting the alternative arm (a synthetic alternative-only signature stops qualifying);
+- M2: dropping motive tracking, admitting any bound head, or treating a bare `Type` binder as a
+  motive (`polyRet : (α : Type) → … → α` stays inadmissible);
+- M3: an alternative that adds no heap, or a motive return that rejects or forces heap;
+- M4: dropping either `allowClosures` guard (both synthetic signatures stay `none` without it);
+- M5: the motive lowering to anything but `.unit` (`lowerImpureType` of `lcErased`);
+- M6: the LLVM backend accepting the lowered splitter.
+
+Measured (without pin tables): 743 rows left `rejected` and none entered it. 692 moved to
+`proved_closure` (924 → 1,616) and 51 to `lowered_unproved` (5,654 → 5,705). `rejected` fell from
+4,126 to 3,383, and fully lowered source declarations rose from 722 to 856. Buckets:
+`non_scalar_object` 2,864 → 2,250, `closure_pap` 404 → 280, `string` 11 → 6. 54 splitters stay
+rejected: 47 on a non-scalar parameter, 5 on a higher-order call with 20 or more arguments, and 2 on
+a closure parameter. The 35 non-splitter closure parameters (`inf`/`wh : Nat → Expr → CheckCM Expr`
+in `ConLeche.Cached`, `winLast`/`winRead`) stay rejected. Their other slots (a monad return, a
+`Monad m` instance) are not Stage 1D slots, which is left to a later slice.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before

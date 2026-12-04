@@ -16,12 +16,12 @@
     "wall_seconds": 0.64,
     "reason": "build-exe lowers every declaration of the elaborated file and fails closed on the first rejection; the real-bridge measurement (benchmarks/h3_con_leche_lowering.json) rejects most of the closure, so no native con-leche binary exists and no native-vs-stock differential was run",
     "blocking_buckets": {
-      "string": 11,
+      "string": 6,
       "signed_int": 307,
       "big_nat": 0,
-      "closure_pap": 404,
+      "closure_pap": 280,
       "erased_arg": 451,
-      "non_scalar_object": 2864,
+      "non_scalar_object": 2250,
       "external_call": 42,
       "reset_reuse": 1,
       "other": 46
