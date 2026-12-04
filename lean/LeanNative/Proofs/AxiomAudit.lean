@@ -1192,9 +1192,21 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_escape_right
   , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_non_decEq
   , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_callee
+  , ``LeanNative.Proofs.getExcluded_filter_ne
+  , ``LeanNative.Proofs.getExcluded_filter_self
+  , ``LeanNative.Proofs.getExcluded_addExcluded
+  , ``LeanNative.Proofs.getExcluded_congr
+  , ``LeanNative.Proofs.getExcluded_allocFresh
+  , ``LeanNative.Proofs.defaultState_fields
+  , ``LeanNative.Proofs.StMono_defaultState
+  , ``LeanNative.Proofs.bridgeInv_addExcluded
+  , ``LeanNative.Proofs.ctorAltNo_env_inv
+  , ``LeanNative.Proofs.default_env_inv
+  , ``LeanNative.Proofs.funcsRel_ctorAltNo
+  , ``LeanNative.Proofs.funcsRel_defaultEnv
   ]
 
-#guard auditedTheoremNames.length == 1237
+#guard auditedTheoremNames.length == 1249
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

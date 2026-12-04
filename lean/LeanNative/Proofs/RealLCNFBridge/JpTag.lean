@@ -36,21 +36,30 @@ private theorem bridgeInv_applyJpOne (st_m : RealBridgeState) (lenv_m : LEnv) (v
     BridgeStateInv
       { (st_m.setVarType freshVid pTy) with
         fvarMap := (fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != fvarId)
-        activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid) }
+        activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
+        excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
       (lenv_m.bind fvarId v none (some pTy))
       (venv_m.bind freshVid v) := by
   let st_next : RealBridgeState :=
     { (st_m.setVarType freshVid pTy) with
       fvarMap := (fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != fvarId)
-      activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid) }
+      activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
+      excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
   have hluEq : ∀ y, st_next.lookupFVar? y = if y == fvarId then some freshVid else st_m.lookupFVar? y :=
     fun y => lookupFVar_cons st_m.fvarMap fvarId y freshVid
   have htyEq : ∀ w, st_next.getVarType w = if w == freshVid then pTy else st_m.getVarType w :=
     fun w => getVarType_setVarType st_m freshVid w pTy
   have hctorEq : ∀ w, st_next.getActiveCtor? w = if w == freshVid then none else st_m.getActiveCtor? w :=
     fun w => getActiveCtor_clear st_m freshVid w
+  have hexclEq : ∀ w, st_next.getExcluded w = if w == freshVid then [] else st_m.getExcluded w := by
+    intro w
+    by_cases h : w = freshVid
+    · subst h; simp only [beq_self_eq_true, ↓reduceIte]
+      exact getExcluded_filter_self st_m.excluded w
+    · simp only [nat_beq_false h, Bool.false_eq_true, ↓reduceIte]
+      exact getExcluded_filter_ne st_m.excluded freshVid w h
   refine ⟨fun y vid hy => ?_, fun y vid hy => ?_, fun y vid hy => ?_, fun y vid hy => ?_,
-    fun y1 y2 vid hy1 hy2 => ?_, fun j ps body hj => hinv_m.jp_sync j ps body hj⟩
+    fun y1 y2 vid hy1 hy2 => ?_, fun j ps body hj => hinv_m.jp_sync j ps body hj, fun y vid hy => ?_⟩
   · rw [hluEq] at hy
     cases hyx : (y == fvarId) <;> rw [hyx] at hy
     · simp only [Bool.false_eq_true, ↓reduceIte] at hy; exact hinv_m.fvar_lt y vid hy
@@ -95,6 +104,14 @@ private theorem bridgeInv_applyJpOne (st_m : RealBridgeState) (lenv_m : LEnv) (v
       · simp only [Bool.false_eq_true, ↓reduceIte] at hy2
         exact False.elim (Nat.lt_irrefl _ (hfreshGt y2 freshVid hy2))
       · exact (beq_iff_eq.mp hy1x).trans (beq_iff_eq.mp hy2x).symm
+  · rw [hluEq] at hy
+    cases hyx : (y == fvarId) <;> rw [hyx] at hy
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hy
+      have hlt : vid < freshVid := hfreshGt y vid hy
+      dsimp only [LEnv.bind]; rw [hyx, hexclEq, nat_beq_false (Nat.ne_of_lt hlt)]; simp only [Bool.false_eq_true, ↓reduceIte]
+      exact hinv_m.fvar_excl y vid hy
+    · simp only [↓reduceIte] at hy; injection hy with hvid; rw [← hvid]
+      dsimp only [LEnv.bind]; rw [hyx, hexclEq, beq_self_eq_true]; rfl
 
 theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : VarEnv) (base : VarId)
     (ps : List (Lean.Compiler.LCNF.Param .impure)) (as_ : List (Lean.Compiler.LCNF.Arg .impure))
@@ -106,6 +123,7 @@ theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : V
     (h : bindJpCallArgsPure ctx st0 ps as_ = .ok (binds, st1)) :
     ∃ vs, evalJpArgs lenv.vals as_ = .ok vs ∧
       st1.fvarMap = st0.fvarMap ∧ st1.activeCtor = st0.activeCtor ∧ st1.jpDecls = st0.jpDecls ∧
+      st1.excluded = st0.excluded ∧
       st0.nextVarId ≤ st1.nextVarId ∧
       (∀ u, u < st0.nextVarId → st1.getVarType u = st0.getVarType u) ∧
       (∀ (st_m : RealBridgeState) (lenv_m : LEnv) (venv_m : VarEnv) (cur : VarId)
@@ -124,7 +142,7 @@ theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : V
     | cons _ _ => exact nomatch h
     | nil =>
       injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
-      refine ⟨[], rfl, rfl, rfl, rfl, Nat.le_refl _, fun _ _ => rfl, ?_⟩
+      refine ⟨[], rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, fun _ _ => rfl, ?_⟩
       intro st_m lenv_m venv_m _ _ _ _ hinv_m _ _ _ _ _
       exact ⟨lenv_m, venv_m, rfl, hinv_m, rfl⟩
   | cons p ps ih =>
@@ -194,8 +212,8 @@ theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : V
         bridgeInv_ext st0 st2 lenv venv0 hinv (by rw [hfvNext]; exact Nat.le_succ _)
           (fun u hu => by rw [hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl) rfl (fun u _ => hfvCtor u) rfl
       rcases ih as_ st2 st1 rest hbase2 hfvarBase2 hinv2 hr with
-        ⟨vs, hevalRest, hfm, hac, hjp, hnextR, htyR, hstepRest⟩
-      refine ⟨v :: vs, by simp [evalJpArgs, hevalA, hevalRest], hfm, hac, hjp,
+        ⟨vs, hevalRest, hfm, hac, hjp, hex, hnextR, htyR, hstepRest⟩
+      refine ⟨v :: vs, by simp [evalJpArgs, hevalA, hevalRest], hfm, hac, hjp, hex,
         Nat.le_trans (by rw [hfvNext]; exact Nat.le_succ _) hnextR,
         fun u hu => by
           rw [htyR u (by rw [hfvNext]; exact Nat.lt_succ_of_lt hu), hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]
@@ -212,7 +230,8 @@ theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : V
       let st_m1 : RealBridgeState :=
         { (st_m.setVarType freshVid pTy) with
           fvarMap := (p.fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != p.fvarId)
-          activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid) }
+          activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
+          excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
       let lenv_m1 := lenv_m.bind p.fvarId v none (some pTy)
       let venv_m1 := venv_m.bind freshVid v
       have hinv_m1 : BridgeStateInv st_m1 lenv_m1 venv_m1 :=
@@ -251,7 +270,7 @@ theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : V
 theorem bridgeInv_venv_agree (st : RealBridgeState) (lenv : LEnv) (venv venv' : VarEnv)
     (hinv : BridgeStateInv st lenv venv) (hagree : ∀ u, u < st.nextVarId → venv' u = venv u) :
     BridgeStateInv st lenv venv' := by
-  refine ⟨hinv.fvar_lt, fun x vid hx => ?_, hinv.fvar_ty, hinv.fvar_ctor, hinv.fvar_inj, hinv.jp_sync⟩
+  refine ⟨hinv.fvar_lt, fun x vid hx => ?_, hinv.fvar_ty, hinv.fvar_ctor, hinv.fvar_inj, hinv.jp_sync, hinv.fvar_excl⟩
   rw [hagree vid (hinv.fvar_lt x vid hx)]; exact hinv.fvar_val x vid hx
 
 theorem bridgeInv_freshVar (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
@@ -345,6 +364,7 @@ theorem bridgeInv_empty : BridgeStateInv {} LEnv.empty VarEnv.empty where
   fvar_ctor _ _ h := nomatch h
   fvar_inj _ _ _ h _ := nomatch h
   jp_sync _ _ _ h := nomatch h
+  fvar_excl _ _ h := nomatch h
 
 theorem internRealParams_sound (ctx : RealBridgeCtx) (ps : List (Lean.Compiler.LCNF.Param .impure)) :
     ∀ (args : List Val) (st : RealBridgeState) (lenv lenv' : LEnv) (venv : VarEnv),
@@ -393,6 +413,109 @@ theorem discr_env_inv (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
       have his : (lenv.vals dx).isSome = true := by rw [hveq]; exact hvSome
       dsimp only [Option.bind]; rw [hlu, his]; dsimp only [↓reduceIte]
       exact ⟨bridgeInv_setActiveCtor st lenv venv dv cname dx hinv hlu, rfl, fun _ => rfl⟩
+
+/-- H3.2-C12-SHARED: recording a failed `.ctorAlt` test on both sides keeps the invariant. -/
+theorem bridgeInv_addExcluded (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+    (vid : VarId) (cn : Lean.Name) (x : Lean.FVarId)
+    (hinv : BridgeStateInv st lenv venv) (hx : st.lookupFVar? x = some vid) :
+    BridgeStateInv (st.addExcluded vid cn) (lenv.addExcl x cn) venv := by
+  refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, hinv.fvar_ctor, hinv.fvar_inj, hinv.jp_sync,
+    fun y v hy => ?_⟩
+  have hy' : st.lookupFVar? y = some v := hy
+  rw [getExcluded_addExcluded]
+  dsimp only [LEnv.addExcl]
+  cases hyx : (y == x)
+  · have hne : v ≠ vid := by
+      intro hvEq; rw [hvEq] at hy'
+      have : y = x := hinv.fvar_inj y x vid hy' hx
+      rw [← this, beq_self_eq_true] at hyx; cases hyx
+    simp only [Bool.false_eq_true, ↓reduceIte, nat_beq_false hne]
+    exact hinv.fvar_excl y v hy'
+  · rw [beq_iff_eq.mp hyx] at hy'; rw [hx] at hy'
+    injection hy' with hvidEq; rw [← hvidEq]
+    simp only [↓reduceIte, beq_self_eq_true]
+    rw [hinv.fvar_excl x vid hx]
+
+/-- H3.2-C12-SHARED: the "no" states of a `.ctorAlt` test agree. -/
+theorem ctorAltNo_env_inv (st stR : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+    (discr? : Option Lean.FVarId) (cname : Lean.Name)
+    (hinv : BridgeStateInv st lenv venv) (hinvR : BridgeStateInv stR lenv venv)
+    (hfm : stR.fvarMap = st.fvarMap)
+    (hdiscr : ∀ dx, discr? = some dx → (st.lookupFVar? dx).isSome = true) :
+    BridgeStateInv
+      (match discr?.bind st.lookupFVar? with
+       | some dv => stR.addExcluded dv cname | none => stR)
+      (lenv.ctorAltNo discr? cname) venv := by
+  cases discr? with
+  | none => exact hinvR
+  | some dx =>
+    have hsome := hdiscr dx rfl
+    cases hlu : st.lookupFVar? dx with
+    | none => rw [hlu] at hsome; cases hsome
+    | some dv =>
+      rcases hinv.fvar_val dx dv hlu with ⟨hveq, hvSome⟩
+      have his : (lenv.vals dx).isSome = true := by rw [hveq]; exact hvSome
+      have hluR : stR.lookupFVar? dx = some dv := by
+        simp only [RealBridgeState.lookupFVar?, hfm]; exact hlu
+      have hm : ((some dx).bind st.lookupFVar?) = some dv := by simp only [Option.bind, hlu]
+      rw [hm]
+      show BridgeStateInv (stR.addExcluded dv cname)
+        (if (lenv.vals dx).isSome = true then lenv.addExcl dx cname else lenv) venv
+      simp only [his, ↓reduceIte]; exact bridgeInv_addExcluded stR lenv venv dv cname dx hinvR hluR
+
+/-- H3.2-C12-SHARED: the `.default` states agree: both sides pick the same shared-layout constructor. -/
+theorem default_env_inv (ctx : RealBridgeCtx) (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+    (discr? : Option Lean.FVarId)
+    (hinv : BridgeStateInv st lenv venv)
+    (hdiscr : ∀ dx, discr? = some dx → (st.lookupFVar? dx).isSome = true) :
+    BridgeStateInv (st.defaultState ctx discr?) (lenv.defaultEnv ctx discr?) venv := by
+  cases discr? with
+  | none => exact hinv
+  | some dx =>
+    have hsome := hdiscr dx rfl
+    cases hlu : st.lookupFVar? dx with
+    | none => rw [hlu] at hsome; cases hsome
+    | some dv =>
+      rcases hinv.fvar_val dx dv hlu with ⟨hveq, hvSome⟩
+      have his : (lenv.vals dx).isSome = true := by rw [hveq]; exact hvSome
+      have hres : lenv.resolveCtor? ctx dx = st.resolveHeapCtor? ctx dv dx := by
+        unfold LEnv.resolveCtor? RealBridgeState.resolveHeapCtor?
+        rw [hinv.fvar_ctor dx dv hlu]
+      have hex : lenv.excl dx = st.getExcluded dv := hinv.fvar_excl dx dv hlu
+      show BridgeStateInv
+        (match st.lookupFVar? dx with
+         | some dv =>
+           match ctx.sharedDefaultCtor? (st.resolveHeapCtor? ctx dv dx) (st.getExcluded dv) with
+           | some r => st.setActiveCtor dv r
+           | none => st
+         | none => st)
+        (if (lenv.vals dx).isSome = true then
+           match ctx.sharedDefaultCtor? (lenv.resolveCtor? ctx dx) (lenv.excl dx) with
+           | some r => lenv.withCtor dx r
+           | none => lenv
+         else lenv) venv
+      rw [hlu, hres, hex]; simp only [his, ↓reduceIte]
+      cases ctx.sharedDefaultCtor? (st.resolveHeapCtor? ctx dv dx) (st.getExcluded dv) with
+      | none => exact hinv
+      | some r => exact bridgeInv_setActiveCtor st lenv venv dv r dx hinv hlu
+
+theorem funcsRel_ctorAltNo {ctx : RealBridgeCtx} {lenv : LEnv} {tf : FuncTable}
+    (discr? : Option Lean.FVarId) (cname : Lean.Name) (hrel : FuncsRel ctx lenv.funcs tf) :
+    FuncsRel ctx (lenv.ctorAltNo discr? cname).funcs tf := by
+  cases discr? with
+  | none => exact hrel
+  | some dx => dsimp only [LEnv.ctorAltNo]; split <;> exact hrel
+
+theorem funcsRel_defaultEnv {ctx : RealBridgeCtx} {lenv : LEnv} {tf : FuncTable}
+    (discr? : Option Lean.FVarId) (hrel : FuncsRel ctx lenv.funcs tf) :
+    FuncsRel ctx (lenv.defaultEnv ctx discr?).funcs tf := by
+  cases discr? with
+  | none => exact hrel
+  | some dx =>
+    dsimp only [LEnv.defaultEnv]
+    split
+    · split <;> exact hrel
+    · exact hrel
 
 theorem tag_branch_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (lenv envIn : LEnv)
     (venv : VarEnv) (hst hst' : HeapState) (v cond : Val)

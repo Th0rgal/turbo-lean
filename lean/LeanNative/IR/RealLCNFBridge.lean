@@ -540,6 +540,36 @@ def RealBridgeCtx.findSiblingCtor? (ctx : RealBridgeCtx) (curCtor : Lean.Name) (
 def RealBridgeCtx.hasSiblingEntry (ctx : RealBridgeCtx) (curCtor : Lean.Name) : Bool :=
   ctx.ctorSiblings.any (fun (c, _, _) => c == curCtor)
 
+/-- H3.2-C12-SHARED: two C1.2 layouts with the same object, `usize` and scalar slots. -/
+def RcCtorLayoutSpec.sameShape (a b : RcCtorLayoutSpec) : Bool :=
+  a.objSlots == b.objSlots && a.usizeSlots == b.usizeSlots && a.scalarSlots == b.scalarSlots
+
+/-- All constructors of the inductive type of the seed constructor `c` (`ctorSiblings`). -/
+def RealBridgeCtx.ctorSiblingsOf (ctx : RealBridgeCtx) (c : Lean.Name) : List Lean.Name :=
+  (ctx.ctorSiblings.filter (fun (s, _, _) => s == c)).map fun (_, _, n) => n
+
+/-- H3.2-C12-SHARED: the constructor a catch-all `.default` branch may assume for a heap
+    scrutinee whose constructor is not otherwise known (`known? = none`) and that the earlier
+    `.ctorAlt` alternatives `excl` ruled out. It is the first remaining sibling, and only when every
+    remaining sibling has a C1.2 layout of the same shape, so every C1.2 slot it resolves is that
+    of the real constructor. Otherwise `none` (fail-closed). -/
+def RealBridgeCtx.sharedDefaultCtor? (ctx : RealBridgeCtx) (known? : Option Lean.Name)
+    (excl : List Lean.Name) : Option Lean.Name :=
+  match known?, excl with
+  | some _, _ => none
+  | none, [] => none
+  | none, first :: _ =>
+    match (ctx.ctorSiblingsOf first).filter (fun s => !excl.contains s) with
+    | [] => none
+    | r :: rs =>
+      match ctx.findLayout? r with
+      | none => none
+      | some spec =>
+        if rs.all (fun s => match ctx.findLayout? s with
+            | some sp => sp.sameShape spec
+            | none => false) then some r
+        else none
+
 def RealBridgeCtx.findLocalCallee? (ctx : RealBridgeCtx) (fnName : Lean.Name) : Option String :=
   (ctx.localCallees.find? (fun (n, _) => n == fnName)).map Prod.snd
 
@@ -595,6 +625,9 @@ structure RealBridgeState where
   activeCtor : List (VarId × Lean.Name) := []
   jpDecls    : List (Lean.FVarId × List (Lean.Compiler.LCNF.Param .impure) × Lean.Compiler.LCNF.Code .impure) := []
   nextVarId  : VarId := 0
+  /-- H3.2-C12-SHARED: constructors ruled out for a heap scrutinee by the `.ctorAlt`s already
+      failed on the current path. -/
+  excluded   : List (VarId × List Lean.Name) := []
   deriving Inhabited
 
 namespace RealBridgeState
@@ -618,13 +651,38 @@ def setVarType (st : RealBridgeState) (vid : VarId) (ty : LNIRType) : RealBridge
 def setActiveCtor (st : RealBridgeState) (vid : VarId) (ctorName : Lean.Name) : RealBridgeState :=
   { st with activeCtor := (vid, ctorName) :: st.activeCtor.filter (fun (v, _) => v != vid) }
 
-def setActiveCtorOpt (st : RealBridgeState) (vid : VarId) : Option Lean.Name → RealBridgeState
-  | some ctorName => st.setActiveCtor vid ctorName
-  | none => { st with activeCtor := st.activeCtor.filter (fun (v, _) => v != vid) }
+/-- H3.2-C12-SHARED: constructors ruled out for `vid` on the current path. -/
+def getExcluded (st : RealBridgeState) (vid : VarId) : List Lean.Name :=
+  ((st.excluded.find? (fun (v, _) => v == vid)).map Prod.snd).getD []
+
+/-- H3.2-C12-SHARED: record that `vid` is not built by `ctorName` (a failed `.ctorAlt` test). -/
+def addExcluded (st : RealBridgeState) (vid : VarId) (ctorName : Lean.Name) : RealBridgeState :=
+  { st with excluded := (vid, ctorName :: st.getExcluded vid) :: st.excluded.filter (fun (v, _) => v != vid) }
+
+/-- `setTag` changes the constructor: forget both the known constructor and the exclusions of `vid`. -/
+def setActiveCtorOpt (st : RealBridgeState) (vid : VarId) (ctor? : Option Lean.Name) : RealBridgeState :=
+  let st0 := match ctor? with
+    | some ctorName => st.setActiveCtor vid ctorName
+    | none => { st with activeCtor := st.activeCtor.filter (fun (v, _) => v != vid) }
+  { st0 with excluded := st.excluded.filter (fun (v, _) => v != vid) }
 
 def resolveHeapCtor? (ctx : RealBridgeCtx) (st : RealBridgeState) (vid : VarId) (fvarId : Lean.FVarId) :
     Option Lean.Name :=
   st.getActiveCtor? vid <|> ctx.findKnownFVarCtor? fvarId
+
+/-- H3.2-C12-SHARED: the state a catch-all `.default` alternative is lowered in: the heap
+    scrutinee gets the shared-layout constructor `sharedDefaultCtor?`, if any. -/
+def defaultState (ctx : RealBridgeCtx) (st : RealBridgeState) (discr? : Option Lean.FVarId) :
+    RealBridgeState :=
+  match discr? with
+  | some dx =>
+    match st.lookupFVar? dx with
+    | some dv =>
+      match ctx.sharedDefaultCtor? (st.resolveHeapCtor? ctx dv dx) (st.getExcluded dv) with
+      | some r => st.setActiveCtor dv r
+      | none => st
+    | none => st
+  | none => st
 
 def setJpDecl (st : RealBridgeState) (fvarId : Lean.FVarId)
     (params : List (Lean.Compiler.LCNF.Param .impure)) (code : Lean.Compiler.LCNF.Code .impure) :
@@ -641,6 +699,7 @@ def allocFreshFVar (st : RealBridgeState) (fvarId : Lean.FVarId) (ty : LNIRType)
   (vid, { (st.setVarType vid ty) with
     fvarMap := (fvarId, vid) :: st.fvarMap.filter (fun (f, _) => f != fvarId)
     activeCtor := st.activeCtor.filter (fun (v, _) => v != vid)
+    excluded := st.excluded.filter (fun (v, _) => v != vid)
     nextVarId := vid + 1 })
 
 def internFVar (st : RealBridgeState) (fvarId : Lean.FVarId) (ty : LNIRType := .objPtr)
@@ -1076,7 +1135,8 @@ def applyJpParamMapPure (st : RealBridgeState) :
   | (fvarId, freshVid, pTy, _) :: rest =>
     let st1 := { (st.setVarType freshVid pTy) with
       fvarMap := (fvarId, freshVid) :: st.fvarMap.filter (fun (f, _) => f != fvarId)
-      activeCtor := st.activeCtor.filter (fun (v, _) => v != freshVid) }
+      activeCtor := st.activeCtor.filter (fun (v, _) => v != freshVid)
+      excluded := st.excluded.filter (fun (v, _) => v != freshVid) }
     applyJpParamMapPure st1 rest
 
 /-- Prepend `let freshVid : pTy := argVid` (or `0` for `.erased`/`.type`) bindings before a lowered join-point body. -/
@@ -1108,25 +1168,30 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         let savedFVars := st.fvarMap
         let savedActive := st.activeCtor
         let savedJps := st.jpDecls
+        let savedExcl := st.excluded
         let stIn := match discr?.bind st.lookupFVar? with | some dv => st.setActiveCtor dv info.name | none => st
         match lowerImpureStepPure fuel ctx stIn (.inl code) with
-        | .ok (c, stOut) => .ok (c, { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps })
+        | .ok (c, stOut) => .ok (c, { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl })
         | .error e => .error e
       | [.default code] =>
-        lowerImpureStepPure fuel ctx st (.inl code)
+        lowerImpureStepPure fuel ctx (st.defaultState ctx discr?) (.inl code)
       | alt :: rest =>
         match alt with
         | .default code =>
-          lowerImpureStepPure fuel ctx st (.inl code)
+          lowerImpureStepPure fuel ctx (st.defaultState ctx discr?) (.inl code)
         | .ctorAlt info code _ => do
           let condTy := st.getVarType condVar
           let savedFVars := st.fvarMap
           let savedActive := st.activeCtor
           let savedJps := st.jpDecls
+          let savedExcl := st.excluded
           let stIn := match discr?.bind st.lookupFVar? with | some dv => st.setActiveCtor dv info.name | none => st
           let (yesCode, st1) ← lowerImpureStepPure fuel ctx stIn (.inl code)
-          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps }
-          let (noCode, st2) ← lowerImpureStepPure fuel ctx st1Restored (.inr (condVar, isBool, idx + 1, discr?, rest))
+          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl }
+          -- H3.2-C12-SHARED: on the "no" path the heap scrutinee is not built by `info.name`.
+          let stNo := match discr?.bind st.lookupFVar? with
+            | some dv => st1Restored.addExcluded dv info.name | none => st1Restored
+          let (noCode, st2) ← lowerImpureStepPure fuel ctx stNo (.inr (condVar, isBool, idx + 1, discr?, rest))
           if isBool || lnirTypeEq condTy .i1 then
             let (branched, _) := lowerTagBranchPure condVar condTy info.cidx isBool 0 yesCode noCode
             return (branched, st2)
@@ -1142,8 +1207,9 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
           let savedFVars := st.fvarMap
           let savedActive := st.activeCtor
           let savedJps := st.jpDecls
+          let savedExcl := st.excluded
           let (yesCode, st1) ← lowerImpureStepPure fuel ctx st (.inl code)
-          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps }
+          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl }
           let (noCode, st2) ← lowerImpureStepPure fuel ctx st1Restored (.inr (condVar, isBool, idx + 1, discr?, rest))
           if isBool || lnirTypeEq condTy .i1 then
             let (branched, _) := lowerTagBranchPure condVar condTy cidx isBool 0 yesCode noCode
@@ -1400,10 +1466,11 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         let savedFVars := st1.fvarMap
         let savedActive := st1.activeCtor
         let savedJps := st1.jpDecls
+        let savedExcl := st1.excluded
         let stIn := applyJpParamMapPure st1 binds
         let (bodyCode, stOut) ← lowerImpureStepPure fuel ctx stIn (.inl jpBody)
         return (wrapJpCallBindsPure binds bodyCode,
-          { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps })
+          { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl })
 
 /-- Lower a real `Lean.Compiler.LCNF.Code .impure` block in pure `RealBridgeState`. -/
 def lowerRealLCNFCode (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState)

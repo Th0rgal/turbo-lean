@@ -18,6 +18,8 @@ structure BridgeStateInv (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv) : 
   fvar_inj  : ∀ x1 x2 vid, st.lookupFVar? x1 = some vid → st.lookupFVar? x2 = some vid → x1 = x2
   jp_sync   : ∀ j ps body, st.lookupJp? j = some (ps, body) →
                 lenv.jps j = some { params := ps, code := body }
+  /-- H3.2-C12-SHARED: the constructors ruled out by failed `.ctorAlt` tests agree. -/
+  fvar_excl : ∀ x vid, st.lookupFVar? x = some vid → lenv.excl x = st.getExcluded vid
 
 private theorem lnirTypeEqFuel_sound : ∀ fuel (a b : LNIRType), lnirTypeEqFuel fuel a b = true → a = b
   | 0, _, _, h => False.elim (by cases h)
@@ -231,6 +233,43 @@ theorem getActiveCtor_filter_ne (activeCtor : List (VarId × Lean.Name)) (vid w 
   unfold RealBridgeState.getActiveCtor?; dsimp only; congr 1
   apply find_filter_ne; intro a ha
   have haw : a.1 = w := beq_iff_eq.mp ha; subst haw; simp [bne, hw]
+
+/-- H3.2-C12-SHARED: dropping the exclusions of `vid` keeps those of every other variable. -/
+theorem getExcluded_filter_ne (excl : List (VarId × List Lean.Name)) (vid w : VarId) (hw : w ≠ vid) :
+    RealBridgeState.getExcluded { excluded := excl.filter (fun (v, _) => v != vid) } w =
+      RealBridgeState.getExcluded { excluded := excl } w := by
+  unfold RealBridgeState.getExcluded; dsimp only; congr 2
+  apply find_filter_ne; intro a ha
+  have haw : a.1 = w := beq_iff_eq.mp ha; subst haw; simp [bne, hw]
+
+/-- H3.2-C12-SHARED: dropping the exclusions of `vid` leaves none for `vid`. -/
+theorem getExcluded_filter_self (excl : List (VarId × List Lean.Name)) (vid : VarId) :
+    RealBridgeState.getExcluded { excluded := excl.filter (fun (v, _) => v != vid) } vid = [] := by
+  unfold RealBridgeState.getExcluded; dsimp only
+  have hnone : ∀ (l : List (VarId × List Lean.Name)),
+      (l.filter (fun (w, _) => w != vid)).find? (fun (w, _) => w == vid) = none := by
+    intro l; induction l with
+    | nil => rfl
+    | cons hd tl ih =>
+      rcases hd with ⟨v, c⟩; dsimp only [List.filter]
+      cases hvu : (v != vid)
+      · exact ih
+      · dsimp only [List.find?]
+        have hvu' : (v == vid) = false := by revert hvu; simp [bne]
+        rw [hvu']; exact ih
+  rw [hnone]; rfl
+
+theorem getExcluded_addExcluded (st : RealBridgeState) (vid w : VarId) (c : Lean.Name) :
+    (st.addExcluded vid c).getExcluded w = if w == vid then c :: st.getExcluded vid else st.getExcluded w := by
+  unfold RealBridgeState.addExcluded
+  conv => lhs; unfold RealBridgeState.getExcluded
+  dsimp only; rw [assoc_find_cons]
+  cases w == vid <;> rfl
+
+/-- `getExcluded` depends only on the `excluded` field. -/
+theorem getExcluded_congr (st st' : RealBridgeState) (h : st'.excluded = st.excluded) (w : VarId) :
+    st'.getExcluded w = st.getExcluded w := by
+  unfold RealBridgeState.getExcluded; rw [h]
 
 private theorem u64_and_allOnes (x : UInt64) : (x &&& 0xFFFFFFFFFFFFFFFF) = x :=
   UInt64.eq_of_toBitVec_eq BitVec.and_allOnes
