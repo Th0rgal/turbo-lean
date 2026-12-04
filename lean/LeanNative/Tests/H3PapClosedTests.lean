@@ -222,8 +222,16 @@ private def lower (n : Name) (allowRcAdt : Bool) (allowClosures : Bool)
     "M7: arity mismatch (1 vs 0) must return none"
   expect (auxDeclStage1DSigClass env .x86_64 true [] [ImpureType.uint64] u64 ImpureType.uint64 == none)
     "M7: arity mismatch (0 vs 1) must return none"
-  expect (auxDeclSlotClass env .x86_64 true ba ImpureType.object == none)
-    "M7: ByteArray slice stays inadmissible"
+  -- H3.2-BA-SIG (Slice 27): a hosted `ByteArray` parameter with an object impure type is boxed
+  -- heap-free; a return, a non-object impure type, or an embedded target stays inadmissible.
+  expect (auxDeclSlotClass env .x86_64 true ba ImpureType.object == some false)
+    "M7: hosted ByteArray parameter is boxed heap-free"
+  expect (auxDeclSlotClass env .x86_64 true ba ImpureType.object (isRet := true) == none)
+    "M7: ByteArray return stays inadmissible"
+  expect (auxDeclSlotClass env .x86_64 true ba ImpureType.uint8 == none)
+    "M7: ByteArray with a non-object impure type stays inadmissible"
+  expect (auxDeclSlotClass env .thumbv6m true ba ImpureType.object == none)
+    "M7: embedded ByteArray stays inadmissible"
   expect (auxDeclSlotClass env .x86_64 true pair ImpureType.object == none)
     "M7: scalar tuple stays inadmissible"
   for (label, e) in [("UInt64 → Prop", arrow u64 (mkSort .zero)),
@@ -257,12 +265,18 @@ private def lower (n : Name) (allowRcAdt : Bool) (allowClosures : Bool)
     ("String", mkConst ``String, ImpureType.object),
     ("Array Nat", mkApp (mkConst ``Array) (mkConst ``Nat), ImpureType.object),
     ("lcAny", mkConst ``lcAny, ImpureType.tobject),
-    ("ByteArray", mkConst ``ByteArray, ImpureType.object),
     ("Int64", mkConst ``Int64, ImpureType.uint64)
   ]
   for c in [false, true] do
     for (label, mTy, iTy) in nonClosures do
       expect (auxDeclSlotClass env .x86_64 c mTy iTy == auxDeclSlotClassS22 env .x86_64 c mTy)
         s!"M9: non-closure {label} (allowClosures={c}) must match Slice 22 exactly"
+    -- H3.2-BA-SIG (Slice 27): a `ByteArray` return, or a parameter on an embedded target, still
+    -- matches Slice 22; only a hosted `ByteArray` parameter deviates.
+    let ba := mkConst ``ByteArray
+    expect (auxDeclSlotClass env .x86_64 c ba ImpureType.object (isRet := true) ==
+        auxDeclSlotClassS22 env .x86_64 c ba) s!"M9: ByteArray return (allowClosures={c}) matches Slice 22"
+    expect (auxDeclSlotClass env .thumbv6m c ba ImpureType.object ==
+        auxDeclSlotClassS22 env .thumbv6m c ba) s!"M9: embedded ByteArray (allowClosures={c}) matches Slice 22"
 
 end LeanNative.Tests.H3PapClosedTests

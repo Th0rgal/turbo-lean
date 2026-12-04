@@ -26,6 +26,7 @@ import LeanNative.Proofs.H3.PapClosed
 import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
+import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1496,9 +1497,51 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_default_rejected
   , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_msg_rejected
   , ``LeanNative.Proofs.H3.PanicBridge.panicFn_arity_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_not_allowBoxed
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_embedded
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_ret
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_embedded_targets
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_floatArray
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_hosted_param
+  , ``LeanNative.Proofs.H3.BaSigBridge.sigSlotClass_ba_branch_gated
+  , ``LeanNative.Proofs.H3.BaSigBridge.slot_class_ba_only_deviation
+  , ``LeanNative.Proofs.H3.BaSigBridge.slot_class_loose_unchanged
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_ba_not_stage1D
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_ba_embedded
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_ba_stage1D_hosted
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_floatArray
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_unboxed_kept
+  , ``LeanNative.Proofs.H3.BaSigBridge.aux_ba_param_obj
+  , ``LeanNative.Proofs.H3.BaSigBridge.aux_ba_branch_needs_obj
+  , ``LeanNative.Proofs.H3.BaSigBridge.aux_ba_branch_not_ret
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParamAdmit_owned_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParamAdmit_borrowed
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParam_unboxed
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParam_not_ba
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParam_none
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_dec_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_inc_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_return_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_ctor
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_pap
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_fvar
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_fap
+  , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_fap
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_zero
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_zero
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_byteArray
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_lcAny
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_lcErased
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_bvar
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_fvar
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_forall
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_ground
+  , ``LeanNative.Proofs.H3.BaSigBridge.calleeRet_none
+  , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_oproj
+  , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_fvar_app
   ]
 
-#guard auditedTheoremNames.length == 1538
+#guard auditedTheoremNames.length == 1580
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

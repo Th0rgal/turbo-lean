@@ -602,6 +602,17 @@ Gates: `LeanNative.Tests.H31RecursiveCorpusTests` (eval-lcnf parity, ownership b
 malformed helper calls fail closed), and `scripts/h31_native_differential.py --self-test` in
 `99_heapobj_sanitizers.sh`. Slice 2: whole-module shared context, raw `reset`/`reuse`, atomic RC release.
 
+**Phase-3 prerequisite (`dec_obj` on non-constructor objects).** `lean_native_dec_obj`
+(`Backend/LLVM.lean`, emitted by `emitRefCountOp`) treats every object as a constructor: it reads
+`m_other` as `num_objs` and releases that many fields. On a `LeanScalarArray` (`m_tag` 248, e.g. a
+`ByteArray`) `m_other` is `elem_size`, and on any other non-constructor object (`m_tag >
+LeanMaxCtorTag` = 243) the field layout differs, so the release is undefined behaviour. Until
+`dec_obj` checks `m_tag <= LeanMaxCtorTag` and dispatches the other kinds to the runtime, no
+non-constructor object may reach it. Slice 27 (`H3.2-BA-SIG`, §6.1) enforces this for `ByteArray` at
+ingestion, by admitting only borrowed parameters that are never `inc`/`dec`/`del`ed, returned or
+stored. Adding that tag check is a prerequisite for any Phase-3 slice that admits an owned
+`ByteArray`, `FloatArray`, `String`, `Array` or closure parameter into RC-managed Stage 1D code.
+
 ### H3.5 Accelerator runner (landed, 0 passes kept)
 
 Untrusted search (`AccelProposer`) proposes a target and a `RewriteCert` per scalar site; `runAccelCode`
@@ -1675,6 +1686,104 @@ gate lowered 89 `macroRules` rows unsoundly: all of them reach the library copie
 `panic._at_.Lean.extractImported.spec_0` (default the closed constant
 `instInhabitedMacroScopesView`). The gate keeps them rejected. `std_init_data` is also
 unchanged (`rejected` 1,358, `lowered_unproved` 281; ceiling 281).
+
+**Slice 27 (`H3.2-BA-SIG`, Stage 1D `ByteArray` parameters).** A `ByteArray` parameter was a
+`.sarray .i8` slice, which is only legal in Stage 1B. A Stage 1D declaration (heap ADTs under
+`--allow-rc-adt-llvm`) that also took a `ByteArray` was rejected as a non-scalar parameter. Slice 27
+admits such a parameter as a boxed `.objPtr` at three sites, each gated on
+`!arch.isFreestandingEmbedded`:
+
+- the kernel classifier: `stage1DByteArrayParamSlot arch dom allowBoxed isRet` makes
+  `stage1DSigSlotClass` return `some false` (boxed and heap-free) for a hosted `ByteArray`
+  parameter under `allowBoxed`;
+- `auxDeclSlotClass`: the same for compiler-generated declarations, and only when the impure type is
+  `obj`/`tobj`;
+- `recoverParamType (embedded := false)`: keeps the impure `.objPtr` instead of recovering the
+  `.sarray .i8` slice, and only for Stage 1D.
+
+A return is never admitted: `isRet := true` rejects a `: ByteArray` result in both classifiers. A
+`FloatArray` keeps its `.sarray .f64` slice, and a Stage 1D `FloatArray` stays rejected. Without
+`allowBoxed`, and on `thumbv6m`/`thumbv8mMain`/`riscv32imac`, every classifier is unchanged. Because
+a `.objPtr` `ByteArray` is not a slice, `sliceInScope` registers the existing
+`lean_native_rt_byte_array_size` shim for its `ByteArray.size` reads.
+
+**Ownership gate.** This is the Phase-3 `dec_obj` prerequisite of §4 (H3.1 Slice 1): an owned
+`ByteArray` must never reach `lean_native_dec_obj`. Ingestion therefore checks two things:
+
+- `baParamAdmit`: a boxed `ByteArray` parameter must be borrowed (`@&`), or ingestion fails with
+  "requires borrow `@&`". The mask is computed on the aligned mono signature (`baParamMaskM`); a
+  misaligned signature fails closed.
+- `checkBaBorrowOnlyM`: a total, fuel-bounded walk of the body (`baBorrowOnly`). It tracks the
+  parameter and, once a parameter is tracked, every binder that may hold an owned `ByteArray`
+  (`baTrackLet`): the result of a call whose result may be or contain one, the result of a closure
+  application, and an object projection of a tracked binder. It rejects any of the following on a
+  tracked binder: an `inc`, `dec` or `del`; a `return` or `jmp`; an `oset`; or a
+  `ctor`/`pap`/`reuse`/`reset`/alias let that escapes it.
+- `calleeMayReturnBaM` decides "may be or contain" fail-closed, from the callee's mono type (peeled
+  by its arity) or, without one, its kernel type peeled by its impure arity; a missing callee is
+  tracked. `exprMayContainBa` answers `false` only on positive evidence: a proposition or a type, a
+  ground type (`Bool`, `UInt*`, `USize`, `Float`, `Float32`, `Char`, `Unit`, `PUnit`, `Nat`, `Int`,
+  `String`), `Void`, or an inductive whose constructor fields, instantiated with the actual type
+  arguments, recursively cannot (`List Nat`, `Option Nat`, `Nat × Nat`). A definition is unfolded
+  (`abbrev Bytes := ByteArray`). It answers `true` on `ByteArray`, `lcErased`, `lcAny`, a type
+  variable, a function type, an opaque, axiom or missing constant, and fuel exhaustion. A review
+  reproduced the bypass this closes: the first version only tracked callees whose return type was
+  literally `ByteArray`, so `let b2 := borrowId._redArg b` (`lcAny → lcAny`) stored an owned
+  `ByteArray` in `Option.some`, and a caller's `dec` of the resulting `Option ByteArray` reached
+  `@lean_native_dec_obj` (SIGSEGV).
+
+`Proofs/H3/BaSigBridge.lean` (42 audited theorems, 42/42 `strict-proofs`, `AxiomAudit` 1,538 →
+1,580, `CertChecker`, `ci_verify.sh`) proves:
+
+- the gate: not without `allowBoxed`, never embedded (all three targets), never a return, never a
+  `FloatArray`;
+- that the only deviation from the Slice 21 slot classifier is the hosted `ByteArray` parameter
+  branch (`slot_class_ba_only_deviation`);
+- the `recoverParamType` cases;
+- that owned parameters are rejected;
+- the `baBorrowOnly` rejections of `dec`/`inc`/`return`, escaping `ctor`/`pap`/`fvar` lets and
+  fuel 0;
+- that `exprMayContainBa` fails closed on fuel 0, `ByteArray`, `lcAny`, `lcErased`, type variables
+  and function types, and that a missing callee type is tracked (`calleeRet_none`); the tracking of
+  object projections and closure applications.
+
+`ClosureSig`'s and `PapClosed`'s Slice 21/22 agreement theorems now carry the hypothesis that the slot
+is not this branch. `Tests/H3BaSigTests.lean` kills these mutants:
+
+- a lost Stage 1B slice;
+- an owned (`baDrop`, also with forced `@&`), escaping (`baEsc`) or owned-slot (`baOwnedSlot`)
+  `ByteArray`;
+- a Stage 1D `FloatArray`;
+- a `ByteArray` return;
+- `@[export]`;
+- an embedded boxed slot;
+- an owned `ByteArray` through a polymorphic callee (`baDirectDec`, `borrowId._redArg`), returned
+  in an `Option ByteArray` and `dec`ed by the caller (`baCallerDecsIt`), or through an alias
+  (`baAlias`, `abbrev Bytes := ByteArray`).
+
+It also lowers `baOptNat` end to end; its only runtime call is `lean_native_rt_byte_array_size`. The
+owned and escaping gate rejections count in the `non_scalar_object` bucket.
+
+Measured on pinned `con-leche` (onto Slice 26 `e15e7e76`):
+
+- `rejected`: 987 → 934 (-53); 52 rows moved to `lowered_unproved` (34,746 → 34,798; 7,759 → 7,811
+  without pin tables) and 1 to `proved_arr` (269 → 270). Every other proved count is unchanged.
+  `timeout` is 0, with 0 rows lost and 0 non-rejected rows moved.
+- All 53 admitted rows take only borrowed (`@&`) `ByteArray` parameters; none is owned.
+- source `fully_lowered`: 1,351 → 1,403 / 1,875 (+52), `partly_lowered`: 332 → 309,
+  `fully_proved_with_lib`: 234 → 235.
+- Rejected buckets: `non_scalar_object` 561 → 516, `closure_pap` 223 → 220, `string` 5 → 0,
+  `reset_reuse` 1 → 0, `other` 63 → 64.
+- Rows that hold an owned `ByteArray` are conservatively rejected, for example
+  `ConLeche.Frontend.liftRes` and `ConLeche.windowsOf`. The latter `inc`s the result of
+  `ByteArray.empty`.
+- The fail-closed callee check rejects 17 rows that the first version admitted (13
+  `lowered_unproved`, 4 `proved_arr`), for example `ConLeche.Frontend.TB.get._redArg`. They track
+  the result of a polymorphic callee (`Array.getInternalBorrowed : … → lcAny`) once a `ByteArray`
+  parameter is present and then `inc` it, so the gate cannot prove it is not a `ByteArray`.
+- `std_init_data`: `rejected` 1,358 → 1,357 and `lowered_unproved` 281 → 282 (ceiling 281 → 282).
+  The one row is `ByteArray.toList`, whose `@&bs` reaches only `ByteArray.size`/`get!` and the
+  borrowed `toList.loop` slot.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,

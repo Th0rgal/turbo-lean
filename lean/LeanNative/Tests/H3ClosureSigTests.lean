@@ -181,8 +181,16 @@ private def arrow (a b : Expr) : Expr := .forallE `x a b .default
     expect (!isKnownClosureSigSlotExpr env e) s!"M5: {label} is not a closure"
     expect ((← slot e true true) == (← slot e false true)) s!"M5: {label} class unchanged by closures"
   expect ((← slot pair true true) == some false) "M5: a scalar pair stays heap-free"
-  expect ((← slot (mkConst ``ByteArray) true true) == none) "M5: ByteArray stays inadmissible"
-  expect ((← sigClass ``cloBytes true true) == none) "M5: cloBytes stays inadmissible"
+  -- H3.2-BA-SIG (Slice 27): a hosted `ByteArray` parameter is a boxed heap-free slot; a return and
+  -- a freestanding embedded slot stay inadmissible.
+  expect ((← slot (mkConst ``ByteArray) true true) == some false) "M5: hosted ByteArray parameter"
+  expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) true true (isRet := true) == none)
+    "M5: a ByteArray return stays inadmissible"
+  expect (stage1DSigSlotClass env .thumbv6m (mkConst ``ByteArray) true true == none)
+    "M5: an embedded ByteArray stays inadmissible"
+  expect ((← sigClass ``cloBytes true true) == some true) "M5: cloBytes is heap through its closure"
+  expect (stage1DSignatureClass env .thumbv6m (← getConstInfo ``cloBytes).type true true == none)
+    "M5: cloBytes stays inadmissible on an embedded target"
 
 /-! ## M6: erased types (Prop, Sort, Unit, lcErased, type formers) are never closures -/
 

@@ -312,6 +312,18 @@ def verifiedTheoremRegistry : List String :=
     "panic_admit_exact", "panicRetTy_scalar_rejected", "panicFn_obj_spec", "panicFn_scalar_spec",
     "panicFn_returns_default", "panicFn_inc_default", "panicFn_bad_default_rejected",
     "panicFn_bad_msg_rejected", "panicFn_arity_rejected"]
+  let baSigBridge := [
+    "baSlot_not_allowBoxed", "baSlot_embedded", "baSlot_ret", "baSlot_embedded_targets",
+    "baSlot_floatArray", "baSlot_hosted_param", "sigSlotClass_ba_branch_gated",
+    "slot_class_ba_only_deviation", "slot_class_loose_unchanged", "recover_ba_not_stage1D",
+    "recover_ba_embedded", "recover_ba_stage1D_hosted", "recover_floatArray", "recover_unboxed_kept",
+    "aux_ba_param_obj", "aux_ba_branch_needs_obj", "aux_ba_branch_not_ret",
+    "baParamAdmit_owned_rejected", "baParamAdmit_borrowed", "baParam_unboxed", "baParam_not_ba",
+    "baParam_none", "baBorrowOnly_dec_rejected", "baBorrowOnly_inc_rejected",
+    "baBorrowOnly_return_rejected", "baEscapes_ctor", "baEscapes_pap", "baEscapes_fvar",
+    "baEscapes_fap", "baTrackLet_fap", "baBorrowOnly_zero",
+    "baMay_zero", "baMay_byteArray", "baMay_lcAny", "baMay_lcErased", "baMay_bvar", "baMay_fvar",
+    "baMay_forall", "baMay_ground", "calleeRet_none", "baTrackLet_oproj", "baTrackLet_fvar_app"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -405,6 +417,7 @@ def verifiedTheoremRegistry : List String :=
   (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
   (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
   (panicBridge.map ("LeanNative.Proofs.H3.PanicBridge." ++ ·)) ++
+  (baSigBridge.map ("LeanNative.Proofs.H3.BaSigBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
