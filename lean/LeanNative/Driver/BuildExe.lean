@@ -136,6 +136,21 @@ def buildExeLLVMGate? (rawMod optMod : LNIRModule) (arch : TargetArch := .host)
   ((LeanNative.Backend.LLVM.findUnsupportedLLVMCallWith? allowRcAdt optMod arch).map fun (d, c) =>
     s!"[lean-native] build-exe: unsupported external or non-scalar call '{c}' in '{d}'")
 
+/-- Native host-tuning flag for the executable build's clang invocation: Apple
+    clang rejects `-march=native` on arm64, so Apple AArch64 hosts
+    (`.macosArm64`) take `-mcpu=native`; every other host arch keeps
+    `-march=native` (Apple clang accepts it on Intel darwin, and the Linux
+    hosts always used it). Keyed on the host `TargetArch` rather than on a
+    platform-string probe so the Apple-arm64 branch cannot go silently dead
+    now that `TargetArch.host` maps Apple hosts to the macOS members. -/
+def nativeTuneFlagFor (hostArch : TargetArch) : String :=
+  if hostArch.isApple && hostArch.isAArch64 then "-mcpu=native" else "-march=native"
+
+#guard nativeTuneFlagFor .macosArm64 == "-mcpu=native"
+#guard nativeTuneFlagFor .macosX86_64 == "-march=native"
+#guard nativeTuneFlagFor .arm64 == "-march=native"
+#guard nativeTuneFlagFor .x86_64 == "-march=native"
+
 /-- Full LCNF-to-Executable builder (`buildNativeExecutable` / `buildExecutableFromLeanFile`). -/
 def buildNativeExecutable (filePath : String) (outBin : String) (optLevel : String := "-O3")
     (cliArgs : List String := []) : IO (LNIRModule × String) := do
@@ -185,8 +200,9 @@ def buildNativeExecutable (filePath : String) (outBin : String) (optLevel : Stri
     if clangCmd == tcClang.toString then #[s!"-isystem{clangIncDir}"] else #[]
 
   let isDarwinHost := (System.Platform.target.splitOn "darwin").length > 1 || (System.Platform.target.splitOn "apple").length > 1
-  -- Apple clang on arm64 rejects `-march=native`; use `-mcpu=native` there.
-  let nativeTuneFlag := if isDarwinHost && hostArch == .arm64 then "-mcpu=native" else "-march=native"
+  -- Apple clang on arm64 rejects `-march=native`; `nativeTuneFlagFor` picks `-mcpu=native`
+  -- there, keyed on `hostArch` (`.macosArm64` on Apple arm64 hosts since the host-mapping flip).
+  let nativeTuneFlag := nativeTuneFlagFor hostArch
   let clangEmitOut ← IO.Process.output {
     cmd  := clangCmd
     args := #["-S", "-emit-llvm", optLevel, "-Xclang", "-disable-llvm-passes", "-DNDEBUG", nativeTuneFlag, s!"-I{incDir}", s!"-I{runtimeDir}"] ++ extraIncArgs ++ #[cPath, "-o", rawLlPath]
