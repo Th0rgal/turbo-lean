@@ -108,6 +108,9 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # H3.2-A2 (raw `size_t` and allocation Array shims): `batteries` moves 37 more declarations out
 # of rejected (1417 -> 1380), all calling an A2 entry covered by `lowerRealLCNFDecl_sound_nat_arr_a2`,
 # so they count as `lowered_unproved` (222 -> 259); the proved floors are unchanged.
+# H3.2-X Slice 10 (`String` callee shims, exact `mixHash`, private library closure): `batteries`
+# moves 2 more declarations out of rejected (1380 -> 1378); they count as `lowered_unproved`
+# (259 -> 261); the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -133,7 +136,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 259,
+            "max_lowered_unproved": 261,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 99},
         "c2": {
@@ -202,8 +205,9 @@ RATCHET_TOP_BLOCKERS = 10
 _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
-    "lean/LeanNative/IR/Bridge.lean": "c303d322424417a50d983027cb94d05a0ab18960422321084cd14dabe7641d14",
-    "lean/LeanNative/IR/RealLCNFBridge.lean": "bfce07da0e7d387e466b07c21a941471c491ad4674cacc7da92d3da5e8f51a8c",
+    "lean/LeanNative/IR/Bridge.lean": "6e06a6767a74286fb98ad6d673f45424039fe3f2a1d1b02d750becd2c9f96cd7",
+    "lean/LeanNative/IR/BoxedWrapper.lean": "bf275a2857d086ab6a9e7a8fa889436b1351022b8858bab85784467ebce03a8b",
+    "lean/LeanNative/IR/RealLCNFBridge.lean": "a9671b10b8f41e4af137c24de625eafb2cf530721070d60a9a19168dd2a85dd4",
     "lean/LeanNative/IR/RealLCNFSemantics.lean": "63532bf2396952098efcabe980b743b5ae77d1f6421b94b0c70b0e2f5440ae11",
     "lean/LeanNative/IR/RealLCNFShared.lean": "71bedceb71fe24f5ba04e5bfc3cd291dd5c31c7db718f0bc990601dd5e794ffc",
     "lean/LeanNative/IR/RealLCNFCallSemantics.lean": "8f1c6facbb263d4d9a41f9d6679cc2b0c20c385a0ca68a49311e84e5e77535e2",
@@ -222,17 +226,19 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/JpTag.lean": "751614820e9836646214a2f10f6b5982c249fe0c1b92bfa31f96786be487aebf",
     "lean/LeanNative/Proofs/RealLCNFBridge/LetValue.lean": "01e70f385b8b64a8db89f4c73974ddc704cd6def0bac74e6af2eb5eb58dedd89",
     "lean/LeanNative/Proofs/RealLCNFBridge/LocalCall.lean": "8e672f7200434b4144d9fd763916e3b8c89aef3c46df1a877e5abe1ab640ced0",
+    "lean/LeanNative/Proofs/RealLCNFBridge/RecModule.lean": "8a47247cac8ef8d285cd5706795226a95041e4dbbcc3fb5715d75f57bcedf081",
     "lean/LeanNative/Proofs/RealLCNFBridge/Scalar.lean": "af339f3f7973175264d0a99a9248b1974aaa8081750ee1b7adeddc180889f4fc",
     "lean/LeanNative/Proofs/RealLCNFBridge/StateInv.lean": "c3e07a90c52061ed3c96ba47bb22c1defc1ce4b9874e0785fbe679d68fca07de",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepCases.lean": "cbd9f23cb0132b409a1a0ac917b4824d1c462aa8694e5a639222487d406b5fb1",
     "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "d8d8d3f22d884694eb5bf0354e56ed72e288b7e63cb06327e3718d3646fecd07",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
-    "lean/LeanNative/IR/BridgeHelpers.lean": "1216446277d18a33a142b93126a706e065d08fdf821d87d223dffc5a59c9a0ef",
-    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "da2c366a5a6e9b40625658a336e9a3d542c9b3432a1e8f5d09d3f468828ba6b2",
+    "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
+    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "b875fa7a3bf39cbbdc35df8160583ecd29034b09fa1b775064838bf87d314b29",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "5cb39f4b3d5f6ca478619910ae63329d68d5a502dca88c89f947f3798911b2a8",
-    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "154a8a00bb083e18215e28bff6d532c5418cab110c635092d69ae9362c80d953",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "0d03895d0a2c89370cf0a96ddd175ee22ec23943a58d49fad3802a25cd2b2a09",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "7a29714abf93c289db292ffe28e2052d576e1df2a781e8572cf36e6a495b6a13",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "103de1a2bde1b133d9d1401331fb5d8206e3810f1de358a039f4ebe2a3edafc7",
+    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "f3382be45000665a32fd8dd939032f01518a40ceaa33c4c6515d3ec7e0649553",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -761,6 +767,21 @@ partial def callsClosureRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsClosureRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
+-- H3.2-X 10a′/10b: does the body call an admitted `String` operation or `mixHash`?
+-- Covered by `lowerRealLCNFDecl_sound_rt_all`, not by `lowerRealLCNFDecl_sound`.
+partial def callsStrRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
+        (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome
+      | _ => false) || callsStrRuntime k
+  | .fun d k _ | .jp d k => callsStrRuntime d.value || callsStrRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsStrRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsStrRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
 -- `target` is in a mutual cycle iff it is reachable from its own callees (self-edges are
 -- removed before the graph is built). Same search as a list-based walk, but the visited
 -- set is a hash set and the frontier an array stack, so one query is O(V + E): the
@@ -855,7 +876,7 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
         let hasCall := match d.value with
           | .code c => !(collectLocalCalleesInto localSet {} c).isEmpty
           | .extern _ => false
-        let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsClosureRuntime c | .extern _ => false
+        let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsClosureRuntime c || callsStrRuntime c | .extern _ => false
         if hasCall then callers := callers.push d.name
         else if usesNat then unp := unp + 1 else prv := prv + 1
       | .error e =>
@@ -867,8 +888,10 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
   -- included. `lowerRealLCNFDecl_sound_rt` quantifies over related call-table pairs
   -- (`FuncsRel`), but the one audited witness (`funcsRel_empty`) carries the empty source
   -- table, which sends every local call to `unsupportedCall`, so no audited theorem covers a
-  -- run that takes the call; the depth-indexed-tables lemma that made the one-entry self-call
-  -- module non-vacuous was retired with the `Proofs/H1` stack. These rows move back to
+  -- run that takes the call; the depth-indexed-tables lemma lives in
+  -- `Proofs/RealLCNFBridge/RecModule.lean` for the library-closure proofs, but it is not an
+  -- audited witness for these rows: this driver lowers each declaration under its own context,
+  -- not as one shared-context module. These rows move back to
   -- `proved` only when a non-empty audited witness (the staged whole-module
   -- `lowerRealLCNFDecl_soundR` in `Proofs/LowerRec.lean`) lands.
   unp := unp + callers.size

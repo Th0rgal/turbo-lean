@@ -14,6 +14,10 @@ import LeanNative.Proofs.H3.NatBridge
 import LeanNative.Proofs.H3.ArrayBridge
 import LeanNative.Proofs.H3.ClosureBridge
 import LeanNative.Proofs.H3.ArrayBridgeA2
+import LeanNative.Proofs.H3.ClosureBridgeC1b
+import LeanNative.Proofs.H3.MixHashBridge
+import LeanNative.Proofs.H3.StrBridge
+import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.LowerCalls
 import LeanNative.Proofs.LowerRec
 import LeanNative.Proofs.BackendProofs
@@ -1028,9 +1032,133 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Runtime.initClassOf_leanBody_noForeign
   , ``LeanNative.Proofs.H3.InitCallSoundness.initClassWith_sound
   , ``LeanNative.Proofs.H3.InitCallSoundness.mutantImplLeanBody_killed
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decRefVars_wrapBorrowDec
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decRefVars_wrapUnbox
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decRefVars
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.idxWhere_ge
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.idxWhere_nodup
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mem_idxWhere
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decBox_decAfter_disjoint
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decRef_nodup
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decs_borrowed
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_owned_not_dec
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i64
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_usize
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_f64
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_f32
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i8
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i16
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i32
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i1
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.wide_result_heap_boxed
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.narrow_result_tagged
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.wide_param_box_released
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.narrow_param_no_release
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_tail
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_params_length
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapper_call_args_length
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_name
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_decode
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_direct
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_name_ne
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl?_some
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl?_nil
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetBase?_boxed_local
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetBase?_boxed_external
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_boxed_external
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_eq
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_boxed_alias
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetBase?_mem
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_inv
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_funId
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_funId_lt
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_arity
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_arity
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_saturated_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_empty_ok
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.allocClosureRaw_empty_ok
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.allocClosureRaw_saturated_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.allocClosureRaw_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.boxed_alias_enters_wrapper
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.boxed_entry_ne_unboxed
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.funId_injective
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.external_boxed_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.uint64_ofNat_boxed_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerRealLCNFDecl_sound_closure_c1b
+  , ``LeanNative.Proofs.H3.MixHashBridge.funcsRel_or
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashShim_not_builtin
+  , ``LeanNative.Proofs.H3.MixHashBridge.funcsRel_mixHash
+  , ``LeanNative.Proofs.H3.MixHashBridge.lowerRealLCNFDecl_sound_mixHash
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSem_u64
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashExact_eq
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSem_obj_rejected
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSem_arity_rejected
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHash_r48_mutant_killed
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHash_swap_mutant_killed
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashExact_vec00
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashExact_vecMax
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSig_scalar
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashCalleeShim_only
+  , ``LeanNative.Proofs.H3.StrBridge.strSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.StrBridge.strSym_find_shim
+  , ``LeanNative.Proofs.H3.StrBridge.strBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.StrBridge.funcsRel_str
+  , ``LeanNative.Proofs.H3.StrBridge.lowerRealLCNFDecl_sound_str_callee
+  , ``LeanNative.Proofs.H3.StrBridge.strSym_shim_ne_mixHash
+  , ``LeanNative.Proofs.H3.StrBridge.strBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.StrBridge.funcsRel_str_mix
+  , ``LeanNative.Proofs.H3.StrBridge.lowerRealLCNFDecl_sound_str_mix
+  , ``LeanNative.Proofs.H3.StrBridge.strMixBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.StrBridge.natArrClosureBridgeFuncTable_none_of
+  , ``LeanNative.Proofs.H3.StrBridge.notOldShim_str
+  , ``LeanNative.Proofs.H3.StrBridge.notOldShim_mix
+  , ``LeanNative.Proofs.H3.StrBridge.natArrClosureBridgeFuncTable_str_none
+  , ``LeanNative.Proofs.H3.StrBridge.natArrClosureBridgeFuncTable_mix_none
+  , ``LeanNative.Proofs.H3.StrBridge.funcsRel_rt
+  , ``LeanNative.Proofs.H3.StrBridge.lowerRealLCNFDecl_sound_rt_all
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeRetTy_utf8ByteSize
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeRetTy_length
+  , ``LeanNative.Proofs.H3.StrBridge.utf8ByteSize_i64_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeRetTy_decEq
+  , ``LeanNative.Proofs.H3.StrBridge.strBoxNat_small
+  , ``LeanNative.Proofs.H3.StrBridge.strBoxNat_big_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.strSigBorrows_append
+  , ``LeanNative.Proofs.H3.StrBridge.append_owned_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.append_admitted
+  , ``LeanNative.Proofs.H3.StrBridge.str_leanBody_reason_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.str_unknown_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeAdmit_shim
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_head
+  , ``LeanNative.Proofs.H3.LibClosure.ne_of_head?
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_ne_stock
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_ne_lean
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_not_builtin
+  , ``LeanNative.Proofs.H3.LibClosure.stock_symbol_mutant_killed
+  , ``LeanNative.Proofs.H3.LibClosure.libCalleeAdmit_iff
+  , ``LeanNative.Proofs.H3.LibClosure.implementedBy_not_admitted
+  , ``LeanNative.Proofs.H3.LibClosure.extern_not_admitted
+  , ``LeanNative.Proofs.H3.LibClosure.libCalleeAdmit_noForeign
+  , ``LeanNative.Proofs.H3.LibClosure.libClosureAccepts_sound
+  , ``LeanNative.Proofs.H3.LibClosure.implementedBy_member_rejected
+  , ``LeanNative.Proofs.H3.LibClosure.unlowered_member_rejected
+  , ``LeanNative.Proofs.H3.LibClosure.open_closure_rejected
+  , ``LeanNative.Proofs.H3.LibClosure.transitive_mutant_killed
+  , ``LeanNative.Proofs.H3.LibClosure.libCopyMetadata_fresh
+  , ``LeanNative.Proofs.H3.LibClosure.closed_copy_not_global
+  , ``LeanNative.Proofs.H3.LibClosure.moduleCallees_lib
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib
+  , ``LeanNative.Proofs.H3.LibClosure.moduleFuncTableWith_isSome_name
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFModule_names
+  , ``LeanNative.Proofs.H3.LibClosure.funcsRel_libRec
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib_over
+  , ``LeanNative.Proofs.H3.LibClosure.shim_find_none
+  , ``LeanNative.Proofs.H3.LibClosure.rtPrefix_head
+  , ``LeanNative.Proofs.H3.LibClosure.rtBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib_rt
   ]
 
-#guard auditedTheoremNames.length == 1066
+#guard auditedTheoremNames.length == 1190
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

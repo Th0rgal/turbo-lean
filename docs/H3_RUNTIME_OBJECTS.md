@@ -680,15 +680,15 @@ covered by `lowerRealLCNFDecl_sound_nat_arr`, and is never folded into `proved` 
 with `Nat` and `Array` calls. It is covered by `lowerRealLCNFDecl_sound_nat_arr_closure`, and is never
 folded into the other `proved*` statuses.
 
-| view | LCNF decls | proved | proved_nat | proved_arr | proved_closure | lowered_unproved | rejected | mutual_cycle | timeout |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| all 124 modules | 41,578 | 3,325 | 100 | 227 | 924 | 31,348 | 5,558 | 96 | 0 |
-| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 227 | 924 | 4,361 | 5,558 | 96 | 0 |
+| view | LCNF decls | proved | proved_nat | proved_arr | proved_closure | proved_str | proved_lib | lowered_unproved | rejected | mutual_cycle | timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| all 124 modules | 41,578 | 3,325 | 100 | 227 | 924 | 21 | 118 | 32,641 | 4,126 | 96 | 0 |
+| without `ConLeche.Kernel.NatOpPins` | 14,415 | 3,149 | 100 | 227 | 924 | 21 | 118 | 5,654 | 4,126 | 96 | 0 |
 
 `NatOpPins` is a generated certificate-pin table (26,603 lowered `_closed_N` ground constants); it is
 excluded from the headline view exactly as `CON_LECHE_MODULE_PREFIXES` excludes it. Rejections by
-bucket (without pin tables): non-scalar object 3,129, big `Nat` 778, closure/pap 753, erased
-argument 438, signed integer 307, external call 99, other 42, string 11, reset/reuse (`isShared`) 1.
+bucket (without pin tables): non-scalar object 2,864, erased argument 451, closure/pap 404, signed
+integer 307, other 46, external call 42, string 11, reset/reuse (`isShared`) 1, big `Nat` 0.
 There are no timeouts. The first run had two, `ConLeche.Frontend.keyAt` and `lit10` (`Scan.Fast`),
 scalar byte-dispatch chains of join points. The bridge inlines every `jmp`, so their lowered size
 doubles per level, and the driver lowered each body twice with a quadratic `varTypes` list. The driver
@@ -698,9 +698,10 @@ jp-inlined size exceeds `jpExpansionBudget` = 100,000 nodes before lowering it. 
 (about 1.2·10¹² nodes) and 17 already-rejected declarations, which now report this reason (bucket
 `other`). Native `joinPt`/`jump` lowering would remove the blowup itself.
 
-Attributed to the 1,875 source-level computational declarations of the census: 586 are fully lowered
+Attributed to the 1,875 source-level computational declarations of the census: 722 are fully lowered
 (every LCNF declaration they generate lowered), 107 of them fully proved (137 counting `proved_nat`,
-156 counting `proved_nat` and `proved_arr`, 158 also counting `proved_closure`), and 839 partly lowered.
+156 counting `proved_nat` and `proved_arr`, 158 also counting `proved_closure`, 160 also counting
+`proved_str`, 169 also counting `proved_lib`), and 790 partly lowered.
 The remaining H3.2 families exist as proved, table-backed fragments (`Runtime/*Lowering.lean`) but are
 not yet reached from `RealLCNFBridge`, which is why `proved_modulo_runtime` is 0 and not reported.
 
@@ -810,11 +811,11 @@ construct moved to non-scalar object (+64), external call (+27), closure/pap (+2
 function-typed parameter or let is a closure object (`.objPtr`). `let x := f a₁ … aₙ` on a closure
 `f` (1 ≤ n ≤ 16) lowers to a call of the synthetic callee `closureApplyCallee n`, mapped to the
 non-extern shim `lean_native_rt_apply_n` (`ClosureRtSym`, `rtApplyK`). `let x := pap g a₁ … aₙ` for a
-local target `g` of known impure arity `k` (`ctx.papTargets`, `0 < n < k ≤ 65535`, `funId` = index in
+local target `g` of known impure arity `k` (`ctx.papTargets`, `0 ≤ n < k ≤ 65535` since H3.2-C1b Slice 9, `funId` = index in
 the local declaration list) lowers to `lean_alloc_closure(funId, k, n)` followed by one
 `lean_closure_set` per argument. Erased arguments are boxed as `lean_box(0)`, not dropped, matching
 stock `EmitC` and `evalJpArg`, so `apply_n` counts every argument. External `pap` targets (no known
-signature arity), saturated or empty `pap`s and `apply_n` with n > 16 stay fail-closed, and the LLVM
+signature arity), saturated `pap`s and `apply_n` with n > 16 stay fail-closed, and the LLVM
 backend has no lowering for the closure shims. `lowerClosureApply_sound` and `lowerPap_sound`
 (`Proofs/RealLCNFBridge/ClosureStep.lean`) are new arms of `lowerLetStep_sound`, used only when the
 closure condition holds; `RealLCNFBridgeProofs.lean` is byte-identical.
@@ -857,6 +858,152 @@ source declarations rose from 526 to 586. The erased-argument bucket fell from 9
 Declarations that get past their `Array` call and fail on a later construct moved to non-scalar object
 (+60), external call (+5) and closure/pap (+3). In `scripts/lcnf_coverage.py`, `batteries` moves 37
 declarations out of `rejected` (1,417 → 1,380) into `lowered_unproved` (222 → 259).
+
+**H3.2-C1b Slice 9: empty `pap` and local `pap F._boxed`.** `lowerPapPure` now admits
+`0 ≤ n < k`: an empty `pap` (`num_fixed = 0`) lowers to `lean_alloc_closure(funId, k, 0)` with no
+`lean_closure_set`. A saturated `pap` (`n = k`) and a zero-arity target stay rejected, as
+`allocClosureRaw` rejects them (`lean.h:957`). `pap F._boxed` of a local `F` now resolves through
+`papTargetEntry?` (`IR/BoxedWrapper.lean`) to `F`'s own `funId` (its index in the local list) and
+arity, so the alias allocates and shifts no `funId`. With `allowClosures`, `ingestModuleDecls` appends
+one LNIR wrapper `closureBoxedSym funId` per partially applied local `F`, following the stock v4.35
+`F._boxed`. Its arity is `F`'s impure arity, erased parameters included. It unboxes every scalar
+parameter, releases the box of a `UInt64`/`USize`/`Float`/`Float32` parameter right after unboxing it,
+calls `F`, releases the object parameters `F` borrows, and boxes the result at its own width (heap for
+8-byte and float results, tagged otherwise). The pinned `ingestModuleDeclsWith` is unchanged. External
+`._boxed` targets (`UInt64.ofNat._boxed`, `Nat.decEq._boxed`) stay fail-closed, and so does the LLVM
+backend on closures. `Proofs/RealLCNFBridge/BoxedWrapper.lean` proves the wrapper's shape: each
+borrowed object and heap box is released exactly once and owned objects are not released, the result
+is heap boxed for wide scalars, `params.length = ps.length`, the entry symbol is
+`closureBoxedSym funId`, and the alias has the same `funId` and arity, with `funId < |locals|` and no
+entry for external `._boxed`. `Proofs/H3/ClosureBridgeC1b.lean` proves that empty `pap`s lower and
+saturated or zero-arity ones are rejected, both in the lowering and in `allocClosureRaw`, plus
+`funId` injectivity. Its declaration theorem `lowerRealLCNFDecl_sound_closure_c1b` reuses the C1a
+theorem unchanged. The tests in `RealLCNFBridgeTests.lean` kill the seven seeded mutants:
+- admitting `n = k` (M1);
+- skipping or doubling the borrowed release, observed on refcounts (M2);
+- tagging a wide box (M3);
+- a wrong alias `funId`, or a wrapper that re-enters its own entry instead of `F` (M4);
+- a fresh or shifted alias `funId` (M5);
+- dropping the erased parameter (M6);
+- admitting an external `._boxed` (M7).
+
+The con-leche driver names `F` as the local callee of `pap F._boxed`, and `mutual_cycle` still uses
+only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,136
+theorems (+54). Without pin tables, 417 declarations left `rejected` (5,558 → 5,141), all of them
+into `lowered_unproved` (4,361 → 4,778): 126 rejected `pap` arity and 291 rejected local
+`._boxed` targets. None regressed, and every `proved*` count is unchanged. Fully lowered source
+declarations rose from 586 to 619. The closure/pap bucket fell from 753 to 234. Declarations that now
+get past their `pap` and fail on a later construct moved to non-scalar object (+93), erased argument
+(+5) and external call (+4). The remaining closure/pap rejections are 96 `._boxed` targets outside
+the closure and 95 in Stage 1B; the rest are plain unknown targets.
+
+**H3.2-X Slice 10: exact `mixHash`, `String` callee shims, module-private library closure.**
+
+*10b.* `mixHash` (`@[extern "lean_uint64_mix_hash"]`) joins the `Init` runtime table:
+`initReasonOf mixHash` is now `runtime_table:lean_uint64_mix_hash`, and
+`benchmarks/h3_init_call_classes.json` moves it from `unsupported` to `tableEntry`.
+`Runtime/MixHash.lean` models it exactly (`mixHashExact`, transcribed from the pinned `lean.h`, with
+test vectors) behind the non-extern shim `lean_native_rt_uint64_mix_hash : (u64, u64) → u64`.
+`ByteArray.size`, `Nat.shiftRight` and `ByteArray.empty` stay fail-closed.
+
+*10a′.* Admitted `String` operations get callee shims (`Runtime/StrCallee.lean`), each with the
+`lean.h` arity and result type checked in `checkImpureLetTypesM`:
+- `utf8ByteSize` and `length` return a tagged `Nat` (`strBoxNat`; a result above the small-`Nat`
+  bound is an overflow error, never a wrong value);
+- `append` is `(owned, @&) → obj` and `push` is `(owned, UInt32) → obj`;
+- `decEq` and `decLt` return `i8`, and `hash` returns `u64`.
+
+`StrSym.sem` and `boxSmallNat` are unchanged.
+
+*10a.* A call to a non-local constant whose `initReasonOf` is `leanBody` is admitted by copying that
+constant's stock impure body, and the bodies of its whole transitive `leanBody` callee closure, into
+the module. Each copy gets the private symbol `_lean_native_lib_<mangle>` (`libSymbol`), so it never
+collides with the stock `l_*` symbol or with a runtime shim (`lean_native_rt_*`). Copies are never
+persisted: `isSimpleGround := false` (`libCopyMetadata`), so a copied `_closed` term is recomputed on
+use rather than shared as a global. `IR/BridgeHelpers/LibClosureIngest.lean` collects the closure and
+admits it only when every member is `leanBody`, lowers, and the closure has at most
+`libClosureMaxSize` = 48 members. Otherwise the caller is ingested without library names and is
+rejected exactly as before (fail-closed). `implemented_by` constants (`Nat.repr` →
+`Nat.reprFast`), `extern` constants, `pap` targets, shim-served names and module declarations are
+never copied.
+
+`Proofs/H3/MixHashBridge.lean` (14), `Proofs/H3/StrBridge.lean` (29) and
+`Proofs/H3/LibClosure.lean` (27) are audited under `strict-proofs`. They contain:
+- `funcsRel_rt`/`lowerRealLCNFDecl_sound_rt_all`: one table over every runtime-shim family (`Nat`,
+  `Array`, closures, `String`, `mixHash`), with pairwise symbol disjointness;
+- `lowerRealLCNFDecl_sound_lib_rt`: library copies layered over that table at any call depth
+  (`libRecEnv`/`libRecTable`), with `rtBridgeFuncTable_lib_none` proving that no shim symbol is a
+  copy symbol.
+
+`Tests/H3LibClosureTests.lean` runs the real ingest pipeline. The seven mutants are each killed by a
+theorem and a test:
+- an open (non-transitive) closure (M1);
+- copying an `implemented_by` member (M2);
+- `utf8ByteSize` returning raw `i64` (M3);
+- `append` borrowing its first argument (M4);
+- a wrong `mixHash` rotation or swapped arguments (M5);
+- reusing the stock symbol (M6);
+- a persisted closed copy (M7).
+
+`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,206 theorems: +70 new, and
+the trivial `StMono.refl` was inlined at its two uses. The con-leche driver reports two new statuses:
+`proved_str` (no local callee, admitted `String`/`mixHash` calls) and `proved_lib` (library copies).
+
+Without pin tables, 1,015 declarations left `rejected` (5,141 → 4,126): 21 to `proved_str`, 118 to
+`proved_lib` and 876 to `lowered_unproved` (4,778 → 5,654). None regressed, and every earlier
+`proved*` count is unchanged. Fully lowered source declarations rose from 619 to 722.
+
+By bucket:
+- non-scalar object 3,222 → 2,253;
+- external call 103 → 42;
+- erased argument 443 → 451, closure/pap 234 → 237 and other 42 → 46, from declarations that now get
+  past their call and fail later.
+
+In `scripts/lcnf_coverage.py`, `batteries` moves 2 declarations into `lowered_unproved` (259 → 261).
+
+**H3.2-M1 Slice 11: erased `→ Sort` motive parameters, exact `big_nat`/`closure_pap` buckets.**
+
+An explicit parameter whose type is a type former (`isErasedMotiveDomain`: `dom.getForallBody.isSort`,
+as for a constructor field in `isErasedFieldExpr`) has no runtime value. The three signature walks of
+`IR/BridgeHelpers/TypesAndSigs.lean` now treat it alike:
+- `stage1DSignatureClass` skips it;
+- `checkEnvConstSignatureM` skips its validation but still counts its position;
+- `collectEnvExplicitParamTypes` maps it to `.unit`. It never drops it, so `envParamTys[pIdx]?`
+  stays aligned with `decl.params`, where LCNF keeps the motive as an `lcErased` parameter.
+
+A function whose codomain is not a sort is a real closure and is not erased, and `Nat` is not
+erased. A `→ Prop` parameter was already erased (`exprCodomainIsProp`). The unresolved external
+call in `RealLCNFBridge.lean` stays fail-closed: no call to a stock `l_<c>` is emitted with a guessed
+ownership ABI. `RealLCNFBridgeProofs.lean`, `Backend/LLVM.lean` and the axiom audit (1,206) are
+unchanged.
+
+`validateSupportedTypeM` now names one cause: `(function/closure type)`, `(runtime Nat)` or
+`(runtime Nat or tagged object)`. Before, one shared message matched the `big_nat` pattern first.
+The con-leche driver (`CAUSE_BUCKETS`) buckets these reasons by the cause, before the type-text
+patterns. A closure parameter `Nat -> Expr -> M Expr` is therefore `closure_pap`, never `big_nat`.
+
+`Tests/H3ErasedMotiveTests.lean` kills mutants M1–M5 on declarations compiled in that file:
+- M1: dropping the erased position (`motMid` keeps `[i64, unit, i64]`);
+- M2: erasing every `forallE` (a `UInt64 → UInt64` parameter stays rejected as a closure);
+- M3: `→ Prop` (stays `.unit`);
+- M4: unresolved external calls (stay rejected);
+- M5: Stage 1D qualification without the matching signature check (`motHeap` qualifies and lowers).
+
+`h3_con_leche_lowering.py --self-test` (`test_bucket_cause_m6`) kills M6.
+
+Measured (without pin tables), no status changed: all 4,126 rejected rows stay rejected, and no
+row moved between `proved*`, `lowered_unproved` and `rejected`. The 778 former `big_nat` rows were
+736 `match_N.splitter` motives and 42 real closure parameters; none was a runtime `Nat`.
+- **The 736 splitters** now pass the motive and stop at the next explicit parameter. 611 stop at
+  the discriminant, a heap value (`ConLeche.Expr`, `Option ConstantInfo`, `List UInt8`, …) that is
+  `objPtr` because a splitter's signature also carries its alternatives (`h_1 : (x : α) → motive
+  …`), which are not Stage 1D slots, so the splitter never qualifies for Stage 1D. The other 125
+  stop at an alternative `h_i`, a real closure.
+- **Bucket moves:** `big_nat` 778 → 0, `closure_pap` 237 → 404 (+42 closure parameters, +125
+  splitter alternatives), `non_scalar_object` 2,253 → 2,864 (+611 splitter discriminants).
+
+Letting splitters lower needs closure parameters in the Stage 1D signature class (alternatives as
+`objPtr` closures) and is left to the next slice. `scripts/lcnf_coverage.py` counts are unchanged.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before

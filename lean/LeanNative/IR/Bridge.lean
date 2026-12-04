@@ -29,8 +29,14 @@ def ingestLCNFImpureDecl (decl : Lean.Compiler.LCNF.Decl .impure)
     throws "Unknown constant"; constants with no compiled code are skipped. -/
 def ingestModuleDecls (declNames : Array Lean.Name) (moduleName : String := "LeanNative.Ingested")
     (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false) :
-    Lean.CoreM LNIRModule :=
-  ingestModuleDeclsWith (fun d ns a => ingestLCNFImpureDecl d ns a allowRcAdt allowClosures) declNames moduleName arch
+    Lean.CoreM LNIRModule := do
+  let mod ← ingestModuleDeclsWith (fun d ns a => ingestLCNFImpureDecl d ns a allowRcAdt allowClosures)
+    declNames moduleName arch
+  if !allowClosures then return mod
+  let wrappers ← boxedWrapperDeclsM (← expandCompilerAuxDecls declNames)
+  let mod' := { mod with decls := mod.decls ++ wrappers }
+  validateIngestedModule mod'
+  return mod'
 
 /-- Ingest every local declaration with an impure LCNF form in the current environment.
     L1: the sweep no longer collects non-impure environment

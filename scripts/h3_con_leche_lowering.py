@@ -17,6 +17,12 @@ the pinned con-leche commit is passed to `LeanNative.IR.ingestLCNFImpureDecl` by
   proved_closure    lowered, no call to another con-leche declaration, but applies a closure
                     (H3.2-C1a `lean_apply_n` shim, erased arguments boxed), possibly with `Nat` and
                     `Array` calls: `lowerRealLCNFDecl_sound_nat_arr_closure` under the three tables
+  proved_str        lowered, no call to another con-leche declaration, but calls an admitted
+                    `String` operation (H3.2-X 10a′) or `mixHash` (10b), possibly with the families
+                    above: `lowerRealLCNFDecl_sound_rt_all` under every runtime shim table
+  proved_lib        lowered, no call to another con-leche declaration, but calls library constants
+                    copied with their whole `leanBody` closure under private `_lean_native_lib_*`
+                    symbols (H3.2-X 10a), possibly with runtime shims: `lowerRealLCNFDecl_sound_lib_rt`
   lowered_unproved  lowered, but calls another con-leche declaration (vacuous conclusion)
   rejected          the bridge refused it; the reason is bucketed by `REASON_BUCKETS`
   mutual_cycle      in a mutual cycle of the con-leche call graph (not lowered)
@@ -66,8 +72,10 @@ DEFAULT_DECL_TIMEOUT = 20.0
 # Generated certificate-pin tables (thousands of `_closed_N` ground constants), excluded from the
 # headline view exactly as `scripts/lcnf_coverage.py` excludes them from CON_LECHE_MODULE_PREFIXES.
 PIN_TABLE_MODULES = ("ConLeche.Kernel.NatOpPins",)
-STATUSES = ("proved", "proved_nat", "proved_arr", "proved_closure", "lowered_unproved", "rejected", "mutual_cycle", "timeout")
-LOWERED = ("proved", "proved_nat", "proved_arr", "proved_closure", "lowered_unproved")
+STATUSES = ("proved", "proved_nat", "proved_arr", "proved_closure", "proved_str", "proved_lib", "lowered_unproved",
+            "rejected", "mutual_cycle", "timeout")
+PROVED = ("proved", "proved_nat", "proved_arr", "proved_closure", "proved_str", "proved_lib")
+LOWERED = PROVED + ("lowered_unproved",)
 
 # First-line bridge errors -> blocker bucket (first match wins); ordered most specific first.
 REASON_BUCKETS = (
@@ -85,8 +93,16 @@ REASON_BUCKETS = (
 BUCKETS = tuple(b for b, _ in REASON_BUCKETS) + ("other",)
 
 
+# H3.2-M1: the bridge's signature-type rejection names its cause; that cause wins over a type that
+# merely mentions `Nat` or `String` (a closure parameter `Nat -> Expr -> M Expr` is `closure_pap`).
+CAUSE_BUCKETS = (
+    ("closure_pap", re.compile(r"\(function/closure type\)$")),
+    ("big_nat", re.compile(r"\(runtime Nat( or tagged object)?\)$")),
+)
+
+
 def bucket(reason: str) -> str:
-    for name, pat in REASON_BUCKETS:
+    for name, pat in CAUSE_BUCKETS + REASON_BUCKETS:
         if pat.search(reason):
             return name
     return "other"
@@ -257,6 +273,9 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
                           if all(s in ("proved", "proved_nat", "proved_arr") for s in st))
     fully_proved_cl = sum(1 for st in by_owner.values()
                           if all(s in ("proved", "proved_nat", "proved_arr", "proved_closure") for s in st))
+    fully_proved_str = sum(1 for st in by_owner.values()
+                           if all(s in PROVED[:5] for s in st))
+    fully_proved_all = sum(1 for st in by_owner.values() if all(s in PROVED for s in st))
     partly = sum(1 for st in by_owner.values() if any(s in LOWERED for s in st)) - fully
     per_module = {}
     for m in modules:
@@ -276,7 +295,12 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
                        "(lowerRealLCNFDecl_sound_nat_arr under natArrCalleeSem?/natArrBridgeFuncTable); "
                        "proved_closure: the same, but applying closures, possibly with Nat and Array calls "
                        "(lowerRealLCNFDecl_sound_nat_arr_closure under "
-                       "natArrClosureCalleeSem?/natArrClosureBridgeFuncTable)",
+                       "natArrClosureCalleeSem?/natArrClosureBridgeFuncTable); "
+                       "proved_str: the same, but calling admitted String operations or mixHash "
+                       "(lowerRealLCNFDecl_sound_rt_all under rtCalleeSem?/rtBridgeFuncTable); "
+                       "proved_lib: the same, but calling library constants copied with their whole "
+                       "leanBody closure under private symbols "
+                       "(lowerRealLCNFDecl_sound_lib_rt under libRecEnv/libRecTable)",
         "con_leche": {"rev": PINNED_CON_LECHE_REV, "toolchain": PINNED_TOOLCHAIN, "scope": "exe_closure",
                       "exe_root_module": EXE_ROOT_MODULE, "modules": len(modules)},
         "decl_timeout_seconds": decl_timeout,
@@ -292,6 +316,8 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
             "fully_proved_with_nat": fully_proved_nat,
             "fully_proved_with_nat_arr": fully_proved_rt,
             "fully_proved_with_nat_arr_closure": fully_proved_cl,
+            "fully_proved_with_runtime_shims": fully_proved_str,
+            "fully_proved_with_lib": fully_proved_all,
             "partly_lowered": partly,
             "unattributed_lcnf_declarations": unattributed,
         },
@@ -332,7 +358,7 @@ def check_doc(doc: Any) -> list[str]:
     if not _nat(total) or total <= 0 or sum(counts.values()) != total:
         errors.append(f"`lcnf.counts` sum {sum(counts.values())} != total_declarations {total!r}")
     if lc.get("lowered") != sum(counts[s] for s in LOWERED):
-        errors.append("`lcnf.lowered` != proved + proved_nat + proved_arr + proved_closure + lowered_unproved")
+        errors.append("`lcnf.lowered` != sum of the proved_* statuses + lowered_unproved")
     rb = lc.get("rejected_buckets")
     if not isinstance(rb, dict) or set(rb) != set(BUCKETS) or sum(rb.values()) != counts["rejected"]:
         errors.append("`lcnf.rejected_buckets` must cover BUCKETS and sum to the rejected count")
@@ -373,10 +399,13 @@ def check_doc(doc: Any) -> list[str]:
     else:
         if not src.get("fully_proved", -1) <= src.get("fully_proved_with_nat", -1) \
                 <= src.get("fully_proved_with_nat_arr", -1) \
-                <= src.get("fully_proved_with_nat_arr_closure", -1) <= src.get("fully_lowered", -1) \
+                <= src.get("fully_proved_with_nat_arr_closure", -1) \
+                <= src.get("fully_proved_with_runtime_shims", -1) <= src.get("fully_proved_with_lib", -1) \
+                <= src.get("fully_lowered", -1) \
                 <= src.get("attributed", -1) <= src.get("named_computational", -1) <= CENSUS_COMPUTATIONAL:
             errors.append("`source` must satisfy fully_proved <= fully_proved_with_nat <= "
-                          "fully_proved_with_nat_arr <= fully_proved_with_nat_arr_closure <= fully_lowered "
+                          "fully_proved_with_nat_arr <= fully_proved_with_nat_arr_closure <= "
+                          "fully_proved_with_runtime_shims <= fully_proved_with_lib <= fully_lowered "
                           "<= attributed <= named <= census")
     try:
         census = json.loads(CENSUS_PATH.read_text(encoding="utf-8"))
@@ -481,6 +510,19 @@ class SelfTest(unittest.TestCase):
         d["source"]["fully_proved_with_nat_arr"] = d["source"]["fully_proved_with_nat_arr_closure"] + 1
         self.assertTrue(check_doc(d))
 
+    def test_relabelled_proved_str_as_proved_fails(self):
+        d = self.good(); d["lcnf"]["counts"]["proved_str"] -= 1; d["lcnf"]["counts"]["proved"] += 1
+        self.assertTrue(check_doc(d))
+
+    def test_relabelled_proved_lib_as_proved_fails(self):
+        d = self.good(); d["lcnf"]["counts"]["proved_lib"] -= 1; d["lcnf"]["counts"]["proved"] += 1
+        self.assertTrue(check_doc(d))
+
+    def test_proved_lib_overclaim_in_source_fails(self):
+        d = self.good()
+        d["source"]["fully_proved_with_runtime_shims"] = d["source"]["fully_proved_with_lib"] + 1
+        self.assertTrue(check_doc(d))
+
     def test_moved_reject_to_lowered_fails(self):
         d = self.good(); d["lcnf"]["counts"]["rejected"] -= 1; d["lcnf"]["counts"]["lowered_unproved"] += 1
         self.assertTrue(check_doc(d))
@@ -530,6 +572,21 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(bucket("[lean-native] Unsupported partial application (`pap f`) in Stage 1B"),
                          "closure_pap")
         self.assertEqual(bucket("something new"), "other")
+
+    def test_bucket_cause_m6(self):
+        # M6: a closure parameter whose type mentions `Nat`/`String` is `closure_pap`, never `big_nat`.
+        clo = ("[lean-native] Unsupported parameter `inf` of `f` type "
+               "`Nat -> ConLeche.Expr -> (CheckCM ConLeche.Expr)` (function/closure type)")
+        self.assertEqual(bucket(clo), "closure_pap")
+        self.assertEqual(bucket(clo.replace("Nat -> ", "String -> ")), "closure_pap")
+        # Types whose text matches the `big_nat`/`string` patterns: only the cause decides.
+        self.assertEqual(bucket("[lean-native] Unsupported parameter `f` of `g` type "
+                                "`Nat.Linear.Poly -> Bool` (function/closure type)"), "closure_pap")
+        self.assertEqual(bucket("[lean-native] Unsupported parameter `f` of `g` type "
+                                "`String.Pos -> Nat` (function/closure type)"), "closure_pap")
+        self.assertEqual(bucket("[lean-native] Unsupported parameter `n` of `f` type `Nat` (runtime Nat)"), "big_nat")
+        self.assertEqual(bucket("[lean-native] Unsupported let binding type `tobj` (runtime Nat or tagged object)"),
+                         "big_nat")
 
     def test_source_owner(self):
         self.assertEqual(source_owner("ConLeche.Display.str._closed_0"), "ConLeche.Display.str")

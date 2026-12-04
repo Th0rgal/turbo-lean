@@ -195,7 +195,13 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.BridgeState.allowClosures,
   `LeanNative.IR.groundConstLeaves?,
   `LeanNative.IR.collectEnvExplicitParamTypes.go,
-  `LeanNative.IR.isRawPtrFactTy
+  `LeanNative.IR.isRawPtrFactTy,
+  -- H3.2-X / H3.2-M1 (merged from main): the library-closure and erased-motive helper surface.
+  `LeanNative.IR.BridgeState.libDeclNames,
+  `LeanNative.IR.boxedWrapperDeclsM,
+  `LeanNative.IR.collectPapTargets,
+  `LeanNative.IR.isErasedMotiveDomain,
+  `LeanNative.IR.libCopyMetadata
 ]
 
 def expectedPrivateDecls : List Name := [

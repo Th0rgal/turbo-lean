@@ -16,14 +16,23 @@ module list, so a call to another con-leche declaration is a local call.
 
 stdout, one line per declaration:
   `D\t<module>\t<name>\t<status>\t<reason>` with status
-  `proved` | `proved_nat` | `proved_arr` | `proved_closure` | `lowered_unproved` | `rejected` | `mutual_cycle` | `skipped`.
+  `proved` | `proved_nat` | `proved_arr` | `proved_closure` | `proved_str` | `proved_lib` | `lowered_unproved` |
+  `rejected` | `mutual_cycle` | `skipped`.
 `proved_nat` = no local callee, but admitted `Nat` operation/conversion calls: covered by
 `lowerRealLCNFDecl_sound_nat` (the `Nat` reference/shim tables), not by `lowerRealLCNFDecl_sound`.
 `proved_arr` = no local callee, but admitted `Array` operation calls (and possibly `Nat` ones):
 covered by `lowerRealLCNFDecl_sound_nat_arr` (the `Nat` + `Array` tables).
 `proved_closure` = no local callee, but closure applications (`lean_apply_n`), possibly with `Nat`
 and `Array` calls: covered by `lowerRealLCNFDecl_sound_nat_arr_closure`. A `pap` of a local
-declaration names a local callee, so it stays `lowered_unproved`.
+declaration names a local callee, so it stays `lowered_unproved`. Since H3.2-C1b, `pap F._boxed`
+of a local `F` names `F` (the closure reuses `F`'s `funId`, its code is the `F___boxed` wrapper);
+a closure is not a call, so the `mutual_cycle` graph keeps the call edges only.
+`proved_str` = no local callee, but admitted `String` (H3.2-X 10a′) or `mixHash` (10b) calls, possibly
+with the families above: covered by `lowerRealLCNFDecl_sound_rt_all` (every runtime shim table).
+`proved_lib` = no local callee, but calls copied library constants (H3.2-X 10a: `leanBody` closure
+under private `_lean_native_lib_*` symbols), possibly with runtime shims: covered by
+`lowerRealLCNFDecl_sound_lib_rt`. A library closure that does not fully lower is not copied, so its
+caller is rejected (fail-closed).
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
 Names listed in the skip file (already recorded, or timed out) are not lowered.
@@ -31,19 +40,24 @@ Names listed in the skip file (already recorded, or timed out) are not lowered.
 
 open Lean Lean.Compiler.LCNF LeanNative.IR
 
+/-- Local callees of `c`. With `boxedAlias`, `pap F._boxed` of a local `F` names `F` (H3.2-C1b). -/
 partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.HashSet Name)
-    (c : Code .impure) : Std.HashSet Name :=
+    (c : Code .impure) (boxedAlias : Bool := false) : Std.HashSet Name :=
   match c with
   | .let d k =>
     let acc := match d.value with
+      | .pap (.str f "_boxed") _ _ =>
+        if boxedAlias && localSet.contains f then acc.insert f
+        else if localSet.contains (.str f "_boxed") then acc.insert (.str f "_boxed") else acc
       | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => if localSet.contains fn then acc.insert fn else acc
       | _ => acc
-    collectLocalCalleesInto localSet acc k
-  | .fun d k _ | .jp d k => collectLocalCalleesInto localSet (collectLocalCalleesInto localSet acc d.value) k
+    collectLocalCalleesInto localSet acc k boxedAlias
+  | .fun d k _ | .jp d k =>
+    collectLocalCalleesInto localSet (collectLocalCalleesInto localSet acc d.value boxedAlias) k boxedAlias
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
-    collectLocalCalleesInto localSet acc k
-  | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode) acc
+    collectLocalCalleesInto localSet acc k boxedAlias
+  | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode boxedAlias) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
 
 /-- H3.2-N1: does the body call an admitted `Nat` operation/conversion (a bridge shim callee)? -/
@@ -70,6 +84,20 @@ partial def callsArrRuntime (c : Code .impure) : Bool :=
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsArrRuntime k
   | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- H3.2-X 10a′/10b: does the body call an admitted `String` operation or `mixHash`? -/
+partial def callsStrRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
+        (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome
+      | _ => false) || callsStrRuntime k
+  | .fun d k _ | .jp d k => callsStrRuntime d.value || callsStrRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsStrRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsStrRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
 /-- H3.2-C1a: does the body apply a closure or build a partial application (a closure shim callee)? -/
@@ -141,9 +169,12 @@ unsafe def main (args : List String) : IO Unit := do
   let mut localSet : Std.HashSet Name := {}
   for (_, d) in group do localSet := localSet.insert d.name
   let mut callGraph : Std.HashMap Name (List Name) := {}
+  let mut calleeMap : Std.HashMap Name (List Name) := {}
   for (_, d) in group do
     if let .code c := d.value then
       callGraph := callGraph.insert d.name ((collectLocalCalleesInto localSet {} c).toList.filter (· != d.name))
+      calleeMap := calleeMap.insert d.name
+        ((collectLocalCalleesInto localSet {} c (boxedAlias := true)).toList.filter (· != d.name))
   err.putStrLn s!"G\t{group.size}"; err.flush
   for (m, d) in group do
     let n := d.name.toString
@@ -152,13 +183,16 @@ unsafe def main (args : List String) : IO Unit := do
       IO.println s!"D\t{m}\t{n}\tmutual_cycle\t"
       continue
     err.putStrLn s!"L\t{m}\t{n}"; err.flush
-    let callees := (callGraph.getD d.name []).toArray
-    match ← runCoreOnEnv env (ingestLCNFImpureDecl d callees .x86_64 true true) with
-    | .ok _ =>
+    let callees := (calleeMap.getD d.name []).toArray
+    match ← runCoreOnEnv env (ingestImpureDeclWithLibM d callees .x86_64 true true) with
+    | .ok (_, copies) =>
       let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
       let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
       let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
+      let usesStr := match d.value with | .code c => callsStrRuntime c | _ => false
       let st := if !callees.isEmpty then "lowered_unproved"
+        else if !copies.isEmpty then "proved_lib"
+        else if usesStr then "proved_str"
         else if usesClosure then "proved_closure"
         else if usesArr then "proved_arr"
         else if usesNat then "proved_nat" else "proved"
