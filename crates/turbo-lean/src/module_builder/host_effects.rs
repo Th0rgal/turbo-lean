@@ -273,6 +273,12 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
         crate::splitter::source_has_disallowed_root_runtime_replacement_attribute(src_raw)
     } else if is_git_pinned {
         false
+    } else if crate::splitter::pure_elab_trusted(module_name) {
+        crate::splitter::source_violates_pure_elab_defense_in_depth(
+            src_raw,
+            crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
+            crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
+        )
     } else {
         crate::splitter::source_may_execute_elab_host_effects(src_raw, false)
     }
