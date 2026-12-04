@@ -1062,6 +1062,183 @@ theorem rtNatDecLe_sound {arch : TargetArch} {st : HeapState} {va vb : Val} {a b
   · simp [rtNatDecLe, hda, hdb]
   · simp [rtNatDecLe, hda, hdb]
 
+/-! ### H3.2-N3 bitwise entries (`rtNatBin`) -/
+
+/-- Generic soundness of an `rtNatBin` entry whose scalar fast path agrees with its slow path on
+    small operands: the result represents `slow a b` and only extends the heap. -/
+theorem rtNatBin_sound {arch : TargetArch} {name : String} {fast slow : Nat → Nat → Nat}
+    (hfs : ∀ a b, a ≤ maxSmallNat arch → b ≤ maxSmallNat arch → fast a b = slow a b)
+    {st : HeapState} {va vb : Val} {a b : Nat}
+    (hb : HeapIdsBounded st) (ha : ValRepresentsNat arch st va a)
+    (hvb : ValRepresentsNat arch st vb b) :
+    ∃ v' st',
+      rtNatBin arch name fast slow [va, vb] st = .ok (v', st') ∧
+      ValRepresentsNat arch st' v' (slow a b) ∧
+      HeapExtends st st' ∧
+      HeapIdsBounded st' := by
+  have hda := decodeNat_of_represents ha
+  have hdb := decodeNat_of_represents hvb
+  refine ⟨(encodeNat arch st (slow a b)).1, (encodeNat arch st (slow a b)).2, ?_,
+          encodeNat_represents hb _, encodeNat_extends hb _, encodeNat_preserves_bounded hb _⟩
+  rcases valRepresentsNat_u64_or_objPtr ha with ⟨wa, rfl⟩ | ⟨ia, rfl⟩ <;>
+  rcases valRepresentsNat_u64_or_objPtr hvb with ⟨wb, rfl⟩ | ⟨ib, rfl⟩
+  · simp only [decodeNat] at hda hdb
+    split at hda
+    · next hwa =>
+      cases hda
+      split at hdb
+      · next hwb =>
+        cases hdb
+        have hsa := ((isValidSmallWordBool_iff arch wa).mp hwa).2.1
+        have hsb := ((isValidSmallWordBool_iff arch wb).mp hwb).2.1
+        simp [rtNatBin, hwa, hwb, hfs _ _ hsa hsb]
+      · cases hdb
+    · cases hda
+  · simp [rtNatBin, hda, hdb]
+  · simp [rtNatBin, hda, hdb]
+  · simp [rtNatBin, hda, hdb]
+
+/-- Any successful `rtNatBin` call only extends the heap (both arguments are borrowed). -/
+theorem rtNatBin_preserves {arch : TargetArch} {name : String} {fast slow : Nat → Nat → Nat}
+    {args : List Val} {st st' : HeapState} {v' : Val}
+    (hb : HeapIdsBounded st) (hrun : rtNatBin arch name fast slow args st = .ok (v', st')) :
+    HeapExtends st st' ∧ HeapIdsBounded st' := by
+  have hEnc : ∀ n, (encodeNat arch st n = (v', st')) → HeapExtends st st' ∧ HeapIdsBounded st' := by
+    intro n heq
+    have hst' : st' = (encodeNat arch st n).2 := (congrArg Prod.snd heq).symm
+    rw [hst']
+    exact ⟨encodeNat_extends hb n, encodeNat_preserves_bounded hb n⟩
+  unfold rtNatBin at hrun
+  split at hrun
+  · split at hrun
+    · split at hrun
+      · exact hEnc _ (Except.ok.inj hrun)
+      · cases hrun
+    · split at hrun
+      · exact hEnc _ (Except.ok.inj hrun)
+      · cases hrun
+      · cases hrun
+  · cases hrun
+
+/-- `lean.h:1817`: a small `Nat` shifted right by the word width or more is `0`, so the guarded fast
+    path agrees with the mathematical shift. -/
+theorem natShiftrFast_eq {arch : TargetArch} {a b : Nat} (ha : a ≤ maxSmallNat arch) :
+    natShiftrFast arch a b = a >>> b := by
+  unfold natShiftrFast
+  split
+  · rfl
+  · next hge =>
+    have hlt : a < 2 ^ wordBits arch := by
+      have h1 := two_mul_maxSmallNat_add_one arch
+      have h2 := sizeMod_eq_sizeMax_add_one arch
+      unfold sizeMod at h2
+      omega
+    have hpow : 2 ^ wordBits arch ≤ 2 ^ b := Nat.pow_le_pow_right (by decide) (by omega)
+    rw [Nat.shiftRight_eq_div_pow, Nat.div_eq_of_lt (by omega)]
+
+theorem rtNatShiftr_sound {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hb : HeapIdsBounded st) (ha : ValRepresentsNat arch st va a)
+    (hvb : ValRepresentsNat arch st vb b) :
+    ∃ v' st',
+      rtNatShiftr arch [va, vb] st = .ok (v', st') ∧
+      ValRepresentsNat arch st' v' (a >>> b) ∧
+      HeapExtends st st' ∧
+      HeapIdsBounded st' :=
+  rtNatBin_sound (fun _ _ hx _ => natShiftrFast_eq hx) hb ha hvb
+
+theorem rtNatShiftl_sound {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hb : HeapIdsBounded st) (ha : ValRepresentsNat arch st va a)
+    (hvb : ValRepresentsNat arch st vb b) :
+    ∃ v' st',
+      rtNatShiftl arch [va, vb] st = .ok (v', st') ∧
+      ValRepresentsNat arch st' v' (a <<< b) ∧
+      HeapExtends st st' ∧
+      HeapIdsBounded st' :=
+  rtNatBin_sound (fun _ _ _ _ => rfl) hb ha hvb
+
+theorem rtNatLand_sound {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hb : HeapIdsBounded st) (ha : ValRepresentsNat arch st va a)
+    (hvb : ValRepresentsNat arch st vb b) :
+    ∃ v' st',
+      rtNatLand arch [va, vb] st = .ok (v', st') ∧
+      ValRepresentsNat arch st' v' (a &&& b) ∧
+      HeapExtends st st' ∧
+      HeapIdsBounded st' :=
+  rtNatBin_sound (fun _ _ _ _ => rfl) hb ha hvb
+
+theorem rtNatLor_sound {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hb : HeapIdsBounded st) (ha : ValRepresentsNat arch st va a)
+    (hvb : ValRepresentsNat arch st vb b) :
+    ∃ v' st',
+      rtNatLor arch [va, vb] st = .ok (v', st') ∧
+      ValRepresentsNat arch st' v' (a ||| b) ∧
+      HeapExtends st st' ∧
+      HeapIdsBounded st' :=
+  rtNatBin_sound (fun _ _ _ _ => rfl) hb ha hvb
+
+theorem rtNatLxor_sound {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hb : HeapIdsBounded st) (ha : ValRepresentsNat arch st va a)
+    (hvb : ValRepresentsNat arch st vb b) :
+    ∃ v' st',
+      rtNatLxor arch [va, vb] st = .ok (v', st') ∧
+      ValRepresentsNat arch st' v' (a ^^^ b) ∧
+      HeapExtends st st' ∧
+      HeapIdsBounded st' :=
+  rtNatBin_sound (fun _ _ _ _ => rfl) hb ha hvb
+
+/-- Spec form of an `rtNatBin` entry on decoded arguments: `encodeNat (slow a b)`. -/
+theorem rtNatBin_spec {arch : TargetArch} {name : String} {fast slow : Nat → Nat → Nat}
+    (hfs : ∀ a b, a ≤ maxSmallNat arch → b ≤ maxSmallNat arch → fast a b = slow a b)
+    {st : HeapState} {va vb : Val} {a b : Nat}
+    (hda : decodeNat arch st va = .ok a) (hdb : decodeNat arch st vb = .ok b) :
+    rtNatBin arch name fast slow [va, vb] st = .ok (encodeNat arch st (slow a b)) := by
+  have ha := represents_of_decodeNat hda
+  have hvb := represents_of_decodeNat hdb
+  rcases valRepresentsNat_u64_or_objPtr ha with ⟨wa, rfl⟩ | ⟨ia, rfl⟩ <;>
+  rcases valRepresentsNat_u64_or_objPtr hvb with ⟨wb, rfl⟩ | ⟨ib, rfl⟩
+  · simp only [decodeNat] at hda hdb
+    split at hda
+    · next hwa =>
+      cases hda
+      split at hdb
+      · next hwb =>
+        cases hdb
+        have hsa := ((isValidSmallWordBool_iff arch wa).mp hwa).2.1
+        have hsb := ((isValidSmallWordBool_iff arch wb).mp hwb).2.1
+        simp [rtNatBin, hwa, hwb, hfs _ _ hsa hsb]
+      · cases hdb
+    · cases hda
+  · simp [rtNatBin, hda, hdb]
+  · simp [rtNatBin, hda, hdb]
+  · simp [rtNatBin, hda, hdb]
+
+/-- `lean_nat_shiftr` spec: `rtNatShiftr [a, b] = encodeNat (decodeNat a >>> decodeNat b)`. -/
+theorem rtNatShiftr_spec {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hda : decodeNat arch st va = .ok a) (hdb : decodeNat arch st vb = .ok b) :
+    rtNatShiftr arch [va, vb] st = .ok (encodeNat arch st (a >>> b)) :=
+  rtNatBin_spec (fun _ _ hx _ => natShiftrFast_eq hx) hda hdb
+
+/-- `lean_nat_shiftl` spec: an exact shift, allocating an owned `LeanMPZ` when it overflows. -/
+theorem rtNatShiftl_spec {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hda : decodeNat arch st va = .ok a) (hdb : decodeNat arch st vb = .ok b) :
+    rtNatShiftl arch [va, vb] st = .ok (encodeNat arch st (a <<< b)) :=
+  rtNatBin_spec (fun _ _ _ _ => rfl) hda hdb
+
+theorem rtNatLand_spec {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hda : decodeNat arch st va = .ok a) (hdb : decodeNat arch st vb = .ok b) :
+    rtNatLand arch [va, vb] st = .ok (encodeNat arch st (a &&& b)) :=
+  rtNatBin_spec (fun _ _ _ _ => rfl) hda hdb
+
+theorem rtNatLor_spec {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hda : decodeNat arch st va = .ok a) (hdb : decodeNat arch st vb = .ok b) :
+    rtNatLor arch [va, vb] st = .ok (encodeNat arch st (a ||| b)) :=
+  rtNatBin_spec (fun _ _ _ _ => rfl) hda hdb
+
+theorem rtNatLxor_spec {arch : TargetArch} {st : HeapState} {va vb : Val} {a b : Nat}
+    (hda : decodeNat arch st va = .ok a) (hdb : decodeNat arch st vb = .ok b) :
+    rtNatLxor arch [va, vb] st = .ok (encodeNat arch st (a ^^^ b)) :=
+  rtNatBin_spec (fun _ _ _ _ => rfl) hda hdb
+
 /-- R3 `rt_respects_sig` for all H3.2-N1 `lean_nat_*` entries: every call preserves the reference
     count of every previously live heap object (all arguments are borrowed). -/
 theorem rtNat_preserves_existing_rc {arch : TargetArch} {r : NatRtSym}
@@ -1336,6 +1513,11 @@ theorem rtNat_preserves_existing_rc {arch : TargetArch} {r : NatRtSym}
             · cases hrun; exact ⟨heapExtends_refl st, hb⟩
             · cases hrun
             · cases hrun
+  | shiftr => exact rtNatBin_preserves hb hrun
+  | shiftl => exact rtNatBin_preserves hb hrun
+  | land => exact rtNatBin_preserves hb hrun
+  | lor => exact rtNatBin_preserves hb hrun
+  | lxor => exact rtNatBin_preserves hb hrun
 
 /-! ## 7. Decimal codec & big-`Nat` literal entry soundness -/
 

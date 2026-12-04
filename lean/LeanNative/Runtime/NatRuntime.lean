@@ -373,11 +373,61 @@ def rtNatDecLe (arch : TargetArch) : FnSem := fun args st =>
       | .ok _, .error e => .error e
   | _ => .error (.typeError "lean_nat_dec_le expects 2 arguments")
 
-/-! ## Closed H3.2-N1 `NatRtSym` enumeration & `RuntimeTable` integration -/
+/-! ## H3.2-N3 bitwise `lean_nat_*` entries (`lean.h:1780-1820`) -/
 
-/-- Closed enumeration of the 9 H3.2-N1 `lean_nat_*` ABI entry points. -/
+/-- Shared shape of the H3.2-N3 bitwise entries: on two valid tagged scalars, the `lean.h` fast path
+    computes `fast n1 n2` on the unboxed words; otherwise both arguments are decoded and the
+    `lean_nat_big_*` slow path returns `slow a b`. Both arguments are borrowed, and the result is
+    an owned `Nat` (tagged when it fits, a fresh `LeanMPZ` cell otherwise). -/
+def rtNatBin (arch : TargetArch) (name : String) (fast slow : Nat → Nat → Nat) : FnSem :=
+  fun args st =>
+  match args with
+  | [v1, v2] =>
+    match v1, v2 with
+    | .u64 w1, .u64 w2 =>
+      if isValidSmallWordBool arch w1 && isValidSmallWordBool arch w2 then
+        .ok (encodeNat arch st (fast (untagSmallWord w1) (untagSmallWord w2)))
+      else
+        .error (.typeError s!"{name}: invalid tagged scalar")
+    | _, _ =>
+      match decodeNat arch st v1, decodeNat arch st v2 with
+      | .ok a, .ok b => .ok (encodeNat arch st (slow a b))
+      | .error e, _ => .error e
+      | .ok _, .error e => .error e
+  | _ => .error (.typeError s!"{name} expects 2 arguments")
+
+/-- `lean_nat_shiftr` scalar fast path (`lean.h:1813-1820`): `s2 < sizeof(size_t)*8 ? s1 >> s2 : 0`.
+    A shift by the word width or more yields `0`, never a masked shift. -/
+def natShiftrFast (arch : TargetArch) (n1 n2 : Nat) : Nat :=
+  if n2 < wordBits arch then n1 >>> n2 else 0
+
+/-- `lean_nat_shiftr` (`lean.h:1813-1820`, slow path `lean_nat_big_shiftr`). -/
+def rtNatShiftr (arch : TargetArch) : FnSem :=
+  rtNatBin arch "lean_nat_shiftr" (natShiftrFast arch) (· >>> ·)
+
+/-- `lean_nat_shiftl` (`lean.h:1804`, `LEAN_EXPORT`): an exact shift; a result above `maxSmallNat`
+    is allocated as an owned `LeanMPZ`, never truncated to a word. -/
+def rtNatShiftl (arch : TargetArch) : FnSem :=
+  rtNatBin arch "lean_nat_shiftl" (· <<< ·) (· <<< ·)
+
+/-- `lean_nat_land` (`lean.h:1780-1786`, slow path `lean_nat_big_land`). -/
+def rtNatLand (arch : TargetArch) : FnSem :=
+  rtNatBin arch "lean_nat_land" (· &&& ·) (· &&& ·)
+
+/-- `lean_nat_lor` (`lean.h:1788-1794`, slow path `lean_nat_big_lor`). -/
+def rtNatLor (arch : TargetArch) : FnSem :=
+  rtNatBin arch "lean_nat_lor" (· ||| ·) (· ||| ·)
+
+/-- `lean_nat_lxor` (`lean.h:1796-1802`, slow path `lean_nat_big_xor`). -/
+def rtNatLxor (arch : TargetArch) : FnSem :=
+  rtNatBin arch "lean_nat_lxor" (· ^^^ ·) (· ^^^ ·)
+
+/-! ## Closed H3.2-N1/N3 `NatRtSym` enumeration & `RuntimeTable` integration -/
+
+/-- Closed enumeration of the 9 H3.2-N1 and 5 H3.2-N3 `lean_nat_*` ABI entry points. -/
 inductive NatRtSym where
   | succ | add | sub | mul | div | mod | decEq | decLt | decLe
+  | shiftr | shiftl | land | lor | lxor
   deriving Repr, DecidableEq, Inhabited
 
 namespace NatRtSym
@@ -393,6 +443,11 @@ def stem : NatRtSym → String
   | .decEq => "nat_dec_eq"
   | .decLt => "nat_dec_lt"
   | .decLe => "nat_dec_le"
+  | .shiftr => "nat_shiftr"
+  | .shiftl => "nat_shiftl"
+  | .land  => "nat_land"
+  | .lor   => "nat_lor"
+  | .lxor  => "nat_lxor"
 
 /-- The `lean.h` entry name, e.g. `lean_nat_add`. -/
 def sym (r : NatRtSym) : String := "lean_" ++ r.stem
@@ -406,10 +461,11 @@ def sig : NatRtSym → AbiSig
   | .succ => ⟨[.borrowed], .owned⟩
   | .add | .sub | .mul | .div | .mod => ⟨[.borrowed, .borrowed], .owned⟩
   | .decEq | .decLt | .decLe => ⟨[.borrowed, .borrowed], .scalar .u8⟩
+  | .shiftr | .shiftl | .land | .lor | .lxor => ⟨[.borrowed, .borrowed], .owned⟩
 
-/-- Complete list of H3.2-N1 entries in emission order. -/
+/-- Complete list of H3.2-N1/N3 entries in emission order. -/
 def all : List NatRtSym :=
-  [.succ, .add, .sub, .mul, .div, .mod, .decEq, .decLt, .decLe]
+  [.succ, .add, .sub, .mul, .div, .mod, .decEq, .decLt, .decLe, .shiftr, .shiftl, .land, .lor, .lxor]
 
 /-- Lookup a `NatRtSym` by its `lean.h` symbol name. -/
 def ofSym? (s : String) : Option NatRtSym :=
@@ -426,6 +482,11 @@ def sem (arch : TargetArch) : NatRtSym → FnSem
   | .decEq => rtNatDecEq arch
   | .decLt => rtNatDecLt arch
   | .decLe => rtNatDecLe arch
+  | .shiftr => rtNatShiftr arch
+  | .shiftl => rtNatShiftl arch
+  | .land  => rtNatLand arch
+  | .lor   => rtNatLor arch
+  | .lxor  => rtNatLxor arch
 
 /-- Full `RuntimeEntry` record compatible with `RuntimeTable.lean`. -/
 def entry (arch : TargetArch) (r : NatRtSym) : RuntimeEntry :=

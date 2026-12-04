@@ -732,6 +732,17 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.NatBridge.natCalleesWF_of_none
   , ``LeanNative.Proofs.H3.NatBridge.bigNatLit_alloc_eq_encodeNat
   , ``LeanNative.Proofs.H3.NatBridge.smallNatLit_eq_encodeNat
+  , ``LeanNative.Proofs.H3.Nat.rtNatBin_sound, ``LeanNative.Proofs.H3.Nat.rtNatBin_preserves
+  , ``LeanNative.Proofs.H3.Nat.rtNatBin_spec, ``LeanNative.Proofs.H3.Nat.natShiftrFast_eq
+  , ``LeanNative.Proofs.H3.Nat.rtNatShiftr_sound, ``LeanNative.Proofs.H3.Nat.rtNatShiftl_sound
+  , ``LeanNative.Proofs.H3.Nat.rtNatLand_sound, ``LeanNative.Proofs.H3.Nat.rtNatLor_sound
+  , ``LeanNative.Proofs.H3.Nat.rtNatLxor_sound
+  , ``LeanNative.Proofs.H3.Nat.rtNatShiftr_spec, ``LeanNative.Proofs.H3.Nat.rtNatShiftl_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNatLand_spec, ``LeanNative.Proofs.H3.Nat.rtNatLor_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNatLxor_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNat_preserves_existing_rc
+  , ``LeanNative.Proofs.H3.Nat.natLCNF_bitwise_supported
+  , ``LeanNative.Proofs.H3.Nat.unsupported_nat_ops_rejected
   , ``LeanNative.Proofs.H3.ArrayBridge.arrSym_shim_not_builtin
   , ``LeanNative.Proofs.H3.ArrayBridge.arrSym_find_shim
   , ``LeanNative.Proofs.H3.ArrayBridge.arrBridgeFuncTable_sym
@@ -1225,7 +1236,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_isExclusiveObj_witness
   ]
 
-#guard auditedTheoremNames.length == 1268
+#guard auditedTheoremNames.length == 1285
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

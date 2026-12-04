@@ -91,13 +91,17 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `batteries` moves 1 more declaration out of rejected (1378 -> 1377), calling an A3 entry
 # covered by `lowerRealLCNFDecl_sound_nat_arr_a3`, so it counts as `lowered_unproved` (261 -> 262);
 # the proved floors are unchanged.
+# H3.2-N3 Slice 17 (`Nat` bitwise shims: shiftRight/shiftLeft/land/lor/xor): `batteries` moves 6
+# more declarations out of rejected (1377 -> 1371); they call an N3 entry covered by the runtime
+# spec lemmas but not by `lowerRealLCNFDecl_sound`, so they count as `lowered_unproved` (262 -> 268);
+# the proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 262,
+            "max_lowered_unproved": 268,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2582},
         "c2": {

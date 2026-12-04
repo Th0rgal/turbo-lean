@@ -283,8 +283,9 @@ gate template that every leaf instantiates is in §4.
 - `lean_uint64_of_nat` is `n % 2^64` (big path `lean_uint64_of_big_nat`);
 - `lean_usize_of_nat` is `n % 2^w`.
 
-**Not covered in H3.2 (stays `Unsupported`).** `Nat.pow`, `Nat.log2`, `Nat.shiftLeft`/`shiftRight`,
-`Nat.land`/`lor`/`xor`, `Nat.gcd`, `Nat.repr`. Each is one later table row with the same gate.
+**Not covered in H3.2 (stays `Unsupported`).** `Nat.pow`, `Nat.log2`, `Nat.testBit`, `Nat.gcd`,
+`Nat.repr`. Each is one later table row with the same gate. `Nat.shiftLeft`/`shiftRight` and
+`Nat.land`/`lor`/`xor` landed in H3.2-N3 Slice 17 (§6.1).
 
 **Leaves.**
 - **H3.2-N1 Nat core.** `Val.nat`; entries `add sub mul div mod dec_eq dec_lt dec_le`; literals; `Nat`
@@ -1217,6 +1218,34 @@ agree except `lowered_unproved`):
   pin tables); `timeout` 0; 0 rows lost and 0 status changes;
 - source `fully_lowered`: 948 → 997 (+49), `partly_lowered`: 614 → 573 (-41);
 - `benchmarks/h3_init_call_classes.json`: `tableEntry` 34 → 38 (+4), `unsupported` 231 → 227 (-4).
+
+**H3.2-N3 Slice 17: `Nat` bitwise shims.**
+
+Five `NatRtSym` entries extend `natLCNFTable` (14 `NatRtSym` entries), each
+`(borrowed, borrowed) → owned` and forwarding to the pinned `v4.35.0` `lean.h` entry:
+`Nat.shiftRight` (`lean_nat_shiftr`, `lean.h:1813-1820`), `Nat.shiftLeft` (`lean_nat_shiftl`,
+`lean.h:1804`), `Nat.land`/`lor`/`xor` (`lean_nat_land`/`lor`/`lxor`, `lean.h:1780/1788/1796`).
+Semantics share one `rtNatBin`: two valid tagged words take the small fast path (for `shiftr`,
+`n2 ≥ wordBits` gives `0`, as in `lean.h`), anything else decodes both arguments and re-encodes the
+exact `Nat` result (so `shiftLeft` promotes to a fresh exclusive `LeanMPZ`); invalid tags and wrong
+arity are type errors. `Nat.pow`, `log2`, `testBit`, `gcd`, `repr` and unknown externs stay
+rejected (`unsupported_nat_ops_rejected`); `RealLCNFBridge.lean` (external call path still
+fail-closed), `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean` and `Backend/LLVM.lean` are
+unchanged. 17 new audited theorems (`rtNatBin_{sound,preserves,spec}`, `natShiftrFast_eq`, per-op
+`_sound`/`_spec`, `rtNat_preserves_existing_rc`, `natLCNF_bitwise_supported`,
+`unsupported_nat_ops_rejected`) bring `AxiomAudit` to 1,285 theorems (+17 over Slice 13a's 1,268).
+`Tests/H3NatBitwiseTests.lean` kills mutants M1–M7 (`shiftr→shl`, `land`/`lor` swapped, owned
+first argument, `Nat.pow` admitted, unknown extern admitted, `shiftr` amount masked mod word size,
+`shiftl` truncated to a small word). A linked C probe against `libleanshared` checks the shims at
+the 63/64/65 shift boundary and that a borrowed `LeanMPZ` argument keeps `rc = 1`.
+
+Measured on pinned `con-leche` (onto Slice 13a `2513fedb`):
+- `rejected`: 1,844 → 1,807 (-37), all from `non_scalar_object` 1,066 → 1,029; other buckets unchanged;
+- `proved_nat`: 102 → 106 (+4), `proved_arr`: 244 → 257 (+13), `lowered_unproved`: 7,052 → 7,072
+  (+20; 34,039 → 34,059 with pin tables); `timeout` 0; 0 rows lost and 0 status changes;
+- source `fully_lowered`: 997 → 1,017 (+20), `partly_lowered`: 573 → 570 (-3);
+- `benchmarks/h3_init_call_classes.json`: `tableEntry` 38 → 43 (+5), `unsupported` 227 → 222 (-5);
+- `batteries` ratchet: `rejected` 1,377 → 1,371, `max_lowered_unproved` 262 → 268.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
