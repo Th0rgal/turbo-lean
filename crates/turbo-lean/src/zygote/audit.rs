@@ -85,10 +85,10 @@ pub(crate) const PINNED_FFI_PACKAGES: &[PinnedFfiPackage] = &[
     PinnedFfiPackage {
         name: "lean-sys",
         url: "https://github.com/Th0rgal/lean-sys.git",
-        rev: "077775ba387f1eeb2976cb8763b4633b8d5ce313",
+        rev: "c3d298465d89b3d55d4c755d7661f2a70a07dd69",
         module: "LeanSys.Posix",
         rel_src: "LeanSys/Posix.lean",
-        src_sha256: "35aacd3f54a985e2365de92eea17d167a2945538c0533cebf2a44338936ce2d8",
+        src_sha256: "11c33ebcec2ddac5744faa3cc4ea9a1f1ee09e485a0bc9e26c49cc605063affc",
         decls: &[
             ("LeanSys.Posix.rawOpenFlock", "leansys_open_flock"),
             ("LeanSys.Posix.rawFsCloneOrLink", "leansys_fs_clone_or_link"),
