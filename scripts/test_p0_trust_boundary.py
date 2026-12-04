@@ -26,6 +26,10 @@ Full export, loop/alias/RC, host-wrapper and target qualification remains open:
   8. `fuzz_lcnf_conformance.run_fuzzer` executes all 3 engines (stock `lean -c`, frontend-lowered
      `lean-native emit-lnir` + `eval-lnir --batch-json`, and `compile-llvm` + `clang`) across ALL seeds
      without requiring custom `PATH`, fails closed when any engine is missing, and catches mutations.
+  9. `riscv64` is a hosted Linux-ELF CPU target (the `arm64` Linux member's sibling, distinct from the
+     freestanding `riscv32imac`): `riscv64-unknown-linux-gnu` triple, the pinned-clang-derived
+     dataLayout, `+m,+a,+f,+d,+c` target-features, and ELF64 `ET_REL` `EM_RISCV` object verification,
+     with the object leg gated on the resolved clang actually compiling the emitted riscv64 IR.
 """
 
 from __future__ import annotations
@@ -203,6 +207,70 @@ class TestP0TrustBoundary(unittest.TestCase):
         )
         self.assertIn(f'target triple = "{CPU_ARCH_TRIPLES[HOST_ARCH]}"', host_ir)
         self.assertIn(f'target triple = "{CPU_ARCH_TRIPLES[CROSS_ARCH]}"', cross_ir)
+
+    def test_04d_riscv64_linux_elf_target_emission_and_object_format(self) -> None:
+        # riscv64 is a hosted Linux-ELF CPU target (the `arm64` Linux member's
+        # sibling shape, distinct from the freestanding riscv32imac member):
+        # cross-emit from any host and pin triple, dataLayout, and features.
+        rv_ir = subprocess.check_output(
+            [str(CORE_BIN), "compile-llvm", "canonical", "--arch", "riscv64"], text=True
+        )
+        self.assertIn('target triple = "riscv64-unknown-linux-gnu"', rv_ir)
+        self.assertIn(
+            'target datalayout = "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"', rv_ir
+        )
+        self.assertIn('"target-features"="+m,+a,+f,+d,+c"', rv_ir)
+        host_ir = subprocess.check_output(
+            [str(CORE_BIN), "compile-llvm", "canonical", "--arch", HOST_ARCH], text=True
+        )
+        self.assertNotEqual(rv_ir, host_ir)
+        # Object-format leg (ELF64 ET_REL EM_RISCV via compile-static-lib): runs
+        # when the resolved clang can compile the emitted riscv64 IR (that takes
+        # the RISC-V backend plus LLVM-18-era attribute syntax; the pinned Lean
+        # toolchain clang ships no RISC-V backend). Skips loudly otherwise.
+        clang_bin = find_clang()
+        with tempfile.TemporaryDirectory(prefix="p0_riscv64_") as tmp:
+            tmpdir = Path(tmp)
+            probe_ll = tmpdir / "probe.ll"
+            probe_ll.write_text(rv_ir)
+            probe = subprocess.run(
+                [
+                    clang_bin,
+                    "--target=riscv64-unknown-linux-gnu",
+                    "-march=rv64gc",
+                    "-mabi=lp64d",
+                    "-c",
+                    str(probe_ll),
+                    "-o",
+                    str(tmpdir / "probe.o"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode != 0:
+                first_err = (probe.stderr.strip().splitlines() or ["<no stderr>"])[0]
+                self.skipTest(
+                    f"clang at {clang_bin} cannot compile emitted riscv64 IR: {first_err}"
+                )
+            out_a = tmpdir / "libriscv64.a"
+            out = subprocess.check_output(
+                [
+                    str(CORE_BIN),
+                    "compile-static-lib",
+                    "canonical",
+                    "--arch",
+                    "riscv64",
+                    "--clang-bin",
+                    clang_bin,
+                    "-o",
+                    str(out_a),
+                ],
+                text=True,
+            )
+            self.assertIn("ELF64 ET_REL EM_RISCV", out)
+            self.assertTrue(out_a.exists())
+            self.assertEqual(out_a.read_bytes()[:8], b"!<arch>\n")
 
     def test_05_wasm32_scalar_default_and_explicit_simd128(self) -> None:
         wasm_scalar = subprocess.check_output(

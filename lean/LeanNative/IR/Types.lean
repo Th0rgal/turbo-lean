@@ -138,6 +138,7 @@ end AssuranceLevel
 inductive TargetArch where
   | x86_64
   | arm64
+  | riscv64
   | macosArm64
   | iosArm64
   | iosSimArm64
@@ -155,6 +156,7 @@ namespace TargetArch
 def triple : TargetArch → String
   | .x86_64       => "x86_64-unknown-linux-gnu"
   | .arm64        => "aarch64-unknown-linux-gnu"
+  | .riscv64      => "riscv64-unknown-linux-gnu"
   | .macosArm64   => "arm64-apple-macosx"
   | .iosArm64     => "arm64-apple-ios"
   | .iosSimArm64  => "arm64-apple-ios-simulator"
@@ -210,6 +212,7 @@ def llvmTriple : TargetArch → String
 def dataLayout : TargetArch → String
   | .x86_64 | .hybridCpuGpu => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
   | .arm64 | .androidArm64 => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
+  | .riscv64 => "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
   | .macosArm64 | .iosArm64 | .iosSimArm64 => "e-m:o-i64:64-i128:128-n32:64-S128"
   | .wasm32 => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
   | .thumbv6m | .thumbv8mMain => "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
@@ -228,6 +231,7 @@ def clangFlags (t : TargetArch) (isaOverride? : Option IsaLevel := none) (wasmSi
   match t with
   | .x86_64       => #["--target=x86_64-unknown-linux-gnu", "-O3", "-fPIC", "-mpclmul", "-mavx2", "-Wno-override-module"]
   | .arm64        => #["--target=aarch64-unknown-linux-gnu", "-O3", "-fPIC", isa.clangArchFlag, "-Wno-override-module"]
+  | .riscv64      => #["--target=riscv64-unknown-linux-gnu", "-march=rv64gc", "-mabi=lp64d", "-O3", "-fPIC", "-Wno-override-module"]
   | .androidArm64 => #["--target=aarch64-linux-android29", "-O3", "-fPIC", isa.clangArchFlag, "-Wno-override-module"]
   | .macosArm64   =>
     let cpu := if isa == IsaLevel.appleA15 then "apple-m2" else isa.appleCpuName
@@ -260,6 +264,20 @@ def hostName : String :=
   match host with
   | .arm64 => "arm64"
   | _ => "x86_64"
+
+-- `.riscv64` member pins: the hosted Linux-ELF RISC-V target (the `.arm64`
+-- Linux member's sibling shape; not a freestanding/embedded member like
+-- `.riscv32imac`). The dataLayout string is the pinned toolchain clang's own
+-- emitted `target datalayout` line for `--target=riscv64-unknown-linux-gnu`
+-- on an empty TU (not hand-written); the flags carry the rv64gc/lp64d knobs
+-- the way `.riscv32imac` carries rv32imac/ilp32, with the hosted `-O3 -fPIC`
+-- shape of the other Linux members.
+#guard riscv64.triple == "riscv64-unknown-linux-gnu"
+#guard riscv64.llvmTriple == "riscv64-unknown-linux-gnu"
+#guard riscv64.dataLayout == "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128"
+#guard riscv64.symbolPrefix == ""
+#guard !riscv64.isAArch64 && !riscv64.isApple && !riscv64.isMacOS && !riscv64.isILP32 && !riscv64.isFreestandingEmbedded
+#guard riscv64.clangFlags.contains "-march=rv64gc" && riscv64.clangFlags.contains "-mabi=lp64d" && riscv64.clangFlags.contains "-fPIC"
 
 end TargetArch
 
