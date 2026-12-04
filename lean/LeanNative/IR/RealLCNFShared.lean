@@ -278,6 +278,36 @@ def RealBridgeCtx.findSiblingCtor? (ctx : RealBridgeCtx) (curCtor : Lean.Name) (
 def RealBridgeCtx.hasSiblingEntry (ctx : RealBridgeCtx) (curCtor : Lean.Name) : Bool :=
   ctx.ctorSiblings.any (fun (c, _, _) => c == curCtor)
 
+/-- H3.2-C12-SHARED: two C1.2 layouts with the same object, `usize` and scalar slots. -/
+def RcCtorLayoutSpec.sameShape (a b : RcCtorLayoutSpec) : Bool :=
+  a.objSlots == b.objSlots && a.usizeSlots == b.usizeSlots && a.scalarSlots == b.scalarSlots
+
+/-- All constructors of the inductive type of the seed constructor `c` (`ctorSiblings`). -/
+def RealBridgeCtx.ctorSiblingsOf (ctx : RealBridgeCtx) (c : Lean.Name) : List Lean.Name :=
+  (ctx.ctorSiblings.filter (fun (s, _, _) => s == c)).map fun (_, _, n) => n
+
+/-- H3.2-C12-SHARED: the constructor a catch-all `.default` branch may assume for a heap
+    scrutinee whose constructor is not otherwise known (`known? = none`) and that the earlier
+    `.ctorAlt` alternatives `excl` ruled out. It is the first remaining sibling, and only when every
+    remaining sibling has a C1.2 layout of the same shape, so every C1.2 slot it resolves is that
+    of the real constructor. Otherwise `none` (fail-closed). -/
+def RealBridgeCtx.sharedDefaultCtor? (ctx : RealBridgeCtx) (known? : Option Lean.Name)
+    (excl : List Lean.Name) : Option Lean.Name :=
+  match known?, excl with
+  | some _, _ => none
+  | none, [] => none
+  | none, first :: _ =>
+    match (ctx.ctorSiblingsOf first).filter (fun s => !excl.contains s) with
+    | [] => none
+    | r :: rs =>
+      match ctx.findLayout? r with
+      | none => none
+      | some spec =>
+        if rs.all (fun s => match ctx.findLayout? s with
+            | some sp => sp.sameShape spec
+            | none => false) then some r
+        else none
+
 def RealBridgeCtx.findLocalCallee? (ctx : RealBridgeCtx) (fnName : Lean.Name) : Option String :=
   (ctx.localCallees.find? (fun (n, _) => n == fnName)).map Prod.snd
 

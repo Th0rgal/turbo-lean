@@ -105,18 +105,20 @@ theorem bridgeInv_ext (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
     (hty : ∀ u, u < st.nextVarId → st'.getVarType u = st.getVarType u)
     (hlu : st'.fvarMap = st.fvarMap)
     (hctor : ∀ u, u < st.nextVarId → st'.getActiveCtor? u = st.getActiveCtor? u)
-    (hjp : st'.jpDecls = st.jpDecls) :
+    (hjp : st'.jpDecls = st.jpDecls)
+    (hexcl : st'.excluded = st.excluded := by rfl) :
     BridgeStateInv st' lenv venv := by
   have hluf : ∀ x, st'.lookupFVar? x = st.lookupFVar? x := fun x => by simp [RealBridgeState.lookupFVar?, hlu]
   have hjpf : ∀ j, st'.lookupJp? j = st.lookupJp? j := fun j => by simp [RealBridgeState.lookupJp?, hjp]
   refine ⟨fun x vid hx => ?_, fun x vid hx => ?_, fun x vid hx => ?_, fun x vid hx => ?_,
-    fun x1 x2 vid hx1 hx2 => ?_, fun j ps body hj => ?_⟩
+    fun x1 x2 vid hx1 hx2 => ?_, fun j ps body hj => ?_, fun x vid hx => ?_⟩
   · rw [hluf] at hx; exact Nat.lt_of_lt_of_le (hinv.fvar_lt x vid hx) hnext
   · rw [hluf] at hx; exact hinv.fvar_val x vid hx
   · rw [hluf] at hx; rw [hinv.fvar_ty x vid hx, hty vid (hinv.fvar_lt x vid hx)]
   · rw [hluf] at hx; rw [hinv.fvar_ctor x vid hx, hctor vid (hinv.fvar_lt x vid hx)]
   · rw [hluf] at hx1 hx2; exact hinv.fvar_inj x1 x2 vid hx1 hx2
   · rw [hjpf] at hj; exact hinv.jp_sync j ps body hj
+  · rw [hluf] at hx; rw [hinv.fvar_excl x vid hx, getExcluded_congr st st' hexcl]
 
 theorem lowerRealArg_st_eq (ctx : RealBridgeCtx) (st st1 : RealBridgeState)
     (arg : Lean.Compiler.LCNF.Arg .impure) (allowObj : Bool) (vid : VarId)
@@ -360,6 +362,14 @@ private theorem getActiveCtor_allocFresh (st : RealBridgeState) (x : Lean.FVarId
   · simp only [nat_beq_false h, Bool.false_eq_true, ↓reduceIte]
     exact getActiveCtor_filter_ne st.activeCtor st.nextVarId u h
 
+theorem getExcluded_allocFresh (st : RealBridgeState) (x : Lean.FVarId) (ty : LNIRType) (u : VarId) :
+    (st.allocFreshFVar x ty).2.getExcluded u = if u == st.nextVarId then [] else st.getExcluded u := by
+  by_cases h : u = st.nextVarId
+  · subst h; simp only [beq_self_eq_true, ↓reduceIte]
+    exact getExcluded_filter_self st.excluded st.nextVarId
+  · simp only [nat_beq_false h, Bool.false_eq_true, ↓reduceIte]
+    exact getExcluded_filter_ne st.excluded st.nextVarId u h
+
 theorem freshVar_spec (st : RealBridgeState) (ty : LNIRType) :
     (st.freshVar ty).1 = st.nextVarId ∧ (st.freshVar ty).2.nextVarId = st.nextVarId + 1 ∧
     (∀ u, (st.freshVar ty).2.getVarType u = if u == st.nextVarId then ty else st.getVarType u) ∧
@@ -379,7 +389,7 @@ theorem bridgeInv_bind_fresh (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv
     BridgeStateInv (st.allocFreshFVar x ty).2
       (lenv.bind x val none (some ty)) (venv.bind st.nextVarId val) := by
   refine ⟨fun y vid hy => ?_, fun y vid hy => ?_, fun y vid hy => ?_, fun y vid hy => ?_,
-    fun y1 y2 vid hy1 hy2 => ?_, fun j ps body hj => ?_⟩
+    fun y1 y2 vid hy1 hy2 => ?_, fun j ps body hj => ?_, fun y vid hy => ?_⟩
   · rw [lookupFVar_allocFresh] at hy
     cases hyx : (y == x) <;> rw [hyx] at hy
     · exact Nat.lt_trans (hinv.fvar_lt y vid hy) (Nat.lt_succ_self st.nextVarId)
@@ -423,13 +433,23 @@ theorem bridgeInv_bind_fresh (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv
       · exact False.elim (Nat.lt_irrefl _ (hinv.fvar_lt y2 st.nextVarId hy2))
       · exact (beq_iff_eq.mp hy1x).trans (beq_iff_eq.mp hy2x).symm
   · exact hinv.jp_sync j ps body hj
+  · rw [lookupFVar_allocFresh] at hy
+    cases hyx : (y == x) <;> rw [hyx] at hy
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hy
+      have hlt : vid < st.nextVarId := hinv.fvar_lt y vid hy
+      dsimp only [LEnv.bind]; rw [hyx, getExcluded_allocFresh, nat_beq_false (Nat.ne_of_lt hlt)]
+      exact hinv.fvar_excl y vid hy
+    · simp only [↓reduceIte] at hy; injection hy with hvid; rw [← hvid]
+      dsimp only [LEnv.bind]; rw [hyx, getExcluded_allocFresh, beq_self_eq_true]
+      rfl
 
 theorem bridgeInv_setActiveCtor (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
     (vid : VarId) (cn : Lean.Name) (x : Lean.FVarId)
     (hinv : BridgeStateInv st lenv venv)
     (hx : st.lookupFVar? x = some vid) :
     BridgeStateInv (st.setActiveCtor vid cn) (lenv.withCtor x cn) venv := by
-  refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, fun y v hy => ?_, hinv.fvar_inj, hinv.jp_sync⟩
+  refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, fun y v hy => ?_, hinv.fvar_inj, hinv.jp_sync,
+    hinv.fvar_excl⟩
   have hy' : st.lookupFVar? y = some v := hy
   cases hyx : (y == x)
   · have hne : v ≠ vid := by
@@ -446,22 +466,43 @@ theorem bridgeInv_setActiveCtorOpt (st : RealBridgeState) (lenv : LEnv) (venv : 
     (hinv : BridgeStateInv st lenv venv)
     (hx : st.lookupFVar? x = some vid) :
     BridgeStateInv (st.setActiveCtorOpt vid cn?) (lenv.withCtorOpt x cn?) venv := by
+  have hneOf : ∀ y v, st.lookupFVar? y = some v → (y == x) = false → v ≠ vid := by
+    intro y v hy' hyx hvEq; rw [hvEq] at hy'
+    have : y = x := hinv.fvar_inj y x vid hy' hx
+    rw [← this, beq_self_eq_true] at hyx; cases hyx
+  have hvidOf : ∀ y v, st.lookupFVar? y = some v → (y == x) = true → v = vid := by
+    intro y v hy' hyx
+    rw [beq_iff_eq.mp hyx, hx] at hy'
+    injection hy' with h
+    exact h.symm
+  have hexcl : ∀ y v, st.lookupFVar? y = some v →
+      (lenv.withCtorOpt x cn?).excl y = (st.setActiveCtorOpt vid cn?).getExcluded v := by
+    intro y v hy'
+    cases hyx : (y == x)
+    · have hne := hneOf y v hy' hyx
+      have hL : (lenv.withCtorOpt x cn?).excl y = lenv.excl y := by
+        dsimp only [LEnv.withCtorOpt]; rw [hyx]; rfl
+      rw [hL, hinv.fvar_excl y v hy']
+      exact (getExcluded_filter_ne st.excluded vid v hne).symm
+    · have hv := hvidOf y v hy' hyx; subst hv
+      have hL : (lenv.withCtorOpt x cn?).excl y = [] := by
+        dsimp only [LEnv.withCtorOpt]; rw [hyx]; rfl
+      rw [hL]
+      exact (getExcluded_filter_self st.excluded v).symm
   cases cn? with
-  | some cn => exact bridgeInv_setActiveCtor st lenv venv vid cn x hinv hx
+  | some cn =>
+    have hS := bridgeInv_setActiveCtor st lenv venv vid cn x hinv hx
+    exact ⟨hS.fvar_lt, hS.fvar_val, hS.fvar_ty, hS.fvar_ctor, hS.fvar_inj, hS.jp_sync, hexcl⟩
   | none =>
-    refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, fun y v hy => ?_, hinv.fvar_inj, hinv.jp_sync⟩
+    refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, fun y v hy => ?_, hinv.fvar_inj, hinv.jp_sync, hexcl⟩
     have hy' : st.lookupFVar? y = some v := hy
     cases hyx : (y == x)
-    · have hne : v ≠ vid := by
-        intro hvEq; rw [hvEq] at hy'
-        have : y = x := hinv.fvar_inj y x vid hy' hx
-        rw [← this, beq_self_eq_true] at hyx; cases hyx
+    · have hne := hneOf y v hy' hyx
       dsimp only [LEnv.withCtorOpt, RealBridgeState.setActiveCtorOpt]
       rw [hyx]; simp only [Bool.false_eq_true, ↓reduceIte]
       rw [hinv.fvar_ctor y v hy']
       exact (getActiveCtor_filter_ne st.activeCtor vid v hne).symm
-    · rw [beq_iff_eq.mp hyx] at hy'; rw [hx] at hy'
-      injection hy' with hvidEq; rw [← hvidEq]
+    · have hv := hvidOf y v hy' hyx; subst hv
       dsimp only [LEnv.withCtorOpt, RealBridgeState.setActiveCtorOpt]
       rw [hyx]; simp only [↓reduceIte]
       unfold RealBridgeState.getActiveCtor?
@@ -478,12 +519,32 @@ theorem bridgeInv_setActiveCtorOpt (st : RealBridgeState) (lenv : LEnv) (venv : 
             rw [hwu']; exact ih
       rw [hnone]; rfl
 
+/-- H3.2-C12-SHARED: `defaultState` only sets the known constructor of the scrutinee. -/
+theorem defaultState_fields (ctx : RealBridgeCtx) (st : RealBridgeState) (discr? : Option Lean.FVarId) :
+    (st.defaultState ctx discr?).nextVarId = st.nextVarId ∧
+    (st.defaultState ctx discr?).varTypes = st.varTypes ∧
+    (st.defaultState ctx discr?).fvarMap = st.fvarMap ∧
+    (st.defaultState ctx discr?).jpDecls = st.jpDecls ∧
+    (st.defaultState ctx discr?).excluded = st.excluded := by
+  unfold RealBridgeState.defaultState
+  split
+  · split
+    · split <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem StMono_defaultState (ctx : RealBridgeCtx) (st : RealBridgeState) (discr? : Option Lean.FVarId) :
+    (st.defaultState ctx discr?).nextVarId = st.nextVarId ∧
+    ∀ u, (st.defaultState ctx discr?).getVarType u = st.getVarType u := by
+  rcases defaultState_fields ctx st discr? with ⟨hn, ht, _, _, _⟩
+  exact ⟨hn, fun u => by unfold RealBridgeState.getVarType; rw [ht]⟩
+
 theorem bridgeInv_setJp (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
     (j : Lean.FVarId) (ps : List (Lean.Compiler.LCNF.Param .impure)) (body : Lean.Compiler.LCNF.Code .impure)
     (hinv : BridgeStateInv st lenv venv) :
     BridgeStateInv (st.setJpDecl j ps body)
       (lenv.bindJp j { params := ps, code := body }) venv := by
-  refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, hinv.fvar_ctor, hinv.fvar_inj, fun q ps' body' hq => ?_⟩
+  refine ⟨hinv.fvar_lt, hinv.fvar_val, hinv.fvar_ty, hinv.fvar_ctor, hinv.fvar_inj, fun q ps' body' hq => ?_, hinv.fvar_excl⟩
   rw [lookupJp_setJpDecl] at hq
   cases hqj : (q == j) <;> rw [hqj] at hq
   · simp only [Bool.false_eq_true, ↓reduceIte] at hq
@@ -669,7 +730,8 @@ theorem applyJpParamMapPure_mono (base : VarId) :
     have hfvGe : base ≤ freshVid := (hmem (fvarId, freshVid, pTy, argVid) (.head _))
     let st1 : RealBridgeState := { (st.setVarType freshVid pTy) with
       fvarMap := (fvarId, freshVid) :: st.fvarMap.filter (fun (f, _) => f != fvarId)
-      activeCtor := st.activeCtor.filter (fun (v, _) => v != freshVid) }
+      activeCtor := st.activeCtor.filter (fun (v, _) => v != freshVid)
+      excluded := st.excluded.filter (fun (v, _) => v != freshVid) }
     have hst1Next : st1.nextVarId = st.nextVarId := rfl
     rcases applyJpParamMapPure_mono base rest st1 (by rw [hst1Next]; exact hbase) (fun b hb => hmem b (.tail _ hb)) with ⟨hn, ht⟩
     refine ⟨hn.trans hst1Next, fun u hu => ?_⟩

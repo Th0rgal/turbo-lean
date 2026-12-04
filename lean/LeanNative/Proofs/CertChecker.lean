@@ -251,6 +251,10 @@ def verifiedTheoremRegistry : List String :=
     "ptrEqSig_borrowed", "ptrEqCalleeShim_only", "ptrAddrUnsafe_not_ptrEqCallee", "ptrAddrOf?_some",
     "decEqOf?_some", "decEqOf?_non_decEq", "decEqOf?_arity", "fuseTriple?_some", "fuseTriple?_escape_left",
     "fuseTriple?_escape_right", "fuseTriple?_non_decEq", "fuseTriple?_callee"]
+  let sharedDefault := [
+    "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
+    "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
+    "ctorAltNo_env_inv", "default_env_inv", "funcsRel_ctorAltNo", "funcsRel_defaultEnv"]
   let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
   let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
@@ -290,7 +294,8 @@ def verifiedTheoremRegistry : List String :=
   (mixHashBridge.map ("LeanNative.Proofs.H3.MixHashBridge." ++ ·)) ++
   (strBridge.map ("LeanNative.Proofs.H3.StrBridge." ++ ·)) ++
   (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·)) ++
-  (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·))
+  (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·)) ++
+  (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=

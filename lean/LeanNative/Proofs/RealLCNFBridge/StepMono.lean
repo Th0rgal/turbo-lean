@@ -41,21 +41,29 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
             | error _ =>
               change (match lowerImpureStepPure fuel ctx stIn (.inl c) with
                 | Except.ok (c0, stOut) =>
-                  Except.ok (c0, { stOut with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls })
+                  Except.ok (c0,
+                      { stOut with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded })
                 | Except.error e => Except.error e) = Except.ok (code, st') at h
               rw [hc] at h; exact nomatch h
             | ok pr =>
               change (match lowerImpureStepPure fuel ctx stIn (.inl c) with
                 | Except.ok (c0, stOut) =>
-                  Except.ok (c0, { stOut with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls })
+                  Except.ok (c0,
+                      { stOut with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded })
                 | Except.error e => Except.error e) = Except.ok (code, st') at h
               rw [hc] at h; injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
               rcases ih stIn pr.2 (.inl c) pr.1 hc with ⟨hn, ht⟩
               exact ⟨by rw [← hstIn.1]; exact hn, fun u hu => (ht u (by rw [hstIn.1]; exact hu)).trans (hstIn.2 u)⟩
-          | default c => exact ih st st' (.inl c) code h
+          | default c =>
+            rcases StMono_defaultState ctx st discr? with ⟨hdn, hdt⟩
+            rcases ih _ st' (.inl c) code h with ⟨hn, ht⟩
+            exact ⟨by rw [← hdn]; exact hn, fun u hu => (ht u (by rw [hdn]; exact hu)).trans (hdt u)⟩
         | cons alt2 rest2 =>
           cases alt with
-          | default c => exact ih st st' (.inl c) code h
+          | default c =>
+            rcases StMono_defaultState ctx st discr? with ⟨hdn, hdt⟩
+            rcases ih _ st' (.inl c) code h with ⟨hn, ht⟩
+            exact ⟨by rw [← hdn]; exact hn, fun u hu => (ht u (by rw [hdn]; exact hu)).trans (hdt u)⟩
           | ctorAlt info c _ =>
             dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
             cases hD : (discr?.bind st.lookupFVar?) with
@@ -66,7 +74,8 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
               | ok p1 =>
                 rw [h1] at h; rcases p1 with ⟨yesCode, st1⟩; dsimp only at h
                 rcases ih st st1 (.inl c) yesCode h1 with ⟨hn1, ht1⟩
-                let st1R : RealBridgeState := { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                let st1R : RealBridgeState :=
+                    { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 have hbase1 : st.nextVarId ≤ st1R.nextVarId := by change st.nextVarId ≤ st1.nextVarId; exact hn1
                 cases h2 : lowerImpureStepPure fuel ctx st1R (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) with
                 | error _ => rw [h2] at h; exact nomatch h
@@ -92,7 +101,10 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
               | ok p1 =>
                 rw [h1] at h; rcases p1 with ⟨yesCode, st1⟩; dsimp only at h
                 rcases ih stIn st1 (.inl c) yesCode h1 with ⟨hn1, ht1⟩
-                let st1R : RealBridgeState := { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                let st1R : RealBridgeState :=
+                    ({ st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor,
+                                jpDecls := st.jpDecls, excluded := st.excluded } : RealBridgeState).addExcluded
+                        dv info.name
                 have hbase1 : st.nextVarId ≤ st1R.nextVarId := by change stIn.nextVarId ≤ st1.nextVarId; exact hn1
                 cases h2 : lowerImpureStepPure fuel ctx st1R (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) with
                 | error _ => rw [h2] at h; exact nomatch h
@@ -101,7 +113,8 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
                   rcases ih st1R st2 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode h2 with ⟨hn2, ht2⟩
                   have hn3 : st.nextVarId ≤ st2.nextVarId := Nat.le_trans hbase1 hn2
                   have hty2 : ∀ u, u < st.nextVarId → st2.getVarType u = st.getVarType u := fun u hu => by
-                    rw [ht2 u (Nat.lt_of_lt_of_le hu hbase1)]; exact (ht1 u (by rw [hstIn.1]; exact hu)).trans (hstIn.2 u)
+                    rw [ht2 u (Nat.lt_of_lt_of_le hu hbase1)]
+                    exact (ht1 u (by rw [hstIn.1]; exact hu)).trans (hstIn.2 u)
                   cases hb : (isBool || lnirTypeEq (st.getVarType condVar) .i1) <;> simp only [hb, ↓reduceIte, Bool.false_eq_true] at h
                   · injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
                     rcases freshVar_spec st2 .i1 with ⟨_, hfn, hft, _, _, _⟩
@@ -117,7 +130,8 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
               | ok p1 =>
                 rw [h1] at h; rcases p1 with ⟨yesCode, st1⟩; dsimp only at h
                 rcases ih st st1 (.inl c) yesCode h1 with ⟨hn1, ht1⟩
-                let st1R : RealBridgeState := { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                let st1R : RealBridgeState :=
+                    { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 have hbase1 : st.nextVarId ≤ st1R.nextVarId := by change st.nextVarId ≤ st1.nextVarId; exact hn1
                 cases h2 : lowerImpureStepPure fuel ctx st1R (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) with
                 | error _ => rw [h2] at h; exact nomatch h
