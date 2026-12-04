@@ -19,9 +19,9 @@
       "string": 6,
       "signed_int": 0,
       "big_nat": 0,
-      "closure_pap": 292,
+      "closure_pap": 294,
       "erased_arg": 92,
-      "non_scalar_object": 1066,
+      "non_scalar_object": 880,
       "external_call": 72,
       "reset_reuse": 1,
       "other": 57

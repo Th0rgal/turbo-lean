@@ -1415,6 +1415,44 @@ Measured on pinned `con-leche` (onto Slice 19 `3a9f1b92`):
 - `benchmarks/h3_init_call_classes.json`: `tableEntry` 47 → 52 (+5), `unsupported` 218 → 213 (-5);
 - `batteries` ratchet: `rejected` 1,362 → 1,358, `max_lowered_unproved` 277 → 281.
 
+**Slice 21 (`H3.2-S1b`, multi-field polymorphic record boxed rule).** In
+`IR/BridgeHelpers/TypesAndSigs.lean`, `isMultiFieldBoxedStruct` identifies non-recursive,
+index-free, single-constructor, non-builtin `Type`-valued structures whose constructor has
+`countRelevantCtorFields ≥ 2` (matching Lean's `hasTrivialStructure?` /
+`hasTrivialImpureStructure?`: such records are never unboxed and are always boxed `.objPtr`
+objects). `isDefinitelyRelevantFieldAux` (fuel = 4) counts a `.const`-headed field as relevant
+only when it resolves to an `inductInfo` with `isNonPropTypeFormer ival.type`, or a `defnInfo`
+unfolded within fuel and re-checked against `Sort`/`Prop`/erased/unit; `opaqueInfo`, `axiomInfo`,
+`quotInfo`, `ctorInfo`, `recInfo`, `thmInfo`, missing declarations, and fuel exhaustion all fail
+closed (`false`). In `isHiddenClosureTypeExprAux`, when `relevantCtorFieldTypes?` returns `none`
+on an application with loose bound variables (`e.hasLooseBVars && e.getAppNumArgs == ival.numParams`,
+e.g. `CheckerOps #1`, `CoreFns #1`, `Pages #1`, `IdTable #1`, `Seg #1`), `isMultiFieldBoxedStruct`
+returns `false` (not a hidden closure). All edge cases remain fail-closed (`true`): 0-constructor
+inductives (`Empty`), 0-relevant-field structures (`PUnit`, `ZeroPoly`), 1-relevant-field wrappers
+(including 2-field structs where one field is `Prop`/erased, an alias to `Type`/`Prop`/a `Prop`
+predicate, or an `opaque` type leaving 1 relevant field), single-ctor recursive or indexed
+inductives, definitions unfolding to `∀`, closed unreadable fields, bound heads (`m α`), and fuel
+exhaustion. Closure-typed field projections (`ops.whnf`) still require `allowClosures`.
+
+`Proofs/H3/BoxedStruct.lean` (20 audited theorems, 21/21 `strict-proofs` tight, 0 warnings, added
+to `ci_verify.sh`, `AxiomAudit`, and `CertChecker`) proves `boxed_not_trivial`, `loose_bvar_boxed`,
+`one_field_still_closure`, `prop_field_leaves_one_still_closure`, `opaque_field_not_relevant`,
+`axiom_field_not_relevant`, `defn_to_sort_not_relevant`, `sort_alias_field_leaves_one_still_closure`,
+`recursive_or_indexed_stays_closure`, and supporting fail-closed lemmas. `AxiomAudit` goes from
+1,393 to 1,413. `Tests/H3BoxedStructTests.lean` (0 `unsafe def`) kills mutants M1–M7 (including
+`abbrev Tag := Type`, `abbrev MyProp := Prop`, `abbrev MyTyFn := Nat → Type`, `abbrev MyPropPred`,
+and `opaque OpaqueTag : Type 1 := Type`) and checks agreement with `hasTrivialStructure?` /
+`hasTrivialImpureStructure?`.
+
+Measured on pinned `con-leche` (onto Slice 20 `bd117e96`):
+- `rejected`: 1,586 → 1,402 (-184); `non_scalar_object` 1,066 → 880 (-186), `closure_pap`
+  292 → 294 (+2 reaching body-level closure/PAP), `signed_int` 0 → 0; other buckets unchanged;
+- `proved_arr`: 262 → 268 (+6), `proved_closure`: 1,652 → 1,659 (+7), `lowered_unproved`:
+  34,222 → 34,393 (+171; 7,235 → 7,406 without pin tables); `timeout` 0, 0 rows lost, 0 statuses
+  changed, 184 rows added;
+- source `fully_lowered`: 1,059 → 1,174 / 1,875 (+115), `partly_lowered`: 558 → 445 (-113),
+  `fully_proved_with_lib`: 217 → 222 (+5).
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

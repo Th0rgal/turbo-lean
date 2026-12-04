@@ -538,10 +538,109 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
 def isErasedMotiveDomain (dom : Lean.Expr) : Bool :=
   dom.consumeMData.headBeta.getForallBody.isSort
 
+/-- H3.2-S1b: strip leading `forallE`/`mdata` binders, returning `(binderCount, codomain)`. -/
+def stripForallCount (d : Nat) : Lean.Expr → Nat × Lean.Expr
+  | .forallE _ _ body _ => stripForallCount (d + 1) body
+  | .mdata _ e => stripForallCount d e
+  | e => (d, e)
+
+/-- H3.2-S1b: true when `ty`'s codomain is a non-`Prop` universe (`Sort u` with `u.isNeverZero`,
+    i.e. `Type _`). Such a type former never produces a `Prop`. -/
+def isNonPropTypeFormer (ty : Lean.Expr) : Bool :=
+  match ty.consumeMData.headBeta.getForallBody with
+  | .sort u => u.isNeverZero
+  | _ => false
+
+/-- H3.2-S1b: fuel-bounded check that constructor field `dom` at zero-based index `fieldIdx` is
+    guaranteed computationally relevant (never `Prop`, never `Sort`, never `Unit`/`PUnit`/
+    `lcErased`/`lcVoid`, never an `opaqueInfo`/`axiomInfo`/unreadable alias) under parameter
+    non-`Prop` flags `paramNonProp` (innermost parameter at index 0).
+    - `inductInfo ival`: relevant iff `isNonPropTypeFormer ival.type` (an inductive in `Type _`).
+    - `defnInfo dval`: unfolded within `fuel` (when universe arity matches) and re-checked, so
+      aliases like `abbrev Tag := Type` or `abbrev MyProp := Prop` unfold to `.sort _` and return
+      `false`; fuel exhaustion fails closed (`false`).
+    - `opaqueInfo`, `axiomInfo`, `quotInfo`, `ctorInfo`, `recInfo`, `thmInfo`, missing decl:
+      always `false` (fail-closed). -/
+def isDefinitelyRelevantFieldAux (env : Lean.Environment) (paramNonProp : List Bool) :
+    Nat → Nat → Lean.Expr → Bool
+  | _, 0, _ => false
+  | fieldIdx, fuel + 1, dom =>
+    let dom := dom.consumeMData.headBeta
+    if isErasedFieldExpr env dom then false
+    else
+      let (extra, cod) := stripForallCount 0 dom
+      let cod := cod.consumeMData.headBeta
+      if cod.isSort || exprCodomainIsProp (some env) cod || lowerImpureType cod (some env) == .unit then
+        false
+      else match cod.getAppFn with
+        | .const declName us =>
+          match env.find? declName with
+          | some (.inductInfo ival) => isNonPropTypeFormer ival.type
+          | some (.defnInfo dval) =>
+            if dval.levelParams.length != us.length then false
+            else
+              let unfolded := (dval.value.instantiateLevelParams dval.levelParams us).beta cod.getAppArgs
+              isDefinitelyRelevantFieldAux env paramNonProp (fieldIdx + extra) fuel unfolded
+          | _ => false
+        | .bvar idx =>
+          if idx >= extra + fieldIdx then
+            let outerIdx := idx - (extra + fieldIdx)
+            paramNonProp[outerIdx]?.getD false
+          else false
+        | _ => false
+
+/-- H3.2-S1b: whether constructor field `dom` at zero-based index `fieldIdx` is guaranteed
+    computationally relevant under parameter non-`Prop` flags `paramNonProp`. -/
+def isDefinitelyRelevantField (env : Lean.Environment) (paramNonProp : List Bool)
+    (fieldIdx : Nat) (dom : Lean.Expr) : Bool :=
+  isDefinitelyRelevantFieldAux env paramNonProp fieldIdx 4 dom
+
+/-- H3.2-S1b: peel `k` parameter binders from a constructor type, recording for each parameter
+    whether its type is a non-`Prop` type former (innermost parameter at index 0). -/
+def collectParamNonProp : Nat → List Bool → Lean.Expr → Option (List Bool × Lean.Expr)
+  | 0, acc, rest => some (acc, rest)
+  | k + 1, acc, .forallE _ dom body _ => collectParamNonProp k (isNonPropTypeFormer dom :: acc) body
+  | _, _, _ => none
+
+/-- H3.2-S1b: count definitely-relevant fields across `k` remaining field binders starting at
+    `fieldIdx`. -/
+def countRelevantFieldsAux (env : Lean.Environment) (paramNonProp : List Bool) (fieldIdx : Nat) :
+    Nat → Lean.Expr → Nat
+  | 0, _ => 0
+  | k + 1, .forallE _ dom body _ =>
+    let n := if isDefinitelyRelevantField env paramNonProp fieldIdx dom then 1 else 0
+    n + countRelevantFieldsAux env paramNonProp (fieldIdx + 1) k body
+  | _, _ => 0
+
+/-- H3.2-S1b: count constructor fields of `cval` that are guaranteed computationally relevant
+    (non-`Prop`, non-`Sort`, non-`Unit`/`PUnit`/`lcErased`/`lcVoid`) independent of parameter
+    instantiation. Parameter binders whose own type has a non-`Prop` universe codomain
+    (`α : Type u`, `m : Type → Type u`) guarantee that fields returning them are relevant; `Prop`
+    parameters (`p : Prop`, `P : α → Prop`) and `Sort u` parameters are conservatively excluded. -/
+def countRelevantCtorFields (env : Lean.Environment) (cval : Lean.ConstructorVal) : Nat :=
+  match collectParamNonProp cval.numParams [] cval.type with
+  | some (paramNonProp, fieldsTy) => countRelevantFieldsAux env paramNonProp 0 cval.numFields fieldsTy
+  | none => 0
+
+/-- H3.2-S1b: `ival` is a non-recursive, index-free, single-constructor, non-builtin `Type`-valued
+    structure whose constructor has at least two definitely-relevant fields. Lean's compiler
+    (`hasTrivialStructure?` / `hasTrivialImpureStructure?`) never unboxes such a structure: its
+    runtime representation is always a boxed constructor object (`.objPtr`), even when its type
+    parameters mention loose bound variables (e.g. `CheckerOps #1`, `CoreFns #1`, `Pages #1`). -/
+def isMultiFieldBoxedStruct (env : Lean.Environment) (ival : Lean.InductiveVal)
+    (cval : Lean.ConstructorVal) : Bool :=
+  !ival.isUnsafe && !ival.isRec && ival.numIndices == 0 && ival.ctors.length == 1 &&
+  !Lean.Compiler.LCNF.isRuntimeBuiltinType ival.name &&
+  isNonPropTypeFormer ival.type &&
+  countRelevantCtorFields env cval ≥ 2
+
 /-- H3.2-S1: the type is a closure at runtime behind a name: a definition unfolding (within fuel) to a
     function type (`IO α`, `Lean.Macro`, `DecidableEq α`), or a non-recursive single-constructor
     wrapper whose only relevant field is one (`BEq α`, unboxed by Lean to the field), or an
-    application of a bound type former (`m α`). Out of fuel or unreadable counts as a closure. -/
+    application of a bound type former (`m α`). Out of fuel or unreadable counts as a closure.
+    H3.2-S1b: a non-recursive, index-free, single-constructor structure with ≥ 2 relevant fields
+    applied to loose bound variables (`CheckerOps #1`, `Pages #1`, `IdTable #1`) is never unboxed
+    by Lean and is always a boxed constructor (`.objPtr`), so it is not a hidden closure. -/
 def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → Bool
   | 0, _ => true
   | fuel + 1, e =>
@@ -555,13 +654,18 @@ def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → 
           else isHiddenClosureTypeExprAux env fuel
             ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
         | some (.inductInfo ival) =>
-          if ival.isRec || ival.numIndices != 0 || ival.ctors.length != 1 then false
+          if ival.ctors.length == 0 then true
+          else if ival.ctors.length != 1 then false
+          else if ival.isRec || ival.numIndices != 0 then true
           else match ival.ctors.head?.bind env.find? with
             | some (.ctorInfo cval) =>
               match relevantCtorFieldTypes? env us e.getAppArgs.toList cval with
+              | some [] => true
               | some [dom] => isHiddenClosureTypeExprAux env fuel dom
               | some _ => false
-              | none => true
+              | none =>
+                !(e.hasLooseBVars && e.getAppNumArgs == ival.numParams &&
+                  isMultiFieldBoxedStruct env ival cval)
             | _ => true
         | _ => false
       -- `m α` with `m` a bound type former (a monad): a closure for most instances.
