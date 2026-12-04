@@ -86,13 +86,15 @@ partial def callsArrRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
-/-- H3.2-X 10a′/10b: does the body call an admitted `String` operation or `mixHash`? -/
+/-- H3.2-X 10a′/10b, H3.2-P1: does the body call an admitted `String` operation, `mixHash` or the
+    fused `ptrEq` (checked on the `PtrEqFusion` output)? -/
 partial def callsStrRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
     (match d.value with
       | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
-        (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome
+        (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome
       | _ => false) || callsStrRuntime k
   | .fun d k _ | .jp d k => callsStrRuntime d.value || callsStrRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
@@ -189,7 +191,8 @@ unsafe def main (args : List String) : IO Unit := do
       let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
       let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
       let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
-      let usesStr := match d.value with | .code c => callsStrRuntime c | _ => false
+      let usesStr := match d.value with
+        | .code c => callsStrRuntime (LeanNative.IR.PtrEqFusion.fusePtrEqCode c) | _ => false
       let st := if !callees.isEmpty then "lowered_unproved"
         else if !copies.isEmpty then "proved_lib"
         else if usesStr then "proved_str"

@@ -16,6 +16,7 @@ import LeanNative.Proofs.H3.ClosureBridge
 import LeanNative.Proofs.H3.ArrayBridgeA2
 import LeanNative.Proofs.H3.ClosureBridgeC1b
 import LeanNative.Proofs.H3.MixHashBridge
+import LeanNative.Proofs.H3.PtrEqBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1160,9 +1161,40 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.LibClosure.rtPrefix_head
   , ``LeanNative.Proofs.H3.LibClosure.rtBridgeFuncTable_lib_none
   , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib_rt
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqShim_not_builtin
+  , ``LeanNative.Proofs.H3.PtrEqBridge.funcsRel_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.lowerRealLCNFDecl_sound_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.notOldShim_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.strSym_shim_ne_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.mixHashShim_ne_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.libSymbol_ne_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.rtBridgeFuncTable_ptrEq_none
+  , ``LeanNative.Proofs.H3.PtrEqBridge.funcsRel_rt_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.lowerRealLCNFDecl_sound_rt_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.rtPtrBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PtrEqBridge.lowerRealLCNFDecl_sound_lib_rt_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_same
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_distinct
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_u64
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_obj_scalar
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_arity_rejected
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_unit_rejected
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEq_const_mutant_killed
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSig_borrowed
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqCalleeShim_only
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrAddrUnsafe_not_ptrEqCallee
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrAddrOf?_some
+  , ``LeanNative.Proofs.H3.PtrEqBridge.decEqOf?_some
+  , ``LeanNative.Proofs.H3.PtrEqBridge.decEqOf?_non_decEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.decEqOf?_arity
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_some
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_escape_left
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_escape_right
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_non_decEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_callee
   ]
 
-#guard auditedTheoremNames.length == 1206
+#guard auditedTheoremNames.length == 1237
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

@@ -4,6 +4,7 @@ import LeanNative.Runtime.ArrayRuntime
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
+import LeanNative.IR.BridgeHelpers.PtrEqFusion
 
 set_option autoImplicit true
 
@@ -415,6 +416,11 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     if let some sym := LeanNative.Runtime.mixHashCalleeShim? fn then
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-P1: the fused `ptrAddrUnsafe` comparison (`PtrEqFusion`) calls its `lean_ptr_addr` shim.
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.ptrEqCalleeShim? fn then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-X 10a: a copied library constant (`leanBody` only) calls its private module copy.
   for fn in st.libDeclNames do
     if LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env fn) then
@@ -719,7 +725,9 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     match decl.value with
     | .extern _ =>
       Lean.throwError s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
-    | .code rawC =>
+    | .code rawC0 =>
+      -- H3.2-P1: fuse admitted `ptrAddrUnsafe`/`USize.decEq` triples (trusted pre-pass).
+      let rawC := PtrEqFusion.fusePtrEqCode rawC0
       let c ← if arch.isFreestandingEmbedded then
         normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC
       else pure rawC
