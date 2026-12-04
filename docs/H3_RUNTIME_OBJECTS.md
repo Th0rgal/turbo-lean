@@ -1179,6 +1179,45 @@ declarations with a newly admitted slot have another blocker this slice does not
   objPtr`/`taggedPtr`, raised by `lowerRealArg` in the protected bridge: 1,174 and 201 rejected rows).
   This is the next slice.
 
+**H3.2-A3 Slice 13a: remaining `Array` shims and `isExclusiveUnsafe`.**
+
+Five `ArrSym` entries extend `arrLCNFTable` and `erasedDropCallees` (21 `ArrSym` entries, 20
+`arrLCNFTable` mappings; every signature matches pinned `v4.35.0` `lean.h`):
+- `Array.propagateMark` (`lean_array_propagate_mark`, `lean.h:1136-1139`): `(borrowed src, owned dst) → owned`,
+  validates both `src` and `dst` as live arrays and returns `dst` untouched (pointer identity and
+  refcount preserved, never consuming `src`), matching unmarked `src` in `lean.h`;
+- `Array.markLinear` (`lean_array_mark_linear`, `lean.h:1130`): `(owned a) → owned`, models
+  unmarked arrays via exclusive-copy semantics (`lean_ensure_exclusive_array`; the linear-mark
+  hint bit is not tracked in `HeapObj`);
+- `Array.toList` (`lean_array_to_list`, `lean.h:1048`): `(owned a) → owned`, allocates a fresh
+  `List α` spine preserving element order and ownership;
+- `Array.mk` (`lean_array_mk`, `lean.h:1047`): `(owned l) → owned`, consumes a `List α` chain
+  into a fresh exclusive `Array α` preserving element order and ownership;
+- `isExclusiveUnsafe` (`lean_is_exclusive_obj`, `lean.h:767`): `(borrowed o) → uint8_t`, returns
+  `1` on exclusive (`rc = 1`), `0` on shared (`rc > 1`), fails closed on freed objects (`rc = 0`).
+
+`RealLCNFBridge.lean`, `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean`, `Scalar.lean`,
+`CtorIntrinsic.lean`, `LetValue.lean`, and `Backend/LLVM.lean` (still fail-closed) are unchanged.
+19 new theorems in `Proofs/H3/ArrayBridge.lean` (`lowerRealLCNFDecl_sound_nat_arr_a3`, entry
+semantics, shared-`dst` preservation, ABI/arity checks, and mutant kills) bring `AxiomAudit` to
+1,268 theorems (+19 over Slice 15's 1,249). `Tests/H3ArrayTests.lean` `table_size` now pins 21
+`ArrSym` entries (was 16; that file was not in the original Slice 13a patch and failed to build).
+`Tests/H3ArrayShims13aTests.lean` kills mutants M1–M6 (`propagateMark` consuming `src`,
+`markLinear` plain identity on shared arrays, `toList`/`mk` round-trip and RC parity,
+`isExclusiveUnsafe` exclusive vs shared parity, `arrCallArityOk` rejecting un-dropped erased
+arguments, and LLVM fail-closed emission).
+
+Measured on pinned `con-leche` (rebased onto Slice 15 `01333d30`; pin tables included and excluded
+agree except `lowered_unproved`):
+- `rejected`: 1,969 → 1,844 (-125); `erased_arg` bucket: 220 → 85 (-135); `closure_pap` 277 → 286,
+  `non_scalar_object` 1,069 → 1,066, `external_call` 42 → 44, `other` 48 → 50 (newly admitted
+  callers now stop at a later blocker);
+- `proved_arr`: 239 → 244 (+5), `proved_closure`: 1,649 → 1,652 (+3), `proved_str`: 31 → 32 (+1),
+  `proved_lib`: 215 → 227 (+12), `lowered_unproved`: 6,948 → 7,052 (+104; 33,935 → 34,039 with
+  pin tables); `timeout` 0; 0 rows lost and 0 status changes;
+- source `fully_lowered`: 948 → 997 (+49), `partly_lowered`: 614 → 573 (-41);
+- `benchmarks/h3_init_call_classes.json`: `tableEntry` 34 → 38 (+4), `unsupported` 231 → 227 (-4).
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

@@ -175,6 +175,73 @@ def mkArrayCore (st : HeapState) (sz : Nat) (v : Val) : Except UBError (Val × H
   | .ok st₂ => let (id, st₃) := st₂.allocArr (List.replicate sz v) sz.toUInt64; .ok (.objPtr id, st₃)
   | .error e => .error e
 
+/-- `List.nil` nullary constructor representation in `RealLCNFBridge` (`cidx = 0`). -/
+def listNilVal : Val := .u64 0
+
+/-- `List.cons` heap constructor tag (`cidx = 1`). -/
+def listConsTag : Nat := 1
+
+/-- Allocate a fresh exclusive `List α` spine from `es` (right-to-left, preserving order). -/
+def allocListFromElems (st : HeapState) : List Val → Val × HeapState
+  | [] => (listNilVal, st)
+  | e :: rest =>
+    let (tl, st₁) := allocListFromElems st rest
+    let (id, st₂) := st₁.allocHeapCtor listConsTag [e, tl] []
+    (.objPtr id, st₂)
+
+/-- `lean_array_to_list` (`lean.h:1048`, `object.cpp:508`): consumes an owned array and builds
+a fresh `List α` preserving element order and ownership. Exclusive arrays transfer element
+ownership and free the array shell; shared arrays `lean_inc` each element and decrement the
+source array's refcount by one. -/
+def toListCore (st : HeapState) (a : Nat) (es : List Val) : Except UBError (Val × HeapState) :=
+  if st.getObjRefCount a = 1 then
+    .ok (allocListFromElems (st.setObjRc a 0) es)
+  else
+    match incRefVals st es with
+    | .ok st₁ =>
+      .ok (allocListFromElems (st₁.setObjRc a (st₁.getObjRefCount a - 1)) es)
+    | .error e => .error e
+
+/-- Consume an owned `List α` chain into its elements (total fuel-bounded structural walk):
+exclusive `List.cons` cells transfer their head/tail and free their shell; shared cells
+`lean_inc` head and tail and decrement the shared cell's refcount by one. -/
+def consumeListFuel : Nat → HeapState → Val → List Val → Except UBError (List Val × HeapState)
+  | 0, _, _, _ => .error (.typeError "lean_array_mk: cyclic or unbounded list")
+  | _ + 1, st, .u64 0, acc => .ok (acc.reverse, st)
+  | _ + 1, st, .tuple [.u64 0], acc => .ok (acc.reverse, st)
+  | fuel + 1, st, .objPtr id, acc =>
+    let rc := st.getObjRefCount id
+    if rc = 0 then .error (.useAfterFree id)
+    else match st.findHeapObj id with
+      | none => .error (.useAfterFree id)
+      | some o =>
+        if o.tag == listConsTag && o.scalarFields.isEmpty then
+          match o.objFields with
+          | [hd, tl] =>
+            if rc = 1 then
+              consumeListFuel fuel (st.setObjRc id 0) tl (hd :: acc)
+            else
+              match incRefVal st hd with
+              | .ok st₁ =>
+                match incRefVal st₁ tl with
+                | .ok st₂ =>
+                  consumeListFuel fuel (st₂.setObjRc id (st₂.getObjRefCount id - 1)) tl (hd :: acc)
+                | .error e => .error e
+              | .error e => .error e
+          | _ => .error (.typeError "lean_array_mk: malformed list cons cell")
+        else
+          .error (.typeError "lean_array_mk: expected list cons cell")
+  | _ + 1, _, _, _ => .error (.typeError "lean_array_mk: expected list")
+
+/-- `lean_array_mk` (`lean.h:1047`, `object.cpp:504`): consumes an owned `List α` and allocates
+a fresh exclusive `Array α` with the same elements in order and capacity `es.length`. -/
+def arrayMkCore (st : HeapState) (lst : Val) : Except UBError (Val × HeapState) :=
+  match consumeListFuel (st.heapObjs.length + 1) st lst [] with
+  | .ok (es, st₁) =>
+    let (id, st₂) := st₁.allocArr es es.length.toUInt64
+    .ok (.objPtr id, st₂)
+  | .error e => .error e
+
 /-! ## Arguments -/
 
 /-- `lean_unbox` of a tagged small `Nat` index on `arch`; `none` for a non-scalar (big) or
@@ -207,11 +274,12 @@ def withArr (st : HeapState) (a : Nat)
 
 /-! ## Entries -/
 
-/-- Closed enumeration of the H3.2-A1 array entries and the H3.2-A2 raw-`size_t` / allocation
-entries (`mkEmptyCap` … `pop`). -/
+/-- Closed enumeration of the H3.2-A1 array entries, H3.2-A2 raw-`size_t` / allocation entries
+(`mkEmptyCap` … `pop`), and H3.2-A3 entries (`propagateMark` … `isExclusiveObj`). -/
 inductive ArrSym where
   | mkEmpty | getSize | fget | fgetBorrowed | getBorrowed | fset | set | push | copyExpand
   | mkEmptyCap | usize | uget | ugetBorrowed | uset | mkArray | pop
+  | propagateMark | markLinear | toList | arrayMk | isExclusiveObj
   deriving Repr, DecidableEq, Inhabited
 
 namespace ArrSym
@@ -225,6 +293,9 @@ def stem : ArrSym → String
   | .mkEmptyCap => "mk_empty_array_with_capacity" | .usize => "array_size"
   | .uget => "array_uget" | .ugetBorrowed => "array_uget_borrowed" | .uset => "array_uset"
   | .mkArray => "mk_array" | .pop => "array_pop"
+  | .propagateMark => "array_propagate_mark" | .markLinear => "array_mark_linear"
+  | .toList => "array_to_list" | .arrayMk => "array_mk"
+  | .isExclusiveObj => "is_exclusive_obj"
 
 def sym (r : ArrSym) : String := "lean_" ++ r.stem
 
@@ -250,11 +321,17 @@ def sig : ArrSym → AbiSig
   | .uset => ⟨[.owned, .scalar .usize, .owned], .owned⟩
   | .mkArray => ⟨[.owned, .owned], .owned⟩
   | .pop => ⟨[.owned], .owned⟩
+  | .propagateMark => ⟨[.borrowed, .owned], .owned⟩
+  | .markLinear => ⟨[.owned], .owned⟩
+  | .toList => ⟨[.owned], .owned⟩
+  | .arrayMk => ⟨[.owned], .owned⟩
+  | .isExclusiveObj => ⟨[.borrowed], .scalar .u8⟩
 
 /-- LNIR result type of the lowered call. -/
 def retTy : ArrSym → LNIRType
-  | .getSize | .fget | .fgetBorrowed | .getBorrowed | .uget | .ugetBorrowed => .taggedPtr
+  | .getSize | .fget | .fgetBorrowed | .getBorrowed | .uget | .ugetBorrowed | .toList => .taggedPtr
   | .usize => .usize
+  | .isExclusiveObj => .i8
   | _ => .objPtr
 
 /-- Reference semantics: the `lean.h` / `object.cpp` bodies on the heap model. -/
@@ -317,13 +394,25 @@ def sem (arch : TargetArch) : ArrSym → FnSem
     | some sz => mkArrayCore st sz v
     | none => .error (.typeError "lean_mk_array: non-scalar size")
   | .pop, [.objPtr a], st => withArr st a fun es c => popCore st a es c
+  | .propagateMark, [.objPtr src, .objPtr dst], st =>
+    withArr st src fun _ _ =>
+      withArr st dst fun _ _ => .ok (.objPtr dst, st)
+  | .markLinear, [.objPtr a], st =>
+    withArr st a fun es c => (ensureExclusive st a es c).map fun (r, st') => (.objPtr r, st')
+  | .toList, [.objPtr a], st => withArr st a fun es _ => toListCore st a es
+  | .arrayMk, [l], st => arrayMkCore st l
+  | .isExclusiveObj, [.objPtr a], st =>
+    let rc := st.getObjRefCount a
+    if rc = 0 then .error (.useAfterFree a)
+    else .ok (.u64 (if rc = 1 then 1 else 0), st)
   | r, _, _ => .error (.typeError s!"{r.sym}: bad arguments")
 
 def entry (arch : TargetArch) (r : ArrSym) : RuntimeEntry := ⟨r.sym, r.shim, r.sig, r.sem arch⟩
 
 def all : List ArrSym :=
   [.mkEmpty, .getSize, .fget, .fgetBorrowed, .getBorrowed, .fset, .set, .push, .copyExpand,
-    .mkEmptyCap, .usize, .uget, .ugetBorrowed, .uset, .mkArray, .pop]
+    .mkEmptyCap, .usize, .uget, .ugetBorrowed, .uset, .mkArray, .pop,
+    .propagateMark, .markLinear, .toList, .arrayMk, .isExclusiveObj]
 
 theorem mem_all (r : ArrSym) : r ∈ all := by cases r <;> decide
 
@@ -446,10 +535,11 @@ def mutantFsetNoDec (arch : TargetArch) : FnSem
 `@[extern]` symbol is an `ArrSym` entry with the same argument convention are admitted; H3.2-A2
 adds `Array.mkEmpty`/`emptyWithCapacity` (borrowed tagged capacity), `Array.usize` (raw `size_t`
 result), `Array.uget`/`ugetBorrowed`/`uset` (raw `size_t` index), `Array.replicate` (`(n, v)`)
-and `Array.pop`. `Array.get!Internal` (`lean_array_get`), `Array.toList`, `Array.mk`,
-`Array.propagateMark` and `ptrAddrUnsafe` stay fail-closed. -/
+and `Array.pop`; H3.2-A3 adds `Array.propagateMark`, `Array.markLinear`, `Array.toList`,
+`Array.mk`, and `isExclusiveUnsafe`. `Array.get!Internal` (`lean_array_get`) and `ptrAddrUnsafe`
+stay fail-closed. -/
 
-/-- Closed classification table from `Init` LCNF constant names to H3.2-A1 `ArrSym`. -/
+/-- Closed classification table from `Init` LCNF constant names to H3.2-A1/A2/A3 `ArrSym`. -/
 def arrLCNFTable : List (Lean.Name × ArrSym) :=
   [ (``Array.size,                 .getSize)
   , (``Array.getInternal,          .fget)
@@ -466,6 +556,11 @@ def arrLCNFTable : List (Lean.Name × ArrSym) :=
   , (``Array.uset,                 .uset)
   , (``Array.replicate,            .mkArray)
   , (``Array.pop,                  .pop)
+  , (``Array.propagateMark,        .propagateMark)
+  , (``Array.markLinear,           .markLinear)
+  , (``Array.toList,               .toList)
+  , (``Array.mk,                   .arrayMk)
+  , (``isExclusiveUnsafe,          .isExclusiveObj)
   ]
 
 /-- Look up the H3.2-A1 `ArrSym` of an `Init` LCNF constant (`none` = fail-closed). -/

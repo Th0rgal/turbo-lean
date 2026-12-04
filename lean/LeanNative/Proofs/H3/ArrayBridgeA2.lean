@@ -101,12 +101,12 @@ theorem arrA2_usize_slots :
 
 /-- Fail-closed names (M4): no shim, no semantics, no arity. -/
 theorem arrA2_excluded (arch : TargetArch) :
-    ∀ n ∈ [``ptrAddrUnsafe, ``Array.toList, ``Array.mk, ``Array.propagateMark, ``Array.get!Internal],
+    ∀ n ∈ [``ptrAddrUnsafe, ``Array.get!Internal],
       arrRuntimeCalleeShim? n = none ∧ arrRuntimeCalleeSem? arch n = none ∧
         arrRuntimeArity? n = none := by
   intro n hn
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hn
-  rcases hn with rfl | rfl | rfl | rfl | rfl <;> exact ⟨rfl, rfl, rfl⟩
+  rcases hn with rfl | rfl <;> exact ⟨rfl, rfl, rfl⟩
 
 /-- Arity gate (M5, M6): the A2 `lean.h` arities, so a dropped capacity or a kept erased argument
 is rejected. -/
