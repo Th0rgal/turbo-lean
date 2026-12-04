@@ -14,7 +14,7 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.getLCNFDeclMetadata,
   `LeanNative.IR.isSignedScalarTypeExpr,
   `LeanNative.IR.exprUsesSignedScalarType,
-  `LeanNative.IR.declUsesSignedScalarTransitively,
+  `LeanNative.IR.declUsesSignedScalarLocally,
   `LeanNative.IR.nullaryEnumScalarType?,
   `LeanNative.IR.isClosureOrRuntimeNatExpr,
   `LeanNative.IR.isSupportedScalarOrFloat,

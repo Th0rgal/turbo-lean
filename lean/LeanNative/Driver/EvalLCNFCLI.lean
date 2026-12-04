@@ -1844,7 +1844,7 @@ private def prepareDeclDifferentialM (declIdx : Nat) (decl : Decl .impure) (loca
     let mkSkipped (reason : SkipReason) (detail : String) : CoreM PreparedDeclOrSkip := do
       let probeSpec ← mkSkipProbeSpecM decl.name reason
       return .skipped decl.name.toString reason detail probeSpec
-    if ← declUsesSignedScalarTransitively decl then
+    if ← declUsesSignedScalarLocally decl then
       return ← mkSkipped .unsupportedType "uses signed integer type (Int* / ISize)"
     match ← classifyDeclSignatureM decl.name decl.params.size with
     | .error (reason, detail) =>

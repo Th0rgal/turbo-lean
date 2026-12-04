@@ -99,15 +99,20 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `ByteArray` read shims on a boxed `ByteArray` now lower instead of being rejected (1371 -> 1363
 # rejected). They are covered by `lowerRealLCNFDecl_sound_nat_arr_ba`, not `lowerRealLCNFDecl_sound`,
 # so they count as `lowered_unproved` (268 -> 276); the proved floors are unchanged.
+# H3.2-INT-LOCAL (Slice 19): the signed-scalar gate reads only the declaration's own code and its direct
+# callees' signatures, not callee bodies, so one `std_init_data` declaration (1363 -> 1362 rejected)
+# and one `c1` declaration (18 -> 17) whose callees only use `Int` internally now lower. They are not
+# covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved` (batteries 276 -> 277,
+# c1 2582 -> 2583); the proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 276,
+            "max_lowered_unproved": 277,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2582},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -195,10 +200,10 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
     "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "79963b01b82c00748422fc9b6d8e3759941be09715d5978a8869e920204d347c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "52ad67730827ead99127f60fff9248b913c00a23c71fe48b3f548d3148e4d7a0",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "741574c0d0d062b18a0b60b7da19eb23b8911424074b1bc5fadf6f8ab133e660",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "58971989f6438b26245535f2582960cd61cab0dbc61c7f10ed4c5a0ca8828a70",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "b49bda6e8d79f49520547c3c3e9664e2c22746c080ae2aba4e50bc5dae71d639",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -619,8 +624,8 @@ LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
         "construct": "Int / Int8 / Int16 / Int32 / Int64 / ISize",
         "status": "rejected",
         "evidence_file": "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean",
-        "evidence_symbol": "declUsesSignedScalarTransitively",
-        "notes": "Transitive scan rejects signed integer types fail-closed before lowering.",
+        "evidence_symbol": "declUsesSignedScalarLocally",
+        "notes": "Local scan (own code, kernel type/value, direct callee signatures) rejects signed integer types fail-closed before lowering.",
     },
 )
 

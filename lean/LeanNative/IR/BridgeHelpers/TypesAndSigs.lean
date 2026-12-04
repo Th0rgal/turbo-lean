@@ -74,58 +74,113 @@ partial def exprUsesSignedScalarType : Lean.Expr → Bool
   | .proj _ _ b => exprUsesSignedScalarType b
   | e => isSignedScalarTypeExpr e
 
-private def argUsesSigned : Lean.Compiler.LCNF.Arg pu → Bool
+/-! ### H3.2-INT-LOCAL (Slice 19): local + 1-level callee-signature signed-scalar gate
+
+`codeSignedLocal c calleeSigned` scans every type position of `c` (`let` types and values, `fun`/`jp`
+parameters and result types, `cases` type name, result type and `alt` parameters, `unreach`, `sset`
+and `box` types, `.type` arguments) and asks `calleeSigned` about each direct callee (`const`/`fap`/
+`pap`). It never looks at a callee's body: `calleeSigned` is a predicate on names only
+(`codeSignedLocal_mono`, `Proofs/H3/SignedGate.lean`). `declUsesSignedScalarLocally` supplies the
+1-level callee-signature predicate `calleeSigSigned`. -/
+
+/-- A `.type` argument mentions a signed scalar type. -/
+def argSignedLocal : Lean.Compiler.LCNF.Arg pu → Bool
   | .type e _ => exprUsesSignedScalarType e
   | _ => false
 
-private partial def codeSignedScan (code : Lean.Compiler.LCNF.Code pu) : StateT Lean.NameSet Lean.CoreM Bool := do
-  let paramsSigned (ps : Array (Lean.Compiler.LCNF.Param pu)) := ps.any (exprUsesSignedScalarType ·.type)
-  match code with
-  | .let d k =>
-    if exprUsesSignedScalarType d.type then return true
-    let valSigned ← match d.value with
-      | .const n _ args _ => if args.any argUsesSigned then pure true else declSignedScan n
-      | .fvar _ args => pure (args.any argUsesSigned)
-      | .fap n args _ | .pap n args _ => if args.any argUsesSigned then pure true else declSignedScan n
-      | _ => pure false
-    if valSigned then return true
-    codeSignedScan k
-  | .fun d k _ | .jp d k =>
-    if paramsSigned d.params || exprUsesSignedScalarType d.type then return true
-    if ← codeSignedScan d.value then return true
-    codeSignedScan k
-  | .cases c =>
-    if exprUsesSignedScalarType c.resultType then return true
-    c.alts.anyM fun alt => do
-      let ps := match alt with | .alt _ ps _ _ => ps | _ => #[]
-      if paramsSigned ps then return true
-      codeSignedScan alt.getCode
-  | .jmp _ args => return args.any argUsesSigned
-  | .unreach t => return exprUsesSignedScalarType t
-  | .return _ => return false
-  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _
-  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _ => codeSignedScan k
-where
-  declSignedScan (n : Lean.Name) : StateT Lean.NameSet Lean.CoreM Bool := do
-    if (← get).contains n then return false
-    modify (·.insert n)
-    match ← Lean.Compiler.LCNF.getBaseDecl? n with
-    | some d =>
-      if exprUsesSignedScalarType d.type || d.params.any (exprUsesSignedScalarType ·.type) then return true
-      match d.value with
-      | .code c => codeSignedScan c
-      | .extern _ => return false
-    | none =>
-      if !(← getEnv).contains n then return false
-      try return exprUsesSignedScalarType (← Lean.Compiler.LCNF.getOtherDeclBaseType n [])
-      catch _ => return true
+/-- Some parameter type mentions a signed scalar type. -/
+def paramsSignedLocal (ps : Array (Lean.Compiler.LCNF.Param pu)) : Bool :=
+  ps.any (exprUsesSignedScalarType ·.type)
 
-def declUsesSignedScalarTransitively (decl : Lean.Compiler.LCNF.Decl pu) : Lean.CoreM Bool := do
+/-- The direct callee of a `let` value (`const`, `fap`, `pap`), if any. -/
+def letValueCallee? : Lean.Compiler.LCNF.LetValue pu → Option Lean.Name
+  | .const n _ _ _ | .fap n _ _ | .pap n _ _ => some n
+  | _ => none
+
+/-- A `let` value's own arguments or boxed type mention a signed scalar type. -/
+def letValueSignedLocal : Lean.Compiler.LCNF.LetValue pu → Bool
+  | .const _ _ as _ | .fvar _ as | .fap _ as _ | .pap _ as _ | .ctor _ as _ | .reuse _ _ _ as _ =>
+    as.any argSignedLocal
+  | .box ty _ _ => exprUsesSignedScalarType ty
+  | _ => false
+
+/-- A `let` declaration is signed: its type, its value, or its direct callee's signature. -/
+def letDeclSignedLocal (d : Lean.Compiler.LCNF.LetDecl pu) (calleeSigned : Lean.Name → Bool) : Bool :=
+  exprUsesSignedScalarType d.type || letValueSignedLocal d.value || (letValueCallee? d.value).any calleeSigned
+
+/-- The parameters of a constructor alternative mention a signed scalar type. -/
+def altParamsSignedLocal : Lean.Compiler.LCNF.Alt pu → Bool
+  | .alt _ ps _ _ => paramsSignedLocal ps
+  | _ => false
+
+theorem sizeOf_alt_getCode_lt (a : Lean.Compiler.LCNF.Alt pu) : sizeOf a.getCode < sizeOf a := by
+  cases a <;> simp [Lean.Compiler.LCNF.Alt.getCode] <;> omega
+
+/-- Pure local scanner: every type position of `c`, and `calleeSigned` on each direct callee. -/
+def codeSignedLocal (c : Lean.Compiler.LCNF.Code pu) (calleeSigned : Lean.Name → Bool) : Bool :=
+  match c with
+  | .let d k => letDeclSignedLocal d calleeSigned || codeSignedLocal k calleeSigned
+  | .fun (.mk _ _ ps ty v) k _ | .jp (.mk _ _ ps ty v) k =>
+    paramsSignedLocal ps || exprUsesSignedScalarType ty || codeSignedLocal v calleeSigned ||
+      codeSignedLocal k calleeSigned
+  | .jmp _ args => args.any argSignedLocal
+  | .cases (.mk tn rty _ alts) =>
+    isSignedScalarTypeExpr (.const tn []) || exprUsesSignedScalarType rty || alts.attach.any fun ⟨a, _⟩ =>
+      altParamsSignedLocal a || codeSignedLocal a.getCode calleeSigned
+  | .return _ => false
+  | .unreach ty => exprUsesSignedScalarType ty
+  | .oset _ _ y k _ => argSignedLocal y || codeSignedLocal k calleeSigned
+  | .sset _ _ _ _ ty k _ => exprUsesSignedScalarType ty || codeSignedLocal k calleeSigned
+  | .uset _ _ _ k _ | .setTag _ _ k _ | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _ =>
+    codeSignedLocal k calleeSigned
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | omega
+    | (have h1 := Array.sizeOf_lt_of_mem ‹_›
+       have h2 := sizeOf_alt_getCode_lt ‹Lean.Compiler.LCNF.Alt _›
+       simp_all; omega)
+
+/-- The direct callees of `c` (the names `codeSignedLocal` passes to its predicate). -/
+def codeCalleesLocal (c : Lean.Compiler.LCNF.Code pu) : List Lean.Name :=
+  match c with
+  | .let d k => (letValueCallee? d.value).toList ++ codeCalleesLocal k
+  | .fun (.mk _ _ _ _ v) k _ | .jp (.mk _ _ _ _ v) k => codeCalleesLocal v ++ codeCalleesLocal k
+  | .cases (.mk _ _ _ alts) => alts.attach.toList.flatMap fun ⟨a, _⟩ => codeCalleesLocal a.getCode
+  | .jmp .. | .return _ | .unreach _ => []
+  | .oset _ _ _ k _ | .sset _ _ _ _ _ k _ | .uset _ _ _ k _ | .setTag _ _ k _ | .inc _ _ _ _ k _
+  | .dec _ _ _ _ _ k _ | .del _ k _ => codeCalleesLocal k
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | omega
+    | (have h1 := Array.sizeOf_lt_of_mem ‹_›
+       have h2 := sizeOf_alt_getCode_lt ‹Lean.Compiler.LCNF.Alt _›
+       simp_all; omega)
+
+/-- 1-level callee signature: the base declaration's type and parameters, or the base type of a
+    non-LCNF constant. Never the callee's body; an unknown name is not signed, an unreadable
+    signature is (fail-closed). -/
+def calleeSigSigned (n : Lean.Name) : Lean.CoreM Bool := do
+  match ← Lean.Compiler.LCNF.getBaseDecl? n with
+  | some d => return exprUsesSignedScalarType d.type || paramsSignedLocal d.params
+  | none =>
+    if !(← getEnv).contains n then return false
+    try return exprUsesSignedScalarType (← Lean.Compiler.LCNF.getOtherDeclBaseType n [])
+    catch _ => return true
+
+/-- Slice 19 signed-scalar gate: the kernel type and value of `decl`, its own LCNF signature and
+    code (`codeSignedLocal`), and its direct callees' signatures (`calleeSigSigned`). -/
+def declUsesSignedScalarLocally (decl : Lean.Compiler.LCNF.Decl pu) : Lean.CoreM Bool := do
   if let some cinfo := (← getEnv).find? decl.name then
     if exprUsesSignedScalarType cinfo.type || cinfo.value?.any exprUsesSignedScalarType then return true
-  if exprUsesSignedScalarType decl.type || decl.params.any (exprUsesSignedScalarType ·.type) then return true
+  if exprUsesSignedScalarType decl.type || paramsSignedLocal decl.params then return true
   match decl.value with
-  | .code c => (codeSignedScan c).run' (Lean.NameSet.empty.insert decl.name)
+  | .code c =>
+    let mut signed : Lean.NameSet := {}
+    for n in codeCalleesLocal c do
+      if !signed.contains n && (← calleeSigSigned n) then signed := signed.insert n
+    return codeSignedLocal c (signed.contains ·)
   | .extern _ => return false
 
 partial def nullaryEnumScalarType? (env : Lean.Environment) (e : Lean.Expr) : Option LNIRType :=
