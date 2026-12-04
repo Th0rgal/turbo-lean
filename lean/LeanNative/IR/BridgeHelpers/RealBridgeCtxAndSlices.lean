@@ -5,6 +5,7 @@ import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.IntLowering
 import LeanNative.Runtime.ReprNameLowering
 import LeanNative.Runtime.ConvBaEmptyLowering
+import LeanNative.Runtime.PanicLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -299,6 +300,56 @@ def normalizeEmbeddedSliceGetBang (u2n : Std.HashMap Lean.FVarId Lean.FVarId)
   let eligible := gbUses.foldl (fun acc f => if otherUses.contains f then acc else acc.insert f) ({} : Lean.FVarIdSet)
   return (normalizeEmbeddedSliceGetBangAux eligible u2n natFVars code).run' 0
 
+/-- H3.2-PANIC: does `code` `unbox` `x`? In impure IR a scalar `α` reaches `panicCore` boxed and its
+    `tobj` result is `unbox`ed, so this is the fail-closed scalar-`α` detector. -/
+partial def codeUnboxes (x : Lean.FVarId) : Lean.Compiler.LCNF.Code .impure → Bool
+  | .let decl k =>
+    (match decl.value with | .unbox y _ => y == x | _ => false) || codeUnboxes x k
+  | .jp decl k => codeUnboxes x decl.value || codeUnboxes x k
+  | .fun decl k _ => codeUnboxes x decl.value || codeUnboxes x k
+  | .cases c => c.alts.any fun alt => codeUnboxes x alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => codeUnboxes x k
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- H3.2-PANIC default gate: is the `panicCore` default (its first runtime argument) a guaranteed
+    `tobj`? `lean_panic_fn_borrowed` `lean_inc`s it, so it must be a real heap object or a tagged
+    scalar. `RealLCNFBridge` lowers a nullary constructor to an untagged `constU64 cidx` and `box` of
+    a scalar to the identity, and a parameter, projection, join-point parameter or call result may
+    carry either, so only a positive allow-list is admitted: an argument bound (directly or through
+    `.fvar` aliases) by a `Nat` literal (a tagged word or a fresh `LeanMPZ`) or a `String` literal (a
+    fresh string object) of heap type. `ok` is the set of such binders in scope. -/
+partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code .impure → BridgeM Unit
+  | .let decl k => do
+    if let .fap fn args _ := decl.value then
+      if (LeanNative.Runtime.panicSymOfLCNFName? fn).isSome then
+        let dflt? := (args.toList.filter RealLCNFBridge.isRuntimeArg).head?
+        let isOk := match dflt? with
+          | some (.fvar x) => ok.contains x
+          | _ => false
+        if !isOk then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: the default is not a " ++
+            "guaranteed `tobj` (only a `Nat` or `String` literal is admitted)")
+    let heapTy ← do
+      let t ← lowerBridgeType decl.type
+      pure (t == .taggedPtr || t == .objPtr)
+    let isTobj := heapTy && match decl.value with
+      | .lit (.nat _) | .lit (.str _) => true
+      | .fvar y args => args.isEmpty && ok.contains y
+      | _ => false
+    checkPanicDefaultsM (if isTobj then ok.insert decl.fvarId else ok) k
+  | .jp decl k => do
+    checkPanicDefaultsM ok decl.value
+    checkPanicDefaultsM ok k
+  | .fun decl k _ => do
+    checkPanicDefaultsM ok decl.value
+    checkPanicDefaultsM ok k
+  | .cases c => do
+    for alt in c.alts do checkPanicDefaultsM ok alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => checkPanicDefaultsM ok k
+  | .jmp _ _ | .return _ | .unreach _ => pure ()
+
 /-- Pre-validate `LetDecl .impure` binder types recursively before delegating to `RealLCNFBridge`. -/
 partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : BridgeM Unit := do
   match code with
@@ -337,6 +388,18 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.convBaEmptyCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
             s!"is not `{reprStr (LeanNative.Runtime.convBaEmptyCalleeRetTy r)}`")
+      -- H3.2-PANIC: `panicCore` passes exactly the two `lean.h` runtime arguments (after the erased
+      -- `α` drop), and only a heap result (`tobj`/`obj`) is admitted: a scalar `α` stays rejected.
+      if let some r := LeanNative.Runtime.panicSymOfLCNFName? fn then
+        if !LeanNative.Runtime.panicCallArityOk fn nRt then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {nRt} runtime arguments, " ++
+            s!"lean.h arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if !LeanNative.Runtime.panicRetTyOk retTy then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            "is not a heap value (`tobj`/`obj`)")
+        if codeUnboxes decl.fvarId k then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -486,6 +549,18 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
         erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-PANIC: `panicCore` calls `lean_native_rt_panic_fn_borrowed` on its runtime arguments (the
+  -- erased `α` is dropped) when the `runtime_table` reason names `lean_panic_fn_borrowed` and the
+  -- runtime parameters carry the `lean.h` borrow flags (`@&inst`, owned `msg`).
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.panicSymOfLCNFName? fn).isSome then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+        pure (some ((sig.params.toList.filter (!·.type.isErased)).map (·.borrow))))
+      if let some sym := LeanNative.Runtime.panicCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
+        if !localCallees.any (fun (n, _) => n == fn) then
+          localCallees := localCallees ++ [(fn, sym)]
+          erasedDropCallees := erasedDropCallees ++ [fn]
   -- H3.2-BA: admitted `ByteArray` reads call their forwarders on the runtime arguments (a boxed
   -- `lean_object *`). I2: no shim is registered when a `.sarray` slice type is in scope, so the
   -- zero-copy `.sarrayLen`/`.sarrayGet` intrinsic (non-local callees only) keeps precedence and no
@@ -868,6 +943,7 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- (`selfDeclName` is a `localCallees` entry); `H1.recRefinement` covers self cycles exactly
       -- like mutual ones, since `ModuleCallees` only requires the callee be a module symbol.
       checkImpureLetTypesM c
+      checkPanicDefaultsM {} c
       let expanded := jpExpandedSize {} c
       if expanded > jpExpansionBudget then
         Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"

@@ -25,6 +25,7 @@ import LeanNative.Proofs.H3.ClosureSig
 import LeanNative.Proofs.H3.PapClosed
 import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.ConvBaEmptyBridge
+import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1467,9 +1468,37 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_nonscalar_rejected
   , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_eq
   , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_spec
+  , ``LeanNative.Proofs.H3.PanicBridge.panicSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.PanicBridge.panicSym_find_shim
+  , ``LeanNative.Proofs.H3.PanicBridge.panicBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.PanicBridge.panicBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.PanicBridge.funcsRel_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.lowerRealLCNFDecl_sound_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.rtCbBridgeFuncTable_panic_none
+  , ``LeanNative.Proofs.H3.PanicBridge.funcsRel_rt_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.lowerRealLCNFDecl_sound_rt_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.rtPanicBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PanicBridge.lowerRealLCNFDecl_sound_lib_rt_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_localCallArgs_runtime
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_localCallArgs_of_not_drop
+  , ``LeanNative.Proofs.H3.PanicBridge.panicLCNF_closed
+  , ``LeanNative.Proofs.H3.PanicBridge.panicLCNF_shim
+  , ``LeanNative.Proofs.H3.PanicBridge.panicSig
+  , ``LeanNative.Proofs.H3.PanicBridge.panicCallArity_exact
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_admit_exact
+  , ``LeanNative.Proofs.H3.PanicBridge.panicRetTy_scalar_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_obj_spec
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_scalar_spec
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_returns_default
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_inc_default
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_default_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_msg_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_arity_rejected
   ]
 
-#guard auditedTheoremNames.length == 1510
+#guard auditedTheoremNames.length == 1538
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

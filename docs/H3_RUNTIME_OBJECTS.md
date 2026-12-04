@@ -1624,6 +1624,58 @@ Measured on pinned `con-leche` (onto Slice 24 `146dbfbe`):
 - `std_init_data`: `rejected` 1,362 → 1,358, `lowered_unproved` 277 → 281 (at the ceiling); proved
   unchanged.
 
+**Slice 26 (`H3.2-PANIC`, `panicCore`).** `panic!` lowers to a specialised `panic._at_…` copy, and the
+library `panic._redArg` calls `panicCore ◾ inst msg`. `panicCore` is `@[extern "lean_panic_fn_borrowed"]`
+with impure signature `(α ◾, @&inst tobj, msg obj) → tobj`, and was rejected as `externNotInTable`.
+Slice 26 adds a one-entry sibling family `PanicSym` (`Runtime/PanicRuntime.lean`,
+`Runtime/PanicLowering.lean`):
+
+| Lean name | C symbol | signature |
+|---|---|---|
+| `panicCore` | `lean_panic_fn_borrowed` | `@& tobj, obj → tobj` |
+
+The name gate is `panicCore` only: `panic`, `panicWithPos`, `panicWithPosWithDecl` and `outOfBounds`
+stay `leanBody` (copied as library closures when they lower), and `Array.get!Internal` is out of scope.
+The erased `α` is dropped through `erasedDropCallees`, the only new member being the runtime shim
+(no local callee is added). Admission (`panicCalleeAdmit?`) requires `runtimeTable
+"lean_panic_fn_borrowed"` and the runtime borrow vector `[true, false]`; `lean_panic_fn` (owned default)
+is not a table member. Only a heap result is admitted (`panicRetTyOk`: `tobj`/`obj`), and a call whose
+result is `unbox`ed (a boxed scalar `α`) is rejected. Because `lean_panic_fn_borrowed` `lean_inc`s
+its default, the default must also be a guaranteed `tobj` (`checkPanicDefaultsM`): only a binder of
+heap type bound by a `Nat` literal (tagged word or fresh `LeanMPZ`) or `String` literal, or an alias
+of one, is admitted. Everything else fails closed: a nullary constructor (`Option.none`, `List.nil`,
+`Unit.unit`, `Name.anonymous`, `Syntax.missing`), which `RealLCNFBridge` lowers to an untagged `0`
+(`NULL` to the C shim); a boxed scalar stored in a constructor (`Option UInt8`, `Option Bool`), since
+`box` of a scalar lowers to the identity; and a parameter, projection, join-point parameter, closed
+constant or call result, which may carry either. The model
+(`object.cpp:198-207`) `inc`s the borrowed default (a no-op on a tagged scalar), consumes the owned
+message and returns the default; an untagged default, a scalar message or a third argument fail
+closed. The stderr message, `LEAN_ABORT_ON_PANIC`, exit-on-panic and `LEAN_BACKTRACE` are not
+modelled (§7 T9). The ABI probe, with messages off, checks the RC round trip for an object default and
+a `lean_box(3)` default.
+
+`Proofs/H3/PanicBridge.lean` (28 audited theorems, 28/28 `strict-proofs`, `AxiomAudit` 1,510 → 1,538,
+`CertChecker`, `ci_verify.sh`) composes the family onto the Slice 25 table (`funcsRel_rt_panic`,
+`lowerRealLCNFDecl_sound_rt_panic`, `lowerRealLCNFDecl_sound_lib_rt_panic`) and proves the closed
+table and name gate, exact arity, the erased-argument drop, ownership and symbol mutants rejected,
+scalar result types rejected, and `panicFn_obj_spec`/`panicFn_scalar_spec`/`panicFn_returns_default`.
+`Tests/H3PanicTests.lean` kills the missing-drop (3 arguments), ownership (`[false, false]`,
+`lean_panic_fn`), widened name gate, scalar-`α` (`UInt8`, `UInt64` callers; `Option UInt8` and
+`Option Bool` with the boxed result stored in a constructor), non-`tobj` default (`Option Nat`,
+`List Nat`, `Unit` nullary defaults, a parameter default, a closed `String` constant) and `@[export]`
+mutants, with live lowering of a `Nat` caller (literal `0` default) that passes exactly two runtime
+arguments.
+
+Measured on pinned `con-leche` (onto Slice 25 `b41518ff`): every count, bucket and row is unchanged
+(41,578 rows; 0 status or reason changes; `rejected` 987, `proved_lib` 278, `lowered_unproved` 34,746;
+`fully_lowered` 1,351 / 1,875). The 109 rejected rows that reach `panicCore` either have an earlier
+blocker or pass a default that is not a guaranteed `tobj`. A first measurement without the default
+gate lowered 89 `macroRules` rows unsoundly: all of them reach the library copies
+`panic._at_.Lean.assembleParts.spec_0` (default `ctor_0[Name.anonymous]`, an untagged `NULL`) and
+`panic._at_.Lean.extractImported.spec_0` (default the closed constant
+`instInhabitedMacroScopesView`). The gate keeps them rejected. `std_init_data` is also
+unchanged (`rejected` 1,358, `lowered_unproved` 281; ceiling 281).
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -1660,5 +1712,11 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
 - **T8 Empty `ByteArray` (H3.2-CONV-BA-EMPTY).** `lean_native_rt_byte_array_empty` is the derived
   `lean_mk_empty_byte_array(lean_box(0))`, matching the pinned `ByteArray.empty` body (pinned by
   `Tests/H3ConvBaEmptyTests.lean`). It is probed by `h3_runtime_sig_check.py`.
+- **T9 Panic side effects (H3.2-PANIC).** `lean_panic_fn_borrowed` (`object.cpp:204`) is modelled only
+  by its heap effect: `inc` the borrowed default, consume the owned message, return the default. Its
+  other effects are not modelled: the message printed to stderr (unless `lean_set_panic_messages(false)`),
+  `LEAN_ABORT_ON_PANIC` (`abort()`), the exit-on-panic mode (`lean_set_exit_on_panic`, `exit(1)`) and the
+  `LEAN_BACKTRACE` backtrace. A theorem about a lowered caller therefore holds only for a run that
+  returns from the panic. The ownership round trip is probed by `h3_runtime_sig_check.py`.
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.
