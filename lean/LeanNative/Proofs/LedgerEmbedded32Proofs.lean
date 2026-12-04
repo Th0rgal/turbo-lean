@@ -12,13 +12,13 @@ import LeanNative.Proofs.LLVMLowerProofs
 /-!
 # Ledger 32-Bit ILP32 & Freestanding Backend Proofs (`LeanNative.Proofs.LedgerEmbedded32Proofs`)
 
-Machine-checked formal guarantees for Ledger hardware embedded targets
-(`TargetArch.thumbv6m`, `TargetArch.thumbv8mMain`, `TargetArch.riscv32imac`):
+Machine-checked formal guarantees for freestanding embedded targets
+(`TargetArch.thumbv6m`, `TargetArch.thumbv7em`, `TargetArch.thumbv8mMain`, `TargetArch.riscv32imac`):
 1. **32-Bit ILP32 & C99 ABI Layout Soundness**:
-   - `ArchWidth.ofTargetArch` maps `.thumbv6m`, `.thumbv8mMain`, and `.riscv32imac` (and iff `isILP32`)
-     to `.bits32` (4-byte pointers/`size_t`).
+   - `ArchWidth.ofTargetArch` maps `.thumbv6m`, `.thumbv7em`, `.thumbv8mMain`, and `.riscv32imac`
+     (and iff `isILP32`) to `.bits32` (4-byte pointers/`size_t`).
    - `lean_native_flat_slice_t` and `lean_native_mut_slice_t` have exact 12-byte size, 4-byte alignment,
-     and field offsets `[0, 4, 8]` across all three Ledger targets.
+     and field offsets `[0, 4, 8]` across all four embedded targets.
    - `u64` and `i64` retain 8-byte alignment (`AAPCS` & `RV32 ILP32`) and every struct computed via
      `placeC99Fields` / `computeC99StructLayout` on Ledger targets satisfies `c99LayoutSound`
      (in particular, every `u64`/`i64` field offset is divisible by `8`).
@@ -31,8 +31,8 @@ Machine-checked formal guarantees for Ledger hardware embedded targets
 3. **End-to-End `LLVMLower` Soundness on Ledger Targets**:
    - `lowerModuleForTarget_sound` proves end-to-end semantic refinement (`evalCode` → `LLVMAst.execFn`)
      for `lowerModuleForTarget target d` together with exact target `dataLayout` and `llvmTriple`
-     preservation across `.thumbv6m`, `.thumbv8mMain`, and `.riscv32imac`, plus a concrete non-vacuity
-     witness on a BIP32 hardened derivation index + CompactSize varint validator kernel.
+     preservation across `.thumbv6m`, `.thumbv7em`, `.thumbv8mMain`, and `.riscv32imac`, plus a
+     concrete non-vacuity witness on a BIP32 hardened derivation index + CompactSize varint validator kernel.
 -/
 
 namespace LeanNative.Proofs.LedgerEmbedded32
@@ -47,10 +47,11 @@ open LeanNative.Driver.CoreCLI
 open LeanNative.Proofs
 open LeanNative.Proofs.HybridCAbi
 
-/-- Predicate characterizing the three freestanding 32-bit Ledger hardware targets:
-    BOLOS ARM Thumb (`thumbv6m`, `thumbv8mMain`) and Vanadium RISC-V (`riscv32imac`). -/
+/-- Predicate characterizing the four freestanding 32-bit embedded targets:
+    BOLOS ARM Thumb (`thumbv6m`, `thumbv8mMain`), Cortex-M4/M7-class ARMv7E-M (`thumbv7em`),
+    and Vanadium RISC-V (`riscv32imac`). -/
 def isLedgerEmbeddedTarget (arch : TargetArch) : Prop :=
-  arch = .thumbv6m ∨ arch = .thumbv8mMain ∨ arch = .riscv32imac
+  arch = .thumbv6m ∨ arch = .thumbv7em ∨ arch = .thumbv8mMain ∨ arch = .riscv32imac
 
 /-! ## 1. 32-Bit ILP32 Target Width & C99 Slice / `u64` Alignment Soundness -/
 
@@ -61,7 +62,7 @@ theorem isFreestandingEmbedded_iff_ledger (arch : TargetArch) :
 
 theorem ledger_target_isILP32 (arch : TargetArch) (h : isLedgerEmbeddedTarget arch) :
     arch.isILP32 = true := by
-  rcases h with rfl | rfl | rfl <;> rfl
+  rcases h with rfl | rfl | rfl | rfl <;> rfl
 
 theorem archWidth_ofTargetArch_eq_bits32_iff (arch : TargetArch) :
     ArchWidth.ofTargetArch arch = .bits32 ↔ arch.isILP32 = true := by
@@ -79,11 +80,11 @@ theorem ptrBytes_ledger_eq_four (arch : TargetArch) (h : isLedgerEmbeddedTarget 
 
 theorem sigLLVMType_usize_ledger_eq_i32 (arch : TargetArch) (h : isLedgerEmbeddedTarget arch) :
     sigLLVMType arch .usize = "i32" := by
-  rcases h with rfl | rfl | rfl <;> rfl
+  rcases h with rfl | rfl | rfl | rfl <;> rfl
 
 theorem isNarrowSigType_usize_ledger (arch : TargetArch) (h : isLedgerEmbeddedTarget arch) :
     isNarrowSigType arch .usize = true := by
-  rcases h with rfl | rfl | rfl <;> rfl
+  rcases h with rfl | rfl | rfl | rfl <;> rfl
 
 theorem flatSlice_layout_ledger32 (arch : TargetArch) (h : isLedgerEmbeddedTarget arch) :
     computeC99StructLayout "lean_native_flat_slice_t" flatSliceFieldSpecs (ArchWidth.ofTargetArch arch) =
@@ -295,7 +296,7 @@ theorem execFn_modOfFnForTarget_eq (target : TargetArch) (fn : LLVMFn)
       simp only [execBlock, runCallWith_eq_of_fns_eq (modOfFnForTarget target fn) (modOfFn fn) rfl fuel]
 
 /-- End-to-end `LLVMLower` soundness for any target architecture (including `.thumbv6m`,
-    `.thumbv8mMain`, and `.riscv32imac`): lowering `d` via `lowerModuleForTarget target d`
+    `.thumbv7em`, `.thumbv8mMain`, and `.riscv32imac`): lowering `d` via `lowerModuleForTarget target d`
     produces a single-function `LLVMModule` with exact `target.dataLayout` and `target.llvmTriple`
     whose `LLVMAst.execFn` semantics refines `LNIR` `evalCode` with zero UB or poison. -/
 theorem lowerModuleForTarget_sound
@@ -344,7 +345,8 @@ def ledgerBip32VarintDecl : LNIRDecl :=
                   (.letBind 7 .i64 (.scalar (.binOp .bitOr (.var 3) (.constU64 3))) (.ret 7))
                   (.letBind 8 .i64 (.scalar (.binOp .bitOr (.var 3) (.constU64 5))) (.ret 8))))))) }
 
-/-- Concrete end-to-end non-vacuity witness on Ledger targets (`thumbv6m`, `thumbv8mMain`, `riscv32imac`):
+/-- Concrete end-to-end non-vacuity witness on embedded targets (`thumbv6m`, `thumbv7em`,
+    `thumbv8mMain`, `riscv32imac`):
     `ledgerBip32VarintDecl` passes `checkFreestandingDecl`, lowers cleanly via `lowerModuleForTarget`,
     and executes in `LLVMAst.execFn` on `(0x8000002c, 300) ↦ 259` (`0x103`, hardened BIP44 purpose + 3-byte varint). -/
 theorem ledgerBip32Varint_e2e_nonvacuous
@@ -360,10 +362,10 @@ theorem ledgerBip32Varint_e2e_nonvacuous
       execFn m fn [.bits .i64 0x8000002c#64, .bits .i64 300#64] fuel =
         .returned (some (.bits .i64 259#64)) := by
   have hGate : checkFreestandingDecl [] ledgerBip32VarintDecl arch = none := by
-    rcases hArch with rfl | rfl | rfl <;> rfl
+    rcases hArch with rfl | rfl | rfl | rfl <;> rfl
   cases hLow : lowerModuleForTarget arch ledgerBip32VarintDecl with
   | none =>
-    rcases hArch with rfl | rfl | rfl <;> nomatch hLow
+    rcases hArch with rfl | rfl | rfl | rfl <;> nomatch hLow
   | some m =>
     have hArgs : encodeParamArgs ledgerBip32VarintDecl.params [.u64 0x8000002c, .u64 300] =
         some [.bits .i64 0x8000002c#64, .bits .i64 300#64] := rfl
@@ -381,6 +383,7 @@ theorem ledgerBip32Varint_e2e_nonvacuous
     exact ⟨m, fn, hGate, rfl, hDl, hTr, hFns, hExec⟩
 
 #guard (ppLoweredDeclForTarget .thumbv6m ledgerBip32VarintDecl).isSome
+#guard (ppLoweredDeclForTarget .thumbv7em ledgerBip32VarintDecl).isSome
 #guard (ppLoweredDeclForTarget .thumbv8mMain ledgerBip32VarintDecl).isSome
 #guard (ppLoweredDeclForTarget .riscv32imac ledgerBip32VarintDecl).isSome
 

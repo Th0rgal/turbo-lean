@@ -44,6 +44,7 @@ def ledgerSliceAndScalarModule : LNIRModule :=
     ] }
 
 #guard checkFreestandingModule ledgerSliceAndScalarModule .thumbv6m == none
+#guard checkFreestandingModule ledgerSliceAndScalarModule .thumbv7em == none
 #guard checkFreestandingModule ledgerSliceAndScalarModule .thumbv8mMain == none
 #guard checkFreestandingModule ledgerSliceAndScalarModule .riscv32imac == none
 
@@ -61,6 +62,10 @@ def heapAllocRejectModule : LNIRModule :=
   | .error _ => true
   | .ok _ => false
 
+#guard match emitLLVMFreestanding? heapAllocRejectModule .thumbv7em with
+  | .error _ => true
+  | .ok _ => false
+
 #guard match emitLLVMFreestanding? heapAllocRejectModule .riscv32imac with
   | .error _ => true
   | .ok _ => false
@@ -75,6 +80,17 @@ def heapAllocRejectModule : LNIRModule :=
     (ir.splitOn "minsize optsize").length > 1 &&
     TargetArch.thumbv6m.clangFlags.contains "-ffunction-sections" &&
     TargetArch.thumbv6m.clangFlags.contains "-fdata-sections"
+  | .error _ => false
+
+#guard match emitLLVMFreestanding? ledgerSliceAndScalarModule .thumbv7em with
+  | .ok ir =>
+    (ir.splitOn "target triple = \"thumbv7em-none-eabi\"").length > 1 &&
+    (ir.splitOn "i32 noundef %arg_v1").length > 1 &&
+    (ir.splitOn "@malloc").length == 1 &&
+    (ir.splitOn "@lean_alloc_ctor").length == 1 &&
+    (ir.splitOn "uwtable").length == 1 &&
+    (ir.splitOn "minsize optsize").length > 1 &&
+    TargetArch.thumbv7em.clangFlags.contains "-mcpu=cortex-m4"
   | .error _ => false
 
 #guard match emitLLVMFreestanding? ledgerSliceAndScalarModule .riscv32imac with
@@ -115,11 +131,13 @@ private def resolveLlvmNm : IO String := do
   return "llvm-nm"
 
 /-- Concrete end-to-end `LLVMLower` + `emitLLVMFreestanding?` + `clang -c` + `llvm-nm -u` + `-fstack-usage`
-    smoke suite across `.thumbv6m`, `.thumbv8mMain`, and `.riscv32imac`. -/
+    smoke suite across `.thumbv6m`, `.thumbv7em`, `.thumbv8mMain`, and `.riscv32imac`.
+    Requires a clang >= 16 with `llvm-nm` reachable (older distro clangs lack the
+    LLVM 18 attribute syntax the emitted IR uses). -/
 def runLedgerEmbeddedClangSmokeSuite (clangBin : String := "clang") : IO Bool := do
   let nmBin ← resolveLlvmNm
   let pid ← IO.monoNanosNow
-  let targets : List TargetArch := [.thumbv6m, .thumbv8mMain, .riscv32imac]
+  let targets : List TargetArch := [.thumbv6m, .thumbv7em, .thumbv8mMain, .riscv32imac]
   for arch in targets do
     -- 1) Compile `LLVMLower` pretty-printed IR (`ppLoweredDeclForTarget`) via `clang -c`
     let some loweredIr := ppLoweredDeclForTarget arch ledgerBip32VarintDecl

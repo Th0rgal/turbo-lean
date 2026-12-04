@@ -35,7 +35,7 @@ def maxAddr (w : ArchWidth) : Nat := w.addrLimit - 1
 
 /-- `TargetArch` selects the C99 pointer width used by slice typedefs and static asserts. -/
 def ofTargetArch : TargetArch → ArchWidth
-  | .wasm32 | .thumbv6m | .thumbv8mMain | .riscv32imac => .bits32
+  | .wasm32 | .thumbv6m | .thumbv7em | .thumbv8mMain | .riscv32imac => .bits32
   | _ => .bits64
 
 end ArchWidth
@@ -830,7 +830,7 @@ def verifyObjectBytesForTarget (arch : TargetArch) (b : ByteArray) : Bool × Str
                     b.get! 4 == 0x01 && b.get! 5 == 0x00 && b.get! 6 == 0x00 && b.get! 7 == 0x00
       if isWasm then (true, "WASM32 v1")
       else (false, "expected WebAssembly binary magic (\\x00asm\\x01\\x00\\x00\\x00)")
-    | .thumbv6m | .thumbv8mMain =>
+    | .thumbv6m | .thumbv7em | .thumbv8mMain =>
       let isElf32 := b.size >= 52 && b.get! 0 == 0x7F && b.get! 1 == 0x45 &&
         b.get! 2 == 0x4C && b.get! 3 == 0x46 && b.get! 4 == 1 && b.get! 5 == 1
       let etype := readU16LE b 16
@@ -1261,6 +1261,7 @@ def c11SyntaxCheck (src : String) (arch : TargetArch := .x86_64)
       else match arch with
         | .wasm32 => #["--target=wasm32-unknown-unknown", "-ffreestanding"]
         | .thumbv6m => #["--target=thumbv6m-none-eabi", "-ffreestanding"]
+        | .thumbv7em => #["--target=thumbv7em-none-eabi", "-mcpu=cortex-m4", "-ffreestanding"]
         | .thumbv8mMain => #["--target=thumbv8m.main-none-eabi", "-ffreestanding"]
         | .riscv32imac => #["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32", "-ffreestanding"]
         | _ => #[]

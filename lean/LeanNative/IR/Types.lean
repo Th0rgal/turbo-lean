@@ -144,6 +144,7 @@ inductive TargetArch where
   | androidArm64
   | wasm32
   | thumbv6m
+  | thumbv7em
   | thumbv8mMain
   | riscv32imac
   | nvptx64
@@ -161,6 +162,7 @@ def triple : TargetArch → String
   | .androidArm64 => "aarch64-linux-android"
   | .wasm32       => "wasm32-unknown-unknown"
   | .thumbv6m     => "thumbv6m-none-eabi"
+  | .thumbv7em    => "thumbv7em-none-eabi"
   | .thumbv8mMain => "thumbv8m.main-none-eabi"
   | .riscv32imac  => "riscv32imac-unknown-none-elf"
   | .nvptx64      => "nvptx64-nvidia-cuda"
@@ -192,12 +194,13 @@ def isWasm : TargetArch → Bool
 
 /-- True for 32-bit ILP32 data-model targets (4-byte pointers and `size_t`/`usize`). -/
 def isILP32 : TargetArch → Bool
-  | .wasm32 | .thumbv6m | .thumbv8mMain | .riscv32imac => true
+  | .wasm32 | .thumbv6m | .thumbv7em | .thumbv8mMain | .riscv32imac => true
   | _ => false
 
-/-- True for bare-metal freestanding embedded Ledger targets (BOLOS ARM Thumb & Vanadium RV32IMAC). -/
+/-- True for bare-metal freestanding embedded targets
+    (BOLOS ARM Thumb, Cortex-M4/M7-class ARMv7E-M & Vanadium RV32IMAC). -/
 def isFreestandingEmbedded : TargetArch → Bool
-  | .thumbv6m | .thumbv8mMain | .riscv32imac => true
+  | .thumbv6m | .thumbv7em | .thumbv8mMain | .riscv32imac => true
   | _ => false
 
 def llvmTriple : TargetArch → String
@@ -212,7 +215,7 @@ def dataLayout : TargetArch → String
   | .arm64 | .androidArm64 => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
   | .macosArm64 | .iosArm64 | .iosSimArm64 => "e-m:o-i64:64-i128:128-n32:64-S128"
   | .wasm32 => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
-  | .thumbv6m | .thumbv8mMain => "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
+  | .thumbv6m | .thumbv7em | .thumbv8mMain => "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
   | .riscv32imac => "e-m:e-p:32:32-i64:64-n32-S128"
   | .nvptx64 => "e-i64:64-i128:128-v16:16-v32:32-n16:32:64"
 
@@ -239,6 +242,8 @@ def clangFlags (t : TargetArch) (isaOverride? : Option IsaLevel := none) (wasmSi
     #["--target=wasm32-unknown-unknown", "-O3", "-Wno-override-module"] ++ simdFlags
   | .thumbv6m     =>
     #["--target=thumbv6m-none-eabi", "-Oz", "-ffreestanding", "-fno-builtin", "-nostdlib", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-Wno-override-module"]
+  | .thumbv7em    =>
+    #["--target=thumbv7em-none-eabi", "-mcpu=cortex-m4", "-Oz", "-ffreestanding", "-fno-builtin", "-nostdlib", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-Wno-override-module"]
   | .thumbv8mMain =>
     #["--target=thumbv8m.main-none-eabi", "-Oz", "-ffreestanding", "-fno-builtin", "-nostdlib", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-Wno-override-module"]
   | .riscv32imac  =>

@@ -2424,7 +2424,7 @@ def emitMetadataFooter (target : TargetArch) (isaOverride? : Option IsaLevel := 
   let cpuAttr :=
     if target.isWasm then
       if wasmSimd128 then "\"target-features\"=\"+simd128\"" else ""
-    else if target == .thumbv6m || target == .thumbv8mMain then
+    else if target == .thumbv6m || target == .thumbv7em || target == .thumbv8mMain then
       ""
     else if target == .riscv32imac then
       "\"target-features\"=\"+m,+a,+c\""
