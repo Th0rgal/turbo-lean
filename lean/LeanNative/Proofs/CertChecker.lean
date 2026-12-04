@@ -261,6 +261,11 @@ def verifiedTheoremRegistry : List String :=
     "ba_pure", "readBytes_byte", "readBytes_freed", "baSize_spec", "baUsize_spec", "baGet_spec", "baGet_oob",
     "baGet_bigNat_rejected", "baUget_spec", "baSym_syms", "baSym_sigs", "baLCNF_closed",
     "baCallArity_erased_rejected"]
+  let signedGate := [
+    "codeSignedLocal_let", "codeSignedLocal_let_type", "codeSignedLocal_let_callee",
+    "codeSignedLocal_cont", "codeSignedLocal_cases", "codeSignedLocal_alt", "codeSignedLocal_jp",
+    "codeSignedLocal_fun", "codeSignedLocal_unreach", "letDeclSignedLocal_mono", "codeSignedLocal_mono",
+    "letDeclSignedLocal_congr", "codeSignedLocal_callee_congr"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -317,6 +322,7 @@ def verifiedTheoremRegistry : List String :=
   (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·)) ++
   (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·)) ++
   (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
+  (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

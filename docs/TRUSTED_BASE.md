@@ -91,6 +91,12 @@
   `ptrAddrUnsafe` pointer-equality fusion with its `lean_ptr_addr` shim (`T1`–`T6` in
   [`docs/H3_RUNTIME_OBJECTS.md`](./H3_RUNTIME_OBJECTS.md) §7) remain trusted and differentially tested
   rather than proved.
+- **H3.2-INT-LOCAL signed-scalar gate (Slice 19), zero TCB added**: `declUsesSignedScalarLocally`
+  (`lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean`) is a fail-closed pre-filter, not a soundness
+  premise. The bridge theorems hold for every admitted declaration. It reads the kernel type and value,
+  the declaration's own LCNF code (`codeSignedLocal`) and its direct callees' signatures, and never a
+  callee's body. Position completeness and body independence (`codeSignedLocal_mono`,
+  `codeSignedLocal_callee_congr`) are proved in `Proofs/H3/SignedGate.lean`.
 - **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`
   `.olean`s (244,764 decls, `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor;
   the upstream Lean v4.35.0 kernel in §1 remains the primary trusted kernel.

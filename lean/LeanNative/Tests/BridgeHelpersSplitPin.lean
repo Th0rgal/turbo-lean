@@ -194,7 +194,7 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.internFVar,
   `LeanNative.IR.pureCodeAstFuel,
   `LeanNative.IR.exprUsesSignedScalarType,
-  `LeanNative.IR.declUsesSignedScalarTransitively,
+  `LeanNative.IR.declUsesSignedScalarLocally,
   `LeanNative.IR.BridgeState.allowClosures,
   `LeanNative.IR.groundConstLeaves?,
   `LeanNative.IR.collectEnvExplicitParamTypes.go,
@@ -208,12 +208,27 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.libCopyMetadata,
   `LeanNative.IR.isMotiveAltDomain,
   `LeanNative.IR.isMotiveAltDomain.go,
-  `LeanNative.IR.isMotiveApp
+  `LeanNative.IR.isMotiveApp,
+  -- H3.2-INT-LOCAL (merged from main): the local signed-scalar gate helper surface
+  -- (the local-signedness predicates, the callee readers, and their generated
+  -- equation and congruence lemmas).
+  `LeanNative.IR.argSignedLocal,
+  `LeanNative.IR.altParamsSignedLocal,
+  `LeanNative.IR.calleeSigSigned,
+  `LeanNative.IR.codeCalleesLocal,
+  `LeanNative.IR.codeCalleesLocal.eq_def,
+  `LeanNative.IR.codeSignedLocal,
+  `LeanNative.IR.codeSignedLocal.eq_def,
+  `LeanNative.IR.letDeclSignedLocal,
+  `LeanNative.IR.letValueCallee?,
+  `LeanNative.IR.letValueSignedLocal,
+  `LeanNative.IR.paramsSignedLocal,
+  `LeanNative.IR.sizeOf_alt_getCode_lt,
+  `Lean.Compiler.LCNF.Alt.alt.congr_simp,
+  `Lean.Compiler.LCNF.Alt.ctorAlt.congr_simp
 ]
 
 def expectedPrivateDecls : List Name := [
-  `LeanNative.IR.argUsesSigned,
-  `LeanNative.IR.codeSignedScan,
   `LeanNative.IR.isBuiltinLNIRRuntimeCall,
   `LeanNative.IR.collectDirectCallees,
   `LeanNative.IR.collectArgFVarsImpure,

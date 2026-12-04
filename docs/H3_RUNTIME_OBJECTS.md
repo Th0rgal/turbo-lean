@@ -889,7 +889,7 @@ theorem unchanged. The tests in `RealLCNFBridgeTests.lean` kill the seven seeded
 - admitting an external `._boxed` (M7).
 
 The con-leche driver names `F` as the local callee of `pap F._boxed`, and `mutual_cycle` still uses
-only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,296
+only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,309
 theorems (+54). Without pin tables, 417 declarations left `rejected` (5,558 → 5,141), all of them
 into `lowered_unproved` (4,361 → 4,778): 126 rejected `pap` arity and 291 rejected local
 `._boxed` targets. None regressed, and every `proved*` count is unchanged. Fully lowered source
@@ -946,7 +946,7 @@ theorem and a test:
 - reusing the stock symbol (M6);
 - a persisted closed copy (M7).
 
-`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,296 theorems: +70 new, and
+`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,309 theorems: +70 new, and
 the trivial `StMono.refl` was inlined at its two uses. The con-leche driver reports two new statuses:
 `proved_str` (no local callee, admitted `String`/`mixHash` calls) and `proved_lib` (library copies).
 
@@ -1303,6 +1303,55 @@ Measured on pinned `con-leche` (onto Slice 17 `a2aa77dd`):
 - source `fully_lowered`: 1,017 → 1,024 (+7), `partly_lowered`: 570 → 577 (+7);
 - `benchmarks/h3_init_call_classes.json`: `tableEntry` 43 → 47 (+4), `unsupported` 222 → 218 (-4);
 - `batteries` ratchet: `rejected` 1,371 → 1,363, `max_lowered_unproved` 268 → 276.
+
+**H3.2-INT-LOCAL Slice 19: local signed-scalar gate.**
+
+`declUsesSignedScalarLocally` (`IR/BridgeHelpers/TypesAndSigs.lean`) replaces the transitive
+`declUsesSignedScalarTransitively` at both call sites (`ingestImpureDeclViaReal` and the
+`EvalLCNFCLI` differential). The old gate walked every callee's body, so a declaration with no signed
+value of its own was rejected when a callee used `Int` internally. The new gate reads four things:
+- the kernel type and value (`cinfo.type`/`cinfo.value?`): a signed type that LCNF erased, for
+  example in `Level.leq`/`isEquivLM`, still rejects;
+- the declaration's LCNF type and parameters;
+- every type position of its own code, through the pure scanner `codeSignedLocal`: `let` types and
+  value arguments, `fun`/`jp` parameters and result types, the `cases` type, result type and `alt`
+  parameters, `unreach`, `sset` and `box` types, and `.type` arguments;
+- the signature of each direct callee (`calleeSigSigned`: `getBaseDecl?` type and parameters,
+  otherwise `getOtherDeclBaseType`). An unreadable signature counts as signed (fail-closed); a body is
+  never read.
+
+The gate is a pre-filter. Lowering soundness does not depend on it, and a signed value that reaches
+the bridge through an admitted call is still an `objPtr` (`builtinImpureType?` maps `Int` to
+`tobject`), so it cannot be misread as an unboxed scalar.
+
+`Proofs/H3/SignedGate.lean` (13 theorems, `strict-proofs` 13/13 tight) proves two properties:
+- **Position completeness:** `codeSignedLocal_let`, `_let_type`, `_let_callee`, `_cont`, `_cases`,
+  `_alt`, `_jp`, `_fun` and `_unreach`.
+- **Body independence:** `codeSignedLocal_mono` (the callee predicate is the only way callees are
+  read) and `codeSignedLocal_callee_congr` (predicates that agree on `codeCalleesLocal` give the same
+  verdict).
+
+`AxiomAudit` goes from 1,312 to 1,325. `Tests/H3SignedGateTests.lean` (no `unsafe def`) kills these
+source mutants:
+- M1: the gate removed (`Int.ofNat` result admitted);
+- M2: the `cases` types ignored;
+- M3: the `jp`/`fun` parameters ignored;
+- M4: the callee signatures ignored;
+- M5: the kernel value dropped (a `have` over `Int`);
+- M6: `let` types ignored (`Int32`);
+- M7: callee bodies scanned again. This one is caught by the positive test: a caller of a
+  clean-signature callee whose body uses `Int` is admitted.
+
+Measured on pinned `con-leche` (onto Slice 18 `c16134df`):
+- `rejected`: 1,788 → 1,652 (-136); `signed_int` 307 → 66 (-241). Of the 241, 136 now lower and
+  105 stop at a later construct: `non_scalar_object` 986 → 1,066, `closure_pap` 286 → 292,
+  `erased_arg` 85 → 92, `external_call` 68 → 72, `other` 50 → 57 and `string` 5 → 6;
+- `lowered_unproved`: 34,071 → 34,207 (+136; 7,084 → 7,220 without pin tables). The proved counts
+  are unchanged. `timeout` is 0; 0 rows were lost and 0 statuses changed (136 rows added, all
+  previously rejected);
+- source `fully_lowered`: 1,024 → 1,057 (+33), `partly_lowered`: 577 → 558 (-19);
+- `batteries` ratchet: `rejected` 1,363 → 1,362, `max_lowered_unproved` 276 → 277; `c1`
+  `max_lowered_unproved` 2,582 → 2,583.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,

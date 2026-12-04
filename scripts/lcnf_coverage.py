@@ -123,6 +123,11 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # `ByteArray` read shims on a boxed `ByteArray` now lower instead of being rejected (1371 -> 1363
 # rejected). They are covered by `lowerRealLCNFDecl_sound_nat_arr_ba`, not `lowerRealLCNFDecl_sound`,
 # so they count as `lowered_unproved` (268 -> 276); the proved floors are unchanged.
+# H3.2-INT-LOCAL (Slice 19): the signed-scalar gate reads only the declaration's own code and its direct
+# callees' signatures, not callee bodies, so one `std_init_data` declaration (1363 -> 1362 rejected)
+# and one `c1` declaration (18 -> 17) whose callees only use `Int` internally now lower. They are not
+# covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved` (batteries 276 -> 277,
+# c1 2582 -> 2583); the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -134,6 +139,9 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # lowered_unproved, so (783, 902, max 98) became (782, 902, max 99). The accounting
 # tightened; no lowering regressed.
 # Re-measured on the rebase (the floors below are the live counts): (788, 905, max 99).
+# The local signed-scalar gate (Slice 19) moves one more `c1` declaration out of rejected
+# (18 -> 17) on this re-derived corpus too, so max 99 became max 100; the proved floor is
+# unchanged.
 # The denominator reflects the current lowering (Nat/Array shims, Stage 1D records,
 # closures) over the eight frontend batch tests; two declarations sit in a mutual cycle
 # the per-declaration audit cannot run (`rejected_not_lowered`), while module-level
@@ -148,9 +156,9 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 276,
+            "max_lowered_unproved": 277,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 99},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 100},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -249,9 +257,9 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
     "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "79963b01b82c00748422fc9b6d8e3759941be09715d5978a8869e920204d347c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "482561bb350463fd032fff6de5afce4b734c97948afd5065d1aa3b0da25968d1",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "1a21dde3ba412e40f68f0a41285cd57908c9305e83daa82e70a78872c1ed37fe",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "a2c580a84f5bca4e2d166a8f3921b8517c57ac8fedd620a8a90089ad3fd0aaff",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "d8ee47976f1978c457a507e4ba2ba5449e823ab14646a1b8989c8828823bb961",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -672,8 +680,8 @@ LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
         "construct": "Int / Int8 / Int16 / Int32 / Int64 / ISize",
         "status": "rejected",
         "evidence_file": "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean",
-        "evidence_symbol": "declUsesSignedScalarTransitively",
-        "notes": "Transitive scan rejects signed integer types fail-closed before lowering.",
+        "evidence_symbol": "declUsesSignedScalarLocally",
+        "notes": "Local scan (own code, kernel type/value, direct callee signatures) rejects signed integer types fail-closed before lowering.",
     },
 )
 
