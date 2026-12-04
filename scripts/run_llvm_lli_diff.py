@@ -68,8 +68,9 @@ def find_llvm_tool(names: list[str]) -> str | None:
 def iter_llvm_tool_candidates(names: list[str]):
     """Yield every resolvable candidate for `names` (env override, PATH, versioned
     /usr/lib/llvm-* trees), deduplicated, in `find_llvm_tool`'s precedence order.
-    Used to probe-gate tool selection the way `fuzz_lcnf_conformance.find_clang_binary`
-    does: the first candidate that passes the functional probe wins."""
+    Used to probe-gate tool selection the way the shared clang decider does
+    (`clang_probe.find_host_clang`, which backs `fuzz_lcnf_conformance.find_clang_binary`):
+    the first candidate that passes the functional probe wins."""
     seen: set[str] = set()
     for name in names:
         env_override = os.environ.get(name.upper().replace("-", "_"))
@@ -258,8 +259,9 @@ def llvm_tool_version_line(bin_path: str) -> str:
 
 def qualify_lli_engine(lli_bin: str, opt_bin: str) -> dict[str, Any]:
     """Probe-gate the `lli`/`opt` pair against the IR shapes this stage emits (the
-    sibling of `fuzz_lcnf_conformance.find_clang_binary`'s functional IR probe; the
-    toolchain does not bundle `lli`/`opt`, so the system ones can be too old):
+    sibling of the shared `clang_probe` functional IR probe that gates clang selection
+    in `fuzz_lcnf_conformance.find_clang_binary`; the toolchain does not bundle
+    `lli`/`opt`, so the system ones can be too old):
       1. `opt -passes=verify` accepts a host-arch opaque-pointer module;
       2. `lli --force-interpreter` runs it with the exact expected exit code, twice;
       3. the udiv-by-zero UB probe meets the host expectation deterministically

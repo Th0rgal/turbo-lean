@@ -46,6 +46,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import clang_probe
+
 ROOT = Path(__file__).resolve().parent.parent
 LEAN_NATIVE_CORE = ROOT / "lean" / ".lake" / "build" / "bin" / "lean-native-core"
 LEAN_NATIVE_FULL = ROOT / "lean" / ".lake" / "build" / "bin" / "lean-native"
@@ -511,12 +513,12 @@ def tree_to_lean_expr(node: dict[str, Any]) -> str:
 
 
 def find_lean_binary() -> str | None:
+    # Toolchain candidate paths are derived from `lean/lean-toolchain` (see
+    # `clang_probe.toolchain_bin_candidates`), not a hardcoded version literal,
+    # so a toolchain bump cannot silently strand this picker on the old pin.
     for cand in [
         shutil.which("lean"),
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
+        *clang_probe.toolchain_bin_candidates("lean"),
     ]:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             try:
@@ -531,18 +533,12 @@ def find_lean_binary() -> str | None:
 
 
 def find_clang_binary() -> str | None:
-    for cand in [
-        "/usr/bin/clang",
-        "/usr/bin/clang-18",
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/clang"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        shutil.which("clang"),
-    ]:
-        if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
-            return cand
-    return None
+    """Probe-gated host clang via the shared decider in `clang_probe.py`: a readable
+    banner major below `clang_probe.MIN_SYSTEM_CLANG_MAJOR` is a fast reject and the
+    functional emitted-IR probe is the only accept, so a PATH-first clang 15 can no
+    longer win over the working toolchain clang; the elan candidate paths are derived
+    from `lean/lean-toolchain` instead of a hardcoded toolchain literal."""
+    return clang_probe.find_host_clang()
 
 
 def clang_extra_flags(clang_bin: str) -> list[str]:
