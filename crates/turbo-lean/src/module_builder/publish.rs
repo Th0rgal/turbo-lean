@@ -4785,6 +4785,94 @@ pub fn build_project_modules_native(
     )
 }
 
+pub(crate) struct NativeBuildHeartbeatCounters {
+    pub(crate) compiled: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) cached: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) total: usize,
+    pub(crate) tainted: usize,
+}
+
+/// Join-on-drop RAII guard for periodic native build progress heartbeats.
+///
+/// Dropping the guard signals the condvar and joins the heartbeat thread immediately so no
+/// orphan thread can outlive the native build scheduler.
+pub(crate) struct NativeBuildHeartbeatGuard {
+    stop_state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NativeBuildHeartbeatGuard {
+    pub(crate) fn spawn_stderr(
+        interval: std::time::Duration,
+        counters: NativeBuildHeartbeatCounters,
+    ) -> Self {
+        Self::spawn_with_sink(interval, counters, |line| {
+            eprintln!("{line}");
+        })
+    }
+
+    pub(crate) fn spawn_with_sink<F>(
+        interval: std::time::Duration,
+        counters: NativeBuildHeartbeatCounters,
+        mut emit: F,
+    ) -> Self
+    where
+        F: FnMut(String) + Send + 'static,
+    {
+        let stop_state = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let thread_stop = std::sync::Arc::clone(&stop_state);
+        let started = std::time::Instant::now();
+        let handle = std::thread::Builder::new()
+            .name("turbo-lean-heartbeat".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*thread_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut next_tick = std::time::Instant::now() + interval;
+                loop {
+                    if *stopped {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if now < next_tick {
+                        let wait_for = next_tick.saturating_duration_since(now);
+                        let (guard, _) = cv
+                            .wait_timeout(stopped, wait_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = guard;
+                        continue;
+                    }
+                    let compiled = counters.compiled.load(Ordering::Relaxed);
+                    let cached = counters.cached.load(Ordering::Relaxed);
+                    let elapsed_s = started.elapsed().as_secs();
+                    emit(format!(
+                        "[turbo-lean] native_build_progress: compiled={}/{}, cached={}, tainted={}, elapsed_s={}",
+                        compiled, counters.total, cached, counters.tainted, elapsed_s
+                    ));
+                    next_tick = std::time::Instant::now() + interval;
+                }
+            })
+            .ok();
+        Self { stop_state, handle }
+    }
+}
+
+impl Drop for NativeBuildHeartbeatGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop_state;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_project_modules_native_with_options(
     store: &mut TurboStore,
@@ -4975,13 +5063,22 @@ pub(crate) fn build_project_modules_native_with_options(
     let t_ext_replay = std::time::Instant::now();
     let unverified_ext_count = unverified_external_deps.len();
     if !unverified_external_deps.is_empty() {
-        crate::zygote::kernel_replay_modules_with_zygote(
+        eprintln!(
+            "[turbo-lean] ext_replay_start: unverified_ext={}",
+            unverified_ext_count
+        );
+        let ext_replay_res = crate::zygote::kernel_replay_modules_with_zygote(
             store,
             &cfg,
             &unverified_external_deps.into_iter().collect::<Vec<_>>(),
             &lean_path_env,
         )
-        .context("External dependency `.olean` failed independent kernel replay")?;
+        .context("External dependency `.olean` failed independent kernel replay");
+        eprintln!(
+            "[turbo-lean] ext_replay_done: elapsed_s={:.1}",
+            t_ext_replay.elapsed().as_secs_f64()
+        );
+        ext_replay_res?;
     }
     let ext_replay_ms = t_ext_replay.elapsed().as_millis();
     if profile_phases {
@@ -5174,6 +5271,17 @@ pub(crate) fn build_project_modules_native_with_options(
     let audit_shutdown_ref = &audit_shutdown;
 
     let t_sched = std::time::Instant::now();
+    let hb_compiled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hb_cached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _heartbeat_guard = NativeBuildHeartbeatGuard::spawn_stderr(
+        std::time::Duration::from_secs(30),
+        NativeBuildHeartbeatCounters {
+            compiled: std::sync::Arc::clone(&hb_compiled),
+            cached: std::sync::Arc::clone(&hb_cached),
+            total: dag.nodes.len(),
+            tainted: tainted_elab_host_effect_mods.len(),
+        },
+    );
     let scheduler_res: Result<()> = std::thread::scope(|s| {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<SchedulerEvent>();
 
@@ -6095,6 +6203,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     )?;
                                 }
                                 report.modules_cached += 1;
+                                hb_cached.fetch_add(1, Ordering::Relaxed);
                                 report.cached_modules.push(mod_name.clone());
                                 Ok(Some((dig, None)))
                             })(),
@@ -6251,6 +6360,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     )?;
                                 }
                                 report.modules_up_to_date_reused += 1;
+                                hb_cached.fetch_add(1, Ordering::Relaxed);
                                 let warm_cas_store_opt = (!tainted_elab_host_effect_mods
                                     .contains(&mod_name))
                                 .then(|| {
@@ -6321,6 +6431,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     }
                                 }
                                 report.modules_compiled += 1;
+                                hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
                                 let cas_store_opt = (!tainted_elab_host_effect_mods
                                     .contains(&mod_name))
@@ -6603,6 +6714,7 @@ pub(crate) fn build_project_modules_native_with_options(
         }
         Ok(())
     });
+    drop(_heartbeat_guard);
 
     let sched_ms = t_sched.elapsed().as_millis();
     if let Err(err) = scheduler_res {

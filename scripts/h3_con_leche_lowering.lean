@@ -30,13 +30,15 @@ of a local `F` names `F` (the closure reuses `F`'s `funId`, its code is the `F__
 a closure is not a call, so the `mutual_cycle` graph keeps the call edges only.
 `proved_str` = no local callee, but admitted `String` (H3.2-X 10a′) or `mixHash` (10b) calls, possibly
 with the families above: covered by `lowerRealLCNFDecl_sound_rt_all` (every runtime shim table); with an
-H3.2-REPR-NAME shim call, by `lowerRealLCNFDecl_sound_rt_rn` (every table plus REPR-NAME). A
+H3.2-REPR-NAME shim call, by `lowerRealLCNFDecl_sound_rt_rn` (every table plus REPR-NAME); with an
+H3.2-CONV-BA-EMPTY shim call, by `lowerRealLCNFDecl_sound_rt_cb` (every table plus CONV-BA-EMPTY). A
 `ByteArray` read next to a closure application is also `proved_str`: covered by
 `lowerRealLCNFDecl_sound_rt_ba` (every runtime shim table, `ptrEq` and `ByteArray`).
 `proved_lib` = no local callee, but calls copied library constants (H3.2-X 10a: `leanBody` closure
 under private `_lean_native_lib_*` symbols), possibly with runtime shims: covered by
 `lowerRealLCNFDecl_sound_lib_rt` (`lowerRealLCNFDecl_sound_lib_rt_ba` with `ByteArray` reads,
-`lowerRealLCNFDecl_sound_lib_rt_rn` with H3.2-REPR-NAME shims, e.g. the `Nat.reprFast` closure). A library closure that does not fully lower is not copied, so its
+`lowerRealLCNFDecl_sound_lib_rt_rn` with H3.2-REPR-NAME shims, e.g. the `Nat.reprFast` closure,
+`lowerRealLCNFDecl_sound_lib_rt_cb` with H3.2-CONV-BA-EMPTY shims). A library closure that does not fully lower is not copied, so its
 caller is rejected (fail-closed).
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
@@ -119,7 +121,8 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
 
 /-- H3.2-X 10a′/10b, H3.2-P1, H3.2-REPR-NAME: does the body call an admitted `String` operation,
     `mixHash`, the fused `ptrEq` (checked on the `PtrEqFusion` output) or an H3.2-REPR-NAME shim
-    (`Nat.pow`, `String.ofList`, `USize.repr`, `Lean.Name.beq`, `getNumBits`)? -/
+    (`Nat.pow`, `String.ofList`, `USize.repr`, `Lean.Name.beq`, `getNumBits`) or H3.2-CONV-BA-EMPTY
+    shim (`UInt8.toNat`, `UInt32.toNat`, `ByteArray.emptyWithCapacity`, `ByteArray.empty`)? -/
 partial def callsStrRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
@@ -127,7 +130,8 @@ partial def callsStrRuntime (c : Code .impure) : Bool :=
       | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
         (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
           (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome
+          (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome
       | _ => false) || callsStrRuntime k
   | .fun d k _ | .jp d k => callsStrRuntime d.value || callsStrRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _

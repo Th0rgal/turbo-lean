@@ -1910,7 +1910,7 @@ pub(crate) fn resolve_source_spec_for_prebuilt_olean(
     None
 }
 
-pub(super) fn module_includes_all_covered_by_lake_inputs(
+pub(crate) fn module_includes_all_covered_by_lake_inputs(
     pkg: &PackageConfig,
     mod_name: &str,
     src_path: &Path,
