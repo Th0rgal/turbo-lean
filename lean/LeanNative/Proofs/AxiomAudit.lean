@@ -21,6 +21,7 @@ import LeanNative.Proofs.H3.ByteArrayBridge
 import LeanNative.Proofs.H3.IntBridge
 import LeanNative.Proofs.H3.SignedGate
 import LeanNative.Proofs.H3.BoxedStruct
+import LeanNative.Proofs.H3.ClosureSig
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1366,9 +1367,31 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.BoxedStruct.axiom_field_not_relevant
   , ``LeanNative.Proofs.H3.BoxedStruct.defn_to_sort_not_relevant
   , ``LeanNative.Proofs.H3.BoxedStruct.sort_alias_field_leaves_one_still_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_eq_s21
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_closures_off
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_boxed_off
+  , ``LeanNative.Proofs.H3.ClosureSig.signature_class_eq_s21
+  , ``LeanNative.Proofs.H3.ClosureSig.exported_never_stage1D
+  , ``LeanNative.Proofs.H3.ClosureSig.fuel_zero_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.known_slot_boxed
+  , ``LeanNative.Proofs.H3.ClosureSig.known_slot_unsigned
+  , ``LeanNative.Proofs.H3.ClosureSig.signed_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.non_boxed_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.sort_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.erased_codomain_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.indexed_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.multi_or_zero_field_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.opaque_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.missing_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.forall_known
+  , ``LeanNative.Proofs.H3.ClosureSig.bvar_app_known
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_loose_known
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_closed_known
+  , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_closures_off
+  , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_boxed_off
   ]
 
-#guard auditedTheoremNames.length == 1413
+#guard auditedTheoremNames.length == 1435
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

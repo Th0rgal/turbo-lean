@@ -1453,6 +1453,54 @@ Measured on pinned `con-leche` (onto Slice 20 `bd117e96`):
 - source `fully_lowered`: 1,059 → 1,174 / 1,875 (+115), `partly_lowered`: 558 → 445 (-113),
   `fully_proved_with_lib`: 217 → 222 (+5).
 
+**Slice 22 (`H3.2-S1D-CLOSURE-SIG`, positive-evidence closure-typed Stage 1D signatures).** In
+`IR/BridgeHelpers/TypesAndSigs.lean`, `closureSigClassAux` (fuel 8) classifies a signature slot as
+`ClosureSigClass.knownClosure` only on positive evidence: a function type whose codomain is a
+runtime value (`isRelevantClosureCodomain`: not a sort, not a `Prop`), a `defnInfo` with matching
+universe arity whose unfolding is a known closure (`IO α`, `Lean.Macro`, `CheckCM α`), a safe,
+non-recursive, index-free, single-constructor, non-builtin, fully applied `Type`-valued structure
+with exactly one field that is itself a known closure (`BEq α`, unboxed by Lean to its field), or an
+application `#k X` of a bound type former (`m α`). Fuel exhaustion, `opaqueInfo`/`axiomInfo`/other
+or missing constants, and every other head give `unknown`; indexed inductives (`Idx 0`), zero- or
+multi-field structures (`Z0`), sorts and erased codomains give `notClosure`. Unlike
+`isHiddenClosureTypeExpr`, whose out-of-fuel/unreadable answer is the fail-safe `true`, `unknown`
+never admits. `isKnownClosureSigSlotExpr` further requires the slot's impure type to be a boxed
+pointer (`.objPtr`/`.taggedPtr`) and not a signed integer, so slices, scalar tuples, scalars and
+scalar-unboxed wrappers are never admitted. `stage1DSigSlotClass` admits it, under binders as a
+heap slot, only when `allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures &&
+isKnownClosureSigSlotExpr env dom))`; with `allowClosures = false` the class is unchanged, and an
+`@[export]` declaration still never qualifies for Stage 1D. The LLVM backend stays fail-closed on
+the admitted declarations (C-only).
+
+`Proofs/H3/ClosureSig.lean` (22 audited theorems, 23/23 `strict-proofs` tight, added to
+`ci_verify.sh`, `AxiomAudit` and `CertChecker`) proves non-interference against a verbatim Slice 21
+copy (`slot_class_eq_s21`, `signature_class_eq_s21` by induction over the signature, plus
+`slot_class_closures_off`, `slot_class_boxed_off`, `loose_slot_closures_off`, `loose_slot_boxed_off`,
+`exported_never_stage1D`), positive-evidence soundness (`fuel_zero_unknown`, `indexed_not_closure`,
+`multi_or_zero_field_not_closure`, `erased_codomain_not_closure`, `sort_not_known`,
+`opaque_unknown`, `missing_unknown`, `known_slot_boxed`, `known_slot_unsigned`, `signed_not_known`,
+`non_boxed_not_known`) and admission (`forall_known`, `bvar_app_known`, `slot_admits_loose_known`,
+`slot_admits_closed_known`). `AxiomAudit` goes from 1,413 to 1,435.
+`Tests/H3ClosureSigTests.lean` (0 `unsafe def`) kills mutants M1–M12: closures need
+`allowClosures` (M1) and `allowBoxed` (M2), never on `@[export]` (M3); `Int8`–`ISize` (M4),
+`ByteArray`/`FloatArray`/scalar pairs (M5) and `Prop`/`Sort`/`Unit`/`lcErased`/type formers (M6) are
+never closures; `α → α`, `BEq α`, `m α`, `WrapFn α` qualify with both flags and lower to the impure
+types (M7); LLVM rejects the admitted declaration (M8); the 9-deep chains `W9` (M9) and `P9 #0`
+(M10) exhaust fuel and are refused although they are closures with fuel 11; `Idx 0` (M11) and `Z0`
+(M12) are refused.
+
+Measured on pinned `con-leche` (onto Slice 21 `b023da94`):
+- `rejected`: 1,402 → 1,218 (-184); `non_scalar_object` 880 → 669 (-211), `closure_pap`
+  294 → 285 (-9), `string` 6 → 5; rows newly reaching body-level checks: `erased_arg` 92 → 121
+  (+29), `external_call` 72 → 76 (+4), `other` 57 → 61 (+4); `signed_int` 0 → 0;
+- `proved`: 3,342 → 3,343, `proved_arr`: 268 → 269, `proved_closure`: 1,659 → 1,662,
+  `proved_lib`: 230 → 244 (+14), `lowered_unproved`: 34,393 → 34,558 (+165; 7,406 → 7,571
+  without pin tables); `timeout` 0, 0 rows lost, 0 rows newly rejected, 0 proved rows lost;
+- source `fully_lowered`: 1,174 → 1,287 / 1,875 (+113), `partly_lowered`: 445 → 375 (-70),
+  `fully_proved_with_lib`: 222 → 225 (+3).
+The remaining signature-level rejections are dominated by 106 rows whose rejection moved from the
+return slot to a body-level `taggedPtr`/`objPtr` argument (`lowerRealArg`), outside this slice.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
