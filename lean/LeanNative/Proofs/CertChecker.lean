@@ -302,6 +302,16 @@ def verifiedTheoremRegistry : List String :=
     "cb_symbol_mutant_rejected", "cb_admit_exact", "uintToNat_spec", "uintToNat_small",
     "uintToNat_range_rejected", "uint8ToNat_bounds", "uint32ToNat_max", "uintToNat_pure", "mkEmpty_spec",
     "allocEmptySArray_buffer", "mkEmpty_nonscalar_rejected", "byteArrayEmpty_eq", "byteArrayEmpty_spec"]
+  let panicBridge := [
+    "panicSym_shim_not_builtin", "panicSym_find_shim", "panicBridgeFuncTable_sym",
+    "panicBridgeFuncTable_shim", "funcsRel_panic", "lowerRealLCNFDecl_sound_panic",
+    "rtCbBridgeFuncTable_panic_none", "funcsRel_rt_panic", "lowerRealLCNFDecl_sound_rt_panic",
+    "rtPanicBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_panic", "panic_localCallArgs_runtime",
+    "panic_localCallArgs_of_not_drop", "panicLCNF_closed", "panicLCNF_shim", "panicSig",
+    "panicCallArity_exact", "panic_ownership_mutant_rejected", "panic_symbol_mutant_rejected",
+    "panic_admit_exact", "panicRetTy_scalar_rejected", "panicFn_obj_spec", "panicFn_scalar_spec",
+    "panicFn_returns_default", "panicFn_inc_default", "panicFn_bad_default_rejected",
+    "panicFn_bad_msg_rejected", "panicFn_arity_rejected"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -394,6 +404,7 @@ def verifiedTheoremRegistry : List String :=
   (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
   (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
   (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
+  (panicBridge.map ("LeanNative.Proofs.H3.PanicBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

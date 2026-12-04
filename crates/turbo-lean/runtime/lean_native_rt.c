@@ -51,6 +51,7 @@ LEAN_EXPORT lean_obj_res lean_native_rt_uint8_to_nat(uint8_t a0);
 LEAN_EXPORT lean_obj_res lean_native_rt_uint32_to_nat(uint32_t a0);
 LEAN_EXPORT lean_obj_res lean_native_rt_mk_empty_byte_array(b_lean_obj_arg a0);
 LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_empty(void);
+LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_borrowed(b_lean_obj_arg a0, lean_obj_arg a1);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }
@@ -96,6 +97,7 @@ LEAN_EXPORT lean_obj_res lean_native_rt_uint8_to_nat(uint8_t a0) { return lean_u
 LEAN_EXPORT lean_obj_res lean_native_rt_uint32_to_nat(uint32_t a0) { return lean_uint32_to_nat(a0); }
 LEAN_EXPORT lean_obj_res lean_native_rt_mk_empty_byte_array(b_lean_obj_arg a0) { return lean_mk_empty_byte_array(a0); }
 LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_empty(void) { return lean_mk_empty_byte_array(lean_box(0)); }
+LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_borrowed(b_lean_obj_arg a0, lean_obj_arg a1) { return lean_panic_fn_borrowed(a0, a1); }
 
 #ifdef __cplusplus
 }

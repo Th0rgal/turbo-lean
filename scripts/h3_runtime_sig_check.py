@@ -22,6 +22,9 @@
 9. H3.2-CONV-BA-EMPTY: `uint8_to_nat` (0, 255), `uint32_to_nat` (`2^32-1`, a scalar on 64-bit),
    `mk_empty_byte_array` (size 0, capacity borrowed: no RC change) and the derived
    `lean_native_rt_byte_array_empty` (size 0, built from `lean_mk_empty_byte_array`).
+10. H3.2-PANIC: `panic_fn_borrowed` (messages off via `lean_set_panic_messages(false)`) returns
+   its borrowed default with one more reference (object) or unchanged (`lean_box(3)`), and consumes
+   the owned message.
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -123,6 +126,15 @@ int main(void) {
   lean_object *be = lean_native_rt_byte_array_empty();
   if (lean_sarray_size(be) != 0 || lean_sarray_elem_size(be) != 1) return 27;
   lean_dec(be);
+  lean_set_panic_messages(false);
+  lean_object *pd = lean_alloc_ctor(0, 0, 0);
+  lean_object *pm = lean_mk_string("probe");
+  lean_object *pr = lean_native_rt_panic_fn_borrowed(pd, pm);
+  if (pr != pd || lean_is_exclusive(pd)) return 28;
+  lean_dec(pr);
+  if (!lean_is_exclusive(pd)) return 29;
+  lean_dec(pd);
+  if (lean_native_rt_panic_fn_borrowed(lean_box(3), lean_mk_string("probe")) != lean_box(3)) return 30;
   puts("ABI_PROBE_OK");
   return 0;
 }
