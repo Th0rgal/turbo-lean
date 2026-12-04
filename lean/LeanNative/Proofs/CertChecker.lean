@@ -286,6 +286,14 @@ def verifiedTheoremRegistry : List String :=
     "lowerRealLCNFDecl_sound_nat_arr_ba_int", "rtBaBridgeFuncTable_int_none", "funcsRel_rt_int", "lowerRealLCNFDecl_sound_rt_int",
     "rtIntBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_int", "intLCNF_closed", "intLCNF_shims",
     "intCallArity_exact"]
+  let boxedStruct := [
+    "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
+    "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
+    "loose_bvar_boxed", "one_field_still_closure", "one_field_loose_still_closure",
+    "prop_field_leaves_one_still_closure", "recursive_or_indexed_stays_closure",
+    "zero_ctor_stays_closure", "zero_field_stays_closure", "closed_unreadable_stays_closure",
+    "relevant_field_fuel_zero_false", "opaque_field_not_relevant", "axiom_field_not_relevant",
+    "defn_to_sort_not_relevant", "sort_alias_field_leaves_one_still_closure"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -343,6 +351,7 @@ def verifiedTheoremRegistry : List String :=
   (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·)) ++
   (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
   (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
+  (boxedStruct.map ("LeanNative.Proofs.H3.BoxedStruct." ++ ·)) ++
   (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
   (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))

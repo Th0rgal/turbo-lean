@@ -20,6 +20,7 @@ import LeanNative.Proofs.H3.PtrEqBridge
 import LeanNative.Proofs.H3.ByteArrayBridge
 import LeanNative.Proofs.H3.IntBridge
 import LeanNative.Proofs.H3.SignedGate
+import LeanNative.Proofs.H3.BoxedStruct
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1345,9 +1346,29 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_mono
   , ``LeanNative.Proofs.H3.SignedGate.letDeclSignedLocal_congr
   , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_callee_congr
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_not_trivial
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_safe
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_nonrec
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_index_free
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_single_ctor
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_nonbuiltin
+  , ``LeanNative.Proofs.H3.BoxedStruct.loose_bvar_not_hidden_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.loose_bvar_boxed
+  , ``LeanNative.Proofs.H3.BoxedStruct.one_field_still_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.one_field_loose_still_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.prop_field_leaves_one_still_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.recursive_or_indexed_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.zero_ctor_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.zero_field_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.closed_unreadable_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.relevant_field_fuel_zero_false
+  , ``LeanNative.Proofs.H3.BoxedStruct.opaque_field_not_relevant
+  , ``LeanNative.Proofs.H3.BoxedStruct.axiom_field_not_relevant
+  , ``LeanNative.Proofs.H3.BoxedStruct.defn_to_sort_not_relevant
+  , ``LeanNative.Proofs.H3.BoxedStruct.sort_alias_field_leaves_one_still_closure
   ]
 
-#guard auditedTheoremNames.length == 1393
+#guard auditedTheoremNames.length == 1413
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
