@@ -12,9 +12,9 @@
   "roots": 3612,
   "constructors_skipped": 834,
   "counts": {
-    "tableEntry": 43,
+    "tableEntry": 47,
     "leanBody": 3578,
-    "unsupported": 222
+    "unsupported": 218
   },
   "constants": [
     {"c": "Array.append._redArg", "module": "Init.Data.Array.Basic", "class": "leanBody", "reason": "lean_body"},
@@ -98,15 +98,15 @@
     {"c": "ByteArray.emptyWithCapacity", "module": "Init.Prelude", "class": "unsupported", "reason": "extern_not_in_table:lean_mk_empty_byte_array"},
     {"c": "ByteArray.extract", "module": "Init.Data.ByteArray.Basic", "class": "leanBody", "reason": "lean_body"},
     {"c": "ByteArray.findIdx?.loop._at_.IO.FS.Stream.ofBuffer.spec_0", "module": "Init.System.IO", "class": "leanBody", "reason": "lean_body"},
-    {"c": "ByteArray.get", "module": "Init.Data.ByteArray.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_byte_array_fget"},
+    {"c": "ByteArray.get", "module": "Init.Data.ByteArray.Basic", "class": "tableEntry", "reason": "runtime_table:lean_byte_array_fget"},
     {"c": "ByteArray.get!", "module": "Init.Data.ByteArray.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_byte_array_get"},
     {"c": "ByteArray.isEmpty", "module": "Init.Data.ByteArray.Basic", "class": "leanBody", "reason": "lean_body"},
     {"c": "ByteArray.markLinear", "module": "Init.Data.ByteArray.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_sarray_mark_linear"},
     {"c": "ByteArray.push", "module": "Init.Prelude", "class": "unsupported", "reason": "extern_not_in_table:lean_byte_array_push"},
     {"c": "ByteArray.set!", "module": "Init.Data.ByteArray.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_byte_array_set"},
-    {"c": "ByteArray.size", "module": "Init.Prelude", "class": "unsupported", "reason": "extern_not_in_table:lean_byte_array_size"},
-    {"c": "ByteArray.uget", "module": "Init.Data.ByteArray.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_byte_array_uget"},
-    {"c": "ByteArray.usize", "module": "Init.Data.ByteArray.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_sarray_size"},
+    {"c": "ByteArray.size", "module": "Init.Prelude", "class": "tableEntry", "reason": "runtime_table:lean_byte_array_size"},
+    {"c": "ByteArray.uget", "module": "Init.Data.ByteArray.Basic", "class": "tableEntry", "reason": "runtime_table:lean_byte_array_uget"},
+    {"c": "ByteArray.usize", "module": "Init.Data.ByteArray.Basic", "class": "tableEntry", "reason": "runtime_table:lean_sarray_size"},
     {"c": "ByteArray.validateUTF8", "module": "Init.Data.String.Basic", "class": "unsupported", "reason": "extern_not_in_table:lean_string_validate_utf8"},
     {"c": "Char.ofNat", "module": "Init.Prelude", "class": "leanBody", "reason": "lean_body"},
     {"c": "Char.ofNatAux", "module": "Init.Prelude", "class": "unsupported", "reason": "extern_not_in_table:lean_uint32_of_nat"},

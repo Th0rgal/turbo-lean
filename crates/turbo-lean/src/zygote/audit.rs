@@ -495,6 +495,8 @@ const KERNEL_AUDIT_CLEARED_ALLOW_ENVS: &[&str] = &[
     "TURBO_LEAN_ALLOWED_FFI_FROM_CONFIG",
     "TURBO_LEAN_TRUSTED_HOST_EFFECTS",
     "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
+    "TURBO_LEAN_TRUSTED_PURE_ELAB",
+    "TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG",
 ];
 
 /// Strictly validate a single-module `--audit-modules` subprocess reply for `audit-spec --kernel`.

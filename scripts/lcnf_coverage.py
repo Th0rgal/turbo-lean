@@ -119,6 +119,10 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # more declarations out of rejected (1377 -> 1371); they call an N3 entry covered by the runtime
 # spec lemmas but not by `lowerRealLCNFDecl_sound`, so they count as `lowered_unproved` (262 -> 268);
 # the proved floors are unchanged.
+# H3.2-BA (Slice 18): 8 `Init.Data.ByteArray`/`Std.Data.ByteSlice` declarations that call the four
+# `ByteArray` read shims on a boxed `ByteArray` now lower instead of being rejected (1371 -> 1363
+# rejected). They are covered by `lowerRealLCNFDecl_sound_nat_arr_ba`, not `lowerRealLCNFDecl_sound`,
+# so they count as `lowered_unproved` (268 -> 276); the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -144,7 +148,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 268,
+            "max_lowered_unproved": 276,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 99},
         "c2": {
@@ -243,9 +247,9 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "90a83f84b874a0e6d28ba84427aa15dfc2718896c19a762f05e1118f4c0b1563",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "e4089d7572a2585fee11f9b1d425238b114c15e32908ca46d5036db4759c55b2",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "79963b01b82c00748422fc9b6d8e3759941be09715d5978a8869e920204d347c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "8923809d06f3a7201eb52a38b04c775dae6711858d2d2746f7fc04cb27eb89a2",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "482561bb350463fd032fff6de5afce4b734c97948afd5065d1aa3b0da25968d1",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "a2c580a84f5bca4e2d166a8f3921b8517c57ac8fedd620a8a90089ad3fd0aaff",
 }
@@ -759,6 +763,20 @@ partial def callsArrRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
+-- H3.2-BA: does the body call an admitted `ByteArray` read (a bridge shim callee)? Covered by
+-- `lowerRealLCNFDecl_sound_nat_arr_ba`, not by `lowerRealLCNFDecl_sound`: `lowered_unproved`.
+partial def callsBaRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.baRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsBaRuntime k
+  | .fun d k _ | .jp d k => callsBaRuntime d.value || callsBaRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsBaRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsBaRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
 -- H3.2-C1a: does the body apply a closure or build a partial application (a closure shim callee)?
 -- Covered by `lowerRealLCNFDecl_sound_nat_arr_closure`, not by `lowerRealLCNFDecl_sound`. This
 -- driver lowers with `allowClosures := false`, so such a body is rejected; the check keeps it
@@ -885,7 +903,7 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
         let hasCall := match d.value with
           | .code c => !(collectLocalCalleesInto localSet {} c).isEmpty
           | .extern _ => false
-        let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsClosureRuntime c || callsStrRuntime c | .extern _ => false
+        let usesNat := match d.value with | .code c => callsNatRuntime c || callsArrRuntime c || callsBaRuntime c || callsClosureRuntime c || callsStrRuntime c | .extern _ => false
         if hasCall then callers := callers.push d.name
         else if usesNat then unp := unp + 1 else prv := prv + 1
       | .error e =>

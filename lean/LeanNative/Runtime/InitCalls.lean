@@ -3,6 +3,7 @@ import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.LCNF.PhaseExt
 import LeanNative.Runtime.IORuntime
 import LeanNative.Runtime.ArrayRuntime
+import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.MixHash
 
 /-!
@@ -141,10 +142,10 @@ theorem initClassify_tableEntry_mem (inTable : String → Bool) (f : InitCallFac
 
 /-! ## Concrete runtime tables -/
 
-/-- Union of the closed runtime tables (H3.2-0, N1, S1, A1, C1, IO, X-10b `mixHash`). -/
+/-- Union of the closed runtime tables (H3.2-0, N1, S1, A1, BA, C1, IO, X-10b `mixHash`). -/
 def inInitRuntimeTable (s : String) : Bool :=
   inRuntimeTable s || inNatRuntimeTable s || (StrSym.ofSym? s).isSome || (ArrSym.ofSym? s).isSome ||
-    inClosureRuntimeTable s || inIORuntimeTable s || inMixHashRuntimeTable s
+    (BaSym.ofSym? s).isSome || inClosureRuntimeTable s || inIORuntimeTable s || inMixHashRuntimeTable s
 
 def initClassOfFact (f : InitCallFact) : InitClass := initClassWith inInitRuntimeTable f
 

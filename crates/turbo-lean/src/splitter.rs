@@ -318,9 +318,32 @@ pub(crate) fn normalized_policy_env_vec(key: &str) -> Vec<String> {
 /// declares harmless to their `.olean` (see `source_ineligible_for_stamp_reuse`).
 pub(crate) const TRUSTED_HOST_EFFECTS_ENV: &str = "TURBO_LEAN_TRUSTED_HOST_EFFECTS";
 
+/// `[host_effects] trust_pure_elab` in `turbo-lean.toml` (read strictly from `--base` in
+/// `pr-verify`, and forcibly disabled in `--mode untrusted`): module-name `*`-globs of project
+/// elaborator/macro modules attested by the base repo to perform only pure elaboration (still
+/// subject to mandatory defense-in-depth checks against host-state reads, `unsafe*IO`,
+/// `@[extern]`, unallowlisted `@[implemented_by]`, and `include_str`/`include_bin` overlaps).
+pub(crate) const TRUSTED_PURE_ELAB_ENV: &str = "TURBO_LEAN_TRUSTED_PURE_ELAB";
+
 /// Whether `[host_effects] trust` covers dependency module `module`.
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
     normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV)
+        .iter()
+        .any(|p| glob_match(p, module))
+}
+
+/// Whether `patterns` (`[host_effects] trust_pure_elab`) covers `module`.
+pub(crate) fn pure_elab_trusted_under(module: &str, patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .any(|p| glob_match(p, module))
+}
+
+/// Whether active `TURBO_LEAN_TRUSTED_PURE_ELAB` env patterns cover `module`.
+pub(crate) fn pure_elab_trusted(module: &str) -> bool {
+    normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV)
         .iter()
         .any(|p| glob_match(p, module))
 }
@@ -335,6 +358,7 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     let impl_by = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
     let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
+    let trust_pure_elab = normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV);
     let excludes = active_exclude_patterns();
     if axioms.is_empty()
         && csimp.is_empty()
@@ -342,6 +366,7 @@ pub(crate) fn current_kernel_policy_digest() -> String {
         && impl_by.is_empty()
         && ffi.is_empty()
         && host_effects.is_empty()
+        && trust_pure_elab.is_empty()
         && excludes.is_empty()
     {
         return String::new();
@@ -374,6 +399,14 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     if !host_effects.is_empty() {
         h.update(b"host_effects:");
         for item in &host_effects {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+        h.update(b"\n");
+    }
+    if !trust_pure_elab.is_empty() {
+        h.update(b"trust_pure_elab:");
+        for item in &trust_pure_elab {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
@@ -1711,6 +1744,32 @@ fn source_may_execute_elab_host_effects_inner(
         }
     }
     false
+}
+
+/// Mandatory defense-in-depth check that is NEVER bypassed even for modules matching
+/// `[host_effects] trust_pure_elab`:
+/// - Rejects any host-state read (`source_may_read_host_state`, including `#eval`/`#eval!`,
+///   `IO.FS.readFile`, `IO.getEnv`, `System.Process`, out-of-package `include_str`, etc.).
+/// - Rejects `unsafeIO` / `unsafeBaseIO` / `unsafePerformIO`, `@[extern]`, and unallowlisted
+///   `@[implemented_by]` (plus `@[csimp]` when `!allow_csimp`).
+pub(crate) fn source_violates_pure_elab_defense_in_depth(
+    src: &str,
+    allow_csimp: bool,
+    has_implemented_by_allowlist: bool,
+) -> bool {
+    if source_may_read_host_state(src) {
+        return true;
+    }
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let unquoted = clean.replace(['«', '»'], "");
+    contains_lean_attribute_word(&unquoted, &["extern"])
+        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
+            .iter()
+            .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || (!has_implemented_by_allowlist
+            && contains_lean_attribute_word(&unquoted, &["implemented_by"]))
+        || (!allow_csimp && contains_lean_attribute_word(&unquoted, &["csimp"]))
 }
 
 /// Returns true if `src` uses `@[extern]`, pure-escape `IO` (`unsafeIO` / `unsafeBaseIO` /

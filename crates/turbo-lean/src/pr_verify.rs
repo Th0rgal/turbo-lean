@@ -4874,6 +4874,7 @@ pub fn run_ci_verify_command(
         ("unsafe", "TURBO_LEAN_ALLOWED_UNSAFE"),
         ("implemented_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+        ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -5457,6 +5458,7 @@ struct KernelStatementReport {
     extern_decls: Vec<String>,
 }
 
+#[derive(Clone)]
 struct StatementPolicy {
     axioms: Vec<String>,
     csimp: Vec<String>,
@@ -5464,6 +5466,7 @@ struct StatementPolicy {
     implemented_by: Vec<String>,
     excludes: Vec<String>,
     host_effects: Vec<String>,
+    trust_pure_elab: Vec<String>,
 }
 
 impl StatementPolicy {
@@ -5494,7 +5497,46 @@ impl StatementPolicy {
             excludes: splitter::configured_exclude_patterns(&cfg_excludes),
             host_effects: crate::accelerators::toml_string_array(&config, "host_effects", "trust")
                 .unwrap_or_default(),
+            trust_pure_elab: crate::accelerators::toml_string_array(
+                &config,
+                "host_effects",
+                "trust_pure_elab",
+            )
+            .unwrap_or_default(),
         }
+    }
+
+    fn at_for_mode(project: &Path, base: &str, is_untrusted: bool) -> Self {
+        let mut policy = Self::at(project, base);
+        if is_untrusted {
+            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`.
+            policy.trust_pure_elab.clear();
+        }
+        policy
+    }
+
+    fn normalized_host_effects(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .host_effects
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn normalized_trust_pure_elab(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .trust_pure_elab
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
 
     fn decl_allowed(raw: &str, user: &str, patterns: &[String]) -> bool {
@@ -6712,14 +6754,166 @@ fn trusted_dep_snapshot_rel_path(
     None
 }
 
-fn package_has_lean_elab_host_effects(pkg: &crate::module_builder::PackageConfig) -> bool {
+fn normalize_lexical_rel_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn resolve_lean_module_name_for_rel_path(
+    pkg: &crate::module_builder::PackageConfig,
+    rel_path: &Path,
+) -> Option<String> {
+    let rel = normalize_lexical_rel_path(rel_path);
+    if !rel
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+    {
+        return None;
+    }
+    // `lakefile.lean` is build configuration, never an allowlistable Lean module.
+    if rel == Path::new("lakefile.lean") {
+        return None;
+    }
+    let pkg_src_base = normalize_lexical_rel_path(&pkg.src_dir);
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for lib in &pkg.libs {
+        let lr = match &lib.src_dir {
+            Some(sd) => normalize_lexical_rel_path(&pkg_src_base.join(sd)),
+            None => pkg_src_base.clone(),
+        };
+        roots.push(lr);
+    }
+    for exe in &pkg.exes {
+        let er = match &exe.src_dir {
+            Some(sd) => normalize_lexical_rel_path(&pkg_src_base.join(sd)),
+            None => pkg_src_base.clone(),
+        };
+        roots.push(er);
+    }
+    roots.push(pkg_src_base);
+    roots.sort();
+    roots.dedup();
+    roots.sort_by_key(|r| std::cmp::Reverse(r.components().count()));
+    for root in &roots {
+        let stripped = if root.as_os_str().is_empty() {
+            rel.as_path()
+        } else {
+            match rel.strip_prefix(root) {
+                Ok(s) => s,
+                Err(_) => continue,
+            }
+        };
+        let no_ext = stripped.with_extension("");
+        let parts: Vec<&str> = no_ext
+            .components()
+            .filter_map(|c| c.as_os_str().to_str())
+            .collect();
+        if !parts.is_empty() {
+            return Some(crate::module_builder::format_lean_module_name_from_parts(
+                parts,
+            ));
+        }
+    }
+    None
+}
+
+fn resolve_lean_module_name_in_project(
+    cfg: &crate::module_builder::ProjectConfig,
+    abs_path: &Path,
+) -> Option<String> {
+    let canon_abs = fs::canonicalize(abs_path)
+        .ok()
+        .or_else(|| normalize_lexical_abs_path(abs_path))?;
+    let mut candidates: Vec<(PathBuf, &crate::module_builder::PackageConfig)> = Vec::new();
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        if let Ok(c) = fs::canonicalize(&pkg.pkg_root) {
+            candidates.push((c, pkg));
+        } else if let Some(n) = normalize_lexical_abs_path(&pkg.pkg_root) {
+            candidates.push((n, pkg));
+        }
+    }
+    candidates.sort_by_key(|(r, _)| std::cmp::Reverse(r.components().count()));
+    for (root, pkg) in candidates {
+        if let Ok(rel) = canon_abs.strip_prefix(&root) {
+            return resolve_lean_module_name_for_rel_path(pkg, rel);
+        }
+    }
+    None
+}
+
+fn resolve_lean_module_name_in_git_tree(
+    cfg: &crate::module_builder::ProjectConfig,
+    tree_rel: &Path,
+) -> Option<String> {
+    let rel = normalize_lexical_rel_path(tree_rel);
+    if let Ok(canon_root) = fs::canonicalize(&cfg.root_pkg.pkg_root) {
+        let mut dep_candidates: Vec<(PathBuf, &crate::module_builder::PackageConfig)> = Vec::new();
+        for dp in &cfg.dep_pkgs {
+            if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
+                if let Ok(dp_rel) = canon_dp.strip_prefix(&canon_root) {
+                    if !dp_rel.as_os_str().is_empty() {
+                        dep_candidates.push((normalize_lexical_rel_path(dp_rel), dp));
+                    }
+                }
+            }
+        }
+        dep_candidates.sort_by_key(|(r, _)| std::cmp::Reverse(r.components().count()));
+        for (dp_rel, dp) in dep_candidates {
+            if let Ok(inner_rel) = rel.strip_prefix(&dp_rel) {
+                return resolve_lean_module_name_for_rel_path(dp, inner_rel);
+            }
+        }
+    }
+    resolve_lean_module_name_for_rel_path(&cfg.root_pkg, &rel)
+}
+
+fn source_disallowed_for_elab_gate(
+    src: &str,
+    mod_name: Option<&str>,
+    allow_csimp: bool,
+    policy: Option<&StatementPolicy>,
+) -> Option<&'static str> {
+    let is_pure_elab_trusted = policy.is_some_and(|pol| {
+        !pol.trust_pure_elab.is_empty()
+            && mod_name.is_some_and(|m| splitter::pure_elab_trusted_under(m, &pol.trust_pure_elab))
+    });
+    if is_pure_elab_trusted {
+        let has_impl_by = policy.is_some_and(|pol| !pol.implemented_by.is_empty());
+        if splitter::source_violates_pure_elab_defense_in_depth(src, allow_csimp, has_impl_by) {
+            Some("pure_elab_defense_in_depth")
+        } else {
+            None
+        }
+    } else {
+        let has_effects = if allow_csimp {
+            splitter::source_may_execute_elab_host_effects_for_fastpath(src)
+        } else {
+            splitter::source_may_execute_elab_host_effects(src, false)
+        };
+        has_effects.then_some("elab_host_effects")
+    }
+}
+
+fn package_has_lean_elab_host_effects_with_policy(
+    pkg: &crate::module_builder::PackageConfig,
+    policy: Option<&StatementPolicy>,
+) -> bool {
     let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
         return true;
     };
     let build_abs = dep_root.join(&pkg.build_dir);
     let pkgs_abs = dep_root.join(&pkg.packages_dir);
     let lake_abs = dep_root.join(".lake");
-    let mut stack = vec![dep_root];
+    let mut stack = vec![dep_root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
             return true;
@@ -6745,7 +6939,13 @@ fn package_has_lean_elab_host_effects(pkg: &crate::module_builder::PackageConfig
                 let Ok(src) = fs::read_to_string(&p) else {
                     return true;
                 };
-                if splitter::source_may_execute_elab_host_effects(&src, false) {
+                let mod_name = p
+                    .strip_prefix(&dep_root)
+                    .ok()
+                    .and_then(|rel| resolve_lean_module_name_for_rel_path(pkg, rel));
+                if source_disallowed_for_elab_gate(&src, mod_name.as_deref(), false, policy)
+                    .is_some()
+                {
                     return true;
                 }
             }
@@ -6883,10 +7083,18 @@ fn dep_package_has_disallowed_elab_host_effects(
     cfg: &crate::module_builder::ProjectConfig,
     dep: &crate::module_builder::PackageConfig,
 ) -> bool {
+    dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dep, None)
+}
+
+fn dep_package_has_disallowed_elab_host_effects_with_policy(
+    cfg: &crate::module_builder::ProjectConfig,
+    dep: &crate::module_builder::PackageConfig,
+    policy: Option<&StatementPolicy>,
+) -> bool {
     if is_pinned_git_manifest_dep(cfg, dep) {
         package_may_read_host_state(cfg, dep)
     } else {
-        package_has_lean_elab_host_effects(dep)
+        package_has_lean_elab_host_effects_with_policy(dep, policy)
     }
 }
 
@@ -8353,6 +8561,7 @@ struct StatementPolicyEnvGuard(
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 impl StatementPolicyEnvGuard {
@@ -8364,6 +8573,7 @@ impl StatementPolicyEnvGuard {
             std::env::var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY").ok(),
             std::env::var(splitter::EXCLUDE_ENV).ok(),
             std::env::var(splitter::TRUSTED_HOST_EFFECTS_ENV).ok(),
+            std::env::var(splitter::TRUSTED_PURE_ELAB_ENV).ok(),
         );
         std::env::set_var(splitter::ALLOWED_AXIOMS_ENV, policy.axioms.join(","));
         std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", policy.csimp.join(","));
@@ -8376,6 +8586,10 @@ impl StatementPolicyEnvGuard {
         std::env::set_var(
             splitter::TRUSTED_HOST_EFFECTS_ENV,
             policy.host_effects.join(","),
+        );
+        std::env::set_var(
+            splitter::TRUSTED_PURE_ELAB_ENV,
+            policy.trust_pure_elab.join(","),
         );
         guard
     }
@@ -8390,6 +8604,7 @@ impl Drop for StatementPolicyEnvGuard {
             ("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY", &self.3),
             (splitter::EXCLUDE_ENV, &self.4),
             (splitter::TRUSTED_HOST_EFFECTS_ENV, &self.5),
+            (splitter::TRUSTED_PURE_ELAB_ENV, &self.6),
         ] {
             match val {
                 Some(v) => std::env::set_var(k, v),
@@ -8429,6 +8644,9 @@ static OVERLAY_STANDALONE_COMPILES: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 static IDENTICAL_STMT_FASTPATH_HITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static BASELINE_TO_HEAD_SEEDED_MODS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 #[allow(clippy::too_many_arguments)]
@@ -8951,24 +9169,43 @@ fn hash_deterministic_file_tree(
     only_exts: Option<&[&str]>,
     reject_lean_elab_host_effects: bool,
 ) -> Option<()> {
+    hash_deterministic_file_tree_with_policy(
+        h,
+        root,
+        skip_dirs,
+        only_exts,
+        reject_lean_elab_host_effects,
+        None,
+    )
+    .ok()
+}
+
+fn hash_deterministic_file_tree_with_policy(
+    h: &mut blake3::Hasher,
+    root: &Path,
+    skip_dirs: &[PathBuf],
+    only_exts: Option<&[&str]>,
+    reject_lean_elab_host_effects: bool,
+    pure_elab_ctx: Option<(&crate::module_builder::PackageConfig, &StatementPolicy)>,
+) -> std::result::Result<(), String> {
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             update_lp_bytes(h, b"tree_absent", b"");
-            return Some(());
+            return Ok(());
         }
-        Err(_) => return None,
+        Err(e) => return Err(format!("symlink_metadata_err({e})")),
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
+        return Err("non_dir_or_symlink_root".to_string());
     }
     let mut stack = vec![root.to_path_buf()];
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     while let Some(dir) = stack.pop() {
-        let rd = fs::read_dir(&dir).ok()?;
+        let rd = fs::read_dir(&dir).map_err(|e| format!("read_dir_err({e})"))?;
         let mut children = Vec::new();
         for ent in rd {
-            let ent = ent.ok()?;
+            let ent = ent.map_err(|e| format!("read_dir_entry_err({e})"))?;
             children.push(ent.path());
         }
         children.sort();
@@ -8980,9 +9217,13 @@ fn hash_deterministic_file_tree(
             if skip_dirs.contains(&p) {
                 continue;
             }
-            let st = fs::symlink_metadata(&p).ok()?;
+            let st = fs::symlink_metadata(&p).map_err(|e| format!("stat_err({e})"))?;
             if st.file_type().is_symlink() {
-                return None;
+                let rel = p
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.to_string());
+                return Err(format!("symlink_in_tree(first_offending_file={rel})"));
             }
             if st.is_dir() {
                 stack.push(p);
@@ -8997,79 +9238,106 @@ fn hash_deterministic_file_tree(
                         continue;
                     }
                 }
-                let rel = p.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+                let rel = p
+                    .strip_prefix(root)
+                    .map_err(|_| "strip_prefix_err".to_string())?
+                    .to_string_lossy()
+                    .into_owned();
                 files.push((rel, p));
             } else {
-                return None;
+                let rel = p
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.to_string());
+                return Err(format!("special_file_in_tree(first_offending_file={rel})"));
             }
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     h.update(&(files.len() as u64).to_le_bytes());
     for (rel, path) in files {
-        let bytes = fs::read(&path).ok()?;
+        let bytes = fs::read(&path).map_err(|e| format!("read_err({rel}: {e})"))?;
         if reject_lean_elab_host_effects && rel.ends_with(".lean") {
-            let src = std::str::from_utf8(&bytes).ok()?;
-            if splitter::source_may_execute_elab_host_effects(src, false) {
-                return None;
+            let src = std::str::from_utf8(&bytes).map_err(|_| format!("non_utf8({rel})"))?;
+            let (mod_name, pol) = match pure_elab_ctx {
+                Some((pkg, policy)) => {
+                    let m = pkg
+                        .pkg_root
+                        .canonicalize()
+                        .ok()
+                        .and_then(|dr| path.strip_prefix(&dr).ok().map(Path::to_path_buf))
+                        .and_then(|pkg_rel| resolve_lean_module_name_for_rel_path(pkg, &pkg_rel));
+                    (m, Some(policy))
+                }
+                None => (None, None),
+            };
+            if let Some(kind) = source_disallowed_for_elab_gate(src, mod_name.as_deref(), false, pol)
+            {
+                return Err(format!("{kind}(first_offending_file={rel})"));
             }
         }
         update_lp_bytes(h, b"rel", rel.as_bytes());
         update_lp_bytes(h, b"blake3", blake3::hash(&bytes).as_bytes());
     }
-    Some(())
-}
-
-fn git_tree_has_no_elab_host_effects(repo: &Path, tree_oid: &str) -> Option<()> {
-    git_tree_has_no_elab_host_effects_inner(repo, tree_oid, false)
-}
-
-fn git_tree_has_no_elab_host_effects_for_fastpath(repo: &Path, tree_oid: &str) -> Option<()> {
-    git_tree_has_no_elab_host_effects_inner(repo, tree_oid, true)
+    Ok(())
 }
 
 fn git_tree_has_no_elab_host_effects_inner(
     repo: &Path,
     tree_oid: &str,
     allow_csimp: bool,
-) -> Option<()> {
+    cfg: Option<&crate::module_builder::ProjectConfig>,
+    policy: Option<&StatementPolicy>,
+) -> std::result::Result<(), String> {
     use std::io::{BufRead, BufReader, Read, Write};
     let ls = crate::trusted_tools::git(repo)
-        .ok()?
+        .map_err(|e| format!("git_tool_err({e})"))?
         .arg("-C")
         .arg(repo)
         .args(["ls-tree", "-r", "-z", tree_oid])
         .output()
-        .ok()?;
+        .map_err(|e| format!("git_ls_tree_io_err({e})"))?;
     if !ls.status.success() {
-        return None;
+        return Err("git_ls_tree_failed".to_string());
     }
-    let mut oids = Vec::new();
+    let mut entries: Vec<(String, String)> = Vec::new();
     for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let tab = entry.iter().position(|&b| b == b'\t')?;
-        let rel = std::str::from_utf8(&entry[tab + 1..]).ok()?;
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            return Err("git_ls_tree_malformed_entry".to_string());
+        };
+        let Ok(rel) = std::str::from_utf8(&entry[tab + 1..]) else {
+            return Err("git_ls_tree_non_utf8_path".to_string());
+        };
         if !rel.ends_with(".lean")
             || rel.starts_with(".lake/build/")
             || rel.starts_with(".lake/packages/")
         {
             continue;
         }
-        let header = std::str::from_utf8(&entry[..tab]).ok()?;
+        let Ok(header) = std::str::from_utf8(&entry[..tab]) else {
+            return Err("git_ls_tree_non_utf8_header".to_string());
+        };
         let mut fields = header.split(' ');
-        let _mode = fields.next()?;
-        let kind = fields.next()?;
-        let oid = fields.next()?;
+        let Some(_mode) = fields.next() else {
+            return Err("git_ls_tree_missing_mode".to_string());
+        };
+        let Some(kind) = fields.next() else {
+            return Err("git_ls_tree_missing_kind".to_string());
+        };
+        let Some(oid) = fields.next() else {
+            return Err("git_ls_tree_missing_oid".to_string());
+        };
         if fields.next().is_some() {
-            return None;
+            return Err("git_ls_tree_extra_header_field".to_string());
         }
         if kind == "blob" {
-            oids.push(oid.to_owned());
+            entries.push((rel.to_owned(), oid.to_owned()));
         }
     }
-    if oids.is_empty() {
-        return Some(());
+    if entries.is_empty() {
+        return Ok(());
     }
-    let mut git = crate::trusted_tools::git(repo).ok()?;
+    let mut git = crate::trusted_tools::git(repo).map_err(|e| format!("git_tool_err({e})"))?;
     let mut child = git
         .arg("-C")
         .arg(repo)
@@ -9078,44 +9346,64 @@ fn git_tree_has_no_elab_host_effects_inner(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .ok()?;
-    let mut input = child.stdin.take()?;
-    let request: String = oids.iter().map(|oid| format!("{oid}\n")).collect();
+        .map_err(|e| format!("git_cat_file_spawn_err({e})"))?;
+    let Some(mut input) = child.stdin.take() else {
+        return Err("git_cat_file_no_stdin".to_string());
+    };
+    let request: String = entries.iter().map(|(_, oid)| format!("{oid}\n")).collect();
     let writer = std::thread::spawn(move || input.write_all(request.as_bytes()));
-    let scan_res = (|| -> Option<()> {
-        let mut output = BufReader::new(child.stdout.take()?);
-        for oid in &oids {
+    let scan_res = (|| -> std::result::Result<(), String> {
+        let Some(stdout) = child.stdout.take() else {
+            return Err("git_cat_file_no_stdout".to_string());
+        };
+        let mut output = BufReader::new(stdout);
+        for (rel, oid) in &entries {
             let mut header = String::new();
-            output.read_line(&mut header).ok()?;
+            output
+                .read_line(&mut header)
+                .map_err(|e| format!("git_cat_file_read_header_err({e})"))?;
             let fields: Vec<_> = header.trim_end().split(' ').collect();
             if fields.len() != 3 || fields[0] != oid || fields[1] != "blob" {
-                return None;
+                return Err(format!("git_cat_file_bad_blob(first_offending_file={rel})"));
             }
-            let size: usize = fields[2].parse().ok()?;
+            let size: usize = fields[2]
+                .parse()
+                .map_err(|_| format!("git_cat_file_bad_size(first_offending_file={rel})"))?;
             let mut bytes = vec![0; size + 1];
-            output.read_exact(&mut bytes).ok()?;
+            output
+                .read_exact(&mut bytes)
+                .map_err(|e| format!("git_cat_file_read_body_err({rel}: {e})"))?;
             if bytes.pop() != Some(b'\n') {
-                return None;
+                return Err(format!(
+                    "git_cat_file_missing_lf(first_offending_file={rel})"
+                ));
             }
-            let src = std::str::from_utf8(&bytes).ok()?;
-            let has_effects = if allow_csimp {
-                splitter::source_may_execute_elab_host_effects_for_fastpath(src)
-            } else {
-                splitter::source_may_execute_elab_host_effects(src, false)
+            let Ok(src) = std::str::from_utf8(&bytes) else {
+                return Err(format!("non_utf8_lean_blob(first_offending_file={rel})"));
             };
-            if has_effects {
-                return None;
+            let mod_name =
+                cfg.and_then(|c| resolve_lean_module_name_in_git_tree(c, Path::new(rel)));
+            if let Some(kind) =
+                source_disallowed_for_elab_gate(src, mod_name.as_deref(), allow_csimp, policy)
+            {
+                return Err(format!("{kind}(first_offending_file={rel})"));
             }
         }
-        Some(())
+        Ok(())
     })();
-    if scan_res.is_none() {
+    if scan_res.is_err() {
         let _ = child.kill();
     }
-    let status = child.wait().ok()?;
+    let status = child
+        .wait()
+        .map_err(|e| format!("git_cat_file_wait_err({e})"))?;
     let _ = writer.join();
     scan_res?;
-    status.success().then_some(())
+    if status.success() {
+        Ok(())
+    } else {
+        Err("git_cat_file_exit_nonzero".to_string())
+    }
 }
 
 fn base_statement_config_files_match_live(
@@ -9224,6 +9512,7 @@ fn base_statement_config_files_match_live(
     Some(())
 }
 
+#[cfg(test)]
 fn base_statement_cache_action_key(
     repo: &Path,
     base: &str,
@@ -9231,30 +9520,56 @@ fn base_statement_cache_action_key(
     relative_scope: Option<&Path>,
     cfg: &crate::module_builder::ProjectConfig,
 ) -> Option<String> {
-    base_statement_config_files_match_live(repo, base, proj_rel_in_repo, &cfg.root_pkg.pkg_root)?;
-    let ws_inputs_digest = crate::module_builder::workspace_lake_inputs_digest(cfg).ok()?;
+    let policy = StatementPolicy::at(&cfg.root_pkg.pkg_root, base);
+    base_statement_cache_action_key_with_policy_and_diag(
+        repo,
+        base,
+        proj_rel_in_repo,
+        relative_scope,
+        cfg,
+        &policy,
+    )
+    .ok()
+}
+
+fn base_statement_cache_action_key_with_policy_and_diag(
+    repo: &Path,
+    base: &str,
+    proj_rel_in_repo: &Path,
+    relative_scope: Option<&Path>,
+    cfg: &crate::module_builder::ProjectConfig,
+    policy: &StatementPolicy,
+) -> std::result::Result<String, String> {
+    if base_statement_config_files_match_live(repo, base, proj_rel_in_repo, &cfg.root_pkg.pkg_root)
+        .is_none()
+    {
+        return Err("base_config_files_differ_from_live".to_string());
+    }
+    let ws_inputs_digest = crate::module_builder::workspace_lake_inputs_digest(cfg)
+        .map_err(|e| format!("workspace_lake_inputs_digest_err({e})"))?;
     let spec = if proj_rel_in_repo.as_os_str().is_empty() {
         format!("{base}^{{tree}}")
     } else {
         format!("{base}:{}", proj_rel_in_repo.to_string_lossy())
     };
     let out = crate::trusted_tools::git(repo)
-        .ok()?
+        .map_err(|e| format!("git_tool_err({e})"))?
         .arg("-C")
         .arg(repo)
         .args(["rev-parse", "--verify", &spec])
         .output()
-        .ok()?;
+        .map_err(|e| format!("git_rev_parse_io_err({e})"))?;
     if !out.status.success() {
-        return None;
+        return Err("git_base_tree_rev_parse_failed".to_string());
     }
     let tree_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if tree_oid.len() < 40 || !tree_oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+        return Err("invalid_base_tree_oid".to_string());
     }
-    git_tree_has_no_elab_host_effects(repo, &tree_oid)?;
+    git_tree_has_no_elab_host_effects_inner(repo, &tree_oid, false, Some(cfg), Some(policy))
+        .map_err(|why| format!("base_tree:{why}"))?;
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean:base-stmt-map:v6\0");
+    h.update(b"turbo-lean:base-stmt-map:v7\0");
     update_lp_bytes(
         &mut h,
         b"build_epoch",
@@ -9270,20 +9585,32 @@ fn base_statement_cache_action_key(
     update_lp_bytes(&mut h, b"tree_oid", tree_oid.as_bytes());
     update_lp_bytes(&mut h, b"canon_cfg", cfg.canonical_config_digest.as_bytes());
     update_lp_bytes(&mut h, b"ws_inputs", ws_inputs_digest.as_bytes());
+    let norm_host_effects = policy.normalized_host_effects();
+    h.update(&(norm_host_effects.len() as u64).to_le_bytes());
+    for pat in &norm_host_effects {
+        update_lp_bytes(&mut h, b"host_effects_trust", pat.as_bytes());
+    }
+    let norm_trust_pure_elab = policy.normalized_trust_pure_elab();
+    h.update(&(norm_trust_pure_elab.len() as u64).to_le_bytes());
+    for pat in &norm_trust_pure_elab {
+        update_lp_bytes(&mut h, b"trust_pure_elab", pat.as_bytes());
+    }
     let root_lake = cfg.root_pkg.pkg_root.join(".lake");
     if let Ok(entries) = fs::read_dir(&root_lake) {
         let mut extra_lake_dirs = Vec::new();
         for entry in entries {
-            let entry = entry.ok()?;
+            let entry = entry.map_err(|e| format!("root_lake_read_dir_err({e})"))?;
             let name_os = entry.file_name();
-            let s = name_os.to_str()?;
+            let Some(s) = name_os.to_str() else {
+                return Err("root_lake_non_utf8_entry".to_string());
+            };
             if matches!(s, "build" | "packages" | "config") || s.starts_with('.') {
                 continue;
             }
             let p = entry.path();
-            let st = fs::symlink_metadata(&p).ok()?;
+            let st = fs::symlink_metadata(&p).map_err(|e| format!("root_lake_stat_err({e})"))?;
             if st.file_type().is_symlink() {
-                return None;
+                return Err(format!("root_lake_symlink(first_offending_file=.lake/{s})"));
             }
             if st.is_dir() {
                 extra_lake_dirs.push((s.to_string(), p));
@@ -9293,7 +9620,8 @@ fn base_statement_cache_action_key(
         h.update(&(extra_lake_dirs.len() as u64).to_le_bytes());
         for (name, dir_path) in extra_lake_dirs {
             update_lp_bytes(&mut h, b"root_lake_dir", name.as_bytes());
-            hash_deterministic_file_tree(&mut h, &dir_path, &[], None, true)?;
+            hash_deterministic_file_tree_with_policy(&mut h, &dir_path, &[], None, true, None)
+                .map_err(|why| format!("root_lake_dir({name}):{why}"))?;
         }
     } else {
         h.update(&0u64.to_le_bytes());
@@ -9316,13 +9644,16 @@ fn base_statement_cache_action_key(
             })
             || trusted_dep_snapshot_rel_path(cfg, dp).is_none()
         {
-            return None;
+            return Err(format!("dep_pkg_unsupported(dep={})", dp.name));
         }
-        if dep_package_has_disallowed_elab_host_effects(cfg, dp) {
-            return None;
+        if dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dp, Some(policy)) {
+            return Err(format!("dep_pkg_elab_host_effects(dep={})", dp.name));
         }
         let reject_dep_elab_effects = !is_pinned_git_manifest_dep(cfg, dp);
-        let dep_root = dp.pkg_root.canonicalize().ok()?;
+        let dep_root = dp
+            .pkg_root
+            .canonicalize()
+            .map_err(|e| format!("dep_canonicalize_err({}: {e})", dp.name))?;
         update_lp_bytes(&mut h, b"dep_name", dp.name.as_bytes());
         update_lp_bytes(&mut h, b"dep_base_name", dp.base_name.as_bytes());
         update_lp_bytes(&mut h, b"dep_cfg", dp.config_digest.as_bytes());
@@ -9358,23 +9689,29 @@ fn base_statement_cache_action_key(
         src_roots.dedup();
         h.update(&(src_roots.len() as u64).to_le_bytes());
         for sr in &src_roots {
-            let sr_rel = sr.strip_prefix(&dep_root).ok()?;
+            let sr_rel = sr
+                .strip_prefix(&dep_root)
+                .map_err(|_| format!("dep_src_root_escape(dep={})", dp.name))?;
             update_lp_bytes(&mut h, b"dep_src_root", sr_rel.to_string_lossy().as_bytes());
-            hash_deterministic_file_tree(
+            hash_deterministic_file_tree_with_policy(
                 &mut h,
                 sr,
                 std::slice::from_ref(&pkgs_abs),
                 Some(&[".lean"]),
                 reject_dep_elab_effects,
-            )?;
+                Some((dp, policy)),
+            )
+            .map_err(|why| format!("dep_src_tree(dep={}):{why}", dp.name))?;
         }
-        hash_deterministic_file_tree(
+        hash_deterministic_file_tree_with_policy(
             &mut h,
             &dep_root,
             &[build_abs.clone(), pkgs_abs, lake_abs],
             Some(&[".lean"]),
             reject_dep_elab_effects,
-        )?;
+            Some((dp, policy)),
+        )
+        .map_err(|why| format!("dep_root_tree(dep={}):{why}", dp.name))?;
         hash_deterministic_file_tree(
             &mut h,
             &build_abs,
@@ -9391,7 +9728,8 @@ fn base_statement_cache_action_key(
                 ".dylib",
             ]),
             false,
-        )?;
+        )
+        .ok_or_else(|| format!("dep_build_tree_unhashable(dep={})", dp.name))?;
     }
     match relative_scope {
         Some(sc) => update_lp_bytes(&mut h, b"scope", sc.to_string_lossy().as_bytes()),
@@ -9402,7 +9740,7 @@ fn base_statement_cache_action_key(
         b"kernel_policy",
         crate::splitter::current_kernel_policy_digest().as_bytes(),
     );
-    Some(h.finalize().to_hex().to_string())
+    Ok(h.finalize().to_hex().to_string())
 }
 
 fn head_statement_report_cache_action_key(
@@ -9878,6 +10216,7 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
 ///
 /// Any git, IO, or parse error returns `None` (treated as `false`). Never used in
 /// `--mode untrusted`.
+#[cfg(test)]
 fn statement_inputs_identical(
     store: &TurboStore,
     repo: &Path,
@@ -9885,22 +10224,43 @@ fn statement_inputs_identical(
     base: &str,
     cur_cfg: &crate::module_builder::ProjectConfig,
 ) -> Option<bool> {
+    let policy = StatementPolicy::at(project, base);
+    statement_inputs_identical_with_policy_and_diag(store, repo, project, base, cur_cfg, &policy).0
+}
+
+fn statement_inputs_identical_with_policy_and_diag(
+    store: &TurboStore,
+    repo: &Path,
+    project: &Path,
+    base: &str,
+    cur_cfg: &crate::module_builder::ProjectConfig,
+    policy: &StatementPolicy,
+) -> (Option<bool>, Option<String>) {
     if base.is_empty() || base.starts_with('-') {
-        return Some(false);
+        return (Some(false), Some("invalid_base_ref".to_string()));
     }
     if cur_cfg.root_pkg.unsupported.is_some()
         || cur_cfg.dep_pkgs.iter().any(|d| d.unsupported.is_some())
     {
-        return Some(false);
+        return (Some(false), Some("unsupported_pkg_config".to_string()));
     }
-    let canon_repo = fs::canonicalize(repo).ok()?;
-    let canon_project = fs::canonicalize(project).ok()?;
-    let proj_rel = canon_project.strip_prefix(&canon_repo).ok()?;
+    let Ok(canon_repo) = fs::canonicalize(repo) else {
+        return (None, Some("canonicalize_repo_failed".to_string()));
+    };
+    let Ok(canon_project) = fs::canonicalize(project) else {
+        return (None, Some("canonicalize_project_failed".to_string()));
+    };
+    let Ok(proj_rel) = canon_project.strip_prefix(&canon_repo) else {
+        return (None, Some("project_outside_repo".to_string()));
+    };
     let proj_prefix = proj_rel.to_string_lossy().replace('\\', "/");
 
     // Guard (a): Lake inputs unchanged and workspace_lake_inputs_digest matches base.
-    let base_pkg_cfg = base_revision_package_config(store, &canon_repo, &canon_project, base).ok()?;
-    let base_lake_inputs_tag = resolve_base_lake_inputs_tag(
+    let Ok(base_pkg_cfg) = base_revision_package_config(store, &canon_repo, &canon_project, base)
+    else {
+        return (None, Some("base_revision_package_config_failed".to_string()));
+    };
+    let Ok(base_lake_inputs_tag) = resolve_base_lake_inputs_tag(
         store,
         &canon_repo,
         &canon_project,
@@ -9908,12 +10268,18 @@ fn statement_inputs_identical(
         base_pkg_cfg.as_ref(),
         Some(cur_cfg),
         false,
-    )
-    .ok()?;
-    let cur_digest = crate::module_builder::workspace_lake_inputs_digest(cur_cfg).ok()?;
+    ) else {
+        return (None, Some("resolve_base_lake_inputs_tag_failed".to_string()));
+    };
+    let Ok(cur_digest) = crate::module_builder::workspace_lake_inputs_digest(cur_cfg) else {
+        return (None, Some("workspace_lake_inputs_digest_failed".to_string()));
+    };
     let cur_lake_inputs_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
     if base_lake_inputs_tag != cur_lake_inputs_tag {
-        return Some(false);
+        return (
+            Some(false),
+            Some("base_lake_inputs_tag_mismatch".to_string()),
+        );
     }
     if lake_input_files_changed_since_base(
         &canon_repo,
@@ -9922,7 +10288,7 @@ fn statement_inputs_identical(
         &cur_cfg.dep_pkgs,
         base,
     ) {
-        return Some(false);
+        return (Some(false), Some("lake_input_files_changed".to_string()));
     }
 
     let pathspecs = build_fastpath_git_pathspecs(&canon_repo, proj_rel, cur_cfg);
@@ -9930,9 +10296,16 @@ fn statement_inputs_identical(
     // Guard (b): Committed tree diff `<base> HEAD` (`diff-tree` always emits 160000/120000
     // without entering submodules), staged index diff (`diff-index --cached`), and tracked
     // worktree diff vs `HEAD`.
-    let base_head_diff = run_git_diff_tree_raw_z(&canon_repo, base, "HEAD", &pathspecs)?;
-    let head_idx_diff = run_git_diff_index_cached_raw_z(&canon_repo, &pathspecs)?;
-    let head_wt_diff = run_git_diff_worktree_raw_z(&canon_repo, &pathspecs)?;
+    let Some(base_head_diff) = run_git_diff_tree_raw_z(&canon_repo, base, "HEAD", &pathspecs)
+    else {
+        return (None, Some("git_diff_tree_failed".to_string()));
+    };
+    let Some(head_idx_diff) = run_git_diff_index_cached_raw_z(&canon_repo, &pathspecs) else {
+        return (None, Some("git_diff_index_failed".to_string()));
+    };
+    let Some(head_wt_diff) = run_git_diff_worktree_raw_z(&canon_repo, &pathspecs) else {
+        return (None, Some("git_diff_worktree_failed".to_string()));
+    };
 
     let mut all_changed_repo_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
@@ -9941,7 +10314,12 @@ fn statement_inputs_identical(
             if is_disallowed_git_mode_for_fastpath(old_mode)
                 || is_disallowed_git_mode_for_fastpath(new_mode)
             {
-                return Some(false);
+                return (
+                    Some(false),
+                    Some(format!(
+                        "disallowed_git_mode(first_offending_file={rel_path})"
+                    )),
+                );
             }
             all_changed_repo_paths.insert(rel_path.clone());
         }
@@ -9949,15 +10327,26 @@ fn statement_inputs_identical(
 
     // Guard (e): Worktree status (including ALL untracked files) + untracked gitignored files
     // outside `.lake/`/`packages_dir` + isolated verification of every mode-160000 submodule.
-    if !verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)? {
-        return Some(false);
+    let Some(gitlinks_clean) = verify_index_gitlinks_clean_at_pinned_oid(&canon_repo, &pathspecs)
+    else {
+        return (None, Some("verify_index_gitlinks_failed".to_string()));
+    };
+    if !gitlinks_clean {
+        return (Some(false), Some("dirty_gitlink_submodule".to_string()));
     }
-    let dirty_paths = run_git_status_porcelain_z(&canon_repo, &pathspecs)?;
+    let Some(dirty_paths) = run_git_status_porcelain_z(&canon_repo, &pathspecs) else {
+        return (None, Some("git_status_porcelain_failed".to_string()));
+    };
     for rel_path in &dirty_paths {
         let abs = canon_repo.join(rel_path);
         if let Ok(md) = fs::symlink_metadata(&abs) {
             if md.file_type().is_symlink() || md.is_dir() {
-                return Some(false);
+                return (
+                    Some(false),
+                    Some(format!(
+                        "dirty_symlink_or_dir(first_offending_file={rel_path})"
+                    )),
+                );
             }
         }
         all_changed_repo_paths.insert(rel_path.clone());
@@ -10003,15 +10392,23 @@ fn statement_inputs_identical(
     // Gitignored untracked files outside `.lake/` and `packages_dir` (e.g. generated `.lean`
     // modules not tracked in Git, including inside in-repo path deps): reject any `.lean`,
     // symlink, config file, or input overlap, and feed into Guard (d) (`include_str`/`include_bin`).
-    let ignored_paths =
-        run_git_ls_files_ignored_z(&canon_repo, &pathspecs, &ignored_pkg_excludes)?;
+    let Some(ignored_paths) =
+        run_git_ls_files_ignored_z(&canon_repo, &pathspecs, &ignored_pkg_excludes)
+    else {
+        return (None, Some("git_ls_files_ignored_failed".to_string()));
+    };
     for rel_path in &ignored_paths {
         let p = Path::new(rel_path);
         if p.components().any(|c| c.as_os_str() == ".lake") {
             continue;
         }
         let Some(abs) = normalize_lexical_abs_path(&canon_repo.join(p)) else {
-            return Some(false);
+            return (
+                Some(false),
+                Some(format!(
+                    "unnormalizable_ignored_path(first_offending_file={rel_path})"
+                )),
+            );
         };
         let canon_abs = fs::canonicalize(&abs).ok();
         if lake_packages_roots.iter().any(|pr| {
@@ -10021,7 +10418,12 @@ fn statement_inputs_identical(
         }
         if let Ok(md) = fs::symlink_metadata(&abs) {
             if md.file_type().is_symlink() || md.is_dir() {
-                return Some(false);
+                return (
+                    Some(false),
+                    Some(format!(
+                        "ignored_symlink_or_dir(first_offending_file={rel_path})"
+                    )),
+                );
             }
         }
         all_changed_repo_paths.insert(rel_path.clone());
@@ -10034,11 +10436,11 @@ fn statement_inputs_identical(
     {
         for inp in &pkg.inputs {
             if inp.unsupported.is_some() {
-                return Some(false);
+                return (Some(false), Some("unsupported_lake_input".to_string()));
             }
             let inp_abs = pkg.pkg_root.join(&inp.path);
             let Some(norm) = normalize_lexical_abs_path(&inp_abs) else {
-                return Some(false);
+                return (Some(false), Some("unnormalizable_lake_input".to_string()));
             };
             input_roots.push(norm);
             if let Ok(c) = fs::canonicalize(&inp_abs) {
@@ -10061,27 +10463,50 @@ fn statement_inputs_identical(
                     | "turbo-lean.toml"
             )
         }) {
-            return Some(false);
+            return (
+                Some(false),
+                Some(format!(
+                    "config_file_changed(first_offending_file={rel_path})"
+                )),
+            );
         }
         let Some(abs) = normalize_lexical_abs_path(&canon_repo.join(p)) else {
-            return Some(false);
+            return (
+                Some(false),
+                Some(format!(
+                    "unnormalizable_changed_path(first_offending_file={rel_path})"
+                )),
+            );
         };
         if p.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
         {
-            return Some(false);
+            return (
+                Some(false),
+                Some(format!(
+                    "lean_file_changed(first_offending_file={rel_path})"
+                )),
+            );
         }
         let canon_abs = fs::canonicalize(&abs).ok();
         if pkg_roots.iter().any(|pr| {
             paths_overlap(&abs, pr) || canon_abs.as_ref().is_some_and(|ca| paths_overlap(ca, pr))
         }) {
-            return Some(false);
+            return (
+                Some(false),
+                Some(format!("pkg_root_overlap(first_offending_file={rel_path})")),
+            );
         }
         // Guard (c): No changed path under any resolved Lake `input_file` / `input_dir`.
         if input_roots.iter().any(|ir| {
             paths_overlap(&abs, ir) || canon_abs.as_ref().is_some_and(|ca| paths_overlap(ca, ir))
         }) {
-            return Some(false);
+            return (
+                Some(false),
+                Some(format!(
+                    "lake_input_root_overlap(first_offending_file={rel_path})"
+                )),
+            );
         }
         all_changed_abs.push((abs, canon_abs));
     }
@@ -10090,25 +10515,35 @@ fn statement_inputs_identical(
     // 1. Verify no dependency package has untrusted elaboration host effects.
     // 2. Verify the `--base` project tree has no elaboration host effects (matching
     //    `base_statement_cache_action_key`, while allowing pure `@[csimp]` theorems audited by
-    //    `policy.audit(&after)`).
+    //    `policy.audit(&after)`, and base-pinned `[host_effects] trust_pure_elab` modules subject
+    //    to mandatory defense-in-depth).
     // 3. Scan every HEAD working-tree `.lean` file under the project (and in-repo deps):
     //    reject any elaboration host effect or host-state read (`IO.FS.readFile`, `#eval`,
-    //    `initialize`, `elab`, etc.), and if any non-Lean file changed/is dirty, reject any
+    //    `initialize`, `elab`, etc.), enforcing mandatory defense-in-depth even on allowlisted
+    //    `trust_pure_elab` modules, and if any non-Lean file changed/is dirty, reject any
     //    dynamic/unresolvable or overlapping `include_str`/`include_bin` target.
-    if cur_cfg
+    if let Some(offending_dep) = cur_cfg
         .dep_pkgs
         .iter()
-        .any(|dp| dep_package_has_disallowed_elab_host_effects(cur_cfg, dp))
+        .find(|dp| dep_package_has_disallowed_elab_host_effects_with_policy(cur_cfg, dp, Some(policy)))
     {
-        return Some(false);
+        return (
+            Some(false),
+            Some(format!(
+                "dep_pkg_elab_host_effects(dep={})",
+                offending_dep.name
+            )),
+        );
     }
     let base_tree_spec = if proj_rel.as_os_str().is_empty() {
         format!("{base}^{{tree}}")
     } else {
         format!("{base}:{}", proj_rel.to_string_lossy())
     };
-    let base_tree_out = crate::trusted_tools::git(&canon_repo)
-        .ok()?
+    let Ok(mut git_cmd) = crate::trusted_tools::git(&canon_repo) else {
+        return (None, Some("git_tool_failed".to_string()));
+    };
+    let Ok(base_tree_out) = git_cmd
         .args([
             "--no-optional-locks",
             "-C",
@@ -10119,19 +10554,27 @@ fn statement_inputs_identical(
             &base_tree_spec,
         ])
         .output()
-        .ok()?;
+    else {
+        return (None, Some("git_base_tree_rev_parse_io_failed".to_string()));
+    };
     if !base_tree_out.status.success() {
-        return None;
+        return (None, Some("git_base_tree_rev_parse_failed".to_string()));
     }
-    let base_tree_oid = String::from_utf8(base_tree_out.stdout)
-        .ok()?
-        .trim()
-        .to_string();
+    let Ok(base_tree_oid_raw) = String::from_utf8(base_tree_out.stdout) else {
+        return (None, Some("git_base_tree_non_utf8".to_string()));
+    };
+    let base_tree_oid = base_tree_oid_raw.trim().to_string();
     if !is_full_hex_git_oid(&base_tree_oid) {
-        return None;
+        return (None, Some("invalid_base_tree_oid".to_string()));
     }
-    if git_tree_has_no_elab_host_effects_for_fastpath(&canon_repo, &base_tree_oid).is_none() {
-        return Some(false);
+    if let Err(why) = git_tree_has_no_elab_host_effects_inner(
+        &canon_repo,
+        &base_tree_oid,
+        true,
+        Some(cur_cfg),
+        Some(policy),
+    ) {
+        return (Some(false), Some(format!("base_tree:{why}")));
     }
 
     let mut lean_files = crate::lake_build::collect_project_lean_files(&canon_project, false, None);
@@ -10145,22 +10588,57 @@ fn statement_inputs_identical(
         }
     }
     for lean_path in lean_files {
-        let src = fs::read_to_string(&lean_path).ok()?;
-        if crate::splitter::source_may_execute_elab_host_effects_for_fastpath(&src) {
-            return Some(false);
+        let rel_lean = rel_path_from_dir(&lean_path, &canon_project);
+        let Ok(src) = fs::read_to_string(&lean_path) else {
+            return (
+                None,
+                Some(format!("unreadable_lean_file(first_offending_file={rel_lean})")),
+            );
+        };
+        let mod_name = resolve_lean_module_name_in_project(cur_cfg, &lean_path);
+        if let Some(kind) =
+            source_disallowed_for_elab_gate(&src, mod_name.as_deref(), true, Some(policy))
+        {
+            return (
+                Some(false),
+                Some(format!("head:{kind}(first_offending_file={rel_lean})")),
+            );
         }
+        // Mandatory defense-in-depth (NEVER bypassed by `trust_pure_elab`):
+        // if any non-Lean file changed/is dirty, reject dynamic/unresolvable or overlapping
+        // `include_str`/`include_bin` targets.
         if !all_changed_abs.is_empty() && crate::module_builder::source_uses_include_str(&src) {
             let Some(rel_targets) = crate::splitter::extract_include_relative_paths(&src) else {
-                return Some(false);
+                return (
+                    Some(false),
+                    Some(format!(
+                        "include_str_unresolvable(first_offending_file={rel_lean})"
+                    )),
+                );
             };
-            let lean_parent = lean_path.parent()?;
+            let Some(lean_parent) = lean_path.parent() else {
+                return (
+                    None,
+                    Some(format!("missing_parent(first_offending_file={rel_lean})")),
+                );
+            };
             for rel_target in rel_targets {
                 for base_dir in [lean_parent, canon_project.as_path()] {
                     let Some(cand) = normalize_lexical_abs_path(&base_dir.join(&rel_target)) else {
-                        return Some(false);
+                        return (
+                            Some(false),
+                            Some(format!(
+                                "include_str_unnormalizable(first_offending_file={rel_lean})"
+                            )),
+                        );
                     };
                     if !cand.starts_with(&canon_project) {
-                        return Some(false);
+                        return (
+                            Some(false),
+                            Some(format!(
+                                "include_str_escapes_project(first_offending_file={rel_lean})"
+                            )),
+                        );
                     }
                     let canon_cand = fs::canonicalize(&cand).ok();
                     for (changed_abs, changed_canon) in &all_changed_abs {
@@ -10176,7 +10654,12 @@ fn statement_inputs_identical(
                                 .zip(changed_canon.as_ref())
                                 .is_some_and(|(cc, ca)| paths_overlap(cc, ca))
                         {
-                            return Some(false);
+                            return (
+                                Some(false),
+                                Some(format!(
+                                    "include_str_changed_overlap(first_offending_file={rel_lean})"
+                                )),
+                            );
                         }
                     }
                 }
@@ -10184,7 +10667,7 @@ fn statement_inputs_identical(
         }
     }
 
-    Some(true)
+    (Some(true), None)
 }
 
 fn clean_git_tree_oids(
@@ -10305,10 +10788,13 @@ fn kernel_statement_changes_and_csimp_with_trust(
     } else {
         crate::module_builder::resolve_project_config(project).ok()
     };
-    let policy = StatementPolicy::at(project, base);
+    let policy = StatementPolicy::at_for_mode(project, base, is_untrusted);
     let _policy_env_guard = StatementPolicyEnvGuard::enter(&policy);
     let statement_scope = relative_scope.as_deref();
-    let trusted_statement_build = |proj: &Path, is_disposable_snapshot: bool| -> Result<()> {
+    let trusted_statement_build = |proj: &Path,
+                                   is_disposable_snapshot: bool,
+                                   extra_seed_project: Option<&Path>|
+     -> Result<()> {
         let pkg = crate::module_builder::resolve_package_config(proj, true)?;
         let lib_dir = proj.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
         let mut mods = statement_source_modules_with_trust(proj, &pkg, statement_scope, false)?;
@@ -10378,6 +10864,47 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     &owned_targets,
                 );
             }
+            if let Some(base_seed_proj) = extra_seed_project {
+                match crate::module_builder::resolve_project_config_with_trust(
+                    base_seed_proj,
+                    false,
+                ) {
+                    Ok(base_seed_cfg) => {
+                        match crate::module_builder::seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
+                            &base_seed_cfg,
+                            proj,
+                            &owned_targets,
+                        ) {
+                            Ok((seeded_n, skip_why)) => {
+                                #[cfg(test)]
+                                if seeded_n > 0 {
+                                    BASELINE_TO_HEAD_SEEDED_MODS
+                                        .fetch_add(seeded_n, std::sync::atomic::Ordering::SeqCst);
+                                }
+                                if seeded_n > 0 {
+                                    eprintln!(
+                                        "[turbo-lean] baseline_to_head_seed: seeded_modules={seeded_n}"
+                                    );
+                                } else if let Some(why) = skip_why {
+                                    eprintln!(
+                                        "[turbo-lean] baseline_to_head_seed: seeded_modules=0 ({why})"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[turbo-lean] baseline_to_head_seed skipped: err={err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[turbo-lean] baseline_to_head_seed skipped: resolve_base_cfg_err={err}"
+                        );
+                    }
+                }
+            }
         }
         let mut snapshot_incremental_ok = false;
         if is_disposable_snapshot && !owned_targets.is_empty() {
@@ -10426,21 +10953,33 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             ))
                         })
                         .unwrap_or(false)));
-        let mut native_ok = already_fresh
-            || owned_targets.is_empty()
-            || (is_disposable_snapshot
-                && crate::module_builder::build_project_modules_native_with_options(
-                    &mut temp_store,
-                    proj,
-                    &owned_targets,
-                    "trusted",
-                    0,
-                    false,
-                    true,
-                    None,
-                    false,
-                )
-                .is_ok());
+        let mut native_ok = if already_fresh || owned_targets.is_empty() {
+            true
+        } else if is_disposable_snapshot {
+            // Emit Lake sidecars (`.olean.hash`, `.trace`) when building `baseline`
+            // (`extra_seed_project.is_none()`) so `head_snapshot` can cryptographically verify
+            // and seed unchanged pure `.olean`s from `baseline` if `try_head_overlay` falls back.
+            let emit_sidecars = extra_seed_project.is_none();
+            match crate::module_builder::build_project_modules_native_with_options(
+                &mut temp_store,
+                proj,
+                &owned_targets,
+                "trusted",
+                0,
+                false,
+                true,
+                None,
+                emit_sidecars,
+            ) {
+                Ok(_) => true,
+                Err(err) => {
+                    eprintln!("[turbo-lean] trusted_statement_build fallback: native_build_err={err}");
+                    false
+                }
+            }
+        } else {
+            false
+        };
         if native_ok && !standalone.is_empty() {
             native_ok = compile_standalone_statement_modules(
                 proj,
@@ -10476,15 +11015,38 @@ fn kernel_statement_changes_and_csimp_with_trust(
     };
     let identical_statement_inputs = !is_untrusted
         && trusted_cfg.as_ref().is_some_and(|cfg| {
-            statement_inputs_identical(store, &repo, project, base, cfg) == Some(true)
+            let (res, diag) = statement_inputs_identical_with_policy_and_diag(
+                store, &repo, project, base, cfg, &policy,
+            );
+            let ok = res == Some(true);
+            if !ok {
+                if let Some(why) = diag {
+                    eprintln!("[turbo-lean] statement_inputs_identical=false: {why}");
+                }
+            }
+            ok
         });
     let base_cache_key = if identical_statement_inputs {
         None
     } else {
         trusted_cfg.as_ref().and_then(|cfg| {
-            base_statement_cache_action_key(&repo, base, &proj_rel_in_repo, statement_scope, cfg)
+            match base_statement_cache_action_key_with_policy_and_diag(
+                &repo,
+                base,
+                &proj_rel_in_repo,
+                statement_scope,
+                cfg,
+                &policy,
+            ) {
+                Ok(key) => Some(key),
+                Err(why) => {
+                    eprintln!("[turbo-lean] base_statement_cache_action_key=none: {why}");
+                    None
+                }
+            }
         })
     };
+    let mut baseline_snapshot: Option<StatementSnapshot> = None;
     let before: BTreeMap<String, String> = if identical_statement_inputs {
         #[cfg(test)]
         IDENTICAL_STMT_FASTPATH_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -10543,7 +11105,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     seed_base_statement_dependencies(&base_project, project, cfg, false, false)?;
                 }
             }
-            trusted_statement_build(&base_project, true)?;
+            trusted_statement_build(&base_project, true, None)?;
         }
         let computed = built_kernel_statements_with_trust(
             &base_project,
@@ -10555,13 +11117,15 @@ fn kernel_statement_changes_and_csimp_with_trust(
         if let Some(ref pre_key) = base_cache_key {
             drop(_base_exclude_root_guard);
             if let Ok(post_cfg) = crate::module_builder::resolve_project_config(project) {
-                if base_statement_cache_action_key(
+                if base_statement_cache_action_key_with_policy_and_diag(
                     &repo,
                     base,
                     &proj_rel_in_repo,
                     statement_scope,
                     &post_cfg,
+                    &policy,
                 )
+                .ok()
                 .as_deref()
                     == Some(pre_key.as_str())
                 {
@@ -10576,6 +11140,9 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     );
                 }
             }
+        }
+        if !is_untrusted {
+            baseline_snapshot = Some(baseline);
         }
         computed
     };
@@ -10607,31 +11174,39 @@ fn kernel_statement_changes_and_csimp_with_trust(
         .unwrap_or_else(|| project.to_path_buf());
     let _head_exclude_root_guard = ExcludeRootEnvGuard::enter(&head_project);
     let try_head_overlay =
-        || -> Option<(crate::check::PrivateScratchDir, KernelStatementReport)> {
-            if is_untrusted || head_snapshot.is_some() {
-                return None;
+        || -> std::result::Result<(crate::check::PrivateScratchDir, KernelStatementReport), String> {
+            if is_untrusted {
+                return Err("untrusted_mode".to_string());
             }
-            let cfg = trusted_cfg.as_ref()?;
-            if cfg
+            if head_snapshot.is_some() {
+                return Err("no_lake_config_snapshot_precreated".to_string());
+            }
+            let cfg = trusted_cfg
+                .as_ref()
+                .ok_or_else(|| "trusted_cfg_unavailable".to_string())?;
+            if let Some(offending_dep) = cfg
                 .dep_pkgs
                 .iter()
-                .any(|dp| dep_package_has_disallowed_elab_host_effects(cfg, dp))
+                .find(|dp| dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dp, Some(&policy)))
             {
-                return None;
+                return Err(format!("dep_pkg_elab_host_effects(dep={})", offending_dep.name));
             }
-            let pkg = crate::module_builder::resolve_package_config(&head_project, true).ok()?;
+            let pkg = crate::module_builder::resolve_package_config(&head_project, true)
+                .map_err(|e| format!("resolve_package_config_err({e})"))?;
             let mut mods =
                 statement_source_modules_with_trust(&head_project, &pkg, statement_scope, false)
-                    .ok()?;
+                    .map_err(|e| format!("statement_source_modules_err({e})"))?;
             if statement_scope.is_some() && !mods.is_empty() {
                 let all_project_modules =
-                    statement_source_modules_with_trust(&head_project, &pkg, None, false).ok()?;
+                    statement_source_modules_with_trust(&head_project, &pkg, None, false)
+                        .map_err(|e| format!("all_project_modules_err({e})"))?;
                 let mut queue: Vec<String> = mods.keys().cloned().collect();
                 while let Some(cur) = queue.pop() {
                     let Some((src_path, _)) = mods.get(&cur) else {
                         continue;
                     };
-                    let src_str = fs::read_to_string(src_path).ok()?;
+                    let src_str = fs::read_to_string(src_path)
+                        .map_err(|e| format!("read_source_err({cur}: {e})"))?;
                     let header = crate::module_builder::parse_header_info(&src_str);
                     for imp in header.imports {
                         if !mods.contains_key(&imp) {
@@ -10661,11 +11236,11 @@ fn kernel_statement_changes_and_csimp_with_trust(
             owned_targets.sort();
             owned_targets.dedup();
             if owned_targets.is_empty() {
-                return None;
+                return Err("no_owned_targets".to_string());
             }
             let dag =
                 crate::module_builder::build_module_dag_for_trusted_statement(cfg, &owned_targets)
-                    .ok()?;
+                    .map_err(|e| format!("build_module_dag_err({e})"))?;
             let mut proof_only_base_trace_src_hashes = std::collections::HashSet::new();
             if !proof_only_project_rel_files.is_empty() {
                 let proj_prefix = proj_rel_in_repo.to_string_lossy().replace('\\', "/");
@@ -10723,23 +11298,29 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     }
                 }
             }
-            let dirty_mods = crate::module_builder::find_dirty_modules_in_otherwise_fresh_dag(
+            let dirty_mods = crate::module_builder::find_dirty_modules_in_otherwise_fresh_dag_with_diag(
                 cfg,
                 &dag,
                 16,
                 &proof_only_base_trace_src_hashes,
             )?;
-            let scratch_base = crate::check::verified_private_temp_scratch_base().ok()?;
+            let scratch_base = crate::check::verified_private_temp_scratch_base()
+                .map_err(|e| format!("scratch_base_err({e})"))?;
             let ov_guard =
                 crate::check::PrivateScratchDir::create(&scratch_base, "turbo_head_stmt_ov")
-                    .ok()?;
+                    .map_err(|e| format!("scratch_dir_create_err({e})"))?;
             let ov_lib = crate::module_builder::compile_overlay_modules_direct(
                 cfg,
                 &dag,
                 &dirty_mods,
                 &ov_guard.path,
             )
-            .ok()?;
+            .map_err(|e| {
+                format!(
+                    "compile_overlay_err(dirty_count={}, err={e})",
+                    dirty_mods.len()
+                )
+            })?;
             let mut rebuilt_hint: std::collections::HashSet<String> =
                 dirty_mods.iter().cloned().collect();
             if !standalone.is_empty() {
@@ -10752,7 +11333,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 let mut pending: BTreeMap<String, (PathBuf, PathBuf, String, Vec<String>, bool)> =
                     BTreeMap::new();
                 for (name, (source, root)) in standalone {
-                    let src_str = fs::read_to_string(&source).ok()?;
+                    let src_str = fs::read_to_string(&source)
+                        .map_err(|e| format!("standalone_read_err({name}: {e})"))?;
                     let header = crate::module_builder::parse_header_info(&src_str);
                     pending.insert(
                         name,
@@ -10768,7 +11350,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                         .map(|(name, _)| name.clone())
                         .collect();
                     if ready.is_empty() {
-                        return None;
+                        return Err("standalone_import_cycle".to_string());
                     }
                     struct StandaloneWaveCompile {
                         source: PathBuf,
@@ -10779,8 +11361,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     }
                     let mut wave_compiles: Vec<StandaloneWaveCompile> = Vec::new();
                     for name in ready {
-                        let (source, root, src_str, imps, is_mod) = pending.remove(&name)?;
-                        let rel = source.strip_prefix(&root).ok()?;
+                        let (source, root, src_str, imps, is_mod) = pending
+                            .remove(&name)
+                            .ok_or_else(|| format!("standalone_missing({name})"))?;
+                        let rel = source
+                            .strip_prefix(&root)
+                            .map_err(|_| format!("standalone_strip_prefix({name})"))?;
                         let dst_olean = ov_lib.join(rel).with_extension("olean");
                         let cache_key = standalone_statement_olean_action_key(
                             cfg,
@@ -10834,7 +11420,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
                         } else {
                             rebuilt_hint.insert(name);
                             if let Some(parent) = dst_olean.parent() {
-                                fs::create_dir_all(parent).ok()?;
+                                fs::create_dir_all(parent)
+                                    .map_err(|e| format!("standalone_mkdir_err({e})"))?;
                             }
                             wave_compiles.push(StandaloneWaveCompile {
                                 source,
@@ -10923,7 +11510,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             }
                         });
                         if !compile_ok.load(std::sync::atomic::Ordering::Relaxed) {
-                            return None;
+                            return Err("standalone_compile_failed".to_string());
                         }
                         if let Ok(mut pub_store) = TurboStore::open(Some(&store.root)) {
                             for (idx, item) in wave_compiles.into_iter().enumerate() {
@@ -11006,7 +11593,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 Some(&rebuilt_hint),
                 Some(cfg),
             )
-            .ok()?;
+            .map_err(|e| format!("certify_head_overlay_err({e})"))?;
             let head_key = ov_cert_snap.as_ref().and_then(|snap| {
                 head_statement_report_cache_action_key(&head_project, statement_scope, cfg, snap)
             });
@@ -11019,7 +11606,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                         snap,
                         "ov_head_stmt_cache_hit",
                     )
-                    .ok()?;
+                    .map_err(|e| format!("ov_cache_hit_closure_mismatch({e})"))?;
                 }
                 cached
             } else {
@@ -11032,13 +11619,13 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     Some(&ov_lib),
                     ov_cert_snap.as_ref(),
                 )
-                .ok()?;
+                .map_err(|e| format!("built_kernel_statement_report_err({e})"))?;
                 if let (Some(ref key), Some(ref snap)) = (&head_key, &ov_cert_snap) {
                     crate::zygote::ensure_live_closure_matches_snapshot(
                         snap,
                         "ov_head_stmt_cache_write",
                     )
-                    .ok()?;
+                    .map_err(|e| format!("ov_cache_write_closure_mismatch({e})"))?;
                     write_cached_json_blob(
                         &store.root,
                         key,
@@ -11051,27 +11638,42 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 }
                 computed
             };
-            Some((ov_guard, rep))
+            Ok((ov_guard, rep))
         };
-    let after: KernelStatementReport = if let Some((_ov_guard, rep)) = try_head_overlay() {
-        #[cfg(test)]
-        HEAD_OVERLAY_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        rep
-    } else {
-        let head_project = if head_snapshot.is_none() {
-            let snap = make_head_snapshot()?;
-            let p = snap.path.join(&proj_rel_in_repo);
-            head_snapshot = Some(snap);
-            p
-        } else {
-            head_project
-        };
-        let _snap_head_exclude_root_guard = ExcludeRootEnvGuard::enter(&head_project);
-        if is_untrusted {
-            stock_statement_build_with_trust(&head_project, statement_scope, true)?;
-        } else {
-            trusted_statement_build(&head_project, head_snapshot.is_some())?;
+    let after: KernelStatementReport = match try_head_overlay() {
+        Ok((_ov_guard, rep)) => {
+            drop(baseline_snapshot);
+            #[cfg(test)]
+            HEAD_OVERLAY_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            rep
         }
+        Err(ov_why) => {
+            if !is_untrusted && head_snapshot.is_none() {
+                eprintln!("[turbo-lean] try_head_overlay=none: {ov_why}");
+            }
+            let head_project = if head_snapshot.is_none() {
+                let snap = make_head_snapshot()?;
+                let p = snap.path.join(&proj_rel_in_repo);
+                head_snapshot = Some(snap);
+                p
+            } else {
+                head_project
+            };
+            let _snap_head_exclude_root_guard = ExcludeRootEnvGuard::enter(&head_project);
+            if is_untrusted {
+                drop(baseline_snapshot);
+                stock_statement_build_with_trust(&head_project, statement_scope, true)?;
+            } else {
+                let baseline_seed_proj = baseline_snapshot
+                    .as_ref()
+                    .map(|b| b.path.join(&proj_rel_in_repo));
+                trusted_statement_build(
+                    &head_project,
+                    head_snapshot.is_some(),
+                    baseline_seed_proj.as_deref(),
+                )?;
+                drop(baseline_snapshot);
+            }
         let snapshot_cfg = if head_snapshot.is_some() {
             None
         } else {
@@ -11140,6 +11742,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 );
             }
             computed
+        }
         }
     };
     policy.audit(&after)?;
@@ -11261,7 +11864,7 @@ pub fn run_pr_verify_command(
         )?;
     let _ = classify_t0;
 
-    let base_policy = StatementPolicy::at(&canon_dir, &base);
+    let base_policy = StatementPolicy::at_for_mode(&canon_dir, &base, is_untrusted);
     let trusted_assurance = if !is_untrusted && scope.is_none() {
         crate::module_builder::optional_package_config(&canon_dir)
             .ok()
@@ -12725,6 +13328,10 @@ pub fn run_pr_verify_command(
             fp.head_tree_oid.clone(),
         )?;
     }
+    let active_trust_pure_elab = base_policy.normalized_trust_pure_elab();
+    if !active_trust_pure_elab.is_empty() {
+        ver_receipt.bind_trust_pure_elab(&active_trust_pure_elab)?;
+    }
     emit_verification_receipt_with_signing_key(
         receipt.as_deref(),
         &mut ver_receipt,
@@ -12828,6 +13435,11 @@ pub fn run_pr_verify_command(
             if let Some(ref head_tree) = fp.head_tree_oid {
                 out_json["statement_diff_head_tree"] = serde_json::json!(head_tree);
             }
+        }
+        if !active_trust_pure_elab.is_empty() {
+            out_json["trust_pure_elab"] = serde_json::json!(active_trust_pure_elab);
+            out_json["trust_pure_elab_attestation"] =
+                serde_json::json!(crate::receipt::TRUST_PURE_ELAB_ATTESTATION_NOTE);
         }
         if cone_stats {
             out_json["cone_stats"] = serde_json::json!({
@@ -14456,6 +15068,7 @@ end Fixture
             implemented_by: vec!["*".into()],
             excludes: Vec::new(),
             host_effects: Vec::new(),
+            trust_pure_elab: Vec::new(),
         };
         report.csimp.clear();
         for forbidden in ["sorryAx", "Lean.trustCompiler"] {
@@ -25269,5 +25882,698 @@ end ParityNs
             .output()?;
         anyhow::ensure!(out.status.success(), "git rev-parse HEAD failed");
         Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "turbo_{tag}_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ))
+    }
+
+    const PURE_ELAB_MACRO_SRC: &str = "\
+import Lean\n\
+open Lean Elab Command\n\
+initialize myPureMacroExt : EnvExtension Nat ← registerEnvExtension (pure 0)\n\
+syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
+@[command_elab verityPureCmd] def elabVerityPureCmd : CommandElab := fun _ => pure ()\n";
+
+    #[test]
+    fn test_trust_pure_elab_base_pinned_allows_fastpath_and_base_cache_key() -> Result<()> {
+        let dir = make_temp_test_dir("trust_pure_elab_base_pinned");
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("Verity/Macro"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"verity\"\ndefaultTargets = [\"Verity\"]\n[[lean_lib]]\nname = \"Verity\"\n",
+            )?;
+            fs::write(proj.join("Verity/Macro/PureElab.lean"), PURE_ELAB_MACRO_SRC)?;
+            fs::write(
+                proj.join("Verity.lean"),
+                "import Verity.Macro.PureElab\n#verity_pure_noop\ntheorem ok : True := trivial\n",
+            )?;
+            fs::write(proj.join("README.md"), "base readme\n")?;
+            git_init_and_commit(&proj, "base without trust_pure_elab")?;
+            let base_no_trust = git_head_sha_for_test(&proj)?;
+
+            // Modify non-Lean README only.
+            fs::write(proj.join("README.md"), "edited readme\n")?;
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon = proj.canonicalize()?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&canon)?;
+
+            // Without `[host_effects] trust_pure_elab`, both fast path and base cache key fail
+            // closed and name `Verity/Macro/PureElab.lean` as `first_offending_file`.
+            let pol_none = StatementPolicy::at_for_mode(&canon, &base_no_trust, false);
+            assert!(pol_none.trust_pure_elab.is_empty());
+            let (ident_no, diag_no) = statement_inputs_identical_with_policy_and_diag(
+                &store,
+                &canon,
+                &canon,
+                &base_no_trust,
+                &cfg,
+                &pol_none,
+            );
+            assert_eq!(ident_no, Some(false));
+            let diag_no_msg = diag_no.expect("expected fallback diagnostic");
+            assert!(
+                diag_no_msg.contains("first_offending_file=Verity/Macro/PureElab.lean"),
+                "expected offending file in diagnostic, got: {diag_no_msg}"
+            );
+            let key_no = base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_no_trust,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_none,
+            );
+            let key_no_err = key_no.expect_err("base cache key must reject without trust_pure_elab");
+            assert!(
+                key_no_err.contains("first_offending_file=Verity/Macro/PureElab.lean"),
+                "expected offending file in base cache key diagnostic, got: {key_no_err}"
+            );
+
+            // Now commit `[host_effects] trust_pure_elab = ["Verity.Macro.*"]` at `--base`.
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[host_effects]\ntrust_pure_elab = [\"Verity.Macro.*\"]\n",
+            )?;
+            git_commit_all(&proj, "base with trust_pure_elab")?;
+            let base_trusted = git_head_sha_for_test(&proj)?;
+
+            // Edit README again so HEAD differs from base only in non-Lean docs.
+            fs::write(proj.join("README.md"), "edited readme v2\n")?;
+            git_commit_all(&proj, "readme edit")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg2 = crate::module_builder::resolve_project_config(&canon)?;
+            let pol_ok = StatementPolicy::at_for_mode(&canon, &base_trusted, false);
+            assert_eq!(pol_ok.normalized_trust_pure_elab(), vec!["Verity.Macro.*"]);
+            let (ident_ok, diag_ok) = statement_inputs_identical_with_policy_and_diag(
+                &store,
+                &canon,
+                &canon,
+                &base_trusted,
+                &cfg2,
+                &pol_ok,
+            );
+            assert_eq!(
+                ident_ok,
+                Some(true),
+                "base-pinned trust_pure_elab must allow fastpath; diag={diag_ok:?}"
+            );
+            let key_ok = base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_trusted,
+                Path::new(""),
+                None,
+                &cfg2,
+                &pol_ok,
+            );
+            assert!(
+                key_ok.is_ok(),
+                "base-pinned trust_pure_elab must allow base_statement_cache_action_key: {key_ok:?}"
+            );
+
+            // A non-allowlisted elaborator module MUST STILL fail closed.
+            fs::create_dir_all(proj.join("Verity/Other"))?;
+            fs::write(proj.join("Verity/Other/Elab.lean"), PURE_ELAB_MACRO_SRC)?;
+            git_commit_all(&proj, "add unallowlisted elab")?;
+            let base_unallowlisted = git_head_sha_for_test(&proj)?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg3 = crate::module_builder::resolve_project_config(&canon)?;
+            let pol3 = StatementPolicy::at_for_mode(&canon, &base_unallowlisted, false);
+            let (ident_other, diag_other) = statement_inputs_identical_with_policy_and_diag(
+                &store,
+                &canon,
+                &canon,
+                &base_unallowlisted,
+                &cfg3,
+                &pol3,
+            );
+            assert_eq!(ident_other, Some(false));
+            assert!(
+                diag_other
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("first_offending_file=Verity/Other/Elab.lean"),
+                "non-allowlisted elaborator must fail closed naming Verity/Other/Elab.lean: {diag_other:?}"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_trust_pure_elab_rejects_pr_self_grant_and_untrusted_mode() -> Result<()> {
+        let dir = make_temp_test_dir("trust_pure_elab_self_grant_and_untrusted");
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("Verity/Macro"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"verity\"\ndefaultTargets = [\"Verity\"]\n[[lean_lib]]\nname = \"Verity\"\n",
+            )?;
+            fs::write(proj.join("Verity/Macro/PureElab.lean"), PURE_ELAB_MACRO_SRC)?;
+            fs::write(
+                proj.join("Verity.lean"),
+                "import Verity.Macro.PureElab\ntheorem ok : True := trivial\n",
+            )?;
+            git_init_and_commit(&proj, "base without trust_pure_elab")?;
+            let base_sha = git_head_sha_for_test(&proj)?;
+
+            // PR tries to self-grant `trust_pure_elab` in HEAD's `turbo-lean.toml`.
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[host_effects]\ntrust_pure_elab = [\"Verity.Macro.*\"]\n",
+            )?;
+            git_commit_all(&proj, "pr attempts self-grant")?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon = proj.canonicalize()?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&canon)?;
+
+            let pol_from_base = StatementPolicy::at_for_mode(&canon, &base_sha, false);
+            assert!(
+                pol_from_base.trust_pure_elab.is_empty(),
+                "PR self-grant in HEAD turbo-lean.toml MUST NOT affect --base StatementPolicy"
+            );
+            let (ident_self_grant, _) = statement_inputs_identical_with_policy_and_diag(
+                &store,
+                &canon,
+                &canon,
+                &base_sha,
+                &cfg,
+                &pol_from_base,
+            );
+            assert_eq!(ident_self_grant, Some(false));
+            assert!(base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_from_base,
+            )
+            .is_err());
+
+            // Now treat the commit WITH `trust_pure_elab` as `--base`, and verify `--mode untrusted`
+            // forcibly disables `trust_pure_elab` and scrubs `TURBO_LEAN_TRUSTED_PURE_ELAB`.
+            let base_with_trust = git_head_sha_for_test(&proj)?;
+            let pol_untrusted = StatementPolicy::at_for_mode(&canon, &base_with_trust, true);
+            assert!(
+                pol_untrusted.trust_pure_elab.is_empty(),
+                "--mode untrusted MUST forcibly disable trust_pure_elab"
+            );
+            let (ident_untrusted, _) = statement_inputs_identical_with_policy_and_diag(
+                &store,
+                &canon,
+                &canon,
+                &base_with_trust,
+                &cfg,
+                &pol_untrusted,
+            );
+            assert_eq!(ident_untrusted, Some(false));
+            assert!(base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_with_trust,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_untrusted,
+            )
+            .is_err());
+
+            // Verify StatementPolicyEnvGuard clears ambient TURBO_LEAN_TRUSTED_PURE_ELAB in untrusted mode.
+            let _env_lock = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var(splitter::TRUSTED_PURE_ELAB_ENV).ok();
+            std::env::set_var(splitter::TRUSTED_PURE_ELAB_ENV, "Verity.Macro.*");
+            {
+                let _guard = StatementPolicyEnvGuard::enter(&pol_untrusted);
+                assert!(
+                    !splitter::pure_elab_trusted("Verity.Macro.PureElab"),
+                    "StatementPolicyEnvGuard must scrub TURBO_LEAN_TRUSTED_PURE_ELAB under untrusted mode"
+                );
+            }
+            match prev {
+                Some(v) => std::env::set_var(splitter::TRUSTED_PURE_ELAB_ENV, v),
+                None => std::env::remove_var(splitter::TRUSTED_PURE_ELAB_ENV),
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_trust_pure_elab_defense_in_depth_never_bypassed() -> Result<()> {
+        let dir = make_temp_test_dir("trust_pure_elab_defense_in_depth");
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("Verity/Macro"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"verity\"\ndefaultTargets = [\"Verity\"]\n[[lean_lib]]\nname = \"Verity\"\n",
+            )?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[host_effects]\ntrust_pure_elab = [\"Verity.Macro.*\"]\n",
+            )?;
+            fs::write(proj.join("data.txt"), "initial\n")?;
+            fs::write(
+                proj.join("Verity.lean"),
+                "theorem ok : True := trivial\n",
+            )?;
+            git_init_and_commit(&proj, "init")?;
+
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let canon = proj.canonicalize()?;
+
+            // 1. Host-state read (`IO.FS.readFile`) inside an allowlisted module MUST fail closed.
+            let bad_cases = [
+                (
+                    "BadRead.lean",
+                    "import Lean\nopen Lean Elab Command\n\
+                     @[command_elab foo] def badElab : CommandElab := fun _ => do\n\
+                       let _ ← IO.FS.readFile \"/etc/hosts\"\n\
+                       pure ()\n",
+                ),
+                (
+                    "BadUnsafeIO.lean",
+                    "def bad : Nat := unsafeIO (pure 0) |>.toOption.getD 0\n",
+                ),
+                (
+                    "BadUnsafeBaseIO.lean",
+                    "def bad : Nat := unsafeBaseIO (pure 0)\n",
+                ),
+                (
+                    "BadUnsafePerformIO.lean",
+                    "def bad : Nat := unsafePerformIO (pure 0)\n",
+                ),
+                (
+                    "BadExtern.lean",
+                    "@[extern \"c_bad\"] opaque badExtern : Nat → Nat\n",
+                ),
+                (
+                    "BadImplBy.lean",
+                    "def badImpl (n : Nat) : Nat := n\n@[implemented_by badImpl] def f (n : Nat) : Nat := n\n",
+                ),
+            ];
+            for (fname, src) in bad_cases {
+                let p = proj.join("Verity/Macro").join(fname);
+                fs::write(&p, src)?;
+                git_commit_all(&proj, &format!("add {fname}"))?;
+                let base_sha = git_head_sha_for_test(&proj)?;
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                let cfg = crate::module_builder::resolve_project_config(&canon)?;
+                let pol = StatementPolicy::at_for_mode(&canon, &base_sha, false);
+                let (ident, diag) = statement_inputs_identical_with_policy_and_diag(
+                    &store, &canon, &canon, &base_sha, &cfg, &pol,
+                );
+                assert_eq!(
+                    ident,
+                    Some(false),
+                    "defense-in-depth MUST reject allowlisted {fname}; diag={diag:?}"
+                );
+                let diag_str = diag.unwrap_or_default();
+                assert!(
+                    diag_str.contains("pure_elab_defense_in_depth")
+                        && diag_str.contains(&format!("Verity/Macro/{fname}")),
+                    "expected pure_elab_defense_in_depth naming {fname}, got: {diag_str}"
+                );
+                assert!(
+                    base_statement_cache_action_key_with_policy_and_diag(
+                        &canon,
+                        &base_sha,
+                        Path::new(""),
+                        None,
+                        &cfg,
+                        &pol,
+                    )
+                    .is_err(),
+                    "base_statement_cache_action_key MUST reject allowlisted {fname}"
+                );
+                fs::remove_file(&p)?;
+                git_commit_all(&proj, &format!("remove {fname}"))?;
+            }
+
+            // 2. `include_str` overlapping a changed file in an allowlisted module MUST fail closed.
+            fs::write(
+                proj.join("Verity/Macro/Embed.lean"),
+                "import Lean\nopen Lean Elab Command\n\
+                 @[command_elab foo] def pureElab : CommandElab := fun _ => pure ()\n\
+                 def embedded : String := include_str \"../../data.txt\"\n",
+            )?;
+            git_commit_all(&proj, "add allowlisted embed")?;
+            let base_embed = git_head_sha_for_test(&proj)?;
+            fs::write(proj.join("data.txt"), "mutated\n")?;
+            git_commit_all(&proj, "modify embedded data.txt")?;
+
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg_embed = crate::module_builder::resolve_project_config(&canon)?;
+            let pol_embed = StatementPolicy::at_for_mode(&canon, &base_embed, false);
+            let (ident_embed, diag_embed) = statement_inputs_identical_with_policy_and_diag(
+                &store,
+                &canon,
+                &canon,
+                &base_embed,
+                &cfg_embed,
+                &pol_embed,
+            );
+            assert_eq!(ident_embed, Some(false));
+            assert!(
+                diag_embed
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("include_str_changed_overlap(first_offending_file=Verity/Macro/Embed.lean)"),
+                "include_str overlap must still fail closed on allowlisted module: {diag_embed:?}"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_trust_pure_elab_binds_cache_key_and_signed_pr_verify_receipt() -> Result<()> {
+        let dir = make_temp_test_dir("trust_pure_elab_cache_key_and_receipt");
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("Verity/Macro"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"verity\"\ndefaultTargets = [\"Verity\"]\n[[lean_lib]]\nname = \"Verity\"\n",
+            )?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[host_effects]\ntrust_pure_elab = [\"Verity.Macro.*\"]\n",
+            )?;
+            fs::write(proj.join("Verity/Macro/PureElab.lean"), PURE_ELAB_MACRO_SRC)?;
+            fs::write(
+                proj.join("Verity.lean"),
+                "import Verity.Macro.PureElab\n#verity_pure_noop\ntheorem ok : 1 + 1 = 2 := by decide\n",
+            )?;
+            fs::write(proj.join("README.md"), "base\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_head_sha_for_test(&proj)?;
+
+            // Non-Lean README edit so pr-verify takes the identical-statement-inputs fast path.
+            fs::write(proj.join("README.md"), "updated docs\n")?;
+            git_commit_all(&proj, "docs edit")?;
+
+            let canon = proj.canonicalize()?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let cfg = crate::module_builder::resolve_project_config(&canon)?;
+
+            // Verify cache key binds sorted `trust_pure_elab` and `host_effects`.
+            let pol_a = StatementPolicy {
+                axioms: splitter::allowed_axioms_with_extra(&[]),
+                csimp: Vec::new(),
+                unsafe_decls: Vec::new(),
+                implemented_by: Vec::new(),
+                excludes: Vec::new(),
+                host_effects: Vec::new(),
+                trust_pure_elab: vec!["Verity.Macro.*".into()],
+            };
+            let pol_b = StatementPolicy {
+                trust_pure_elab: vec!["Verity.Macro.*".into(), "Verity.Extra.*".into()],
+                ..pol_a.clone()
+            };
+            let pol_b_reordered = StatementPolicy {
+                trust_pure_elab: vec![
+                    " Verity.Extra.* ".into(),
+                    "Verity.Macro.*".into(),
+                    "Verity.Extra.*".into(),
+                ],
+                ..pol_a.clone()
+            };
+            let pol_host = StatementPolicy {
+                host_effects: vec!["Dep.Mod".into()],
+                ..pol_a.clone()
+            };
+            let key_a = base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_a,
+            )
+            .expect("key_a");
+            let key_b = base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_b,
+            )
+            .expect("key_b");
+            let key_b2 = base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_b_reordered,
+            )
+            .expect("key_b2");
+            let key_host = base_statement_cache_action_key_with_policy_and_diag(
+                &canon,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &pol_host,
+            )
+            .expect("key_host");
+            assert_ne!(key_a, key_b, "base cache key must change when trust_pure_elab changes");
+            assert_eq!(key_b, key_b2, "base cache key must normalize order/whitespace/dupes");
+            assert_ne!(key_a, key_host, "base cache key must change when host_effects changes");
+
+            // End-to-end `run_pr_verify_command` with signed receipt.
+            let _env_lock = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut store = TurboStore::open(Some(&dir.join("store")))?;
+            let receipt_path = dir.join("pr-verify-receipt.json");
+            let sk_bytes = [0x5au8; 32];
+            let sk_hex = crate::pack::encode_hex_bytes(&sk_bytes);
+            let pk_hex = crate::receipt::ed25519_verifying_key_hex(&sk_bytes);
+            let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+            run_pr_verify_command(
+                &mut store,
+                true,
+                canon.clone(),
+                base_sha.clone(),
+                "trusted".to_string(),
+                true,
+                Some(receipt_path.clone()),
+                Some(sk_hex),
+                None,
+                None,
+                false,
+                0,
+                None,
+            )?;
+            let hits_after = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                hits_after > hits_before,
+                "pr-verify with base-pinned trust_pure_elab must hit identical-statement-inputs fast path"
+            );
+            let rec: crate::receipt::VerificationReceipt =
+                serde_json::from_str(&fs::read_to_string(&receipt_path)?)?;
+            assert_eq!(
+                rec.trust_pure_elab.as_deref(),
+                Some(&["Verity.Macro.*".to_string()][..])
+            );
+            assert_eq!(
+                rec.trust_pure_elab_attestation.as_deref(),
+                Some(crate::receipt::TRUST_PURE_ELAB_ATTESTATION_NOTE)
+            );
+            let (_, sig_ok) = crate::receipt::verify_receipt_data_with_policy(
+                &rec,
+                None,
+                None,
+                Some(&pk_hex),
+                true,
+            )?;
+            assert_eq!(sig_ok, Some(true));
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_baseline_to_head_pure_olean_seeding_and_taint_isolation() -> Result<()> {
+        let dir = make_temp_test_dir("baseline_to_head_pure_seeding");
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("Root"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"rootpkg\"\ndefaultTargets = [\"Root\"]\n[[lean_lib]]\nname = \"Root\"\n",
+            )?;
+            // Create 17 tiny pure modules (> try_head_overlay's max_dirty=16 limit) so a cold
+            // worktree genuinely forces `try_head_overlay` to fall back to `make_head_snapshot`,
+            // exercising baseline-to-head pure `.olean` seeding end-to-end.
+            let mut root_imports = String::new();
+            for i in 1..=17 {
+                let m = format!("M{i:02}");
+                fs::write(
+                    proj.join(format!("Root/{m}.lean")),
+                    format!("def val{m} : Nat := {i}\n"),
+                )?;
+                root_imports.push_str(&format!("import Root.{m}\n"));
+            }
+            fs::write(
+                proj.join("Root/Leaf.lean"),
+                "import Root.M01\ntheorem leaf_ok : valM01 = 1 := by rfl\n",
+            )?;
+            fs::write(
+                proj.join("Root.lean"),
+                format!("{root_imports}import Root.Leaf\ntheorem root_ok : True := trivial\n"),
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sha = git_head_sha_for_test(&proj)?;
+
+            // Proof-only edit on Root/Leaf.lean with a COLD worktree (no `.lake/build` on disk),
+            // so `try_head_overlay` falls back (`dirty_count > 16`) to `make_head_snapshot`, and
+            // `baseline` seeds all 17 unchanged pure modules directly into `head_snapshot`!
+            fs::write(
+                proj.join("Root/Leaf.lean"),
+                "import Root.M01\ntheorem leaf_ok : valM01 = 1 := by exact rfl\n",
+            )?;
+            git_commit_all(&proj, "proof edit on Leaf")?;
+
+            let _env_lock = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let canon = proj.canonicalize()?;
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+            let seeded_before =
+                BASELINE_TO_HEAD_SEEDED_MODS.load(std::sync::atomic::Ordering::SeqCst);
+            let out = kernel_statement_changes_and_csimp_with_trust(
+                &store,
+                &canon,
+                &base_sha,
+                None,
+                None,
+                &["Root/Leaf.lean".to_string()],
+            )?;
+            let seeded_after =
+                BASELINE_TO_HEAD_SEEDED_MODS.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                out.statement_edited_theorems.is_empty(),
+                "proof-only edit must report zero statement changes: {:?}",
+                out.statement_edited_theorems
+            );
+            assert!(
+                seeded_after.saturating_sub(seeded_before) >= 17,
+                "baseline must seed all 17 unchanged pure modules into head_snapshot on cold fallback (delta={})",
+                seeded_after.saturating_sub(seeded_before)
+            );
+
+            // Verify taint isolation directly: a module with `#eval` (host-state read) and its
+            // transitive importer MUST NOT be seeded into a disposable snapshot, while pure
+            // `Root.M01` and `Root.Leaf` ARE seeded.
+            fs::write(
+                proj.join("Root/BadHost.lean"),
+                "#eval (1 + 1)\ndef badVal : Nat := 1\n",
+            )?;
+            fs::write(
+                proj.join("Root/UsesBad.lean"),
+                "import Root.BadHost\ndef usesBad : Nat := badVal\n",
+            )?;
+            fs::write(
+                proj.join("Root.lean"),
+                format!(
+                    "{root_imports}import Root.Leaf\nimport Root.UsesBad\ntheorem root_ok : True := trivial\n"
+                ),
+            )?;
+            let mut build_store = TurboStore::open(Some(&dir.join("store2")))?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            crate::module_builder::build_project_modules_native(
+                &mut build_store,
+                &canon,
+                &[],
+                "trusted",
+                2,
+                false,
+                true,
+                None,
+            )?;
+            let dst_snap = dir.join("dst_snap");
+            fs::create_dir_all(dst_snap.join("Root"))?;
+            for i in 1..=17 {
+                let rel = format!("Root/M{i:02}.lean");
+                fs::copy(canon.join(&rel), dst_snap.join(&rel))?;
+            }
+            for rel in [
+                "lean-toolchain",
+                "lakefile.toml",
+                "Root.lean",
+                "Root/Leaf.lean",
+                "Root/BadHost.lean",
+                "Root/UsesBad.lean",
+            ] {
+                fs::copy(canon.join(rel), dst_snap.join(rel))?;
+            }
+            let src_cfg = crate::module_builder::resolve_project_config(&canon)?;
+            let seeded = crate::module_builder::seed_verified_fresh_modules_into_disposable_snapshot_with_count(
+                &src_cfg,
+                &dst_snap,
+                &[],
+            )?;
+            assert!(
+                seeded >= 18,
+                "pure Root.M01..M17 and Root.Leaf must seed (got {seeded})"
+            );
+            assert!(dst_snap.join(".lake/build/lib/lean/Root/M01.olean").is_file());
+            assert!(
+                !dst_snap.join(".lake/build/lib/lean/Root/BadHost.olean").exists(),
+                "host-effect module Root.BadHost must NOT be seeded"
+            );
+            assert!(
+                !dst_snap.join(".lake/build/lib/lean/Root/UsesBad.olean").exists(),
+                "transitive importer Root.UsesBad of host-effect module must NOT be seeded"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }
