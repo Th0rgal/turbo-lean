@@ -184,6 +184,8 @@ def verifiedTheoremRegistry : List String :=
     ]
   let natStep := ["lowerLetBigNatLit_sound", "allocConstWordsPure_rel"]
   let natBridge := ["lowerRealLCNFDecl_sound_nat", "lowerRealLCNFDecl_sound_nat_rt", "funcsRel_nat"]
+  let natBitwise := ["rtNatBin_sound", "rtNatBin_spec", "natShiftrFast_eq", "rtNatShiftr_spec",
+    "rtNatShiftl_spec", "rtNatLand_spec", "rtNatLor_spec", "rtNatLxor_spec", "rtNat_preserves_existing_rc"]
   let arrBridge := ["lowerRealLCNFDecl_sound_arr", "lowerRealLCNFDecl_sound_arr_rt", "funcsRel_arr",
     "lowerRealLCNFDecl_sound_nat_arr", "lowerRealLCNFDecl_sound_nat_arr_rt", "funcsRel_nat_arr"]
   let closureStep := ["lowerClosureApply_sound", "lowerPap_sound"]
@@ -293,6 +295,7 @@ def verifiedTheoremRegistry : List String :=
   (strLit.map ("LeanNative.Proofs.H3.StrLit." ++ ·)) ++
   (natStep.map ("LeanNative.Proofs." ++ ·)) ++
   (natBridge.map ("LeanNative.Proofs.H3.NatBridge." ++ ·)) ++
+  (natBitwise.map ("LeanNative.Proofs.H3.Nat." ++ ·)) ++
   (arrBridge.map ("LeanNative.Proofs.H3.ArrayBridge." ++ ·)) ++
   (closureStep.map ("LeanNative.Proofs." ++ ·)) ++
   (closureBridge.map ("LeanNative.Proofs.H3.ClosureBridge." ++ ·)) ++

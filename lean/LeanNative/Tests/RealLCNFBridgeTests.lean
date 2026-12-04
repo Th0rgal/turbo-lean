@@ -444,8 +444,10 @@ private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impur
 #guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.add == some "lean_native_rt_nat_add"
 #guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.decEq == some "lean_native_rt_nat_dec_eq"
 #guard (LeanNative.Runtime.natRuntimeCalleeShim? ``UInt64.ofNat).isSome
-#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.shiftLeft == none
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.shiftLeft == some "lean_native_rt_nat_shiftl"
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.xor == some "lean_native_rt_nat_lxor"
 #guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.pow == none
+#guard LeanNative.Runtime.natRuntimeCalleeShim? ``Nat.gcd == none
 #guard (LeanNative.Runtime.natBridgeFuncTable .x86_64 "lean_native_rt_nat_add").isSome
 #guard (LeanNative.Runtime.natBridgeFuncTable .x86_64 "lean_nat_add").isNone
 #guard LeanNative.Runtime.NatRtSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim

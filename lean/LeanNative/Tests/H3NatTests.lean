@@ -29,7 +29,7 @@ def isOkEq {α : Type} [BEq α] (e : Except UBError α) (expected : α) : Bool :
 
 /-! ## 1. Table closure, ABI signatures, and C shim golden checks -/
 
-theorem nat_table_size : NatRtSym.all.length = 9 := by decide
+theorem nat_table_size : NatRtSym.all.length = 14 := by decide
 
 theorem nat_add_hit :
     natRuntimeTable .x86_64 "lean_nat_add" = some (NatRtSym.add.entry .x86_64) :=
