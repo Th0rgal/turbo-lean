@@ -263,7 +263,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
     "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "f70aa22cae371e0b8645cc4e7fd5912dcd93ec5423e7dcec36543d3b686106e2",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "4b205871964a270fb26f3e7dd898541640dbb3b02e352bf19b138b0f04c040a0",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "9dd51a15f3b955c049bf7254c069adf40194e6a3fcc60ab676ef0dbb7ecb6c11",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (

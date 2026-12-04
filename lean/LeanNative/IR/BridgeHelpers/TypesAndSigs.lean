@@ -541,10 +541,109 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
 def isErasedMotiveDomain (dom : Lean.Expr) : Bool :=
   dom.consumeMData.headBeta.getForallBody.isSort
 
+/-- H3.2-S1b: strip leading `forallE`/`mdata` binders, returning `(binderCount, codomain)`. -/
+def stripForallCount (d : Nat) : Lean.Expr → Nat × Lean.Expr
+  | .forallE _ _ body _ => stripForallCount (d + 1) body
+  | .mdata _ e => stripForallCount d e
+  | e => (d, e)
+
+/-- H3.2-S1b: true when `ty`'s codomain is a non-`Prop` universe (`Sort u` with `u.isNeverZero`,
+    i.e. `Type _`). Such a type former never produces a `Prop`. -/
+def isNonPropTypeFormer (ty : Lean.Expr) : Bool :=
+  match ty.consumeMData.headBeta.getForallBody with
+  | .sort u => u.isNeverZero
+  | _ => false
+
+/-- H3.2-S1b: fuel-bounded check that constructor field `dom` at zero-based index `fieldIdx` is
+    guaranteed computationally relevant (never `Prop`, never `Sort`, never `Unit`/`PUnit`/
+    `lcErased`/`lcVoid`, never an `opaqueInfo`/`axiomInfo`/unreadable alias) under parameter
+    non-`Prop` flags `paramNonProp` (innermost parameter at index 0).
+    - `inductInfo ival`: relevant iff `isNonPropTypeFormer ival.type` (an inductive in `Type _`).
+    - `defnInfo dval`: unfolded within `fuel` (when universe arity matches) and re-checked, so
+      aliases like `abbrev Tag := Type` or `abbrev MyProp := Prop` unfold to `.sort _` and return
+      `false`; fuel exhaustion fails closed (`false`).
+    - `opaqueInfo`, `axiomInfo`, `quotInfo`, `ctorInfo`, `recInfo`, `thmInfo`, missing decl:
+      always `false` (fail-closed). -/
+def isDefinitelyRelevantFieldAux (env : Lean.Environment) (paramNonProp : List Bool) :
+    Nat → Nat → Lean.Expr → Bool
+  | _, 0, _ => false
+  | fieldIdx, fuel + 1, dom =>
+    let dom := dom.consumeMData.headBeta
+    if isErasedFieldExpr env dom then false
+    else
+      let (extra, cod) := stripForallCount 0 dom
+      let cod := cod.consumeMData.headBeta
+      if cod.isSort || exprCodomainIsProp (some env) cod || lowerImpureType cod (some env) == .unit then
+        false
+      else match cod.getAppFn with
+        | .const declName us =>
+          match env.find? declName with
+          | some (.inductInfo ival) => isNonPropTypeFormer ival.type
+          | some (.defnInfo dval) =>
+            if dval.levelParams.length != us.length then false
+            else
+              let unfolded := (dval.value.instantiateLevelParams dval.levelParams us).beta cod.getAppArgs
+              isDefinitelyRelevantFieldAux env paramNonProp (fieldIdx + extra) fuel unfolded
+          | _ => false
+        | .bvar idx =>
+          if idx >= extra + fieldIdx then
+            let outerIdx := idx - (extra + fieldIdx)
+            paramNonProp[outerIdx]?.getD false
+          else false
+        | _ => false
+
+/-- H3.2-S1b: whether constructor field `dom` at zero-based index `fieldIdx` is guaranteed
+    computationally relevant under parameter non-`Prop` flags `paramNonProp`. -/
+def isDefinitelyRelevantField (env : Lean.Environment) (paramNonProp : List Bool)
+    (fieldIdx : Nat) (dom : Lean.Expr) : Bool :=
+  isDefinitelyRelevantFieldAux env paramNonProp fieldIdx 4 dom
+
+/-- H3.2-S1b: peel `k` parameter binders from a constructor type, recording for each parameter
+    whether its type is a non-`Prop` type former (innermost parameter at index 0). -/
+def collectParamNonProp : Nat → List Bool → Lean.Expr → Option (List Bool × Lean.Expr)
+  | 0, acc, rest => some (acc, rest)
+  | k + 1, acc, .forallE _ dom body _ => collectParamNonProp k (isNonPropTypeFormer dom :: acc) body
+  | _, _, _ => none
+
+/-- H3.2-S1b: count definitely-relevant fields across `k` remaining field binders starting at
+    `fieldIdx`. -/
+def countRelevantFieldsAux (env : Lean.Environment) (paramNonProp : List Bool) (fieldIdx : Nat) :
+    Nat → Lean.Expr → Nat
+  | 0, _ => 0
+  | k + 1, .forallE _ dom body _ =>
+    let n := if isDefinitelyRelevantField env paramNonProp fieldIdx dom then 1 else 0
+    n + countRelevantFieldsAux env paramNonProp (fieldIdx + 1) k body
+  | _, _ => 0
+
+/-- H3.2-S1b: count constructor fields of `cval` that are guaranteed computationally relevant
+    (non-`Prop`, non-`Sort`, non-`Unit`/`PUnit`/`lcErased`/`lcVoid`) independent of parameter
+    instantiation. Parameter binders whose own type has a non-`Prop` universe codomain
+    (`α : Type u`, `m : Type → Type u`) guarantee that fields returning them are relevant; `Prop`
+    parameters (`p : Prop`, `P : α → Prop`) and `Sort u` parameters are conservatively excluded. -/
+def countRelevantCtorFields (env : Lean.Environment) (cval : Lean.ConstructorVal) : Nat :=
+  match collectParamNonProp cval.numParams [] cval.type with
+  | some (paramNonProp, fieldsTy) => countRelevantFieldsAux env paramNonProp 0 cval.numFields fieldsTy
+  | none => 0
+
+/-- H3.2-S1b: `ival` is a non-recursive, index-free, single-constructor, non-builtin `Type`-valued
+    structure whose constructor has at least two definitely-relevant fields. Lean's compiler
+    (`hasTrivialStructure?` / `hasTrivialImpureStructure?`) never unboxes such a structure: its
+    runtime representation is always a boxed constructor object (`.objPtr`), even when its type
+    parameters mention loose bound variables (e.g. `CheckerOps #1`, `CoreFns #1`, `Pages #1`). -/
+def isMultiFieldBoxedStruct (env : Lean.Environment) (ival : Lean.InductiveVal)
+    (cval : Lean.ConstructorVal) : Bool :=
+  !ival.isUnsafe && !ival.isRec && ival.numIndices == 0 && ival.ctors.length == 1 &&
+  !Lean.Compiler.LCNF.isRuntimeBuiltinType ival.name &&
+  isNonPropTypeFormer ival.type &&
+  countRelevantCtorFields env cval ≥ 2
+
 /-- H3.2-S1: the type is a closure at runtime behind a name: a definition unfolding (within fuel) to a
     function type (`IO α`, `Lean.Macro`, `DecidableEq α`), or a non-recursive single-constructor
     wrapper whose only relevant field is one (`BEq α`, unboxed by Lean to the field), or an
-    application of a bound type former (`m α`). Out of fuel or unreadable counts as a closure. -/
+    application of a bound type former (`m α`). Out of fuel or unreadable counts as a closure.
+    H3.2-S1b: a non-recursive, index-free, single-constructor structure with ≥ 2 relevant fields
+    applied to loose bound variables (`CheckerOps #1`, `Pages #1`, `IdTable #1`) is never unboxed
+    by Lean and is always a boxed constructor (`.objPtr`), so it is not a hidden closure. -/
 def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → Bool
   | 0, _ => true
   | fuel + 1, e =>
@@ -558,13 +657,18 @@ def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → 
           else isHiddenClosureTypeExprAux env fuel
             ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
         | some (.inductInfo ival) =>
-          if ival.isRec || ival.numIndices != 0 || ival.ctors.length != 1 then false
+          if ival.ctors.length == 0 then true
+          else if ival.ctors.length != 1 then false
+          else if ival.isRec || ival.numIndices != 0 then true
           else match ival.ctors.head?.bind env.find? with
             | some (.ctorInfo cval) =>
               match relevantCtorFieldTypes? env us e.getAppArgs.toList cval with
+              | some [] => true
               | some [dom] => isHiddenClosureTypeExprAux env fuel dom
               | some _ => false
-              | none => true
+              | none =>
+                !(e.hasLooseBVars && e.getAppNumArgs == ival.numParams &&
+                  isMultiFieldBoxedStruct env ival cval)
             | _ => true
         | _ => false
       -- `m α` with `m` a bound type former (a monad): a closure for most instances.
@@ -586,21 +690,93 @@ def isBoxedSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool :=
   !isClosureTypeExpr dom && !isHiddenClosureTypeExpr env dom && !isSignedScalarTypeExpr dom &&
     [LNIRType.objPtr, .taggedPtr].contains (lowerImpureType dom (some env))
 
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): the codomain of a function type, under its own binders, is a
+    runtime value: not a sort (a type former) and not a proposition (`exprCodomainIsProp`). -/
+def isRelevantClosureCodomain (env : Lean.Environment) (e : Lean.Expr) : Bool :=
+  let cod := (stripForallCount 0 e).2.consumeMData.headBeta
+  !cod.isSort && !exprCodomainIsProp (some env) cod
+
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): the classes of a signature slot for closure admission.
+    `knownClosure` only on positive evidence; `notClosure` when it is positively something else;
+    `unknown` when the evidence is missing (fuel exhausted, unreadable or opaque type). Only
+    `knownClosure` admits. -/
+inductive ClosureSigClass where
+  | knownClosure
+  | notClosure
+  | unknown
+  deriving DecidableEq, Repr, Inhabited
+
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): fuel-bounded positive-evidence closure classifier. Unlike
+    `isHiddenClosureTypeExprAux`, which answers `true` when unsure (fail-safe for the boxed rule),
+    this answers `knownClosure` only when the slot is certainly a closure object at runtime:
+    - a function type `(x : α) → β` whose codomain is a runtime value (not a sort, not a `Prop`);
+    - a definition (matching universe arity) whose unfolding is a known closure within the fuel;
+    - a safe, non-recursive, index-free, single-constructor, non-builtin `Type`-valued structure,
+      fully applied, with exactly one field, itself a known closure (Lean unboxes it to the field);
+    - an application `#k X` of a bound type former (a monadic value: a boxed object in the
+      polymorphic code that receives it).
+    Fuel exhaustion, opaque/axiom/missing constants, indexed or multi-field inductives and every
+    other head give `unknown` or `notClosure`. -/
+def closureSigClassAux (env : Lean.Environment) : Nat → Lean.Expr → ClosureSigClass
+  | 0, _ => .unknown
+  | fuel + 1, e =>
+    let e := e.consumeMData.headBeta
+    if e.isForall then (if isRelevantClosureCodomain env e then .knownClosure else .notClosure)
+    else
+      match e.getAppFn with
+      | .const declName us =>
+        match env.find? declName with
+        | some (.defnInfo dval) =>
+          if dval.levelParams.length != us.length then .unknown
+          else closureSigClassAux env fuel
+            ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
+        | some (.inductInfo ival) =>
+          if ival.isUnsafe || ival.isRec || ival.numIndices != 0 || ival.ctors.length != 1 ||
+              Lean.Compiler.LCNF.isRuntimeBuiltinType ival.name || !isNonPropTypeFormer ival.type ||
+              e.getAppNumArgs != ival.numParams || ival.levelParams.length != us.length then
+            .notClosure
+          else match ival.ctors.head?.bind env.find? with
+            | some (.ctorInfo cval) =>
+              if cval.numFields != 1 then .notClosure
+              else
+                let ty := cval.type.instantiateLevelParams cval.levelParams us
+                match instantiateInductExprParams e.getAppArgs.toList cval.numParams ty with
+                | .forallE _ dom _ _ => closureSigClassAux env fuel dom
+                | _ => .unknown
+            | _ => .unknown
+        | some _ => .unknown
+        | none => .unknown
+      | .bvar _ => if e.getAppNumArgs > 0 then .knownClosure else .notClosure
+      | _ => .unknown
+
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): the slot is certainly a closure (or a bound-monad value) at
+    runtime: `closureSigClassAux` within fuel 8 says `knownClosure`, and the slot's impure type is
+    a boxed pointer (`.objPtr`/`.taggedPtr`), never a signed integer, a scalar, a tuple or a slice. -/
+def isKnownClosureSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool :=
+  let dom := dom.consumeMData
+  closureSigClassAux env 8 dom == .knownClosure && !isSignedScalarTypeExpr dom &&
+    [LNIRType.objPtr, .taggedPtr].contains (lowerImpureType dom (some env))
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
     requiring Stage 1D (a scalar/tuple, or a runtime `Nat`, which Stage 1B already lowers).
     H3.2-S1: with `allowBoxed`, a slot that is otherwise inadmissible is a heap slot when
-    `isBoxedSigSlotExpr` holds, including under binders; the other classes are unchanged. -/
+    `isBoxedSigSlotExpr` holds, including under binders; the other classes are unchanged.
+    H3.2-S1D-CLOSURE-SIG (Slice 22): with both `allowBoxed` and `allowClosures`, a slot that is
+    positively a closure (`isKnownClosureSigSlotExpr`: `α → β`, `BEq α`, `m α`, `IO α`) is a heap
+    slot too, including under binders. With `allowClosures = false` nothing changes. -/
 def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
     (allowClosures : Bool := false) (allowBoxed : Bool := false) : Option Bool :=
   if dom.hasLooseBVars then
-    if allowBoxed && isBoxedSigSlotExpr env dom then some true else none
+    if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
+    then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
   else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
-  else if allowBoxed && isBoxedSigSlotExpr env dom then some true
+  else if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
+  then some true
   else none
 
 /-- H3.2-C2: `e`, under `depth` binders, is an application of a motive: its head is a bound

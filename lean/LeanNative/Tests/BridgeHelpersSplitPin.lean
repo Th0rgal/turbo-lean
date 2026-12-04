@@ -231,7 +231,36 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.isGateSignedTypeExpr,
   `LeanNative.IR.intCalleeRejected,
   `Lean.Compiler.LCNF.Alt.alt.congr_simp,
-  `Lean.Compiler.LCNF.Alt.ctorAlt.congr_simp
+  `Lean.Compiler.LCNF.Alt.ctorAlt.congr_simp,
+  -- H3 BoxedStruct / ClosureSig (merged from main): the multi-field boxed-struct and
+  -- closure-signature classifier helper surface (the ClosureSigClass inductive with its
+  -- generated ofNat/ctorIdx/elim machinery, the relevant-field counters, and the
+  -- closure-codomain and sig-slot readers).
+  `LeanNative.IR.stripForallCount,
+  `LeanNative.IR.closureSigClassAux,
+  `LeanNative.IR.isDefinitelyRelevantFieldAux,
+  `LeanNative.IR.ClosureSigClass.notClosure,
+  `LeanNative.IR.isKnownClosureSigSlotExpr,
+  `LeanNative.IR.ClosureSigClass.knownClosure,
+  `LeanNative.IR.isNonPropTypeFormer,
+  `LeanNative.IR.instDecidableEqClosureSigClass,
+  `LeanNative.IR.instInhabitedClosureSigClass,
+  `LeanNative.IR.ClosureSigClass.ofNat_ctorIdx,
+  `LeanNative.IR.ClosureSigClass.unknown,
+  `LeanNative.IR.ClosureSigClass.unknown.elim,
+  `LeanNative.IR.ClosureSigClass.ofNat,
+  `LeanNative.IR.countRelevantCtorFields,
+  `LeanNative.IR.isRelevantClosureCodomain,
+  `LeanNative.IR.ClosureSigClass,
+  `LeanNative.IR.ClosureSigClass.ctorElimType,
+  `LeanNative.IR.countRelevantFieldsAux,
+  `LeanNative.IR.ClosureSigClass.ctorElim,
+  `LeanNative.IR.ClosureSigClass.knownClosure.elim,
+  `LeanNative.IR.collectParamNonProp,
+  `LeanNative.IR.isMultiFieldBoxedStruct,
+  `LeanNative.IR.isDefinitelyRelevantField,
+  `LeanNative.IR.instReprClosureSigClass,
+  `LeanNative.IR.ClosureSigClass.notClosure.elim
 ]
 
 def expectedPrivateDecls : List Name := [
