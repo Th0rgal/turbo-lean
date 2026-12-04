@@ -4,6 +4,7 @@ import LeanNative.Runtime.ArrayRuntime
 import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.IntLowering
 import LeanNative.Runtime.ReprNameLowering
+import LeanNative.Runtime.ConvBaEmptyLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -327,6 +328,15 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.reprNameCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
             s!"is not `{reprStr (LeanNative.Runtime.reprNameCalleeRetTy r)}`")
+      -- H3.2-CONV-BA-EMPTY: same gates (exact `lean.h` arity, no erased argument, exact result type).
+      if let some r := LeanNative.Runtime.convBaEmptySymOfLCNFName? fn then
+        if !LeanNative.Runtime.convBaEmptyCallArityOk fn args.size then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {args.size} arguments, " ++
+            s!"lean.h arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if retTy != LeanNative.Runtime.convBaEmptyCalleeRetTy r then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            s!"is not `{reprStr (LeanNative.Runtime.convBaEmptyCalleeRetTy r)}`")
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -442,6 +452,16 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
         pure (some (sig.params.toList.map (·.borrow))))
       if let some sym := LeanNative.Runtime.reprNameCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
+        if !localCallees.any (fun (n, _) => n == fn) then
+          localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-CONV-BA-EMPTY: `UInt8.toNat`, `UInt32.toNat` and `ByteArray.emptyWithCapacity` call their
+  -- forwarders under the same three admission facts.
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.convBaEmptySymOfLCNFName? fn).isSome then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+        pure (some (sig.params.toList.map (·.borrow))))
+      if let some sym := LeanNative.Runtime.convBaEmptyCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
         if !localCallees.any (fun (n, _) => n == fn) then
           localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-X 10b: `mixHash` calls its exact non-extern forwarder on its two `UInt64` arguments.

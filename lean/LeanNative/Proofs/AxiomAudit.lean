@@ -24,6 +24,7 @@ import LeanNative.Proofs.H3.BoxedStruct
 import LeanNative.Proofs.H3.ClosureSig
 import LeanNative.Proofs.H3.PapClosed
 import LeanNative.Proofs.H3.ReprNameBridge
+import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1438,9 +1439,37 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_pure
   , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_anonymous
   , ``LeanNative.Proofs.H3.ReprNameBridge.stringOfUSize_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbSym_find_shim
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.funcsRel_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.rtRnBridgeFuncTable_cb_none
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.funcsRel_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.rtCbBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_lib_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbLCNF_closed
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbLCNF_shims
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbCallArity_exact
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_admit_exact
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_small
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_range_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uint8ToNat_bounds
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uint32ToNat_max
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_pure
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.allocEmptySArray_buffer
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_eq
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_spec
   ]
 
-#guard auditedTheoremNames.length == 1482
+#guard auditedTheoremNames.length == 1510
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
