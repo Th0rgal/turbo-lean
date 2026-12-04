@@ -233,7 +233,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "d8d8d3f22d884694eb5bf0354e56ed72e288b7e63cb06327e3718d3646fecd07",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
-    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "b875fa7a3bf39cbbdc35df8160583ecd29034b09fa1b775064838bf87d314b29",
+    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "90a83f84b874a0e6d28ba84427aa15dfc2718896c19a762f05e1118f4c0b1563",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
     "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "e4089d7572a2585fee11f9b1d425238b114c15e32908ca46d5036db4759c55b2",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",

@@ -888,7 +888,7 @@ theorem unchanged. The tests in `RealLCNFBridgeTests.lean` kill the seven seeded
 - admitting an external `._boxed` (M7).
 
 The con-leche driver names `F` as the local callee of `pap F._boxed`, and `mutual_cycle` still uses
-only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,136
+only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,221
 theorems (+54). Without pin tables, 417 declarations left `rejected` (5,558 → 5,141), all of them
 into `lowered_unproved` (4,361 → 4,778): 126 rejected `pap` arity and 291 rejected local
 `._boxed` targets. None regressed, and every `proved*` count is unchanged. Fully lowered source
@@ -945,7 +945,7 @@ theorem and a test:
 - reusing the stock symbol (M6);
 - a persisted closed copy (M7).
 
-`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,206 theorems: +70 new, and
+`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,221 theorems: +70 new, and
 the trivial `StMono.refl` was inlined at its two uses. The con-leche driver reports two new statuses:
 `proved_str` (no local callee, admitted `String`/`mixHash` calls) and `proved_lib` (library copies).
 

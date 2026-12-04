@@ -46,7 +46,7 @@ private partial def collectDirectCallees : LNIRCode → List String
   | .ret _ | .unreachable => []
 
 /-- Module gate before inlining: every direct callee is a module declaration and symbols are
-    unique, the driver side of `H1.ModuleCallees`. Call cycles are accepted: self- and mutually
+    unique, the driver side of `LeanNative.Proofs.ModuleCallees`. Call cycles are accepted: self- and mutually
     recursive modules lower through `lowerRealLCNFModule`, and the coverage accounting keeps
     declarations whose runs take a local call `lowered_unproved` until a non-empty audited
     call-table witness lands (`scripts/lcnf_coverage.py`, pass 2). -/
