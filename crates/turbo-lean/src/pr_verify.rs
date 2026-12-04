@@ -5465,6 +5465,10 @@ struct StatementPolicy {
     unsafe_decls: Vec<String>,
     implemented_by: Vec<String>,
     excludes: Vec<String>,
+    /// `[project] exclude` patterns read strictly from `--base`'s `turbo-lean.toml` (never merged
+    /// with CLI `--exclude` or HEAD config). Used by `statement_inputs_identical` to evaluate the
+    /// F4-safe untracked base-excluded `.lean` exemption.
+    base_config_excludes: Vec<String>,
     host_effects: Vec<String>,
     trust_pure_elab: Vec<String>,
 }
@@ -5479,6 +5483,13 @@ impl StatementPolicy {
             .unwrap_or_default();
         let cfg_excludes = crate::accelerators::toml_string_array(&config, "project", "exclude")
             .unwrap_or_default();
+        let mut base_config_excludes: Vec<String> = cfg_excludes
+            .iter()
+            .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        base_config_excludes.sort();
+        base_config_excludes.dedup();
         Self {
             axioms: splitter::allowed_axioms_with_extra(
                 &crate::accelerators::toml_string_array(&config, "axioms", "allow")
@@ -5495,6 +5506,7 @@ impl StatementPolicy {
             )
             .unwrap_or_default(),
             excludes: splitter::configured_exclude_patterns(&cfg_excludes),
+            base_config_excludes,
             host_effects: crate::accelerators::toml_string_array(&config, "host_effects", "trust")
                 .unwrap_or_default(),
             trust_pure_elab: crate::accelerators::toml_string_array(
@@ -7394,6 +7406,108 @@ fn stock_statement_build(project: &Path) -> Result<()> {
     stock_statement_build_with_trust(project, None, false)
 }
 
+/// Compute the ordered Lake targets for a single `lake build` invocation in
+/// `stock_statement_build_with_trust`, plus any unowned standalone modules.
+///
+/// Ordering invariant (Lake first-target memoization):
+/// 1. When `scope.is_none() && (is_untrusted || assurance_libs.is_empty())`, default targets
+///    (including any default target whose `needs`/input target or custom target is outside the
+///    statement modules) are scheduled **first**.
+/// 2. Input-bearing `lean_lib` and `lean_exe` targets (`!needs.is_empty() ||
+///    !custom_target_needs.is_empty()`) owning statement modules are scheduled **before**
+///    `+<Mod>:olean`, so Lake memoizes every module under its input-bearing `extraDep`.
+/// 3. `+<Mod>:olean` targets for every owned statement module follow last.
+fn compute_stock_statement_lake_targets(
+    project: &Path,
+    pkg: &crate::module_builder::PackageConfig,
+    modules: BTreeMap<String, (PathBuf, PathBuf)>,
+    scope: Option<&Path>,
+    is_untrusted: bool,
+    assurance_libs: &std::collections::HashSet<String>,
+) -> (Vec<String>, BTreeMap<String, (PathBuf, PathBuf)>) {
+    let mut input_targets: Vec<String> = Vec::new();
+    let push_unique = |v: &mut Vec<String>, item: String| {
+        if !item.is_empty() && !v.contains(&item) {
+            v.push(item);
+        }
+    };
+    let pkg_base = crate::module_builder::pkg_target_base_name(pkg);
+    // Include default targets (and their `needs`/input/custom targets, even when outside the
+    // statement modules) strictly BEFORE `+<Mod>:olean` so a single `lake build` covers everything
+    // that the former separate `lake build` + `lake build <lake_targets>` pair built.
+    if scope.is_none() && (is_untrusted || assurance_libs.is_empty()) {
+        for dt in &pkg.default_targets {
+            if let Some(lib) = pkg.libs.iter().find(|l| &l.name == dt) {
+                if !assurance_libs.contains(&lib.name) {
+                    push_unique(&mut input_targets, lib.name.clone());
+                }
+            } else if let Some(exe) = pkg.exes.iter().find(|e| &e.name == dt) {
+                push_unique(
+                    &mut input_targets,
+                    format!("@{}/{}:exe", pkg_base, exe.name),
+                );
+            } else {
+                push_unique(&mut input_targets, dt.clone());
+            }
+        }
+        for lib in &pkg.libs {
+            if lib.is_default_target && !assurance_libs.contains(&lib.name) {
+                push_unique(&mut input_targets, lib.name.clone());
+            }
+        }
+        for exe in &pkg.exes {
+            if exe.is_default_target {
+                push_unique(
+                    &mut input_targets,
+                    format!("@{}/{}:exe", pkg_base, exe.name),
+                );
+            }
+        }
+    }
+    let mut olean_targets = Vec::new();
+    let mut standalone = BTreeMap::new();
+    for (name, (source, root)) in modules {
+        let owned = pkg.libs.iter().any(|lib| {
+            let lib_root = project
+                .join(&pkg.src_dir)
+                .join(lib.src_dir.as_deref().unwrap_or(Path::new("")));
+            lib_root == root && crate::module_builder::lib_can_build_module(lib, &name)
+        }) || pkg.exes.iter().any(|exe| exe.root == name);
+        if owned {
+            // `+<Mod>:olean` builds the module under Lake's own attribution (the last library that
+            // can build it, or the executable whose root it is), whose `extraDep` may carry none of
+            // the `needs` that names the input the module reads. Lake memoizes each module's build
+            // job under the *first* target that schedules it, so input-bearing library and
+            // executable targets must run **before** `+<Mod>:olean`!
+            for lib in pkg
+                .libs
+                .iter()
+                .filter(|lib| {
+                    (!lib.needs.is_empty() || !lib.custom_target_needs.is_empty())
+                        && !assurance_libs.contains(&lib.name)
+                })
+                .filter(|lib| crate::module_builder::lib_can_build_module(lib, &name))
+            {
+                push_unique(&mut input_targets, lib.name.clone());
+            }
+            for exe in pkg.exes.iter().filter(|exe| {
+                (!exe.needs.is_empty() || !exe.custom_target_needs.is_empty()) && exe.root == name
+            }) {
+                push_unique(
+                    &mut input_targets,
+                    format!("@{}/{}:exe", pkg_base, exe.name),
+                );
+            }
+            olean_targets.push(format!("+{name}:olean"));
+        } else {
+            standalone.insert(name, (source, root));
+        }
+    }
+    let mut lake_targets = input_targets;
+    lake_targets.extend(olean_targets);
+    (lake_targets, standalone)
+}
+
 fn stock_statement_build_with_trust(
     project: &Path,
     scope: Option<&Path>,
@@ -7406,22 +7520,6 @@ fn stock_statement_build_with_trust(
     } else {
         std::collections::HashSet::new()
     };
-    if scope.is_none() && (is_untrusted || assurance_libs.is_empty()) {
-        let mut command = statement_lake_command(project, is_untrusted)?;
-        command.arg("build");
-        let out = crate::module_builder::run_command_with_timeout(
-            &mut command,
-            std::time::Duration::from_secs(1800),
-            is_untrusted,
-        )?;
-        anyhow::ensure!(
-            out.status.success(),
-            "Stock lake build for kernel statement digests failed in {}:\n{}\n{}",
-            project.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
     let lib_dir = project.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
     let mut modules = statement_source_modules_with_trust(project, &pkg, scope, is_untrusted)?;
     if scope.is_some() && !modules.is_empty() {
@@ -7445,54 +7543,25 @@ fn stock_statement_build_with_trust(
             }
         }
     }
-    let mut input_targets = Vec::new();
-    let mut olean_targets = Vec::new();
-    let mut standalone = BTreeMap::new();
-    for (name, (source, root)) in modules {
-        let owned = pkg.libs.iter().any(|lib| {
-            let lib_root = project
-                .join(&pkg.src_dir)
-                .join(lib.src_dir.as_deref().unwrap_or(Path::new("")));
-            lib_root == root && crate::module_builder::lib_can_build_module(lib, &name)
-        }) || pkg.exes.iter().any(|exe| exe.root == name);
-        if owned {
-            // `+<Mod>:olean` builds the module under Lake's own attribution (the last library that
-            // can build it, or the executable whose root it is), whose `extraDep` may carry none of
-            // the `needs` that names the input the module reads. Lake memoizes each module's build
-            // job under the *first* target that schedules it, so input-bearing library and
-            // executable targets must run **before** `+<Mod>:olean`!
-            for lib in pkg
-                .libs
-                .iter()
-                .filter(|lib| !lib.needs.is_empty() && !assurance_libs.contains(&lib.name))
-                .filter(|lib| crate::module_builder::lib_can_build_module(lib, &name))
-            {
-                if !input_targets.contains(&lib.name) {
-                    input_targets.push(lib.name.clone());
-                }
-            }
-            let pkg_base = crate::module_builder::pkg_target_base_name(&pkg);
-            for exe in pkg
-                .exes
-                .iter()
-                .filter(|exe| !exe.needs.is_empty() && exe.root == name)
-            {
-                let exe_target = format!("@{}/{}:exe", pkg_base, exe.name);
-                if !input_targets.contains(&exe_target) {
-                    input_targets.push(exe_target);
-                }
-            }
-            olean_targets.push(format!("+{name}:olean"));
-        } else {
-            standalone.insert(name, (source, root));
-        }
-    }
-    let mut lake_targets = input_targets;
-    lake_targets.extend(olean_targets);
-    // Ask Lake to refresh every registered module `.olean`, including non-default targets.
-    if !lake_targets.is_empty() {
+    let (lake_targets, standalone) = compute_stock_statement_lake_targets(
+        project,
+        &pkg,
+        modules,
+        scope,
+        is_untrusted,
+        &assurance_libs,
+    );
+    // Single `lake build` invocation: default & input-bearing targets come strictly before
+    // `+<Mod>:olean`, preserving Lake's first-target memoization without running two separate
+    // 30-minute builds.
+    let run_bare_default =
+        lake_targets.is_empty() && scope.is_none() && (is_untrusted || assurance_libs.is_empty());
+    if !lake_targets.is_empty() || run_bare_default {
         let mut command = statement_lake_command(project, is_untrusted)?;
-        command.arg("build").args(&lake_targets);
+        command.arg("build");
+        if !lake_targets.is_empty() {
+            command.args(&lake_targets);
+        }
         let out = crate::module_builder::run_command_with_timeout(
             &mut command,
             std::time::Duration::from_secs(1800),
@@ -7500,7 +7569,8 @@ fn stock_statement_build_with_trust(
         )?;
         anyhow::ensure!(
             out.status.success(),
-            "Stock lake build of statement modules failed:\n{}\n{}",
+            "Stock lake build of statement modules failed in {}:\n{}\n{}",
+            project.display(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
@@ -7508,9 +7578,18 @@ fn stock_statement_build_with_trust(
     compile_standalone_statement_modules(project, &pkg, &lib_dir, standalone, is_untrusted, None)
 }
 
-fn standalone_source_has_host_effects(src_text: &str) -> bool {
+fn standalone_source_has_host_effects_for_module(mod_name: &str, src_text: &str) -> bool {
+    if crate::module_builder::source_uses_include_str(src_text) {
+        return true;
+    }
+    if splitter::pure_elab_trusted(mod_name) {
+        return splitter::source_violates_pure_elab_defense_in_depth(
+            src_text,
+            splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
+            splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
+        );
+    }
     splitter::source_may_execute_elab_host_effects(src_text, true)
-        || crate::module_builder::source_uses_include_str(src_text)
 }
 
 fn imported_module_source_for_standalone(
@@ -7575,7 +7654,7 @@ fn standalone_statement_olean_action_key(
     imports: &[String],
     overlay_lib_dir: Option<&Path>,
 ) -> Option<String> {
-    if standalone_source_has_host_effects(src_text) {
+    if standalone_source_has_host_effects_for_module(name, src_text) {
         return None;
     }
     let ws_inputs_digest = crate::module_builder::workspace_lake_inputs_digest(cfg).ok()?;
@@ -8562,6 +8641,7 @@ struct StatementPolicyEnvGuard(
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 impl StatementPolicyEnvGuard {
@@ -8574,6 +8654,7 @@ impl StatementPolicyEnvGuard {
             std::env::var(splitter::EXCLUDE_ENV).ok(),
             std::env::var(splitter::TRUSTED_HOST_EFFECTS_ENV).ok(),
             std::env::var(splitter::TRUSTED_PURE_ELAB_ENV).ok(),
+            std::env::var("TURBO_LEAN_PURE_ELAB_TRUST").ok(),
         );
         std::env::set_var(splitter::ALLOWED_AXIOMS_ENV, policy.axioms.join(","));
         std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", policy.csimp.join(","));
@@ -8591,6 +8672,7 @@ impl StatementPolicyEnvGuard {
             splitter::TRUSTED_PURE_ELAB_ENV,
             policy.trust_pure_elab.join(","),
         );
+        std::env::remove_var("TURBO_LEAN_PURE_ELAB_TRUST");
         guard
     }
 }
@@ -8605,6 +8687,7 @@ impl Drop for StatementPolicyEnvGuard {
             (splitter::EXCLUDE_ENV, &self.4),
             (splitter::TRUSTED_HOST_EFFECTS_ENV, &self.5),
             (splitter::TRUSTED_PURE_ELAB_ENV, &self.6),
+            ("TURBO_LEAN_PURE_ELAB_TRUST", &self.7),
         ] {
             match val {
                 Some(v) => std::env::set_var(k, v),
@@ -10210,6 +10293,488 @@ fn verify_index_gitlinks_clean_at_pinned_oid(canon_repo: &Path, pathspecs: &[Str
     Some(true)
 }
 
+fn collect_raw_lean_files_fail_closed(
+    root: &Path,
+    skip_dirs: &[PathBuf],
+    out: &mut Vec<PathBuf>,
+) -> std::result::Result<(), String> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let rd = fs::read_dir(&dir)
+            .map_err(|e| format!("read_dir_failed({}: {e})", dir.display()))?;
+        for ent in rd {
+            let ent = ent.map_err(|e| format!("dir_entry_failed({}: {e})", dir.display()))?;
+            let p = ent.path();
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(fname, ".git" | ".lake" | "target" | "node_modules") {
+                continue;
+            }
+            let norm = normalize_lexical_abs_path(&p).unwrap_or_else(|| p.clone());
+            if skip_dirs.iter().any(|sd| paths_overlap(&norm, sd)) {
+                continue;
+            }
+            let md = fs::symlink_metadata(&p)
+                .map_err(|e| format!("stat_failed({}: {e})", p.display()))?;
+            if md.file_type().is_symlink() {
+                if p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+                {
+                    return Err(format!(
+                        "symlink_lean_file_in_closure(first_offending_file={})",
+                        p.display()
+                    ));
+                }
+                continue;
+            }
+            if md.is_dir() {
+                stack.push(p);
+            } else if md.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+                && fname != "lakefile.lean"
+                && !fname.starts_with(".turbo_statement_dump_")
+            {
+                out.push(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lib_all_globs_excluded_by_patterns(
+    pkg: &crate::module_builder::PackageConfig,
+    lib: &crate::module_builder::LeanLibConfig,
+    patterns: &[String],
+) -> bool {
+    if patterns.is_empty() || lib.globs.is_empty() {
+        return false;
+    }
+    let mut lib_src = pkg.src_dir.clone();
+    if let Some(sd) = &lib.src_dir {
+        lib_src = lib_src.join(sd);
+    }
+    let rel = |m: &str, ext: &str| {
+        lib_src
+            .join(format!(
+                "{}{ext}",
+                crate::module_builder::module_name_to_rel_slash(m)
+            ))
+            .components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let excluded = |r: &str| {
+        patterns
+            .iter()
+            .any(|pat| splitter::exclude_pattern_matches_rel_path(pat, r))
+    };
+    lib.globs.iter().all(|g| match g {
+        crate::module_builder::GlobSpec::One(m) => excluded(&rel(m, ".lean")),
+        crate::module_builder::GlobSpec::Submodules(p) => excluded(&rel(p, "")),
+        crate::module_builder::GlobSpec::AndSubmodules(p) => {
+            excluded(&rel(p, ".lean")) && excluded(&rel(p, ""))
+        }
+    })
+}
+
+fn derive_module_names_across_roots(path: &Path, roots: &[PathBuf]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for root in roots {
+        if let Ok(rel) = path.strip_prefix(root) {
+            if rel
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
+            {
+                let mod_name = rel
+                    .with_extension("")
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if !mod_name.is_empty() {
+                    out.insert(mod_name);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// F4-safe exemption check for untracked/gitignored base-excluded `.lean` files (e.g., generated
+/// `PrintAxioms.lean`). Returns the canonical paths of exempted files ONLY when ALL 5 conditions
+/// hold:
+/// 1. Every candidate is strictly absent from `base` and git index, is a regular non-symlink file
+///    inside `canon_project`, and matches base-pinned `[project] exclude` (`policy.base_config_excludes`).
+/// 2. No candidate is transitively imported by any non-excluded module on the HEAD worktree across
+///    ALL `src_dir` roots, and no candidate shadows a same-named module across `src_dir` roots.
+/// 3. No candidate is referenced by `include_dir` or `extraDepTarget` / `needs` / `custom_targets`
+///    (and `include_str`/`include_bin`/`input_file`/`input_dir` are still checked by Guards (c)+(d)).
+/// 4. No candidate overlaps any non-excluded lakefile `lean_lib` glob root or `lean_exe` root.
+/// 5. No candidate is `lakefile.lean` / `lakefile.toml`.
+fn verify_untracked_lean_files_safely_base_excluded(
+    canon_repo: &Path,
+    canon_project: &Path,
+    base: &str,
+    cur_cfg: &crate::module_builder::ProjectConfig,
+    base_pkg_cfg: Option<&crate::module_builder::PackageConfig>,
+    policy: &StatementPolicy,
+    candidates: &[(String, PathBuf)],
+) -> std::result::Result<std::collections::HashSet<PathBuf>, String> {
+    if policy.base_config_excludes.is_empty() {
+        let first = candidates
+            .first()
+            .map(|(r, _)| r.as_str())
+            .unwrap_or("<unknown>");
+        return Err(format!("lean_file_changed(first_offending_file={first})"));
+    }
+    let rel_args: Vec<&str> = candidates.iter().map(|(r, _)| r.as_str()).collect();
+    // Condition 1a: every candidate must be absent from `--base` and from the git index.
+    let ls_tree = crate::trusted_tools::git(canon_repo)
+        .map_err(|e| format!("git_tool_err({e})"))?
+        .args(["--no-optional-locks", "-C"])
+        .arg(canon_repo)
+        .args(["ls-tree", "-z", "--full-tree", base, "--"])
+        .args(&rel_args)
+        .output()
+        .map_err(|e| format!("git_ls_tree_candidate_io_err({e})"))?;
+    if !ls_tree.status.success() || !ls_tree.stdout.is_empty() {
+        let first = candidates[0].0.as_str();
+        return Err(format!("lean_file_changed(first_offending_file={first})"));
+    }
+    let ls_idx = crate::trusted_tools::git(canon_repo)
+        .map_err(|e| format!("git_tool_err({e})"))?
+        .args(["--no-optional-locks", "-C"])
+        .arg(canon_repo)
+        .args(["ls-files", "-z", "--"])
+        .args(&rel_args)
+        .output()
+        .map_err(|e| format!("git_ls_files_candidate_io_err({e})"))?;
+    if !ls_idx.status.success() || !ls_idx.stdout.is_empty() {
+        let first = candidates[0].0.as_str();
+        return Err(format!("lean_file_changed(first_offending_file={first})"));
+    }
+
+    // Collect all `src_dir` roots across root_pkg, base_pkg_cfg, and in-repo dep_pkgs.
+    let mut all_src_roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: &Path| {
+        if let Some(norm) = normalize_lexical_abs_path(p) {
+            if !all_src_roots.contains(&norm) {
+                all_src_roots.push(norm);
+            }
+        }
+        if let Ok(c) = fs::canonicalize(p) {
+            if !all_src_roots.contains(&c) {
+                all_src_roots.push(c);
+            }
+        }
+    };
+    push_root(canon_project);
+    for pkg in std::iter::once(&cur_cfg.root_pkg)
+        .chain(base_pkg_cfg.iter().copied())
+        .chain(cur_cfg.dep_pkgs.iter().filter(|dp| {
+            fs::canonicalize(&dp.pkg_root)
+                .map(|c| c.starts_with(canon_repo))
+                .unwrap_or(false)
+        }))
+    {
+        let base_src = pkg.pkg_root.join(&pkg.src_dir);
+        push_root(&pkg.pkg_root);
+        push_root(&base_src);
+        for lib in &pkg.libs {
+            if let Some(sd) = &lib.src_dir {
+                push_root(&base_src.join(sd));
+            }
+        }
+        for exe in &pkg.exes {
+            if let Some(sd) = &exe.src_dir {
+                push_root(&base_src.join(sd));
+            }
+        }
+    }
+
+    let mut cand_canon_paths: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut cand_mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut cand_stems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (rel_path, abs) in candidates {
+        let fname = abs.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if matches!(fname, "lakefile.lean" | "lakefile.toml") {
+            return Err(format!("lean_file_changed(first_offending_file={rel_path})"));
+        }
+        let Ok(md) = fs::symlink_metadata(abs) else {
+            return Err(format!("lean_file_changed(first_offending_file={rel_path})"));
+        };
+        if !md.is_file() || md.file_type().is_symlink() {
+            return Err(format!("lean_file_changed(first_offending_file={rel_path})"));
+        }
+        let Ok(canon_abs) = fs::canonicalize(abs) else {
+            return Err(format!("lean_file_changed(first_offending_file={rel_path})"));
+        };
+        let (Ok(lex_rel), Ok(canon_rel)) = (
+            abs.strip_prefix(canon_project),
+            canon_abs.strip_prefix(canon_project),
+        ) else {
+            return Err(format!("lean_file_changed(first_offending_file={rel_path})"));
+        };
+        if lex_rel != canon_rel {
+            return Err(format!(
+                "ambiguous_excluded_lean_path(first_offending_file={rel_path})"
+            ));
+        }
+        let proj_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+        if !policy
+            .base_config_excludes
+            .iter()
+            .any(|pat| splitter::exclude_pattern_matches_rel_path(pat, &proj_rel_str))
+        {
+            return Err(format!("lean_file_changed(first_offending_file={rel_path})"));
+        }
+        // Condition 4: must NOT overlap any non-excluded lakefile glob root or exe root.
+        for pkg in std::iter::once(&cur_cfg.root_pkg).chain(base_pkg_cfg.iter().copied()) {
+            let pkg_base_src = pkg.pkg_root.join(&pkg.src_dir);
+            for lib in &pkg.libs {
+                let lib_is_default_or_needed = lib.is_default_target
+                    || pkg.default_targets.iter().any(|dt| dt == &lib.name)
+                    || pkg.libs.iter().any(|other| {
+                        other.needs.iter().any(|n| n == &lib.name)
+                            || other.custom_target_needs.iter().any(|n| n == &lib.name)
+                    })
+                    || pkg.exes.iter().any(|exe| {
+                        exe.needs.iter().any(|n| n == &lib.name)
+                            || exe.custom_target_needs.iter().any(|n| n == &lib.name)
+                    });
+                if !lib_is_default_or_needed
+                    && lib_all_globs_excluded_by_patterns(pkg, lib, &policy.base_config_excludes)
+                {
+                    continue;
+                }
+                let lib_root_raw = pkg_base_src.join(lib.src_dir.as_deref().unwrap_or(Path::new("")));
+                let Some(lib_root) = normalize_lexical_abs_path(&lib_root_raw) else {
+                    return Err(format!(
+                        "excluded_lean_unnormalizable_lib_root(first_offending_file={rel_path})"
+                    ));
+                };
+                let lib_root_canon = fs::canonicalize(&lib_root).unwrap_or_else(|_| lib_root.clone());
+                for lr in [&lib_root, &lib_root_canon] {
+                    if let Ok(rel_m) = abs.strip_prefix(lr).or_else(|_| canon_abs.strip_prefix(lr)) {
+                        let m = rel_m
+                            .with_extension("")
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .replace('/', ".");
+                        if crate::module_builder::lib_can_build_module(lib, &m) {
+                            return Err(format!(
+                                "excluded_lean_overlaps_lake_glob(first_offending_file={rel_path})"
+                            ));
+                        }
+                    }
+                    for g in &lib.globs {
+                        let check_paths: Vec<PathBuf> = match g {
+                            crate::module_builder::GlobSpec::One(m) => {
+                                vec![lr.join(format!(
+                                    "{}.lean",
+                                    crate::module_builder::module_name_to_rel_slash(m)
+                                ))]
+                            }
+                            crate::module_builder::GlobSpec::Submodules(p) => {
+                                vec![lr.join(crate::module_builder::module_name_to_rel_slash(p))]
+                            }
+                            crate::module_builder::GlobSpec::AndSubmodules(p) => {
+                                let s = crate::module_builder::module_name_to_rel_slash(p);
+                                vec![lr.join(format!("{s}.lean")), lr.join(s)]
+                            }
+                        };
+                        for gp in check_paths {
+                            if let Some(ngp) = normalize_lexical_abs_path(&gp) {
+                                if paths_overlap(abs, &ngp) || paths_overlap(&canon_abs, &ngp) {
+                                    return Err(format!(
+                                        "excluded_lean_overlaps_lake_glob_root(first_offending_file={rel_path})"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for exe in &pkg.exes {
+                let exe_root_raw = pkg_base_src.join(exe.src_dir.as_deref().unwrap_or(Path::new("")));
+                let Some(exe_root) = normalize_lexical_abs_path(&exe_root_raw) else {
+                    return Err(format!(
+                        "excluded_lean_unnormalizable_exe_root(first_offending_file={rel_path})"
+                    ));
+                };
+                let exe_file = exe_root.join(format!(
+                    "{}.lean",
+                    crate::module_builder::module_name_to_rel_slash(&exe.root)
+                ));
+                let exe_excluded = exe_file
+                    .strip_prefix(canon_project)
+                    .ok()
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .is_some_and(|r| {
+                        policy
+                            .base_config_excludes
+                            .iter()
+                            .any(|pat| splitter::exclude_pattern_matches_rel_path(pat, &r))
+                    });
+                if !exe_excluded
+                    && (paths_overlap(abs, &exe_file) || paths_overlap(&canon_abs, &exe_file))
+                {
+                    return Err(format!(
+                        "excluded_lean_overlaps_exe_root(first_offending_file={rel_path})"
+                    ));
+                }
+            }
+        }
+        let mut this_mods = derive_module_names_across_roots(abs, &all_src_roots);
+        this_mods.extend(derive_module_names_across_roots(&canon_abs, &all_src_roots));
+        if this_mods.is_empty() {
+            return Err(format!(
+                "excluded_lean_ambiguous_module_name(first_offending_file={rel_path})"
+            ));
+        }
+        if let Some(stem) = abs.file_stem().and_then(|s| s.to_str()) {
+            cand_stems.insert(stem.to_string());
+        }
+        cand_mods.extend(this_mods);
+        cand_canon_paths.insert(canon_abs);
+    }
+
+    // Condition 3a: must NOT match any `custom_targets` / `needs` / `custom_target_needs`
+    // (`extraDepTarget` / input target names).
+    for pkg in std::iter::once(&cur_cfg.root_pkg).chain(base_pkg_cfg.iter().copied()) {
+        for t in pkg
+            .custom_targets
+            .iter()
+            .chain(pkg.libs.iter().flat_map(|l| l.needs.iter()))
+            .chain(pkg.libs.iter().flat_map(|l| l.custom_target_needs.iter()))
+            .chain(pkg.exes.iter().flat_map(|e| e.needs.iter()))
+            .chain(pkg.exes.iter().flat_map(|e| e.custom_target_needs.iter()))
+        {
+            if cand_mods.contains(t) || cand_stems.contains(t) {
+                return Err(format!(
+                    "excluded_lean_matches_lake_target(first_offending_file={})",
+                    candidates[0].0
+                ));
+            }
+        }
+    }
+
+    // Condition 2: collect ALL `.lean` files across HEAD worktree (project + in-repo deps) and
+    // verify no candidate is transitively imported by any non-excluded module across ALL `src_dir`
+    // roots, and no candidate shadows a same-named non-excluded module across `src_dir` roots.
+    let mut skip_dirs: Vec<PathBuf> = Vec::new();
+    for p in [
+        cur_cfg.root_pkg.pkg_root.join(&cur_cfg.root_pkg.packages_dir),
+        canon_project.join(&cur_cfg.root_pkg.packages_dir),
+        canon_project.join(".lake"),
+    ] {
+        if let Some(n) = normalize_lexical_abs_path(&p) {
+            skip_dirs.push(n);
+        }
+        if let Ok(c) = fs::canonicalize(&p) {
+            skip_dirs.push(c);
+        }
+    }
+    let mut all_worktree_lean: Vec<PathBuf> = Vec::new();
+    collect_raw_lean_files_fail_closed(canon_project, &skip_dirs, &mut all_worktree_lean)?;
+    for dp in &cur_cfg.dep_pkgs {
+        if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
+            if canon_dp.starts_with(canon_repo) && !canon_dp.starts_with(canon_project) {
+                collect_raw_lean_files_fail_closed(&canon_dp, &skip_dirs, &mut all_worktree_lean)?;
+            }
+        }
+    }
+
+    let mut non_excluded_seeds: Vec<PathBuf> = Vec::new();
+    let mut all_local_mod_files: std::collections::HashMap<String, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for p in all_worktree_lean {
+        let canon_p = fs::canonicalize(&p)
+            .map_err(|e| format!("canonicalize_lean_failed({}: {e})", p.display()))?;
+        let mut file_mods = derive_module_names_across_roots(&p, &all_src_roots);
+        file_mods.extend(derive_module_names_across_roots(&canon_p, &all_src_roots));
+        for m in &file_mods {
+            all_local_mod_files
+                .entry(m.clone())
+                .or_default()
+                .push(canon_p.clone());
+        }
+        let is_excluded_in_proj = canon_p
+            .strip_prefix(canon_project)
+            .ok()
+            .map(|r| r.to_string_lossy().replace('\\', "/"))
+            .is_some_and(|r| {
+                policy
+                    .base_config_excludes
+                    .iter()
+                    .any(|pat| splitter::exclude_pattern_matches_rel_path(pat, &r))
+            });
+        if !is_excluded_in_proj && !cand_canon_paths.contains(&canon_p) {
+            // Higher-precedence / cross-`src_dir` shadowing check: if a non-excluded module shares
+            // any candidate module name across `src_dir` roots, fail closed!
+            if let Some(dup_mod) = file_mods.iter().find(|m| cand_mods.contains(*m)) {
+                return Err(format!(
+                    "excluded_lean_shadows_module(module={dup_mod}, first_offending_file={})",
+                    candidates[0].0
+                ));
+            }
+            non_excluded_seeds.push(canon_p);
+        }
+    }
+
+    // BFS transitive import closure starting from every non-excluded HEAD worktree module.
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    for seed in non_excluded_seeds {
+        if visited.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(cur_path) = queue.pop_front() {
+        let src = fs::read_to_string(&cur_path)
+            .map_err(|e| format!("read_lean_closure_failed({}: {e})", cur_path.display()))?;
+        let header = crate::module_builder::parse_header_info(&src);
+        if header.header_error.is_some() {
+            return Err(format!(
+                "header_error_in_closure(first_offending_file={})",
+                rel_path_from_dir(&cur_path, canon_project)
+            ));
+        }
+        // Condition 3b: fail closed if any reachable module invokes `include_dir`.
+        if splitter::source_uses_include_dir(&src) {
+            return Err(format!(
+                "include_dir_in_closure(first_offending_file={})",
+                rel_path_from_dir(&cur_path, canon_project)
+            ));
+        }
+        for imp in &header.imports {
+            if cand_mods.contains(imp) {
+                return Err(format!(
+                    "excluded_lean_imported(module={imp}, importer={})",
+                    rel_path_from_dir(&cur_path, canon_project)
+                ));
+            }
+            if let Some(dep_files) = all_local_mod_files.get(imp) {
+                for dep_f in dep_files {
+                    if cand_canon_paths.contains(dep_f) {
+                        return Err(format!(
+                            "excluded_lean_imported(module={imp}, importer={})",
+                            rel_path_from_dir(&cur_path, canon_project)
+                        ));
+                    }
+                    if visited.insert(dep_f.clone()) {
+                        queue.push_back(dep_f.clone());
+                    }
+                }
+            }
+        }
+    }
+    Ok(cand_canon_paths)
+}
+
 /// Fail-closed check proving that `base` and `HEAD` (including the live worktree) have
 /// identical statement inputs in trusted mode, allowing `pr-verify` to skip the `base`
 /// disposable-snapshot build while still auditing `HEAD` and computing `csimp_entries`.
@@ -10309,6 +10874,8 @@ fn statement_inputs_identical_with_policy_and_diag(
 
     let mut all_changed_repo_paths: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    let mut tracked_or_committed_changed_paths: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     for entries in [&base_head_diff, &head_wt_diff, &head_idx_diff] {
         for (old_mode, new_mode, rel_path) in entries {
             if is_disallowed_git_mode_for_fastpath(old_mode)
@@ -10321,6 +10888,7 @@ fn statement_inputs_identical_with_policy_and_diag(
                     )),
                 );
             }
+            tracked_or_committed_changed_paths.insert(rel_path.clone());
             all_changed_repo_paths.insert(rel_path.clone());
         }
     }
@@ -10451,6 +11019,7 @@ fn statement_inputs_identical_with_policy_and_diag(
 
     let mut all_changed_abs: Vec<(PathBuf, Option<PathBuf>)> =
         Vec::with_capacity(all_changed_repo_paths.len());
+    let mut candidate_untracked_lean_files: Vec<(String, PathBuf)> = Vec::new();
     for rel_path in &all_changed_repo_paths {
         let p = Path::new(rel_path);
         if p.file_name().and_then(|s| s.to_str()).is_some_and(|fname| {
@@ -10481,12 +11050,17 @@ fn statement_inputs_identical_with_policy_and_diag(
         if p.extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("lean"))
         {
-            return (
-                Some(false),
-                Some(format!(
-                    "lean_file_changed(first_offending_file={rel_path})"
-                )),
-            );
+            if tracked_or_committed_changed_paths.contains(rel_path)
+                || policy.base_config_excludes.is_empty()
+            {
+                return (
+                    Some(false),
+                    Some(format!(
+                        "lean_file_changed(first_offending_file={rel_path})"
+                    )),
+                );
+            }
+            candidate_untracked_lean_files.push((rel_path.clone(), abs.clone()));
         }
         let canon_abs = fs::canonicalize(&abs).ok();
         if pkg_roots.iter().any(|pr| {
@@ -10510,6 +11084,22 @@ fn statement_inputs_identical_with_policy_and_diag(
         }
         all_changed_abs.push((abs, canon_abs));
     }
+    let exempted_untracked_lean_canon_paths = if candidate_untracked_lean_files.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        match verify_untracked_lean_files_safely_base_excluded(
+            &canon_repo,
+            &canon_project,
+            base,
+            cur_cfg,
+            base_pkg_cfg.as_ref(),
+            policy,
+            &candidate_untracked_lean_files,
+        ) {
+            Ok(exempted) => exempted,
+            Err(why) => return (Some(false), Some(why)),
+        }
+    };
 
     // Guard (d) & host-effects soundness gate:
     // 1. Verify no dependency package has untrusted elaboration host effects.
@@ -10588,6 +11178,13 @@ fn statement_inputs_identical_with_policy_and_diag(
         }
     }
     for lean_path in lean_files {
+        if !exempted_untracked_lean_canon_paths.is_empty()
+            && fs::canonicalize(&lean_path)
+                .map(|c| exempted_untracked_lean_canon_paths.contains(&c))
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let rel_lean = rel_path_from_dir(&lean_path, &canon_project);
         let Ok(src) = fs::read_to_string(&lean_path) else {
             return (
@@ -10793,6 +11390,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
     let statement_scope = relative_scope.as_deref();
     let trusted_statement_build = |proj: &Path,
                                    is_disposable_snapshot: bool,
+                                   is_baseline: bool,
                                    extra_seed_project: Option<&Path>|
      -> Result<()> {
         let pkg = crate::module_builder::resolve_package_config(proj, true)?;
@@ -10858,11 +11456,29 @@ fn kernel_statement_changes_and_csimp_with_trust(
         let mut temp_store = TurboStore::open(Some(&store.root))?;
         if is_disposable_snapshot {
             if let Some(ref src_cfg) = trusted_cfg {
-                let _ = crate::module_builder::seed_verified_fresh_modules_into_disposable_snapshot(
+                let seed_label = if is_baseline {
+                    "worktree_to_baseline_seed"
+                } else {
+                    "worktree_to_head_seed"
+                };
+                match crate::module_builder::seed_verified_fresh_modules_into_disposable_snapshot_with_diag(
                     src_cfg,
                     proj,
                     &owned_targets,
-                );
+                ) {
+                    Ok((seeded_n, skip_why)) => {
+                        if seeded_n > 0 {
+                            eprintln!("[turbo-lean] {seed_label}: seeded_modules={seeded_n}");
+                        } else if let Some(why) = skip_why {
+                            eprintln!("[turbo-lean] {seed_label}: seeded_modules=0 ({why})");
+                        } else {
+                            eprintln!("[turbo-lean] {seed_label}: seeded_modules=0");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[turbo-lean] {seed_label} skipped: err={err}");
+                    }
+                }
             }
             if let Some(base_seed_proj) = extra_seed_project {
                 match crate::module_builder::resolve_project_config_with_trust(
@@ -10957,9 +11573,11 @@ fn kernel_statement_changes_and_csimp_with_trust(
             true
         } else if is_disposable_snapshot {
             // Emit Lake sidecars (`.olean.hash`, `.trace`) when building `baseline`
-            // (`extra_seed_project.is_none()`) so `head_snapshot` can cryptographically verify
-            // and seed unchanged pure `.olean`s from `baseline` if `try_head_overlay` falls back.
-            let emit_sidecars = extra_seed_project.is_none();
+            // so `head_snapshot` can cryptographically verify and seed unchanged pure `.olean`s
+            // from `baseline` if `try_head_overlay` falls back.
+            // Part 3b: allow prebuilt dep packages ONLY on the baseline disposable build (head
+            // stays strictly untouched with `allow_prebuilt_dep_pkgs = false`).
+            let emit_sidecars = is_baseline;
             match crate::module_builder::build_project_modules_native_with_options(
                 &mut temp_store,
                 proj,
@@ -10970,6 +11588,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 true,
                 None,
                 emit_sidecars,
+                is_baseline,
             ) {
                 Ok(_) => true,
                 Err(err) => {
@@ -10981,34 +11600,51 @@ fn kernel_statement_changes_and_csimp_with_trust(
             false
         };
         if native_ok && !standalone.is_empty() {
-            native_ok = compile_standalone_statement_modules(
+            if let Err(err) = compile_standalone_statement_modules(
                 proj,
                 &pkg,
                 &lib_dir,
                 standalone,
                 false,
                 Some(&mut temp_store),
-            )
-            .is_ok();
+            ) {
+                eprintln!("[turbo-lean] compile_standalone_statement_modules failed: {err}");
+                native_ok = false;
+            }
         }
-        let all_built = native_ok
-            && statement_source_modules_with_trust(proj, &pkg, statement_scope, false)?
-                .values()
-                .all(|(source, root)| {
-                    let is_mod = fs::read_to_string(source)
-                        .map(|s| crate::module_builder::parse_header_info(&s).is_module)
-                        .unwrap_or(false);
-                    source
-                        .strip_prefix(root)
-                        .map(|rel| {
-                            standalone_artifacts_present_on_disk(
-                                &lib_dir.join(rel).with_extension("olean"),
-                                is_mod,
-                            )
-                        })
-                        .unwrap_or(false)
-                });
+        let mut missing_mods: Vec<String> = Vec::new();
+        if native_ok {
+            for (mod_name, (source, root)) in
+                statement_source_modules_with_trust(proj, &pkg, statement_scope, false)?
+            {
+                let is_mod = fs::read_to_string(&source)
+                    .map(|s| crate::module_builder::parse_header_info(&s).is_module)
+                    .unwrap_or(false);
+                let present = source
+                    .strip_prefix(&root)
+                    .map(|rel| {
+                        standalone_artifacts_present_on_disk(
+                            &lib_dir.join(rel).with_extension("olean"),
+                            is_mod,
+                        )
+                    })
+                    .unwrap_or(false);
+                if !present {
+                    missing_mods.push(mod_name);
+                }
+            }
+        }
+        let all_built = native_ok && missing_mods.is_empty();
         if !all_built {
+            if !missing_mods.is_empty() {
+                eprintln!(
+                    "[turbo-lean] baseline_native_fallback: all_built=false (missing={missing_mods:?})"
+                );
+            } else {
+                eprintln!(
+                    "[turbo-lean] baseline_native_fallback: all_built=false (native_ok=false)"
+                );
+            }
             stock_statement_build_with_trust(proj, statement_scope, false)?;
         }
         Ok(())
@@ -11105,7 +11741,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     seed_base_statement_dependencies(&base_project, project, cfg, false, false)?;
                 }
             }
-            trusted_statement_build(&base_project, true, None)?;
+            trusted_statement_build(&base_project, true, true, None)?;
         }
         let computed = built_kernel_statements_with_trust(
             &base_project,
@@ -11670,6 +12306,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 trusted_statement_build(
                     &head_project,
                     head_snapshot.is_some(),
+                    false,
                     baseline_seed_proj.as_deref(),
                 )?;
                 drop(baseline_snapshot);
@@ -15067,6 +15704,7 @@ end Fixture
             unsafe_decls: vec!["*".into()],
             implemented_by: vec!["*".into()],
             excludes: Vec::new(),
+            base_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
         };
@@ -24136,15 +24774,26 @@ end ParityNs
             "clean worktree at base must pass statement_inputs_identical"
         );
 
-        // Even untracked `.lean` files matched by `[project] exclude` must fail closed (F4: a
-        // tracked module could import them).
+        // Untracked `.lean` files matched by base-pinned `[project] exclude` are exempted ONLY
+        // when unimported (F4), non-overlapping with non-excluded Lake globs/inputs, and absent
+        // from `--base`.
         let excl_root = tree.project.join("PrintAxioms.lean");
         fs::write(&excl_root, "theorem gen_print : True := trivial\n")?;
         assert_eq!(
             statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
-            Some(false),
-            "untracked .lean file must fail closed even when matched by [project] exclude"
+            Some(true),
+            "untracked unimported base-excluded PrintAxioms.lean must be safely exempted"
         );
+        // F4: if a tracked non-excluded module imports `PrintAxioms`, it MUST fail closed.
+        let main_path = tree.project.join("P/Main.lean");
+        let orig_main = fs::read_to_string(&main_path)?;
+        fs::write(&main_path, "import PrintAxioms\ntheorem ok : True := trivial\n")?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(false),
+            "F4: excluded untracked file imported by tracked module must fail closed"
+        );
+        fs::write(&main_path, orig_main)?;
         fs::remove_file(&excl_root)?;
 
         let untracked = tree.project.join("P/Untracked.lean");
@@ -26318,6 +26967,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 unsafe_decls: Vec::new(),
                 implemented_by: Vec::new(),
                 excludes: Vec::new(),
+                base_config_excludes: Vec::new(),
                 host_effects: Vec::new(),
                 trust_pure_elab: vec!["Verity.Macro.*".into()],
             };
@@ -26569,6 +27219,527 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             assert!(
                 !dst_snap.join(".lake/build/lib/lean/Root/UsesBad.olean").exists(),
                 "transitive importer Root.UsesBad of host-effect module must NOT be seeded"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Part 2: F4-safe exemption for untracked/gitignored base-excluded `.lean` files
+    /// (`PrintAxioms.lean`) and every negative bypass (direct/transitive import, `include_str`,
+    /// Lake glob overlap, higher-precedence `src_dir` shadowing, HEAD-only exclude, tracked file).
+    #[test]
+    fn test_part2_untracked_base_excluded_lean_exemption_and_negative_bypasses() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tree = LakeTree::new(
+            "part2_excl_lean",
+            &[("P/Main.lean", "theorem ok : True := trivial\n")],
+        )?;
+        fs::write(
+            tree.project.join(".gitignore"),
+            ".lake/\nPrintAxioms.lean\n",
+        )?;
+        fs::write(
+            tree.project.join("turbo-lean.toml"),
+            "[project]\nexclude = [\"PrintAxioms.lean\", \"P/Sneaky.lean\", \"ExtraExcl/**\"]\n",
+        )?;
+        git_init_and_commit(&tree.project, "base")?;
+        let base_sha = git_rev_head(&tree.project)?;
+        let store = TurboStore::open(Some(&tree.root.join("cache")))?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+
+        // 1. Safe exemption: gitignored, base-excluded, unimported, non-overlapping PrintAxioms.lean
+        let pa = tree.project.join("PrintAxioms.lean");
+        fs::write(&pa, "#print axioms ok\n")?;
+        assert_eq!(
+            statement_inputs_identical(&store, &tree.project, &tree.project, &base_sha, &cfg),
+            Some(true),
+            "gitignored unimported base-excluded PrintAxioms.lean must hit fast path"
+        );
+        fs::remove_file(&pa)?;
+
+        // 2. Negative bypass: excluded file overlaps non-excluded Lake glob (`P.+`) -> MUST reject
+        let sneaky = tree.project.join("P/Sneaky.lean");
+        fs::write(&sneaky, "axiom sneak : False\n")?;
+        let (res, diag) = statement_inputs_identical_with_policy_and_diag(
+            &store,
+            &tree.project,
+            &tree.project,
+            &base_sha,
+            &cfg,
+            &StatementPolicy::at(&tree.project, &base_sha),
+        );
+        assert_eq!(
+            res,
+            Some(false),
+            "excluded file inside non-excluded Lake glob P.+ must fail closed (diag={diag:?})"
+        );
+        fs::remove_file(&sneaky)?;
+
+        // 3. Negative bypass: non-excluded module uses `include_str` targeting `PrintAxioms.lean`
+        let dir_inc = make_temp_test_dir("part2_excl_include_str");
+        let run_inc = || -> Result<()> {
+            let proj = dir_inc.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"incfix\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+            )?;
+            fs::write(
+                proj.join("P/Main.lean"),
+                "def s : String := include_str \"../PrintAxioms.lean\"\n",
+            )?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[project]\nexclude = [\"PrintAxioms.lean\"]\n",
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_inc = git_rev_head(&proj)?;
+            let cfg_inc = crate::module_builder::resolve_project_config(&proj)?;
+            fs::write(proj.join("PrintAxioms.lean"), "hello\n")?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_inc, &cfg_inc),
+                Some(false),
+                "include_str referencing excluded untracked .lean file must fail closed"
+            );
+            Ok(())
+        };
+        let inc_res = run_inc();
+        let _ = fs::remove_dir_all(&dir_inc);
+        inc_res?;
+
+        // 4. Negative bypass: transitive import through another excluded file
+        //    `P/Main.lean` -> `HelperExcl.lean` -> `PrintAxioms.lean`
+        let dir_trans = make_temp_test_dir("part2_excl_transitive_imp");
+        let run_trans = || -> Result<()> {
+            let proj = dir_trans.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"transfix\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+            )?;
+            fs::write(
+                proj.join("HelperExcl.lean"),
+                "import PrintAxioms\ndef h : Nat := 1\n",
+            )?;
+            fs::write(
+                proj.join("P/Main.lean"),
+                "import HelperExcl\ntheorem ok : True := trivial\n",
+            )?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[project]\nexclude = [\"PrintAxioms.lean\", \"HelperExcl.lean\"]\n",
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_trans = git_rev_head(&proj)?;
+            let cfg_trans = crate::module_builder::resolve_project_config(&proj)?;
+            fs::write(proj.join("PrintAxioms.lean"), "axiom sneak : False\n")?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_trans, &cfg_trans),
+                Some(false),
+                "transitive import of excluded untracked PrintAxioms.lean must fail closed"
+            );
+            Ok(())
+        };
+        let trans_res = run_trans();
+        let _ = fs::remove_dir_all(&dir_trans);
+        trans_res?;
+
+        // 5. Negative bypass: higher-precedence / cross-`src_dir` shadowing
+        let dir_shadow = make_temp_test_dir("part2_excl_shadow");
+        let run_shadow = || -> Result<()> {
+            let proj = dir_shadow.join("proj");
+            fs::create_dir_all(proj.join("src_a/P"))?;
+            fs::create_dir_all(proj.join("src_b/P"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"shadow\"\ndefaultTargets = [\"P\"]\n\
+                 [[lean_lib]]\nname = \"P\"\nsrcDir = \"src_a\"\nglobs = [\"P.+\"]\n\
+                 [[lean_lib]]\nname = \"ShadowLib\"\nsrcDir = \"src_b\"\nglobs = [\"Q.+\"]\n",
+            )?;
+            fs::write(
+                proj.join("src_a/P/Main.lean"),
+                "theorem ok : True := trivial\n",
+            )?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[project]\nexclude = [\"src_b/P/Main.lean\"]\n",
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_sh = git_rev_head(&proj)?;
+            let cfg_sh = crate::module_builder::resolve_project_config(&proj)?;
+            // Untracked excluded file in `src_b/P/Main.lean` shares module name `P.Main` with
+            // non-excluded `src_a/P/Main.lean` across `src_dir` roots -> MUST fail closed!
+            fs::write(
+                proj.join("src_b/P/Main.lean"),
+                "axiom shadowed : False\n",
+            )?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_sh, &cfg_sh),
+                Some(false),
+                "excluded untracked file shadowing same-named module in another srcDir must fail closed"
+            );
+            Ok(())
+        };
+        let sh_res = run_shadow();
+        let _ = fs::remove_dir_all(&dir_shadow);
+        sh_res?;
+
+        // 6. Negative bypass: excluded ONLY in HEAD's `turbo-lean.toml` (not at `--base`)
+        let tree_head_excl = LakeTree::new(
+            "part2_excl_head_only",
+            &[("P/Main.lean", "theorem ok : True := trivial\n")],
+        )?;
+        git_init_and_commit(&tree_head_excl.project, "base")?;
+        let base_he = git_rev_head(&tree_head_excl.project)?;
+        fs::write(
+            tree_head_excl.project.join("turbo-lean.toml"),
+            "[project]\nexclude = [\"PrintAxioms.lean\"]\n",
+        )?;
+        fs::write(
+            tree_head_excl.project.join("PrintAxioms.lean"),
+            "theorem gen : True := trivial\n",
+        )?;
+        let cfg_he = crate::module_builder::resolve_project_config(&tree_head_excl.project)?;
+        assert_eq!(
+            statement_inputs_identical(
+                &store,
+                &tree_head_excl.project,
+                &tree_head_excl.project,
+                &base_he,
+                &cfg_he
+            ),
+            Some(false),
+            "HEAD-only exclude must NOT exempt untracked PrintAxioms.lean"
+        );
+
+        // 7. Negative bypass: excluded library that IS a default target must NOT be skipped
+        //    during Lake glob overlap checks.
+        let dir_excl_default = make_temp_test_dir("part2_excl_default_lib");
+        let run_excl_default = || -> Result<()> {
+            let proj = dir_excl_default.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::create_dir_all(proj.join("ExclDefault"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"excldef\"\ndefaultTargets = [\"P\", \"ExclDefault\"]\n\
+                 [[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n\
+                 [[lean_lib]]\nname = \"ExclDefault\"\nglobs = [\"ExclDefault.+\"]\n",
+            )?;
+            fs::write(proj.join("P/Main.lean"), "theorem ok : True := trivial\n")?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[project]\nexclude = [\"ExclDefault\", \"ExclDefault/**\"]\n",
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_ed = git_rev_head(&proj)?;
+            let cfg_ed = crate::module_builder::resolve_project_config(&proj)?;
+            fs::write(
+                proj.join("ExclDefault/Gen.lean"),
+                "axiom sneaky_default : False\n",
+            )?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_ed, &cfg_ed),
+                Some(false),
+                "untracked file inside an excluded library that is a defaultTarget must fail closed"
+            );
+            Ok(())
+        };
+        let ed_res = run_excl_default();
+        let _ = fs::remove_dir_all(&dir_excl_default);
+        ed_res?;
+
+        // 8. Negative bypass: reachable module uses `include_dir` -> must fail closed even for
+        //    an untracked base-excluded unimported `PrintAxioms.lean`.
+        let dir_inc_dir = make_temp_test_dir("part2_excl_include_dir");
+        let run_inc_dir = || -> Result<()> {
+            let proj = dir_inc_dir.join("proj");
+            fs::create_dir_all(proj.join("P"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"incdir\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+            )?;
+            fs::write(
+                proj.join("P/Main.lean"),
+                "def d := include_dir \".\"\n",
+            )?;
+            fs::write(
+                proj.join("turbo-lean.toml"),
+                "[project]\nexclude = [\"PrintAxioms.lean\"]\n",
+            )?;
+            git_init_and_commit(&proj, "base")?;
+            let base_id = git_rev_head(&proj)?;
+            let cfg_id = crate::module_builder::resolve_project_config(&proj)?;
+            fs::write(proj.join("PrintAxioms.lean"), "theorem gen : True := trivial\n")?;
+            assert_eq!(
+                statement_inputs_identical(&store, &proj, &proj, &base_id, &cfg_id),
+                Some(false),
+                "include_dir in reachable module must fail closed for untracked base-excluded .lean"
+            );
+            Ok(())
+        };
+        let id_res = run_inc_dir();
+        let _ = fs::remove_dir_all(&dir_inc_dir);
+        id_res?;
+        Ok(())
+    }
+
+    /// Part 3c + C4: defense-in-depth rejects `unsafeCast`/`ptrAddrUnsafe`/`lcProof`,
+    /// `StatementPolicyEnvGuard` clears inherited env vars, and BOTH `compute_module_cas_key_with_dynlibs`
+    /// and `standalone_statement_olean_action_key` rotate when `trust_pure_elab` changes.
+    #[test]
+    fn test_part3c_c4_defense_in_depth_and_cas_key_rotation_on_trust_pure_elab() -> Result<()> {
+        use crate::worktree_test_support::LakeTree;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for bad_tok in ["unsafeCast", "ptrAddrUnsafe", "lcProof"] {
+            let src = format!(
+                "import Lean\nelab \"my_cmd\" : command => pure ()\nunsafe def sneak (x : Nat) : Nat := {bad_tok} x\n"
+            );
+            assert!(
+                splitter::source_violates_pure_elab_defense_in_depth(&src, true, true),
+                "defense-in-depth must reject {bad_tok}"
+            );
+        }
+
+        let tree = LakeTree::new(
+            "part3c_c4_cas_rot",
+            &[("P/Macro.lean", "def x : Nat := 1\n")],
+        )?;
+        let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
+        let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], false)?;
+        let node = dag
+            .nodes
+            .get("P.Macro")
+            .context("P.Macro node missing from DAG")?;
+        let dep_digests: Vec<(String, String)> = Vec::new();
+
+        // Inherited `TURBO_LEAN_PURE_ELAB_TRUST` must be cleared by `StatementPolicyEnvGuard`.
+        std::env::set_var("TURBO_LEAN_PURE_ELAB_TRUST", "P.*");
+        let pol_empty = StatementPolicy {
+            axioms: splitter::allowed_axioms_with_extra(&[]),
+            csimp: Vec::new(),
+            unsafe_decls: Vec::new(),
+            implemented_by: Vec::new(),
+            excludes: Vec::new(),
+            base_config_excludes: Vec::new(),
+            host_effects: Vec::new(),
+            trust_pure_elab: Vec::new(),
+        };
+        let pol_trusted = StatementPolicy {
+            trust_pure_elab: vec!["P.Macro".into()],
+            ..pol_empty.clone()
+        };
+        let pol_other = StatementPolicy {
+            trust_pure_elab: vec!["P.Other.*".into()],
+            ..pol_empty.clone()
+        };
+
+        let key_empty = {
+            let _g = StatementPolicyEnvGuard::enter(&pol_empty);
+            assert!(
+                std::env::var_os("TURBO_LEAN_PURE_ELAB_TRUST").is_none(),
+                "StatementPolicyEnvGuard must scrub inherited TURBO_LEAN_PURE_ELAB_TRUST"
+            );
+            assert!(!splitter::pure_elab_trusted("P.Macro"));
+            crate::module_builder::compute_module_cas_key_with_dynlibs(
+                &cfg,
+                node,
+                &dep_digests,
+                false,
+                &[],
+            )?
+        };
+        let key_trusted = {
+            let _g = StatementPolicyEnvGuard::enter(&pol_trusted);
+            assert!(splitter::pure_elab_trusted("P.Macro"));
+            crate::module_builder::compute_module_cas_key_with_dynlibs(
+                &cfg,
+                node,
+                &dep_digests,
+                false,
+                &[],
+            )?
+        };
+        let key_other = {
+            let _g = StatementPolicyEnvGuard::enter(&pol_other);
+            crate::module_builder::compute_module_cas_key_with_dynlibs(
+                &cfg,
+                node,
+                &dep_digests,
+                false,
+                &[],
+            )?
+        };
+        assert_ne!(
+            key_empty, key_trusted,
+            "C4: module CAS key MUST rotate when trust_pure_elab changes from [] to [P.Macro]"
+        );
+        assert_ne!(
+            key_trusted, key_other,
+            "C4: module CAS key MUST rotate when trust_pure_elab changes from [P.Macro] to [P.Other.*]"
+        );
+
+        // Standalone CAS key: pure elab denied when untrusted, allowed & rotated when trusted.
+        let standalone_src = "import Lean\nelab \"pure_cmd\" : command => pure ()\n";
+        let standalone_none = {
+            let _g = StatementPolicyEnvGuard::enter(&pol_empty);
+            standalone_statement_olean_action_key(
+                &cfg,
+                &cfg.root_pkg,
+                "P.Macro",
+                Path::new("P/Macro.lean"),
+                standalone_src,
+                &[],
+                None,
+            )
+        };
+        assert!(
+            standalone_none.is_none(),
+            "standalone pure-elab module must NOT get CAS key when trust_pure_elab=[]"
+        );
+        let standalone_k1 = {
+            let _g = StatementPolicyEnvGuard::enter(&pol_trusted);
+            standalone_statement_olean_action_key(
+                &cfg,
+                &cfg.root_pkg,
+                "P.Macro",
+                Path::new("P/Macro.lean"),
+                standalone_src,
+                &[],
+                None,
+            )
+        };
+        let pol_trusted_wide = StatementPolicy {
+            trust_pure_elab: vec!["P.*".into()],
+            ..pol_empty.clone()
+        };
+        let standalone_k2 = {
+            let _g = StatementPolicyEnvGuard::enter(&pol_trusted_wide);
+            standalone_statement_olean_action_key(
+                &cfg,
+                &cfg.root_pkg,
+                "P.Macro",
+                Path::new("P/Macro.lean"),
+                standalone_src,
+                &[],
+                None,
+            )
+        };
+        assert!(
+            standalone_k1.is_some() && standalone_k2.is_some(),
+            "standalone pure-elab module must get CAS key when allowlisted by trust_pure_elab"
+        );
+        assert_ne!(
+            standalone_k1, standalone_k2,
+            "C4: standalone CAS key must rotate when trust_pure_elab patterns change"
+        );
+        std::env::remove_var("TURBO_LEAN_PURE_ELAB_TRUST");
+        Ok(())
+    }
+
+    /// Part 3d + C5: single `lake build` in `stock_statement_build_with_trust` schedules default
+    /// targets (including those whose `needs`/input targets lie outside the statement modules) and
+    /// input-bearing targets strictly BEFORE `+<Mod>:olean`.
+    #[test]
+    fn test_part3d_c5_single_lake_build_includes_default_target_needs_before_olean() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = make_temp_test_dir("part3d_c5_default_needs");
+        let run = || -> Result<()> {
+            let proj = dir.join("proj");
+            fs::create_dir_all(proj.join("DefaultLib"))?;
+            fs::create_dir_all(proj.join("StmtLib"))?;
+            fs::write(
+                proj.join("lean-toolchain"),
+                include_str!("../../../lean/lean-toolchain"),
+            )?;
+            fs::write(proj.join("data.txt"), "hello-c5\n")?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\n\n\
+                 package «c5fix»\n\n\
+                 input_file myData where\n  path := \"data.txt\"\n\n\
+                 @[default_target]\n\
+                 lean_lib «DefaultLib» where\n  needs := #[myData]\n\n\
+                 lean_lib «StmtLib» where\n  globs := #[.submodules `StmtLib]\n",
+            )?;
+            fs::write(
+                proj.join("DefaultLib.lean"),
+                "def d : String := include_str \"data.txt\"\n",
+            )?;
+            fs::write(
+                proj.join("StmtLib/Main.lean"),
+                "theorem stmt_ok : True := trivial\n",
+            )?;
+            let pkg = crate::module_builder::resolve_package_config(&proj, true)?;
+            // Simulate `DefaultLib` being excluded from statement modules (only `StmtLib.Main` is
+            // in `modules`), so `DefaultLib` and its `needs := #[myData]` are outside `modules`.
+            let mut mods = BTreeMap::new();
+            mods.insert(
+                "StmtLib.Main".to_string(),
+                (proj.join("StmtLib/Main.lean"), proj.clone()),
+            );
+            let empty_assurance = std::collections::HashSet::new();
+            let (lake_targets, standalone) = compute_stock_statement_lake_targets(
+                &proj,
+                &pkg,
+                mods,
+                None,
+                false,
+                &empty_assurance,
+            );
+            assert!(standalone.is_empty());
+            let default_idx = lake_targets
+                .iter()
+                .position(|t| t == "DefaultLib")
+                .context("C5: default target DefaultLib (with needs outside statement modules) must be scheduled")?;
+            let olean_idx = lake_targets
+                .iter()
+                .position(|t| t == "+StmtLib.Main:olean")
+                .context("+StmtLib.Main:olean must be scheduled")?;
+            assert!(
+                default_idx < olean_idx,
+                "C5: default/input-bearing targets must precede +<Mod>:olean (got {lake_targets:?})"
+            );
+            // Actually execute the single `lake build` via `stock_statement_build_with_trust` and
+            // confirm BOTH `DefaultLib.olean` (with its `myData` input) and `StmtLib/Main.olean`
+            // are built!
+            stock_statement_build_with_trust(&proj, None, false)?;
+            assert!(
+                proj.join(".lake/build/lib/lean/DefaultLib.olean").is_file(),
+                "C5: single lake build must build default target DefaultLib"
+            );
+            assert!(
+                proj.join(".lake/build/lib/lean/StmtLib/Main.olean").is_file(),
+                "C5: single lake build must build statement module StmtLib.Main"
             );
             Ok(())
         };
