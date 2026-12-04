@@ -270,6 +270,30 @@ theorem envIn_funcs_none {lenv : LEnv} (hfuncs : ∀ f, lenv.funcs f = none)
     show (if (lenv.vals dx).isSome then lenv.withCtor dx cname else lenv).funcs f = none
     split <;> exact hfuncs f
 
+/-- H3.2-C12-SHARED: the failed-`.ctorAlt` environment keeps the (empty) legacy call
+    table: the pointwise-`none` mirror of `funcsRel_ctorAltNo`. -/
+theorem ctorAltNo_funcs_none {lenv : LEnv} (hfuncs : ∀ f, lenv.funcs f = none)
+    (discr? : Option Lean.FVarId) (cname : Lean.Name) :
+    ∀ f : Lean.Name, (lenv.ctorAltNo discr? cname).funcs f = none := by
+  intro f
+  cases discr? with
+  | none => exact hfuncs f
+  | some dx => dsimp only [LEnv.ctorAltNo]; split <;> exact hfuncs f
+
+/-- H3.2-C12-SHARED: the catch-all `.default` environment keeps the (empty) legacy call
+    table: the pointwise-`none` mirror of `funcsRel_defaultEnv`. -/
+theorem defaultEnv_funcs_none {lenv : LEnv} (hfuncs : ∀ f, lenv.funcs f = none)
+    (ctx : RealBridgeCtx) (discr? : Option Lean.FVarId) :
+    ∀ f : Lean.Name, (lenv.defaultEnv ctx discr?).funcs f = none := by
+  intro f
+  cases discr? with
+  | none => exact hfuncs f
+  | some dx =>
+    dsimp only [LEnv.defaultEnv]
+    split
+    · split <;> exact hfuncs f
+    · exact hfuncs f
+
 /-- Every `.call` that `evalExpr` interprets successfully names a runtime intrinsic
     (read off its name chain: extern calls and unknown names error), so the call resolves
     to no entry of ANY function environment — the intrinsic filter inside `callTarget?`
@@ -527,7 +551,9 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
              | some dv => st.setActiveCtor dv info.name | none => st)
             (.inl c) with
           | Except.ok (c0, stOut) =>
-            Except.ok (c0, ({ stOut with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls } : RealBridgeState))
+            Except.ok (c0,
+                ({ stOut with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
+                : RealBridgeState))
           | Except.error e => Except.error e) = Except.ok (code, st') at h_lower
         cases hc : lowerImpureStepPure fuel ctx
             (match discr?.bind st.lookupFVar? with
@@ -541,12 +567,14 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
               (envIn_funcs_none hfuncs discr? info.name) hc h_eval)
       | default c =>
         exact evalCodeF_fuel_mono_step Φ fuel code venv hst v hst'
-          (ih st st' lenv venv hst hst' v (.inl c) code hinv hfuncs h_lower h_eval)
+          (ih _ st' _ venv hst hst' v (.inl c) code (default_env_inv ctx st lenv venv discr? hinv hdiscr)
+            (defaultEnv_funcs_none hfuncs ctx discr?) h_lower h_eval)
     | cons alt2 rest2 =>
       cases alt with
       | default c =>
         exact evalCodeF_fuel_mono_step Φ fuel code venv hst v hst'
-          (ih st st' lenv venv hst hst' v (.inl c) code hinv hfuncs h_lower h_eval)
+          (ih _ st' _ venv hst hst' v (.inl c) code (default_env_inv ctx st lenv venv discr? hinv hdiscr)
+            (defaultEnv_funcs_none hfuncs ctx discr?) h_lower h_eval)
       | ctorAlt info c _ =>
         dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
         dsimp only at h_eval
@@ -560,17 +588,24 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
             rw [h1] at h_lower; rcases p1 with ⟨yesCode, st1⟩; dsimp only at h_lower
             rcases lowerImpureStepPure_mono fuel ctx st st1 (.inl c) yesCode h1 with ⟨hn1, ht1⟩
             have hinv1R : BridgeStateInv
-                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 lenv venv :=
               bridgeInv_ext st _ lenv venv hinv hn1 (fun u hu => ht1 u hu) rfl (fun _ _ => rfl) rfl
+            have hinvNo : BridgeStateInv
+                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
+                (lenv.ctorAltNo discr? info.name) venv := by
+              have h0 := ctorAltNo_env_inv st
+                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
+                  lenv venv discr? info.name hinv hinv1R rfl hdiscr
+              rw [hD] at h0; exact h0
             cases h2 : lowerImpureStepPure fuel ctx
-                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) with
             | error _ => rw [h2] at h_lower; exact nomatch h_lower
             | ok p2 =>
               rw [h2] at h_lower; rcases p2 with ⟨noCode, st2⟩; dsimp only at h_lower
               rcases lowerImpureStepPure_mono fuel ctx
-                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                   st2 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode h2 with ⟨hn2, _⟩
               have hgeBase : st.nextVarId ≤ st2.nextVarId := Nat.le_trans hn1 hn2
               have hyes : ∀ venvY, (∀ u, u < st2.nextVarId → venvY u = venv u) →
@@ -587,16 +622,18 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
                       (fun u hu => hge u (Nat.lt_of_lt_of_le hu hgeBase)))
                     (envIn_funcs_none hfuncs discr? info.name) h1 hev)
               have hno : ∀ venvN, (∀ u, u < st2.nextVarId → venvN u = venv u) →
-                  evalStepF Δ fuel ctx lenv hst (.inr (cond, isBool, idx + 1, discr?, alt2 :: rest2)) =
+                  evalStepF Δ fuel ctx (lenv.ctorAltNo discr? info.name) hst
+                      (.inr (cond, isBool, idx + 1, discr?, alt2 :: rest2)) =
                     .ok (v, hst') →
                   evalCodeF Φ (fuel + 1) venvN hst noCode = .ok (v, hst') := by
                 intro venvN hge hev
                 exact evalCodeF_fuel_mono_step Φ fuel noCode venvN hst v hst'
-                  (ih { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
-                    st2 lenv venvN hst hst' v
+                  (ih { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
+                    st2 (lenv.ctorAltNo discr? info.name) venvN hst hst' v
                     (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode
-                    (bridgeInv_venv_agree _ lenv venv venvN hinv1R
-                      (fun u hu => hge u (Nat.lt_of_lt_of_le hu hn2))) hfuncs h2
+                    (bridgeInv_venv_agree _ _ venv venvN hinvNo
+                      (fun u hu => hge u (Nat.lt_of_lt_of_le hu hn2)))
+                    (ctorAltNo_funcs_none hfuncs discr? info.name) h2
                     ⟨Nat.lt_of_lt_of_le hcondLt hn1, fun dx hdx => by
                       have := hdiscr dx hdx
                       change (st.lookupFVar? dx).isSome = true at this
@@ -606,7 +643,7 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
                        change lnirTypeEq (st1.getVarType condVar) .i1 = true at h
                        rw [hty1R] at h; exact h),
                      cond, by rw [hge condVar (Nat.lt_of_lt_of_le hcondLt hgeBase)]; exact hcondV, hev⟩)
-              exact tag_branch_soundF Δ Φ fuel ctx lenv
+              exact tag_branch_soundF Δ Φ fuel ctx (lenv.ctorAltNo discr? info.name)
                 (match discr? with
                  | some dx => if (lenv.vals dx).isSome then lenv.withCtor dx info.name else lenv
                  | none => lenv)
@@ -623,18 +660,31 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
             rcases lowerImpureStepPure_mono fuel ctx stIn st1 (.inl c) yesCode h1 with ⟨hn1, ht1⟩
             have hbase1 : st.nextVarId ≤ st1.nextVarId := hn1
             have hinv1R : BridgeStateInv
-                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 lenv venv :=
               bridgeInv_ext st _ lenv venv hinv hbase1
                 (fun u hu => ht1 u hu) rfl (fun _ _ => rfl) rfl
+            have hinvNo : BridgeStateInv
+                (({ st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor,
+                             jpDecls := st.jpDecls, excluded := st.excluded } : RealBridgeState).addExcluded
+                    dv info.name)
+                (lenv.ctorAltNo discr? info.name) venv := by
+              have h0 := ctorAltNo_env_inv st
+                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
+                  lenv venv discr? info.name hinv hinv1R rfl hdiscr
+              rw [hD] at h0; exact h0
             cases h2 : lowerImpureStepPure fuel ctx
-                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                (({ st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor,
+                             jpDecls := st.jpDecls, excluded := st.excluded } : RealBridgeState).addExcluded
+                    dv info.name)
                 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) with
             | error _ => rw [h2] at h_lower; exact nomatch h_lower
             | ok p2 =>
               rw [h2] at h_lower; rcases p2 with ⟨noCode, st2⟩; dsimp only at h_lower
               rcases lowerImpureStepPure_mono fuel ctx
-                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                  (({ st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor,
+                               jpDecls := st.jpDecls, excluded := st.excluded } : RealBridgeState).addExcluded
+                      dv info.name)
                   st2 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode h2 with ⟨hn2, _⟩
               have hgeBase : st.nextVarId ≤ st2.nextVarId := Nat.le_trans hbase1 hn2
               have hyes : ∀ venvY, (∀ u, u < st2.nextVarId → venvY u = venv u) →
@@ -651,26 +701,31 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
                       (fun u hu => hge u (Nat.lt_of_lt_of_le hu hgeBase)))
                     (envIn_funcs_none hfuncs discr? info.name) h1 hev)
               have hno : ∀ venvN, (∀ u, u < st2.nextVarId → venvN u = venv u) →
-                  evalStepF Δ fuel ctx lenv hst (.inr (cond, isBool, idx + 1, discr?, alt2 :: rest2)) =
+                  evalStepF Δ fuel ctx (lenv.ctorAltNo discr? info.name) hst
+                      (.inr (cond, isBool, idx + 1, discr?, alt2 :: rest2)) =
                     .ok (v, hst') →
                   evalCodeF Φ (fuel + 1) venvN hst noCode = .ok (v, hst') := by
                 intro venvN hge hev
                 exact evalCodeF_fuel_mono_step Φ fuel noCode venvN hst v hst'
-                  (ih { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
-                    st2 lenv venvN hst hst' v
+                  (ih
+                      (({ st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor,
+                                   jpDecls := st.jpDecls, excluded := st.excluded } : RealBridgeState).addExcluded
+                          dv info.name)
+                    st2 (lenv.ctorAltNo discr? info.name) venvN hst hst' v
                     (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode
-                    (bridgeInv_venv_agree _ lenv venv venvN hinv1R
-                      (fun u hu => hge u (Nat.lt_of_lt_of_le hu hn2))) hfuncs h2
+                    (bridgeInv_venv_agree _ _ venv venvN hinvNo
+                      (fun u hu => hge u (Nat.lt_of_lt_of_le hu hn2)))
+                    (ctorAltNo_funcs_none hfuncs discr? info.name) h2
                     ⟨Nat.lt_of_lt_of_le hcondLt hbase1, fun dx hdx => by
                       have := hdiscr dx hdx
                       change (st.lookupFVar? dx).isSome = true at this
-                      simp only [RealBridgeState.lookupFVar?]; exact this,
+                      simp only [RealBridgeState.lookupFVar?, RealBridgeState.addExcluded]; exact this,
                      fun h => hi1 (by
                        have hty1R : st1.getVarType condVar = st.getVarType condVar := ht1 condVar hcondLt
                        change lnirTypeEq (st1.getVarType condVar) .i1 = true at h
                        rw [hty1R] at h; exact h),
                      cond, by rw [hge condVar (Nat.lt_of_lt_of_le hcondLt hgeBase)]; exact hcondV, hev⟩)
-              exact tag_branch_soundF Δ Φ fuel ctx lenv
+              exact tag_branch_soundF Δ Φ fuel ctx (lenv.ctorAltNo discr? info.name)
                 (match discr? with
                  | some dx => if (lenv.vals dx).isSome then lenv.withCtor dx info.name else lenv
                  | none => lenv)
@@ -688,19 +743,19 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
             rw [h1] at h_lower; rcases p1 with ⟨yesCode, st1⟩; dsimp only at h_lower
             rcases lowerImpureStepPure_mono fuel ctx st st1 (.inl c) yesCode h1 with ⟨hn1, ht1⟩
             have hinv1R : BridgeStateInv
-                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 lenv venv :=
               bridgeInv_ext st _ lenv venv hinv hn1
                 (fun u hu => by change st1.getVarType u = st.getVarType u; exact ht1 u hu) rfl
                 (fun _ _ => rfl) rfl
             cases h2 : lowerImpureStepPure fuel ctx
-                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) with
             | error _ => rw [h2] at h_lower; exact nomatch h_lower
             | ok p2 =>
               rw [h2] at h_lower; rcases p2 with ⟨noCode, st2⟩; dsimp only at h_lower
               rcases lowerImpureStepPure_mono fuel ctx
-                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                  { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                   st2 (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode h2 with ⟨hn2, ht2⟩
               have hcondLt2 : condVar < st2.nextVarId := Nat.lt_of_lt_of_le hcondLt (Nat.le_trans hn1 hn2)
               have hgeBase : st.nextVarId ≤ st2.nextVarId := Nat.le_trans hn1 hn2
@@ -718,7 +773,7 @@ theorem lowerStepInr_soundF (Δ : DeclEnv) (Φ : FuncEnv) (fuel : Nat) (ctx : Re
                   evalCodeF Φ (fuel + 1) venvN hst noCode = .ok (v, hst') := by
                 intro venvN hge hev
                 exact evalCodeF_fuel_mono_step Φ fuel noCode venvN hst v hst'
-                  (ih { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls }
+                  (ih { st1 with fvarMap := st.fvarMap, activeCtor := st.activeCtor, jpDecls := st.jpDecls, excluded := st.excluded }
                     st2 lenv venvN hst hst' v
                     (.inr (condVar, isBool, idx + 1, discr?, alt2 :: rest2)) noCode
                     (bridgeInv_venv_agree _ lenv venv venvN hinv1R
@@ -1504,6 +1559,7 @@ theorem bindJpCallArgsPure_relF (Φ : FuncEnv) (ctx : RealBridgeCtx) (venv0 : Va
     (h : bindJpCallArgsPure ctx st0 ps as_ = .ok (binds, st1)) :
     ∃ vs, evalJpArgs lenv.vals as_ = .ok vs ∧
       st1.fvarMap = st0.fvarMap ∧ st1.activeCtor = st0.activeCtor ∧ st1.jpDecls = st0.jpDecls ∧
+      st1.excluded = st0.excluded ∧
       st0.nextVarId ≤ st1.nextVarId ∧
       (∀ u, u < st0.nextVarId → st1.getVarType u = st0.getVarType u) ∧
       (∀ (st_m : RealBridgeState) (lenv_m : LEnv) (venv_m : VarEnv) (cur : VarId)
@@ -1523,7 +1579,7 @@ theorem bindJpCallArgsPure_relF (Φ : FuncEnv) (ctx : RealBridgeCtx) (venv0 : Va
     | cons _ _ => exact nomatch h
     | nil =>
       injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
-      refine ⟨[], rfl, rfl, rfl, rfl, Nat.le_refl _, fun _ _ => rfl, ?_⟩
+      refine ⟨[], rfl, rfl, rfl, rfl, rfl, Nat.le_refl _, fun _ _ => rfl, ?_⟩
       intro st_m lenv_m venv_m _ _ _ _ hinv_m _ _ _ _ _
       exact ⟨lenv_m, venv_m, rfl, hinv_m, rfl⟩
   | cons p ps ih =>
@@ -1593,8 +1649,8 @@ theorem bindJpCallArgsPure_relF (Φ : FuncEnv) (ctx : RealBridgeCtx) (venv0 : Va
         bridgeInv_ext st0 st2 lenv venv0 hinv (by rw [hfvNext]; exact Nat.le_succ _)
           (fun u hu => by rw [hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl) rfl (fun u _ => hfvCtor u) rfl
       rcases ih as_ st2 st1 rest hbase2 hfvarBase2 hinv2 hr with
-        ⟨vs, hevalRest, hfm, hac, hjp, hnextR, htyR, hstepRest⟩
-      refine ⟨v :: vs, by simp [evalJpArgs, hevalA, hevalRest], hfm, hac, hjp,
+        ⟨vs, hevalRest, hfm, hac, hjp, hex, hnextR, htyR, hstepRest⟩
+      refine ⟨v :: vs, by simp [evalJpArgs, hevalA, hevalRest], hfm, hac, hjp, hex,
         Nat.le_trans (by rw [hfvNext]; exact Nat.le_succ _) hnextR,
         fun u hu => by
           rw [htyR u (by rw [hfvNext]; exact Nat.lt_succ_of_lt hu), hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]
@@ -1611,7 +1667,8 @@ theorem bindJpCallArgsPure_relF (Φ : FuncEnv) (ctx : RealBridgeCtx) (venv0 : Va
       let st_m1 : RealBridgeState :=
         { (st_m.setVarType freshVid pTy) with
           fvarMap := (p.fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != p.fvarId)
-          activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid) }
+          activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
+          excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
       let lenv_m1 := lenv_m.bind p.fvarId v none (some pTy)
       let venv_m1 := venv_m.bind freshVid v
       have hinv_m1 : BridgeStateInv st_m1 lenv_m1 venv_m1 :=

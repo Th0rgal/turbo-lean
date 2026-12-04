@@ -155,8 +155,10 @@ def evalStepR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx)) (fu
     | .inr (cond, isBool, idx, discr?, alts) =>
       match alts with
       | [] => .error (.typeError "reached unreachable code")
-      | [.alt _ _ code _] | [.default code] =>
+      | [.alt _ _ code _] =>
         evalStepR Δ fuel ctx env st (.inl code)
+      | [.default code] =>
+        evalStepR Δ fuel ctx (env.defaultEnv ctx discr?) st (.inl code)
       | [.ctorAlt info code _] =>
         let envIn := match discr? with
           | some dx => if (env.vals dx).isSome then env.withCtor dx info.name else env
@@ -164,27 +166,28 @@ def evalStepR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx)) (fu
         evalStepR Δ fuel ctx envIn st (.inl code)
       | alt :: rest =>
         match alt with
-        | .default code => evalStepR Δ fuel ctx env st (.inl code)
+        | .default code => evalStepR Δ fuel ctx (env.defaultEnv ctx discr?) st (.inl code)
         | .ctorAlt info code _ =>
           let envIn := match discr? with
             | some dx => if (env.vals dx).isSome then env.withCtor dx info.name else env
             | none => env
+          let envNo := env.ctorAltNo discr? info.name
           if isBool then
             match asBool cond with
             | .ok b =>
               if info.cidx == 0 then
-                if b then evalStepR Δ fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
+                if b then evalStepR Δ fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
                 else evalStepR Δ fuel ctx envIn st (.inl code)
               else if info.cidx == 1 then
                 if b then evalStepR Δ fuel ctx envIn st (.inl code)
-                else evalStepR Δ fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
-              else evalStepR Δ fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
+                else evalStepR Δ fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
+              else evalStepR Δ fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
             | .error e => .error e
           else
             match cond with
             | .u64 n =>
               if n == info.cidx.toUInt64 then evalStepR Δ fuel ctx envIn st (.inl code)
-              else evalStepR Δ fuel ctx env st (.inr (cond, isBool, idx + 1, discr?, rest))
+              else evalStepR Δ fuel ctx envNo st (.inr (cond, isBool, idx + 1, discr?, rest))
             | _ => .error (.typeError "evalBinOp: invalid operand types")
         | .alt ctorName _ code _ =>
           let cidx := (ctx.findNullaryCtor? ctorName).getD idx
@@ -319,23 +322,23 @@ def evalStepR (Δ : List (Lean.Compiler.LCNF.Decl .impure × RealBridgeCtx)) (fu
       | .uset x i y k _ =>
         match env.vals x, env.vals y with
         | some (.objPtr objId), some v =>
-          let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? i) with
-            | some (s, _) => s
-            | none => i
-          match writeField st objId (slot.toUInt64).toNat v false with
-          | .ok st' => evalStepR Δ fuel ctx env st' (.inl k)
-          | .error e => .error e
+          match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.usizeSlot? i) with
+          | some (slot, _) =>
+            match writeField st objId (slot.toUInt64).toNat v false with
+            | .ok st' => evalStepR Δ fuel ctx env st' (.inl k)
+            | .error e => .error e
+          | none => .error (.typeError "uset: no C1.2 usize slot of a statically known constructor")
         | none, _ | _, none => .error (.unboundVar 0)
         | _, _ => .error (.typeError "lean_native_ctor_set_scalar expects (objPtr, u64, val)")
       | .sset x n off y _ k _ =>
         match env.vals x, env.vals y with
         | some (.objPtr objId), some v =>
-          let slot := match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
-            | some (s, _) => s
-            | none => off
-          match writeField st objId (slot.toUInt64).toNat v false with
-          | .ok st' => evalStepR Δ fuel ctx env st' (.inl k)
-          | .error e => .error e
+          match env.resolveCtor? ctx x >>= ctx.findLayout? >>= (·.scalarSlot? n off) with
+          | some (slot, _) =>
+            match writeField st objId (slot.toUInt64).toNat v false with
+            | .ok st' => evalStepR Δ fuel ctx env st' (.inl k)
+            | .error e => .error e
+          | none => .error (.typeError "sset: no C1.2 scalar slot of a statically known constructor")
         | none, _ | _, none => .error (.unboundVar 0)
         | _, _ => .error (.typeError "lean_native_ctor_set_scalar expects (objPtr, u64, val)")
       | .cases c =>
