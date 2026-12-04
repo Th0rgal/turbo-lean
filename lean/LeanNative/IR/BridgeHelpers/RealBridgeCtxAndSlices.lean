@@ -1,6 +1,7 @@
 import LeanNative.IR.BridgeHelpers.HeapAndConstructors
 import LeanNative.Runtime.NatConvLowering
 import LeanNative.Runtime.ArrayRuntime
+import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -310,6 +311,8 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
       let nRt := (args.toList.filter RealLCNFBridge.isRuntimeArg).length
       if !LeanNative.Runtime.arrCallArityOk fn nRt then
         throwError s!"[lean-native] Unsupported `Array` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.arrRuntimeArity? fn).getD 0}"
+      if !LeanNative.Runtime.baCallArityOk fn nRt then
+        throwError s!"[lean-native] Unsupported `ByteArray` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.baRuntimeArity? fn).getD 0}"
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -431,6 +434,17 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
   for fn in calleeSeeds do
     if let some sym := LeanNative.Runtime.arrRuntimeCalleeShim? fn then
       if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
+        erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-BA: admitted `ByteArray` reads call their forwarders on the runtime arguments (a boxed
+  -- `lean_object *`). I2: no shim is registered when a `.sarray` slice type is in scope, so the
+  -- zero-copy `.sarrayLen`/`.sarrayGet` intrinsic (non-local callees only) keeps precedence and no
+  -- slice value reaches a forwarder.
+  let sliceInScope := paramTypeMap.any (fun (_, t) => RealLCNFBridge.isSupportedSliceType t) ||
+    typeOverrides.any (fun (_, t) => RealLCNFBridge.isSupportedSliceType t)
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.baRuntimeCalleeShim? fn then
+      if !sliceInScope && !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
         erasedDropCallees := erasedDropCallees ++ [fn]
   let mut papTargets : List (Lean.Name × Nat × Nat) := []

@@ -253,6 +253,14 @@ def verifiedTheoremRegistry : List String :=
     "ptrEqSig_borrowed", "ptrEqCalleeShim_only", "ptrAddrUnsafe_not_ptrEqCallee", "ptrAddrOf?_some",
     "decEqOf?_some", "decEqOf?_non_decEq", "decEqOf?_arity", "fuseTriple?_some", "fuseTriple?_escape_left",
     "fuseTriple?_escape_right", "fuseTriple?_non_decEq", "fuseTriple?_callee"]
+  let baBridge := [
+    "baSym_shim_not_builtin", "baSym_find_shim", "baBridgeFuncTable_sym", "baBridgeFuncTable_shim",
+    "funcsRel_ba", "lowerRealLCNFDecl_sound_ba", "natArrBridgeFuncTable_ba_none", "funcsRel_nat_arr_ba",
+    "lowerRealLCNFDecl_sound_nat_arr_ba", "rtPtrBridgeFuncTable_ba_none", "funcsRel_rt_ba",
+    "lowerRealLCNFDecl_sound_rt_ba", "rtBaBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_ba",
+    "ba_pure", "readBytes_byte", "readBytes_freed", "baSize_spec", "baUsize_spec", "baGet_spec", "baGet_oob",
+    "baGet_bigNat_rejected", "baUget_spec", "baSym_syms", "baSym_sigs", "baLCNF_closed",
+    "baCallArity_erased_rejected"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -308,6 +316,7 @@ def verifiedTheoremRegistry : List String :=
   (strBridge.map ("LeanNative.Proofs.H3.StrBridge." ++ ·)) ++
   (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·)) ++
   (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·)) ++
+  (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

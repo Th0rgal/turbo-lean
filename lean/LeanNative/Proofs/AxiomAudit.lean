@@ -17,6 +17,7 @@ import LeanNative.Proofs.H3.ArrayBridgeA2
 import LeanNative.Proofs.H3.ClosureBridgeC1b
 import LeanNative.Proofs.H3.MixHashBridge
 import LeanNative.Proofs.H3.PtrEqBridge
+import LeanNative.Proofs.H3.ByteArrayBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1234,9 +1235,36 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ArrayBridge.mutantMarkLinearIdentity_killed
   , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_toList_arrayMk_roundtrip
   , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_isExclusiveObj_witness
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_find_shim
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.funcsRel_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.natArrBridgeFuncTable_ba_none
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.funcsRel_nat_arr_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_nat_arr_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.rtPtrBridgeFuncTable_ba_none
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.funcsRel_rt_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_rt_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.rtBaBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_lib_rt_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.ba_pure
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.readBytes_byte
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.readBytes_freed
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSize_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baUsize_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baGet_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baGet_oob
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baGet_bigNat_rejected
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baUget_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_syms
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_sigs
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baLCNF_closed
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baCallArity_erased_rejected
   ]
 
-#guard auditedTheoremNames.length == 1285
+#guard auditedTheoremNames.length == 1312
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

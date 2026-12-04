@@ -20,18 +20,21 @@ stdout, one line per declaration:
   `rejected` | `mutual_cycle` | `skipped`.
 `proved_nat` = no local callee, but admitted `Nat` operation/conversion calls: covered by
 `lowerRealLCNFDecl_sound_nat` (the `Nat` reference/shim tables), not by `lowerRealLCNFDecl_sound`.
-`proved_arr` = no local callee, but admitted `Array` operation calls (and possibly `Nat` ones):
-covered by `lowerRealLCNFDecl_sound_nat_arr` (the `Nat` + `Array` tables).
+`proved_arr` = no local callee, but admitted `Array` operation or `ByteArray` read (H3.2-BA) calls
+(and possibly `Nat` ones): covered by `lowerRealLCNFDecl_sound_nat_arr` (the `Nat` + `Array` tables),
+or `lowerRealLCNFDecl_sound_nat_arr_ba` when a `ByteArray` read is called.
 `proved_closure` = no local callee, but closure applications (`lean_apply_n`), possibly with `Nat`
 and `Array` calls: covered by `lowerRealLCNFDecl_sound_nat_arr_closure`. A `pap` of a local
 declaration names a local callee, so it stays `lowered_unproved`. Since H3.2-C1b, `pap F._boxed`
 of a local `F` names `F` (the closure reuses `F`'s `funId`, its code is the `F___boxed` wrapper);
 a closure is not a call, so the `mutual_cycle` graph keeps the call edges only.
 `proved_str` = no local callee, but admitted `String` (H3.2-X 10a′) or `mixHash` (10b) calls, possibly
-with the families above: covered by `lowerRealLCNFDecl_sound_rt_all` (every runtime shim table).
+with the families above: covered by `lowerRealLCNFDecl_sound_rt_all` (every runtime shim table). A
+`ByteArray` read next to a closure application is also `proved_str`: covered by
+`lowerRealLCNFDecl_sound_rt_ba` (every runtime shim table, `ptrEq` and `ByteArray`).
 `proved_lib` = no local callee, but calls copied library constants (H3.2-X 10a: `leanBody` closure
 under private `_lean_native_lib_*` symbols), possibly with runtime shims: covered by
-`lowerRealLCNFDecl_sound_lib_rt`. A library closure that does not fully lower is not copied, so its
+`lowerRealLCNFDecl_sound_lib_rt` (`lowerRealLCNFDecl_sound_lib_rt_ba` with `ByteArray` reads). A library closure that does not fully lower is not copied, so its
 caller is rejected (fail-closed).
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
@@ -84,6 +87,19 @@ partial def callsArrRuntime (c : Code .impure) : Bool :=
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsArrRuntime k
   | .cases cs => cs.alts.any (fun alt => callsArrRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- H3.2-BA: does the body call an admitted `ByteArray` read (a bridge shim callee)? -/
+partial def callsBaRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.baRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsBaRuntime k
+  | .fun d k _ | .jp d k => callsBaRuntime d.value || callsBaRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsBaRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsBaRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
 /-- H3.2-X 10a′/10b, H3.2-P1: does the body call an admitted `String` operation, `mixHash` or the
@@ -187,17 +203,22 @@ unsafe def main (args : List String) : IO Unit := do
     err.putStrLn s!"L\t{m}\t{n}"; err.flush
     let callees := (calleeMap.getD d.name []).toArray
     match ← runCoreOnEnv env (ingestImpureDeclWithLibM d callees .x86_64 true true) with
-    | .ok (_, copies) =>
+    | .ok (ld, copies) =>
       let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
       let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
+      -- I2: on a `.sarray` slice parameter `usize`/`uget` lower to zero-copy intrinsics, not shims;
+      -- only a lowered call to a `ByteArray` shim needs `lowerRealLCNFDecl_sound_nat_arr_ba`.
+      let usesBa := (match d.value with | .code c => callsBaRuntime c | _ => false) &&
+        (let r := toString (repr ld)
+         LeanNative.Runtime.BaSym.all.any fun b => r.contains s!"\"{b.shim}\"")
       let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
       let usesStr := match d.value with
         | .code c => callsStrRuntime (LeanNative.IR.PtrEqFusion.fusePtrEqCode c) | _ => false
       let st := if !callees.isEmpty then "lowered_unproved"
         else if !copies.isEmpty then "proved_lib"
-        else if usesStr then "proved_str"
+        else if usesStr || (usesBa && usesClosure) then "proved_str"
         else if usesClosure then "proved_closure"
-        else if usesArr then "proved_arr"
+        else if usesArr || usesBa then "proved_arr"
         else if usesNat then "proved_nat" else "proved"
       IO.println s!"D\t{m}\t{n}\t{st}\t"
     | .error e => IO.println s!"D\t{m}\t{n}\trejected\t{clean e}"

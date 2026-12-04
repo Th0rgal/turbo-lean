@@ -484,6 +484,12 @@ runs the source under `arrRuntimeCalleeSem?` and the lowered body under `arrBrid
 #guard LeanNative.Runtime.ArrSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
 #guard (LeanNative.Runtime.arrBridgeFuncTable .x86_64 "lean_array_get_size").isNone
 #guard (LeanNative.Runtime.arrBridgeFuncTable .x86_64 "lean_native_rt_array_get_size").isSome
+-- H3.2-BA: the `ByteArray` read shims are disjoint from the `Nat`/`Array` shims and the builtins.
+#guard LeanNative.Runtime.baLCNFTable.all fun (n, _) =>
+  (LeanNative.Runtime.natRuntimeCalleeShim? n).isNone && (LeanNative.Runtime.arrRuntimeCalleeShim? n).isNone
+#guard LeanNative.Runtime.BaSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
+#guard LeanNative.Runtime.BaSym.all.all fun r =>
+  !(LeanNative.Runtime.ArrSym.all.map LeanNative.Runtime.ArrSym.shim).contains r.shim
 
 private def arrCtx : RealBridgeCtx :=
   { arch := .x86_64, allowStage1DHeap := true
