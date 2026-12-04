@@ -266,6 +266,26 @@ def verifiedTheoremRegistry : List String :=
     "codeSignedLocal_cont", "codeSignedLocal_cases", "codeSignedLocal_alt", "codeSignedLocal_jp",
     "codeSignedLocal_fun", "codeSignedLocal_unreach", "letDeclSignedLocal_mono", "codeSignedLocal_mono",
     "letDeclSignedLocal_congr", "codeSignedLocal_callee_congr"]
+  let intSound := [
+    "intHalf_cases", "intHalf_pos", "intPayloadMod_le", "isSmallInt_iff",
+    "intPayload_lt", "intPayload_le_maxSmallNat", "intOfPayload_intPayload", "intPayload_ofNat",
+    "intPayload_injective", "intSmallWord_neg_one_lp64", "intSmallWord_neg_one_ilp32", "isTaggedScalarWord_intSmallWord",
+    "untagSmallWord_intSmallWord", "intMPZFields_nonneg", "intMPZFields_neg", "decodeMPZInt_limbs",
+    "decodeMPZInt_neg", "decodeMPZInt_intMPZFields", "encodeInt_small", "encodeInt_preserves_bounded",
+    "encodeInt_extends", "encodeInt_represents", "decodeInt_of_represents", "decodeInt_encodeInt",
+    "valRepresentsInt_unique", "valRepresentsInt_mono", "valRepresentsInt_wfField", "intSmallWord_ofNat",
+    "isSmallInt_ofNat", "ofNat_represents", "ofNat_bigNat_same_ptr", "ofNat_small_same_word",
+    "ofNat_allocates", "rtIntBin_sound", "rtIntAdd_sound", "rtIntSub_sound",
+    "rtIntCmp_sound", "rtIntDecEq_sound", "rtIntDecLt_sound", "rtIntDecLe_sound",
+    "intSmallWord_order_not_signed", "int_cmp_pure", "decodeNat_rejects_negInt", "int_small_rc_noop",
+    "intSym_all_sym_nodup", "intSym_all_shim_nodup", "intSym_disjoint_base", "intSym_disjoint_nat",
+    "intSym_sigs", "intSym_syms", "int_entries_no_unique"]
+  let intBridge := [
+    "intSym_shim_not_builtin", "intSym_find_shim", "intBridgeFuncTable_sym", "intBridgeFuncTable_shim",
+    "funcsRel_int", "lowerRealLCNFDecl_sound_int", "natArrBaBridgeFuncTable_int_none", "funcsRel_nat_arr_ba_int",
+    "lowerRealLCNFDecl_sound_nat_arr_ba_int", "rtBaBridgeFuncTable_int_none", "funcsRel_rt_int", "lowerRealLCNFDecl_sound_rt_int",
+    "rtIntBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_int", "intLCNF_closed", "intLCNF_shims",
+    "intCallArity_exact"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -323,6 +343,8 @@ def verifiedTheoremRegistry : List String :=
   (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·)) ++
   (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
   (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
+  (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
+  (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

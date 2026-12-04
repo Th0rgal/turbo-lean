@@ -36,6 +36,12 @@ LEAN_EXPORT void lean_native_rt_closure_set(u_lean_obj_arg a0, unsigned a1, lean
 LEAN_EXPORT lean_obj_res lean_native_rt_io_mk_world(void);
 LEAN_EXPORT lean_obj_res lean_native_rt_io_result_mk_ok(lean_obj_arg a0);
 LEAN_EXPORT uint8_t lean_native_rt_ptr_eq(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_nat_to_int(lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_int_add(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_int_sub(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT uint8_t lean_native_rt_int_dec_eq(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT uint8_t lean_native_rt_int_dec_lt(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT uint8_t lean_native_rt_int_dec_le(b_lean_obj_arg a0, b_lean_obj_arg a1);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }
@@ -66,6 +72,12 @@ LEAN_EXPORT void lean_native_rt_closure_set(u_lean_obj_arg a0, unsigned a1, lean
 LEAN_EXPORT lean_obj_res lean_native_rt_io_mk_world(void) { return lean_io_mk_world(); }
 LEAN_EXPORT lean_obj_res lean_native_rt_io_result_mk_ok(lean_obj_arg a0) { return lean_io_result_mk_ok(a0); }
 LEAN_EXPORT uint8_t lean_native_rt_ptr_eq(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_ptr_addr(a0) == lean_ptr_addr(a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_nat_to_int(lean_obj_arg a0) { return lean_nat_to_int(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_int_add(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_int_add(a0, a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_int_sub(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_int_sub(a0, a1); }
+LEAN_EXPORT uint8_t lean_native_rt_int_dec_eq(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_int_dec_eq(a0, a1); }
+LEAN_EXPORT uint8_t lean_native_rt_int_dec_lt(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_int_dec_lt(a0, a1); }
+LEAN_EXPORT uint8_t lean_native_rt_int_dec_le(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_int_dec_le(a0, a1); }
 
 #ifdef __cplusplus
 }

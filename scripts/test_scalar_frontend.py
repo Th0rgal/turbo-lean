@@ -283,15 +283,20 @@ def signedOuter (x : UInt64) : UInt64 := signedInner x + 1
 def signedOuter2 (x : UInt64) : UInt64 := signedOuter x * 3
 def unsignedInner (x : UInt64) : UInt64 := x / 3
 def unsignedOuter (x : UInt64) : UInt64 := unsignedInner x + 1
-def sigInner (x : Int) : Nat := x.toNat
-def sigCaller (n : Nat) : Nat := sigInner (n : Int) + 1
+def sigInner (x : Int32) : Nat := x.toNatClampNeg
+def sigCaller (n : Nat) : Nat := sigInner (Int32.ofNat n) + 1
+@[noinline] def intSigInner (x : Int) : Bool := decide (x ≤ x - 1)
+def intSigCaller (n : Nat) : Bool := intSigInner (n : Int)
+def intToNatCaller (n : Nat) : Nat := ((n : Int) - 1).toNat
 #eval show Lean.CoreM Unit from do
   let env ← Lean.getEnv
   let some outer := env.find? `signedOuter | Lean.throwError "missing signedOuter"
   if outer.value?.any exprUsesSignedScalarType then Lean.throwError "fixture is not body-only signed"
   -- Slice 19 local gate: own code + direct callee signatures, never callee bodies.
+  -- Slice 20: arbitrary-precision `Int` and its admitted `Int.ofNat` are not signed scalars.
   for (n, expected) in [(`signedInner, true), (`signedOuter, false), (`signedOuter2, false),
-      (`unsignedOuter, false), (`sigCaller, true)] do
+      (`unsignedOuter, false), (`sigCaller, true), (`intSigInner, false), (`intSigCaller, false),
+      (`intToNatCaller, true)] do
     let some d ← Lean.Compiler.LCNF.getBaseDecl? n | Lean.throwError s!"no base decl {n}"
     unless (← declUsesSignedScalarLocally d) == expected do
       Lean.throwError s!"local signed scan wrong for {n}"
