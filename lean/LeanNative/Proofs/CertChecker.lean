@@ -286,6 +286,22 @@ def verifiedTheoremRegistry : List String :=
     "lowerRealLCNFDecl_sound_nat_arr_ba_int", "rtBaBridgeFuncTable_int_none", "funcsRel_rt_int", "lowerRealLCNFDecl_sound_rt_int",
     "rtIntBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_int", "intLCNF_closed", "intLCNF_shims",
     "intCallArity_exact"]
+  let reprNameBridge := [
+    "rnSym_shim_not_builtin", "rnSym_find_shim", "rnBridgeFuncTable_sym", "rnBridgeFuncTable_shim",
+    "funcsRel_rn", "lowerRealLCNFDecl_sound_rn", "rtIntBridgeFuncTable_rn_none", "funcsRel_rt_rn",
+    "lowerRealLCNFDecl_sound_rt_rn", "rtRnBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_rn",
+    "rnLCNF_closed", "rnLCNF_shims", "rnCallArity_exact", "rn_ownership_mutant_rejected",
+    "rn_symbol_mutant_rejected", "rn_admit_exact", "nbits_ilp32", "nbits_lp64", "natPow_spec",
+    "natPow_small_pure", "natPow_huge_rejected", "nameEq_spec", "nameEq_pure", "nameEq_anonymous",
+    "stringOfUSize_spec"]
+  let convBaEmptyBridge := [
+    "cbSym_shim_not_builtin", "cbSym_find_shim", "cbBridgeFuncTable_sym", "cbBridgeFuncTable_shim",
+    "funcsRel_cb", "lowerRealLCNFDecl_sound_cb", "rtRnBridgeFuncTable_cb_none", "funcsRel_rt_cb",
+    "lowerRealLCNFDecl_sound_rt_cb", "rtCbBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_cb",
+    "cbLCNF_closed", "cbLCNF_shims", "cbCallArity_exact", "cb_ownership_mutant_rejected",
+    "cb_symbol_mutant_rejected", "cb_admit_exact", "uintToNat_spec", "uintToNat_small",
+    "uintToNat_range_rejected", "uint8ToNat_bounds", "uint32ToNat_max", "uintToNat_pure", "mkEmpty_spec",
+    "allocEmptySArray_buffer", "mkEmpty_nonscalar_rejected", "byteArrayEmpty_eq", "byteArrayEmpty_spec"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -294,6 +310,26 @@ def verifiedTheoremRegistry : List String :=
     "zero_ctor_stays_closure", "zero_field_stays_closure", "closed_unreadable_stays_closure",
     "relevant_field_fuel_zero_false", "opaque_field_not_relevant", "axiom_field_not_relevant",
     "defn_to_sort_not_relevant", "sort_alias_field_leaves_one_still_closure"]
+  let closureSig := [
+    "slot_class_eq_s21", "slot_class_closures_off", "slot_class_boxed_off",
+    "signature_class_eq_s21", "exported_never_stage1D", "fuel_zero_unknown", "known_slot_boxed",
+    "known_slot_unsigned", "signed_not_known", "non_boxed_not_known", "sort_not_known",
+    "erased_codomain_not_closure", "indexed_not_closure", "multi_or_zero_field_not_closure",
+    "opaque_unknown", "missing_unknown", "forall_known", "bvar_app_known",
+    "slot_admits_loose_known", "slot_admits_closed_known", "loose_slot_closures_off",
+    "loose_slot_boxed_off"]
+  let papClosed := [
+    "peelForallN_zero", "peelForallN_succ_forall", "peelForallN_succ_non_forall",
+    "peelForallN_curried_preserves_arrow", "impure_closure_obj_of_object",
+    "impure_closure_obj_of_tobject", "impure_non_obj_not_closure_obj",
+    "aux_slot_closure_rejected_when_closures_off",
+    "aux_slot_closure_rejected_when_impure_not_obj",
+    "aux_slot_closure_admitted_when_enabled", "aux_slot_slice_rejected",
+    "aux_slot_tuple_rejected", "aux_sig_arity_mismatch_none", "aux_sig_peel_none_rejects",
+    "aux_sig_closed_closure_admitted", "aux_sig_closed_closure_rejected_off",
+    "aux_sig_closed_closure_rejected_non_obj", "aux_sig_param_none_rejects",
+    "stage1DQualifies_none_false", "aux_slot_eq_s22_of_non_closure",
+    "aux_sig_eq_s22_of_non_closure"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -352,8 +388,12 @@ def verifiedTheoremRegistry : List String :=
   (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
   (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
   (boxedStruct.map ("LeanNative.Proofs.H3.BoxedStruct." ++ ·)) ++
+  (closureSig.map ("LeanNative.Proofs.H3.ClosureSig." ++ ·)) ++
+  (papClosed.map ("LeanNative.Proofs.H3.PapClosed." ++ ·)) ++
   (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
   (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
+  (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
+  (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

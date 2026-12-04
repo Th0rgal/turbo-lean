@@ -21,6 +21,10 @@ import LeanNative.Proofs.H3.ByteArrayBridge
 import LeanNative.Proofs.H3.IntBridge
 import LeanNative.Proofs.H3.SignedGate
 import LeanNative.Proofs.H3.BoxedStruct
+import LeanNative.Proofs.H3.ClosureSig
+import LeanNative.Proofs.H3.PapClosed
+import LeanNative.Proofs.H3.ReprNameBridge
+import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1366,9 +1370,106 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.BoxedStruct.axiom_field_not_relevant
   , ``LeanNative.Proofs.H3.BoxedStruct.defn_to_sort_not_relevant
   , ``LeanNative.Proofs.H3.BoxedStruct.sort_alias_field_leaves_one_still_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_eq_s21
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_closures_off
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_boxed_off
+  , ``LeanNative.Proofs.H3.ClosureSig.signature_class_eq_s21
+  , ``LeanNative.Proofs.H3.ClosureSig.exported_never_stage1D
+  , ``LeanNative.Proofs.H3.ClosureSig.fuel_zero_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.known_slot_boxed
+  , ``LeanNative.Proofs.H3.ClosureSig.known_slot_unsigned
+  , ``LeanNative.Proofs.H3.ClosureSig.signed_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.non_boxed_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.sort_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.erased_codomain_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.indexed_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.multi_or_zero_field_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.opaque_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.missing_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.forall_known
+  , ``LeanNative.Proofs.H3.ClosureSig.bvar_app_known
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_loose_known
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_closed_known
+  , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_closures_off
+  , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_boxed_off
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_zero
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_succ_forall
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_succ_non_forall
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_curried_preserves_arrow
+  , ``LeanNative.Proofs.H3.PapClosed.impure_closure_obj_of_object
+  , ``LeanNative.Proofs.H3.PapClosed.impure_closure_obj_of_tobject
+  , ``LeanNative.Proofs.H3.PapClosed.impure_non_obj_not_closure_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_rejected_when_closures_off
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_rejected_when_impure_not_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_admitted_when_enabled
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_slice_rejected
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_tuple_rejected
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_arity_mismatch_none
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_peel_none_rejects
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_admitted
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_rejected_off
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_rejected_non_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_param_none_rejects
+  , ``LeanNative.Proofs.H3.PapClosed.stage1DQualifies_none_false
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_eq_s22_of_non_closure
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_eq_s22_of_non_closure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnSym_find_shim
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ReprNameBridge.funcsRel_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rtIntBridgeFuncTable_rn_none
+  , ``LeanNative.Proofs.H3.ReprNameBridge.funcsRel_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rtRnBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_lib_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnLCNF_closed
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnLCNF_shims
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnCallArity_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_admit_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nbits_ilp32
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nbits_lp64
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_spec
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_small_pure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_huge_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_spec
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_pure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_anonymous
+  , ``LeanNative.Proofs.H3.ReprNameBridge.stringOfUSize_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbSym_find_shim
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.funcsRel_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.rtRnBridgeFuncTable_cb_none
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.funcsRel_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.rtCbBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_lib_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbLCNF_closed
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbLCNF_shims
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbCallArity_exact
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_admit_exact
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_small
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_range_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uint8ToNat_bounds
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uint32ToNat_max
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_pure
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.allocEmptySArray_buffer
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_eq
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_spec
   ]
 
-#guard auditedTheoremNames.length == 1413
+#guard auditedTheoremNames.length == 1510
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

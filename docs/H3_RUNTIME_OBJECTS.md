@@ -1453,6 +1453,177 @@ Measured on pinned `con-leche` (onto Slice 20 `bd117e96`):
 - source `fully_lowered`: 1,059 → 1,174 / 1,875 (+115), `partly_lowered`: 558 → 445 (-113),
   `fully_proved_with_lib`: 217 → 222 (+5).
 
+**Slice 22 (`H3.2-S1D-CLOSURE-SIG`, positive-evidence closure-typed Stage 1D signatures).** In
+`IR/BridgeHelpers/TypesAndSigs.lean`, `closureSigClassAux` (fuel 8) classifies a signature slot as
+`ClosureSigClass.knownClosure` only on positive evidence: a function type whose codomain is a
+runtime value (`isRelevantClosureCodomain`: not a sort, not a `Prop`), a `defnInfo` with matching
+universe arity whose unfolding is a known closure (`IO α`, `Lean.Macro`, `CheckCM α`), a safe,
+non-recursive, index-free, single-constructor, non-builtin, fully applied `Type`-valued structure
+with exactly one field that is itself a known closure (`BEq α`, unboxed by Lean to its field), or an
+application `#k X` of a bound type former (`m α`). Fuel exhaustion, `opaqueInfo`/`axiomInfo`/other
+or missing constants, and every other head give `unknown`; indexed inductives (`Idx 0`), zero- or
+multi-field structures (`Z0`), sorts and erased codomains give `notClosure`. Unlike
+`isHiddenClosureTypeExpr`, whose out-of-fuel/unreadable answer is the fail-safe `true`, `unknown`
+never admits. `isKnownClosureSigSlotExpr` further requires the slot's impure type to be a boxed
+pointer (`.objPtr`/`.taggedPtr`) and not a signed integer, so slices, scalar tuples, scalars and
+scalar-unboxed wrappers are never admitted. `stage1DSigSlotClass` admits it, under binders as a
+heap slot, only when `allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures &&
+isKnownClosureSigSlotExpr env dom))`; with `allowClosures = false` the class is unchanged, and an
+`@[export]` declaration still never qualifies for Stage 1D. The LLVM backend stays fail-closed on
+the admitted declarations (C-only).
+
+`Proofs/H3/ClosureSig.lean` (22 audited theorems, 23/23 `strict-proofs` tight, added to
+`ci_verify.sh`, `AxiomAudit` and `CertChecker`) proves non-interference against a verbatim Slice 21
+copy (`slot_class_eq_s21`, `signature_class_eq_s21` by induction over the signature, plus
+`slot_class_closures_off`, `slot_class_boxed_off`, `loose_slot_closures_off`, `loose_slot_boxed_off`,
+`exported_never_stage1D`), positive-evidence soundness (`fuel_zero_unknown`, `indexed_not_closure`,
+`multi_or_zero_field_not_closure`, `erased_codomain_not_closure`, `sort_not_known`,
+`opaque_unknown`, `missing_unknown`, `known_slot_boxed`, `known_slot_unsigned`, `signed_not_known`,
+`non_boxed_not_known`) and admission (`forall_known`, `bvar_app_known`, `slot_admits_loose_known`,
+`slot_admits_closed_known`). `AxiomAudit` goes from 1,413 to 1,435.
+`Tests/H3ClosureSigTests.lean` (0 `unsafe def`) kills mutants M1–M12: closures need
+`allowClosures` (M1) and `allowBoxed` (M2), never on `@[export]` (M3); `Int8`–`ISize` (M4),
+`ByteArray`/`FloatArray`/scalar pairs (M5) and `Prop`/`Sort`/`Unit`/`lcErased`/type formers (M6) are
+never closures; `α → α`, `BEq α`, `m α`, `WrapFn α` qualify with both flags and lower to the impure
+types (M7); LLVM rejects the admitted declaration (M8); the 9-deep chains `W9` (M9) and `P9 #0`
+(M10) exhaust fuel and are refused although they are closures with fuel 11; `Idx 0` (M11) and `Z0`
+(M12) are refused.
+
+Measured on pinned `con-leche` (onto Slice 21 `b023da94`):
+- `rejected`: 1,402 → 1,218 (-184); `non_scalar_object` 880 → 669 (-211), `closure_pap`
+  294 → 285 (-9), `string` 6 → 5; rows newly reaching body-level checks: `erased_arg` 92 → 121
+  (+29), `external_call` 72 → 76 (+4), `other` 57 → 61 (+4); `signed_int` 0 → 0;
+- `proved`: 3,342 → 3,343, `proved_arr`: 268 → 269, `proved_closure`: 1,659 → 1,662,
+  `proved_lib`: 230 → 244 (+14), `lowered_unproved`: 34,393 → 34,558 (+165; 7,406 → 7,571
+  without pin tables); `timeout` 0, 0 rows lost, 0 rows newly rejected, 0 proved rows lost;
+- source `fully_lowered`: 1,174 → 1,287 / 1,875 (+113), `partly_lowered`: 445 → 375 (-70),
+  `fully_proved_with_lib`: 222 → 225 (+3).
+The remaining signature-level rejections are dominated by 106 rows whose rejection moved from the
+return slot to a body-level `taggedPtr`/`objPtr` argument (`lowerRealArg`), outside this slice.
+
+**Slice 23 (`H3.2-PAP-CLOSED`, `_closed_N` and closure-returning aux Stage 1D signatures).** In
+`IR/BridgeHelpers/RealBridgeCtxAndSlices.lean`, `auxDeclStage1DSigClassM` previously used
+`md.type.getForallBody` (stripping all arrows, hiding closure-typed return values on `_closed_N`
+and curried compiler-synthesised declarations) and returned `some true` on `ty == .objPtr ||
+ty == .taggedPtr` before consulting `allowClosures`. Slice 23 factors the check into pure
+`peelForallN`, `isImpureClosureObjType`, `auxDeclSlotClass`, and `auxDeclStage1DSigClass`:
+- `peelForallN n e` peels exact `n` leading `forallE` binders (consuming `mdata`) and fails closed
+  with `none` when fewer than `n` binders exist (no `getForallBody` fallback), preserving trailing
+  arrows in the return type of `_closed_N` and curried aux declarations;
+- closure-typed slots (`closureSigClassAux env 8 monoTy.consumeMData == .knownClosure ||
+  isClosureTypeExpr monoTy`) are gated BEFORE the `.objPtr`/`.taggedPtr` branch for BOTH parameter
+  and return slots, requiring `allowClosures = true`, positive evidence
+  (`isKnownClosureSigSlotExpr`), and Lean impure heap-object agreement (`isImpureClosureObjType`:
+  `object` or `tobject`, never scalar/`tagged`/`erased`/`void`);
+- arity mismatch (`monoParamTys.length != impParamTys.length`), missing mono/impure signature,
+  slices, and scalar tuples all fail closed (`none`); `@[export]` declarations remain unchanged.
+
+`Proofs/H3/PapClosed.lean` (21 audited theorems, 24/24 `strict-proofs` tight, 0 warnings, added to
+`ci_verify.sh`, `AxiomAudit`, and `CertChecker`) proves `peelForallN` exactness and fail-closed,
+impure `object`/`tobject` agreement, pre-`.objPtr` `allowClosures = false` rejection on both
+parameter and return slots, arity-mismatch and `peelForallN = none` rejection, 0-param `_closed_N`
+admission, and exact Slice 22 agreement on non-closure slots and signatures. `AxiomAudit` goes from
+1,435 to 1,456. `Tests/H3PapClosedTests.lean` (0 `unsafe def`) kills mutants M1–M9 (including live
+lowering of compiler-generated `useClosedPap._closed_0`, `erasedCloParam._redArg`,
+`polyCloParam._redArg`, `makeCarrierAux._redArg`, `@[export]` unchanged, and LLVM fail-closed).
+
+Measured on pinned `con-leche` (onto Slice 22 `17756998`):
+- `rejected`: 1,218 → 1,154 (-64); `closure_pap` 285 → 221 (-64), eliminating 93 of 94 Stage-1B PAP rejections (64 lowered, 29 advancing; 1 surviving `ConLeche.Driver.clockMs`);
+  all other buckets unchanged;
+- `lowered_unproved`: 34,558 → 34,622 (+64; 7,571 → 7,635 without pin tables); all proved counts
+  unchanged; `timeout` 0, 0 rows lost, 0 statuses changed, 64 rows added;
+- source `fully_lowered`: 1,287 → 1,298 / 1,875 (+11), `partly_lowered`: 375 → 367 (-8),
+  `fully_proved_with_lib`: 225 → 225;
+- `std_init_data` (`allowClosures = false` corpus): `proved` unchanged (134), `lowered_unproved`
+  281 → 276 (-5), `rejected` 1,358 → 1,363 (+5) — closing 5 closure-bearing aux declarations that
+  previously bypassed `allowClosures = false` via the pre-`.objPtr` shortcut.
+
+**Slice 24 (`H3.2-REPR-NAME`, five leaf runtime shims).** Five `@[extern]` leaves had no shim
+(`initReasonOf` = `externNotInTable`), so every caller and every library-copy closure reaching them
+was rejected; `Nat.reprFast` alone accounted for 108 rejections. Slice 24 adds them to the runtime
+table (`Runtime/ReprNameRuntime.lean`) with `lean.h` ownership (checked by `h3_runtime_sig_check.py`):
+
+| Lean name | C symbol | signature |
+|---|---|---|
+| `Nat.pow` | `lean_nat_pow` | `@& tobj, @& tobj → tobj` |
+| `String.ofList` | `lean_string_mk` | `tobj → obj` (consumes the list) |
+| `USize.repr` | `lean_string_of_usize` | `size_t → obj` |
+| `Lean.Name.beq` | `lean_name_eq` | `@& tobj, @& tobj → uint8_t` |
+| `System.Platform.getNumBits` | `lean_system_platform_nbits` (not in `lean.h`) | `tagged → tobj` |
+
+`lean_system_platform_nbits` is a derived shim (`lean_box(sizeof(void *) * 8)`); the ABI probe checks
+it against the real symbol. `Nat.pow` borrows both arguments per `lean.h` (`lean_nat_pow(b_lean_obj_arg,
+b_lean_obj_arg)`); exponents `≥ 2^32` with base `> 1` are `arithmeticOverflow`, as in the runtime.
+`Name.beq` is modelled as `Lean.Name.beq` on the decoded names (anonymous = `box(0)`, `str` = tag 1,
+`num` = tag 2, cached hash scalar); the C hash fast path is a trusted correspondence (§7 T7).
+Admission (`reprNameCalleeAdmit?`) requires `runtimeTable sym` plus the exact borrow vector, and
+`libServedByShim` stops the closure builder from copying a shimmed leaf. Library copies stay
+all-or-nothing (`libClosureMaxSize = 48`).
+
+`Proofs/H3/ReprNameBridge.lean` (26 audited theorems, 26/26 `strict-proofs`, added to `ci_verify.sh`,
+`AxiomAudit` 1,456 → 1,482 and `CertChecker`) composes the five shims onto the Slice 20 runtime table
+(`funcsRel_rt_rn`, `lowerRealLCNFDecl_sound_rt_rn`, `lowerRealLCNFDecl_sound_lib_rt_rn`) and proves
+exact arity, ownership and symbol mutants rejected, ILP32/LP64 `numBits`, `Nat.pow`/`Name.beq`
+specifications and heap purity. `Tests/H3ReprNameTests.lean` (0 `unsafe def`) kills ownership,
+shim-removal, unshimmed-neighbour (`String.toUTF8`, `Nat.gcd`), all-or-nothing closure,
+`@[export]`, big `Nat.pow` (`≥ 2^64`, ILP32), `numBits` and `Name.beq` (anonymous/`str`/`num`/nested)
+mutants, with live lowering of `Nat.repr` (11-member `Nat.reprFast` closure) and `Name.beq` callers.
+
+Measured on pinned `con-leche` (onto Slice 23 `ef10d0a6`):
+- `rejected`: 1,154 → 1,044 (-110); `non_scalar_object` 669 → 558 (-111), `external_call`
+  76 → 72 (-4); rows reaching later checks: `closure_pap` 221 → 223, `erased_arg` 121 → 122,
+  `other` 61 → 63; 0 `Nat.reprFast` rejections remain;
+- `proved_lib`: 244 → 278 (+34), `lowered_unproved`: 34,622 → 34,698 (+76; 7,635 → 7,711 without
+  pin tables); other proved counts unchanged; `timeout` 0, 0 rows lost, 0 regressions;
+- source `fully_lowered`: 1,298 → 1,322 / 1,875 (+24), `partly_lowered`: 367 → 345 (-22),
+  `fully_proved_with_lib`: 225 → 231 (+6);
+- `std_init_data`: `rejected` 1,363 → 1,362, `lowered_unproved` 276 → 277; proved unchanged.
+
+**Slice 25 (`H3.2-CONV-BA-EMPTY`, `UInt8.toNat` / `UInt32.toNat` / empty `ByteArray`).** After Slice 24
+the `external_call` bucket was dominated by three `externNotInTable` leaves and one `leanBody` constant
+(census of the Slice 24 rows: `UInt8.toNat` 28, `ByteArray.empty` 25, `UInt32.toNat` 6,
+`ByteArray.emptyWithCapacity` 1). Slice 25 adds a sibling family `CbSym`
+(`Runtime/ConvBaEmptyRuntime.lean`, `Runtime/ConvBaEmptyLowering.lean`); the `NatConvSym` and `BaSym`
+tables and the `ba_pure` theorem are untouched:
+
+| Lean name | C symbol | signature |
+|---|---|---|
+| `UInt8.toNat` | `lean_uint8_to_nat` | `uint8_t → tagged` |
+| `UInt32.toNat` | `lean_uint32_to_nat` | `uint32_t → tobj` |
+| `ByteArray.emptyWithCapacity` | `lean_mk_empty_byte_array` | `@& tobj → obj` |
+| `ByteArray.empty` | derived `lean_native_rt_byte_array_empty` | `void → obj` |
+
+`ByteArray.empty` is a `leanBody` constant (`emptyWithCapacity 0`), but a library copy of it cannot
+lower: a copied declaration may not return a `ByteArray` (`.sarray .i8` is not a Stage-1B return
+type). It is therefore served by a derived shim, `lean_mk_empty_byte_array(lean_box(0))`, admitted only
+with the `leanBody` reason and a parameterless signature; the test pins the `Init` body. Admission
+(`convBaEmptyCalleeAdmit?`) otherwise requires `runtimeTable sym` and the exact borrow vector
+(`[false]`, `[false]`, `[true]`); `UInt16.toNat` and every other neighbour stay fail-closed. The model
+boxes the zero-extended value (`encodeNat`: big on ILP32 for `uint32 ≥ 2^30`), rejects an out-of-range
+word, and allocates a fresh exclusive empty buffer (`.sarrayId`) for a scalar capacity; a non-scalar
+capacity, where `lean.h` panics, fails closed. The ABI probe checks `0`, `255`, `2^32-1`, size 0 and
+the derived shim.
+
+`Proofs/H3/ConvBaEmptyBridge.lean` (28 audited theorems, 28/28 `strict-proofs`, `AxiomAudit`
+1,482 → 1,510, `CertChecker`, `ci_verify.sh`) composes the family onto the Slice 24 table
+(`funcsRel_rt_cb`, `lowerRealLCNFDecl_sound_rt_cb`, `lowerRealLCNFDecl_sound_lib_rt_cb`) and proves
+the closed table, exact arity, ownership and symbol mutants, the `0`/`255`/`2^32-1` boundaries,
+range rejection, heap purity of the conversions, `mkEmpty_spec`, non-scalar rejection and
+`ByteArray.empty = emptyWithCapacity (box 0)`. `Tests/H3ConvBaEmptyTests.lean` kills ownership,
+symbol, neighbour (`UInt16.toNat`, `ByteArray.push`), boundary, empty-size and `@[export]` mutants
+(an exported `Nat` parameter is still "Unsupported exported parameter").
+
+Measured on pinned `con-leche` (onto Slice 24 `146dbfbe`):
+- `rejected`: 1,044 → 987 (-57); `external_call` 72 → 12 (-60), `non_scalar_object` 558 → 561
+  (+3 rows advancing to the body argument check); 0 `UInt8.toNat`/`UInt32.toNat`/`ByteArray.empty`/
+  `emptyWithCapacity` rejections remain;
+- `proved_str`: 32 → 41 (+9), `lowered_unproved`: 34,698 → 34,746 (+48; 7,711 → 7,759 without pin
+  tables); other proved counts unchanged; `timeout` 0, 0 rows lost, 0 regressions;
+- source `fully_lowered`: 1,322 → 1,351 / 1,875 (+29), `partly_lowered`: 345 → 332 (-13),
+  `fully_proved_with_lib`: 231 → 234 (+3);
+- `std_init_data`: `rejected` 1,362 → 1,358, `lowered_unproved` 277 → 281 (at the ceiling); proved
+  unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -1483,5 +1654,11 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   computes `ptrEqSem`, and the `PtrEqFusion` pre-pass only replaces a `ptrAddrUnsafe`/`USize.decEq` triple
   whose addresses do not escape. This is argued in §6.1 Slice 13b and probed by `h3_runtime_sig_check.py`.
   It is not proved, because the model has no addresses.
+- **T7 `Name.beq` (H3.2-REPR-NAME).** `lean_name_eq` computes `Lean.Name.beq` on well-formed names. The
+  hash fast path relies on the cached hash matching `Name.hash`. `lean_system_platform_nbits` is the
+  derived `lean_box(sizeof(void *) * 8)`. Both are probed by `h3_runtime_sig_check.py`.
+- **T8 Empty `ByteArray` (H3.2-CONV-BA-EMPTY).** `lean_native_rt_byte_array_empty` is the derived
+  `lean_mk_empty_byte_array(lean_box(0))`, matching the pinned `ByteArray.empty` body (pinned by
+  `Tests/H3ConvBaEmptyTests.lean`). It is probed by `h3_runtime_sig_check.py`.
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.

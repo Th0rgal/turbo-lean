@@ -108,6 +108,14 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `decLt`/`decLe`) pass the signed gate, so four `std_init_data` declarations (1362 -> 1358 rejected)
 # now lower. They are not covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved`
 # (batteries 277 -> 281); c1 and the proved floors are unchanged.
+# H3.2-REPR-NAME (Slice 24): the five `Nat.pow`/`String.ofList`/`USize.repr`/`Name.beq`/`getNumBits`
+# shims admit one more `std_init_data` declaration (1363 -> 1362 rejected in the live measurement). It is
+# covered by `lowerRealLCNFDecl_sound_rt_rn`, not `lowerRealLCNFDecl_sound`, so it counts as
+# `lowered_unproved` (276 -> 277, within the 281 ceiling); the proved floors are unchanged.
+# H3.2-CONV-BA-EMPTY (Slice 25): the `UInt8.toNat`/`UInt32.toNat`/`ByteArray.emptyWithCapacity`/
+# `ByteArray.empty` shims admit four more `std_init_data` declarations (1362 -> 1358 rejected). They are
+# covered by `lowerRealLCNFDecl_sound_rt_cb`, not `lowerRealLCNFDecl_sound`, so they count as
+# `lowered_unproved` (277 -> 281, at the 281 ceiling); the proved floors are unchanged.
 # Lean v4.36.0 migration: the measured corpora themselves move with the toolchain, so every floor
 # is re-based to the new live counts (the one legitimate wholesale re-base; later commits ratchet
 # from here). `batteries` (`Init`/`Std` subcorpus of the new toolchain): 134/1773 -> 134/1768
@@ -117,6 +125,10 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # the toolchain (195 -> 187 library modules) and the new compiler lowers far more of it:
 # 59/10658 -> 2036/9838 proved, rejected 9539 -> 5166, lowered_unproved 1060 -> 2636. `c2` and the
 # matrix are unchanged (13/32 proved, 19; 34, 1).
+# Merge with main at Slice 25: its shim classifications land on the v4.36.0 external corpus, so its
+# floors move to the merged live counts: 17 shim callers leave the plain-soundness class (11 to
+# `lowered_unproved`, 6 to `rejected`), proved 2036/9838 -> 2019/9838, lowered_unproved 2636 -> 2647.
+# `batteries`, `c1`, `c2` and the matrix hold at the migration floors.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
@@ -133,8 +145,8 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         },
         "external_batteries": {
             "source": ("external_batteries", None),
-            "proved_share_floor": (2036, 9838),
-            "max_lowered_unproved": 2636,
+            "proved_share_floor": (2019, 9838),
+            "max_lowered_unproved": 2647,
         },
     },
 }
@@ -211,12 +223,12 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "c0ec07d320bc90c659cbe0da81cb57204ea3043d6869ba6176f8869201995dd0",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "dc4d7b0a0ecc3c1a717320a9f1092d8ccd2640ad4448ca109a4bac34d940b5b8",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "96b992202a3bc47f2e9a028d2572d6a8c9bbc2f05e2f85a20f112ee260e5fc44",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "81a32e92a2ac6564dde637005bd92ab75eabff170b2232bf52a05d7c9d556838",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "e7a48c13668309e2ca1239b4a8e341d678d980a441290efba7f07f1950418f00",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "a1c93d80abbebdeae02e19fe2281529c0a0c2dcba53b522bb99447e224cb1e61",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "68154e072cacc033920bc1bbd2dbbded5241fc61bca5c01c3e0d49db01235d44",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -754,11 +766,18 @@ partial def callsBaRuntime (c : Code .impure) : Bool :=
   | .jmp _ _ | .return _ | .unreach _ => false
 
 -- H3.2-INT: does the body call one of the six admitted `Int` operations (a bridge shim callee)?
+-- H3.2-REPR-NAME: the five `Nat.pow`/`String.ofList`/`USize.repr`/`Name.beq`/`getNumBits` shims
+-- count too: their callers are covered by `lowerRealLCNFDecl_sound_rt_rn`, never `proved`.
+-- H3.2-CONV-BA-EMPTY: likewise `UInt8.toNat`/`UInt32.toNat`/`ByteArray.emptyWithCapacity`/
+-- `ByteArray.empty` (`lowerRealLCNFDecl_sound_rt_cb`).
 partial def callsIntRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
     (match d.value with
-      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
+        (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome
       | _ => false) || callsIntRuntime k
   | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _

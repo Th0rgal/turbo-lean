@@ -17995,4 +17995,86 @@ end Fixture
             std::mem::size_of::<mb::VerifiedFastStoreAuthority>(),
         );
     }
+
+    #[test]
+    fn test_v3_part3_heartbeat_guard_emits_progress_and_joins_immediately_on_drop() {
+        let compiled = Arc::new(std::sync::atomic::AtomicUsize::new(3));
+        let cached = Arc::new(std::sync::atomic::AtomicUsize::new(7));
+        let emitted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_sink = Arc::clone(&emitted);
+
+        let guard = NativeBuildHeartbeatGuard::spawn_with_sink(
+            std::time::Duration::from_millis(20),
+            NativeBuildHeartbeatCounters {
+                compiled: Arc::clone(&compiled),
+                cached: Arc::clone(&cached),
+                total: 12,
+                tainted: 2,
+            },
+            move |line| {
+                emitted_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(line);
+            },
+        );
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while emitted.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let first_count = emitted.lock().unwrap().len();
+        assert!(
+            first_count >= 1,
+            "heartbeat guard must emit periodic progress lines"
+        );
+        assert!(
+            emitted.lock().unwrap()[0].starts_with(
+                "[turbo-lean] native_build_progress: compiled=3/12, cached=7, tainted=2, elapsed_s="
+            ),
+            "unexpected heartbeat line: {:?}",
+            emitted.lock().unwrap()[0]
+        );
+
+        compiled.store(5, Ordering::Relaxed);
+        cached.store(8, Ordering::Relaxed);
+        while emitted.lock().unwrap().len() <= first_count && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            emitted.lock().unwrap().iter().any(|l| l.starts_with(
+                "[turbo-lean] native_build_progress: compiled=5/12, cached=8, tainted=2, elapsed_s="
+            )),
+            "heartbeat must reflect updated counters: {:?}",
+            emitted.lock().unwrap()
+        );
+
+        drop(guard);
+        let after_drop_count = emitted.lock().unwrap().len();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert_eq!(
+            emitted.lock().unwrap().len(),
+            after_drop_count,
+            "dropped heartbeat guard must stop and join cleanly with zero trailing ticks"
+        );
+
+        // Long interval (60s) must still wake and join immediately on drop.
+        let long_guard = NativeBuildHeartbeatGuard::spawn_with_sink(
+            std::time::Duration::from_secs(60),
+            NativeBuildHeartbeatCounters {
+                compiled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cached: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                total: 1,
+                tainted: 0,
+            },
+            |_| {},
+        );
+        let t_drop = Instant::now();
+        drop(long_guard);
+        assert!(
+            t_drop.elapsed() < std::time::Duration::from_secs(1),
+            "condvar-backed heartbeat guard must wake and join immediately on drop, took {:?}",
+            t_drop.elapsed()
+        );
+    }
 }

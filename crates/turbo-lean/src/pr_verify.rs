@@ -6915,69 +6915,94 @@ fn source_disallowed_for_elab_gate(
     }
 }
 
-fn package_has_lean_elab_host_effects_with_policy(
-    pkg: &crate::module_builder::PackageConfig,
-    policy: Option<&StatementPolicy>,
-) -> bool {
-    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
-        return true;
-    };
-    let build_abs = dep_root.join(&pkg.build_dir);
-    let pkgs_abs = dep_root.join(&pkg.packages_dir);
-    let lake_abs = dep_root.join(".lake");
-    let mut stack = vec![dep_root.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            return true;
-        };
-        for ent in rd {
-            let Ok(ent) = ent else {
-                return true;
-            };
-            let p = ent.path();
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name == ".git" || p == build_abs || p == pkgs_abs || p == lake_abs {
-                continue;
-            }
-            let Ok(st) = fs::symlink_metadata(&p) else {
-                return true;
-            };
-            if st.file_type().is_symlink() {
-                continue;
-            }
-            if st.is_dir() {
-                stack.push(p);
-            } else if st.is_file() && name.ends_with(".lean") {
-                let Ok(src) = fs::read_to_string(&p) else {
-                    return true;
-                };
-                let mod_name = p
-                    .strip_prefix(&dep_root)
-                    .ok()
-                    .and_then(|rel| resolve_lean_module_name_for_rel_path(pkg, rel));
-                if source_disallowed_for_elab_gate(&src, mod_name.as_deref(), false, policy)
-                    .is_some()
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+#[derive(Debug, Clone)]
+struct DepHostEffectViolation {
+    dep_name: String,
+    pinned: bool,
+    first_offending_file: String,
 }
 
-fn package_may_read_host_state(
-    cfg: &crate::module_builder::ProjectConfig,
-    pkg: &crate::module_builder::PackageConfig,
-) -> bool {
-    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
-        return true;
+impl DepHostEffectViolation {
+    fn format_diag(&self) -> String {
+        format!(
+            "dep_pkg_elab_host_effects(dep={}, pinned={}, first_offending_file={})",
+            self.dep_name, self.pinned, self.first_offending_file
+        )
+    }
+}
+
+/// Source of root project `.lean` files used to seed the transitive dependency import cone.
+enum RootImportSeedSource<'a> {
+    WorktreeAt(&'a Path),
+    GitTree { repo: &'a Path, tree_oid: &'a str },
+}
+
+/// Canonical in-cone `.lean` path -> `(module_name, rel_path_from_dep_root)`.
+type DepConeFileMap = BTreeMap<PathBuf, (String, String)>;
+
+/// Per-dependency transitive import cone for host-effects scanning.
+///
+/// `per_dep[i] == Some(map)` maps canonical `.lean` path -> `(module_name, rel_path_from_dep_root)`
+/// for in-cone modules of `cfg.dep_pkgs[i]`. `per_dep[i] == None` means fail closed to full scan.
+struct DepImportCone {
+    per_dep: Vec<Option<DepConeFileMap>>,
+}
+
+impl DepImportCone {
+    fn full_scan(dep_count: usize) -> Self {
+        Self {
+            per_dep: vec![None; dep_count],
+        }
+    }
+}
+
+fn dep_cone_digest(cone_files: Option<&DepConeFileMap>) -> String {
+    let Some(files) = cone_files else {
+        return "full_scan".to_string();
     };
-    let build_abs = dep_root.join(&pkg.build_dir);
-    let pkgs_abs = dep_root.join(&pkg.packages_dir);
-    let lake_abs = dep_root.join(".lake");
-    let build_lean_abs = build_abs.join(&pkg.lean_lib_dir);
-    let has_any_built_olean = build_lean_abs.is_dir();
+    let mut entries: Vec<(&str, &str)> = files
+        .values()
+        .map(|(m, rel)| (m.as_str(), rel.as_str()))
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean:dep-import-cone:v1\0");
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (m, rel) in entries {
+        update_lp_bytes(&mut h, b"mod", m.as_bytes());
+        update_lp_bytes(&mut h, b"rel", rel.as_bytes());
+    }
+    format!("cone:{}", h.finalize().to_hex())
+}
+
+fn dep_pkg_has_plugins_or_precompile(dp: &crate::module_builder::PackageConfig) -> bool {
+    let args_have_plugin = |args: &[String]| {
+        args.iter().any(|a| {
+            a == "--plugin"
+                || a.starts_with("--plugin=")
+                || a == "--load-dynlib"
+                || a.starts_with("--load-dynlib=")
+        })
+    };
+    dp.precompile_modules
+        || !dp.extern_libs.is_empty()
+        || args_have_plugin(&dp.more_lean_args)
+        || args_have_plugin(&dp.weak_lean_args)
+        || dp.libs.iter().any(|l| {
+            l.precompile_modules == Some(true)
+                || args_have_plugin(&l.more_lean_args)
+                || args_have_plugin(&l.weak_lean_args)
+        })
+        || dp.exes.iter().any(|e| {
+            args_have_plugin(&e.more_lean_args) || args_have_plugin(&e.weak_lean_args)
+        })
+}
+
+fn dep_pkg_lib_roots(
+    dep_root: &Path,
+    pkg: &crate::module_builder::PackageConfig,
+) -> Vec<PathBuf> {
     let norm_sub = |p: &Path| -> PathBuf {
         let mut out = PathBuf::new();
         for c in p.components() {
@@ -7006,22 +7031,503 @@ fn package_may_read_host_state(
     lib_roots.sort();
     lib_roots.dedup();
     lib_roots.sort_by_key(|r| std::cmp::Reverse(r.components().count()));
+    lib_roots
+}
+
+fn insert_root_mod_names_for_rel(
+    root_pkg: &crate::module_builder::PackageConfig,
+    rel: &Path,
+    root_mod_names: &mut std::collections::HashSet<String>,
+) {
+    if let Some(m) = resolve_lean_module_name_for_rel_path(root_pkg, rel) {
+        root_mod_names.insert(m);
+    }
+    let no_ext = rel.with_extension("");
+    let parts: Vec<&str> = no_ext
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if !parts.is_empty() {
+        root_mod_names.insert(crate::module_builder::format_lean_module_name_from_parts(
+            parts,
+        ));
+    }
+}
+
+fn collect_root_seed_imports(
+    cfg: &crate::module_builder::ProjectConfig,
+    source: RootImportSeedSource<'_>,
+    exempt_canon_paths: Option<&std::collections::HashSet<PathBuf>>,
+) -> Option<(Vec<String>, std::collections::HashSet<String>)> {
+    let mut seed_imports: Vec<String> = Vec::new();
+    let mut root_mod_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    match source {
+        RootImportSeedSource::WorktreeAt(root_dir) => {
+            let canon_root = root_dir.canonicalize().ok()?;
+            let build_abs = canon_root.join(&cfg.root_pkg.build_dir);
+            let pkgs_abs = canon_root.join(&cfg.root_pkg.packages_dir);
+            let lake_abs = canon_root.join(".lake");
+            let dep_roots: Vec<PathBuf> = cfg
+                .dep_pkgs
+                .iter()
+                .filter_map(|dp| dp.pkg_root.canonicalize().ok())
+                .filter(|r| *r != canon_root)
+                .collect();
+            let mut stack = vec![canon_root.clone()];
+            while let Some(dir) = stack.pop() {
+                let rd = fs::read_dir(&dir).ok()?;
+                let mut children: Vec<PathBuf> = Vec::new();
+                for ent in rd {
+                    children.push(ent.ok()?.path());
+                }
+                children.sort();
+                for p in children {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if name == ".git"
+                        || p == build_abs
+                        || p == pkgs_abs
+                        || p == lake_abs
+                        || dep_roots.iter().any(|dr| *dr == p)
+                    {
+                        continue;
+                    }
+                    let st = fs::symlink_metadata(&p).ok()?;
+                    if st.file_type().is_symlink() {
+                        if name.ends_with(".lean") {
+                            return None;
+                        }
+                        continue;
+                    }
+                    if st.is_dir() {
+                        stack.push(p);
+                    } else if st.is_file() && name.ends_with(".lean") {
+                        if p == canon_root.join("lakefile.lean") {
+                            continue;
+                        }
+                        if exempt_canon_paths.is_some_and(|ex| ex.contains(&p)) {
+                            continue;
+                        }
+                        let src = fs::read_to_string(&p).ok()?;
+                        let header = crate::module_builder::parse_header_info(&src);
+                        if header.header_error.is_some() {
+                            return None;
+                        }
+                        if let Ok(rel) = p.strip_prefix(&canon_root) {
+                            insert_root_mod_names_for_rel(&cfg.root_pkg, rel, &mut root_mod_names);
+                        }
+                        seed_imports.extend(header.imports);
+                    }
+                }
+            }
+        }
+        RootImportSeedSource::GitTree { repo, tree_oid } => {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let ls = crate::trusted_tools::git(repo)
+                .ok()?
+                .arg("-C")
+                .arg(repo)
+                .args(["ls-tree", "-r", "-z", tree_oid])
+                .output()
+                .ok()?;
+            if !ls.status.success() {
+                return None;
+            }
+            let dep_rel_prefixes: Vec<PathBuf> = cfg
+                .root_pkg
+                .pkg_root
+                .canonicalize()
+                .ok()
+                .map(|canon_root| {
+                    cfg.dep_pkgs
+                        .iter()
+                        .filter_map(|dp| dp.pkg_root.canonicalize().ok())
+                        .filter_map(|cdr| cdr.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
+                        .map(|r| normalize_lexical_rel_path(&r))
+                        .filter(|r| !r.as_os_str().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut entries: Vec<(String, String)> = Vec::new();
+            for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let tab = entry.iter().position(|&b| b == b'\t')?;
+                let rel = std::str::from_utf8(&entry[tab + 1..]).ok()?;
+                if !rel.ends_with(".lean")
+                    || rel == "lakefile.lean"
+                    || rel.starts_with(".lake/")
+                {
+                    continue;
+                }
+                let rel_norm = normalize_lexical_rel_path(Path::new(rel));
+                if dep_rel_prefixes.iter().any(|pref| rel_norm.starts_with(pref)) {
+                    continue;
+                }
+                let header = std::str::from_utf8(&entry[..tab]).ok()?;
+                let mut fields = header.split(' ');
+                let _mode = fields.next()?;
+                let kind = fields.next()?;
+                let oid = fields.next()?;
+                if fields.next().is_some() {
+                    return None;
+                }
+                if kind == "blob" {
+                    entries.push((rel.to_owned(), oid.to_owned()));
+                }
+            }
+            if !entries.is_empty() {
+                let mut git = crate::trusted_tools::git(repo).ok()?;
+                let mut child = git
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["cat-file", "--batch"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()?;
+                let mut input = child.stdin.take()?;
+                let request: String = entries.iter().map(|(_, oid)| format!("{oid}\n")).collect();
+                let writer = std::thread::spawn(move || input.write_all(request.as_bytes()));
+                let parse_ok = (|| -> Option<()> {
+                    let stdout = child.stdout.take()?;
+                    let mut output = BufReader::new(stdout);
+                    for (rel, oid) in &entries {
+                        let mut hdr = String::new();
+                        output.read_line(&mut hdr).ok()?;
+                        let fields: Vec<_> = hdr.trim_end().split(' ').collect();
+                        if fields.len() != 3 || fields[0] != oid || fields[1] != "blob" {
+                            return None;
+                        }
+                        let size: usize = fields[2].parse().ok()?;
+                        let mut bytes = vec![0u8; size + 1];
+                        output.read_exact(&mut bytes).ok()?;
+                        if bytes.pop() != Some(b'\n') {
+                            return None;
+                        }
+                        let src = std::str::from_utf8(&bytes).ok()?;
+                        let header = crate::module_builder::parse_header_info(src);
+                        if header.header_error.is_some() {
+                            return None;
+                        }
+                        insert_root_mod_names_for_rel(
+                            &cfg.root_pkg,
+                            Path::new(rel),
+                            &mut root_mod_names,
+                        );
+                        seed_imports.extend(header.imports);
+                    }
+                    Some(())
+                })();
+                let write_ok = writer.join().ok().and_then(Result::ok).is_some();
+                let status_ok = child.wait().ok().is_some_and(|s| s.success());
+                if parse_ok.is_none() || !write_ok || !status_ok {
+                    return None;
+                }
+            }
+        }
+    }
+    if root_mod_names.is_empty() {
+        return None;
+    }
+    Some((seed_imports, root_mod_names))
+}
+
+fn compute_dep_import_cone(
+    cfg: &crate::module_builder::ProjectConfig,
+    source: RootImportSeedSource<'_>,
+    exempt_canon_paths: Option<&std::collections::HashSet<PathBuf>>,
+) -> DepImportCone {
+    let dep_count = cfg.dep_pkgs.len();
+    if dep_count == 0 {
+        return DepImportCone {
+            per_dep: Vec::new(),
+        };
+    }
+    if cfg.is_untrusted {
+        return DepImportCone::full_scan(dep_count);
+    }
+    let Some((seed_imports, root_mod_names)) =
+        collect_root_seed_imports(cfg, source, exempt_canon_paths)
+    else {
+        return DepImportCone::full_scan(dep_count);
+    };
+
+    struct DepConeInfo {
+        dep_root: PathBuf,
+        build_lean_abs: PathBuf,
+        lib_roots: Vec<PathBuf>,
+        pinned: bool,
+    }
+    let mut dep_infos: Vec<DepConeInfo> = Vec::with_capacity(dep_count);
+    for dp in &cfg.dep_pkgs {
+        let Ok(dep_root) = dp.pkg_root.canonicalize() else {
+            return DepImportCone::full_scan(dep_count);
+        };
+        let build_lean_abs = dep_root.join(&dp.build_dir).join(&dp.lean_lib_dir);
+        let lib_roots = dep_pkg_lib_roots(&dep_root, dp);
+        let pinned = is_pinned_git_manifest_dep(cfg, dp);
+        dep_infos.push(DepConeInfo {
+            dep_root,
+            build_lean_abs,
+            lib_roots,
+            pinned,
+        });
+    }
+
+    let mut per_dep_maps: Vec<DepConeFileMap> = vec![BTreeMap::new(); dep_count];
+    let mut queue: std::collections::VecDeque<String> = seed_imports.into_iter().collect();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    while let Some(mod_name) = queue.pop_front() {
+        if !visited.insert(mod_name.clone()) {
+            continue;
+        }
+        let rel_slash = crate::module_builder::module_name_to_rel_slash(&mod_name);
+        let mut matched_any_dep = false;
+        for (dp_idx, (dp, info)) in cfg.dep_pkgs.iter().zip(dep_infos.iter()).enumerate() {
+            let olean_path = info.build_lean_abs.join(format!("{rel_slash}.olean"));
+            let has_olean = olean_path.is_file();
+            let src_cand = crate::module_builder::resolve_importable_module_in_package(
+                dp,
+                false,
+                &mod_name,
+            )
+            .map(|s| s.src_path)
+            .or_else(|| {
+                info.lib_roots
+                    .iter()
+                    .map(|lr| lr.join(format!("{rel_slash}.lean")))
+                    .find(|cand| cand.is_file())
+            })
+            .or_else(|| {
+                let direct = info.dep_root.join(format!("{rel_slash}.lean"));
+                direct.is_file().then_some(direct)
+            });
+
+            if !has_olean && src_cand.is_none() {
+                continue;
+            }
+            matched_any_dep = true;
+            let Some(src_path) = src_cand else {
+                return DepImportCone::full_scan(dep_count);
+            };
+            let Ok(st) = fs::symlink_metadata(&src_path) else {
+                return DepImportCone::full_scan(dep_count);
+            };
+            if st.file_type().is_symlink() || !st.is_file() {
+                return DepImportCone::full_scan(dep_count);
+            }
+            let Ok(canon_src) = src_path.canonicalize() else {
+                return DepImportCone::full_scan(dep_count);
+            };
+            let Ok(rel_from_dep) = canon_src.strip_prefix(&info.dep_root) else {
+                return DepImportCone::full_scan(dep_count);
+            };
+            let rel_str = rel_from_dep.to_string_lossy().replace('\\', "/");
+            per_dep_maps[dp_idx].insert(canon_src.clone(), (mod_name.clone(), rel_str));
+
+            if has_olean {
+                match crate::module_builder::read_olean_binary_imports_cached(&olean_path) {
+                    Ok((imps, _)) => {
+                        for imp in imps {
+                            queue.push_back(imp.module);
+                        }
+                    }
+                    Err(_) => {
+                        return DepImportCone::full_scan(dep_count);
+                    }
+                }
+                if !info.pinned {
+                    let Ok(src_raw) = fs::read_to_string(&canon_src) else {
+                        return DepImportCone::full_scan(dep_count);
+                    };
+                    let header = crate::module_builder::parse_header_info(&src_raw);
+                    if header.header_error.is_some() {
+                        return DepImportCone::full_scan(dep_count);
+                    }
+                    for imp in header.imports {
+                        queue.push_back(imp);
+                    }
+                }
+            } else {
+                let Ok(src_raw) = fs::read_to_string(&canon_src) else {
+                    return DepImportCone::full_scan(dep_count);
+                };
+                let header = crate::module_builder::parse_header_info(&src_raw);
+                if header.header_error.is_some() {
+                    return DepImportCone::full_scan(dep_count);
+                }
+                for imp in header.imports {
+                    queue.push_back(imp);
+                }
+            }
+        }
+        if !matched_any_dep {
+            if root_mod_names.contains(&mod_name)
+                || crate::module_builder::is_builtin_toolchain_module(
+                    &cfg.toolchain_lib_lean,
+                    Some(&cfg.lean_githash),
+                    &mod_name,
+                )
+            {
+                continue;
+            }
+            return DepImportCone::full_scan(dep_count);
+        }
+    }
+
+    let per_dep = per_dep_maps
+        .into_iter()
+        .enumerate()
+        .map(|(idx, map)| {
+            if dep_pkg_has_plugins_or_precompile(&cfg.dep_pkgs[idx]) {
+                None
+            } else {
+                Some(map)
+            }
+        })
+        .collect();
+    DepImportCone { per_dep }
+}
+
+fn package_has_lean_elab_host_effects_with_policy_in_cone(
+    pkg: &crate::module_builder::PackageConfig,
+    policy: Option<&StatementPolicy>,
+    cone_files: Option<&DepConeFileMap>,
+) -> Option<String> {
+    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
+        return Some("<dep_root_unreadable>".to_string());
+    };
+    if let Some(cone) = cone_files {
+        let mut entries: Vec<(&PathBuf, &str, &str)> = cone
+            .iter()
+            .map(|(p, (m, rel))| (p, m.as_str(), rel.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.2.cmp(b.2));
+        for (p, mod_name, rel) in entries {
+            if rel == "lakefile.lean" {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(p) else {
+                return Some(rel.to_string());
+            };
+            if source_disallowed_for_elab_gate(&src, Some(mod_name), false, policy).is_some()
+                || !crate::module_builder::module_includes_all_covered_by_lake_inputs(
+                    pkg, mod_name, p, &src,
+                )
+            {
+                return Some(rel.to_string());
+            }
+        }
+        return None;
+    }
+    let build_abs = dep_root.join(&pkg.build_dir);
+    let pkgs_abs = dep_root.join(&pkg.packages_dir);
+    let lake_abs = dep_root.join(".lake");
     let mut stack = vec![dep_root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
-            return true;
+            return Some(rel_path_from_dir(&dir, &dep_root));
         };
+        let mut children: Vec<PathBuf> = Vec::new();
         for ent in rd {
             let Ok(ent) = ent else {
-                return true;
+                return Some(rel_path_from_dir(&dir, &dep_root));
             };
-            let p = ent.path();
+            children.push(ent.path());
+        }
+        children.sort();
+        for p in children {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if name == ".git" || p == build_abs || p == pkgs_abs || p == lake_abs {
                 continue;
             }
             let Ok(st) = fs::symlink_metadata(&p) else {
-                return true;
+                return Some(rel_path_from_dir(&p, &dep_root));
+            };
+            if st.file_type().is_symlink() {
+                continue;
+            }
+            if st.is_dir() {
+                stack.push(p);
+            } else if st.is_file() && name.ends_with(".lean") {
+                let rel = rel_path_from_dir(&p, &dep_root);
+                let Ok(src) = fs::read_to_string(&p) else {
+                    return Some(rel);
+                };
+                let mod_name = p
+                    .strip_prefix(&dep_root)
+                    .ok()
+                    .and_then(|rel_p| resolve_lean_module_name_for_rel_path(pkg, rel_p));
+                if source_disallowed_for_elab_gate(&src, mod_name.as_deref(), false, policy)
+                    .is_some()
+                {
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn package_may_read_host_state_in_cone(
+    cfg: &crate::module_builder::ProjectConfig,
+    pkg: &crate::module_builder::PackageConfig,
+    cone_files: Option<&DepConeFileMap>,
+) -> Option<String> {
+    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
+        return Some("<dep_root_unreadable>".to_string());
+    };
+    if let Some(cone) = cone_files {
+        let mut entries: Vec<(&PathBuf, &str, &str)> = cone
+            .iter()
+            .map(|(p, (m, rel))| (p, m.as_str(), rel.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.2.cmp(b.2));
+        for (p, mod_name, rel) in entries {
+            if rel == "lakefile.lean" {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(p) else {
+                return Some(rel.to_string());
+            };
+            if crate::module_builder::source_ineligible_for_stamp_reuse(
+                cfg,
+                &pkg.pkg_root,
+                mod_name,
+                p,
+                &src,
+            ) {
+                return Some(rel.to_string());
+            }
+        }
+        return None;
+    }
+    let build_abs = dep_root.join(&pkg.build_dir);
+    let pkgs_abs = dep_root.join(&pkg.packages_dir);
+    let lake_abs = dep_root.join(".lake");
+    let build_lean_abs = build_abs.join(&pkg.lean_lib_dir);
+    let has_any_built_olean = build_lean_abs.is_dir();
+    let lib_roots = dep_pkg_lib_roots(&dep_root, pkg);
+    let mut stack = vec![dep_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return Some(rel_path_from_dir(&dir, &dep_root));
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return Some(rel_path_from_dir(&dir, &dep_root));
+            };
+            children.push(ent.path());
+        }
+        children.sort();
+        for p in children {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name == ".git" || p == build_abs || p == pkgs_abs || p == lake_abs {
+                continue;
+            }
+            let Ok(st) = fs::symlink_metadata(&p) else {
+                return Some(rel_path_from_dir(&p, &dep_root));
             };
             if st.file_type().is_symlink() {
                 continue;
@@ -7040,15 +7546,17 @@ fn package_may_read_host_state(
                 if has_any_built_olean && !built_olean_exists {
                     continue;
                 }
+                let rel = rel_path_from_dir(&p, &dep_root);
                 let Ok(src) = fs::read_to_string(&p) else {
-                    return true;
+                    return Some(rel);
                 };
                 let mod_name = lib_roots
                     .iter()
                     .find_map(|lr| p.strip_prefix(lr).ok())
-                    .map(|rel| {
+                    .map(|rel_p| {
                         crate::module_builder::format_lean_module_name_from_parts(
-                            rel.with_extension("")
+                            rel_p
+                                .with_extension("")
                                 .components()
                                 .filter_map(|c| c.as_os_str().to_str()),
                         )
@@ -7061,12 +7569,12 @@ fn package_may_read_host_state(
                     &p,
                     &src,
                 ) {
-                    return true;
+                    return Some(rel);
                 }
             }
         }
     }
-    false
+    None
 }
 
 fn pinned_git_manifest_dep_rev<'a>(
@@ -7091,23 +7599,44 @@ fn is_pinned_git_manifest_dep(
     pinned_git_manifest_dep_rev(cfg, dep).is_some()
 }
 
+fn scan_dep_package_elab_host_effects(
+    cfg: &crate::module_builder::ProjectConfig,
+    dep: &crate::module_builder::PackageConfig,
+    policy: Option<&StatementPolicy>,
+    cone_files: Option<&DepConeFileMap>,
+) -> std::result::Result<(), DepHostEffectViolation> {
+    let pinned = is_pinned_git_manifest_dep(cfg, dep);
+    let offending = if pinned {
+        package_may_read_host_state_in_cone(cfg, dep, cone_files)
+    } else {
+        package_has_lean_elab_host_effects_with_policy_in_cone(dep, policy, cone_files)
+    };
+    match offending {
+        Some(first_offending_file) => Err(DepHostEffectViolation {
+            dep_name: dep.name.clone(),
+            pinned,
+            first_offending_file,
+        }),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
 fn dep_package_has_disallowed_elab_host_effects(
     cfg: &crate::module_builder::ProjectConfig,
     dep: &crate::module_builder::PackageConfig,
 ) -> bool {
-    dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dep, None)
-}
-
-fn dep_package_has_disallowed_elab_host_effects_with_policy(
-    cfg: &crate::module_builder::ProjectConfig,
-    dep: &crate::module_builder::PackageConfig,
-    policy: Option<&StatementPolicy>,
-) -> bool {
-    if is_pinned_git_manifest_dep(cfg, dep) {
-        package_may_read_host_state(cfg, dep)
-    } else {
-        package_has_lean_elab_host_effects_with_policy(dep, policy)
-    }
+    let dep_cone = compute_dep_import_cone(
+        cfg,
+        RootImportSeedSource::WorktreeAt(&cfg.root_pkg.pkg_root),
+        None,
+    );
+    let cone_files = cfg
+        .dep_pkgs
+        .iter()
+        .position(|d| d.name == dep.name && d.pkg_root == dep.pkg_root)
+        .and_then(|idx| dep_cone.per_dep[idx].as_ref());
+    scan_dep_package_elab_host_effects(cfg, dep, None, cone_files).is_err()
 }
 
 fn strip_snapshot_build_products_and_oleans(dir: &Path) -> Result<()> {
@@ -7198,7 +7727,8 @@ fn seed_trusted_statement_dependencies(
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    for dep in &cfg.dep_pkgs {
+    let dep_cone = compute_dep_import_cone(cfg, RootImportSeedSource::WorktreeAt(project), None);
+    for (dep_idx, dep) in cfg.dep_pkgs.iter().enumerate() {
         let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
             continue;
         };
@@ -7212,7 +7742,14 @@ fn seed_trusted_statement_dependencies(
         }
         let source = dep.pkg_root.canonicalize()?;
         if source.is_absolute() && source.is_dir() {
-            if dep_package_has_disallowed_elab_host_effects(cfg, dep) {
+            if scan_dep_package_elab_host_effects(
+                cfg,
+                dep,
+                None,
+                dep_cone.per_dep[dep_idx].as_ref(),
+            )
+            .is_err()
+            {
                 if let Some(pinned_rev) =
                     pinned_git_manifest_dep_rev(cfg, dep).filter(|_| source.join(".git").exists())
                 {
@@ -9259,6 +9796,7 @@ fn hash_deterministic_file_tree(
         only_exts,
         reject_lean_elab_host_effects,
         None,
+        None,
     )
     .ok()
 }
@@ -9270,6 +9808,7 @@ fn hash_deterministic_file_tree_with_policy(
     only_exts: Option<&[&str]>,
     reject_lean_elab_host_effects: bool,
     pure_elab_ctx: Option<(&crate::module_builder::PackageConfig, &StatementPolicy)>,
+    cone_files: Option<&DepConeFileMap>,
 ) -> std::result::Result<(), String> {
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
@@ -9341,22 +9880,32 @@ fn hash_deterministic_file_tree_with_policy(
     for (rel, path) in files {
         let bytes = fs::read(&path).map_err(|e| format!("read_err({rel}: {e})"))?;
         if reject_lean_elab_host_effects && rel.ends_with(".lean") {
-            let src = std::str::from_utf8(&bytes).map_err(|_| format!("non_utf8({rel})"))?;
-            let (mod_name, pol) = match pure_elab_ctx {
-                Some((pkg, policy)) => {
-                    let m = pkg
-                        .pkg_root
-                        .canonicalize()
-                        .ok()
-                        .and_then(|dr| path.strip_prefix(&dr).ok().map(Path::to_path_buf))
-                        .and_then(|pkg_rel| resolve_lean_module_name_for_rel_path(pkg, &pkg_rel));
-                    (m, Some(policy))
-                }
-                None => (None, None),
+            let in_elab_scope = match cone_files {
+                None => true,
+                Some(cone) => path
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|c| cone.contains_key(&c)),
             };
-            if let Some(kind) = source_disallowed_for_elab_gate(src, mod_name.as_deref(), false, pol)
-            {
-                return Err(format!("{kind}(first_offending_file={rel})"));
+            if in_elab_scope {
+                let src = std::str::from_utf8(&bytes).map_err(|_| format!("non_utf8({rel})"))?;
+                let (mod_name, pol) = match pure_elab_ctx {
+                    Some((pkg, policy)) => {
+                        let m = pkg
+                            .pkg_root
+                            .canonicalize()
+                            .ok()
+                            .and_then(|dr| path.strip_prefix(&dr).ok().map(Path::to_path_buf))
+                            .and_then(|pkg_rel| resolve_lean_module_name_for_rel_path(pkg, &pkg_rel));
+                        (m, Some(policy))
+                    }
+                    None => (None, None),
+                };
+                if let Some(kind) =
+                    source_disallowed_for_elab_gate(src, mod_name.as_deref(), false, pol)
+                {
+                    return Err(format!("{kind}(first_offending_file={rel})"));
+                }
             }
         }
         update_lp_bytes(h, b"rel", rel.as_bytes());
@@ -9652,7 +10201,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     git_tree_has_no_elab_host_effects_inner(repo, &tree_oid, false, Some(cfg), Some(policy))
         .map_err(|why| format!("base_tree:{why}"))?;
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean:base-stmt-map:v7\0");
+    h.update(b"turbo-lean:base-stmt-map:v8\0");
     update_lp_bytes(
         &mut h,
         b"build_epoch",
@@ -9703,14 +10252,30 @@ fn base_statement_cache_action_key_with_policy_and_diag(
         h.update(&(extra_lake_dirs.len() as u64).to_le_bytes());
         for (name, dir_path) in extra_lake_dirs {
             update_lp_bytes(&mut h, b"root_lake_dir", name.as_bytes());
-            hash_deterministic_file_tree_with_policy(&mut h, &dir_path, &[], None, true, None)
-                .map_err(|why| format!("root_lake_dir({name}):{why}"))?;
+            hash_deterministic_file_tree_with_policy(
+                &mut h,
+                &dir_path,
+                &[],
+                None,
+                true,
+                None,
+                None,
+            )
+            .map_err(|why| format!("root_lake_dir({name}):{why}"))?;
         }
     } else {
         h.update(&0u64.to_le_bytes());
     }
+    let dep_cone = compute_dep_import_cone(
+        cfg,
+        RootImportSeedSource::GitTree {
+            repo,
+            tree_oid: &tree_oid,
+        },
+        None,
+    );
     h.update(&(cfg.dep_pkgs.len() as u64).to_le_bytes());
-    for dp in &cfg.dep_pkgs {
+    for (dep_idx, dp) in cfg.dep_pkgs.iter().enumerate() {
         if dp.unsupported.is_some()
             || dp.native_unsupported.is_some()
             || dp.link_unsupported.is_some()
@@ -9729,8 +10294,11 @@ fn base_statement_cache_action_key_with_policy_and_diag(
         {
             return Err(format!("dep_pkg_unsupported(dep={})", dp.name));
         }
-        if dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dp, Some(policy)) {
-            return Err(format!("dep_pkg_elab_host_effects(dep={})", dp.name));
+        let dp_cone_files = dep_cone.per_dep[dep_idx].as_ref();
+        if let Err(violation) =
+            scan_dep_package_elab_host_effects(cfg, dp, Some(policy), dp_cone_files)
+        {
+            return Err(violation.format_diag());
         }
         let reject_dep_elab_effects = !is_pinned_git_manifest_dep(cfg, dp);
         let dep_root = dp
@@ -9738,6 +10306,8 @@ fn base_statement_cache_action_key_with_policy_and_diag(
             .canonicalize()
             .map_err(|e| format!("dep_canonicalize_err({}: {e})", dp.name))?;
         update_lp_bytes(&mut h, b"dep_name", dp.name.as_bytes());
+        let cone_digest = dep_cone_digest(dp_cone_files);
+        update_lp_bytes(&mut h, b"dep_cone", cone_digest.as_bytes());
         update_lp_bytes(&mut h, b"dep_base_name", dp.base_name.as_bytes());
         update_lp_bytes(&mut h, b"dep_cfg", dp.config_digest.as_bytes());
         let build_abs = dep_root.join(&dp.build_dir);
@@ -9783,6 +10353,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
                 Some(&[".lean"]),
                 reject_dep_elab_effects,
                 Some((dp, policy)),
+                dp_cone_files,
             )
             .map_err(|why| format!("dep_src_tree(dep={}):{why}", dp.name))?;
         }
@@ -9793,6 +10364,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
             Some(&[".lean"]),
             reject_dep_elab_effects,
             Some((dp, policy)),
+            dp_cone_files,
         )
         .map_err(|why| format!("dep_root_tree(dep={}):{why}", dp.name))?;
         hash_deterministic_file_tree(
@@ -11112,18 +11684,20 @@ fn statement_inputs_identical_with_policy_and_diag(
     //    `initialize`, `elab`, etc.), enforcing mandatory defense-in-depth even on allowlisted
     //    `trust_pure_elab` modules, and if any non-Lean file changed/is dirty, reject any
     //    dynamic/unresolvable or overlapping `include_str`/`include_bin` target.
-    if let Some(offending_dep) = cur_cfg
-        .dep_pkgs
-        .iter()
-        .find(|dp| dep_package_has_disallowed_elab_host_effects_with_policy(cur_cfg, dp, Some(policy)))
-    {
-        return (
-            Some(false),
-            Some(format!(
-                "dep_pkg_elab_host_effects(dep={})",
-                offending_dep.name
-            )),
-        );
+    let dep_cone = compute_dep_import_cone(
+        cur_cfg,
+        RootImportSeedSource::WorktreeAt(&canon_project),
+        Some(&exempted_untracked_lean_canon_paths),
+    );
+    for (dep_idx, dp) in cur_cfg.dep_pkgs.iter().enumerate() {
+        if let Err(violation) = scan_dep_package_elab_host_effects(
+            cur_cfg,
+            dp,
+            Some(policy),
+            dep_cone.per_dep[dep_idx].as_ref(),
+        ) {
+            return (Some(false), Some(violation.format_diag()));
+        }
     }
     let base_tree_spec = if proj_rel.as_os_str().is_empty() {
         format!("{base}^{{tree}}")
@@ -11168,12 +11742,16 @@ fn statement_inputs_identical_with_policy_and_diag(
     }
 
     let mut lean_files = crate::lake_build::collect_project_lean_files(&canon_project, false, None);
-    for dp in &cur_cfg.dep_pkgs {
+    for (dep_idx, dp) in cur_cfg.dep_pkgs.iter().enumerate() {
         if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
             if canon_dp.starts_with(&canon_repo) && !canon_dp.starts_with(&canon_project) {
-                lean_files.extend(crate::lake_build::collect_project_lean_files(
-                    &canon_dp, false, None,
-                ));
+                if let Some(cone) = dep_cone.per_dep[dep_idx].as_ref() {
+                    lean_files.extend(cone.keys().cloned());
+                } else {
+                    lean_files.extend(crate::lake_build::collect_project_lean_files(
+                        &canon_dp, false, None,
+                    ));
+                }
             }
         }
     }
@@ -11393,6 +11971,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                    is_baseline: bool,
                                    extra_seed_project: Option<&Path>|
      -> Result<()> {
+        let build_t0 = std::time::Instant::now();
+        let phase_prefix = if is_baseline {
+            "baseline_build"
+        } else {
+            "head_build"
+        };
         let pkg = crate::module_builder::resolve_package_config(proj, true)?;
         let lib_dir = proj.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
         let mut mods = statement_source_modules_with_trust(proj, &pkg, statement_scope, false)?;
@@ -11454,6 +12038,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
         owned_targets.sort();
         owned_targets.dedup();
         let mut temp_store = TurboStore::open(Some(&store.root))?;
+        let mut seeded_total: usize = 0;
         if is_disposable_snapshot {
             if let Some(ref src_cfg) = trusted_cfg {
                 let seed_label = if is_baseline {
@@ -11467,6 +12052,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     &owned_targets,
                 ) {
                     Ok((seeded_n, skip_why)) => {
+                        seeded_total += seeded_n;
                         if seeded_n > 0 {
                             eprintln!("[turbo-lean] {seed_label}: seeded_modules={seeded_n}");
                         } else if let Some(why) = skip_why {
@@ -11492,6 +12078,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             &owned_targets,
                         ) {
                             Ok((seeded_n, skip_why)) => {
+                                seeded_total += seeded_n;
                                 #[cfg(test)]
                                 if seeded_n > 0 {
                                     BASELINE_TO_HEAD_SEEDED_MODS
@@ -11522,7 +12109,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 }
             }
         }
-        let mut snapshot_incremental_ok = false;
+        let mut dirty_count_opt: Option<usize> = None;
+        let mut incremental_plan = None;
         if is_disposable_snapshot && !owned_targets.is_empty() {
             if let Ok(proj_cfg) =
                 crate::module_builder::resolve_project_config_with_trust(proj, false)
@@ -11540,18 +12128,33 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             &empty_proof_only,
                         )
                     {
-                        if dirty_mods.is_empty()
-                            || crate::module_builder::compile_disposable_snapshot_dirty_modules_direct(
-                                &proj_cfg,
-                                &dag,
-                                &dirty_mods,
-                            )
-                            .is_ok()
-                        {
-                            snapshot_incremental_ok = true;
-                        }
+                        dirty_count_opt = Some(dirty_mods.len());
+                        incremental_plan = Some((proj_cfg, dag, dirty_mods));
                     }
                 }
+            }
+        }
+        let dirty_display = match dirty_count_opt {
+            Some(n) => n.to_string(),
+            None => "full".to_string(),
+        };
+        eprintln!(
+            "[turbo-lean] {phase_prefix}_start: owned_targets={}, seeded={}, dirty={}",
+            owned_targets.len(),
+            seeded_total,
+            dirty_display,
+        );
+        let mut snapshot_incremental_ok = false;
+        if let Some((proj_cfg, dag, dirty_mods)) = incremental_plan {
+            if dirty_mods.is_empty()
+                || crate::module_builder::compile_disposable_snapshot_dirty_modules_direct(
+                    &proj_cfg,
+                    &dag,
+                    &dirty_mods,
+                )
+                .is_ok()
+            {
+                snapshot_incremental_ok = true;
             }
         }
         let already_fresh = snapshot_incremental_ok
@@ -11645,7 +12248,19 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     "[turbo-lean] baseline_native_fallback: all_built=false (native_ok=false)"
                 );
             }
-            stock_statement_build_with_trust(proj, statement_scope, false)?;
+            let stock_res = stock_statement_build_with_trust(proj, statement_scope, false);
+            eprintln!(
+                "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok={}, fallback=true",
+                build_t0.elapsed().as_secs_f64(),
+                native_ok,
+            );
+            stock_res?;
+        } else {
+            eprintln!(
+                "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok={}, fallback=false",
+                build_t0.elapsed().as_secs_f64(),
+                native_ok,
+            );
         }
         Ok(())
     };
@@ -11820,12 +12435,20 @@ fn kernel_statement_changes_and_csimp_with_trust(
             let cfg = trusted_cfg
                 .as_ref()
                 .ok_or_else(|| "trusted_cfg_unavailable".to_string())?;
-            if let Some(offending_dep) = cfg
-                .dep_pkgs
-                .iter()
-                .find(|dp| dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dp, Some(&policy)))
-            {
-                return Err(format!("dep_pkg_elab_host_effects(dep={})", offending_dep.name));
+            let dep_cone = compute_dep_import_cone(
+                cfg,
+                RootImportSeedSource::WorktreeAt(&head_project),
+                None,
+            );
+            for (dep_idx, dp) in cfg.dep_pkgs.iter().enumerate() {
+                if let Err(violation) = scan_dep_package_elab_host_effects(
+                    cfg,
+                    dp,
+                    Some(&policy),
+                    dep_cone.per_dep[dep_idx].as_ref(),
+                ) {
+                    return Err(violation.format_diag());
+                }
             }
             let pkg = crate::module_builder::resolve_package_config(&head_project, true)
                 .map_err(|e| format!("resolve_package_config_err({e})"))?;
@@ -27741,6 +28364,474 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 proj.join(".lake/build/lib/lean/StmtLib/Main.olean").is_file(),
                 "C5: single lake build must build statement module StmtLib.Main"
             );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    fn git_rev_parse_tree(dir: &Path, rev: &str) -> Result<String> {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "rev-parse", &format!("{rev}^{{tree}}")])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git rev-parse tree failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    fn setup_v3_cone_dep_workspace(
+        label: &str,
+        dep_files: &[(&str, &str)],
+        root_lib_src: &str,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, String)> {
+        let dir = make_temp_test_dir(label);
+        let proj = dir.join("proj");
+        let dep_origin = dir.join("dep_origin");
+        fs::create_dir_all(dep_origin.join("DepPkg"))?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_origin.join("lean-toolchain"), tc)?;
+        fs::write(dep_origin.join(".gitignore"), ".lake/\n")?;
+        fs::write(
+            dep_origin.join("lakefile.toml"),
+            "name = \"dep_pkg\"\ndefaultTargets = [\"DepPkg\"]\n[[lean_lib]]\nname = \"DepPkg\"\nglobs = [\"DepPkg.+\"]\n",
+        )?;
+        for (rel, body) in dep_files {
+            let p = dep_origin.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, body)?;
+        }
+        git_init_and_commit(&dep_origin, "dep_init")?;
+        let dep_rev = git_rev_head(&dep_origin)?;
+
+        fs::create_dir_all(proj.join(".lake/packages"))?;
+        let dep_in_pkgs = proj.join(".lake/packages/dep_pkg");
+        let clone_st = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                &dep_origin.to_string_lossy(),
+                &dep_in_pkgs.to_string_lossy(),
+            ])
+            .status()?;
+        anyhow::ensure!(clone_st.success(), "git clone dep_pkg failed");
+
+        fs::create_dir_all(proj.join("P"))?;
+        fs::write(proj.join("lean-toolchain"), tc)?;
+        fs::write(proj.join(".gitignore"), ".lake/\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            format!(
+                "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep_pkg\"\ngit = \"{}\"\nrev = \"{}\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+                dep_origin.to_string_lossy(),
+                dep_rev
+            ),
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "scope": "",
+                        "name": "dep_pkg",
+                        "manifestFile": "lake-manifest.json",
+                        "rev": dep_rev,
+                        "inherited": false,
+                        "configFile": "lakefile.toml",
+                        "inputRev": dep_rev,
+                        "url": dep_origin.to_string_lossy()
+                    }
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(proj.join("P/Lib.lean"), root_lib_src)?;
+        git_init_and_commit(&proj, "base")?;
+        let base_sha = git_rev_head(&proj)?;
+        Ok((dir, proj, dep_in_pkgs, base_sha))
+    }
+
+    #[test]
+    fn test_v3_part1_cone_scoped_dep_scan_allows_out_of_cone_and_reports_in_cone_diag() -> Result<()>
+    {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, dep_dir, base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_cone",
+            &[
+                ("DepPkg/TransitivePure.lean", "def transVal : Nat := 7\n"),
+                (
+                    "DepPkg/Used.lean",
+                    "import DepPkg.TransitivePure\ndef usedVal : Nat := transVal\n",
+                ),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\nelab \"bad_out\" : term => do let _ ← IO.FS.readFile \"/etc/hostname\"; pure (Lean.mkNatLit 1)\n",
+                ),
+                (
+                    "DepPkg/BadInCone.lean",
+                    "import Lean\nelab \"bad_in\" : term => do let _ ← IO.FS.readFile \"/etc/hostname\"; pure (Lean.mkNatLit 2)\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let policy = StatementPolicy::at(&proj, &base_sha);
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+
+            // Out-of-cone `DepPkg/UnusedEval.lean` and `DepPkg/BadInCone.lean` must NOT trip scan.
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let cone_map = cone.per_dep[0]
+                .as_ref()
+                .context("trusted clean dep must produce cone-scoped file map")?;
+            assert_eq!(cone_map.len(), 2, "only Used + TransitivePure are in cone");
+            assert!(
+                scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[0], Some(&policy), Some(cone_map))
+                    .is_ok(),
+                "out-of-cone dep #eval/IO.FS must not trip trusted cone-scoped scan"
+            );
+
+            let base_key_res = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            );
+            assert!(
+                base_key_res.is_ok(),
+                "base_statement_cache_action_key must succeed when offending dep files are out-of-cone, got {base_key_res:?}"
+            );
+
+            let (ident_res, ident_diag) = statement_inputs_identical_with_policy_and_diag(
+                &store, &proj, &proj, &base_sha, &cfg, &policy,
+            );
+            assert_eq!(
+                ident_res,
+                Some(true),
+                "statement_inputs_identical must succeed with out-of-cone dep host effects, diag={ident_diag:?}"
+            );
+
+            // Now import `DepPkg.BadInCone` in root -> MUST fail with rich 1-line diagnostic.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport DepPkg.BadInCone\ndef rootVal : Nat := usedVal\n",
+            )?;
+            git_commit_all(&proj, "import_bad_in_cone")?;
+            let head_sha = git_rev_head(&proj)?;
+
+            let bad_cone =
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                bad_cone.per_dep[0].as_ref(),
+            )
+            .expect_err("in-cone offending dep file must fail");
+            assert_eq!(
+                err.format_diag(),
+                "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=true, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+
+            let base_bad_err = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &head_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect_err("base key must reject in-cone offending dep file");
+            assert_eq!(
+                base_bad_err,
+                "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=true, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+
+            let (ident_bad_res, ident_bad_diag) = statement_inputs_identical_with_policy_and_diag(
+                &store, &proj, &proj, &head_sha, &cfg, &policy,
+            );
+            assert_eq!(ident_bad_res, Some(false));
+            assert_eq!(
+                ident_bad_diag.as_deref(),
+                Some(
+                    "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=true, first_offending_file=DepPkg/BadInCone.lean)"
+                )
+            );
+
+            // Dirtying the dep checkout flips `pinned=false` in the diagnostic.
+            fs::write(dep_dir.join("DepPkg/DirtyMarker.lean"), "def dirty := 0\n")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let dirty_err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                bad_cone.per_dep[0].as_ref(),
+            )
+            .expect_err("dirty in-cone offending dep file must fail");
+            assert_eq!(
+                dirty_err.format_diag(),
+                "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=false, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v3_part1_untrusted_mode_fails_closed_on_out_of_cone_dep_file() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_untrusted",
+            &[
+                ("DepPkg/Used.lean", "def usedVal : Nat := 1\n"),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            cfg.is_untrusted = true;
+            let policy = StatementPolicy::at_for_mode(&proj, &base_sha, true);
+
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone.per_dep[0].is_none(),
+                "untrusted mode must always fall back to full scan"
+            );
+            assert_eq!(dep_cone_digest(cone.per_dep[0].as_ref()), "full_scan");
+
+            let err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                cone.per_dep[0].as_ref(),
+            )
+            .expect_err("untrusted mode must catch out-of-cone dep #eval");
+            assert_eq!(err.first_offending_file, "DepPkg/UnusedEval.lean");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v3_part1_precompile_plugins_and_unresolved_imports_fail_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, dep_dir, base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_failclosed",
+            &[
+                ("DepPkg/Used.lean", "def usedVal : Nat := 1\n"),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let policy = StatementPolicy::at(&proj, &base_sha);
+
+            // 1. Package-level `precompileModules = true` -> full scan catches out-of-cone file.
+            let mut cfg_pkg_pre = base_cfg.clone();
+            cfg_pkg_pre.dep_pkgs[0].precompile_modules = true;
+            let cone_pkg_pre = compute_dep_import_cone(
+                &cfg_pkg_pre,
+                RootImportSeedSource::WorktreeAt(&proj),
+                None,
+            );
+            assert!(cone_pkg_pre.per_dep[0].is_none());
+            let err_pre = scan_dep_package_elab_host_effects(
+                &cfg_pkg_pre,
+                &cfg_pkg_pre.dep_pkgs[0],
+                Some(&policy),
+                cone_pkg_pre.per_dep[0].as_ref(),
+            )
+            .expect_err("precompileModules dep must fail closed to full scan");
+            assert_eq!(err_pre.first_offending_file, "DepPkg/UnusedEval.lean");
+
+            // 2. Lib-level `precompileModules = Some(true)` -> full scan.
+            let mut cfg_lib_pre = base_cfg.clone();
+            cfg_lib_pre.dep_pkgs[0].libs[0].precompile_modules = Some(true);
+            let cone_lib_pre = compute_dep_import_cone(
+                &cfg_lib_pre,
+                RootImportSeedSource::WorktreeAt(&proj),
+                None,
+            );
+            assert!(cone_lib_pre.per_dep[0].is_none());
+
+            // 3. Non-empty `extern_libs` -> full scan.
+            let mut cfg_ext = base_cfg.clone();
+            cfg_ext.dep_pkgs[0]
+                .extern_libs
+                .push(crate::module_builder::ExternLibConfig {
+                    name: "libplug".to_string(),
+                    static_artifact_path: None,
+                    static_artifact_blake3: None,
+                    is_dynamic_recipe: false,
+                });
+            let cone_ext =
+                compute_dep_import_cone(&cfg_ext, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(cone_ext.per_dep[0].is_none());
+
+            // 4. Corrupt `.olean` on in-cone dep module -> fail closed to full scan.
+            let bad_olean = dep_dir.join(".lake/build/lib/lean/DepPkg/Used.olean");
+            fs::create_dir_all(bad_olean.parent().unwrap())?;
+            fs::write(&bad_olean, b"corrupt-olean-bytes")?;
+            let cone_corrupt =
+                compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_corrupt.per_dep[0].is_none(),
+                "corrupt imported dep .olean must fail closed to full scan"
+            );
+            fs::remove_dir_all(dep_dir.join(".lake"))?;
+
+            // 5. Unresolved import in root -> fail closed to full scan.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport NonExistentDep.Ghost\ndef rootVal : Nat := usedVal\n",
+            )?;
+            let cone_unres =
+                compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_unres.per_dep[0].is_none(),
+                "unresolved import must fail closed to full scan"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v3_part1_base_cache_key_binds_cone_digest_and_uses_base_git_tree() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, base1_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_cachekey",
+            &[
+                ("DepPkg/Used.lean", "def usedVal : Nat := 1\n"),
+                ("DepPkg/PureExtra.lean", "def extraVal : Nat := 2\n"),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let policy = StatementPolicy::at(&proj, &base1_sha);
+
+            let key_base1 = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base1_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect("base1 cache key must succeed");
+
+            let tree1 = git_rev_parse_tree(&proj, &base1_sha)?;
+            let cone1 = compute_dep_import_cone(
+                &cfg,
+                RootImportSeedSource::GitTree {
+                    repo: &proj,
+                    tree_oid: &tree1,
+                },
+                None,
+            );
+            let dig1 = dep_cone_digest(cone1.per_dep[0].as_ref());
+            assert!(dig1.starts_with("cone:"), "expected cone digest, got {dig1}");
+
+            // Commit base2 importing an additional pure dep module `DepPkg.PureExtra`.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport DepPkg.PureExtra\ndef rootVal : Nat := usedVal + extraVal\n",
+            )?;
+            git_commit_all(&proj, "base2_more_imports")?;
+            let base2_sha = git_rev_head(&proj)?;
+
+            let tree2 = git_rev_parse_tree(&proj, &base2_sha)?;
+            let cone2 = compute_dep_import_cone(
+                &cfg,
+                RootImportSeedSource::GitTree {
+                    repo: &proj,
+                    tree_oid: &tree2,
+                },
+                None,
+            );
+            let dig2 = dep_cone_digest(cone2.per_dep[0].as_ref());
+            assert!(dig2.starts_with("cone:"));
+            assert_ne!(
+                dig1, dig2,
+                "cone digest must rotate when imported dep module set changes"
+            );
+            assert_ne!(
+                dig1, "full_scan",
+                "cone digest must be distinct from full_scan"
+            );
+
+            let key_base2 = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base2_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect("base2 cache key must succeed");
+            assert_ne!(key_base1, key_base2);
+
+            // Modify HEAD working tree to import out-of-cone offending `DepPkg.UnusedEval`.
+            // `base1`'s cache key MUST still read `base1`'s GitTree (ignoring HEAD's edit!) and
+            // match `key_base1` identically, while WorktreeAt(&proj) catches `UnusedEval.lean`.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport DepPkg.UnusedEval\ndef rootVal : Nat := usedVal\n",
+            )?;
+            let key_base1_after_head_edit = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base1_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect("base1 cache key must derive imports from base1 git tree, not HEAD worktree");
+            assert_eq!(key_base1, key_base1_after_head_edit);
+
+            let head_cone =
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let head_err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                head_cone.per_dep[0].as_ref(),
+            )
+            .expect_err("HEAD worktree cone must catch newly imported DepPkg/UnusedEval.lean");
+            assert_eq!(head_err.first_offending_file, "DepPkg/UnusedEval.lean");
             Ok(())
         };
         let res = run();

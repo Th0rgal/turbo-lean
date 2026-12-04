@@ -687,21 +687,93 @@ def isBoxedSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool :=
   !isClosureTypeExpr dom && !isHiddenClosureTypeExpr env dom && !isSignedScalarTypeExpr dom &&
     [LNIRType.objPtr, .taggedPtr].contains (lowerImpureType dom (some env))
 
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): the codomain of a function type, under its own binders, is a
+    runtime value: not a sort (a type former) and not a proposition (`exprCodomainIsProp`). -/
+def isRelevantClosureCodomain (env : Lean.Environment) (e : Lean.Expr) : Bool :=
+  let cod := (stripForallCount 0 e).2.consumeMData.headBeta
+  !cod.isSort && !exprCodomainIsProp (some env) cod
+
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): the classes of a signature slot for closure admission.
+    `knownClosure` only on positive evidence; `notClosure` when it is positively something else;
+    `unknown` when the evidence is missing (fuel exhausted, unreadable or opaque type). Only
+    `knownClosure` admits. -/
+inductive ClosureSigClass where
+  | knownClosure
+  | notClosure
+  | unknown
+  deriving DecidableEq, Repr, Inhabited
+
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): fuel-bounded positive-evidence closure classifier. Unlike
+    `isHiddenClosureTypeExprAux`, which answers `true` when unsure (fail-safe for the boxed rule),
+    this answers `knownClosure` only when the slot is certainly a closure object at runtime:
+    - a function type `(x : α) → β` whose codomain is a runtime value (not a sort, not a `Prop`);
+    - a definition (matching universe arity) whose unfolding is a known closure within the fuel;
+    - a safe, non-recursive, index-free, single-constructor, non-builtin `Type`-valued structure,
+      fully applied, with exactly one field, itself a known closure (Lean unboxes it to the field);
+    - an application `#k X` of a bound type former (a monadic value: a boxed object in the
+      polymorphic code that receives it).
+    Fuel exhaustion, opaque/axiom/missing constants, indexed or multi-field inductives and every
+    other head give `unknown` or `notClosure`. -/
+def closureSigClassAux (env : Lean.Environment) : Nat → Lean.Expr → ClosureSigClass
+  | 0, _ => .unknown
+  | fuel + 1, e =>
+    let e := e.consumeMData.headBeta
+    if e.isForall then (if isRelevantClosureCodomain env e then .knownClosure else .notClosure)
+    else
+      match e.getAppFn with
+      | .const declName us =>
+        match env.find? declName with
+        | some (.defnInfo dval) =>
+          if dval.levelParams.length != us.length then .unknown
+          else closureSigClassAux env fuel
+            ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
+        | some (.inductInfo ival) =>
+          if ival.isUnsafe || ival.isRec || ival.numIndices != 0 || ival.ctors.length != 1 ||
+              Lean.Compiler.LCNF.isRuntimeBuiltinType ival.name || !isNonPropTypeFormer ival.type ||
+              e.getAppNumArgs != ival.numParams || ival.levelParams.length != us.length then
+            .notClosure
+          else match ival.ctors.head?.bind env.find? with
+            | some (.ctorInfo cval) =>
+              if cval.numFields != 1 then .notClosure
+              else
+                let ty := cval.type.instantiateLevelParams cval.levelParams us
+                match instantiateInductExprParams e.getAppArgs.toList cval.numParams ty with
+                | .forallE _ dom _ _ => closureSigClassAux env fuel dom
+                | _ => .unknown
+            | _ => .unknown
+        | some _ => .unknown
+        | none => .unknown
+      | .bvar _ => if e.getAppNumArgs > 0 then .knownClosure else .notClosure
+      | _ => .unknown
+
+/-- H3.2-S1D-CLOSURE-SIG (Slice 22): the slot is certainly a closure (or a bound-monad value) at
+    runtime: `closureSigClassAux` within fuel 8 says `knownClosure`, and the slot's impure type is
+    a boxed pointer (`.objPtr`/`.taggedPtr`), never a signed integer, a scalar, a tuple or a slice. -/
+def isKnownClosureSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool :=
+  let dom := dom.consumeMData
+  closureSigClassAux env 8 dom == .knownClosure && !isSignedScalarTypeExpr dom &&
+    [LNIRType.objPtr, .taggedPtr].contains (lowerImpureType dom (some env))
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
     requiring Stage 1D (a scalar/tuple, or a runtime `Nat`, which Stage 1B already lowers).
     H3.2-S1: with `allowBoxed`, a slot that is otherwise inadmissible is a heap slot when
-    `isBoxedSigSlotExpr` holds, including under binders; the other classes are unchanged. -/
+    `isBoxedSigSlotExpr` holds, including under binders; the other classes are unchanged.
+    H3.2-S1D-CLOSURE-SIG (Slice 22): with both `allowBoxed` and `allowClosures`, a slot that is
+    positively a closure (`isKnownClosureSigSlotExpr`: `α → β`, `BEq α`, `m α`, `IO α`) is a heap
+    slot too, including under binders. With `allowClosures = false` nothing changes. -/
 def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
     (allowClosures : Bool := false) (allowBoxed : Bool := false) : Option Bool :=
   if dom.hasLooseBVars then
-    if allowBoxed && isBoxedSigSlotExpr env dom then some true else none
+    if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
+    then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
   else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
-  else if allowBoxed && isBoxedSigSlotExpr env dom then some true
+  else if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
+  then some true
   else none
 
 /-- H3.2-C2: `e`, under `depth` binders, is an application of a motive: its head is a bound
