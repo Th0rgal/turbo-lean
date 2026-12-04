@@ -775,6 +775,8 @@ private def checkMachOLoadCmds (b : ByteArray) (limit : Nat) : Nat → Nat → O
     - `.arm64` / `.androidArm64` -> ELF64 (`\x7fELF\x02\x01`, `>= 64` bytes), `e_type == 1` (`ET_REL`), `e_machine == 0xB7` (`EM_AARCH64`)
     - `.macosArm64` -> Mach-O 64-bit (`0xFEEDFACF`, `>= 32` bytes), `cputype == 0x0100000C` (`CPU_TYPE_ARM64`),
       `filetype == 1` (`MH_OBJECT`), `LC_BUILD_VERSION` (`cmd == 0x32`) with `platform == 1` (`PLATFORM_MACOS`)
+    - `.macosX86_64` -> Mach-O 64-bit (`0xFEEDFACF`, `>= 32` bytes), `cputype == 0x01000007` (`CPU_TYPE_X86_64`),
+      `filetype == 1` (`MH_OBJECT`), `LC_BUILD_VERSION` (`cmd == 0x32`) with `platform == 1` (`PLATFORM_MACOS`)
     - `.iosArm64` -> Mach-O 64-bit (`0xFEEDFACF`, `>= 32` bytes), `cputype == 0x0100000C`, `filetype == 1` (`MH_OBJECT`),
       `LC_BUILD_VERSION` (`cmd == 0x32`) with `platform == 2` (`PLATFORM_IOS`)
     - `.iosSimArm64` -> Mach-O 64-bit (`0xFEEDFACF`, `>= 32` bytes), `cputype == 0x0100000C`, `filetype == 1` (`MH_OBJECT`),
@@ -803,26 +805,32 @@ def verifyObjectBytesForTarget (arch : TargetArch) (b : ByteArray) : Bool × Str
       else if etype != 1 then (false, s!"expected ELF relocatable object e_type=1 (ET_REL), got {etype}")
       else if mach != 0xB7 then (false, s!"expected ELF e_machine=0xB7 (EM_AARCH64), got {mach}")
       else (true, "ELF64 ET_REL EM_AARCH64; OS/ABI not verified")
-    | .macosArm64 | .iosArm64 | .iosSimArm64 =>
+    | .macosArm64 | .macosX86_64 | .iosArm64 | .iosSimArm64 =>
       let magic := readU32LE b 0
       let cputype := readU32LE b 4
       let filetype := readU32LE b 12
       let ncmds := (readU32LE b 16).toNat
       let sizeofcmds := (readU32LE b 20).toNat
+      let (expectedCpu, expectedCpuDesc) : UInt32 × String :=
+        match arch with
+        | .macosX86_64 => (0x01000007, "CPU_TYPE_X86_64 (0x01000007)")
+        | _            => (0x0100000C, "CPU_TYPE_ARM64 (0x0100000C)")
+      let cpuName := if arch == .macosX86_64 then "X86_64" else "ARM64"
       let expectedPlat : UInt32 :=
         match arch with
         | .macosArm64  => 1
+        | .macosX86_64 => 1
         | .iosArm64    => 2
         | .iosSimArm64 => 7
         | _            => 0
       if magic != 0xFEEDFACF then (false, s!"expected Mach-O 64-bit magic 0xFEEDFACF, got {magic}")
-      else if cputype != 0x0100000C then (false, s!"expected Mach-O CPU_TYPE_ARM64 (0x0100000C), got {cputype}")
+      else if cputype != expectedCpu then (false, s!"expected Mach-O {expectedCpuDesc}, got {cputype}")
       else if filetype != 1 then (false, s!"expected Mach-O MH_OBJECT (filetype=1), got {filetype}")
       else if 32 + sizeofcmds > b.size then (false, s!"Mach-O load commands exceed object size ({32 + sizeofcmds} > {b.size})")
       else
         match checkMachOLoadCmds b (32 + sizeofcmds) ncmds 32 none with
         | some plat =>
-          if plat == expectedPlat then (true, s!"Mach-O ARM64 platform={plat}")
+          if plat == expectedPlat then (true, s!"Mach-O {cpuName} platform={plat}")
           else (false, s!"Mach-O platform mismatch: expected platform={expectedPlat} for {arch.triple}, got platform={plat}")
         | none => (false, "Mach-O missing LC_BUILD_VERSION (0x32) platform load command")
     | .wasm32 =>
