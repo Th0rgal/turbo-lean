@@ -97,6 +97,13 @@
   the declaration's own LCNF code (`codeSignedLocal`) and its direct callees' signatures, and never a
   callee's body. Position completeness and body independence (`codeSignedLocal_mono`,
   `codeSignedLocal_callee_congr`) are proved in `Proofs/H3/SignedGate.lean`.
+- **H3.2-INT arbitrary-precision `Int` shims (Slice 20)**: six one-line `lean_native_rt_*` forwarders
+  (`lean_nat_to_int`, `lean_int_add`/`_sub`, `lean_int_dec_eq`/`_lt`/`_le`) join the trusted
+  `lean_native_rt.c` shim and the pinned `libleanrt` / GMP big-`Int` implementation. Their reference
+  semantics (`IntSym.sem`, `Runtime/IntRuntime.lean`) and the representation invariant
+  `ValRepresentsInt` (small `Int` as `lean_box((unsigned)i)`, big `Int` as a signed `LeanMPZ` cell) are
+  proved in `Proofs/H3/IntSoundness.lean`; the bridge refinement in `Proofs/H3/IntBridge.lean`. The C
+  side is trusted and checked by `h3_runtime_sig_check.py`, not proved.
 - **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`
   `.olean`s (244,764 decls, `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor;
   the upstream Lean v4.35.0 kernel in §1 remains the primary trusted kernel.

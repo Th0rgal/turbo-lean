@@ -224,6 +224,12 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.letValueSignedLocal,
   `LeanNative.IR.paramsSignedLocal,
   `LeanNative.IR.sizeOf_alt_getCode_lt,
+  -- H3.2-INT (merged from main): the plain-Int admitted-operations gate helper
+  -- surface (the fixed-signed/runtime-Int type readers and the Int-callee filter).
+  `LeanNative.IR.isFixedSignedTypeName,
+  `LeanNative.IR.isRuntimeIntTypeExpr,
+  `LeanNative.IR.isGateSignedTypeExpr,
+  `LeanNative.IR.intCalleeRejected,
   `Lean.Compiler.LCNF.Alt.alt.congr_simp,
   `Lean.Compiler.LCNF.Alt.ctorAlt.congr_simp
 ]
