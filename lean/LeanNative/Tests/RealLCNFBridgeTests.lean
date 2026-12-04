@@ -478,9 +478,6 @@ runs the source under `arrRuntimeCalleeSem?` and the lowered body under `arrBrid
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.getInternalBorrowed == some "lean_native_rt_array_fget_borrowed"
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``ptrAddrUnsafe == none
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.get!Internal == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.toList == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.mk == none
-#guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.propagateMark == none
 #guard LeanNative.Runtime.arrLCNFTable.all fun (n, _) => (LeanNative.Runtime.natRuntimeCalleeShim? n).isNone
 #guard LeanNative.Runtime.ArrSym.all.all fun r => !LeanNative.Semantics.builtinCallNames.contains r.shim
 #guard (LeanNative.Runtime.arrBridgeFuncTable .x86_64 "lean_array_get_size").isNone
@@ -608,7 +605,7 @@ join `arrLCNFTable`; the erased arguments are dropped and the runtime ones (capa
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.replicate == some "lean_native_rt_mk_array"
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.pop == some "lean_native_rt_array_pop"
 #guard LeanNative.Runtime.arrRuntimeCalleeShim? ``Array.size == some "lean_native_rt_array_get_size"
-#guard LeanNative.Runtime.arrLCNFTable.length == 15
+#guard LeanNative.Runtime.arrLCNFTable.length == 20
 
 private def a2Names : List Name :=
   [``Array.mkEmpty, ``Array.emptyWithCapacity, ``Array.usize, ``Array.uget, ``Array.ugetBorrowed,
@@ -756,7 +753,7 @@ private def a2Shared : HeapState := a2Heap.2.setObjRc a2Heap.1 2
 -- M4: `ptrAddrUnsafe` and the excluded names stay fail-closed.
 #guard (LeanNative.Runtime.arrRuntimeArity? ``ptrAddrUnsafe).isNone
 #guard (lowerRealLCNFDecl 64 a2Ctx ptrAddrDecl).isOk == false
-#guard [``ptrAddrUnsafe, ``Array.toList, ``Array.mk, ``Array.propagateMark, ``Array.get!Internal].all
+#guard [``ptrAddrUnsafe, ``Array.get!Internal].all
   fun n => (LeanNative.Runtime.arrRuntimeCalleeShim? n).isNone
 
 -- M5 (capacity dropped): the arity gate rejects a capacity-less call; the 0-ary `lean_mk_empty_array`

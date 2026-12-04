@@ -1204,9 +1204,28 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.default_env_inv
   , ``LeanNative.Proofs.funcsRel_ctorAltNo
   , ``LeanNative.Proofs.funcsRel_defaultEnv
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_lcnf
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_shim
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_sigs
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_arity
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_erased_arity_rejected
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_propagateMark_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_propagateMark_shared_preserves
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_markLinear_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_markLinear_shared_cow
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_toList_empty_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_arrayMk_nil
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_isExclusiveObj_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_isExclusiveObj_shared
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_isExclusiveObj_uaf
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr_a3
+  , ``LeanNative.Proofs.H3.ArrayBridge.mutantPropagateMarkConsumeSrc_killed
+  , ``LeanNative.Proofs.H3.ArrayBridge.mutantMarkLinearIdentity_killed
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_toList_arrayMk_roundtrip
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_isExclusiveObj_witness
   ]
 
-#guard auditedTheoremNames.length == 1249
+#guard auditedTheoremNames.length == 1268
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

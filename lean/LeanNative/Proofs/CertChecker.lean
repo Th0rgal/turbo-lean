@@ -257,6 +257,15 @@ def verifiedTheoremRegistry : List String :=
     "ctorAltNo_env_inv", "default_env_inv", "funcsRel_ctorAltNo", "funcsRel_defaultEnv"]
   let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
   let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
+  let arrA3Bridge := [
+    "arrA3_lcnf", "arrA3_shim", "arrA3_sigs", "arrA3_arity", "arrA3_erased_arity_rejected",
+    "rt_propagateMark_excl", "rt_propagateMark_shared_preserves", "rt_markLinear_excl",
+    "rt_markLinear_shared_cow",
+    "rt_toList_empty_excl", "rt_arrayMk_nil", "rt_isExclusiveObj_excl",
+    "rt_isExclusiveObj_shared", "rt_isExclusiveObj_uaf", "lowerRealLCNFDecl_sound_nat_arr_a3",
+    "mutantPropagateMarkConsumeSrc_killed", "mutantMarkLinearIdentity_killed",
+    "arrA3_toList_arrayMk_roundtrip", "arrA3_isExclusiveObj_witness"
+  ]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.PeepholeProofs." ++ ·)) ++
   (proofs.map ("LeanNative.Proofs.LoopOptProofs." ++ ·)) ++
@@ -289,6 +298,7 @@ def verifiedTheoremRegistry : List String :=
   (closureBridge.map ("LeanNative.Proofs.H3.ClosureBridge." ++ ·)) ++
   (arrA2Step.map ("LeanNative.Proofs." ++ ·)) ++
   (arrA2Bridge.map ("LeanNative.Proofs.H3.ArrayBridgeA2." ++ ·)) ++
+  (arrA3Bridge.map ("LeanNative.Proofs.H3.ArrayBridge." ++ ·)) ++
   (boxedWrapper.map ("LeanNative.Proofs.RealLCNFBridge.BoxedWrapper." ++ ·)) ++
   (closureC1b.map ("LeanNative.Proofs.H3.ClosureBridgeC1b." ++ ·)) ++
   (mixHashBridge.map ("LeanNative.Proofs.H3.MixHashBridge." ++ ·)) ++
