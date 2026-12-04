@@ -233,8 +233,8 @@ private def ctxC : RealBridgeCtx := { arch := .x86_64 }
 --     the layout, logical index 1 (= objSlots) resolves to usize slot 0 and the run
 --     returns the written value; with the callee entry carrying a context that knows
 --     the constructor NAME but no layout (the pre-F1 caller-context shape), the slot
---     lookup misses `findLayout?` and falls back to the raw index 1, which is out of
---     bounds for the 1-scalar-slot object, so the run errors.
+--     lookup misses `findLayout?` and the write is refused fail-closed (the
+--     shared-layout rule: no C1.2 slot of a statically known constructor).
 private def boxSpec : RcCtorLayoutSpec :=
   { ctorName := `l2_box, cidx := 0, objSlots := 1, usizeSlots := 1, scalarSlots := [] }
 
@@ -269,12 +269,12 @@ private def heapU : Nat × HeapState := HeapState.empty.allocHeapCtor 0 [.u64 7]
           [.objPtr heapU.1, .u64 42] heapU.2 with
         | .ok (v, _) => v == .u64 42
         | .error _ => false)
--- The negative control's pin is the exact failure the comment claims: the raw fallback
--- index 1 is out of bounds for the 1-slot object (review F3 — `.isOk == false` also
--- passed for a resolution miss or an arity error, which are different defects).
+-- The negative control's pin is the exact failure the comment claims: the slot lookup
+-- misses `findLayout?` and the `uset` is refused by name (review F3 — `.isOk == false`
+-- also passed for a resolution miss or an arity error, which are different defects).
 #guard (match evalRealLCNFDeclF [(calleeU, ctxUNoLayout, 32)] 32 ctxUTop callerU
           [.objPtr heapU.1, .u64 42] heapU.2 with
-        | .error (.outOfBounds _ _) => true
+        | .error (.typeError s) => s == "uset: no C1.2 usize slot of a statically known constructor"
         | _ => false)
 
 -- 4. Stratified self-call, depth-2 MISS (source side): `l2_self` is in Δ, so the

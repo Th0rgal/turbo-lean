@@ -1535,11 +1535,11 @@ private theorem lowerImpureStepPure_soundF_aux :
               rw [hb] at h_lower; rcases pb with ⟨binds, st1⟩; dsimp only at h_lower
               rcases bindJpCallArgsPure_relF Φ ctx venv st.nextVarId jpParams args.toList st st1 lenv binds
                   (Nat.le_refl _) (fun y vid hy => hinv.fvar_lt y vid hy) hinv hb with
-                ⟨vs, hevalArgs, hfm1, hac1, hjp1, hnext1, hty1, hstepJp⟩
+                ⟨vs, hevalArgs, hfm1, hac1, hjp1, hex1, hnext1, hty1, hstepJp⟩
               rw [hevalArgs] at h_eval; dsimp only at h_eval
               have hinvSt1 : BridgeStateInv st1 lenv venv :=
                 bridgeInv_ext st st1 lenv venv hinv hnext1 hty1 hfm1
-                  (fun u _ => by simp only [RealBridgeState.getActiveCtor?, hac1]) hjp1
+                  (fun u _ => by simp only [RealBridgeState.getActiveCtor?, hac1]) hjp1 hex1
               have hst1Lt : ∀ x vid, st1.lookupFVar? x = some vid → vid < st.nextVarId := by
                 intro x vid hx
                 have hx' : st.lookupFVar? x = some vid := by
