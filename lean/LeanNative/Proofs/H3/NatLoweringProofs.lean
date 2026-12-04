@@ -164,17 +164,22 @@ theorem natLCNF_core_supported :
     natRtSymOfLCNFName? ``Nat.decLe = some .decLe := by
   decide
 
-/-- Out-of-scope `Nat.*` operations remain fail-closed `Unsupported` in H3.2-N1
+/-- H3.2-N3: the five bitwise `Nat` operations map to their `lean_nat_*` entries. -/
+theorem natLCNF_bitwise_supported :
+    natRtSymOfLCNFName? ``Nat.shiftRight = some .shiftr ∧
+    natRtSymOfLCNFName? ``Nat.shiftLeft = some .shiftl ∧
+    natRtSymOfLCNFName? ``Nat.land = some .land ∧
+    natRtSymOfLCNFName? ``Nat.lor = some .lor ∧
+    natRtSymOfLCNFName? ``Nat.xor = some .lxor := by
+  decide
+
+/-- Out-of-scope `Nat.*` operations remain fail-closed `Unsupported`
     (`docs/H3_RUNTIME_OBJECTS.md` §3.1). -/
 theorem unsupported_nat_ops_rejected :
     isSupportedNatLCNFName ``Nat.pow = false ∧
     isSupportedNatLCNFName ``Nat.gcd = false ∧
     isSupportedNatLCNFName ``Nat.log2 = false ∧
-    isSupportedNatLCNFName ``Nat.shiftLeft = false ∧
-    isSupportedNatLCNFName ``Nat.shiftRight = false ∧
-    isSupportedNatLCNFName ``Nat.land = false ∧
-    isSupportedNatLCNFName ``Nat.lor = false ∧
-    isSupportedNatLCNFName ``Nat.xor = false ∧
+    isSupportedNatLCNFName ``Nat.testBit = false ∧
     isSupportedNatLCNFName ``Nat.repr = false := by
   decide
 

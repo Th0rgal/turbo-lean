@@ -73,6 +73,11 @@ def natLCNFTable : List (Lean.Name × NatRtSym) :=
   , (``Nat.blt,   .decLt)
   , (``Nat.decLe, .decLe)
   , (``Nat.ble,   .decLe)
+  , (``Nat.shiftRight, .shiftr)
+  , (``Nat.shiftLeft,  .shiftl)
+  , (``Nat.land,       .land)
+  , (``Nat.lor,        .lor)
+  , (``Nat.xor,        .lxor)
   ]
 
 /-- Look up the H3.2-N1 `NatRtSym` for an `Init` LCNF constant (`none` = fail-closed `Unsupported`). -/

@@ -115,6 +115,10 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # `batteries` moves 1 more declaration out of rejected (1378 -> 1377), calling an A3 entry
 # covered by `lowerRealLCNFDecl_sound_nat_arr_a3`, so it counts as `lowered_unproved` (261 -> 262);
 # the proved floors are unchanged.
+# H3.2-N3 Slice 17 (`Nat` bitwise shims: shiftRight/shiftLeft/land/lor/xor): `batteries` moves 6
+# more declarations out of rejected (1377 -> 1371); they call an N3 entry covered by the runtime
+# spec lemmas but not by `lowerRealLCNFDecl_sound`, so they count as `lowered_unproved` (262 -> 268);
+# the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -140,7 +144,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 262,
+            "max_lowered_unproved": 268,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 99},
         "c2": {
