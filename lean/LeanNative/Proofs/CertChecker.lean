@@ -302,6 +302,18 @@ def verifiedTheoremRegistry : List String :=
     "opaque_unknown", "missing_unknown", "forall_known", "bvar_app_known",
     "slot_admits_loose_known", "slot_admits_closed_known", "loose_slot_closures_off",
     "loose_slot_boxed_off"]
+  let papClosed := [
+    "peelForallN_zero", "peelForallN_succ_forall", "peelForallN_succ_non_forall",
+    "peelForallN_curried_preserves_arrow", "impure_closure_obj_of_object",
+    "impure_closure_obj_of_tobject", "impure_non_obj_not_closure_obj",
+    "aux_slot_closure_rejected_when_closures_off",
+    "aux_slot_closure_rejected_when_impure_not_obj",
+    "aux_slot_closure_admitted_when_enabled", "aux_slot_slice_rejected",
+    "aux_slot_tuple_rejected", "aux_sig_arity_mismatch_none", "aux_sig_peel_none_rejects",
+    "aux_sig_closed_closure_admitted", "aux_sig_closed_closure_rejected_off",
+    "aux_sig_closed_closure_rejected_non_obj", "aux_sig_param_none_rejects",
+    "stage1DQualifies_none_false", "aux_slot_eq_s22_of_non_closure",
+    "aux_sig_eq_s22_of_non_closure"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -361,6 +373,7 @@ def verifiedTheoremRegistry : List String :=
   (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
   (boxedStruct.map ("LeanNative.Proofs.H3.BoxedStruct." ++ ·)) ++
   (closureSig.map ("LeanNative.Proofs.H3.ClosureSig." ++ ·)) ++
+  (papClosed.map ("LeanNative.Proofs.H3.PapClosed." ++ ·)) ++
   (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
   (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))

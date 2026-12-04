@@ -607,32 +607,86 @@ def stage1DQualifies (sigClass : Option Bool) (bodyHasHeapOp : Bool) : Bool :=
   | some hasHeap => hasHeap || bodyHasHeapOp
   | none => false
 
-/-- H3.1 Slice 5: the signature class of a compiler-synthesised declaration (`_redArg`, `_closed_N`,
-    `_lam_N`, specialisations), which has no kernel constant, read from its mono-phase LCNF types:
-    `none` if a parameter or the return type lowers to a slice or a scalar tuple, or is otherwise not
-    a Stage 1D slot. Erased parameters (types, proofs, `lcErased`) are skipped. `none` too when the
-    mono declaration is unavailable. -/
-def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) (allowClosures : Bool := false) :
+/-- H3.2-PAP-CLOSED (Slice 23): peel exact `n` leading `forallE` binders (consuming metadata),
+    failing closed with `none` if fewer than `n` binders are present. Unlike `Expr.getForallBody`,
+    any remaining arrows after the `n` parameters belong to the return type (e.g. a closure
+    returned by `_closed_N` or a curried helper). -/
+def peelForallN : Nat → Lean.Expr → Option Lean.Expr
+  | 0, e => some e
+  | n + 1, e =>
+    match e.consumeMData with
+    | .forallE _ _ body _ => peelForallN n body
+    | _ => none
+
+/-- H3.2-PAP-CLOSED (Slice 23): `e` is a Lean impure heap-object type (`object` or `tobject`),
+    confirming Lean represents the slot as a boxed heap closure object rather than a scalar,
+    `tagged`, `erased`, or `void`. -/
+def isImpureClosureObjType (e : Lean.Expr) : Bool :=
+  match e.consumeMData with
+  | .const n [] => n == `obj || n == `tobj
+  | _ => false
+
+/-- H3.2-PAP-CLOSED (Slice 23): classify one `(monoTy, impTy)` signature slot of a
+    compiler-synthesised declaration (`_redArg`, `_closed_N`, `_lam_N`, specialisations).
+    Closure-typed slots are gated BEFORE the generic `.objPtr`/`.taggedPtr` check: they require
+    `allowClosures = true`, positive evidence (`isKnownClosureSigSlotExpr`), AND Lean impure
+    heap-object agreement (`isImpureClosureObjType impTy`). -/
+def auxDeclSlotClass (env : Lean.Environment) (arch : TargetArch) (allowClosures : Bool)
+    (monoTy impTy : Lean.Expr) : Option Bool :=
+  let ty := lowerImpureType monoTy (some env)
+  if isSupportedSliceType ty || ty matches .tuple _ then none
+  else if ty == .unit || isErasedFieldExpr env monoTy then some false
+  else if closureSigClassAux env 8 monoTy.consumeMData == .knownClosure || isClosureTypeExpr monoTy then
+    if allowClosures && isKnownClosureSigSlotExpr env monoTy && isImpureClosureObjType impTy then
+      some true
+    else none
+  else if ty == .objPtr || ty == .taggedPtr then
+    if isRuntimeNatTypeExpr monoTy || isRuntimeIntTypeExpr monoTy then some false else some true
+  else stage1DSigSlotClass env arch monoTy allowClosures
+
+/-- H3.2-PAP-CLOSED (Slice 23): pure mono+impure signature classifier for a compiler-synthesised
+    declaration (`_redArg`, `_closed_N`, `_lam_N`, specialisations). Requires exact parameter
+    count agreement (`monoParamTys.length == impParamTys.length`), peels exact `monoParamTys.length`
+    binders from `monoType` via `peelForallN` (failing closed on `none`), and classifies every
+    parameter and the peeled return slot with `auxDeclSlotClass`. -/
+def auxDeclStage1DSigClass (env : Lean.Environment) (arch : TargetArch) (allowClosures : Bool)
+    (monoParamTys impParamTys : List Lean.Expr) (monoType impRetTy : Lean.Expr) : Option Bool :=
+  if monoParamTys.length != impParamTys.length then none
+  else match peelForallN monoParamTys.length monoType with
+    | none => none
+    | some retMonoTy =>
+      let paramClasses := (monoParamTys.zip impParamTys).map fun (mTy, iTy) =>
+        auxDeclSlotClass env arch allowClosures mTy iTy
+      let all := paramClasses ++ [auxDeclSlotClass env arch allowClosures retMonoTy impRetTy]
+      all.foldl (fun acc c => acc.bind fun h => c.map (h || ·)) (some false)
+
+/-- H3.1 Slice 5 / H3.2-PAP-CLOSED (Slice 23): the signature class of a compiler-synthesised
+    declaration (`_redArg`, `_closed_N`, `_lam_N`, specialisations), which has no kernel constant,
+    read from its mono-phase and impure-phase LCNF signatures (`auxDeclStage1DSigClass`):
+    `none` if a parameter or the peeled return type lowers to a slice or a scalar tuple, if a
+    closure slot lacks `allowClosures` or impure `object`/`tobject` agreement, if `peelForallN`
+    cannot peel `md.params.size` binders, or if the mono/impure declaration is unavailable. -/
+def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch)
+    (allowClosures : Bool := false)
+    (impDecl? : Option (Lean.Compiler.LCNF.Decl .impure) := none) :
     Lean.CoreM (Option Bool) := do
   let env ← getEnv
   let some md ← Lean.Compiler.LCNF.getMonoDecl? declName | return none
-  let slot (e : Lean.Expr) : Option Bool :=
-    let ty := lowerImpureType e (some env)
-    if isSupportedSliceType ty || ty matches .tuple _ then none
-    else if ty == .unit || isErasedFieldExpr env e then some false
-    else if ty == .objPtr || ty == .taggedPtr then
-      if isRuntimeNatTypeExpr e || isRuntimeIntTypeExpr e then some false else some true
-    else stage1DSigSlotClass env arch e allowClosures
-  let paramClasses := md.params.toList.map fun p => slot p.type
-  let all := paramClasses ++ [slot md.type.getForallBody]
-  return all.foldl (fun acc c => acc.bind fun h => c.map (h || ·)) (some false)
+  let (impParamTys, impRetTy) ← match impDecl? with
+    | some d => pure (d.params.toList.map (·.type), d.type)
+    | none =>
+      let some sig ← Lean.Compiler.LCNF.getImpureSignature? declName | return none
+      pure (sig.params.toList.map (·.type), sig.type)
+  return auxDeclStage1DSigClass env arch allowClosures
+    (md.params.toList.map (·.type)) impParamTys md.type impRetTy
 
 /-- H3.1 Slice 5: whether `decl` lowers as Stage 1D (`allowRcAdt` and not exported assumed by the
     caller). A kernel declaration qualifies by its signature (`declQualifiesForStage1DHeap`), or by
     an admissible heap-free signature together with a heap ADT operation in its body; a
-    compiler-synthesised one by its mono-phase signature (`auxDeclStage1DSigClassM`) the same way.
-    H3.2-S1: with `allowBoxed`, a kernel signature slot of boxed-pointer type (`isBoxedSigSlotExpr`)
-    is a heap slot, as a mono-phase `object`/`tobject` slot already is for a synthesised one. -/
+    compiler-synthesised one by its mono-phase and impure-phase signature (`auxDeclStage1DSigClassM`)
+    the same way. H3.2-S1: with `allowBoxed`, a kernel signature slot of boxed-pointer type
+    (`isBoxedSigSlotExpr`) is a heap slot, as a mono-phase `object`/`tobject` slot already is for a
+    synthesised one. -/
 def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch)
     (allowClosures : Bool := false) (allowBoxed : Bool := false) : Lean.CoreM Bool := do
   let env ← getEnv
@@ -643,7 +697,7 @@ def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch 
     | .extern _ => false
   match env.find? decl.name with
   | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) bodyHeap
-  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures) bodyHeap
+  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) bodyHeap
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
     kernel-signature type `envTy?`. A `ByteArray`/`FloatArray` slice always recovers its `.sarray`

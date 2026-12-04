@@ -1501,6 +1501,44 @@ Measured on pinned `con-leche` (onto Slice 21 `b023da94`):
 The remaining signature-level rejections are dominated by 106 rows whose rejection moved from the
 return slot to a body-level `taggedPtr`/`objPtr` argument (`lowerRealArg`), outside this slice.
 
+**Slice 23 (`H3.2-PAP-CLOSED`, `_closed_N` and closure-returning aux Stage 1D signatures).** In
+`IR/BridgeHelpers/RealBridgeCtxAndSlices.lean`, `auxDeclStage1DSigClassM` previously used
+`md.type.getForallBody` (stripping all arrows, hiding closure-typed return values on `_closed_N`
+and curried compiler-synthesised declarations) and returned `some true` on `ty == .objPtr ||
+ty == .taggedPtr` before consulting `allowClosures`. Slice 23 factors the check into pure
+`peelForallN`, `isImpureClosureObjType`, `auxDeclSlotClass`, and `auxDeclStage1DSigClass`:
+- `peelForallN n e` peels exact `n` leading `forallE` binders (consuming `mdata`) and fails closed
+  with `none` when fewer than `n` binders exist (no `getForallBody` fallback), preserving trailing
+  arrows in the return type of `_closed_N` and curried aux declarations;
+- closure-typed slots (`closureSigClassAux env 8 monoTy.consumeMData == .knownClosure ||
+  isClosureTypeExpr monoTy`) are gated BEFORE the `.objPtr`/`.taggedPtr` branch for BOTH parameter
+  and return slots, requiring `allowClosures = true`, positive evidence
+  (`isKnownClosureSigSlotExpr`), and Lean impure heap-object agreement (`isImpureClosureObjType`:
+  `object` or `tobject`, never scalar/`tagged`/`erased`/`void`);
+- arity mismatch (`monoParamTys.length != impParamTys.length`), missing mono/impure signature,
+  slices, and scalar tuples all fail closed (`none`); `@[export]` declarations remain unchanged.
+
+`Proofs/H3/PapClosed.lean` (21 audited theorems, 24/24 `strict-proofs` tight, 0 warnings, added to
+`ci_verify.sh`, `AxiomAudit`, and `CertChecker`) proves `peelForallN` exactness and fail-closed,
+impure `object`/`tobject` agreement, pre-`.objPtr` `allowClosures = false` rejection on both
+parameter and return slots, arity-mismatch and `peelForallN = none` rejection, 0-param `_closed_N`
+admission, and exact Slice 22 agreement on non-closure slots and signatures. `AxiomAudit` goes from
+1,435 to 1,456. `Tests/H3PapClosedTests.lean` (0 `unsafe def`) kills mutants M1–M9 (including live
+lowering of compiler-generated `useClosedPap._closed_0`, `erasedCloParam._redArg`,
+`polyCloParam._redArg`, `makeCarrierAux._redArg`, `@[export]` unchanged, and LLVM fail-closed).
+
+Measured on pinned `con-leche` (onto Slice 22 `17756998`):
+- `rejected`: 1,218 → 1,154 (-64); `closure_pap` 285 → 221 (-64), eliminating all 94
+  `Unsupported partial application (_) in Stage 1B` rejections (64 lowered, 30 advancing to
+  Stage 1D body checks); all other buckets unchanged;
+- `lowered_unproved`: 34,558 → 34,622 (+64; 7,571 → 7,635 without pin tables); all proved counts
+  unchanged; `timeout` 0, 0 rows lost, 0 statuses changed, 64 rows added;
+- source `fully_lowered`: 1,287 → 1,298 / 1,875 (+11), `partly_lowered`: 375 → 367 (-8),
+  `fully_proved_with_lib`: 225 → 225;
+- `std_init_data` (`allowClosures = false` corpus): `proved` unchanged (134), `lowered_unproved`
+  281 → 276 (-5), `rejected` 1,358 → 1,363 (+5) — closing 5 closure-bearing aux declarations that
+  previously bypassed `allowClosures = false` via the pre-`.objPtr` shortcut.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
