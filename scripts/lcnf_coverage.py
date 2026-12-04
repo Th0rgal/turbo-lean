@@ -127,7 +127,7 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # callees' signatures, not callee bodies, so one `std_init_data` declaration (1363 -> 1362 rejected)
 # and one `c1` declaration (18 -> 17) whose callees only use `Int` internally now lower. They are not
 # covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved` (batteries 276 -> 277,
-# c1 2582 -> 2583); the proved floors are unchanged.
+# c1 99 -> 100 on this branch's re-derived corpus); the proved floors are unchanged.
 # H3.2-INT (Slice 20): plain `Int` and its six admitted operations (`Int.ofNat`/`add`/`sub`/`decEq`/
 # `decLt`/`decLe`) pass the signed gate, so four `std_init_data` declarations (1362 -> 1358 rejected)
 # now lower. They are not covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved`
@@ -154,8 +154,13 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # Batteries tree, `--check` publishes the committed measurement offline, so any rows the
 # pass-2 rule would move there surface on the first `TURBO_REQUIRE_EXTERNAL_BATTERIES=1`
 # live run, which re-derives the corpus and moves the floors with it.
+# The constructor matrix's `Int` row split out of `Type.signed_scalars` after Slice 20: plain
+# `Int` passes the signed gate and lowers via the six admitted shims (`intLCNFTable`), covered
+# by `lowerRealLCNFDecl_sound_nat_arr_ba_int` rather than the base theorem, so it counts as
+# `lowered_unproved` (matrix 1 -> 2); the fixed-width row stays rejected and `min_proved` is
+# unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
-    "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
+    "matrix": {"min_proved": 34, "max_lowered_unproved": 2},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
@@ -681,11 +686,20 @@ LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
     {
         "id": "Type.signed_scalars",
         "category": "Type",
-        "construct": "Int / Int8 / Int16 / Int32 / Int64 / ISize",
+        "construct": "Int8 / Int16 / Int32 / Int64 / ISize",
         "status": "rejected",
         "evidence_file": "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean",
         "evidence_symbol": "declUsesSignedScalarLocally",
-        "notes": "Local scan (own code, kernel type/value, direct callee signatures) rejects signed integer types fail-closed before lowering.",
+        "notes": "Local scan (own code, kernel type/value, direct callee signatures) rejects fixed-width signed integer types fail-closed before lowering.",
+    },
+    {
+        "id": "Type.signed_int",
+        "category": "Type",
+        "construct": "Int",
+        "status": "lowered_unproved",
+        "evidence_file": "lean/LeanNative/Runtime/IntLowering.lean",
+        "evidence_symbol": "intLCNFTable",
+        "notes": "H3.2-INT (Slice 20): plain Int and its six admitted operations lower via the intLCNFTable shims; other Int.* callees stay rejected (intCalleeRejected). Covered by lowerRealLCNFDecl_sound_nat_arr_ba_int, not the base theorem.",
     },
 )
 

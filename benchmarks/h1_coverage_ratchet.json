@@ -131,14 +131,14 @@
     ]
   },
   "lcnf_constructor_matrix": {
-    "lowered_unproved": 1,
+    "lowered_unproved": 2,
     "proved": 34,
     "ratchet": {
-      "max_lowered_unproved": 1,
+      "max_lowered_unproved": 2,
       "min_proved": 34
     },
     "rejected": 11,
-    "total": 46
+    "total": 47
   },
   "leaf_id": "H1.4",
   "mutant_kill_matrix": {

@@ -889,7 +889,7 @@ theorem unchanged. The tests in `RealLCNFBridgeTests.lean` kill the seven seeded
 - admitting an external `._boxed` (M7).
 
 The con-leche driver names `F` as the local callee of `pap F._boxed`, and `mutual_cycle` still uses
-only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,419
+only call edges. `RealLCNFBridgeProofs.lean` is byte-identical, and the axiom audit covers 1,136
 theorems (+54). Without pin tables, 417 declarations left `rejected` (5,558 → 5,141), all of them
 into `lowered_unproved` (4,361 → 4,778): 126 rejected `pap` arity and 291 rejected local
 `._boxed` targets. None regressed, and every `proved*` count is unchanged. Fully lowered source
@@ -946,7 +946,7 @@ theorem and a test:
 - reusing the stock symbol (M6);
 - a persisted closed copy (M7).
 
-`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,419 theorems: +70 new, and
+`RealLCNFBridgeProofs.lean` is byte-identical. The axiom audit covers 1,206 theorems: +70 new, and
 the trivial `StMono.refl` was inlined at its two uses. The con-leche driver reports two new statuses:
 `proved_str` (no local callee, admitted `String`/`mixHash` calls) and `proved_lib` (library copies).
 
@@ -1221,6 +1221,11 @@ agree except `lowered_unproved`):
 
 **H3.2-N3 Slice 17: `Nat` bitwise shims.**
 
+*Branch totals.* Slices 17-22 below are mainline's records, merged into this branch as they landed
+upstream, and their `AxiomAudit` totals are mainline's. This branch carries the RealLCNF proof
+stack's additional audited theorems; its totals after folding each slice are 1,269 (Slice 17),
+1,296 (Slice 18), 1,309 (Slice 19), 1,377 (Slice 20) and 1,419 (Slices 21-22).
+
 Five `NatRtSym` entries extend `natLCNFTable` (14 `NatRtSym` entries), each
 `(borrowed, borrowed) → owned` and forwarding to the pinned `v4.35.0` `lean.h` entry:
 `Nat.shiftRight` (`lean_nat_shiftr`, `lean.h:1813-1820`), `Nat.shiftLeft` (`lean_nat_shiftl`,
@@ -1351,7 +1356,7 @@ Measured on pinned `con-leche` (onto Slice 18 `c16134df`):
   previously rejected);
 - source `fully_lowered`: 1,024 → 1,057 (+33), `partly_lowered`: 577 → 558 (-19);
 - `batteries` ratchet: `rejected` 1,363 → 1,362, `max_lowered_unproved` 276 → 277; `c1`
-  `max_lowered_unproved` 2,582 → 2,583.
+  `max_lowered_unproved` 99 → 100 (this branch's re-derived corpus).
 
 **H3.2-INT Slice 20: arbitrary-precision `Int` shims.**
 
