@@ -294,6 +294,14 @@ def verifiedTheoremRegistry : List String :=
     "zero_ctor_stays_closure", "zero_field_stays_closure", "closed_unreadable_stays_closure",
     "relevant_field_fuel_zero_false", "opaque_field_not_relevant", "axiom_field_not_relevant",
     "defn_to_sort_not_relevant", "sort_alias_field_leaves_one_still_closure"]
+  let closureSig := [
+    "slot_class_eq_s21", "slot_class_closures_off", "slot_class_boxed_off",
+    "signature_class_eq_s21", "exported_never_stage1D", "fuel_zero_unknown", "known_slot_boxed",
+    "known_slot_unsigned", "signed_not_known", "non_boxed_not_known", "sort_not_known",
+    "erased_codomain_not_closure", "indexed_not_closure", "multi_or_zero_field_not_closure",
+    "opaque_unknown", "missing_unknown", "forall_known", "bvar_app_known",
+    "slot_admits_loose_known", "slot_admits_closed_known", "loose_slot_closures_off",
+    "loose_slot_boxed_off"]
   let sharedDefault := [
     "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
     "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
@@ -352,6 +360,7 @@ def verifiedTheoremRegistry : List String :=
   (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
   (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
   (boxedStruct.map ("LeanNative.Proofs.H3.BoxedStruct." ++ ·)) ++
+  (closureSig.map ("LeanNative.Proofs.H3.ClosureSig." ++ ·)) ++
   (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
   (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))

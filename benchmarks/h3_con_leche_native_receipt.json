@@ -16,15 +16,15 @@
     "wall_seconds": 0.62,
     "reason": "build-exe lowers every declaration of the elaborated file and fails closed on the first rejection; the real-bridge measurement (benchmarks/h3_con_leche_lowering.json) rejects most of the closure, so no native con-leche binary exists and no native-vs-stock differential was run",
     "blocking_buckets": {
-      "string": 6,
+      "string": 5,
       "signed_int": 0,
       "big_nat": 0,
-      "closure_pap": 294,
-      "erased_arg": 92,
-      "non_scalar_object": 880,
-      "external_call": 72,
+      "closure_pap": 285,
+      "erased_arg": 121,
+      "non_scalar_object": 669,
+      "external_call": 76,
       "reset_reuse": 1,
-      "other": 57
+      "other": 61
     },
     "timeouts": [],
     "installed_lean_native": "/opt/orb/bin/lean-native cannot read the v4.35.0 Init.olean (incompatible header); not used"
