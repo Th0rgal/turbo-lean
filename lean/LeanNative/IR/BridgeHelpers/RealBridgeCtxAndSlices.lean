@@ -2,6 +2,7 @@ import LeanNative.IR.BridgeHelpers.HeapAndConstructors
 import LeanNative.Runtime.NatConvLowering
 import LeanNative.Runtime.ArrayRuntime
 import LeanNative.Runtime.ByteArrayRuntime
+import LeanNative.Runtime.IntLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -313,6 +314,8 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         throwError s!"[lean-native] Unsupported `Array` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.arrRuntimeArity? fn).getD 0}"
       if !LeanNative.Runtime.baCallArityOk fn nRt then
         throwError s!"[lean-native] Unsupported `ByteArray` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.baRuntimeArity? fn).getD 0}"
+      if !LeanNative.Runtime.intCallArityOk fn nRt then
+        throwError s!"[lean-native] Unsupported `Int` runtime call `{fn}`: {nRt} runtime arguments, lean.h arity {(LeanNative.Runtime.intRuntimeArity? fn).getD 0}"
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -402,6 +405,11 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
   -- H3.2-N1/N2: `Nat` operations and conversions call their non-extern runtime shims.
   for fn in calleeSeeds do
     if let some sym := LeanNative.Runtime.natRuntimeCalleeShim? fn then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-INT: the six admitted `Int` operations call their non-extern forwarders (no erased argument).
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.intRuntimeCalleeShim? fn then
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-X 10a′: an admitted `String` operation (`runtime_table` reason for its own symbol and the
@@ -613,7 +621,7 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) (allowClo
     if isSupportedSliceType ty || ty matches .tuple _ then none
     else if ty == .unit || isErasedFieldExpr env e then some false
     else if ty == .objPtr || ty == .taggedPtr then
-      if isRuntimeNatTypeExpr e then some false else some true
+      if isRuntimeNatTypeExpr e || isRuntimeIntTypeExpr e then some false else some true
     else stage1DSigSlotClass env arch e allowClosures
   let paramClasses := md.params.toList.map fun p => slot p.type
   let all := paramClasses ++ [slot md.type.getForallBody]

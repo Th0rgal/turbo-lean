@@ -102,6 +102,19 @@ partial def callsBaRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsBaRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
+/-- H3.2-INT: does the body call one of the six admitted `Int` operations (a bridge shim callee)? -/
+partial def callsIntRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsIntRuntime k
+  | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsIntRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsIntRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
 /-- H3.2-X 10a′/10b, H3.2-P1: does the body call an admitted `String` operation, `mixHash` or the
     fused `ptrEq` (checked on the `PtrEqFusion` output)? -/
 partial def callsStrRuntime (c : Code .impure) : Bool :=
@@ -211,6 +224,7 @@ unsafe def main (args : List String) : IO Unit := do
       let usesBa := (match d.value with | .code c => callsBaRuntime c | _ => false) &&
         (let r := toString (repr ld)
          LeanNative.Runtime.BaSym.all.any fun b => r.contains s!"\"{b.shim}\"")
+      let usesInt := match d.value with | .code c => callsIntRuntime c | _ => false
       let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
       let usesStr := match d.value with
         | .code c => callsStrRuntime (LeanNative.IR.PtrEqFusion.fusePtrEqCode c) | _ => false
@@ -219,7 +233,7 @@ unsafe def main (args : List String) : IO Unit := do
         else if usesStr || (usesBa && usesClosure) then "proved_str"
         else if usesClosure then "proved_closure"
         else if usesArr || usesBa then "proved_arr"
-        else if usesNat then "proved_nat" else "proved"
+        else if usesNat || usesInt then "proved_nat" else "proved"
       IO.println s!"D\t{m}\t{n}\t{st}\t"
     | .error e => IO.println s!"D\t{m}\t{n}\trejected\t{clean e}"
     (← IO.getStdout).flush

@@ -16,6 +16,7 @@ import LeanNative.IR.RealLCNFBridge
 import LeanNative.Transform.EqSat
 import LeanNative.Frontend.ProofRetention
 import LeanNative.Runtime.InitCalls
+import LeanNative.Runtime.IntLowering
 
 set_option autoImplicit true
 
@@ -65,14 +66,40 @@ partial def isSignedScalarTypeExpr (e : Lean.Expr) : Bool :=
      | _ => false)
   | _ => false
 
+/-- H3.2-INT: a fixed-width signed scalar type name (`Int8`…`Int64`, `ISize`). -/
+def isFixedSignedTypeName (n : Lean.Name) : Bool :=
+  n == ``Int8 || n == ``Int16 || n == ``Int32 || n == ``Int64 || n == ``ISize
+
+/-- H3.2-INT: the type is exactly the arbitrary-precision `Int` (a tagged word or `LeanMPZ`). -/
+def isRuntimeIntTypeExpr (e : Lean.Expr) : Bool :=
+  match e.consumeMData with
+  | .const declName _ => declName == ``Int
+  | _ => false
+
+/-- H3.2-INT: the gate's type predicate. A fixed-width signed type (or a constant in its namespace)
+    is signed; the arbitrary-precision `Int` is not (its operations are gated by name, through
+    `intCalleeRejected`, and `cases` on it by `isSignedScalarTypeExpr`). -/
+def isGateSignedTypeExpr (e : Lean.Expr) : Bool :=
+  match e.getAppFn with
+  | .const declName _ =>
+    isFixedSignedTypeName declName ||
+    (match declName with
+     | .str p _ => isFixedSignedTypeName p
+     | _ => false)
+  | _ => false
+
+/-- H3.2-INT: an `Int.*` callee that is not one of the six admitted shims (`intLCNFTable`). -/
+def intCalleeRejected (n : Lean.Name) : Bool :=
+  n != ``Int && (``Int).isPrefixOf n && (LeanNative.Runtime.intSymOfLCNFName? n).isNone
+
 partial def exprUsesSignedScalarType : Lean.Expr → Bool
   | .forallE _ d b _ => exprUsesSignedScalarType d || exprUsesSignedScalarType b
   | .lam _ d b _ => exprUsesSignedScalarType d || exprUsesSignedScalarType b
   | .letE _ t v b _ => exprUsesSignedScalarType t || exprUsesSignedScalarType v || exprUsesSignedScalarType b
-  | .app f a => isSignedScalarTypeExpr (Lean.Expr.app f a) || exprUsesSignedScalarType f || exprUsesSignedScalarType a
+  | .app f a => isGateSignedTypeExpr (Lean.Expr.app f a) || exprUsesSignedScalarType f || exprUsesSignedScalarType a
   | .mdata _ b => exprUsesSignedScalarType b
   | .proj _ _ b => exprUsesSignedScalarType b
-  | e => isSignedScalarTypeExpr e
+  | e => isGateSignedTypeExpr e
 
 /-! ### H3.2-INT-LOCAL (Slice 19): local + 1-level callee-signature signed-scalar gate
 
@@ -99,9 +126,13 @@ def letValueCallee? : Lean.Compiler.LCNF.LetValue pu → Option Lean.Name
 
 /-- A `let` value's own arguments or boxed type mention a signed scalar type. -/
 def letValueSignedLocal : Lean.Compiler.LCNF.LetValue pu → Bool
-  | .const _ _ as _ | .fvar _ as | .fap _ as _ | .pap _ as _ | .ctor _ as _ | .reuse _ _ _ as _ =>
+  | .const _ _ as _ | .fvar _ as | .fap _ as _ | .pap _ as _ | .reuse _ _ _ as _ =>
     as.any argSignedLocal
+  -- H3.2-INT: an `Int` constructor (`Int.ofNat`/`Int.negSucc` as a heap cell) stays rejected.
+  | .ctor i as _ => isSignedScalarTypeExpr (.const i.name []) || as.any argSignedLocal
   | .box ty _ _ => exprUsesSignedScalarType ty
+  -- H3.2-INT: a projection out of an `Int` (or a fixed-width signed type) stays rejected.
+  | .proj tn _ _ _ => isSignedScalarTypeExpr (.const tn [])
   | _ => false
 
 /-- A `let` declaration is signed: its type, its value, or its direct callee's signature. -/
@@ -162,6 +193,8 @@ decreasing_by
     non-LCNF constant. Never the callee's body; an unknown name is not signed, an unreadable
     signature is (fail-closed). -/
 def calleeSigSigned (n : Lean.Name) : Lean.CoreM Bool := do
+  -- H3.2-INT: only the six admitted `Int` operations pass; every other `Int.*` callee is signed.
+  if intCalleeRejected n then return true
   match ← Lean.Compiler.LCNF.getBaseDecl? n with
   | some d => return exprUsesSignedScalarType d.type || paramsSignedLocal d.params
   | none =>
@@ -261,6 +294,8 @@ partial def lowerImpureType (e : Lean.Expr) (env? : Option Lean.Environment := n
   else if e == ImpureType.tagged || e == ImpureType.tobject then .taggedPtr
   else if e == ImpureType.erased || e == ImpureType.void then .unit
   else if exprCodomainIsProp env? e then .unit
+  -- H3.2-INT: the arbitrary-precision `Int` is a tagged word or a `LeanMPZ` object, like `Nat`.
+  else if isRuntimeIntTypeExpr e then .taggedPtr
   else if isSignedScalarTypeExpr e then .objPtr
   else
     let fn := e.getAppFn
@@ -560,7 +595,7 @@ def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean
     if allowBoxed && isBoxedSigSlotExpr env dom then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
-  else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom then some false
+  else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else if allowBoxed && isBoxedSigSlotExpr env dom then some true
   else none
@@ -615,9 +650,12 @@ def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) 
 
 def validateSupportedTypeM (ctx : String) (rawTy : Lean.Expr) (ty : LNIRType) (arch : TargetArch)
     (allowInternalObj : Bool := false) (allowSlice : Bool := false) (allowFloat : Bool := true)
-    (allowNat : Bool := false) (allowClosure : Bool := false) : Lean.CoreM Unit := do
+    (allowNat : Bool := false) (allowClosure : Bool := false) (allowInt : Bool := false) :
+    Lean.CoreM Unit := do
   -- H3.2-N1: a non-exported `Nat` is the runtime tagged word / `LeanMPZ` object (`.taggedPtr`).
   if allowNat && isRuntimeNatTypeExpr rawTy && ty == .taggedPtr then return
+  -- H3.2-INT: so is a non-exported `Int` (small tagged word or signed `LeanMPZ`).
+  if allowInt && isRuntimeIntTypeExpr rawTy && ty == .taggedPtr then return
   if allowClosure && isClosureTypeExpr rawTy && ty == .objPtr then return
   if isClosureOrRuntimeNatExpr rawTy && !(allowInternalObj && (rawTy == ImpureType.tobject || rawTy == ImpureType.tagged)) then
     -- H3.2-M1: one message per cause, so the con-leche buckets (`big_nat`, `closure_pap`) are exact.
@@ -667,7 +705,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           if dTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple parameter `{pName}` in `{declName}`"
         else if !(isStage1D && stage1DSigSlotClass env arch dom allowClosure allowBoxed == some true) then
-          validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true allowClosure
+          validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true allowClosure true
         go (idx + 1) body
     | retExpr =>
       if !retExpr.hasLooseBVars then
@@ -677,7 +715,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
         else if !(isStage1D && stage1DSigSlotClass env arch retExpr allowClosure allowBoxed == some true) then
-          validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true allowClosure
+          validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true allowClosure true
   go 0 cinfo.type
 
 def collectEnvExplicitParamTypes (env : Lean.Environment) (declName : Lean.Name) : List LNIRType :=

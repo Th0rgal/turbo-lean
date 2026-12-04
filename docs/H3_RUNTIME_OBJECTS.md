@@ -1353,6 +1353,68 @@ Measured on pinned `con-leche` (onto Slice 18 `c16134df`):
 - `batteries` ratchet: `rejected` 1,363 → 1,362, `max_lowered_unproved` 276 → 277; `c1`
   `max_lowered_unproved` 2,582 → 2,583.
 
+**H3.2-INT Slice 20: arbitrary-precision `Int` shims.**
+
+`Runtime/IntRuntime.lean` adds a closed `IntSym` of six entries, each a one-line forwarder
+(`lean_native_rt_<stem>`) of the pinned `v4.35.0` `lean.h` helper: `Int.ofNat` (`lean_nat_to_int`,
+owned argument), `Int.add`/`Int.sub` (`lean_int_add`/`_sub`, borrowed, owned result) and
+`Int.decEq`/`decLt`/`decLe` (`lean_int_dec_*`, borrowed, `uint8_t`). `Runtime/IntLowering.lean`
+holds the closed `intLCNFTable`; `Int.neg`, `Int.mul`, `Int.natAbs`, `Int.toNat`, `Int.ediv`/`emod`
+and every fixed-width signed operation stay rejected (`intLCNF_closed`).
+
+Representation (`ValRepresentsInt`): an `Int` lowers to `.taggedPtr`. A small `Int`
+(`-intHalf ≤ i < intHalf`, `intHalf = 2^31` on LP64 and `2^30` on ILP32) is
+`lean_box((unsigned)i)`: the payload `i mod 2·intHalf` is zero-extended, so `-1` is `0x1_FFFF_FFFF`
+on LP64 and `0xFFFF_FFFF` on ILP32. A big `Int` is a `LeanMPZ` cell (tag 250, no object fields)
+whose scalar fields are the canonical limbs of `i` when `i ≥ 0`, else `.bool true` followed by the
+limbs of `|i|`. `decodeInt` fails closed on a malformed word, a non-canonical cell, or a big cell
+whose value is in the small range. `inc`/`dec` on a small `Int` is a no-op.
+
+`lean_nat_to_int` consumes its argument: a small `Nat` up to `LEAN_MAX_SMALL_INT` is returned as the
+same word, a larger small `Nat` (`2^31 ≤ n ≤ maxSmallNat` on LP64) allocates a big `Int`, and a big
+`Nat` is returned as the same pointer (the `LeanMPZ` limbs are shared). Arithmetic returns the
+normalised result (tagged when small); comparisons are signed and leave the heap unchanged.
+
+Wiring: the signed gate admits plain `Int` (`isGateSignedTypeExpr`) and the six callees
+(`intCalleeRejected`), and still rejects `cases`, constructors and projections on `Int`
+(`Int.ofNat`/`negSucc` cells), every other `Int.*` callee and `Int8`/`16`/`32`/`64`/`ISize`.
+`RealBridgeCtxAndSlices` registers each called operation as a local callee (no erased argument;
+`intCallArityOk`), `InitCalls.inInitRuntimeTable` and `LibClosureIngest` serve them, and
+`scripts/h3_runtime_table.lean` emits the forwarders into `lean_native_rt.c` (drift-checked by
+`h3_runtime_sig_check.py`).
+
+`Proofs/H3/IntSoundness.lean` (51 theorems) proves the encoding (`encodeInt_represents`,
+`decodeInt_encodeInt`, `valRepresentsInt_unique`), `ofNat_represents`, `ofNat_bigNat_same_ptr`,
+`ofNat_small_same_word`, `ofNat_allocates`, the add/sub/dec soundness theorems, `int_cmp_pure`,
+`decodeNat_rejects_negInt`, `int_small_rc_noop` and the symbol-table facts.
+`Proofs/H3/IntBridge.lean` (17 theorems) proves `funcsRel_int` and `lowerRealLCNFDecl_sound_int`
+alone, with `Nat` + `Array` + `ByteArray` (`_nat_arr_ba_int`), with every runtime shim family and
+`ptrEq` (`_rt_int`) and with library copies (`_lib_rt_int`). Both files are in the `ci_verify.sh`
+strict-proofs list (51/51 and 17/17 tight). The 68 new audited theorems bring `AxiomAudit` from
+1,325 to 1,393, all on the standard axioms.
+
+`Tests/H3IntTests.lean` (no `unsafe def`) kills these mutants:
+- M1: `Int.ofNat 2147483648` kept as a tagged word (it must allocate a big `Int`);
+- M2: `-1` sign-extended (it must be `0x1_FFFF_FFFF`);
+- M3: `ofNat` copies a big `Nat` (it must return the same pointer and heap);
+- M4: `decodeNat` accepts a negative big `Int`;
+- M5: `decLt`/`decLe` unsigned on the tagged words;
+- M6: `cases` on `Int` admitted;
+- M7: `Int8`/`ISize` admitted, or `inc`/`dec` on a small `Int` touches the heap;
+- M8: `ofNat` on a small `Nat` allocates or re-tags.
+
+The `con-leche` driver counts a declaration that lowers to an `Int` shim call as `proved_nat`
+(covered by `lowerRealLCNFDecl_sound_nat_arr_ba_int`/`_rt_int`).
+
+Measured on pinned `con-leche` (onto Slice 19 `3a9f1b92`):
+- `rejected`: 1,652 → 1,586 (-66); `signed_int` 66 → 0; other buckets unchanged;
+- `proved_nat`: 106 → 156 (+50), `proved_lib`: 229 → 230 (+1), `lowered_unproved`: 34,207 → 34,222
+  (+15; 7,220 → 7,235 without pin tables). `timeout` is 0; 0 rows were lost and 0 statuses changed
+  (66 rows added, all previously rejected);
+- source `fully_lowered`: 1,057 → 1,059 (+2), `fully_proved_with_lib`: 216 → 217;
+- `benchmarks/h3_init_call_classes.json`: `tableEntry` 47 → 52 (+5), `unsupported` 218 → 213 (-5);
+- `batteries` ratchet: `rejected` 1,362 → 1,358, `max_lowered_unproved` 277 → 281.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

@@ -104,13 +104,17 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # and one `c1` declaration (18 -> 17) whose callees only use `Int` internally now lower. They are not
 # covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved` (batteries 276 -> 277,
 # c1 2582 -> 2583); the proved floors are unchanged.
+# H3.2-INT (Slice 20): plain `Int` and its six admitted operations (`Int.ofNat`/`add`/`sub`/`decEq`/
+# `decLt`/`decLe`) pass the signed gate, so four `std_init_data` declarations (1362 -> 1358 rejected)
+# now lower. They are not covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved`
+# (batteries 277 -> 281); c1 and the proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 277,
+            "max_lowered_unproved": 281,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
         "c2": {
@@ -198,12 +202,12 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "c0ec07d320bc90c659cbe0da81cb57204ea3043d6869ba6176f8869201995dd0",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "79963b01b82c00748422fc9b6d8e3759941be09715d5978a8869e920204d347c",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "dc4d7b0a0ecc3c1a717320a9f1092d8ccd2640ad4448ca109a4bac34d940b5b8",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "741574c0d0d062b18a0b60b7da19eb23b8911424074b1bc5fadf6f8ab133e660",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "81a32e92a2ac6564dde637005bd92ab75eabff170b2232bf52a05d7c9d556838",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "b49bda6e8d79f49520547c3c3e9664e2c22746c080ae2aba4e50bc5dae71d639",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "3c89817ff20876e6083a60fb57fdcce08c834fb031c69b4635c81a1aa6b025c9",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -740,6 +744,19 @@ partial def callsBaRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsBaRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
+-- H3.2-INT: does the body call one of the six admitted `Int` operations (a bridge shim callee)?
+partial def callsIntRuntime (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome
+      | _ => false) || callsIntRuntime k
+  | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsIntRuntime k
+  | .cases cs => cs.alts.any (fun alt => callsIntRuntime alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
 -- H3.2-C1a: does the body apply a closure or build a partial application (a closure shim callee)?
 -- Covered by `lowerRealLCNFDecl_sound_nat_arr_closure`, not by `lowerRealLCNFDecl_sound`. This
 -- driver lowers with `allowClosures := false`, so such a body is rejected; the check keeps it
@@ -862,7 +879,7 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
         lowered := lowered.insert d.name
         let hasCall := match d.value with | .code c => codeHasLocalCall localSet c | .extern _ => false
         let usesNat := match d.value with
-          | .code c => callsNatRuntime c || callsArrRuntime c || callsBaRuntime c || callsClosureRuntime c || callsStrRuntime c
+          | .code c => callsNatRuntime c || callsArrRuntime c || callsBaRuntime c || callsIntRuntime c || callsClosureRuntime c || callsStrRuntime c
           | .extern _ => false
         if hasCall then callers := callers.push d.name
         else if usesNat then unp := unp + 1 else prv := prv + 1
@@ -881,7 +898,7 @@ unsafe def auditMods (env : Environment) (mods : Array Name) (emitReasons : Bool
   for n in callers do
     let usesNat := match corpusDecls.find? (·.2.name == n) with
       | some (_, d) => (match d.value with
-          | .code c => callsNatRuntime c || callsArrRuntime c || callsBaRuntime c || callsClosureRuntime c || callsStrRuntime c
+          | .code c => callsNatRuntime c || callsArrRuntime c || callsBaRuntime c || callsIntRuntime c || callsClosureRuntime c || callsStrRuntime c
           | .extern _ => false)
       | none => false
     if (callGraph.getD n []).isEmpty && lowered.contains n && !usesNat then prv := prv + 1 else unp := unp + 1

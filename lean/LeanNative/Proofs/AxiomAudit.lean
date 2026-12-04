@@ -18,6 +18,7 @@ import LeanNative.Proofs.H3.ClosureBridgeC1b
 import LeanNative.Proofs.H3.MixHashBridge
 import LeanNative.Proofs.H3.PtrEqBridge
 import LeanNative.Proofs.H3.ByteArrayBridge
+import LeanNative.Proofs.H3.IntBridge
 import LeanNative.Proofs.H3.SignedGate
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
@@ -1263,6 +1264,74 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_sigs
   , ``LeanNative.Proofs.H3.ByteArrayBridge.baLCNF_closed
   , ``LeanNative.Proofs.H3.ByteArrayBridge.baCallArity_erased_rejected
+  , ``LeanNative.Proofs.H3.Int.intHalf_cases
+  , ``LeanNative.Proofs.H3.Int.intHalf_pos
+  , ``LeanNative.Proofs.H3.Int.intPayloadMod_le
+  , ``LeanNative.Proofs.H3.Int.isSmallInt_iff
+  , ``LeanNative.Proofs.H3.Int.intPayload_lt
+  , ``LeanNative.Proofs.H3.Int.intPayload_le_maxSmallNat
+  , ``LeanNative.Proofs.H3.Int.intOfPayload_intPayload
+  , ``LeanNative.Proofs.H3.Int.intPayload_ofNat
+  , ``LeanNative.Proofs.H3.Int.intPayload_injective
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_neg_one_lp64
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_neg_one_ilp32
+  , ``LeanNative.Proofs.H3.Int.isTaggedScalarWord_intSmallWord
+  , ``LeanNative.Proofs.H3.Int.untagSmallWord_intSmallWord
+  , ``LeanNative.Proofs.H3.Int.intMPZFields_nonneg
+  , ``LeanNative.Proofs.H3.Int.intMPZFields_neg
+  , ``LeanNative.Proofs.H3.Int.decodeMPZInt_limbs
+  , ``LeanNative.Proofs.H3.Int.decodeMPZInt_neg
+  , ``LeanNative.Proofs.H3.Int.decodeMPZInt_intMPZFields
+  , ``LeanNative.Proofs.H3.Int.encodeInt_small
+  , ``LeanNative.Proofs.H3.Int.encodeInt_preserves_bounded
+  , ``LeanNative.Proofs.H3.Int.encodeInt_extends
+  , ``LeanNative.Proofs.H3.Int.encodeInt_represents
+  , ``LeanNative.Proofs.H3.Int.decodeInt_of_represents
+  , ``LeanNative.Proofs.H3.Int.decodeInt_encodeInt
+  , ``LeanNative.Proofs.H3.Int.valRepresentsInt_unique
+  , ``LeanNative.Proofs.H3.Int.valRepresentsInt_mono
+  , ``LeanNative.Proofs.H3.Int.valRepresentsInt_wfField
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_ofNat
+  , ``LeanNative.Proofs.H3.Int.isSmallInt_ofNat
+  , ``LeanNative.Proofs.H3.Int.ofNat_represents
+  , ``LeanNative.Proofs.H3.Int.ofNat_bigNat_same_ptr
+  , ``LeanNative.Proofs.H3.Int.ofNat_small_same_word
+  , ``LeanNative.Proofs.H3.Int.ofNat_allocates
+  , ``LeanNative.Proofs.H3.Int.rtIntBin_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntAdd_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntSub_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntCmp_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntDecEq_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntDecLt_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntDecLe_sound
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_order_not_signed
+  , ``LeanNative.Proofs.H3.Int.int_cmp_pure
+  , ``LeanNative.Proofs.H3.Int.decodeNat_rejects_negInt
+  , ``LeanNative.Proofs.H3.Int.int_small_rc_noop
+  , ``LeanNative.Proofs.H3.Int.intSym_all_sym_nodup
+  , ``LeanNative.Proofs.H3.Int.intSym_all_shim_nodup
+  , ``LeanNative.Proofs.H3.Int.intSym_disjoint_base
+  , ``LeanNative.Proofs.H3.Int.intSym_disjoint_nat
+  , ``LeanNative.Proofs.H3.Int.intSym_sigs
+  , ``LeanNative.Proofs.H3.Int.intSym_syms
+  , ``LeanNative.Proofs.H3.Int.int_entries_no_unique
+  , ``LeanNative.Proofs.H3.IntBridge.intSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.IntBridge.intSym_find_shim
+  , ``LeanNative.Proofs.H3.IntBridge.intBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.IntBridge.intBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.IntBridge.funcsRel_int
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_int
+  , ``LeanNative.Proofs.H3.IntBridge.natArrBaBridgeFuncTable_int_none
+  , ``LeanNative.Proofs.H3.IntBridge.funcsRel_nat_arr_ba_int
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_nat_arr_ba_int
+  , ``LeanNative.Proofs.H3.IntBridge.rtBaBridgeFuncTable_int_none
+  , ``LeanNative.Proofs.H3.IntBridge.funcsRel_rt_int
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_rt_int
+  , ``LeanNative.Proofs.H3.IntBridge.rtIntBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_lib_rt_int
+  , ``LeanNative.Proofs.H3.IntBridge.intLCNF_closed
+  , ``LeanNative.Proofs.H3.IntBridge.intLCNF_shims
+  , ``LeanNative.Proofs.H3.IntBridge.intCallArity_exact
   , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let
   , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let_type
   , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let_callee
@@ -1278,7 +1347,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_callee_congr
   ]
 
-#guard auditedTheoremNames.length == 1325
+#guard auditedTheoremNames.length == 1393
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
