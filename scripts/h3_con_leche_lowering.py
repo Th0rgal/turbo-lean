@@ -18,8 +18,10 @@ the pinned con-leche commit is passed to `LeanNative.IR.ingestLCNFImpureDecl` by
                     (H3.2-C1a `lean_apply_n` shim, erased arguments boxed), possibly with `Nat` and
                     `Array` calls: `lowerRealLCNFDecl_sound_nat_arr_closure` under the three tables
   proved_str        lowered, no call to another con-leche declaration, but calls an admitted
-                    `String` operation (H3.2-X 10a′) or `mixHash` (10b), possibly with the families
+                    `String` operation (H3.2-X 10a′), `mixHash` (10b) or the fused `ptrAddrUnsafe`
+                    comparison (H3.2-P1, trusted `PtrEqFusion` pre-pass), possibly with the families
                     above: `lowerRealLCNFDecl_sound_rt_all` under every runtime shim table
+                    (`lowerRealLCNFDecl_sound_rt_ptrEq` when the fused `ptrEq` is called)
   proved_lib        lowered, no call to another con-leche declaration, but calls library constants
                     copied with their whole `leanBody` closure under private `_lean_native_lib_*`
                     symbols (H3.2-X 10a), possibly with runtime shims: `lowerRealLCNFDecl_sound_lib_rt`
@@ -296,11 +298,14 @@ def assemble(rows: list[dict], modules: list[str], source: list[str], decl_timeo
                        "proved_closure: the same, but applying closures, possibly with Nat and Array calls "
                        "(lowerRealLCNFDecl_sound_nat_arr_closure under "
                        "natArrClosureCalleeSem?/natArrClosureBridgeFuncTable); "
-                       "proved_str: the same, but calling admitted String operations or mixHash "
-                       "(lowerRealLCNFDecl_sound_rt_all under rtCalleeSem?/rtBridgeFuncTable); "
+                       "proved_str: the same, but calling admitted String operations, mixHash or the "
+                       "fused ptrAddrUnsafe comparison (lowerRealLCNFDecl_sound_rt_all under "
+                       "rtCalleeSem?/rtBridgeFuncTable, lowerRealLCNFDecl_sound_rt_ptrEq under "
+                       "rtPtrCalleeSem?/rtPtrBridgeFuncTable; the PtrEqFusion pre-pass is trusted); "
                        "proved_lib: the same, but calling library constants copied with their whole "
                        "leanBody closure under private symbols "
-                       "(lowerRealLCNFDecl_sound_lib_rt under libRecEnv/libRecTable)",
+                       "(lowerRealLCNFDecl_sound_lib_rt under libRecEnv/libRecTable, "
+                       "lowerRealLCNFDecl_sound_lib_rt_ptrEq with the fused ptrEq)",
         "con_leche": {"rev": PINNED_CON_LECHE_REV, "toolchain": PINNED_TOOLCHAIN, "scope": "exe_closure",
                       "exe_root_module": EXE_ROOT_MODULE, "modules": len(modules)},
         "decl_timeout_seconds": decl_timeout,

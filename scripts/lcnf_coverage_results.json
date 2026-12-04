@@ -72,7 +72,7 @@
     },
     "repository": "https://github.com/leanprover-community/batteries.git"
   },
-  "measured_source_commit": "a23fc789431126c1f46036b480ed2ba96ccee053",
+  "measured_source_commit": "a5eac9859ced50bfa5d2ba480262a2d8c6455f1f",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
   "toolchain": "leanprover/lean4:v4.35.0"

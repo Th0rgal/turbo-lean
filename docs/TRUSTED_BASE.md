@@ -87,7 +87,8 @@
   fail-closed by `initClassOf` (`lean/LeanNative/Runtime/InitCalls.lean`, refusing any `@[extern]` or
   `@[implemented_by]` fallback onto a Lean body). C signatures against the pinned `lean.h` are
   mechanically checked by `scripts/h3_runtime_sig_check.py`, while the pinned `libleanrt` / GMP
-  implementations, the generated `lean_native_rt.c` forwarding shim, and opaque oracles (`T1`–`T5` in
+  implementations, the generated `lean_native_rt.c` forwarding shim, opaque oracles and the H3.2-P1
+  `ptrAddrUnsafe` pointer-equality fusion with its `lean_ptr_addr` shim (`T1`–`T6` in
   [`docs/H3_RUNTIME_OBJECTS.md`](./H3_RUNTIME_OBJECTS.md) §7) remain trusted and differentially tested
   rather than proved.
 - **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`

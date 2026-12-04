@@ -242,6 +242,15 @@ def verifiedTheoremRegistry : List String :=
     "lowerRealLCNFDecl_sound_lib_over", "shim_find_none", "rtPrefix_head",
     "rtBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt"
   ]
+  let ptrEqBridge := [
+    "ptrEqShim_not_builtin", "funcsRel_ptrEq", "lowerRealLCNFDecl_sound_ptrEq", "notOldShim_ptrEq",
+    "strSym_shim_ne_ptrEq", "mixHashShim_ne_ptrEq", "libSymbol_ne_ptrEq", "rtBridgeFuncTable_ptrEq_none",
+    "funcsRel_rt_ptrEq", "lowerRealLCNFDecl_sound_rt_ptrEq", "rtPtrBridgeFuncTable_lib_none",
+    "lowerRealLCNFDecl_sound_lib_rt_ptrEq", "ptrEqSem_same", "ptrEqSem_distinct", "ptrEqSem_u64",
+    "ptrEqSem_obj_scalar", "ptrEqSem_arity_rejected", "ptrEqSem_unit_rejected", "ptrEq_const_mutant_killed",
+    "ptrEqSig_borrowed", "ptrEqCalleeShim_only", "ptrAddrUnsafe_not_ptrEqCallee", "ptrAddrOf?_some",
+    "decEqOf?_some", "decEqOf?_non_decEq", "decEqOf?_arity", "fuseTriple?_some", "fuseTriple?_escape_left",
+    "fuseTriple?_escape_right", "fuseTriple?_non_decEq", "fuseTriple?_callee"]
   let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
   let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
   (proofs.map ("LeanNative.Proofs." ++ ·)) ++
@@ -280,7 +289,8 @@ def verifiedTheoremRegistry : List String :=
   (closureC1b.map ("LeanNative.Proofs.H3.ClosureBridgeC1b." ++ ·)) ++
   (mixHashBridge.map ("LeanNative.Proofs.H3.MixHashBridge." ++ ·)) ++
   (strBridge.map ("LeanNative.Proofs.H3.StrBridge." ++ ·)) ++
-  (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·))
+  (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·)) ++
+  (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
 def isRegisteredTheorem (thmName : String) : Bool :=

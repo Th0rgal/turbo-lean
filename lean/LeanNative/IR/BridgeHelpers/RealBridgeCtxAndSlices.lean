@@ -4,6 +4,7 @@ import LeanNative.Runtime.ArrayRuntime
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
+import LeanNative.IR.BridgeHelpers.PtrEqFusion
 
 set_option autoImplicit true
 
@@ -386,6 +387,11 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     if let some sym := LeanNative.Runtime.mixHashCalleeShim? fn then
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-P1: the fused `ptrAddrUnsafe` comparison (`PtrEqFusion`) calls its `lean_ptr_addr` shim.
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.ptrEqCalleeShim? fn then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-X 10a: a copied library constant (`leanBody` only) calls its private module copy.
   for fn in st.libDeclNames do
     if LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env fn) then
@@ -574,9 +580,11 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch) (allowClo
 /-- H3.1 Slice 5: whether `decl` lowers as Stage 1D (`allowRcAdt` and not exported assumed by the
     caller). A kernel declaration qualifies by its signature (`declQualifiesForStage1DHeap`), or by
     an admissible heap-free signature together with a heap ADT operation in its body; a
-    compiler-synthesised one by its mono-phase signature (`auxDeclStage1DSigClassM`) the same way. -/
+    compiler-synthesised one by its mono-phase signature (`auxDeclStage1DSigClassM`) the same way.
+    H3.2-S1: with `allowBoxed`, a kernel signature slot of boxed-pointer type (`isBoxedSigSlotExpr`)
+    is a heap slot, as a mono-phase `object`/`tobject` slot already is for a synthesised one. -/
 def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch)
-    (allowClosures : Bool := false) : Lean.CoreM Bool := do
+    (allowClosures : Bool := false) (allowBoxed : Bool := false) : Lean.CoreM Bool := do
   let env ← getEnv
   if (Lean.getExportNameFor? env decl.name).isSome || LeanNative.Runtime.hasForeignImpl env decl.name then
     return false
@@ -584,7 +592,7 @@ def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch 
     | .code c => codeHasHeapAdtOp env c
     | .extern _ => false
   match env.find? decl.name with
-  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures) bodyHeap
+  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) bodyHeap
   | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures) bodyHeap
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
@@ -731,9 +739,13 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
   if metaInfo.hasForeignImpl then
     Lean.throwError s!"[lean-native] Unsupported declaration `{decl.name}` with a foreign implementation ({metaInfo.initReason.tag}) in Stage 1B"
   let isExported := !libCopy && (Lean.getExportNameFor? env decl.name).isSome
-  let isStage1DHeap ← if allowRcAdt && !isExported then declQualifiesForStage1DHeapM decl arch (allowClosures && allowRcAdt) else pure false
+  -- H3.2-S1: boxed-pointer signature slots come with Stage 1D heap lowering: they are only
+  -- consulted for a non-exported declaration under `allowRcAdt` that qualifies as Stage 1D.
+  let isStage1DHeap ← if allowRcAdt && !isExported then
+      declQualifiesForStage1DHeapM decl arch (allowClosures && allowRcAdt) (allowBoxed := true)
+    else pure false
   let closuresOn := allowClosures && isStage1DHeap
-  checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap closuresOn
+  checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap closuresOn (allowBoxed := true)
   -- Ground boxed constants: stock Lean lifts a closed tuple literal into persistent
   -- constant helpers (`f._closed_0`, `f._closed_0._boxed_const_1`) whose LCNF declares
   -- erased object types and builds the value from boxed fields under persistent RC.
@@ -795,7 +807,9 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     match decl.value with
     | .extern _ =>
       Lean.throwError s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
-    | .code rawC =>
+    | .code rawC0 =>
+      -- H3.2-P1: fuse admitted `ptrAddrUnsafe`/`USize.decEq` triples (trusted pre-pass).
+      let rawC := PtrEqFusion.fusePtrEqCode rawC0
       let c ← if arch.isFreestandingEmbedded then
         normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC
       else pure rawC
