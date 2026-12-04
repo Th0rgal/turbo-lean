@@ -513,10 +513,10 @@ def tree_to_lean_expr(node: dict[str, Any]) -> str:
 def find_lean_binary() -> str | None:
     for cand in [
         shutil.which("lean"),
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
+        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"),
+        "/root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
+        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
+        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
     ]:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             try:
@@ -534,10 +534,10 @@ def find_clang_binary() -> str | None:
     for cand in [
         "/usr/bin/clang",
         "/usr/bin/clang-18",
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/clang"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
+        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/clang"),
+        "/root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/clang",
+        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin/clang",
+        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin/clang",
         shutil.which("clang"),
     ]:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):

@@ -4,9 +4,9 @@ import LeanNative.Proofs.H3.InitCallSoundness
 /-!
 # H3.2-X `Init` call classification tests
 
-Every expected fact below is read from the elaborating `v4.35.0` environment by
+Every expected fact below is read from the elaborating `v4.36.0` environment by
 `readInitCallFact` and compared with the expected value; a toolchain whose attributes differ fails
-the build. Local fixtures cover the `@[extern]` shapes that `Init` does not use at `v4.35.0`
+the build. Local fixtures cover the `@[extern]` shapes that `Init` does not use at `v4.36.0`
 (`inline`, backend-specific), which must never be `leanBody`; a bare `@[extern]` (`adhoc`) cannot
 be C-emitted by `lake build`, so that shape is covered by `extern_noSym_unsupported`.
 -/

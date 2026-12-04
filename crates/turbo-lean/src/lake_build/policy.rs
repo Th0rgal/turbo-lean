@@ -792,7 +792,7 @@ attribute [csimp] late_priv
                 "nested_attr_eq".to_string(),
                 "pub_eq".to_string(),
             ],
-            "scraper must handle Lean 4.35 modifiers, stacked/nested attrs, binders/univs, partial end, and module-scoped private names"
+            "scraper must handle Lean 4.36 modifiers, stacked/nested attrs, binders/univs, partial end, and module-scoped private names"
         );
     }
 

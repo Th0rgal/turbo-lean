@@ -1242,7 +1242,7 @@ fn read_verified_isolated_artifact(artifact_path: &Path) -> Result<Vec<u8>> {
     Ok(bytes1)
 }
 
-/// Validate that `out_dir` contains `<module>.olean` and ONLY Lean 4.35 single-module companion
+/// Validate that `out_dir` contains `<module>.olean` and ONLY Lean 4.36 single-module companion
 /// artifacts (`<module>.olean.{server,private}` and `<module>.ir{,.sig}`), verify every present
 /// file with `O_NOFOLLOW`, `st_uid == geteuid()`, `st_nlink == 1`, `st_size > 0`, and
 /// double-read + double-`fstat` snapshot stability, and copy `<module>.olean{,.server,.private}`
@@ -1341,7 +1341,7 @@ mod memo_tests {
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let file = dir.join("M.lean");
         let src = "theorem t1 : True := True.intro\ntheorem target : True := True.intro\n";
         let split = splitter::split_lean_source(src, &[]);
@@ -1486,7 +1486,7 @@ mod memo_tests {
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(&other_dir)?;
-        fs::write(other_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(other_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let other_proj_lookup = decl_identity_coarse_lookup(
             &other_dir,
             "theorem target : True",
@@ -1577,7 +1577,7 @@ mod memo_tests {
         let shadow = tc_lib.join("shadow");
         fs::create_dir_all(&project)?;
         fs::create_dir_all(&shadow)?;
-        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let init_src = "prelude\n";
         for dir in [&tc_lib, &shadow] {
             fs::write(dir.join("Init.lean"), init_src)?;
@@ -1611,7 +1611,7 @@ mod memo_tests {
                 &project,
                 &[],
                 env,
-                "leanprover/lean4:v4.35.0".into(),
+                "leanprover/lean4:v4.36.0".into(),
                 PathBuf::from("/nonexistent/lean"),
                 githash.clone(),
                 &tc_lib,
@@ -1827,7 +1827,7 @@ mod memo_tests {
             "identity_memo_test",
         )?;
         let dir = scratch.path.clone();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let env = HashMap::new();
         let probe = "theorem memoIdentity : True := by trivial\n";
         let key = identity_cache_path(probe, &dir, &[], &env, 1, 1).expect("cache key");

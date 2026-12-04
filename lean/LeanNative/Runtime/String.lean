@@ -186,7 +186,7 @@ def sym (r : StrSym) : String := "lean_" ++ r.stem
 
 def shim (r : StrSym) : String := "lean_native_rt_" ++ r.stem
 
-/-- `lean.h` prototype (pinned `v4.35.0`). -/
+/-- `lean.h` prototype (pinned `v4.36.0`). -/
 def sig : StrSym → AbiSig
   | .append => ⟨[.owned, .borrowed], .owned⟩
   | .push => ⟨[.owned, .scalar .u32], .owned⟩

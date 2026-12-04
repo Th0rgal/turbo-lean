@@ -6224,9 +6224,9 @@ mod tests {
         root: &crate::module_builder::PackageConfig,
     ) -> crate::module_builder::ProjectConfig {
         crate::module_builder::ProjectConfig {
-            toolchain: "leanprover/lean4:v4.35.0".to_string(),
+            toolchain: "leanprover/lean4:v4.36.0".to_string(),
             lean_bin: PathBuf::from("lean"),
-            lean_githash: "eb6cafb7290e8bd5f2937522d8d804f58f02bafc".to_string(),
+            lean_githash: "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9".to_string(),
             toolchain_lib_lean: PathBuf::from("/nonexistent/lean/library"),
             toolchain_lib: PathBuf::from("/nonexistent/lean"),
             root_pkg: root.clone(),
@@ -6878,7 +6878,7 @@ mod tests {
         let dir = tmp_dir("frozencone");
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("Up"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"fc\"\ndefaultTargets = [\"Up\"]\n[[lean_lib]]\nname = \"Up\"\nglobs = [\"Up.+\"]\n",
@@ -6961,7 +6961,7 @@ mod tests {
         let dir = tmp_dir("cashash");
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("Up"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"cashash\"\ndefaultTargets = [\"Up\"]\n[[lean_lib]]\nname = \"Up\"\nglobs = [\"Up.+\"]\n",

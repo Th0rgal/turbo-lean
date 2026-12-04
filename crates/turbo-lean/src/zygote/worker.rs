@@ -302,7 +302,7 @@ pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 5;
 /// so every persisted verdict must carry this version. Bump when the replay is strengthened.
 /// v2: trusted non-root dependency modules (compiled, CAS-restored or prebuilt) are replayed
 /// too; v1 outputs may import an unreplayed dependency `.olean`.
-/// v3: duplicate realized theorems in Lean 4.35 `module` closures are audited for axioms and
+/// v3: duplicate realized theorems in Lean 4.36 `module` closures are audited for axioms and
 /// kernel-checked under fresh names rather than skipped when already present in `base`.
 pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 3;
 
@@ -2115,14 +2115,14 @@ mod worker_embed_tests {
         }
 
         let lean_bin = Path::new("/tmp/fake-lean");
-        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.35.0"), ZYGOTE_EMBEDDED_MODULES);
+        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.36.0"), ZYGOTE_EMBEDDED_MODULES);
         for idx in 0..ZYGOTE_EMBEDDED_MODULES.len() {
             let mut mutated = ZYGOTE_EMBEDDED_MODULES.to_vec();
             let mut bumped = mutated[idx].src.as_bytes().to_vec();
             bumped[0] ^= 1;
             let bumped_str = Box::leak(String::from_utf8_lossy(&bumped).into_owned().into_boxed_str());
             mutated[idx].src = bumped_str;
-            let next_key = compute_zygote_bin_name(lean_bin, Some("v4.35.0"), &mutated);
+            let next_key = compute_zygote_bin_name(lean_bin, Some("v4.36.0"), &mutated);
             assert_ne!(
                 base_key, next_key,
                 "1-byte edit in {} must change zygote binary cache key",
@@ -2176,7 +2176,7 @@ mod worker_embed_tests {
             "all ZygoteWorker submodules must precede the TurboLean.ZygoteWorker entrypoint"
         );
         let lean_bin = Path::new("/tmp/fake-lean");
-        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.35.0"), ZYGOTE_EMBEDDED_MODULES);
+        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.36.0"), ZYGOTE_EMBEDDED_MODULES);
         for rel in SUBMODULES {
             let idx = pos_of(rel);
             let m = &ZYGOTE_EMBEDDED_MODULES[idx];
@@ -2189,7 +2189,7 @@ mod worker_embed_tests {
                 Box::leak(String::from_utf8_lossy(&bumped).into_owned().into_boxed_str());
             assert_ne!(
                 base_key,
-                compute_zygote_bin_name(lean_bin, Some("v4.35.0"), &mutated),
+                compute_zygote_bin_name(lean_bin, Some("v4.36.0"), &mutated),
                 "1-byte edit in {rel} must change the zygote binary cache key"
             );
         }
@@ -2208,7 +2208,7 @@ mod worker_embed_tests {
             next_tmp_id()
         ));
         fs::create_dir_all(&root)?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let tools = crate::module_builder::ToolchainExecutables::resolve(&root, tc)?;
         let mut env = std::collections::HashMap::from([(
             "ELAN_TOOLCHAIN".to_string(),

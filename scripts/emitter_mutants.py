@@ -218,8 +218,8 @@ def prepare_env(root: Path, turbo_home: Path) -> dict[str, str]:
         str(root / "lean/.lake/build/bin"),
         str(root / "target/release"),
         str(Path.home() / ".elan/bin"),
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin",
+        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin",
+        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin",
         str(Path.home() / ".cargo/bin"),
     ]
     env["PATH"] = os.pathsep.join([*prefix, env.get("PATH", "")])

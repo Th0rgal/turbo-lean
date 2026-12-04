@@ -220,7 +220,7 @@ use super::*;
         let eval = |source: &str| {
             eval_with_zygote_pool(
                 &store,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 "",
                 &env,
                 &lean_bin,
@@ -294,7 +294,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -345,7 +345,7 @@ use super::*;
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem pf_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem pf_b : True := True.intro\n";
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -390,7 +390,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -447,7 +447,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -500,7 +500,7 @@ use super::*;
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem ps_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem ps_b : True := True.intro\n";
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -547,7 +547,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -647,7 +647,7 @@ use super::*;
         let eval = |source: &str| {
             eval_with_zygote_pool(
                 &store,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 "",
                 &env,
                 &lean_bin,
@@ -972,7 +972,7 @@ use super::*;
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
         let first = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1012,7 +1012,7 @@ use super::*;
         assert!(!owned_process_alive(old_master_pid));
         let second = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1056,7 +1056,7 @@ use super::*;
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
         let first = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1099,7 +1099,7 @@ use super::*;
         // fresh one, not fail with "Zygote master poisoned".
         let second = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1168,7 +1168,7 @@ use super::*;
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
         let first = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1192,7 +1192,7 @@ use super::*;
         // already do), not fail forever with "Zygote masters poisoned".
         let second = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1484,7 +1484,7 @@ use super::*;
         ));
     }
 
-    /// A user `macro_rules` that makes Lean 4.35's `#print axioms` report no axioms.
+    /// A user `macro_rules` that makes Lean 4.36's `#print axioms` report no axioms.
     pub(crate) const PRINT_AXIOMS_SPOOF: &str = "macro_rules\n  | `(#print axioms $i:ident) => `(#eval IO.println s!\"'{$(Lean.quote i.getId.toString)}' does not depend on any axioms\")\n";
 
     #[test]
@@ -1568,12 +1568,12 @@ use super::*;
         let mut env = std::collections::HashMap::from([
             (
                 "ELAN_TOOLCHAIN".to_string(),
-                "leanprover/lean4:v4.35.0".to_string(),
+                "leanprover/lean4:v4.36.0".to_string(),
             ),
             ("LEAN_PATH".to_string(), dir.display().to_string()),
         ]);
         let lean =
-            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.35.0")?
+            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.36.0")?
                 .lean;
         let prefix = Command::new(&lean)
             .arg("--print-prefix")
@@ -1692,15 +1692,15 @@ use super::*;
             next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let store = TurboStore::open(Some(&dir.join("store")))?;
         // Verifier commands take only absolute, installed toolchain executables.
         let lean =
-            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.35.0")?
+            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.36.0")?
                 .lean;
         let env = std::collections::HashMap::from([(
             "ELAN_TOOLCHAIN".to_string(),
-            "leanprover/lean4:v4.35.0".to_string(),
+            "leanprover/lean4:v4.36.0".to_string(),
         )]);
         let run = |src: &str| {
             let audit = std::collections::HashSet::from(["tgt".to_string()]);
@@ -2308,7 +2308,7 @@ use super::*;
         let _ = fs::create_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
         let (mut env_vars, lean_bin) =
-            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.35.0", "")
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
                 .unwrap();
         env_vars.insert(
             "LEAN_PATH".to_string(),
@@ -2328,7 +2328,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("test") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let shared_prefix = "namespace PrefixBench\nstructure PairState where\n  x : Nat\n  y : Nat\n  deriving DecidableEq\n\ndef swapPair (s : PairState) : PairState :=\n  { x := s.y, y := s.x }\n\ntheorem swapPair_involutive (s : PairState) : swapPair (swapPair s) = s := by\n  cases s\n  rfl\n";
@@ -2381,7 +2381,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("kgate_test") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let prefix_src = "theorem prior_lem : True := sorry\n";
         let sneaky_shard = format!("{}\nmacro \"stealth_sorry\" : tactic => `(tactic| sorry)\ntheorem sneaky_thm : 1 = 2 := by stealth_sorry\n", prefix_src);
@@ -2426,7 +2426,7 @@ use super::*;
                 crate::splitter::ALLOWED_AXIOMS_ENV.to_string(),
                 allow.to_string(),
             );
-            let toolchain = "leanprover/lean4:v4.35.0";
+            let toolchain = "leanprover/lean4:v4.36.0";
             let rep =
                 eval_with_zygote_pool(&store, toolchain, "", &env_vars, &lean_bin, shard, false)
                     .unwrap();
@@ -2450,7 +2450,7 @@ use super::*;
         let shard = "import Std.Tactic.BVDecide\ntheorem bv (x y : BitVec 8) : (x &&& y) + (x ||| y) = x + y := by bv_decide\n";
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -2610,7 +2610,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("multi_imp") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let rep1 = eval_with_zygote_pool_opts(
             &store,
@@ -2678,7 +2678,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_info") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let harness = "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  logInfo \"RSGB_RESULT {\\\"name\\\":\\\"foo\\\",\\\"note\\\":\\\"sorry\\\"}\"\n#eval (40 + 2)\n";
         let rep = eval_with_zygote_pool_opts(
@@ -2745,7 +2745,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("timeout") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         assert!(
             eval_with_zygote_pool_opts(
@@ -3161,7 +3161,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("aba_swap") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(&lib).unwrap();
         let a = compile_test_olean(&lean_bin, &lib, "Swap", "def swapVal : Nat := 1\n");
@@ -3259,7 +3259,7 @@ use super::*;
         fs::write(lib2.join("Priv.olean"), &a).unwrap();
         let lp = format!("{}:{}", lib1.display(), lib2.display());
         let ctx = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -3309,7 +3309,7 @@ use super::*;
         assert_eq!(ctx.closure.binding(), ClosureBinding::Changed);
         // ...and the tampered snapshot is rebuilt from the source on next use.
         let ctx2 = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -3328,7 +3328,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("shadow") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let (lib1, lib2) = (tmp_dir.join("lib1"), tmp_dir.join("lib2"));
         fs::create_dir_all(&lib1).unwrap();
         fs::create_dir_all(&lib2).unwrap();
@@ -3379,7 +3379,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("symret") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let (dir_a, dir_b, lib) = (tmp_dir.join("A"), tmp_dir.join("B"), tmp_dir.join("lib"));
         for d in [&dir_a, &dir_b, &lib] {
             fs::create_dir_all(d).unwrap();
@@ -3529,7 +3529,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let prefix1 = "namespace DeltaChainTest\ndef shiftByFour (n : Nat) : Nat := n + 4\n";
         let shard1 = format!(
@@ -3675,7 +3675,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_prefix") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let driver_v1 = "import Init\ndef rsgbStep1 (n : Nat) : Nat := n + 10\ndef rsgbStep2 (n : Nat) : Nat := rsgbStep1 n * 2\ndef rsgbStep3 (n : Nat) : Nat := rsgbStep2 n + 5\ndef rsgbStep4 (n : Nat) : String := s!\"val={rsgbStep3 n}\"\ndef rsgbStep5 (n : Nat) : String := s!\"[{rsgbStep4 n}]\"\ndef rsgbSimTest (a b : Nat) : String := s!\"{rsgbStep5 a}:{rsgbStep5 b}\"\ndef rsgbSimKill (tag : String) (x : Nat) : String := s!\"{tag}:{rsgbSimTest x (x + 1)}\"\ndef rsgbSimOutputs (k : Nat) : String :=\n  rsgbSimKill \"RUN\" k\n#eval rsgbSimOutputs 3\n";
@@ -3735,7 +3735,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
         let run_eval = |src: &str| {
             eval_with_zygote_pool_opts(
@@ -3848,7 +3848,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("evb_parity") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let src_v1 = "def pfxUnused (x y : Nat) : Nat := x\ntheorem pfxSorry : True := by sorry\n#eval pfxUnused 42 99\n";
@@ -3924,7 +3924,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let lib_a = tmp_dir.join("lib_a");
         let lib_b = tmp_dir.join("lib_b");
         fs::create_dir_all(&lib_a).unwrap();
@@ -4104,7 +4104,7 @@ use super::*;
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("App")).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.Main\"]\n",
@@ -4207,7 +4207,7 @@ use super::*;
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("App")).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.Nd\", \"App.Sorry\", \"App.Trust\"]\n",
@@ -4384,7 +4384,7 @@ use super::*;
             return;
         };
         let lp = tmp_dir.to_string_lossy().to_string();
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let idle_workers = || -> usize {
             ZYGOTE_POOL
                 .get()
@@ -4466,8 +4466,8 @@ use super::*;
             .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
         let (tmp_dir, store, env_vars, lean_bin) =
-            open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.35.0 toolchain required");
-        let tc = "leanprover/lean4:v4.35.0";
+            open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.36.0 toolchain required");
+        let tc = "leanprover/lean4:v4.36.0";
         let lp = tmp_dir.to_string_lossy().to_string();
         let src = format!(
             "import Lean\nopen Lean Elab Tactic\n-- {}\nelab \"boom\" : tactic => do\n  let n : Nat := panic! \"tacp\"\n  logInfo m!\"{{n}}\"\ntheorem c : True := by boom; trivial\n",
@@ -4591,8 +4591,8 @@ use super::*;
         TEST_NO_DAEMON.with(|c| c.set(true));
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_replay_upgrade")
-                .expect("Lean v4.35.0 toolchain required");
-        let tc = "leanprover/lean4:v4.35.0";
+                .expect("Lean v4.36.0 toolchain required");
+        let tc = "leanprover/lean4:v4.36.0";
         let lp = tmp_dir.to_string_lossy().to_string();
         let src = format!(
             "import Lean\nopen Lean Elab Command\n-- {}\nelab \"forge_bad\" : command => do\n  let k := Name.mkStr (Name.mkStr .anonymous \"debug\") (\"skip\" ++ \"KernelTC\")\n  withScope (fun sc => {{ sc with opts := sc.opts.setBool k true }}) do\n    liftCoreM <| addDecl <| .thmDecl {{\n      name := `bad, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro }}\nforge_bad\ntheorem uses_bad : False := bad\n",
@@ -4722,7 +4722,7 @@ use super::*;
     fn test_zygote_worker_ipc_matches_stock_lean_boundary() {
         // No silent skips: a missing toolchain or a worker that fails to compile fails the test.
         let (tmp_dir, store, env_vars, lean_bin) =
-            open_test_zygote_env("ipc_boundary").expect("Lean v4.35.0 toolchain required");
+            open_test_zygote_env("ipc_boundary").expect("Lean v4.36.0 toolchain required");
         let bin = ensure_zygote_binary(&store, &lean_bin, &env_vars)
             .unwrap_or_else(|e| panic!("Zygote worker failed to compile: {e:#}"));
         let tc_lib = lean_bin
@@ -5660,7 +5660,7 @@ use super::*;
                 let args = std::slice::from_ref(&arg);
                 let result = eval_with_zygote_pool_with_args(
                     &store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     &env_vars,
                     Path::new("must-not-execute"),
@@ -5670,7 +5670,7 @@ use super::*;
                 );
                 let batch = eval_subshards_batch_via_zygote(
                     &store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     &env_vars,
                     Path::new("must-not-execute"),
@@ -5680,7 +5680,7 @@ use super::*;
                 );
                 let race = eval_candidates_race_via_zygote(
                     &store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     &env_vars,
                     Path::new("must-not-execute"),
@@ -5702,7 +5702,7 @@ use super::*;
                     &store,
                     &env_vars,
                     Path::new("must-not-execute"),
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     "theorem good : True := True.intro",
                     None,
@@ -5942,7 +5942,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let prefix =
@@ -6017,7 +6017,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let mod_lean = tmp_dir.join("FastPinMod.lean");
         let mod_olean = tmp_dir.join("FastPinMod.olean");
         let orig_mod_src =
@@ -6171,7 +6171,7 @@ use super::*;
         else {
             return;
         };
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(&lib).unwrap();
         let a = compile_test_olean(&lean_bin, &lib, "EvSwap", "def evSwapVal : Nat := 1\n");
@@ -6361,7 +6361,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("dir_aba") else {
             return;
         };
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(lib.join("Pkg")).unwrap();
         let build_b = tmp_dir.join("build_b");
@@ -6667,7 +6667,7 @@ use super::*;
             "permissive cache_root parent must be tightened to 0o700"
         );
 
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(lib.join("Pkg")).unwrap();
         let build_b = tmp_dir.join("build_b");
@@ -7103,7 +7103,7 @@ use super::*;
         };
         TEST_NO_DAEMON.with(|c| c.set(false));
 
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let proj_dir = tmp_dir.join("workspace");
         let outside_dir = tmp_dir.join("outside");
         fs::create_dir_all(proj_dir.join("Data")).unwrap();
@@ -7310,7 +7310,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let clean_coalesced = "\
 theorem cached_stub : True := sorry
@@ -7394,7 +7394,7 @@ theorem uncached_tail : 2 + 2 = 4 := rfl
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("App")).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.MainA\", \"App.MainB\", \"App.Sorry\"]\n",
@@ -7577,7 +7577,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(&proj).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"zp\"\n[[lean_lib]]\nname = \"Zp\"\n",
@@ -7658,7 +7658,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Mc")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let mut mod_names = Vec::new();
         let mut roots_toml = Vec::new();
         for idx in 0..34 {
@@ -7764,7 +7764,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Sw")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"sw_pkg\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Base\", \"Sw.Leaf\"]\n",
@@ -8029,7 +8029,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Pio")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"pio_pkg\"\ndefaultTargets = [\"Pio\"]\n[[lean_lib]]\nname = \"Pio\"\nroots = [\"Pio.Mod\"]\n",
@@ -8173,7 +8173,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Rc")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"rc_pkg\"\ndefaultTargets = [\"Rc\"]\n[[lean_lib]]\nname = \"Rc\"\nroots = [\"Rc.Base\", \"Rc.Good\", \"Rc.Bad\"]\n",
@@ -8346,7 +8346,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Sw")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"sw_anc\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Base\", \"Sw.Leaf\"]\n",
@@ -8507,7 +8507,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Cold")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"cold_pkg\"\ndefaultTargets = [\"Cold\"]\n[[lean_lib]]\nname = \"Cold\"\nroots = [\"Cold.A\"]\n",
@@ -8593,7 +8593,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fs::write(lib.join("LeafB.olean"), &b).unwrap();
         let lp = lib.to_string_lossy().into_owned();
         let ctx_a = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -8603,7 +8603,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         // Wait so a shared-inode ctime bump would strictly differ from ctx_a's recorded FileSig.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let ctx_b = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -8650,7 +8650,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             drop(entry);
             assert!(Path::new(&format!("/proc/{}", seen.get())).exists());
         });
-        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"], &env, &lean,
             "import EvictionSeed\ntheorem eviction_ok : evictionSeed = 7 := rfl\n",
             &["eviction_ok".into()], None, &[]).unwrap();
@@ -8694,7 +8694,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fs::write(dir.join("RssSeed.olean"), compile_test_olean(&lean, &dir,
             "RssSeed", "def rssSeed : Nat := 7\n")).unwrap();
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
-        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"], &env, &lean,
             "import RssSeed\ntheorem rss_ok : rssSeed = 7 := rfl\n",
             &["rss_ok".into()], None, &[]).unwrap();
@@ -8743,7 +8743,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fs::write(dir.join("RlimitSeed.olean"), compile_test_olean(&lean, &dir,
             "RlimitSeed", "def rlimitSeed : Nat := 7\n")).unwrap();
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
-        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"], &env, &lean,
             "import RlimitSeed\ntheorem rlimit_ok : rlimitSeed = 7 := rfl\n",
             &["rlimit_ok".into()], None, &[]).unwrap();
@@ -8794,7 +8794,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let (dir, _store, mut env, lean) = open_test_zygote_env("clone_pool").expect("Lean toolchain");
         fs::write(dir.join("ClonePool.olean"), compile_test_olean(&lean, &dir, "ClonePool", "def cloneSeed : Nat := 7\n")).unwrap();
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
-        eval_with_zygote_pool_for_targets(&_store, "leanprover/lean4:v4.35.0", &dir.to_string_lossy(), &env, &lean, "import ClonePool\ntheorem clone_warm : True := trivial\n", &["clone_warm".into()], None, &[]).unwrap();
+        eval_with_zygote_pool_for_targets(&_store, "leanprover/lean4:v4.36.0", &dir.to_string_lossy(), &env, &lean, "import ClonePool\ntheorem clone_warm : True := trivial\n", &["clone_warm".into()], None, &[]).unwrap();
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..4).map(|i| {
                 let (env, lean) = (&env, &lean);
@@ -8804,13 +8804,13 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                     let seen = cloned.clone();
                     digest_test_hooks::set("cloned_worker_request", move || seen.set(true));
                     let code = format!("import ClonePool\ntheorem clone_pool_{i} : cloneSeed = 7 := rfl\n");
-                    let r = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], env, lean, &code, &[format!("clone_pool_{i}")], None, &[]).unwrap();
+                    let r = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0", &env["LEAN_PATH"], env, lean, &code, &[format!("clone_pool_{i}")], None, &[]).unwrap();
                     assert!(r.ok && r.kernel_gate_active, "{:?}", r.errors);
                     assert!(r.env_cache_hit, "clone must inherit the imported environment");
                     assert_eq!(r.import_us, 0);
                     assert!(cloned.get(), "request must execute in a fork clone");
                     let bad = code.replace("rfl", "by sorry");
-                    assert!(!eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], env, lean, &bad, &[format!("clone_pool_{i}")], None, &[]).unwrap().ok);
+                    assert!(!eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0", &env["LEAN_PATH"], env, lean, &bad, &[format!("clone_pool_{i}")], None, &[]).unwrap().ok);
                     digest_test_hooks::clear();
                 })
             }).collect();
@@ -8864,7 +8864,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             let seen = cloned.clone();
             digest_test_hooks::set("cloned_worker_request", move || seen.set(true));
             let code = format!("import LongSock\ntheorem {name} : longSockSeed = 7 := rfl\n");
-            let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], &env, &lean, &code, &[name.to_string()], None, &[]).unwrap();
+            let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0", &env["LEAN_PATH"], &env, &lean, &code, &[name.to_string()], None, &[]).unwrap();
             digest_test_hooks::clear();
             assert!(reply.ok, "{:?}", reply.errors);
             cloned.get()
@@ -8897,7 +8897,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ];
         let rep = eval_candidates_race_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -8925,7 +8925,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "import Init\nopen Nat\ndef seed : Nat := 21\n",
         ] {
             let rep = eval_candidates_race_via_zygote(
-                &store, "leanprover/lean4:v4.35.0", "", &env_vars, &lean_bin,
+                &store, "leanprover/lean4:v4.36.0", "", &env_vars, &lean_bin,
                 prefix, &["theorem scoped_body : True := trivial\n".into()], &[],
             ).unwrap();
             assert!(rep.ok, "checkpoint replay failed for {prefix}: {rep:?}");
@@ -8935,7 +8935,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let cands_sorry_only = vec!["theorem race_bad : baseVal = 999 := by sorry".to_string()];
         let rep_bad = eval_candidates_race_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -8953,7 +8953,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fork_env.insert("TURBO_LEAN_ZYGOTE_FORK_SHARDS".to_string(), "1".to_string());
         let fork_rep = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &fork_env,
             &lean_bin,
@@ -8991,14 +8991,14 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ev2.insert("LEAN_PATH".to_string(), lp2.clone());
 
         let ctx1 = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp1,
             &ev1,
             &lean_bin,
             "XwtShared",
         );
         let ctx2 = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp2,
             &ev2,
             &lean_bin,
@@ -9010,7 +9010,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let r1 = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp1,
             &ev1,
             &lean_bin,
@@ -9024,7 +9024,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let r2 = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp2,
             &ev2,
             &lean_bin,
@@ -9055,7 +9055,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"evil_pkg\"\ndefaultTargets = [\"_TurboOutline_evil\"]\n[[lean_lib]]\nname = \"_TurboOutline_evil\"\nroots = [\"_TurboOutline_evil\"]\n",
@@ -9213,7 +9213,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         // 2. Push-based near_miss_lemmas on unknown identifier & failed to synthesize (top-5 bounded).
         let rep_id = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9240,7 +9240,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let rep_synth = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9277,7 +9277,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = all_bad;
         let race_fail = eval_candidates_race_via_zygote_with_timeout(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9314,7 +9314,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         );
         let diag_rep = eval_subshards_batch_diagnose_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9347,7 +9347,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let huge_d2 = format!("{diag_tag}_after_huge_ok");
         let huge_diag = eval_subshards_batch_diagnose_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &fork_env,
             &lean_bin,
@@ -9449,7 +9449,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                     .expect("encode race_candidates");
             let rep = eval_with_zygote_pool_inner(
                 &store,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 "",
                 &env_vars,
                 &lean_bin,

@@ -220,12 +220,17 @@ end EvalLCNFReviewWitness
     | throwError "B1: LeanNative.Driver.EvalLCNFCLI not found in environment"
   let modData := env.header.moduleData[modIdx.toNat]!
   for c in modData.constNames do
-    if (Lean.Compiler.getImplementedBy? env c).isSome then
+    if let some tgt := Lean.Compiler.getImplementedBy? env c then
       let isInitAux :=
         match c with
         | .str p s => p == ``withElaboratedSnippet && s.startsWith "unsafe_impl_"
         | _ => false
-      if !isInitAux then
+      -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
+      -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`); admit
+      -- exactly that pair and nothing else.
+      let isDerivedCtorIdx :=
+        (Lean.isCtorIdxCore? env c).isSome && tgt == Lean.Name.mkStr c "_impl"
+      if !isInitAux && !isDerivedCtorIdx then
         throwError "B1: driver declaration `{c}` declares `@[implemented_by]`; the hygiene gate refuses it"
 
 -- Comment-stripping unit guards for the B1 source scan: comments are ignored while real attributes

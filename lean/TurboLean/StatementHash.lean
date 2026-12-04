@@ -261,7 +261,7 @@ private def isAuxiliaryTheorem (env : Environment) (mod : Name) (n : Name) : Boo
   let userName := Lean.privateToUserName n
   !sourceDeclared && (internal userName || match userName with
     | .str p s =>
-      -- Lean 4.35 realization suffixes (Meta/{Eqns,CongrTheorems}, FunInd,
+      -- Lean 4.36 realization suffixes (Meta/{Eqns,CongrTheorems}, FunInd,
       -- PartialFixpoint/Induction, BVDecide/Normalize/Enums, CtorIdxHInj).
       -- isReservedName uses mkEqLikeNameFor's anonymous env.mainModule here.
       (env.contains p || env.contains (mkPrivateNameCore mod p)) &&

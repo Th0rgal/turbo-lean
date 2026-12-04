@@ -4,7 +4,7 @@ import LeanNative.Runtime.NatRuntime
 # H3.3 Step 1: Closure & Partial Application (`PAP`) Runtime Model (`ClosureRuntime.lean`)
 
 Formal model of Lean 4's runtime closure objects (`lean_closure_object`, `tag = 245` `LeanClosure`,
-`include/lean/lean.h`, v4.35.0, lines 31, 103, 233–239, 953–1002; `docs/H3_RUNTIME_OBJECTS.md` §3.5)
+`include/lean/lean.h`, v4.36.0, lines 43, 115, 246–252, 970–1019; `docs/H3_RUNTIME_OBJECTS.md` §3.5)
 directly over `LeanNative.Semantics.Val` and `LeanNative.Semantics.HeapState`:
 
 * **Object layout (`lean_closure_object`)**:
@@ -49,7 +49,7 @@ namespace LeanNative.Runtime
 open LeanNative.IR
 open LeanNative.Semantics
 
-/-! ## `lean.h` (`v4.35.0`) Closure ABI constants & byte-size layout -/
+/-! ## `lean.h` (`v4.36.0`) Closure ABI constants & byte-size layout -/
 
 /-- `LeanClosure` (`lean.h:103`): heap object tag for closures and partial applications. -/
 def leanClosureTag : Nat := 245
@@ -596,7 +596,7 @@ def applyOfArity? : Nat → Option ClosureRtSym
   | 13 => some .apply13 | 14 => some .apply14 | 15 => some .apply15 | 16 => some .apply16
   | _ => none
 
-/-- `lean.h` (v4.35.0) ABI signature of each closure runtime entry.
+/-- `lean.h` (v4.36.0) ABI signature of each closure runtime entry.
     - `alloc_closure`: `(void*, unsigned, unsigned) -> lean_obj_res`
     - `closure_set`: `(u_lean_obj_arg, unsigned, lean_obj_arg) -> void`
     - `closure_get`: `(b_lean_obj_arg, unsigned) -> b_lean_obj_res`

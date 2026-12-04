@@ -81,7 +81,7 @@ def readAllowedAxiomPatterns : IO (List String) := do
     if t.isEmpty then none else some t
 
 /-- Structural alpha/binder-insensitive `Expr` equality modulo `letE` `nondep` flags and binder names/infos
-    (in Lean 4.35, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
+    (in Lean 4.36, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
     and `nondep := false` inside the `sorryAx` motive of an explicit stub). -/
 partial def exprEqModLetNondep : Expr → Expr → Bool
   | .bvar i, .bvar j => i == j
@@ -1046,7 +1046,13 @@ def auditNewKernelDecls
   let hydratedEnvRef ← IO.mkRef (none : Option Environment)
   let cliqueCacheRef ← IO.mkRef ({} : Std.HashMap (Option ModuleIdx × Name) Bool)
   for (name, cinfo) in orderedNewDecls do
-    if cinfo.isUnsafe then
+    -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
+    -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`), whose
+    -- `_impl` half is unsafe by construction; admit exactly that derived `_impl` and nothing else.
+    let isDerivedCtorIdxImpl := match name with
+      | .str c "_impl" => (Lean.isCtorIdxCore? afterEnv c).isSome
+      | _ => false
+    if cinfo.isUnsafe && !isDerivedCtorIdxImpl then
       violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{name}` is forbidden"]
     if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? name).isSome) &&
        !(← isCompilerPartialRecDefn afterEnv hydratedEnvRef cliqueCacheRef patterns beforeMap none cinfo #[] stubExempt allowSorry) then
@@ -1056,7 +1062,13 @@ def auditNewKernelDecls
       | _ => false
     if isNestedInd then
       violations := violations ++ [s!"[TurboLean.KernelGate] nested inductive type `{name}` (sea-monster risk) is forbidden in theorem shards"]
-    if Lean.isExtern afterEnv name || (Lean.Compiler.getImplementedBy? afterEnv name).isSome then
+    -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
+    -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`); admit
+    -- exactly that pair and nothing else.
+    let isDerivedCtorIdx := (Lean.isCtorIdxCore? afterEnv name).isSome &&
+      Lean.Compiler.getImplementedBy? afterEnv name == some (Lean.Name.mkStr name "_impl")
+    if (Lean.isExtern afterEnv name || (Lean.Compiler.getImplementedBy? afterEnv name).isSome) &&
+       !isDerivedCtorIdx then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
     let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
     if csimpSt.thmNames.contains name || csimpSt.map.contains name then

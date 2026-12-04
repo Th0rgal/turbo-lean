@@ -4,7 +4,7 @@ import LeanNative.Runtime.ArrayRuntime
 # H3.2-A2 `HashMap` bucket selection (`docs/H3_RUNTIME_OBJECTS.md` §3.3) — first slice
 
 `Std.HashMap` has no runtime of its own (§3.3 "HashMap / HashSet"): it is Lean code over an
-`Array` of `AssocList` buckets. In pinned `v4.35.0` the compiler inlines
+`Array` of `AssocList` buckets. In pinned `v4.36.0` the compiler inlines
 `Std.DHashMap.Internal.mkIdx` (`Std/Data/DHashMap/Internal/Index.lean:51`) into every
 `contains` / `get?` / `insert` / `erase` as the IR sequence
 

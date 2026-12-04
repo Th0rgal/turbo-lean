@@ -6,7 +6,7 @@ import LeanNative.Runtime.MixHash
 
 `buildRealBridgeCtxM` maps a `mixHash` callee to the forwarder `lean_native_rt_uint64_mix_hash`
 (`mixHashCalleeShim?`). The source table `mixHashCalleeSem?` and the LNIR table
-`mixHashBridgeFuncTable` give it the same `FnSem` (`mixHashSem`, the `lean.h:2293` formula), so
+`mixHashBridgeFuncTable` give it the same `FnSem` (`mixHashSem`, the `lean.h:2348` formula), so
 the refinement is reflexive. `funcsRel_or` is the generic disjoint-union lemma for call tables.
 -/
 
@@ -75,7 +75,7 @@ theorem lowerRealLCNFDecl_sound_mixHash (fuel : Nat) (ctx : RealBridgeCtx) (hwf 
 theorem mixHashSem_u64 (h k : UInt64) (st : HeapState) :
     mixHashSem [.u64 h, .u64 k] st = .ok (.u64 (mixHashExact h k), st) := rfl
 
-/-- The formula, unfolded (`lean.h:2293`, `m = 0xc6a4a7935bd1e995`, `r = 47`). -/
+/-- The formula, unfolded (`lean.h:2348`, `m = 0xc6a4a7935bd1e995`, `r = 47`). -/
 theorem mixHashExact_eq (h k : UInt64) :
     mixHashExact h k =
       (h ^^^ ((k * (0xc6a4a7935bd1e995 : UInt64)) ^^^ ((k * (0xc6a4a7935bd1e995 : UInt64)) >>> (47 : UInt64)) ^^^

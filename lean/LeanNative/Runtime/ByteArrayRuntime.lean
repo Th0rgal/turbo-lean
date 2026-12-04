@@ -4,7 +4,7 @@ import LeanNative.Runtime.ArrayRuntime
 # H3.2-BA `ByteArray` read entries (`docs/H3_RUNTIME_OBJECTS.md` §6.2)
 
 Four read-only `ByteArray` operations, each a forwarder of one static inline `lean.h` helper of the
-pinned `v4.35.0` toolchain (`Init/Data/ByteArray/Basic.lean` `@[extern]` names):
+pinned `v4.36.0` toolchain (`Init/Data/ByteArray/Basic.lean` `@[extern]` names):
 
 | Lean name         | `lean.h` helper         | prototype                                 |
 |-------------------|-------------------------|-------------------------------------------|

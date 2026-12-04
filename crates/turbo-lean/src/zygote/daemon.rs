@@ -1130,7 +1130,7 @@ pub(super) fn current_exe_daemon_paths(
     exe_hasher.update(b":");
     exe_hasher.update(
         std::env::var("ELAN_TOOLCHAIN")
-            .unwrap_or_else(|_| "leanprover/lean4:v4.35.0".into())
+            .unwrap_or_else(|_| "leanprover/lean4:v4.36.0".into())
             .as_bytes(),
     );
     let exe_tag = &exe_hasher.finalize().to_hex()[..12];

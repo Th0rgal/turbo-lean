@@ -1402,7 +1402,7 @@ class TargetIRFuzzSelfTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         elan_clang = Path(
             os.environ.get("ELAN_HOME", str(Path.home() / ".elan"))
-        ) / "toolchains" / "leanprover--lean4---v4.35.0" / "bin" / "clang"
+        ) / "toolchains" / "leanprover--lean4---v4.36.0" / "bin" / "clang"
         if elan_clang.is_file() and os.access(elan_clang, os.X_OK):
             rc_elan = run_llvm_trap_case_native(str(elan_clang), opt_bin, oob_case)
             self.assertNotEqual(rc_elan, 0)

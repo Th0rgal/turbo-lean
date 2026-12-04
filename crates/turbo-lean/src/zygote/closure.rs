@@ -2235,7 +2235,7 @@ mod snapshot_tests {
             let dir = base.join(name);
             fs::create_dir_all(dir.join(".lake/build/lib/lean")).unwrap();
             fs::create_dir_all(dir.join("Data")).unwrap();
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
             fs::write(dir.join("lakefile.lean"), lakefile).unwrap();
             fs::write(dir.join("Data/a.sol"), sol).unwrap();
         }
