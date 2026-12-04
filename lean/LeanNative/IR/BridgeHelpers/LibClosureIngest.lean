@@ -36,9 +36,11 @@ partial def collectFapCallees (acc : List Name) (c : Code .impure) : List Name :
   | .cases cs => cs.alts.foldl (fun a alt => collectFapCallees a alt.getCode) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
 
-/-- `fn` is served without a library copy: a runtime shim (`Nat`, `Array`, `String`, `mixHash`, `ptrEq`). -/
+/-- `fn` is served without a library copy: a runtime shim (`Nat`, `Array`, `ByteArray`, `String`, `mixHash`,
+    `ptrEq`). -/
 def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome || (LeanNative.Runtime.arrRuntimeCalleeShim? fn).isSome ||
+  (LeanNative.Runtime.baRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
   (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome
 

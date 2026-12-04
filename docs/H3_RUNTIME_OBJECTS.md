@@ -1247,6 +1247,63 @@ Measured on pinned `con-leche` (onto Slice 13a `2513fedb`):
 - `benchmarks/h3_init_call_classes.json`: `tableEntry` 38 → 43 (+5), `unsupported` 227 → 222 (-5);
 - `batteries` ratchet: `rejected` 1,377 → 1,371, `max_lowered_unproved` 262 → 268.
 
+**H3.2-BA Slice 18: `ByteArray` read shims.**
+
+`Runtime/ByteArrayRuntime.lean` adds a closed `BaSym` of four read-only entries, each a one-line
+forwarder of the pinned `v4.35.0` `lean.h` helper named by the `@[extern]` in
+`Init/Data/ByteArray/Basic.lean`: `ByteArray.size` (`lean_byte_array_size`, `(b_obj) → obj`, the
+boxed `m_size`), `ByteArray.get` (`lean_byte_array_fget`, `(b_obj, b_obj) → uint8_t`), `ByteArray.uget`
+(`lean_byte_array_uget`, `(b_obj, size_t) → uint8_t`) and `ByteArray.usize` (`lean_sarray_size`,
+`(b_obj) → size_t`). `get` is the proof-indexed `fget`; `lean_byte_array_get` (`get!`), the writes
+and `push` stay rejected (`baLCNF_closed`). Every argument is borrowed and the proof argument is
+erased and dropped (`erasedDropCallees`; an undropped one fails `baCallArityOk`).
+
+A `ByteArray` value is `.sarrayId b` of an existing `ArrayBuffer` (no `HeapState` change).
+`readBytes` fails closed on a freed buffer (`useAfterFree`), on a non-array value and on a buffer
+that is not a byte buffer (`byteBufWF`: a `FloatArray` word is a `typeError`). `size` boxes as a small
+`Nat` (`boxSize`), `usize` returns the raw `size_t` (`rawSize`), `get` takes an arch-validated
+tagged small index (`idxOf`; a big `Nat` object is rejected) and `uget` a raw `size_t`. Out of
+bounds is `outOfBounds` (never `get!`'s `0`).
+
+**I2 (slice precedence).** On a `.sarray .i8` parameter `ByteArray.usize`/`uget` already lower to
+the zero-copy `.sarrayLen`/`.sarrayGet` intrinsics, which apply only to non-local callees.
+`buildRealBridgeCtxM` therefore registers no `ByteArray` shim when a slice type is in scope
+(`paramTypeMap`/`typeOverrides`), so the shims serve only boxed `ByteArray`s (e.g. a field of an
+`Option`/structure) and no slice value reaches a forwarder. The Stage 1B external-call throw in
+`RealLCNFBridge.lean` is unchanged; `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean` and
+`Backend/LLVM.lean` are untouched (the LLVM backend stays fail-closed on the new shims).
+
+`Proofs/H3/ByteArrayBridge.lean` proves `funcsRel_ba` (reflexive: the source and LNIR tables give
+each admitted name and its shim the same `BaSym.sem`), and the declaration theorems alone
+(`lowerRealLCNFDecl_sound_ba`), with `Nat` + `Array` (`_nat_arr_ba`), with every runtime shim family
+and `ptrEq` (`_rt_ba`) and with library copies (`_lib_rt_ba`), on symbol-disjointness lemmas. On the
+semantics: `ba_pure` (the heap is unchanged), `readBytes_byte`, `baSize_spec`, `baUsize_spec`,
+`baGet_spec`, `baGet_oob`, `baGet_bigNat_rejected`, `baUget_spec`, `baSym_syms` and `baSym_sigs`.
+27 new audited theorems bring `AxiomAudit` to 1,312 (+27 over Slice 17's 1,285); the file is in the
+`ci_verify.sh` strict-proofs list (27/27 tight). `Tests/H3ByteArrayTests.lean` checks bridge parity
+on synthetic declarations, end-to-end lowering of compiled declarations through `buildRealBridgeCtxM`
+(boxed `ByteArray` calls the shims; a slice parameter keeps `.sarrayLen`) and the Stage 1B rejection
+of `ByteArray.get!`. Mutants killed (source edits, rebuild): `size` raw (M1), out-of-bounds `0` and
+`idx + 1` (M2), `get` → `lean_byte_array_get` and an owned argument (M3), `byteBufWF` removed (M4), a
+big-`Nat` index accepted (M5), the shim registered with a slice in scope (M6), `uget` with a tagged
+index (M7) and a heap-changing read (M8). A linked C probe against `libleanshared` checks the four
+forwarders on a 3-byte array and that the borrowed array keeps `rc = 1`.
+
+The `con-leche` driver counts a declaration that lowers to a `ByteArray` shim call as `proved_arr`
+(`proved_str` next to a closure application), covered by `lowerRealLCNFDecl_sound_nat_arr_ba`
+(`_rt_ba`); a `ByteArray` read that lowered to a slice intrinsic keeps its previous class.
+
+Measured on pinned `con-leche` (onto Slice 17 `a2aa77dd`):
+- `rejected`: 1,807 → 1,788 (-19): `non_scalar_object` 1,029 → 986 (-43), `external_call` 44 → 68
+  (+24: rejected declarations whose `ByteArray` reads now lower stop at a later external call, mostly
+  `UInt8.toNat` and `ByteArray.empty`); other buckets unchanged;
+- `proved_arr`: 257 → 262 (+5), `proved_lib`: 227 → 229 (+2), `lowered_unproved`: 7,072 → 7,084
+  (+12; 34,059 → 34,071 with pin tables); `proved` unchanged at 3,342; `timeout` 0; 0 rows lost and
+  0 status changes;
+- source `fully_lowered`: 1,017 → 1,024 (+7), `partly_lowered`: 570 → 577 (+7);
+- `benchmarks/h3_init_call_classes.json`: `tableEntry` 43 → 47 (+4), `unsupported` 222 → 218 (-4);
+- `batteries` ratchet: `rejected` 1,371 → 1,363, `max_lowered_unproved` 268 → 276.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
