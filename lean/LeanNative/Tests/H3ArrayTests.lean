@@ -18,7 +18,7 @@ open LeanNative.Proofs.H3.Nat (maxSmallNat_lp64)
 
 /-! ## Table & ABI -/
 
-theorem table_size : ArrSym.all.length = 16 := arrSym_count
+theorem table_size : ArrSym.all.length = 21 := arrSym_count
 
 theorem push_hit :
     arrayRuntimeTable .x86_64 "lean_array_push" = some (ArrSym.push.entry .x86_64) :=

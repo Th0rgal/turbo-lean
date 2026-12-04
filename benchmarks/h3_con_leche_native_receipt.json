@@ -19,12 +19,12 @@
       "string": 5,
       "signed_int": 307,
       "big_nat": 0,
-      "closure_pap": 277,
-      "erased_arg": 220,
-      "non_scalar_object": 1069,
-      "external_call": 42,
+      "closure_pap": 286,
+      "erased_arg": 85,
+      "non_scalar_object": 1066,
+      "external_call": 44,
       "reset_reuse": 1,
-      "other": 48
+      "other": 50
     },
     "timeouts": [],
     "installed_lean_native": "/opt/orb/bin/lean-native cannot read the v4.35.0 Init.olean (incompatible header); not used"

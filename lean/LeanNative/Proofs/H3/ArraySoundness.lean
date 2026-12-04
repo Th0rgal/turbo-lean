@@ -42,7 +42,7 @@ open LeanNative.Proofs.H3.Nat (isValidSmallWordBool_tagSmallWord untagSmallWord_
 
 /-! ## Table -/
 
-theorem arrSym_count : ArrSym.all.length = 16 := by decide
+theorem arrSym_count : ArrSym.all.length = 21 := by decide
 
 theorem arrSym_sym_nodup : (ArrSym.all.map ArrSym.sym).Nodup := by decide
 
@@ -98,14 +98,15 @@ theorem withArrays_base (arch : TargetArch) (b : RtSym) :
     withArrays arch leanRuntimeTable b.sym = some b.entry :=
   (withArrays_other arch _ fun r => arrSym_disjoint_base r b).trans (leanRuntimeTable_sym b)
 
-/-- ABI shape: only `fset`/`set`/`push`/`copy_expand` and the A2 `uset`/`mk_array`/`pop` take
-owned arguments; every other entry borrows its object arguments; every entry's C prototype in
-pinned `v4.35.0` `lean.h` returns `lean_obj_res` / `lean_object *` (`.owned` in `AbiSig`) except
-`lean_array_size` (`size_t`) and `lean_array_uget_borrowed` (`b_lean_obj_res`). -/
+/-- ABI shape: only mutating/consuming array entries take owned arguments; every other entry
+borrows its object arguments; every entry's C prototype in pinned `v4.35.0` `lean.h` returns
+`lean_obj_res` / `lean_object *` (`.owned` in `AbiSig`) except `lean_array_size` (`size_t`),
+`lean_array_uget_borrowed` (`b_lean_obj_res`), and `lean_is_exclusive_obj` (`uint8_t`). -/
 theorem arrSym_sig_modes (r : ArrSym) :
     (.owned ∈ r.sig.args ↔ r = .fset ∨ r = .set ∨ r = .push ∨ r = .copyExpand ∨ r = .uset ∨
-        r = .mkArray ∨ r = .pop) ∧
-      (r.sig.ret = .owned ↔ r ≠ .usize ∧ r ≠ .ugetBorrowed) := by
+        r = .mkArray ∨ r = .pop ∨ r = .propagateMark ∨ r = .markLinear ∨ r = .toList ∨
+        r = .arrayMk) ∧
+      (r.sig.ret = .owned ↔ r ≠ .usize ∧ r ≠ .ugetBorrowed ∧ r ≠ .isExclusiveObj) := by
   cases r <;> decide
 
 /-! ## Evaluation and lowering (R1, R2) -/
