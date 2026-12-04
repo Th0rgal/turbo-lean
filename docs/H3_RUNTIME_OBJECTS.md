@@ -1539,6 +1539,47 @@ Measured on pinned `con-leche` (onto Slice 22 `17756998`):
   281 → 276 (-5), `rejected` 1,358 → 1,363 (+5) — closing 5 closure-bearing aux declarations that
   previously bypassed `allowClosures = false` via the pre-`.objPtr` shortcut.
 
+**Slice 24 (`H3.2-REPR-NAME`, five leaf runtime shims).** Five `@[extern]` leaves had no shim
+(`initReasonOf` = `externNotInTable`), so every caller and every library-copy closure reaching them
+was rejected; `Nat.reprFast` alone accounted for 108 rejections. Slice 24 adds them to the runtime
+table (`Runtime/ReprNameRuntime.lean`) with `lean.h` ownership (checked by `h3_runtime_sig_check.py`):
+
+| Lean name | C symbol | signature |
+|---|---|---|
+| `Nat.pow` | `lean_nat_pow` | `@& tobj, @& tobj → tobj` |
+| `String.ofList` | `lean_string_mk` | `tobj → obj` (consumes the list) |
+| `USize.repr` | `lean_string_of_usize` | `size_t → obj` |
+| `Lean.Name.beq` | `lean_name_eq` | `@& tobj, @& tobj → uint8_t` |
+| `System.Platform.getNumBits` | `lean_system_platform_nbits` (not in `lean.h`) | `tagged → tobj` |
+
+`lean_system_platform_nbits` is a derived shim (`lean_box(sizeof(void *) * 8)`); the ABI probe checks
+it against the real symbol. `Nat.pow` borrows both arguments per `lean.h` (`lean_nat_pow(b_lean_obj_arg,
+b_lean_obj_arg)`); exponents `≥ 2^32` with base `> 1` are `arithmeticOverflow`, as in the runtime.
+`Name.beq` is modelled as `Lean.Name.beq` on the decoded names (anonymous = `box(0)`, `str` = tag 1,
+`num` = tag 2, cached hash scalar); the C hash fast path is a trusted correspondence (§7 T7).
+Admission (`reprNameCalleeAdmit?`) requires `runtimeTable sym` plus the exact borrow vector, and
+`libServedByShim` stops the closure builder from copying a shimmed leaf. Library copies stay
+all-or-nothing (`libClosureMaxSize = 48`).
+
+`Proofs/H3/ReprNameBridge.lean` (26 audited theorems, 26/26 `strict-proofs`, added to `ci_verify.sh`,
+`AxiomAudit` 1,456 → 1,482 and `CertChecker`) composes the five shims onto the Slice 20 runtime table
+(`funcsRel_rt_rn`, `lowerRealLCNFDecl_sound_rt_rn`, `lowerRealLCNFDecl_sound_lib_rt_rn`) and proves
+exact arity, ownership and symbol mutants rejected, ILP32/LP64 `numBits`, `Nat.pow`/`Name.beq`
+specifications and heap purity. `Tests/H3ReprNameTests.lean` (0 `unsafe def`) kills ownership,
+shim-removal, unshimmed-neighbour (`String.toUTF8`, `Nat.gcd`), all-or-nothing closure,
+`@[export]`, big `Nat.pow` (`≥ 2^64`, ILP32), `numBits` and `Name.beq` (anonymous/`str`/`num`/nested)
+mutants, with live lowering of `Nat.repr` (11-member `Nat.reprFast` closure) and `Name.beq` callers.
+
+Measured on pinned `con-leche` (onto Slice 23 `ef10d0a6`):
+- `rejected`: 1,154 → 1,044 (-110); `non_scalar_object` 669 → 558 (-111), `external_call`
+  76 → 72 (-4); rows reaching later checks: `closure_pap` 221 → 223, `erased_arg` 121 → 122,
+  `other` 61 → 63; 0 `Nat.reprFast` rejections remain;
+- `proved_lib`: 244 → 278 (+34), `lowered_unproved`: 34,622 → 34,698 (+76; 7,635 → 7,711 without
+  pin tables); other proved counts unchanged; `timeout` 0, 0 rows lost, 0 regressions;
+- source `fully_lowered`: 1,298 → 1,322 / 1,875 (+24), `partly_lowered`: 367 → 345 (-22),
+  `fully_proved_with_lib`: 225 → 231 (+6);
+- `std_init_data`: `rejected` 1,363 → 1,362, `lowered_unproved` 276 → 277; proved unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -1569,5 +1610,8 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   computes `ptrEqSem`, and the `PtrEqFusion` pre-pass only replaces a `ptrAddrUnsafe`/`USize.decEq` triple
   whose addresses do not escape. This is argued in §6.1 Slice 13b and probed by `h3_runtime_sig_check.py`.
   It is not proved, because the model has no addresses.
+- **T7 `Name.beq` (H3.2-REPR-NAME).** `lean_name_eq` computes `Lean.Name.beq` on well-formed names. The
+  hash fast path relies on the cached hash matching `Name.hash`. `lean_system_platform_nbits` is the
+  derived `lean_box(sizeof(void *) * 8)`. Both are probed by `h3_runtime_sig_check.py`.
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.

@@ -23,6 +23,7 @@ import LeanNative.Proofs.H3.SignedGate
 import LeanNative.Proofs.H3.BoxedStruct
 import LeanNative.Proofs.H3.ClosureSig
 import LeanNative.Proofs.H3.PapClosed
+import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1411,9 +1412,35 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PapClosed.stage1DQualifies_none_false
   , ``LeanNative.Proofs.H3.PapClosed.aux_slot_eq_s22_of_non_closure
   , ``LeanNative.Proofs.H3.PapClosed.aux_sig_eq_s22_of_non_closure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnSym_find_shim
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ReprNameBridge.funcsRel_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rtIntBridgeFuncTable_rn_none
+  , ``LeanNative.Proofs.H3.ReprNameBridge.funcsRel_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rtRnBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_lib_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnLCNF_closed
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnLCNF_shims
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnCallArity_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_admit_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nbits_ilp32
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nbits_lp64
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_spec
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_small_pure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_huge_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_spec
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_pure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_anonymous
+  , ``LeanNative.Proofs.H3.ReprNameBridge.stringOfUSize_spec
   ]
 
-#guard auditedTheoremNames.length == 1456
+#guard auditedTheoremNames.length == 1482
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
