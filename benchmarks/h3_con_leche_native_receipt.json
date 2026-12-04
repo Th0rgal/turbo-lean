@@ -12,19 +12,19 @@
     "status": "blocked",
     "command": "lean-native build-exe Main.lean -o con-leche-native --opt -O3 --allow-rc-adt-llvm (run in the con-leche checkout, lean-native from this tree's lake build)",
     "exit_code": 1,
-    "first_error": "[lean-native] Unsupported constructor `Std.DHashMap.Internal.AssocList.nil`",
-    "wall_seconds": 0.64,
+    "first_error": "[lean-native] Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr`",
+    "wall_seconds": 0.62,
     "reason": "build-exe lowers every declaration of the elaborated file and fails closed on the first rejection; the real-bridge measurement (benchmarks/h3_con_leche_lowering.json) rejects most of the closure, so no native con-leche binary exists and no native-vs-stock differential was run",
     "blocking_buckets": {
-      "string": 6,
+      "string": 5,
       "signed_int": 307,
       "big_nat": 0,
-      "closure_pap": 280,
+      "closure_pap": 277,
       "erased_arg": 220,
-      "non_scalar_object": 2338,
+      "non_scalar_object": 2282,
       "external_call": 42,
       "reset_reuse": 1,
-      "other": 46
+      "other": 48
     },
     "timeouts": [],
     "installed_lean_native": "/opt/orb/bin/lean-native cannot read the v4.35.0 Init.olean (incompatible header); not used"

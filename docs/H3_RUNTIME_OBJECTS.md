@@ -1125,9 +1125,65 @@ on a later construct). Most of the 268 `ptrAddrUnsafe` declarations also use oth
 operations (`Array.toList`, `Array.mk`, `isExclusiveUnsafe`, …). The 220 `erased_arg` rows left are
 those, the escapes, and the non-adjacent comparisons.
 
+**H3.2-S1 Slice 14: boxed-pointer signature slots in the Stage 1D class.**
+Before this slice a Stage 1D signature slot whose kernel type mentions an earlier binder (`List α`,
+`Option α`) or whose closed type has no readable constructor layout (`IO.Ref Nat`, `ST.Ref σ α`,
+`Squash α`, `Quot r`, `Dynamic`) was rejected, although Lean passes it as an ordinary boxed
+`lean_object *`. The slice admits such a slot as a heap slot, and nothing else changes:
+- `isBoxedSigSlotExpr env e` (`IR/BridgeHelpers/TypesAndSigs.lean`) holds when `e` is not a visible
+  closure (`isClosureTypeExpr`), not a hidden closure, not a signed scalar, and `lowerImpureType` gives
+  `objPtr`/`taggedPtr`. Tuples and `ByteArray` slices lower to other types and keep their class.
+- `isHiddenClosureTypeExpr` (fuel 8) unfolds definitions and looks through single-constructor
+  non-recursive wrappers with exactly one relevant field; a head that is a bound/free/meta variable
+  (`m α`), an arrow, running out of fuel, or an unreadable type all count as a closure. So `IO α`,
+  `StateM σ α`, `MetaM α`, `Thunk α`, `DecidableEq α`, `Lean.Macro` and a one-closure-field record stay
+  rejected.
+- `stage1DSigSlotClass`, `stage1DSignatureClass` (parameters and return) and `checkEnvConstSignatureM`
+  take `(allowBoxed := false)`. Only `ingestImpureDeclViaReal` passes `true`, and only in the
+  `allowRcAdt && !isExported` branch (through `declQualifiesForStage1DHeapM` and the non-exported Stage 1D
+  branch of `checkEnvConstSignatureM`). Exported declarations and every other caller are unchanged and
+  fail closed.
+- The bridge and `RealLCNFSemantics.bindParams` both type a top-level parameter by
+  `RealBridgeCtx.lowerParamType` (the `paramTypeMap`), so the lowered signature is the impure one. No
+  theorem, semantics rule or runtime entry is added, and the trusted base does not change.
+
+`Tests/H3BoxedSigTests.lean` kills M1–M6 on declarations compiled in that file (`polyId`, `polyNil`,
+`polyLen`, `polyApp`, `polyPure`, `polyPair`, `polyBytes`, `refId`, `refRet`, `sqRet`, exported `polyExp`):
+- M1: a visible closure (`α → α`) and a hidden one (`m α`) are never boxed slots;
+- M2: an exported declaration gets no boxed slot, in both the signature check and `declQualifies…`;
+- M3: tuples and `ByteArray` keep their class;
+- M4: off by default (and off for the closed fallback); on, a slot under a binder is a heap slot; the
+  bridge lowers only under Stage 1D;
+- M5: the return slot and a parameter slot each need `allowBoxed`, and a closed boxed return
+  (`IO.Ref Nat`) is checked by `checkEnvConstSignatureM` too;
+- M6: the lowered parameters and return equal `lowerGroundImpureType`, and `lowerParamType` reads
+  `paramTypeMap` (an `example`).
+Each of the 11 source mutants (closure guard, hidden-closure guard, exported signature,
+exported qualification, tuple/sarray, Stage 1D off, closed fallback, non-Stage-1D check, return slot,
+return check, parameter type) fails the build of this file.
+
+`RealLCNFBridge.lean`, `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean`, `Backend/LLVM.lean` and
+`DeclIngestAndValidation.lean` are byte-identical. The axiom audit still covers 1,237 theorems.
+
+Measured (without pin tables): 58 rows left `rejected`, none entered it, and no `proved*` row moved:
+33 → `proved_closure` (1,616 → 1,649), 12 → `proved` (3,149 → 3,161), 1 → `proved_str` (22 → 23),
+1 → `proved_lib` (118 → 119), 11 → `lowered_unproved` (5,847 → 5,858). `rejected` fell from 3,240 to
+3,182. Fully lowered source declarations rose from 897 to 901. Buckets: `non_scalar_object`
+2,338 → 2,282, `closure_pap` 280 → 277, `string` 6 → 5, `other` 46 → 48 (+2 declarations that get past
+the signature and fail on a later construct). The gain is small because most of the 714 con-leche
+declarations with a newly admitted slot have another blocker this slice does not touch:
+- a hidden-closure slot that must stay rejected: `Lean.Macro` returns (102), `CheckerOps`
+  closure-record parameters (95), `CheckCM` monad returns;
+- `ByteArray` slots (the sarray class);
+- in the body, an object argument to a call (`Unsupported non-scalar argument of type
+  objPtr`/`taggedPtr`, raised by `lowerRealArg` in the protected bridge: 1,174 and 201 rejected rows).
+  This is the next slice.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
-closed on the first rejection (``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``; before
-H3.2-S1 it was `unsupported string literal`); no native `con-leche` exists, so no
+closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
+the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
+recorded ``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``, and before the string-literal
+slice `unsupported string literal`); no native `con-leche` exists, so no
 native-vs-stock differential was run. The honest status is `blocked`, with the buckets above.
 
 **Second kernel.** The stock `con-leche --verified` binary at the pin accepts all 117
