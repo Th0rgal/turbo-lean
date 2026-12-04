@@ -231,9 +231,11 @@ def find_host_clang(
         for cand in cands:
             if not cand or cand in seen:
                 continue
-            seen.add(cand)
             if group == "system" and _is_elan_path(cand):
+                # Deliberately NOT added to `seen`: the toolchain pass below is the
+                # last resort for exactly this path when PATH happened to find it.
                 continue
+            seen.add(cand)
             p = Path(cand)
             if not (p.is_file() and os.access(p, os.X_OK)):
                 continue
@@ -352,6 +354,25 @@ class ClangProbeSelfTests(unittest.TestCase):
             probe_text=FALLBACK_CLANG_IR_PROBE,
         )
         self.assertEqual(picked, working_later)
+
+    def test_toolchain_candidate_is_probed_when_path_also_found_it(self) -> None:
+        # The system pass must not poison `seen` for an elan path that PATH happened
+        # to find first: the toolchain pass is the deliberate last resort and still
+        # probes the identical string.
+        elan_bin = self.tmp / ".elan" / "toolchains" / "t" / "bin"
+        elan_bin.mkdir(parents=True)
+        bundled = _write_stub_clang(elan_bin, "clang", "17", 0)
+        picked = find_host_clang(
+            system_candidates=[bundled],
+            extra_toolchain_candidates=[bundled],
+            include_derived_toolchain=False,
+            probe_text=FALLBACK_CLANG_IR_PROBE,
+        )
+        self.assertEqual(
+            picked,
+            bundled,
+            "an elan-bundled clang listed in both groups must be probed via the toolchain pass",
+        )
 
     def test_clang_override_fails_closed(self) -> None:
         good = _write_stub_clang(self.tmp, "clang-good", "18", 0)

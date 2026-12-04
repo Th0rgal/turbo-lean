@@ -42,7 +42,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -139,10 +138,6 @@ def find_host_clangxx() -> str | None:
 # pinned `memory(none)` snippet; a readable banner major below
 # `MIN_SYSTEM_CLANG_MAJOR` is only a fast reject, and the functional probe is
 # the only accept path.
-MIN_SYSTEM_CLANG_MAJOR = clang_probe.MIN_SYSTEM_CLANG_MAJOR
-clang_version_major = clang_probe.clang_version_major
-clang_can_compile_emitted_ir = clang_probe.clang_can_compile_emitted_ir
-
 
 def find_host_clang() -> str | None:
     """Resolve the clang that compiles the core binary's emitted LLVM IR.
