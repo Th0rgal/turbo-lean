@@ -6,6 +6,7 @@ import LeanNative.Runtime.ArrayRuntime
 import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.IntRuntime
 import LeanNative.Runtime.MixHash
+import LeanNative.Runtime.ReprNameRuntime
 
 /-!
 # H3.2-X `Init` call classification (`docs/H3_RUNTIME_OBJECTS.md` §3.4)
@@ -143,10 +144,11 @@ theorem initClassify_tableEntry_mem (inTable : String → Bool) (f : InitCallFac
 
 /-! ## Concrete runtime tables -/
 
-/-- Union of the closed runtime tables (H3.2-0, N1, S1, A1, BA, C1, IO, X-10b `mixHash`). -/
+/-- Union of the closed runtime tables (H3.2-0, N1, S1, A1, BA, C1, IO, X-10b `mixHash`, REPR-NAME). -/
 def inInitRuntimeTable (s : String) : Bool :=
   inRuntimeTable s || inNatRuntimeTable s || (StrSym.ofSym? s).isSome || (ArrSym.ofSym? s).isSome ||
-    (BaSym.ofSym? s).isSome || inIntRuntimeTable s || inClosureRuntimeTable s || inIORuntimeTable s || inMixHashRuntimeTable s
+    (BaSym.ofSym? s).isSome || inIntRuntimeTable s || inClosureRuntimeTable s || inIORuntimeTable s || inMixHashRuntimeTable s ||
+    inReprNameRuntimeTable s
 
 def initClassOfFact (f : InitCallFact) : InitClass := initClassWith inInitRuntimeTable f
 

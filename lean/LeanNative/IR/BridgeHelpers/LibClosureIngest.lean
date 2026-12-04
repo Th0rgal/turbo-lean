@@ -37,12 +37,12 @@ partial def collectFapCallees (acc : List Name) (c : Code .impure) : List Name :
   | .jmp _ _ | .return _ | .unreach _ => acc
 
 /-- `fn` is served without a library copy: a runtime shim (`Nat`, `Array`, `ByteArray`, `Int`, `String`, `mixHash`,
-    `ptrEq`). -/
+    `ptrEq`, H3.2-REPR-NAME). -/
 def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome || (LeanNative.Runtime.arrRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.baRuntimeCalleeShim? fn).isSome || (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
-  (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome
+  (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome || (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome
 
 /-- `fn` is a library copy candidate: not a module declaration, not a shim, and `leanBody`. -/
 def libCopyCandidate (env : Environment) (localSet : Array Name) (fn : Name) : Bool :=

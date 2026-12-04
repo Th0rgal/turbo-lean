@@ -132,6 +132,10 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # `decLt`/`decLe`) pass the signed gate, so four `std_init_data` declarations (1362 -> 1358 rejected)
 # now lower. They are not covered by `lowerRealLCNFDecl_sound` and count as `lowered_unproved`
 # (batteries 277 -> 281); c1 and the proved floors are unchanged.
+# H3.2-REPR-NAME (Slice 24): the five `Nat.pow`/`String.ofList`/`USize.repr`/`Name.beq`/`getNumBits`
+# shims admit one more `std_init_data` declaration (1363 -> 1362 rejected in the live measurement). It is
+# covered by `lowerRealLCNFDecl_sound_rt_rn`, not `lowerRealLCNFDecl_sound`, so it counts as
+# `lowered_unproved` (276 -> 277, within the 281 ceiling); the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -264,9 +268,9 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "90a83f84b874a0e6d28ba84427aa15dfc2718896c19a762f05e1118f4c0b1563",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "dc4d7b0a0ecc3c1a717320a9f1092d8ccd2640ad4448ca109a4bac34d940b5b8",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "38374c52060276abdc21b6c747ac7904d8bff1b7982e5a33e1ab97cceac70d08",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "ea7df01cfbac067d6e9ce1ec71ee390af914da1157b020cf8fd452f846cea5f9",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "b8ace4fc5ce48e9862beb456d4de27f14c9512babbc5f7cb6087429995fbd818",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "9dd51a15f3b955c049bf7254c069adf40194e6a3fcc60ab676ef0dbb7ecb6c11",
 }
@@ -804,11 +808,15 @@ partial def callsBaRuntime (c : Code .impure) : Bool :=
   | .jmp _ _ | .return _ | .unreach _ => false
 
 -- H3.2-INT: does the body call one of the six admitted `Int` operations (a bridge shim callee)?
+-- H3.2-REPR-NAME: the five `Nat.pow`/`String.ofList`/`USize.repr`/`Name.beq`/`getNumBits` shims
+-- count too: their callers are covered by `lowerRealLCNFDecl_sound_rt_rn`, never `proved`.
 partial def callsIntRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
     (match d.value with
-      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome
+      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
+        (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome
       | _ => false) || callsIntRuntime k
   | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
