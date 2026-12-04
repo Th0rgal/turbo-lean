@@ -448,17 +448,66 @@ def isSupportedStage1DHeapAdtExpr (env : Lean.Environment) (arch : TargetArch) (
 def isErasedMotiveDomain (dom : Lean.Expr) : Bool :=
   dom.consumeMData.headBeta.getForallBody.isSort
 
+/-- H3.2-S1: the type is a closure at runtime behind a name: a definition unfolding (within fuel) to a
+    function type (`IO α`, `Lean.Macro`, `DecidableEq α`), or a non-recursive single-constructor
+    wrapper whose only relevant field is one (`BEq α`, unboxed by Lean to the field), or an
+    application of a bound type former (`m α`). Out of fuel or unreadable counts as a closure. -/
+def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → Bool
+  | 0, _ => true
+  | fuel + 1, e =>
+    let e := e.consumeMData.headBeta
+    if isClosureTypeExpr e then true
+    else match e.getAppFn with
+      | .const declName us =>
+        match env.find? declName with
+        | some (.defnInfo dval) =>
+          if dval.levelParams.length != us.length then true
+          else isHiddenClosureTypeExprAux env fuel
+            ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
+        | some (.inductInfo ival) =>
+          if ival.isRec || ival.numIndices != 0 || ival.ctors.length != 1 then false
+          else match ival.ctors.head?.bind env.find? with
+            | some (.ctorInfo cval) =>
+              match relevantCtorFieldTypes? env us e.getAppArgs.toList cval with
+              | some [dom] => isHiddenClosureTypeExprAux env fuel dom
+              | some _ => false
+              | none => true
+            | _ => true
+        | _ => false
+      -- `m α` with `m` a bound type former (a monad): a closure for most instances.
+      | .bvar _ | .fvar _ | .mvar _ => e.getAppNumArgs > 0
+      | _ => false
+
+def isHiddenClosureTypeExpr (env : Lean.Environment) (e : Lean.Expr) : Bool :=
+  isHiddenClosureTypeExprAux env 8 e
+
+/-- H3.2-S1 (Slice 14): a boxed-pointer signature slot. Its type lowers to `.objPtr`/`.taggedPtr`
+    (never `.tuple`, `.sarray` or a scalar), it is not a function type (`isClosureTypeExpr`: a
+    closure slot needs `allowClosures`), not one behind a name (`isHiddenClosureTypeExpr`) and not
+    a signed integer. The slot is an opaque `lean_object *`
+    that the body may only pass, store, return or RC-manage; every use is still checked by the bridge
+    on the LCNF impure types. The type may mention earlier binders (`List α`, `CheckerOps m`): a
+    value of such a type is boxed at runtime whatever the instance. -/
+def isBoxedSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool :=
+  let dom := dom.consumeMData
+  !isClosureTypeExpr dom && !isHiddenClosureTypeExpr env dom && !isSignedScalarTypeExpr dom &&
+    [LNIRType.objPtr, .taggedPtr].contains (lowerImpureType dom (some env))
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
-    requiring Stage 1D (a scalar/tuple, or a runtime `Nat`, which Stage 1B already lowers). -/
+    requiring Stage 1D (a scalar/tuple, or a runtime `Nat`, which Stage 1B already lowers).
+    H3.2-S1: with `allowBoxed`, a slot that is otherwise inadmissible is a heap slot when
+    `isBoxedSigSlotExpr` holds, including under binders; the other classes are unchanged. -/
 def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
-    (allowClosures : Bool := false) : Option Bool :=
-  if dom.hasLooseBVars then none
+    (allowClosures : Bool := false) (allowBoxed : Bool := false) : Option Bool :=
+  if dom.hasLooseBVars then
+    if allowBoxed && isBoxedSigSlotExpr env dom then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
   else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
+  else if allowBoxed && isBoxedSigSlotExpr env dom then some true
   else none
 
 /-- H3.2-C2: `e`, under `depth` binders, is an application of a motive: its head is a bound
@@ -483,21 +532,22 @@ def isMotiveAltDomain (motives : List Nat) (depth : Nat) (dom : Lean.Expr) : Boo
     heap object; `none` otherwise. H3.2-C2: with `allowClosures`, a `match` alternative (a closure
     returning a motive application, `isMotiveAltDomain`) is a heap closure slot and a motive-typed
     return value is admissible; `motives` holds the de Bruijn levels of erased `α → Sort u` motive
-    binders (a bare `Type` binder is not a motive). -/
+    binders (a bare `Type` binder is not a motive). H3.2-S1: `allowBoxed` is passed to every slot,
+    parameters and return alike. -/
 def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : Lean.Expr)
-    (allowClosures : Bool := false) : Option Bool :=
+    (allowClosures : Bool := false) (allowBoxed : Bool := false) : Option Bool :=
   let rec go (hasHeap : Bool) (motives : List Nat) (depth : Nat) : Lean.Expr → Option Bool
     | .forallE _ dom body bi =>
       let motives := if dom.consumeMData.isForall && isErasedMotiveDomain dom then depth :: motives else motives
       if dom.isSort || bi == .instImplicit || bi == .implicit || isErasedMotiveDomain dom then
         go hasHeap motives (depth + 1) body
       else if allowClosures && isMotiveAltDomain motives depth dom then go true motives (depth + 1) body
-      else match stage1DSigSlotClass env arch dom allowClosures with
+      else match stage1DSigSlotClass env arch dom allowClosures allowBoxed with
         | some h => go (hasHeap || h) motives (depth + 1) body
         | none => none
     | retExpr =>
       if allowClosures && isMotiveApp motives depth retExpr then some hasHeap
-      else (stage1DSigSlotClass env arch retExpr allowClosures).map (hasHeap || ·)
+      else (stage1DSigSlotClass env arch retExpr allowClosures allowBoxed).map (hasHeap || ·)
   go false [] 0 type
 
 def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
@@ -544,8 +594,9 @@ def getRcCtorLayoutSpecM (ctorName : Lean.Name) : Lean.CoreM RcCtorLayoutSpec :=
 
 def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
     (isExported : Bool) (isStage1D : Bool := !isExported && declQualifiesForStage1DHeap env declName arch)
-    (allowClosures : Bool := false) : Lean.CoreM Unit := do
+    (allowClosures : Bool := false) (allowBoxed : Bool := false) : Lean.CoreM Unit := do
   let allowClosure := allowClosures && !isExported
+  -- H3.2-S1: `allowBoxed` only reaches the non-exported branch, and only under `isStage1D`.
   let some cinfo := env.find? declName | return ()
   let rec go (idx : Nat) (t : Lean.Expr) : Lean.CoreM Unit := do
     match t with
@@ -560,7 +611,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported parameter `{pName}` of `{declName}`" dom dTy arch false arch.isFreestandingEmbedded false
           if dTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple parameter `{pName}` in `{declName}`"
-        else if !(isStage1D && stage1DSigSlotClass env arch dom allowClosure == some true) then
+        else if !(isStage1D && stage1DSigSlotClass env arch dom allowClosure allowBoxed == some true) then
           validateSupportedTypeM s!"parameter `{pName}` of `{declName}`" dom dTy arch false true true true allowClosure
         go (idx + 1) body
     | retExpr =>
@@ -570,7 +621,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported return type of `{declName}`" retExpr rTy arch false false false
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
-        else if !(isStage1D && stage1DSigSlotClass env arch retExpr allowClosure == some true) then
+        else if !(isStage1D && stage1DSigSlotClass env arch retExpr allowClosure allowBoxed == some true) then
           validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true allowClosure
   go 0 cinfo.type
 
