@@ -535,7 +535,7 @@ def find_lean_binary() -> str | None:
 def lean_toolchain_env(lean_bin: str | None = None) -> dict[str, str]:
     """Environment pinning `ELAN_TOOLCHAIN` and `LEAN_SYSROOT` to `lean/lean-toolchain`."""
     env = dict(os.environ)
-    tc = clang_probe.read_pinned_toolchain()
+    tc = clang_probe.pinned_toolchain_channel()
     if tc:
         env["ELAN_TOOLCHAIN"] = tc
     lb = lean_bin or find_lean_binary()
