@@ -1,7 +1,10 @@
 """Host CPU architecture in the Lean `TargetArch` spelling, shared by the stage scripts.
 
 One source of truth for "what does this host's CPU natively run" so the scripts
-agree with each other and with `TargetArch.host` on the Lean side. An
+agree with each other and with the CPU family of `TargetArch.host` on the Lean
+side. (On Apple hosts `TargetArch.host` is the matching macOS member; this
+module returns the CPU-family spelling the Linux-ELF cross-emission legs use,
+and no script leg runs natively on darwin today.) An
 unsupported machine raises instead of silently mapping to x86_64: the legs that
 use this value emit IR and link it natively, and x86 IR on a riscv64 or s390x
 host would fail in confusing downstream ways. (The Rust-side `host_cpu_arch` in

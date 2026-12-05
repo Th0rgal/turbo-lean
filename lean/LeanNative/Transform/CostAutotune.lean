@@ -197,6 +197,10 @@ def calibrationPreset : String → Option HardwareCostProfile
       profileId := "x86_64_zen5_avx512", llvmTargetCpu := "znver5" }
   | "x86_64" => some (HardwareCostProfile.forTarget .x86_64)
   | "arm64" => some (HardwareCostProfile.forTarget .arm64)
+  -- The macOS host-default spellings (`TargetArch.hostName` on darwin hosts) calibrate
+  -- against the matching CPU-family baseline profile; `checkHost` still gates on `uname -m`.
+  | "macos-arm64" => some (HardwareCostProfile.forTarget .arm64)
+  | "macos-x86_64" => some (HardwareCostProfile.forTarget .x86_64)
   | "neoverse" => some { HardwareCostProfile.forTarget .arm64 with
       profileId := "arm64_grace_neoverse_v2", llvmTargetCpu := "neoverse-v2" }
   | "scaleway" => some { HardwareCostProfile.forTarget .arm64 with

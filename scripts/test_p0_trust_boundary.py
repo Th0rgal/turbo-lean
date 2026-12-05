@@ -13,8 +13,12 @@ Full export, loop/alias/RC, host-wrapper and target qualification remains open:
      fails closed with non-zero exit / `ok: false`.
   4. Proper `macos-arm64` target is distinct from `ios-arm64` and `ios-sim-arm64`:
      - `macos-arm64`: `arm64-apple-macosx14.0.0`, `"target-cpu"="apple-m2"`, Mach-O `LC_BUILD_VERSION` `platform = 1`.
+     - `macos-x86_64`: `x86_64-apple-macosx14.0.0`, `"target-cpu"="x86-64-v2"`, Mach-O `LC_BUILD_VERSION`
+       `platform = 1` with `CPU_TYPE_X86_64`.
      - `ios-arm64`: `arm64-apple-ios16.0.0`, `"target-cpu"="apple-a15"`, Mach-O `LC_BUILD_VERSION` `platform = 2`.
      - `ios-sim-arm64`: `arm64-apple-ios16.0.0-simulator`, Mach-O `LC_BUILD_VERSION` `platform = 7`.
+     The no-flag default resolves to the host's own TargetArch spelling and parses back
+     through the strict parser (`TargetArch.hostName` round-trip, test_04c).
   5. `wasm32` defaults to portable scalar WebAssembly (no unconditional `+simd128`), and enables
      `+simd128` only when `--wasm-simd128` (or `"wasmSimd128": true` in worker) is explicitly passed.
   6. `compile-static-lib` fails closed when `clang` or `ar` fails, rejects thin/empty archives,
@@ -164,17 +168,25 @@ class TestP0TrustBoundary(unittest.TestCase):
         ios_ir = subprocess.check_output(
             [str(CORE_BIN), "compile-llvm", "canonical", "--arch", "ios-arm64"], text=True
         )
+        mac_x86_ir = subprocess.check_output(
+            [str(CORE_BIN), "compile-llvm", "canonical", "--arch", "macos-x86_64"], text=True
+        )
         self.assertIn('target triple = "arm64-apple-macosx14.0.0"', mac_ir)
         self.assertIn('"target-cpu"="apple-m2"', mac_ir)
         self.assertIn('target triple = "arm64-apple-ios16.0.0"', ios_ir)
         self.assertIn('"target-cpu"="apple-a15"', ios_ir)
+        self.assertIn('target triple = "x86_64-apple-macosx14.0.0"', mac_x86_ir)
+        self.assertIn('"target-cpu"="x86-64-v2"', mac_x86_ir)
+        self.assertIn('target datalayout = "e-m:o-', mac_x86_ir)
         self.assertNotEqual(mac_ir, ios_ir)
+        self.assertNotEqual(mac_x86_ir, mac_ir)
 
         clang_bin = find_clang()
         with tempfile.TemporaryDirectory(prefix="p0_macho_") as tmp:
             tmpdir = Path(tmp)
             for arch_flag, expected_fmt in (
                 ("macos-arm64", "Mach-O ARM64 platform=1"),
+                ("macos-x86_64", "Mach-O X86_64 platform=1"),
                 ("ios-arm64", "Mach-O ARM64 platform=2"),
                 ("ios-sim-arm64", "Mach-O ARM64 platform=7"),
             ):
@@ -203,6 +215,22 @@ class TestP0TrustBoundary(unittest.TestCase):
         )
         self.assertIn(f'target triple = "{CPU_ARCH_TRIPLES[HOST_ARCH]}"', host_ir)
         self.assertIn(f'target triple = "{CPU_ARCH_TRIPLES[CROSS_ARCH]}"', cross_ir)
+
+    def test_04c_default_arch_is_the_host_spelling_and_parses(self) -> None:
+        # No --arch/--target: the CLI defaults to TargetArch.hostName, which must
+        # parse back through the strict parser and emit the host's own triple
+        # (the hostName -> parseTargetArch? round-trip, exercised end to end).
+        default_ir = subprocess.check_output(
+            [str(CORE_BIN), "compile-llvm", "canonical"], text=True
+        )
+        os_key = "darwin" if sys.platform == "darwin" else "linux"
+        expected_triple = {
+            ("linux", "x86_64"): "x86_64-unknown-linux-gnu",
+            ("linux", "arm64"): "aarch64-unknown-linux-gnu",
+            ("darwin", "x86_64"): "x86_64-apple-macosx14.0.0",
+            ("darwin", "arm64"): "arm64-apple-macosx14.0.0",
+        }[(os_key, HOST_ARCH)]
+        self.assertIn(f'target triple = "{expected_triple}"', default_ir)
 
     def test_05_wasm32_scalar_default_and_explicit_simd128(self) -> None:
         wasm_scalar = subprocess.check_output(

@@ -44,13 +44,15 @@ def toOptimizationCert (c : PassStepCert) : OptimizationCert where
 
 /-- Strict target architecture parser (`P0` Fail-Closed Trust Boundary):
     - Maps `"macos"`, `"macos-arm64"`, `"darwin-arm64"`, `"arm64-apple-macosx"`, `"m2"`, `"m3"`, `"m4"`
-      to `.macosArm64` (distinct from `.iosArm64`).
+      to `.macosArm64` (distinct from `.iosArm64`), and `"macos-x86_64"`, `"darwin-x86_64"`,
+      `"x86_64-apple-macosx"`, `"x86_64-apple-darwin"` to `.macosX86_64` (Intel darwin).
     - Returns `none` on unknown target strings instead of silently defaulting to `.x86_64`. -/
 def parseTargetArch? : String → Option TargetArch
   | "x86_64" | "amd64" | "x86_64-unknown-linux-gnu" => some .x86_64
   | "arm64" | "aarch64" | "aarch64-unknown-linux-gnu" => some .arm64
   | "macos" | "macos-arm64" | "darwin-arm64" | "arm64-apple-macosx" | "arm64-apple-darwin"
   | "air-m2" | "m2" | "m3" | "m4" => some .macosArm64
+  | "macos-x86_64" | "darwin-x86_64" | "x86_64-apple-macosx" | "x86_64-apple-darwin" => some .macosX86_64
   | "ios" | "ios-arm64" | "arm64-apple-ios" | "iphone13mini" | "apple-a15" => some .iosArm64
   | "ios-sim" | "ios-sim-arm64" | "arm64-apple-ios-simulator" => some .iosSimArm64
   | "android" | "android-arm64" | "aarch64-linux-android" | "pixel8" => some .androidArm64
@@ -65,13 +67,13 @@ def parseTargetArch? : String → Option TargetArch
 def parseTargetArchIO (raw : String) : IO TargetArch := do
   match parseTargetArch? raw with
   | some t => return t
-  | none => throw <| IO.userError s!"[lean-native] Unsupported target architecture '{raw}' (expected x86_64, arm64, macos-arm64, ios-arm64, ios-sim-arm64, android-arm64, wasm32, thumbv6m, thumbv8m.main, riscv32imac, nvptx64, or hybrid)"
+  | none => throw <| IO.userError s!"[lean-native] Unsupported target architecture '{raw}' (expected x86_64, arm64, macos-arm64, macos-x86_64, ios-arm64, ios-sim-arm64, android-arm64, wasm32, thumbv6m, thumbv8m.main, riscv32imac, nvptx64, or hybrid)"
 
 def parseTargetArch (raw : String) : TargetArch :=
   (parseTargetArch? raw).getD .x86_64
 
 def parseSuperoptTarget? : String → Option SuperoptTarget
-  | "x86_64" | "amd64" => some .x86_64
+  | "x86_64" | "amd64" | "macos-x86_64" => some .x86_64
   | "arm64" | "aarch64" | "macos-arm64" | "ios-arm64" | "android-arm64" => some .arm64
   | "cuda" | "cuda_ptx" | "ptx" | "nvptx" | "nvptx64" => some .cuda_ptx
   | "metal" | "apple_metal" | "msl" => some .apple_metal

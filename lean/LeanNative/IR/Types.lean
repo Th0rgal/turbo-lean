@@ -139,6 +139,7 @@ inductive TargetArch where
   | x86_64
   | arm64
   | macosArm64
+  | macosX86_64
   | iosArm64
   | iosSimArm64
   | androidArm64
@@ -156,6 +157,7 @@ def triple : TargetArch → String
   | .x86_64       => "x86_64-unknown-linux-gnu"
   | .arm64        => "aarch64-unknown-linux-gnu"
   | .macosArm64   => "arm64-apple-macosx"
+  | .macosX86_64  => "x86_64-apple-macosx"
   | .iosArm64     => "arm64-apple-ios"
   | .iosSimArm64  => "arm64-apple-ios-simulator"
   | .androidArm64 => "aarch64-linux-android"
@@ -167,7 +169,7 @@ def triple : TargetArch → String
   | .hybridCpuGpu => "hybrid-cpu-nvptx64"
 
 def symbolPrefix : TargetArch → String
-  | .macosArm64 | .iosArm64 | .iosSimArm64 => "_"
+  | .macosArm64 | .macosX86_64 | .iosArm64 | .iosSimArm64 => "_"
   | _ => ""
 
 def isAArch64 : TargetArch → Bool
@@ -175,7 +177,7 @@ def isAArch64 : TargetArch → Bool
   | _ => false
 
 def isMacOS : TargetArch → Bool
-  | .macosArm64 => true
+  | .macosArm64 | .macosX86_64 => true
   | _ => false
 
 def isIOS : TargetArch → Bool
@@ -183,7 +185,7 @@ def isIOS : TargetArch → Bool
   | _ => false
 
 def isApple : TargetArch → Bool
-  | .macosArm64 | .iosArm64 | .iosSimArm64 => true
+  | .macosArm64 | .macosX86_64 | .iosArm64 | .iosSimArm64 => true
   | _ => false
 
 def isWasm : TargetArch → Bool
@@ -202,6 +204,7 @@ def isFreestandingEmbedded : TargetArch → Bool
 
 def llvmTriple : TargetArch → String
   | .macosArm64  => "arm64-apple-macosx14.0.0"
+  | .macosX86_64 => "x86_64-apple-macosx14.0.0"
   | .iosArm64    => "arm64-apple-ios16.0.0"
   | .iosSimArm64 => "arm64-apple-ios16.0.0-simulator"
   | .riscv32imac => "riscv32-unknown-none-elf"
@@ -211,6 +214,7 @@ def dataLayout : TargetArch → String
   | .x86_64 | .hybridCpuGpu => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
   | .arm64 | .androidArm64 => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128"
   | .macosArm64 | .iosArm64 | .iosSimArm64 => "e-m:o-i64:64-i128:128-n32:64-S128"
+  | .macosX86_64 => "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
   | .wasm32 => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
   | .thumbv6m | .thumbv8mMain => "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"
   | .riscv32imac => "e-m:e-p:32:32-i64:64-n32-S128"
@@ -232,6 +236,7 @@ def clangFlags (t : TargetArch) (isaOverride? : Option IsaLevel := none) (wasmSi
   | .macosArm64   =>
     let cpu := if isa == IsaLevel.appleA15 then "apple-m2" else isa.appleCpuName
     #["--target=arm64-apple-macosx14.0.0", "-O3", "-fPIC", s!"-mcpu={cpu}", "-Wno-override-module"]
+  | .macosX86_64  => #["--target=x86_64-apple-macosx14.0.0", "-O3", "-fPIC", "-mpclmul", "-mavx2", "-Wno-override-module"]
   | .iosArm64     => #["--target=arm64-apple-ios16.0.0", "-O3", "-fPIC", s!"-mcpu={isa.appleCpuName}", "-Wno-override-module"]
   | .iosSimArm64  => #["--target=arm64-apple-ios16.0.0-simulator", "-O3", "-fPIC", s!"-mcpu={isa.appleCpuName}", "-Wno-override-module"]
   | .wasm32       =>
@@ -245,21 +250,54 @@ def clangFlags (t : TargetArch) (isaOverride? : Option IsaLevel := none) (wasmSi
     #["--target=riscv32-unknown-none-elf", "-march=rv32imac", "-mabi=ilp32", "-Oz", "-ffreestanding", "-fno-builtin", "-nostdlib", "-ffunction-sections", "-fdata-sections", "-fstack-usage", "-Wno-override-module"]
   | _             => #[s!"--target={t.triple}", "-O3", "-fPIC", "-Wno-override-module"]
 
-/-- The build host's `TargetArch`: aarch64 hosts map to `.arm64`, everything else
-    to `.x86_64` (the same detection `BuildExe` has always used, Apple arm64
-    included). Used as the host-default arch for CLI flags and builtin emission
-    so arm64 hosts stop silently defaulting to x86_64. -/
-def host : TargetArch :=
-  if System.Platform.target.startsWith "aarch64" || System.Platform.target.startsWith "arm64" then
+/-- Pure host-detection seam behind `host`: maps an LLVM-style platform string
+    (`System.Platform.target`) to the build host's `TargetArch`. Apple hosts
+    (an `apple`/`darwin` component, the same detection `BuildExe` uses for its
+    link paths) map to the macOS members — `.macosArm64` on `aarch64`/`arm64`,
+    `.macosX86_64` otherwise; non-Apple `aarch64`/`arm64` hosts map to the
+    Linux-ELF `.arm64`; everything else keeps the legacy `.x86_64` default.
+    Pure so the mapping is testable from any host. -/
+def hostFor (platformTarget : String) : TargetArch :=
+  let isAppleHost := (platformTarget.splitOn "apple").length > 1 || (platformTarget.splitOn "darwin").length > 1
+  let isAArch64Host := platformTarget.startsWith "aarch64" || platformTarget.startsWith "arm64"
+  if isAppleHost then
+    if isAArch64Host then .macosArm64 else .macosX86_64
+  else if isAArch64Host then
     .arm64
   else
     .x86_64
 
-/-- CLI spelling of `host` (`"arm64"` / `"x86_64"`), for `--arch`/`--target` flag defaults. -/
+/-- The build host's `TargetArch` (`hostFor System.Platform.target`): Apple
+    arm64 hosts map to `.macosArm64`, Intel darwin hosts to `.macosX86_64`,
+    other aarch64 hosts to the Linux-ELF `.arm64`, everything else to
+    `.x86_64`. Used as the host-default arch for CLI flags and builtin
+    emission so Apple and arm64 hosts stop silently defaulting to foreign
+    object formats. -/
+def host : TargetArch := hostFor System.Platform.target
+
+/-- CLI spelling of `host` (`"macos-arm64"` / `"macos-x86_64"` / `"arm64"` /
+    `"x86_64"`), for `--arch`/`--target` flag defaults. Every spelling parses
+    back through the worker's `parseTargetArch?`, so flag defaults round-trip. -/
 def hostName : String :=
   match host with
   | .arm64 => "arm64"
+  | .macosArm64 => "macos-arm64"
+  | .macosX86_64 => "macos-x86_64"
   | _ => "x86_64"
+
+-- Host-mapping pins: `hostFor` is the pure, testable seam behind `host`.
+#guard hostFor "aarch64-apple-darwin23.6.0" == .macosArm64
+#guard hostFor "arm64-apple-macosx" == .macosArm64
+#guard hostFor "x86_64-apple-darwin22.3.0" == .macosX86_64
+#guard hostFor "aarch64-unknown-linux-gnu" == .arm64
+#guard hostFor "arm64-unknown-linux-gnu" == .arm64
+#guard hostFor "x86_64-unknown-linux-gnu" == .x86_64
+#guard hostFor "riscv64-unknown-linux-gnu" == .x86_64
+-- `.macosX86_64` member pins (mirrors `.macosArm64`'s constant set on the Intel side).
+#guard macosX86_64.triple == "x86_64-apple-macosx"
+#guard macosX86_64.llvmTriple == "x86_64-apple-macosx14.0.0"
+#guard macosX86_64.symbolPrefix == "_"
+#guard macosX86_64.isMacOS && macosX86_64.isApple && !macosX86_64.isAArch64 && !macosX86_64.isILP32
 
 end TargetArch
 
