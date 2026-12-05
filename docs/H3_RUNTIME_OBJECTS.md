@@ -2329,6 +2329,62 @@ Measured on pinned `con-leche` (onto Slice 34 `0e048833`):
 - `std_init_data`: 1 additional declaration now lowers (`rejected` 1,253 → 1,252) and moves to
   `lowered_unproved` (376 → 377, ceiling 376 → 377); c1, c2 and proved floors are unchanged.
 
+**Slice 36 (Protected-File Batch 2A: Hosted Allocator Unification — `LLVM.lean` only).**
+Unifies native LLVM heap allocations and frees with Lean's mimalloc runtime in hosted 64-bit
+builds while preserving standalone (`malloc`/`free`), ILP32 (`wasm32`), and freestanding embedded
+targets (`decObjFnLines` from Slice 32 stays bit-for-bit untouched so all 5 `DecObjBaSetTagBridge`
+IR theorems remain unchanged):
+
+1. **Hosted 64-bit `extern_weak` declarations (`hostedAllocExternDecls`)**:
+   `declare extern_weak ptr @lean_native_rt_alloc_ctor(i32, i32, i32)`,
+   `declare extern_weak ptr @lean_alloc_object(i64)`, and
+   `declare extern_weak void @lean_free_object(ptr)` (emitted only on non-freestanding 64-bit
+   targets; never emitted on ILP32 or freestanding targets).
+2. **Structural allocate/free symmetry (`allocRawFnLines` & `freeObjFnLines`)**:
+   Both `@lean_native_alloc_raw(i64 %sz)` and 64-bit `@lean_native_free_obj(ptr %o)` test **both**
+   `@lean_alloc_object != null` and `@lean_free_object != null`: both non-null → hosted
+   (`@lean_alloc_object` / `@lean_free_object`), both null → standalone (`@malloc` / `@free`),
+   disagreement → fail-closed `@abort()`. This eliminates cross-allocator mismatch between
+   `libleanshared`'s mimalloc heap and glibc `malloc`/`free`.
+3. **3-tier `@lean_alloc_ctor` dispatch (`allocCtorFnLines`)**:
+   - **Priority 1 (Hosted with `lean_native_rt.o + libleanshared.so`)**: when
+     `@lean_native_rt_alloc_ctor != null`, asserts `@lean_free_object != null` (aborting otherwise)
+     and tail-calls `@lean_native_rt_alloc_ctor(%tag, %nobjs, %ssz)`.
+   - **Priority 2 & 3 (Direct `-lleanshared` without `lean_native_rt.o`, or Standalone)**: computes
+     `align8(sz) = (sz + 7) & -8`, allocates via `@lean_native_alloc_raw(i64 %sz_al)`, zeroes the
+     trailing 8-byte word whenever `align8(sz) > sz` (matching `lean.h:532-557`), and stores
+     `m_cs_sz = trunc i64 %sz_al to i16` so `lean_object_byte_size(o)` matches Lean's small-object
+     size class exactly.
+   - **ILP32 (`wasm32`)**: stays on `@malloc(i32)` and `@free(ptr)`.
+4. **Raw allocation audit (`emitTargetMalloc` & `mkEnsureExclFn`)**:
+   Audited every `@malloc`/`@free` site in `LLVM.lean` — every caller (`parFor` dot/non-dot and
+   `mkEnsureExclFn`) produces a complete `lean_sarray_object` with header (`m_rc = 1`, `m_cs_sz = 0`,
+   `m_other = elemBytes`, `m_tag = 248`, `m_capacity = m_size`). All 64-bit `emitTargetMalloc` and
+   `mkEnsureExclFn` calls now route through `@lean_native_alloc_raw(i64)`, and `mkEnsureExclFn`
+   explicitly stores `m_cs_sz = 0` (`store i16 0, ptr %cs_ptr, align 2`) after `memcpy`.
+5. **Full `lean_alloc_ctor` header bounds (`rcAdtLLVMLeafExpr?`)**:
+   Tightened `.allocCtor` admission to `tag ≤ 243` (`LeanMaxCtorTag`), `objs.length ≤ 255`
+   (`< LEAN_MAX_CTOR_FIELDS`), and `8 * scalars.length < 1024` (`LEAN_MAX_CTOR_SCALARS_SIZE`,
+   `lean.h:837`).
+6. **Load-time mode binding & multi-threaded RC note**:
+   - *Load-time mode binding*: `extern_weak` symbol resolution binds hosted vs. standalone mode at
+     dynamic-link / load time; a standalone module must not share live objects across a later
+     `dlopen` of `libleanshared`.
+   - *Multi-threaded negative-`m_rc` (deferred)*: `@lean_native_dec_obj` (`decObjFnLines`) was kept
+     bit-for-bit untouched in Batch 2A and handles single-threaded positive `m_rc > 0` and
+     persistent `m_rc == 0` objects; atomic decrements for multi-threaded negative `m_rc < 0`
+     objects are deferred to a dedicated MT-RC slice.
+
+`Proofs/H3/HostedAllocBridge.lean` proves 12 registered theorems (12/12 `strict-proofs`;
+`AxiomAudit`: 1,796 → 1,808; `CertChecker`; `ci_verify.sh`). `Tests/H3HostedAllocTests.lean` checks
+hosted 64-bit (`.x86_64`, `.arm64`), ILP32 (`.wasm32`), freestanding embedded (`.thumbv6m`,
+`.thumbv8mMain`, `.riscv32imac`), `mkEnsureExclFn`/`parFor` IR, and `rcAdtLLVMLeafExpr?` boundary
+mutants. `scripts/h3_runtime_sig_check.py` verifies `lean_alloc_object`/`lean_free_object`/
+`lean_object_byte_size` prototypes in `lean.h` and `nm -D` exports in `libleanshared.so` (17
+exported symbols) and runs a **3-mode 10,000-iteration live cross-boundary stress probe** against
+the unmodified emitted LLVM IR (Mode 1 hosted `lean_native_rt.o + libleanshared.so`, Mode 2 direct
+`-lleanshared` without `lean_native_rt.o`, Mode 3 standalone with zero Lean libraries).
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

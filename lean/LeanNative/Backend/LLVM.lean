@@ -543,7 +543,10 @@ private def emitSarrayDataPtr (pfx arrPtr : String) : EmitM String := do
   emitLine s!"  {dataPtr} = getelementptr inbounds i8, ptr {arrPtr}, i64 {sarrayDataByteOffset target}"
   return dataPtr
 
-/-- Emit target-ABI `@malloc` (`i32` on ILP32 targets, `i64` on 64-bit) with `size_t` overflow trap. -/
+/-- Emit target-ABI raw object allocation (`@malloc(i32)` on ILP32 targets; hosted/standalone
+    unified `@lean_native_alloc_raw(i64)` on 64-bit targets) with `size_t` overflow trap.
+    Every caller (`parFor` dot/non-dot) immediately initializes a complete `lean_sarray_object`
+    header (`m_rc = 1`, `m_cs_sz = 0`, `m_other = elemBytes`, `m_tag = 248`, `m_size = m_capacity`). -/
 private def emitTargetMalloc (pfx outArr bytesVal : String) (elemBound? : Option (String × UInt64) := none) : EmitM Unit := do
   let target := (← get).target
   let emitTrapIf (ovfCond : String) : EmitM Unit := do
@@ -575,7 +578,7 @@ private def emitTargetMalloc (pfx outArr bytesVal : String) (elemBound? : Option
       emitLine s!"  {ovfN} = icmp ugt i64 {nVal}, {maxElems}"
       emitTrapIf ovfN
     | none => pure ()
-    emitLine s!"  {outArr} = call noalias ptr @malloc(i64 {bytesVal})"
+    emitLine s!"  {outArr} = call noalias ptr @lean_native_alloc_raw(i64 {bytesVal})"
 
 /-- Emit an element-width `getelementptr inbounds` + `load` (zero-extended to `i64`) at `idxVal` from `basePtr`. -/
 private def emitTypedArrayLoadValue (pfx basePtr idxVal : String) (elemTy : LNIRType)
@@ -1832,6 +1835,159 @@ def decObjFnLines (attr : String) : List String := [
   "}"
 ]
 
+/-- Slice 36 (Batch 2A): `extern_weak` declarations for hosted 64-bit allocator unification.
+    Resolved to `lean_native_rt.o` / `libleanshared.so` in hosted builds and `null` in standalone
+    builds; never emitted on freestanding or ILP32 targets. Load-time mode binding: a standalone
+    module must not share objects across a later `dlopen` of `libleanshared`. -/
+def hostedAllocExternDecls : List String := [
+  "declare extern_weak ptr @lean_native_rt_alloc_ctor(i32, i32, i32)",
+  "declare extern_weak ptr @lean_alloc_object(i64)",
+  "declare extern_weak void @lean_free_object(ptr)"
+]
+
+/-- Slice 36 (Batch 2A): LLVM IR lines of `@lean_native_alloc_raw(i64 %sz)` (64-bit targets).
+    Enforces strict allocate/free symmetry: dispatches to `@lean_alloc_object` iff BOTH
+    `@lean_alloc_object` and `@lean_free_object` are non-null, to `@malloc` iff BOTH are null,
+    and fails closed via `@abort()` if they disagree. -/
+def allocRawFnLines (attr : String) : List String := [
+  s!"define weak_odr dso_local ptr @lean_native_alloc_raw(i64 %sz) {attr} \{",
+  "entry:",
+  "  %has_alloc = icmp ne ptr @lean_alloc_object, null",
+  "  %has_free = icmp ne ptr @lean_free_object, null",
+  "  %both = and i1 %has_alloc, %has_free",
+  "  br i1 %both, label %hosted, label %chk_std",
+  "hosted:",
+  "  %ho = tail call ptr @lean_alloc_object(i64 %sz)",
+  "  ret ptr %ho",
+  "chk_std:",
+  "  %either = or i1 %has_alloc, %has_free",
+  "  br i1 %either, label %mismatch, label %standalone",
+  "standalone:",
+  "  %mo = tail call noalias ptr @malloc(i64 %sz)",
+  "  ret ptr %mo",
+  "mismatch:",
+  "  call void @abort()",
+  "  unreachable",
+  "}"
+]
+
+/-- Slice 36 (Batch 2A): LLVM IR lines of `@lean_native_free_obj(ptr %o)`.
+    On 64-bit targets, structurally mirrors `@lean_native_alloc_raw`: dispatches to
+    `@lean_free_object` iff BOTH `@lean_alloc_object` and `@lean_free_object` are non-null,
+    to `@free` iff BOTH are null, and fails closed via `@abort()` on mismatch.
+    On ILP32 targets, stays on `@free(ptr %o)`. -/
+def freeObjFnLines (attr : String) (isILP32 : Bool := false) : List String :=
+  if isILP32 then [
+    s!"define weak_odr dso_local void @lean_native_free_obj(ptr %o) {attr} \{",
+    "entry:",
+    "  call void @free(ptr %o)",
+    "  ret void",
+    "}"
+  ] else [
+    s!"define weak_odr dso_local void @lean_native_free_obj(ptr %o) {attr} \{",
+    "entry:",
+    "  %has_alloc = icmp ne ptr @lean_alloc_object, null",
+    "  %has_free = icmp ne ptr @lean_free_object, null",
+    "  %both = and i1 %has_alloc, %has_free",
+    "  br i1 %both, label %hosted, label %chk_std",
+    "hosted:",
+    "  tail call void @lean_free_object(ptr %o)",
+    "  ret void",
+    "chk_std:",
+    "  %either = or i1 %has_alloc, %has_free",
+    "  br i1 %either, label %mismatch, label %standalone",
+    "standalone:",
+    "  tail call void @free(ptr %o)",
+    "  ret void",
+    "mismatch:",
+    "  call void @abort()",
+    "  unreachable",
+    "}"
+  ]
+
+/-- Slice 36 (Batch 2A): LLVM IR lines of `@lean_alloc_ctor(i32 %tag, i32 %nobjs, i32 %ssz)`.
+    On 64-bit targets:
+    * Priority 1: if `@lean_native_rt_alloc_ctor != null`, asserts `@lean_free_object != null`
+      (`@abort()` otherwise) and tail-calls `@lean_native_rt_alloc_ctor(%tag, %nobjs, %ssz)`.
+    * Priority 2 & 3: computes `align8(sz) = (sz + 7) & ~7`, allocates via `@lean_native_alloc_raw`
+      (which dispatches symmetrically to `@lean_alloc_object` or `@malloc`, aborting on mismatch),
+      zeroes the trailing 8-byte word when `align8(sz) > sz` (matching `lean.h:532-557`), and stores
+      `m_rc = 1`, `m_cs_sz = trunc(align8(sz)) to i16`, `m_other = nobjs`, `m_tag = tag`.
+    On ILP32 targets, stays on `@malloc(i32)`. -/
+def allocCtorFnLines (attr : String) (isILP32 : Bool := false) : List String :=
+  if isILP32 then [
+    s!"define weak_odr dso_local ptr @lean_alloc_ctor(i32 %tag, i32 %nobjs, i32 %ssz) {attr} \{",
+    "entry:",
+    "  %n64 = zext i32 %nobjs to i64",
+    "  %s64 = zext i32 %ssz to i64",
+    "  %w64 = shl i64 %n64, 2",
+    "  %b0 = add i64 %w64, %s64",
+    "  %b64 = add i64 %b0, 8",
+    "  %c_ovf = icmp ugt i64 %b64, 4294967295",
+    "  br i1 %c_ovf, label %ctor_trap, label %ctor_ok",
+    "ctor_trap:",
+    "  call void @llvm.trap()",
+    "  unreachable",
+    "ctor_ok:",
+    "  %b = trunc i64 %b64 to i32",
+    "  %o = call noalias ptr @malloc(i32 %b)",
+    "  store i32 1, ptr %o, align 4",
+    "  %cs = getelementptr inbounds i8, ptr %o, i64 4",
+    "  %b16 = trunc i64 %b64 to i16",
+    "  store i16 %b16, ptr %cs, align 2",
+    "  %ot = getelementptr inbounds i8, ptr %o, i64 6",
+    "  %n8 = trunc i32 %nobjs to i8",
+    "  store i8 %n8, ptr %ot, align 1",
+    "  %tg = getelementptr inbounds i8, ptr %o, i64 7",
+    "  %t8 = trunc i32 %tag to i8",
+    "  store i8 %t8, ptr %tg, align 1",
+    "  ret ptr %o",
+    "}"
+  ] else [
+    s!"define weak_odr dso_local ptr @lean_alloc_ctor(i32 %tag, i32 %nobjs, i32 %ssz) {attr} \{",
+    "entry:",
+    "  %has_rt = icmp ne ptr @lean_native_rt_alloc_ctor, null",
+    "  br i1 %has_rt, label %chk_rt_free, label %fallback",
+    "chk_rt_free:",
+    "  %has_rt_free = icmp ne ptr @lean_free_object, null",
+    "  br i1 %has_rt_free, label %rt_call, label %mismatch",
+    "rt_call:",
+    "  %rto = tail call ptr @lean_native_rt_alloc_ctor(i32 %tag, i32 %nobjs, i32 %ssz)",
+    "  ret ptr %rto",
+    "mismatch:",
+    "  call void @abort()",
+    "  unreachable",
+    "fallback:",
+    "  %n64 = zext i32 %nobjs to i64",
+    "  %s64 = zext i32 %ssz to i64",
+    "  %w64 = shl i64 %n64, 3",
+    "  %b0 = add i64 %w64, %s64",
+    "  %sz = add i64 %b0, 8",
+    "  %sz7 = add i64 %sz, 7",
+    "  %sz_al = and i64 %sz7, -8",
+    "  %o = call ptr @lean_native_alloc_raw(i64 %sz_al)",
+    "  %need_zero = icmp ugt i64 %sz_al, %sz",
+    "  br i1 %need_zero, label %zero_tail, label %init_hdr",
+    "zero_tail:",
+    "  %tail_off = sub i64 %sz_al, 8",
+    "  %tail_ptr = getelementptr inbounds i8, ptr %o, i64 %tail_off",
+    "  store i64 0, ptr %tail_ptr, align 8",
+    "  br label %init_hdr",
+    "init_hdr:",
+    "  store i32 1, ptr %o, align 4",
+    "  %cs = getelementptr inbounds i8, ptr %o, i64 4",
+    "  %b16 = trunc i64 %sz_al to i16",
+    "  store i16 %b16, ptr %cs, align 2",
+    "  %ot = getelementptr inbounds i8, ptr %o, i64 6",
+    "  %n8 = trunc i32 %nobjs to i8",
+    "  store i8 %n8, ptr %ot, align 1",
+    "  %tg = getelementptr inbounds i8, ptr %o, i64 7",
+    "  %t8 = trunc i32 %tag to i8",
+    "  store i8 %t8, ptr %tg, align 1",
+    "  ret ptr %o",
+    "}"
+  ]
+
 /-- Emit self-contained `weak_odr` runtime and C ABI benchmark kernels in LLVM 18 opaque-pointer IR. -/
 def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64) : String :=
   let attr := if optimized then "#0" else "#1"
@@ -1953,6 +2109,7 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
         "alloc_trap:\n  call void @llvm.trap()\n  unreachable\nalloc_ok:\n" ++
         "  %alloc_sz32 = trunc i64 %total_bytes to i32\n" ++
         s!"  %new_arr = call noalias ptr @malloc(i32 %alloc_sz32)\n  call void @llvm.memcpy.p0.p0.i64(ptr align 4 %new_arr, ptr align 4 %arr, i64 {copyBytes}, i1 false)\n" ++
+        "  %cs_ptr = getelementptr inbounds i8, ptr %new_arr, i64 4\n  store i16 0, ptr %cs_ptr, align 2\n" ++
         "  %cap_ptr = getelementptr inbounds i8, ptr %new_arr, i64 12\n  store i32 %sz32, ptr %cap_ptr, align 4\n  store i32 1, ptr %new_arr, align 4"
       else
         "  %sz_ptr = getelementptr inbounds i8, ptr %arr, i64 8\n" ++
@@ -1960,7 +2117,8 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
         s!"{bytesLine}\n  %total_bytes = add i64 %bytes_data, {hdrBytes}\n" ++
         s!"  %m_ovf = icmp ugt i64 %sz, {max64Elems}\n  br i1 %m_ovf, label %alloc_trap, label %alloc_ok\n" ++
         "alloc_trap:\n  call void @llvm.trap()\n  unreachable\nalloc_ok:\n" ++
-        s!"  %new_arr = call noalias ptr @malloc(i64 %total_bytes)\n  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %new_arr, ptr align 8 %arr, i64 {copyBytes}, i1 false)\n" ++
+        s!"  %new_arr = call noalias ptr @lean_native_alloc_raw(i64 %total_bytes)\n  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %new_arr, ptr align 8 %arr, i64 {copyBytes}, i1 false)\n" ++
+        "  %cs_ptr = getelementptr inbounds i8, ptr %new_arr, i64 4\n  store i16 0, ptr %cs_ptr, align 2\n" ++
         "  %cap_ptr = getelementptr inbounds i8, ptr %new_arr, i64 16\n  store i64 %sz, ptr %cap_ptr, align 8\n  store i32 1, ptr %new_arr, align 4"
     String.intercalate "\n" [
       s!"define weak_odr dso_local ptr @{fnName}(ptr %arr) {attr} \{",
@@ -2125,30 +2283,17 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
       "declare void @lean_native_evm_sload(ptr, ptr, ptr)\ndeclare void @lean_native_evm_sstore(ptr, ptr, ptr)\ndeclare i64 @lean_native_trm_matryoshka_parity_u64(i64)",
       (if target.isILP32 then "declare noalias ptr @malloc(i32 noundef)" else "declare noalias ptr @malloc(i64 noundef)") ++
         "\ndeclare void @free(ptr noundef)\ndeclare void @abort() noreturn nounwind\n" ++ decRefColdDecl ++
+        (if target.isILP32 then "" else "\n" ++ String.intercalate "\n" hostedAllocExternDecls) ++
         "\ndeclare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)"
     ],
     mkU256LimbOpFn "lean_native_u256_uadd_limbs" "uadd",
     mkU256LimbOpFn "lean_native_u256_usub_limbs" "usub",
     mkRcFn "lean_native_inc" "do_inc" "add" false,
-    mkRcFn "lean_native_dec" "do_dec" "sub" true,
-    -- `lean_alloc_ctor(tag, numObjs, scalarSz)` fallback (C1.1 header: `m_rc = 1`, `m_cs_sz`, `m_other = numObjs`,
-    -- `m_tag`); a strong definition from the Lean runtime takes precedence at link time.
-    s!"define weak_odr dso_local ptr @lean_alloc_ctor(i32 %tag, i32 %nobjs, i32 %ssz) {attr} \{\nentry:\n" ++
-      "  %n64 = zext i32 %nobjs to i64\n  %s64 = zext i32 %ssz to i64\n" ++
-      (if target.isILP32 then
-        "  %w64 = shl i64 %n64, 2\n  %b0 = add i64 %w64, %s64\n  %b64 = add i64 %b0, 8\n" ++
-        "  %c_ovf = icmp ugt i64 %b64, 4294967295\n  br i1 %c_ovf, label %ctor_trap, label %ctor_ok\n" ++
-        "ctor_trap:\n  call void @llvm.trap()\n  unreachable\nctor_ok:\n  %b = trunc i64 %b64 to i32\n" ++
-        "  %o = call noalias ptr @malloc(i32 %b)\n  store i32 1, ptr %o, align 4\n"
-      else
-        "  %w64 = shl i64 %n64, 3\n  %b0 = add i64 %w64, %s64\n  %b64 = add i64 %b0, 8\n  %b = trunc i64 %b64 to i32\n" ++
-        "  %o = call noalias ptr @malloc(i64 %b64)\n  store i32 1, ptr %o, align 4\n") ++
-      "  %cs = getelementptr inbounds i8, ptr %o, i64 4\n  %b16 = trunc i64 %b64 to i16\n  store i16 %b16, ptr %cs, align 2\n" ++
-      "  %ot = getelementptr inbounds i8, ptr %o, i64 6\n  %n8 = trunc i32 %nobjs to i8\n  store i8 %n8, ptr %ot, align 1\n" ++
-      "  %tg = getelementptr inbounds i8, ptr %o, i64 7\n  %t8 = trunc i32 %tag to i8\n  store i8 %t8, ptr %tg, align 1\n" ++
-      "  ret ptr %o\n}",
-    -- H3.1 (C3.2 / C4.2 / C5) / H3.2 (Slice 32): stock `lean_ctor_object` & non-ctor release.
-    s!"define weak_odr dso_local void @lean_native_free_obj(ptr %o) {attr} \{\nentry:\n  call void @free(ptr %o)\n  ret void\n}",
+    mkRcFn "lean_native_dec" "do_dec" "sub" true] ++
+    (if target.isILP32 then [] else [String.intercalate "\n" (allocRawFnLines attr)]) ++ [
+    -- H3.2 Batch 2A (Slice 36): unified 3-priority `lean_alloc_ctor` & symmetric `lean_native_free_obj`.
+    String.intercalate "\n" (allocCtorFnLines attr target.isILP32),
+    String.intercalate "\n" (freeObjFnLines attr target.isILP32),
     String.intercalate "\n" (decObjFnLines attr),
     s!"define weak_odr dso_local void @lean_native_ctor_set(ptr %o, i64 %i, ptr %v) {attr} \{\nentry:\n" ++
       "  %w = shl i64 %i, 3\n  %off = add i64 %w, 8\n  %a = getelementptr inbounds i8, ptr %o, i64 %off\n  store ptr %v, ptr %a, align 8\n  ret void\n}",
@@ -2636,7 +2781,7 @@ def findUnsupportedLLVMCall? (m : LNIRModule) (target : TargetArch := .x86_64) :
     8-byte-slot `ctorGetScalar`; every other RC-ADT expression keeps its fail-closed name. -/
 def rcAdtLLVMLeafExpr? (ty : LNIRType) : LNIRExpr → Option String
   | .allocCtor tag objs scalars =>
-    let fits := tag ≤ 244 && objs.length ≤ 255 && 8 * scalars.length ≤ 1024
+    let fits := tag ≤ 243 && objs.length ≤ 255 && 8 * scalars.length < 1024
     if fits && slotLLVMType ty == "ptr" then none else some "allocCtor"
   | .ctorGetObj _ _ => if slotLLVMType ty == "ptr" then none else some "ctorGetObj"
   | .ctorGetScalar _ _ sty =>
