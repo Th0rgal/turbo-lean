@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""Partitioned Rust test runner for turbo-lean CI.
+
+Runs non-env-mutating integration test binaries and unit tests in parallel
+(without global `RUST_TEST_THREADS=1`), runs env-mutating tests serially with
+explicit `-- --test-threads=1`, and fails closed unless:
+  1. Every test invocation exits 0 with 0 failed tests, and
+  2. The sum of executed tests (passed + ignored) across the parallel and serial
+     buckets equals the exact count listed by `cargo test -- --list --format terse`.
+
+Self-tests: `python3 scripts/ci_rust_tests.py --self-test`
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import re
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from typing import Sequence
+
+ROOT = Path(__file__).resolve().parent.parent
+TESTS_DIR = ROOT / "crates" / "turbo-lean" / "tests"
+
+# Integration test binaries (top-level files in crates/turbo-lean/tests/*.rs)
+# that mutate process-wide environment variables and must run with --test-threads=1.
+SERIAL_INTEGRATION_TESTS: frozenset[str] = frozenset({
+    "pluggable_kernel_cli",
+})
+
+# Unit-test module prefixes in `--bin turbo-lean` that mutate process-wide env
+# vars or explicitly rely on serial execution (`matryoshka::`).
+# Passed verbatim to `-- --skip <p>` (parallel pass) and `-- <p> ... --test-threads=1`
+# (serial pass), forming an exact mathematical partition of `--bin turbo-lean`.
+BIN_SERIAL_FILTERS: tuple[str, ...] = (
+    "audit_spec::",
+    "check::",
+    "db::",
+    "global_cli_flag_tests::",
+    "gpu_fastcheck::",
+    "invocation_receipt_tests::",
+    "lake_build::",
+    "matryoshka::",
+    "mcp::",
+    "module_builder::freshness::",
+    "module_builder::tests::",
+    "pack::",
+    "pr_verify::",
+    "receipt::",
+    "remote_prebuild::",
+    "server::",
+    "shm_cache::",
+    "splitter::",
+    "superopt_evolve::",
+    "trusted_tools::",
+    "zygote::budget::",
+    "zygote::closure::",
+    "zygote::daemon::",
+    "zygote::tests::",
+)
+
+TEST_RESULT_RE = re.compile(
+    r"^test result: (?P<status>\w+)\. (?P<passed>\d+) passed; (?P<failed>\d+) failed; "
+    r"(?P<ignored>\d+) ignored; (?P<measured>\d+) measured; (?P<filtered>\d+) filtered out",
+    re.MULTILINE,
+)
+
+
+def discover_integration_tests(tests_dir: Path = TESTS_DIR) -> list[str]:
+    """Return sorted integration test target names from `crates/turbo-lean/tests/*.rs`."""
+    if not tests_dir.is_dir():
+        raise RuntimeError(f"tests directory not found: {tests_dir}")
+    return sorted(p.stem for p in tests_dir.glob("*.rs") if p.is_file())
+
+
+def parse_listed_tests(stdout: str) -> list[str]:
+    """Extract test names from `cargo test ... -- --list --format terse` output."""
+    out: list[str] = []
+    for line in stdout.splitlines():
+        s = line.strip()
+        if s.endswith(": test"):
+            out.append(s[: -len(": test")])
+    return out
+
+
+def parse_test_results(output: str) -> tuple[int, int, int]:
+    """Sum (passed, failed, ignored) across all `test result:` summary lines."""
+    passed = failed = ignored = 0
+    matches = list(TEST_RESULT_RE.finditer(output))
+    if not matches:
+        raise RuntimeError("No `test result:` summary line found in cargo test output")
+    for m in matches:
+        passed += int(m.group("passed"))
+        failed += int(m.group("failed"))
+        ignored += int(m.group("ignored"))
+    return passed, failed, ignored
+
+
+def partition_bin_test_names(
+    test_names: Sequence[str],
+    serial_filters: Sequence[str] = BIN_SERIAL_FILTERS,
+) -> tuple[list[str], list[str]]:
+    """Mirror libtest's substring filter semantics for `--skip` vs positive filters."""
+    parallel: list[str] = []
+    serial: list[str] = []
+    for name in test_names:
+        if any(pat in name for pat in serial_filters):
+            serial.append(name)
+        else:
+            parallel.append(name)
+    return parallel, serial
+
+
+def clean_env() -> dict[str, str]:
+    """Return process environment with global RUST_TEST_THREADS stripped."""
+    env = dict(os.environ)
+    env.pop("RUST_TEST_THREADS", None)
+    return env
+
+
+def run_cmd(cmd: Sequence[str], *, env: dict[str, str], label: str) -> tuple[str, float]:
+    """Run a cargo command, returning (combined stdout+stderr, elapsed seconds)."""
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    elapsed = time.monotonic() - t0
+    if proc.returncode != 0:
+        sys.stdout.write(proc.stdout)
+        sys.stdout.flush()
+        raise RuntimeError(
+            f"[ci_rust_tests] {label} failed with exit code {proc.returncode} after {elapsed:.1f}s: "
+            f"{' '.join(cmd)}"
+        )
+    return proc.stdout, elapsed
+
+
+def verify_exact_count(label: str, executed: int, expected: int) -> None:
+    if executed != expected:
+        raise RuntimeError(
+            f"[ci_rust_tests] {label} count mismatch (fail-closed): "
+            f"executed={executed} != listed={expected}"
+        )
+
+
+def run_suite(jobs: int) -> int:
+    env = clean_env()
+    overall_t0 = time.monotonic()
+
+    # 1. Pre-compile all test targets once.
+    print("[ci_rust_tests] Pre-compiling Rust test binaries (--release --locked --no-run)...", flush=True)
+    _, build_s = run_cmd(
+        ["cargo", "test", "--release", "--locked", "--no-run"],
+        env=env,
+        label="cargo test --no-run",
+    )
+    print(f"[ci_rust_tests] Compiled test binaries in {build_s:.1f}s", flush=True)
+
+    # 2. Discover integration test targets and verify all SERIAL_INTEGRATION_TESTS exist.
+    integration_bins = discover_integration_tests()
+    missing_serial = sorted(SERIAL_INTEGRATION_TESTS - set(integration_bins))
+    if missing_serial:
+        raise RuntimeError(f"Unknown SERIAL_INTEGRATION_TESTS entries: {missing_serial}")
+    parallel_int_bins = [b for b in integration_bins if b not in SERIAL_INTEGRATION_TESTS]
+    serial_int_bins = [b for b in integration_bins if b in SERIAL_INTEGRATION_TESTS]
+
+    # 3. Query ground-truth listed test counts for the whole workspace & `--bin turbo-lean`.
+    all_list_out, _ = run_cmd(
+        ["cargo", "test", "--release", "--locked", "--", "--list", "--format", "terse"],
+        env=env,
+        label="list all workspace tests",
+    )
+    expected_workspace_total = len(parse_listed_tests(all_list_out))
+
+    bin_list_out, _ = run_cmd(
+        ["cargo", "test", "--release", "--locked", "--bin", "turbo-lean", "--", "--list", "--format", "terse"],
+        env=env,
+        label="list --bin turbo-lean tests",
+    )
+    bin_listed_names = parse_listed_tests(bin_list_out)
+    expected_bin_total = len(bin_listed_names)
+    exp_bin_par, exp_bin_ser = partition_bin_test_names(bin_listed_names)
+    print(
+        f"[ci_rust_tests] Ground-truth listed tests: workspace={expected_workspace_total} "
+        f"(bin={expected_bin_total}: {len(exp_bin_par)} parallel + {len(exp_bin_ser)} serial; "
+        f"integration_bins={len(parallel_int_bins)} parallel + {len(serial_int_bins)} serial)",
+        flush=True,
+    )
+
+    total_passed = 0
+    total_ignored = 0
+
+    # 4. Run non-env-mutating integration test binaries in parallel across workers.
+    int_t0 = time.monotonic()
+    max_workers = max(1, min(jobs, len(parallel_int_bins))) if parallel_int_bins else 1
+    print(
+        f"[ci_rust_tests] Running {len(parallel_int_bins)} non-env-mutating integration test binaries "
+        f"across {max_workers} parallel workers...",
+        flush=True,
+    )
+
+    def _run_int(target: str) -> tuple[str, int, int, float]:
+        out, dt = run_cmd(
+            ["cargo", "test", "--release", "--locked", "--test", target],
+            env=env,
+            label=f"integration:{target}",
+        )
+        p, f, ig = parse_test_results(out)
+        if f != 0:
+            raise RuntimeError(f"integration:{target} reported {f} failed tests")
+        return target, p, ig, dt
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_run_int, t) for t in parallel_int_bins]
+        for fut in concurrent.futures.as_completed(futs):
+            target, p, ig, dt = fut.result()
+            total_passed += p
+            total_ignored += ig
+            print(f"  [parallel-int] {target}: {p} passed, {ig} ignored ({dt:.1f}s)", flush=True)
+    print(f"[ci_rust_tests] Parallel integration bucket finished in {time.monotonic() - int_t0:.1f}s", flush=True)
+
+    # 5. Run env-mutating integration test binaries serially with --test-threads=1.
+    for target in serial_int_bins:
+        out, dt = run_cmd(
+            ["cargo", "test", "--release", "--locked", "--test", target, "--", "--test-threads=1"],
+            env=env,
+            label=f"serial-integration:{target}",
+        )
+        p, f, ig = parse_test_results(out)
+        if f != 0:
+            raise RuntimeError(f"serial-integration:{target} reported {f} failed tests")
+        total_passed += p
+        total_ignored += ig
+        print(f"  [serial-int] {target}: {p} passed, {ig} ignored ({dt:.1f}s)", flush=True)
+
+    # 6. Run non-env-mutating `--bin turbo-lean` unit tests in parallel via `-- --skip ...`.
+    skip_args: list[str] = []
+    for pat in BIN_SERIAL_FILTERS:
+        skip_args.extend(["--skip", pat])
+    bin_par_out, bin_par_dt = run_cmd(
+        ["cargo", "test", "--release", "--locked", "--bin", "turbo-lean", "--", *skip_args],
+        env=env,
+        label="bin-unit:parallel",
+    )
+    bp_p, bp_f, bp_ig = parse_test_results(bin_par_out)
+    if bp_f != 0:
+        raise RuntimeError(f"bin-unit:parallel reported {bp_f} failed tests")
+    verify_exact_count("bin-unit:parallel", bp_p + bp_ig, len(exp_bin_par))
+    total_passed += bp_p
+    total_ignored += bp_ig
+    print(f"  [parallel-bin] {bp_p} passed, {bp_ig} ignored ({bin_par_dt:.1f}s)", flush=True)
+
+    # 7. Run env-mutating `--bin turbo-lean` unit tests serially with `-- --test-threads=1`.
+    bin_ser_out, bin_ser_dt = run_cmd(
+        [
+            "cargo", "test", "--release", "--locked", "--bin", "turbo-lean",
+            "--", *BIN_SERIAL_FILTERS, "--test-threads=1",
+        ],
+        env=env,
+        label="bin-unit:serial",
+    )
+    bs_p, bs_f, bs_ig = parse_test_results(bin_ser_out)
+    if bs_f != 0:
+        raise RuntimeError(f"bin-unit:serial reported {bs_f} failed tests")
+    verify_exact_count("bin-unit:serial", bs_p + bs_ig, len(exp_bin_ser))
+    verify_exact_count("bin-unit:total", (bp_p + bp_ig) + (bs_p + bs_ig), expected_bin_total)
+    total_passed += bs_p
+    total_ignored += bs_ig
+    print(f"  [serial-bin] {bs_p} passed, {bs_ig} ignored ({bin_ser_dt:.1f}s)", flush=True)
+
+    # 8. Assert total executed tests across all buckets exactly equals listed workspace total.
+    executed_total = total_passed + total_ignored
+    verify_exact_count("workspace:total", executed_total, expected_workspace_total)
+    total_s = time.monotonic() - overall_t0
+    print(
+        f"[ci_rust_tests] OK: {total_passed} passed, {total_ignored} ignored "
+        f"(total={executed_total} == listed={expected_workspace_total}) in {total_s:.1f}s",
+        flush=True,
+    )
+    return 0
+
+
+class CiRustTestsSelfTest(unittest.TestCase):
+    def test_partition_is_exact_disjoint_cover(self) -> None:
+        sample = [
+            "accelerators::tests::t1",
+            "c_abi::tests::t2",
+            "kernel::tests::t3",
+            "module_builder::dag::tests::t4",
+            "module_builder::tests::t5",
+            "pr_verify::pr_verify_tests::t6",
+            "invocation_receipt_tests::t7",
+            "global_cli_flag_tests::t8",
+            "zygote::worker::pool_queue_tests::t9",
+            "zygote::tests::t10",
+            "matryoshka::tests::t11",
+        ]
+        par, ser = partition_bin_test_names(sample)
+        self.assertEqual(set(par) & set(ser), set())
+        self.assertEqual(set(par) | set(ser), set(sample))
+        self.assertIn("accelerators::tests::t1", par)
+        self.assertIn("module_builder::dag::tests::t4", par)
+        self.assertIn("zygote::worker::pool_queue_tests::t9", par)
+        self.assertIn("pr_verify::pr_verify_tests::t6", ser)
+        self.assertIn("invocation_receipt_tests::t7", ser)
+        self.assertIn("matryoshka::tests::t11", ser)
+
+    def test_count_mismatch_fails_closed(self) -> None:
+        verify_exact_count("ok", 10, 10)
+        with self.assertRaises(RuntimeError):
+            verify_exact_count("drop", 9, 10)
+        with self.assertRaises(RuntimeError):
+            verify_exact_count("dup", 11, 10)
+
+    def test_parse_results_and_list(self) -> None:
+        listed = parse_listed_tests("foo::a: test\nfoo::b: test\n2 tests, 0 benchmarks\n")
+        self.assertEqual(listed, ["foo::a", "foo::b"])
+        out = (
+            "running 5 tests\n"
+            "test result: ok. 4 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s\n"
+        )
+        self.assertEqual(parse_test_results(out), (4, 0, 1))
+        with self.assertRaises(RuntimeError):
+            parse_test_results("no summary here")
+
+    def test_repo_integration_discovery_and_serial_subset(self) -> None:
+        bins = discover_integration_tests()
+        self.assertGreaterEqual(len(bins), 10)
+        self.assertTrue(SERIAL_INTEGRATION_TESTS.issubset(set(bins)))
+        self.assertNotIn("support", bins)
+
+    def test_clean_env_strips_global_rust_test_threads(self) -> None:
+        old = os.environ.get("RUST_TEST_THREADS")
+        os.environ["RUST_TEST_THREADS"] = "1"
+        try:
+            self.assertNotIn("RUST_TEST_THREADS", clean_env())
+        finally:
+            if old is None:
+                os.environ.pop("RUST_TEST_THREADS", None)
+            else:
+                os.environ["RUST_TEST_THREADS"] = old
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--self-test", action="store_true", help="Run unit self-tests without invoking cargo")
+    ap.add_argument(
+        "--jobs",
+        type=int,
+        default=max(1, os.cpu_count() or 4),
+        help="Parallel worker count for non-env-mutating integration test binaries",
+    )
+    args = ap.parse_args()
+    if args.self_test:
+        res = unittest.TextTestRunner(verbosity=2).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(CiRustTestsSelfTest)
+        )
+        return 0 if res.wasSuccessful() else 1
+    return run_suite(args.jobs)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
