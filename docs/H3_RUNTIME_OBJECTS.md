@@ -2176,6 +2176,12 @@ end-to-end lowering of all 9 items + `ByteArray.extract`/`String.fromUTF8!` + ta
 8 `derived`, and 4 `exported_forwarders` (58 `T` symbols, 8 `nm -D` exported symbols) with live C
 ABI probes across all 9 shims and `@lean_native_dec_obj` teardown.
 
+**v4.36.0 basis.** On the pinned `v4.36.0` toolchain this branch targets, eight of the nine shims
+above are reachable. The `String.toUTF8` → `lean_string_to_utf8` row is dead on this basis: core
+implements `String.toUTF8` in Lean (no `@[extern]`), so its init reason reads `leanBody` where
+admission requires `runtimeTable`, and callers fail closed, pinned by
+`Tests/H3BaStrTests.lean:170-173` and `:183-184`.
+
 Measured on pinned `con-leche` (onto Slice 32 v2 `d0ca421f`):
 
 - `rejected`: 556 → 509 (-47; 0 rows lost, 0 regressions, `names_sha256` unchanged).
