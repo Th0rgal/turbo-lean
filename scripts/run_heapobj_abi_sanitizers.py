@@ -163,6 +163,12 @@ def lean_runtime_link_flags(lean_prefix: Path) -> list[str]:
     inc = str(lean_prefix / "include")
     lib_lean = str(lean_prefix / "lib" / "lean")
     lib_root = str(lean_prefix / "lib")
+    cadical_flags = (
+        ["-lcadical"]
+        if (lean_prefix / "lib" / "libcadical.a").is_file()
+        or (lean_prefix / "lib" / "lean" / "libcadical.a").is_file()
+        else []
+    )
     return [
         "-fdata-sections",
         "-ffunction-sections",
@@ -176,6 +182,7 @@ def lean_runtime_link_flags(lean_prefix: Path) -> list[str]:
         "-lleanrt",
         "-lleancpp",
         "-Wl,--end-group",
+        *cadical_flags,
         "-Wl,-Bstatic",
         "-lc++",
         "-lc++abi",
