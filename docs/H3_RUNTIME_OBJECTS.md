@@ -2072,6 +2072,123 @@ Measured on pinned `con-leche` (onto Slice 30 `8a5d2c1b`):
   `Array.instInhabited._redArg`, an `obj` application) now lowers: `rejected` 1,355 → 1,354,
   `lowered_unproved` 284 → 285 (ceiling 284 → 285); c1, c2 and the proved floors are unchanged.
 
+**Slice 32 (Protected-File Batch 1 — `@lean_native_dec_obj` `m_tag ≤ 243`, first-class hosted
+`ByteArray`, and cross-type `setTag`).** Two quorum-approved edits touch the protected backend and
+bridge (`Backend/LLVM.lean`, `IR/RealLCNFBridge.lean`; zero diff on `RealLCNFSemantics.lean`,
+`RealLCNFBridgeProofs.lean`, `NatRuntime.lean`, `Value.lean`):
+
+1. **Non-ctor `@lean_native_dec_obj` dispatch (`Backend/LLVM.lean`)**: When `rc == c` reaches 0 at
+   `%rel:`, `@lean_native_dec_obj` loads byte 7 (`m_tag`) and branches on `icmp ule i8 %t8, 243`
+   (`LeanMaxCtorTag = 243` in `lean.h`):
+   - `m_tag ≤ 243` (`%ctor_rel`): runs the existing ctor object-field decrement loop and
+     `@lean_native_free_obj`.
+   - `m_tag > 243` (`%non_ctor`: `LeanPromise 244`, `Closure 245`, `Array 246`, `StructArray 247`,
+     `ScalarArray`/`ByteArray 248`, `String 249`, `LeanMPZ 250`, …): restores
+     `store i32 1, ptr %o, align 4` (satisfying `lean_dec_ref_cold`'s `m_rc == 1` precondition even
+     for `c > 1` multi-dec) and delegates to `declare extern_weak void @lean_dec_ref_cold(ptr)` when
+     linked against `libleanshared` / `libleanrt.a` (or fails closed via `@abort` in standalone
+     builds with no Lean runtime, never calling raw `free` on `LEAN_SMALL_ALLOCATOR` slabs).
+     Freestanding embedded emission (`emitFreestandingIntrinsics`) emits neither
+     `@lean_native_dec_obj` nor `@lean_dec_ref_cold`.
+2. **Cross-type `setTag` (`IR/RealLCNFBridge.lean`)**: When `ctx.findSiblingCtor? cur cidx = none`
+   (cross-type `reset`/`reuse`), `lowerImpureStepPure` now returns `.ok none` (matching
+   `RealLCNFSemantics.evalStep` identically) and clears `activeCtor` and `excluded` for `objVid` to
+   `none` (so any subsequent scalar projection stays fail-closed). Matching proof branches updated
+   in `Proofs/RealLCNFBridge/{CtorScalarCall,StepMono}.lean`.
+3. **First-class hosted `ByteArray` (`TypesAndSigs.lean`, `RealBridgeCtxAndSlices.lean`,
+   `LibClosureIngest.lean`, `DeclIngestAndValidation.lean`)**: Hosted `ByteArray` return slots are
+   admitted as `some true` (qualifying the declaration as Stage 1D) while `ByteArray` parameters
+   stay `some false` (preserving Stage 1B zero-copy `.sarray .i8` on pure borrowed slice functions),
+   and owned/escaping hosted `ByteArray` parameters and `ByteArray`-parameter `pap` targets across
+   `BoxedWrapper` are admitted (`checkBaBorrowOnlyM` and `papTargetNoBaParamM` lifted on hosted
+   targets). Freestanding embedded targets (`.thumbv6m`, `.thumbv8mMain`, `.riscv32imac`),
+   `FloatArray`, and `@[export]` stay strictly fail-closed.
+
+`Proofs/H3/DecObjBaSetTagBridge.lean` proves 14 registered theorems (15/15 strict-proofs;
+`AxiomAudit`: 1,705 → 1,719; `CertChecker`; `ci_verify.sh`) covering the `@lean_native_dec_obj`
+`m_tag ≤ 243` / `store i32 1` / `@lean_dec_ref_cold` IR invariants, freestanding non-emission,
+cross-type `setTag` lowering and `activeCtor`/`excluded` clearing, and hosted vs embedded
+`ByteArray` slot classification. `Tests/H3DecObjBaSetTagTests.lean` exercises end-to-end hosted
+owned/returned/escaping `ByteArray`, hosted `ByteArray`-param `pap` + `boxedWrapperDeclsM`,
+cross-type `setTag` + post-clear fail-closed `sproj`, LLVM IR checks, and freestanding/`FloatArray`/
+`@[export]` killed mutants. `scripts/h3_runtime_sig_check.py` compiles the actual emitted LLVM IR
+of `@lean_native_dec_obj`, links it against `libleanshared.so` (`nm -D` verifies `lean_dec_ref_cold`),
+and probes `c = 1` and `c = 2` live across `IO.Promise` (`tag = 244`), small/large `ByteArray`
+(`LeanScalarArray`, `tag = 248`), `String` (`tag = 249`), `LeanMPZ` (`tag = 250`), `Closure`
+(`tag = 245`), `Array` (`tag = 246`), nested `malloc` ctor holding a `ByteArray`, scalar, `NULL`,
+and persistent objects.
+
+Measured on pinned `con-leche` (onto Slice 31 `80f3133c`):
+
+- `rejected`: 632 → 556 (-76; 0 rows lost, 0 regressions, 0 status changes among already-lowered).
+- Newly lowered breakdown: `proved_arr` 270 → 274 (+4), `proved_closure` 1,673 → 1,686 (+13),
+  `proved_lib` 455 → 457 (+2), `lowered_unproved` 34,912 → 34,969 (+57; 7,925 → 7,982 without pin
+  tables). `proved` (3,343), `proved_nat` (156), `proved_str` (41), `mutual_cycle` (96) and
+  `timeout` (0) are unchanged.
+- source `fully_lowered`: 1,452 → 1,485 / 1,875 (+33), `fully_proved_with_nat_arr`: 179 → 180 (+1),
+  `fully_proved_with_nat_arr_closure`: 213 → 214 (+1), `fully_proved_with_runtime_shims`: 218 → 219
+  (+1), `fully_proved_with_lib`: 240 → 241 (+1), `partly_lowered`: 277 → 257 (-20).
+- Rejected buckets: `closure_pap` 69 → 54 (-15), `non_scalar_object` 342 → 286 (-56), `other`
+  64 → 57 (-7), `erased_arg` 148 → 149 (+1), `external_call` 9 → 10 (+1).
+- `std_init_data`: 15 declarations now lower (`rejected` 1,354 → 1,339): `proved` 134 → 136 (+2,
+  floor ratcheted 134 → 136) and `lowered_unproved` 285 → 298 (+13, ceiling 285 → 298); c1 and c2
+  are unchanged.
+
+**Slice 33 (`H3.2-BA-STR-PTR`, 0 protected files).** Admits nine hosted `ByteArray` and `String`
+runtime shims in sibling family `Runtime/BaStrRuntime.lean` / `Runtime/BaStrLowering.lean` (keeping
+`BaSym`/`StrSym` and all six protected files unchanged; every heap return is a `ByteArray` `tag = 248`
+or `String` `tag = 249` strictly above `LeanMaxCtorTag = 243`, released safely via `@lean_dec_ref_cold`):
+
+1. **Five direct exported `libleanshared` forwarders** (all verified `T` in `nm -D libleanshared.so`):
+   - `ByteArray.push` → `lean_byte_array_push(lean_obj_arg, uint8_t) → lean_obj_res` (`lean.h:1310`,
+     borrows `[false, false]`).
+   - `String.toUTF8` → `lean_string_to_utf8(b_lean_obj_arg) → lean_obj_res` (borrows `[true]`; strips
+     the trailing NUL terminator, verified live on `""` and multibyte UTF-8).
+   - `ByteArray.copySlice` → `lean_byte_array_copy_slice(b_lean_obj_arg, lean_obj_arg ×4, uint8_t) → lean_obj_res`
+     (exact borrows `[true, false, false, false, false, false]`; unblocks `lean_body` `ByteArray.extract`).
+   - `ByteArray.validateUTF8` → `lean_string_validate_utf8(b_lean_obj_arg) → uint8_t` (borrows `[true]`;
+     unblocks `lean_body` `String.validateUTF8`).
+   - `String.ofByteArray` → `lean_string_from_utf8_unchecked(lean_obj_arg) → lean_obj_res` (drops
+     trailing erased proof `isValidUTF8 : lcErased` via `erasedDropCallees`; unblocks `String.fromUTF8!`).
+2. **Three thin C shims for `static inline` `lean.h` helpers** (checked mechanically by `sig_disagreements`):
+   - `ByteArray.set!` → `lean_native_rt_byte_array_set` calling `lean_byte_array_set` (`lean.h:1319`;
+     borrows `[false, true, false]`, OOB returns `a` unchanged).
+   - `String.decodeChar` / `String.Pos.Raw.get'` → `lean_native_rt_string_utf8_get_fast` calling
+     `lean_string_utf8_get_fast` (`lean.h:1463`; borrows `[true, true]` + required trailing erased
+     proof dropped via `erasedDropCallees`, returns `UInt32`).
+   - `String.Pos.next` / `String.Pos.Raw.next'` → `lean_native_rt_string_utf8_next_fast` calling
+     `lean_string_utf8_next_fast` (`lean.h:1481`; borrows `[true, true]` + required trailing erased
+     proof dropped via `erasedDropCallees`, returns `.taggedPtr` boxed `Nat`, never unboxed `i64`).
+3. **Target-split `ByteArray.isEmpty`**:
+   - Freestanding embedded targets and Stage 1B `.sarray .i8` slice functions rewrite `ByteArray.isEmpty`
+     via `normalizeSliceByteArrayIsEmpty` to zero-copy `ByteArray.usize` + `USize.decEq _ 0` (no heap,
+     no runtime call).
+   - Hosted Stage 1D (`!sliceInScope && !arch.isFreestandingEmbedded`) calls derived shim
+     `lean_native_rt_byte_array_is_empty(b_lean_obj_arg)` (`lean_sarray_size(a0) == 0 ? 1 : 0`,
+     comparing raw `size_t` to `0`, never a boxed `Nat` to raw `0`). All `ByteArray`-involving shims
+     enforce the `!sliceInScope && !arch.isFreestandingEmbedded` guard.
+
+`ptrAddrUnsafe` stays excluded by standing H3 policy; `String.toList` and `Array.get!Internal`
+remain deferred. `Proofs/H3/BaStrBridge.lean` proves 27 registered theorems (27/27 strict-proofs;
+`AxiomAudit`: 1,719 → 1,746; `CertChecker`; `ci_verify.sh`). `Tests/H3BaStrTests.lean` covers
+end-to-end lowering of all 9 items + `ByteArray.extract`/`String.fromUTF8!` + target-split
+`ByteArray.isEmpty` + killed mutants. `scripts/h3_runtime_sig_check.py` checks 46 `entries`,
+8 `derived`, and 4 `exported_forwarders` (58 `T` symbols, 8 `nm -D` exported symbols) with live C
+ABI probes across all 9 shims and `@lean_native_dec_obj` teardown.
+
+Measured on pinned `con-leche` (onto Slice 32 v2 `d0ca421f`):
+
+- `rejected`: 556 → 509 (-47; 0 rows lost, 0 regressions, `names_sha256` unchanged).
+- Newly lowered breakdown: `proved_str` 41 → 48 (+7), `proved_lib` 457 → 458 (+1),
+  `lowered_unproved` 34,969 → 35,008 (+39; 7,982 → 8,021 without pin tables). `proved` (3,343),
+  `proved_nat` (156), `proved_arr` (274), `proved_closure` (1,686), `mutual_cycle` (96) and
+  `timeout` (0) are unchanged.
+- source `fully_lowered`: 1,485 → 1,517 / 1,875 (+32), `fully_proved_with_runtime_shims`:
+  219 → 223 (+4), `fully_proved_with_lib`: 241 → 246 (+5), `partly_lowered`: 257 → 241 (-16).
+- Rejected buckets: `non_scalar_object` 286 → 240 (-46), `external_call` 10 → 9 (-1); others unchanged.
+- `std_init_data`: 2 declarations now lower (`rejected` 1,339 → 1,337) and move to
+  `lowered_unproved` (298 → 300, ceiling 298 → 300); c1, c2 and proved floors are unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

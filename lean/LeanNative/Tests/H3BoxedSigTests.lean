@@ -178,12 +178,14 @@ private def listOf (e : Expr) : Expr := mkApp (mkConst ``List [0]) e
   let env ← getEnv
   let pair := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``UInt64) (mkConst ``UInt64)
   expect (stage1DSigSlotClass env .x86_64 pair false true == some false) "a scalar pair stays heap-free"
-  -- H3.2-BA-SIG (Slice 27): a hosted `ByteArray` parameter is a boxed heap-free slot; a return and
-  -- a freestanding embedded slot stay inadmissible.
+  -- H3.2-BA-SIG (Slice 27) / Slice 32: hosted `ByteArray` parameter is `some false`, hosted return
+  -- is `some true`; freestanding embedded targets stay inadmissible.
   expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) false true == some false)
     "a hosted ByteArray parameter slot"
-  expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) false true (isRet := true) == none)
-    "a ByteArray return slot stays inadmissible"
+  expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) false true (isRet := true) == some true)
+    "a hosted ByteArray return slot"
+  expect (stage1DSigSlotClass env .riscv32imac (mkConst ``ByteArray) false true (isRet := true) == none)
+    "an embedded ByteArray return slot stays inadmissible"
   expect (stage1DSigSlotClass env .riscv32imac (mkConst ``ByteArray) false true == none)
     "an embedded ByteArray slot stays inadmissible"
   expect ((← sigClass ``polyBytes false true) == some true) "polyBytes is heap through its List α"

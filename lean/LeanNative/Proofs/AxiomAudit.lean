@@ -28,6 +28,8 @@ import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.ExprDataBridge
 import LeanNative.Proofs.H3.PanicDefaultsBridge
+import LeanNative.Proofs.H3.DecObjBaSetTagBridge
+import LeanNative.Proofs.H3.BaStrBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1668,9 +1670,50 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_box_rejected
   , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nullary_rejected
   , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nat_proj_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_declares_dec_ref_cold
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_dec_obj_checks_tag_243
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_dec_obj_restores_rc_one
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_freestanding_no_dec_obj_or_cold
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.setActiveCtorOpt_none_clears_both
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.lowerSetTag_crossType_clears_activeCtor
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.lowerSetTag_nonHeap_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_hosted_ret
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_embedded_ret_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_allowBoxed_false_ret_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_ret_obj
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_ret_arm64_obj
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_param_still_false
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.stage1DQualifies_ba_ret_vs_param
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrSym_find_shim
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.BaStrBridge.funcsRel_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.lowerRealLCNFDecl_sound_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.rtPanicNullaryBridgeFuncTable_bastr_none
+  , ``LeanNative.Proofs.H3.BaStrBridge.funcsRel_rt_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.lowerRealLCNFDecl_sound_rt_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.libSymbol_ne_baStr
+  , ``LeanNative.Proofs.H3.BaStrBridge.rtBaStrBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.BaStrBridge.lowerRealLCNFDecl_sound_lib_rt_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrLCNF_closed
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrLCNF_shims
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_copySlice_borrows_exact
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_trailing_proof_required
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_admit_exact
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_posNext_retTy_tagged
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_sliceGuard_needsBoxedBa
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_readOnly_pure
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_byteArrayIsEmpty_spec
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_byteArraySet_oob_unchanged
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_stringFromUtf8Unchecked_invalid_rejected
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_stringUtf8NextFast_tagged
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_arity_rejected
   ]
 
-#guard auditedTheoremNames.length == 1705
+#guard auditedTheoremNames.length == 1746
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

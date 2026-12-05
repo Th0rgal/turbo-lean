@@ -32,6 +32,14 @@
    `lean.h` prototype; built from `lean_unbox` / `lean_uint64_mix_hash`) agree with the exported
    `libleanshared` symbols they replace (`exported`, checked with `nm -D`) on a fixed pseudo-random
    differential (in-range arguments, depth edges `0/254/255`).
+12. H3.2-BA-STR-PTR (Slice 33): four `lean.h` forwarders (`byte_array_push`, `byte_array_set`,
+   `string_utf8_get_fast`, `string_utf8_next_fast`), four direct exported `libleanshared`
+   forwarders (`string_to_utf8`, `byte_array_copy_slice`, `string_validate_utf8`,
+   `string_from_utf8_unchecked`, checked via `exported_forwarders` + `nm -D`), and the derived
+   `lean_native_rt_byte_array_is_empty` (`uses: lean_sarray_size`). Live ABI probes verify empty &
+   multibyte UTF-8 NUL stripping, `validateUTF8`, `ofByteArray`, `push`, in-bounds/OOB `set!`,
+   `copySlice` (exact=0/1, aliasing, OOB), `utf8_get_fast`, `utf8_next_fast` (tagged Nat return),
+   `isEmpty`, and `@lean_native_dec_obj` teardown.
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -68,6 +76,7 @@ PROBE_C = r"""
 #include <lean/lean.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 void lean_initialize_runtime_module(void);
 lean_obj_res lean_system_platform_nbits(lean_obj_arg);
 uint64_t lean_expr_mk_data(uint64_t, lean_obj_arg, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t);
@@ -78,6 +87,9 @@ static uint64_t probe_rnd(void) {
   probe_rnd_s ^= probe_rnd_s << 13; probe_rnd_s ^= probe_rnd_s >> 7; probe_rnd_s ^= probe_rnd_s << 17;
   return probe_rnd_s;
 }
+extern void lean_native_dec_obj(lean_object *o, uint64_t c);
+extern lean_obj_res lean_io_promise_new(void);
+static lean_obj_res probe_dummy_fn(lean_obj_arg x) { return x; }
 %(protos)s
 int main(void) {
   lean_initialize_runtime_module();
@@ -177,6 +189,138 @@ int main(void) {
     for (int j = 0; j < 3; j++)
       if (lean_native_rt_expr_mk_app_data(edges[i] << 32, edges[j] << 32) !=
           lean_expr_mk_app_data(edges[i] << 32, edges[j] << 32)) return 34;
+  /* Slice 32: live @lean_native_dec_obj probe (c = 1 and c = 2) on IO.Promise (tag 244),
+     small/large ByteArray (tag 248), String (tag 249), big Nat / LeanMPZ (tag 250),
+     Closure (tag 245), Array (tag 246), nested malloc ctor, scalar, NULL, persistent. */
+  if (LeanMaxCtorTag != 243 || LeanPromise != 244 || LeanScalarArray != 248) return 38;
+  lean_init_task_manager();
+  lean_native_dec_obj(NULL, 1);
+  lean_native_dec_obj(lean_box(42), 1);
+  lean_object *pers = (lean_object *)calloc(1, 16);
+  pers->m_rc = 0; pers->m_cs_sz = 16; pers->m_other = 0; pers->m_tag = 0;
+  lean_native_dec_obj(pers, 1);
+  free(pers);
+  for (int iter = 0; iter < 64; iter++) {
+    for (int k = 0; k < 2; k++) {
+      uint64_t dc = (uint64_t)(k + 1);
+      lean_object *pr = lean_io_promise_new();
+      if (lean_is_scalar(pr) || lean_ptr_tag(pr) != LeanPromise) return 39;
+      if (dc == 2) lean_inc_ref(pr);
+      lean_native_dec_obj(pr, dc);
+      lean_object *ba_s = lean_mk_empty_byte_array(lean_box(0));
+      if (dc == 2) lean_inc_ref(ba_s);
+      lean_native_dec_obj(ba_s, dc);
+      lean_object *ba_l = lean_alloc_sarray(1, 4096, 4096);
+      if (dc == 2) lean_inc_ref(ba_l);
+      lean_native_dec_obj(ba_l, dc);
+      lean_object *st = lean_mk_string("slice32_dec_obj_probe_string");
+      if (dc == 2) lean_inc_ref(st);
+      lean_native_dec_obj(st, dc);
+      lean_object *bn = lean_cstr_to_nat("1234567890123456789012345678901234567890");
+      if (dc == 2) lean_inc_ref(bn);
+      lean_native_dec_obj(bn, dc);
+      lean_object *cl_ba = lean_mk_empty_byte_array(lean_box(0));
+      lean_object *cl = lean_alloc_closure((void *)probe_dummy_fn, 2, 1);
+      lean_closure_set(cl, 0, cl_ba);
+      if (dc == 2) lean_inc_ref(cl);
+      lean_native_dec_obj(cl, dc);
+      lean_object *ar = lean_mk_empty_array();
+      ar = lean_array_push(ar, lean_mk_empty_byte_array(lean_box(0)));
+      if (dc == 2) lean_inc_ref(ar);
+      lean_native_dec_obj(ar, dc);
+      lean_object *inner_ba = lean_mk_empty_byte_array(lean_box(0));
+      lean_object *ct = (lean_object *)calloc(1, 16);
+      ct->m_rc = (int)dc; ct->m_cs_sz = 16; ct->m_other = 1; ct->m_tag = 0;
+      lean_ctor_set(ct, 0, inner_ba);
+      lean_native_dec_obj(ct, dc);
+    }
+  }
+  lean_finalize_task_manager();
+  /* Slice 33 (H3.2-BA-STR-PTR): live C ABI probes for all 9 hosted ByteArray / String shims. */
+  {
+    /* 1. ByteArray.isEmpty + ByteArray.push */
+    lean_object *ba0 = lean_native_rt_byte_array_empty();
+    if (lean_native_rt_byte_array_is_empty(ba0) != 1 || !lean_is_exclusive(ba0)) return 40;
+    ba0 = lean_native_rt_byte_array_push(ba0, 0x41);
+    ba0 = lean_native_rt_byte_array_push(ba0, 0x42);
+    ba0 = lean_native_rt_byte_array_push(ba0, 0x43);
+    if (lean_native_rt_byte_array_is_empty(ba0) != 0 || !lean_is_exclusive(ba0)) return 41;
+    if (lean_sarray_size(ba0) != 3) return 42;
+    if (lean_sarray_cptr(ba0)[0] != 0x41 || lean_sarray_cptr(ba0)[1] != 0x42 ||
+        lean_sarray_cptr(ba0)[2] != 0x43) return 43;
+    /* 2. ByteArray.set! (in-bounds, OOB scalar, OOB big Nat) */
+    ba0 = lean_native_rt_byte_array_set(ba0, lean_box(1), 0x7a);
+    if (lean_sarray_cptr(ba0)[1] != 0x7a || lean_sarray_cptr(ba0)[0] != 0x41 ||
+        lean_sarray_cptr(ba0)[2] != 0x43) return 44;
+    lean_object *ba0_oob = lean_native_rt_byte_array_set(ba0, lean_box(99), 0x00);
+    if (ba0_oob != ba0 || lean_sarray_cptr(ba0_oob)[1] != 0x7a) return 45;
+    lean_object *big_idx = lean_cstr_to_nat("1234567890123456789012345678901234567890");
+    lean_object *ba0_big = lean_native_rt_byte_array_set(ba0_oob, big_idx, 0x00);
+    if (ba0_big != ba0_oob || !lean_is_exclusive(big_idx)) return 46;
+    lean_dec(big_idx);
+    /* 3. ByteArray.copySlice (normal, exact=0/1, OOB, aliasing) */
+    lean_object *dst0 = lean_native_rt_byte_array_empty();
+    dst0 = lean_native_rt_byte_array_copy_slice(ba0_big, lean_box(1), dst0, lean_box(0), lean_box(2), 1);
+    if (lean_sarray_size(dst0) != 2 || lean_sarray_cptr(dst0)[0] != 0x7a ||
+        lean_sarray_cptr(dst0)[1] != 0x43 || !lean_is_exclusive(ba0_big)) return 47;
+    lean_object *dst1 = lean_native_rt_byte_array_empty();
+    dst1 = lean_native_rt_byte_array_copy_slice(ba0_big, lean_box(0), dst1, lean_box(0), lean_box(3), 0);
+    if (lean_sarray_size(dst1) != 3 || lean_sarray_cptr(dst1)[0] != 0x41 ||
+        lean_sarray_cptr(dst1)[2] != 0x43) return 48;
+    /* OOB srcOff returns dest unchanged */
+    dst1 = lean_native_rt_byte_array_copy_slice(ba0_big, lean_box(99), dst1, lean_box(0), lean_box(2), 1);
+    if (lean_sarray_size(dst1) != 3 || lean_sarray_cptr(dst1)[0] != 0x41) return 49;
+    /* Aliasing: src == dest with shared RC */
+    lean_inc(dst1);
+    lean_object *aliased = lean_native_rt_byte_array_copy_slice(dst1, lean_box(1), dst1, lean_box(0), lean_box(2), 1);
+    if (lean_sarray_size(aliased) != 3 || lean_sarray_cptr(aliased)[0] != 0x7a ||
+        lean_sarray_cptr(aliased)[1] != 0x43 || lean_sarray_cptr(aliased)[2] != 0x43) return 50;
+    if (!lean_is_exclusive(dst1)) return 51;
+    lean_native_dec_obj(aliased, 1);
+    lean_native_dec_obj(dst1, 1);
+    lean_native_dec_obj(dst0, 1);
+    lean_native_dec_obj(ba0_big, 1);
+    /* 4. String.toUTF8 ("" and multibyte UTF-8 NUL stripping) + validateUTF8 + ofByteArray */
+    lean_object *s_empty = lean_mk_string("");
+    lean_object *ba_empty = lean_native_rt_string_to_utf8(s_empty);
+    if (lean_sarray_size(ba_empty) != 0 || lean_native_rt_byte_array_is_empty(ba_empty) != 1) return 52;
+    if (lean_native_rt_string_validate_utf8(ba_empty) != 1) return 53;
+    lean_object *s_empty_rt = lean_native_rt_string_from_utf8_unchecked(ba_empty);
+    if (strcmp(lean_string_cstr(s_empty_rt), "") != 0 || lean_string_size(s_empty_rt) != 1 ||
+        lean_string_len(s_empty_rt) != 0) return 54;
+    lean_native_dec_obj(s_empty_rt, 1);
+    lean_native_dec_obj(s_empty, 1);
+    /* Multibyte UTF-8: "h\xc3\xa9llo \xf0\x9f\x9a\x80" = 11 UTF-8 bytes, 7 Unicode scalars */
+    const char *mb = "h\xc3\xa9llo \xf0\x9f\x9a\x80";
+    lean_object *s_mb = lean_mk_string(mb);
+    lean_object *ba_mb = lean_native_rt_string_to_utf8(s_mb);
+    if (!lean_is_exclusive(s_mb)) return 55;
+    if (lean_sarray_size(ba_mb) != 11) return 56;
+    if (memcmp(lean_sarray_cptr(ba_mb), mb, 11) != 0) return 57;
+    if (lean_native_rt_string_validate_utf8(ba_mb) != 1 || !lean_is_exclusive(ba_mb)) return 58;
+    lean_object *s_mb_rt = lean_native_rt_string_from_utf8_unchecked(ba_mb);
+    if (strcmp(lean_string_cstr(s_mb_rt), mb) != 0 || lean_string_size(s_mb_rt) != 12 ||
+        lean_string_len(s_mb_rt) != 7) return 59;
+    /* Invalid UTF-8 rejected by validateUTF8 */
+    lean_object *ba_bad = lean_native_rt_byte_array_empty();
+    ba_bad = lean_native_rt_byte_array_push(ba_bad, 0xff);
+    ba_bad = lean_native_rt_byte_array_push(ba_bad, 0xfe);
+    if (lean_native_rt_string_validate_utf8(ba_bad) != 0 || !lean_is_exclusive(ba_bad)) return 60;
+    lean_native_dec_obj(ba_bad, 1);
+    /* 5. String.decodeChar (utf8_get_fast) + String.Pos.next (utf8_next_fast, tagged Nat) */
+    if (lean_native_rt_string_utf8_get_fast(s_mb_rt, lean_box(0)) != 0x68u) return 61;
+    if (lean_native_rt_string_utf8_get_fast(s_mb_rt, lean_box(1)) != 0x00e9u) return 62;
+    if (lean_native_rt_string_utf8_get_fast(s_mb_rt, lean_box(7)) != 0x1f680u) return 63;
+    lean_object *nx0 = lean_native_rt_string_utf8_next_fast(s_mb_rt, lean_box(0));
+    lean_object *nx1 = lean_native_rt_string_utf8_next_fast(s_mb_rt, lean_box(1));
+    lean_object *nx7 = lean_native_rt_string_utf8_next_fast(s_mb_rt, lean_box(7));
+    if (!lean_is_scalar(nx0) || lean_unbox(nx0) != 1) return 64;
+    if (!lean_is_scalar(nx1) || lean_unbox(nx1) != 3) return 65;
+    if (!lean_is_scalar(nx7) || lean_unbox(nx7) != 11) return 66;
+    if (!lean_is_exclusive(s_mb_rt)) return 67;
+    lean_native_dec_obj(s_mb_rt, 1);
+    lean_native_dec_obj(s_mb, 1);
+  }
   puts("ABI_PROBE_OK");
   return 0;
 }
@@ -276,8 +420,35 @@ def find_clang() -> tuple[str, list[str]] | None:
     return clang, extra
 
 
+def emit_dec_obj_llvm_ir(td: str) -> str:
+    """Emit the actual LLVM runtime helpers from LeanNative.Backend.LLVM for the live dec_obj probe."""
+    env = {**os.environ, "SANDBOXED_ALLOW_RAW_LAKE": "1"}
+    snippet_file = Path(td, "emit_dec_obj.lean")
+    snippet_file.write_text(
+        "import LeanNative.Backend.LLVM\n"
+        "open LeanNative.IR in\n"
+        "def main : IO Unit := do\n"
+        "  let d : LNIRDecl := { name := \"probe_noop\", "
+        "params := [{ id := 0, name := \"x\", ty := .i64 }], retTy := .i64, "
+        "body := .ret 0, assurance := .tested }\n"
+        "  IO.println (LeanNative.Backend.LLVM.emitLLVMOptimized "
+        "{ moduleName := \"dec_obj_probe\", decls := [d] })\n"
+    )
+    out = subprocess.run(["lake", "env", "lean", "--run", str(snippet_file)], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
+def exported_forwarder_disagreements(exported_fwds: list[dict], protos: dict) -> list[str]:
+    """Direct exported `libleanshared` forwarders have no `lean.h` prototype; if one ever
+    appears in `lean.h`, require full signature compatibility with it."""
+    present = [e for e in exported_fwds if e["sym"] in protos]
+    return sig_disagreements(present, protos)
+
+
 def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
-                      derived: list[dict] = ()) -> list[str]:
+                      derived: list[dict] = (), lean_bin_clang: Path | None = None,
+                      exported_fwds: list[dict] = ()) -> list[str]:
     done = []
     with tempfile.TemporaryDirectory() as td:
         src, obj = Path(td, "lean_native_rt.c"), Path(td, "lean_native_rt.o")
@@ -299,29 +470,39 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         defined = {ln.split()[-1] for ln in nm.splitlines() if " T " in ln}
         missing = [e["shim"] for e in entries if e["shim"] not in defined]
         missing += [e["shim"] for e in derived if e["shim"] not in defined]
+        missing += [e["shim"] for e in exported_fwds if e["shim"] not in defined]
         if missing:
             fail(f"shim symbols not defined: {missing}")
         done.append(f"nm {len(defined)} T symbols")
-        exported = [e["exported"] for e in derived if "exported" in e]
+        exported = ([e["exported"] for e in derived if "exported" in e] +
+                    [e["sym"] for e in exported_fwds] + ["lean_dec_ref_cold"])
         if exported:
             dyn = subprocess.run(["nm", "-D", "--defined-only", str(lib / "libleanshared.so")], check=True,
                                  capture_output=True, text=True).stdout
             dyn_t = {ln.split()[-1] for ln in dyn.splitlines() if " T " in ln}
             gone = [s for s in exported if s not in dyn_t]
             if gone:
-                fail(f"derived shims replace symbols libleanshared does not export: {gone}")
+                fail(f"shims reference symbols libleanshared does not export: {gone}")
             done.append(f"nm -D {len(exported)} exported")
+        ll_clang = (str(lean_bin_clang) if lean_bin_clang and lean_bin_clang.exists()
+                    else (clang_info[0] if clang_info else None))
+        if not ll_clang:
+            fail("no clang binary available to compile emitted LLVM @lean_native_dec_obj IR")
+        dec_ll, dec_obj = Path(td, "dec_obj.ll"), Path(td, "dec_obj.o")
+        dec_ll.write_text(emit_dec_obj_llvm_ir(td))
+        subprocess.run([ll_clang, "-c", "-O2", "-Wno-override-module", str(dec_ll), "-o", str(dec_obj)],
+                       check=True)
         protos = "\n".join(ln for ln in shim.splitlines()
                            if ln.startswith("LEAN_EXPORT") and ln.endswith(");"))
         probe = Path(td, "probe.c")
         probe.write_text(PROBE_C % {"protos": protos})
         exe = Path(td, "probe")
-        subprocess.run(["cc", *CFLAGS, f"-I{inc}", str(probe), str(obj), f"-L{lib}",
+        subprocess.run(["cc", *CFLAGS, f"-I{inc}", str(probe), str(obj), str(dec_obj), f"-L{lib}",
                         "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe)], check=True)
         out = subprocess.run([str(exe)], capture_output=True, text=True)
         if out.returncode != 0 or "ABI_PROBE_OK" not in out.stdout:
-            fail(f"ABI probe failed rc={out.returncode}")
-        done.append("ABI probe")
+            fail(f"ABI probe failed rc={out.returncode} stderr={out.stderr}")
+        done.append("ABI probe (+live LLVM dec_obj)")
     return done
 
 
@@ -356,7 +537,10 @@ def main() -> None:
     prefix = lean_prefix()
     protos = header_protos((prefix / "include/lean/lean.h").read_text())
     derived = table.get("derived", [])
-    bad = sig_disagreements(entries, protos) + derived_disagreements(derived, protos)
+    exported_fwds = table.get("exported_forwarders", [])
+    bad = (sig_disagreements(entries, protos) +
+           derived_disagreements(derived, protos) +
+           exported_forwarder_disagreements(exported_fwds, protos))
     if bad:
         fail("lean.h signature disagreements:\n  " + "\n  ".join(bad))
     if args.self_test:
@@ -366,10 +550,13 @@ def main() -> None:
         SHIM_PATH.write_text(shim)
     elif not SHIM_PATH.exists() or SHIM_PATH.read_text() != shim:
         fail(f"{SHIM_PATH.relative_to(ROOT)} is stale; run with --write")
-    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean", derived)
-    receipt = {"entries": len(entries), "derived": len(derived), "sig_disagreements": 0, "checks": done}
+    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean", derived,
+                             prefix / "bin/clang", exported_fwds)
+    receipt = {"entries": len(entries), "derived": len(derived),
+               "exported_forwarders": len(exported_fwds), "sig_disagreements": 0, "checks": done}
     print(json.dumps(receipt) if args.json else
-          f"[h3-runtime-sig-check] OK: {len(entries)} entries, {len(derived)} derived, 0 disagreements; " +
+          f"[h3-runtime-sig-check] OK: {len(entries)} entries, {len(derived)} derived, " +
+          f"{len(exported_fwds)} exported_forwarders, 0 disagreements; " +
           ", ".join(done))
 
 

@@ -373,6 +373,25 @@ def verifiedTheoremRegistry : List String :=
     "fusePanicLet?_some", "fusePanicLet?_unrecorded", "fusePanicLet?_other_callee", "fusePanicLet?_arity",
     "panicObjDefault_admits", "panicObjDefault_box_rejected", "panicObjDefault_nullary_rejected",
     "panicObjDefault_nat_proj_rejected"]
+  let decObjBaSetTagBridge := [
+    "llvm_hosted_declares_dec_ref_cold", "llvm_hosted_dec_obj_checks_tag_243",
+    "llvm_hosted_dec_obj_restores_rc_one", "llvm_freestanding_no_dec_obj_or_cold",
+    "setActiveCtorOpt_none_clears_both", "lowerSetTag_crossType_clears_activeCtor",
+    "lowerSetTag_nonHeap_rejected", "baSlot_hosted_ret", "baSlot_embedded_ret_rejected",
+    "baSlot_allowBoxed_false_ret_rejected", "aux_ba_ret_obj", "aux_ba_ret_arm64_obj",
+    "aux_ba_param_still_false", "stage1DQualifies_ba_ret_vs_param"]
+  let baStrBridge := [
+    "baStrSym_shim_not_builtin", "baStrSym_find_shim", "baStrBridgeFuncTable_sym",
+    "baStrBridgeFuncTable_shim", "funcsRel_bastr", "lowerRealLCNFDecl_sound_bastr",
+    "rtPanicNullaryBridgeFuncTable_bastr_none", "funcsRel_rt_bastr",
+    "lowerRealLCNFDecl_sound_rt_bastr", "libSymbol_ne_baStr", "rtBaStrBridgeFuncTable_lib_none",
+    "lowerRealLCNFDecl_sound_lib_rt_bastr", "baStrLCNF_closed", "baStrLCNF_shims",
+    "baStr_copySlice_borrows_exact", "baStr_ownership_mutant_rejected",
+    "baStr_symbol_mutant_rejected", "baStr_trailing_proof_required", "baStr_admit_exact",
+    "baStr_posNext_retTy_tagged", "baStr_sliceGuard_needsBoxedBa", "baStr_readOnly_pure",
+    "baStr_byteArrayIsEmpty_spec", "baStr_byteArraySet_oob_unchanged",
+    "baStr_stringFromUtf8Unchecked_invalid_rejected", "baStr_stringUtf8NextFast_tagged",
+    "baStr_arity_rejected"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -471,6 +490,8 @@ def verifiedTheoremRegistry : List String :=
   (propSigBridge.map ("LeanNative.Proofs.H3.PropSigBridge." ++ ·)) ++
   (papLibBridge.map ("LeanNative.Proofs.H3.PapLibBridge." ++ ·)) ++
   (panicDefaultsBridge.map ("LeanNative.Proofs.H3.PanicDefaultsBridge." ++ ·)) ++
+  (decObjBaSetTagBridge.map ("LeanNative.Proofs.H3.DecObjBaSetTagBridge." ++ ·)) ++
+  (baStrBridge.map ("LeanNative.Proofs.H3.BaStrBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

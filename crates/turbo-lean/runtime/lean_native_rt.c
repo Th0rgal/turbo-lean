@@ -7,6 +7,11 @@
 extern "C" {
 #endif
 
+extern lean_obj_res lean_string_to_utf8(b_lean_obj_arg a0);
+extern lean_obj_res lean_byte_array_copy_slice(b_lean_obj_arg a0, lean_obj_arg a1, lean_obj_arg a2, lean_obj_arg a3, lean_obj_arg a4, uint8_t a5);
+extern uint8_t lean_string_validate_utf8(b_lean_obj_arg a0);
+extern lean_obj_res lean_string_from_utf8_unchecked(lean_obj_arg a0);
+
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0);
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0);
 LEAN_EXPORT uint8_t lean_native_rt_is_scalar(b_lean_obj_arg a0);
@@ -56,6 +61,15 @@ LEAN_EXPORT uint64_t lean_native_rt_expr_mk_data(uint64_t a0, lean_obj_arg a1, u
 LEAN_EXPORT uint64_t lean_native_rt_level_mk_data(uint64_t a0, lean_obj_arg a1, uint8_t a2, uint8_t a3);
 LEAN_EXPORT uint64_t lean_native_rt_expr_mk_app_data(uint64_t a0, uint64_t a1);
 LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_nullary(b_lean_obj_arg a0, lean_obj_arg a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_push(lean_obj_arg a0, uint8_t a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_string_to_utf8(b_lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_copy_slice(b_lean_obj_arg a0, lean_obj_arg a1, lean_obj_arg a2, lean_obj_arg a3, lean_obj_arg a4, uint8_t a5);
+LEAN_EXPORT uint8_t lean_native_rt_string_validate_utf8(b_lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_string_from_utf8_unchecked(lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_set(lean_obj_arg a0, b_lean_obj_arg a1, uint8_t a2);
+LEAN_EXPORT uint32_t lean_native_rt_string_utf8_get_fast(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_string_utf8_next_fast(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT uint8_t lean_native_rt_byte_array_is_empty(b_lean_obj_arg a0);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }
@@ -106,6 +120,15 @@ LEAN_EXPORT uint64_t lean_native_rt_expr_mk_data(uint64_t a0, lean_obj_arg a1, u
 LEAN_EXPORT uint64_t lean_native_rt_level_mk_data(uint64_t a0, lean_obj_arg a1, uint8_t a2, uint8_t a3) { if (!lean_is_scalar(a1) || lean_unbox(a1) >= ((size_t)1 << 24) || (a2 | a3) > 1) lean_internal_panic("lean_native_rt_level_mk_data: argument out of range"); return (a0 & 0xffffffffULL) | ((uint64_t)a2 << 32) | ((uint64_t)a3 << 33) | ((uint64_t)lean_unbox(a1) << 40); }
 LEAN_EXPORT uint64_t lean_native_rt_expr_mk_app_data(uint64_t a0, uint64_t a1) { uint64_t df = (a0 >> 32) & 0xff, da = (a1 >> 32) & 0xff; uint64_t d = df < da ? da : df; if (d > 254) d = 254; uint64_t rf = a0 >> 44, ra = a1 >> 44; return (lean_uint64_mix_hash(a0, a1) & 0xffffffffULL) | ((d + 1) << 32) | ((a0 | a1) & 0x00000f0000000000ULL) | ((rf < ra ? ra : rf) << 44); }
 LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_nullary(b_lean_obj_arg a0, lean_obj_arg a1) { (void)lean_panic_fn(lean_box(0), a1); return a0; }
+LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_push(lean_obj_arg a0, uint8_t a1) { return lean_byte_array_push(a0, a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_string_to_utf8(b_lean_obj_arg a0) { return lean_string_to_utf8(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_copy_slice(b_lean_obj_arg a0, lean_obj_arg a1, lean_obj_arg a2, lean_obj_arg a3, lean_obj_arg a4, uint8_t a5) { return lean_byte_array_copy_slice(a0, a1, a2, a3, a4, a5); }
+LEAN_EXPORT uint8_t lean_native_rt_string_validate_utf8(b_lean_obj_arg a0) { return lean_string_validate_utf8(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_string_from_utf8_unchecked(lean_obj_arg a0) { return lean_string_from_utf8_unchecked(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_set(lean_obj_arg a0, b_lean_obj_arg a1, uint8_t a2) { return lean_byte_array_set(a0, a1, a2); }
+LEAN_EXPORT uint32_t lean_native_rt_string_utf8_get_fast(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_string_utf8_get_fast(a0, a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_string_utf8_next_fast(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_string_utf8_next_fast(a0, a1); }
+LEAN_EXPORT uint8_t lean_native_rt_byte_array_is_empty(b_lean_obj_arg a0) { return lean_sarray_size(a0) == 0 ? 1 : 0; }
 
 #ifdef __cplusplus
 }

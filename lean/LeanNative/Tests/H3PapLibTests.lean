@@ -342,7 +342,9 @@ private def sampleArity : Name → Option Nat
   | .ok _ => throwError "mutant mutPapArraySize must be rejected"
   | .error _ => pure ()
 
-  -- M4: `ByteArray` parameter (direct and `abbrev` alias) rejected across `BoxedWrapper`.
+  -- M4: `papTargetNoBaParamM` still detects direct and `abbrev` `ByteArray` params (used on
+  -- freestanding embedded targets); on hosted targets (Slice 32), `ByteArray`-param `pap` targets
+  -- are safely lowered via `@lean_native_dec_obj` (`m_tag ≤ 244` -> `@lean_dec_ref_cold`).
   expect (!(← papTargetNoBaParamM ``takesBa 2)) "takesBa must fail papTargetNoBaParamM"
   expect (!(← papTargetNoBaParamM ``takesBaAlias 2)) "takesBaAlias must fail papTargetNoBaParamM"
   expect (!(← papTargetNoBaParamM ``takesNatThenBa 2)) "takesNatThenBa must fail papTargetNoBaParamM"
@@ -350,7 +352,16 @@ private def sampleArity : Name → Option Nat
   for (n, locs) in [(``mutPapLocalBa, #[``takesBa]), (``mutPapLocalBaAlias, #[``takesBaAlias]),
       (``mutPapNatThenBa, #[``takesNatThenBa]), (``mutPapNatThenBaAlias, #[``takesNatThenBaAlias])] do
     match ← ingestE n locs with
-    | .ok _ => throwError "mutant {n} must be rejected (ByteArray param across BoxedWrapper)"
+    | .ok (d, _) =>
+      expect ((calls d.body).contains "lean_native_rt_alloc_closure")
+        s!"hosted Slice 32 {n} must allocate closure"
+    | .error e => throwError "hosted Slice 32 {n} unexpectedly rejected: {e}"
+    let some dn ← getLocalImpureDecl? n | throwError "no impure decl for {n}"
+    let embRes : Except String (LNIRDecl × List LNIRDecl) ←
+      try .ok <$> ingestImpureDeclWithLibM dn locs .thumbv6m true true
+      catch e => pure (.error (← e.toMessageData.toString))
+    match embRes with
+    | .ok _ => throwError "embedded {n} must stay rejected"
     | .error _ => pure ()
 
   -- M6: `allowClosures = false` non-interference.

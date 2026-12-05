@@ -35,10 +35,11 @@ theorem baSlot_embedded (arch : TargetArch) (dom : Expr) (allowBoxed isRet : Boo
     stage1DByteArrayParamSlot arch dom allowBoxed isRet = false := by
   simp [stage1DByteArrayParamSlot, h]
 
-/-- A `ByteArray` return is never admitted as a boxed slot (return-type symmetry, kernel and aux). -/
-theorem baSlot_ret (arch : TargetArch) (dom : Expr) (allowBoxed : Bool) :
+/-- On freestanding embedded targets, a `ByteArray` return is never admitted as a boxed slot. -/
+theorem baSlot_ret (arch : TargetArch) (dom : Expr) (allowBoxed : Bool)
+    (h : arch.isFreestandingEmbedded = true) :
     stage1DByteArrayParamSlot arch dom allowBoxed true = false := by
-  simp [stage1DByteArrayParamSlot]
+  simp [stage1DByteArrayParamSlot, h]
 
 theorem baSlot_embedded_targets (dom : Expr) (allowBoxed isRet : Bool) :
     stage1DByteArrayParamSlot .thumbv6m dom allowBoxed isRet = false ∧
@@ -57,23 +58,24 @@ theorem baSlot_hosted_param :
       stage1DByteArrayParamSlot .arm64 (.const ``ByteArray []) true false = true := by
   simp [stage1DByteArrayParamSlot, Expr.consumeMData, Expr.isConstOf, TargetArch.isFreestandingEmbedded]
 
-/-- The kernel classifier's new branch fires only under `allowBoxed`, off-embedded, on a parameter:
+/-- The kernel classifier's `ByteArray` branch fires only under `allowBoxed`, off-embedded:
     `stage1DSigSlotClass … (allowBoxed := false)` is the Slice 26 classifier. -/
 theorem sigSlotClass_ba_branch_gated (arch : TargetArch) (dom : Expr) (isRet : Bool) :
     stage1DByteArrayParamSlot arch dom false isRet = false ∧
-      stage1DByteArrayParamSlot arch dom true true = false :=
-  ⟨baSlot_not_allowBoxed arch dom isRet, baSlot_ret arch dom true⟩
+      (arch.isFreestandingEmbedded = true → stage1DByteArrayParamSlot arch dom true isRet = false) :=
+  ⟨baSlot_not_allowBoxed arch dom isRet, fun h => baSlot_embedded arch dom true isRet h⟩
 
 /-- Off the H3.2-PROP-SIG (Slice 28) proposition parameter branch, the only deviation from the
     Slice 21 slot classifier with `allowBoxed` (and no closures) on a closed slot is the hosted
-    `ByteArray` parameter branch: wherever Slice 21 classified the slot the
-    classes coincide, and where it rejected it the slot is `some false` exactly on that branch. -/
+    `ByteArray` branch (`some false` on params, `some true` on returns): wherever Slice 21
+    classified the slot the classes coincide, and where it rejected it the slot is `some isRet`
+    exactly on that branch. -/
 theorem slot_class_ba_only_deviation (env : Environment) (arch : TargetArch) (dom : Expr) (isRet : Bool)
     (hc : dom.hasLooseBVars = false) (hp : stage1DPropParamSlot env dom true isRet = false) :
     stage1DSigSlotClass env arch dom false true isRet =
       (match ClosureSig.stage1DSigSlotClassS21 env arch dom false true with
         | some h => some h
-        | none => if stage1DByteArrayParamSlot arch dom true isRet then some false else none) := by
+        | none => if stage1DByteArrayParamSlot arch dom true isRet then some isRet else none) := by
   simp only [stage1DSigSlotClass, ClosureSig.stage1DSigSlotClassS21, hc, hp]
   repeat' split <;> simp_all
 
@@ -133,10 +135,11 @@ theorem aux_ba_branch_needs_obj (arch : TargetArch) (monoTy : Expr) (isRet : Boo
     (stage1DByteArrayParamSlot arch monoTy true isRet && isImpureClosureObjType impTy) = false := by
   simp [h]
 
-/-- A `ByteArray` return never takes the boxed branch of the aux classifier. -/
-theorem aux_ba_branch_not_ret (arch : TargetArch) (monoTy impTy : Expr) :
+/-- On freestanding embedded targets, a `ByteArray` return never takes the boxed branch of the aux classifier. -/
+theorem aux_ba_branch_not_ret (arch : TargetArch) (monoTy impTy : Expr)
+    (h : arch.isFreestandingEmbedded = true) :
     (stage1DByteArrayParamSlot arch monoTy true true && isImpureClosureObjType impTy) = false := by
-  simp [stage1DByteArrayParamSlot]
+  simp [stage1DByteArrayParamSlot, h]
 
 /-! ### Ownership gate -/
 

@@ -519,7 +519,12 @@ theorem lowerImpureStepPure_mono (fuel : Nat) (ctx : RealBridgeCtx) (st st' : Re
                 | error _ => rw [hk] at h; exact nomatch h
                 | ok pk => rw [hk] at h; injection h with hp; exact hcont none pk hk (Prod.mk.inj hp).2.symm
               · cases hfs : ctx.findSiblingCtor? cur cidx with
-                | none => rw [hfs] at h; exact nomatch h
+                | none =>
+                  rw [hfs] at h; dsimp only at h
+                  cases hk : lowerImpureStepPure fuel ctx
+                      (((st.setActiveCtorOpt vid none).freshVar .i64).2.freshVar .unit).2 (.inl k) with
+                  | error _ => rw [hk] at h; exact nomatch h
+                  | ok pk => rw [hk] at h; injection h with hp; exact hcont none pk hk (Prod.mk.inj hp).2.symm
                 | some nextC =>
                   rw [hfs] at h; dsimp only at h
                   cases hk : lowerImpureStepPure fuel ctx

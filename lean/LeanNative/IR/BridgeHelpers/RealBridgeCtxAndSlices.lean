@@ -7,6 +7,7 @@ import LeanNative.Runtime.ReprNameLowering
 import LeanNative.Runtime.ConvBaEmptyLowering
 import LeanNative.Runtime.PanicLowering
 import LeanNative.Runtime.ExprDataLowering
+import LeanNative.Runtime.BaStrLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -302,6 +303,64 @@ def normalizeEmbeddedSliceGetBang (u2n : Std.HashMap Lean.FVarId Lean.FVarId)
   let eligible := gbUses.foldl (fun acc f => if otherUses.contains f then acc else acc.insert f) ({} : Lean.FVarIdSet)
   return (normalizeEmbeddedSliceGetBangAux eligible u2n natFVars code).run' 0
 
+private def mkFreshSliceIsEmptyFVarId : StateM Nat Lean.FVarId := do
+  let idx ← get
+  set (idx + 1)
+  return ⟨Lean.Name.num `_ln_slice_isempty idx⟩
+
+/-- H3.2-BA-STR-PTR (Slice 33): when a `.sarray .i8` slice parameter is in scope (freestanding
+    embedded targets or Stage 1B zero-copy slice functions), rewrite `ByteArray.isEmpty arr` on
+    a slice `FVarId` into `let _len := ByteArray.usize arr; let _z := (0 : usize); USize.decEq _len _z`
+    so it lowers to a zero-copy `.sarrayLen` comparison against `0` without calling a boxed runtime shim. -/
+partial def normalizeSliceByteArrayIsEmptyAux (sliceFVars : Lean.FVarIdSet) :
+    Lean.Compiler.LCNF.Code .impure → StateM Nat (Lean.Compiler.LCNF.Code .impure)
+  | .let decl k => do
+    let k' ← normalizeSliceByteArrayIsEmptyAux sliceFVars k
+    match decl.value with
+    | .fap fn #[.fvar arrFVar] himp =>
+      if fn == ``ByteArray.isEmpty && decl.type == ImpureType.uint8 && sliceFVars.contains arrFVar then
+        let lenFVar ← mkFreshSliceIsEmptyFVarId
+        let zeroFVar ← mkFreshSliceIsEmptyFVarId
+        let lenDecl : Lean.Compiler.LCNF.LetDecl .impure := {
+          fvarId := lenFVar, binderName := `_len, type := ImpureType.usize,
+          value := .fap ``ByteArray.usize #[.fvar arrFVar] himp
+        }
+        let zeroDecl : Lean.Compiler.LCNF.LetDecl .impure := {
+          fvarId := zeroFVar, binderName := `_z, type := ImpureType.usize,
+          value := .lit (.usize 0)
+        }
+        let cmpDecl : Lean.Compiler.LCNF.LetDecl .impure := {
+          decl with value := .fap ``USize.decEq #[.fvar lenFVar, .fvar zeroFVar] himp
+        }
+        return .let lenDecl (.let zeroDecl (.let cmpDecl k'))
+      else
+        return .let decl k'
+    | _ => return .let decl k'
+  | .jp decl k => do
+    let val' ← normalizeSliceByteArrayIsEmptyAux sliceFVars decl.value
+    let k' ← normalizeSliceByteArrayIsEmptyAux sliceFVars k
+    return .jp (Lean.Compiler.LCNF.FunDecl.mk decl.fvarId decl.binderName decl.params decl.type val') k'
+  | .cases c => do
+    let alts' : Array (Lean.Compiler.LCNF.Alt .impure) ← c.alts.mapM fun alt => do
+      match alt with
+      | .ctorAlt info code h => return Alt.ctorAlt info (← normalizeSliceByteArrayIsEmptyAux sliceFVars code) h
+      | .default code => return Alt.default (← normalizeSliceByteArrayIsEmptyAux sliceFVars code)
+      | .alt _ _ _ h => nomatch h
+    return .cases (c.updateAlts alts')
+  | .inc x n c p k h => return .inc x n c p (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .dec x n c p o k h => return .dec x n c p o (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .del x k h => return .del x (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .oset x i y k h => return .oset x i y (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .uset x i y k h => return .uset x i y (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .sset x i o y t k h => return .sset x i o y t (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .setTag x i k h => return .setTag x i (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .fun d k h => return .fun d (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | code => return code
+
+def normalizeSliceByteArrayIsEmpty (sliceFVars : Lean.FVarIdSet)
+    (c : Lean.Compiler.LCNF.Code .impure) : Lean.Compiler.LCNF.Code .impure :=
+  if sliceFVars.isEmpty then c else (normalizeSliceByteArrayIsEmptyAux sliceFVars c).run' 0
+
 /-- H3.2-PANIC: does `code` `unbox` `x`? In impure IR a scalar `α` reaches `panicCore` boxed and its
     `tobj` result is `unbox`ed, so this is the fail-closed scalar-`α` detector. -/
 partial def codeUnboxes (x : Lean.FVarId) : Lean.Compiler.LCNF.Code .impure → Bool
@@ -445,6 +504,20 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.strCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: result `{reprStr retTy}` " ++
             s!"is not `{reprStr (LeanNative.Runtime.strCalleeRetTy r)}`")
+      -- H3.2-BA-STR-PTR (Slice 33): exact runtime arity, trailing erased proof presence when
+      -- required (`String.ofByteArray`, `String.decodeChar`/`Pos.Raw.get'`, `String.Pos.next`/`Pos.Raw.next'`),
+      -- and exact LNIR return type (`.taggedPtr` for `Pos.next`, never unboxed `.i64`).
+      if let some r := LeanNative.Runtime.baStrSymOfLCNFName? fn then
+        let lastArgIsErased := match args.back? with
+          | some a => !RealLCNFBridge.isRuntimeArg a
+          | none => false
+        if !LeanNative.Runtime.baStrCallArgsOk fn args.size nRt lastArgIsErased then
+          throwError (s!"[lean-native] Unsupported `ByteArray`/`String` runtime call `{fn}`: " ++
+            s!"{args.size} total ({nRt} runtime) arguments, C arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if retTy != LeanNative.Runtime.baStrCalleeRetTy r then
+          throwError (s!"[lean-native] Unsupported `ByteArray`/`String` runtime call `{fn}`: " ++
+            s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.baStrCalleeRetTy r)}`")
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type
@@ -571,13 +644,15 @@ def papTargetShimSymM (base : Lean.Name) : Lean.CoreM (Option String) := do
   if (RealLCNFBridge.mkBoxedWrapperDecl? 0 sym ps retTy).isNone then return none
   return some sym
 
-/-- H3.2-PAP-LIB (Slice 30): verify a copied `leanBody` library `pap` target can cross
-    `BoxedWrapper` (must be `leanBody`, pass `papTargetNoBaParamM`, and pass `mkBoxedWrapperDecl?`). -/
-def papTargetLibWrapperOkM (base : Lean.Name) : Lean.CoreM Bool := do
+/-- H3.2-PAP-LIB (Slice 30) / Slice 32: verify a copied `leanBody` library `pap` target can cross
+    `BoxedWrapper` (must be `leanBody`, pass `mkBoxedWrapperDecl?`, and on freestanding embedded
+    targets also pass `papTargetNoBaParamM`). -/
+def papTargetLibWrapperOkM (base : Lean.Name) (arch : TargetArch := .x86_64) : Lean.CoreM Bool := do
   let env ← getEnv
   if !LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) then return false
   let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | return false
-  if !(← papTargetNoBaParamM base sig.params.size) then return false
+  if arch.isFreestandingEmbedded then
+    if !(← papTargetNoBaParamM base sig.params.size) then return false
   let ps := sig.params.toList.map fun p =>
     ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
   let retTy := lowerImpureType sig.type (some env)
@@ -751,6 +826,21 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if !sliceInScope && !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
         erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-BA-STR-PTR (Slice 33): hosted `ByteArray`/`String` shims gated on exact impure signature
+  -- `(isErased, borrow)` shape, expected `InitReason`, non-freestanding target, and `!sliceInScope`
+  -- for every `ByteArray`-involving entry. Only the three proof-bearing ops enter `erasedDropCallees`.
+  for fn in calleeSeeds do
+    if let some r := LeanNative.Runtime.baStrSymOfLCNFName? fn then
+      let targetOk := !st.arch.isFreestandingEmbedded &&
+        (!LeanNative.Runtime.baStrNeedsBoxedBa r || !sliceInScope)
+      if targetOk && !localCallees.any (fun (n, _) => n == fn) then
+        let paramInfo? ← (do
+          let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+          pure (some (sig.params.toList.map fun p => (p.type.isErased, p.borrow))))
+        if let some sym := LeanNative.Runtime.baStrCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
+          localCallees := localCallees ++ [(fn, sym)]
+          if LeanNative.Runtime.baStrHasTrailingErasedProof r then
+            erasedDropCallees := erasedDropCallees ++ [fn]
   let mut papTargets : List (Lean.Name × Nat × Nat) := []
   if st.allowClosures then
     for r in LeanNative.Runtime.ClosureRtSym.all do
@@ -774,12 +864,15 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
               ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
             let retTy := lowerImpureType sig.type (some env)
             let targetOk ← match tier with
-              | .localDecl => papTargetNoBaParamM base sig.params.size
+              | .localDecl =>
+                if st.arch.isFreestandingEmbedded then papTargetNoBaParamM base sig.params.size
+                else pure true
               | .libCopy =>
                 if st.libDeclNames.contains base &&
                    LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) &&
                    (RealLCNFBridge.mkBoxedWrapperDecl? funId (LeanNative.Runtime.libSymbol base) ps retTy).isSome then
-                  papTargetNoBaParamM base sig.params.size
+                  if st.arch.isFreestandingEmbedded then papTargetNoBaParamM base sig.params.size
+                  else pure true
                 else pure false
               | .rtShim => pure (← papTargetShimSymM base).isSome
             if targetOk then
@@ -946,11 +1039,11 @@ def isImpureClosureObjType (e : Lean.Expr) : Bool :=
 def auxDeclSlotClass (env : Lean.Environment) (arch : TargetArch) (allowClosures : Bool)
     (monoTy impTy : Lean.Expr) (isRet : Bool := false) : Option Bool :=
   let ty := lowerImpureType monoTy (some env)
-  -- H3.2-BA-SIG (Slice 27): a `ByteArray` parameter whose impure type is `obj`/`tobj` is the boxed
-  -- object (`some false`), exactly as `stage1DByteArrayParamSlot` for a kernel signature; a
-  -- `ByteArray` return still lowers to a slice and is rejected (`none`) in both.
+  -- H3.2-BA-SIG (Slice 27) / Slice 32: a hosted `ByteArray` slot whose impure type is `obj`/`tobj`
+  -- is a boxed object (`some false` for a parameter so pure Stage 1B slices keep `.sarray .i8`,
+  -- `some true` for a return so a `ByteArray`-returning declaration qualifies as Stage 1D).
   if stage1DByteArrayParamSlot arch monoTy true isRet && isImpureClosureObjType impTy then
-    some false
+    some isRet
   else if isSupportedSliceType ty || ty matches .tuple _ then none
   else if ty == .unit || isErasedFieldExpr env monoTy then some false
   else if closureSigClassAux env 8 monoTy.consumeMData == .knownClosure || isClosureTypeExpr monoTy then
@@ -1012,9 +1105,19 @@ def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch 
   let bodyHeap := match decl.value with
     | .code c => codeHasHeapAdtOp env c
     | .extern _ => false
+  let hasOwnedBaParam ← if allowBoxed && !arch.isFreestandingEmbedded then
+    match ← Lean.Compiler.LCNF.getMonoDecl? decl.name with
+    | some md =>
+      if md.params.size == decl.params.size then
+        pure ((decl.params.toList.zip (md.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray))).any
+          fun (p, isBa) => isBa && !p.borrow)
+      else pure false
+    | none => pure false
+  else pure false
+  let heapTrigger := bodyHeap || hasOwnedBaParam
   match env.find? decl.name with
-  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) bodyHeap
-  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) bodyHeap
+  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) heapTrigger
+  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) heapTrigger
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
     kernel-signature type `envTy?`. A `FloatArray` slice always recovers its `.sarray` type; a scalar
@@ -1270,25 +1373,11 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     let mut paramTypesList : List LNIRType := []
     let mut paramIds : List VarId := []
     let mut embeddedExportSliceFVars : Lean.FVarIdSet := {}
-    let mut baParams : Lean.FVarIdSet := {}
-    let baMask ← if isStage1DHeap && !arch.isFreestandingEmbedded then baParamMaskM decl else pure none
-    if isStage1DHeap && !arch.isFreestandingEmbedded && baMask.isNone &&
-       envParamTys.any (· == .sarray .i8) then
-      Lean.throwError s!"[lean-native] Unsupported Stage 1D `ByteArray` signature of `{decl.name}` (no aligned mono signature)"
     let mut normParams : Array (Lean.Compiler.LCNF.Param .impure) := #[]
     let mut pIdx : Nat := 0
     for p in decl.params do
       let rawPTy ← lowerBridgeType p.type
       let pTy := recoverParamType isStage1DHeap rawPTy envParamTys[pIdx]? arch.isFreestandingEmbedded
-      -- H3.2-BA-SIG (Slice 27): a boxed `ByteArray` parameter (by its kernel or mono type) of a
-      -- Stage 1D declaration must be `@&` and is tracked for `checkBaBorrowOnlyM`.
-      let isBa := isStage1DBaParam pTy envParamTys[pIdx]? ||
-        ((pTy == .objPtr || pTy == .taggedPtr) && (baMask.bind (·[pIdx]?)).getD false)
-      if isBa then
-        if !p.borrow then
-          Lean.throwError (s!"[lean-native] Unsupported owned Stage 1D `ByteArray` parameter `{p.binderName}` " ++
-            s!"in `{decl.name}` (requires borrow `@&`)")
-        baParams := baParams.insert p.fvarId
       let forceEmbeddedBorrow := isSupportedSliceType pTy && isExported && arch.isFreestandingEmbedded
       if isSupportedSliceType pTy && !p.borrow && !forceEmbeddedBorrow then
         Lean.throwError s!"[lean-native] Non-borrowed slice parameter `{p.binderName}` in `{decl.name}` requires borrow (@&)"
@@ -1310,9 +1399,14 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- H3.2-P1: fuse admitted `ptrAddrUnsafe`/`USize.decEq` triples (trusted pre-pass).
       -- H3.2-PANIC-DEFAULTS: fuse `panicCore` calls on a `cidx = 0` nullary default (trusted pre-pass).
       let rawC := PanicNullaryFusion.fusePanicNullaryCode {} (PtrEqFusion.fusePtrEqCode rawC0)
+      let baSliceFVars : Lean.FVarIdSet := paramTypeMap.foldl (fun acc (fv, ty) =>
+        if ty == .sarray .i8 then acc.insert fv else acc) {}
+      let rawC1 := if !arch.isWasm && !baSliceFVars.isEmpty then
+        normalizeSliceByteArrayIsEmpty baSliceFVars rawC
+      else rawC
       let c ← if arch.isFreestandingEmbedded then
-        normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC
-      else pure rawC
+        normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC1
+      else pure rawC1
       let decl : Lean.Compiler.LCNF.Decl .impure := { decl with params := normParams, value := .code c }
       if let some intrExpr := tryLowerGfSimdIntrinsic env decl.name paramIds retTy paramTypesList then
         let retVar ← freshBridgeVar retTy
@@ -1327,7 +1421,6 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- like mutual ones, since `ModuleCallees` only requires the callee be a module symbol.
       checkImpureLetTypesM c
       checkPanicDefaultsM {} c
-      checkBaBorrowOnlyM decl.name baParams c
       let expanded := jpExpandedSize {} c
       if expanded > jpExpansionBudget then
         Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"
