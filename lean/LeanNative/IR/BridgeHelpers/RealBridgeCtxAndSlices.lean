@@ -8,6 +8,7 @@ import LeanNative.Runtime.ConvBaEmptyLowering
 import LeanNative.Runtime.PanicLowering
 import LeanNative.Runtime.ExprDataLowering
 import LeanNative.Runtime.BaStrLowering
+import LeanNative.Runtime.StrExtLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -397,7 +398,11 @@ def panicObjDefaultOk : Lean.Compiler.LCNF.LetValue .impure → Bool
 partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code .impure → BridgeM Unit
   | .let decl k => do
     if let .fap fn args _ := decl.value then
-      if (LeanNative.Runtime.panicSymOfLCNFName? fn).isSome then
+      let needsPanicDefault := (LeanNative.Runtime.panicSymOfLCNFName? fn).isSome ||
+        match LeanNative.Runtime.strExtSymOfLCNFName? fn with
+        | some r => LeanNative.Runtime.strExtChecksPanicDefault r
+        | none => false
+      if needsPanicDefault then
         let dflt? := (args.toList.filter RealLCNFBridge.isRuntimeArg).head?
         let isOk := match dflt? with
           | some (.fvar x) => ok.contains x
@@ -518,6 +523,32 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.baStrCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported `ByteArray`/`String` runtime call `{fn}`: " ++
             s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.baStrCalleeRetTy r)}`")
+      -- H3.2-STR-BASEIO-C12 (Slice 35): exact runtime/total arity, erased argument positions,
+      -- exact LNIR return type, and `!codeUnboxes` for `Array.get!Internal` (rejecting scalar `α`).
+      if let some r := LeanNative.Runtime.strExtSymOfLCNFName? fn then
+        let arch := (← get).arch
+        if !(LeanNative.Runtime.strExtHostedOnly r && arch.isFreestandingEmbedded) then
+          let firstErased := match args[0]? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          let lastErased := match args.back? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          let secondLastErased :=
+            if args.size ≥ 2 then
+              match args[args.size - 2]? with
+              | some a => !RealLCNFBridge.isRuntimeArg a
+              | none => false
+            else false
+          if !LeanNative.Runtime.strExtCallArgsOk fn args.size nRt firstErased lastErased secondLastErased then
+            throwError (s!"[lean-native] Unsupported runtime call `{fn}`: " ++
+              s!"{args.size} total ({nRt} runtime) arguments, C arity {r.sig.args.length}")
+          let retTy ← lowerBridgeType decl.type
+          if retTy != LeanNative.Runtime.strExtCalleeRetTy r then
+            throwError (s!"[lean-native] Unsupported runtime call `{fn}`: " ++
+              s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.strExtCalleeRetTy r)}`")
+          if LeanNative.Runtime.strExtChecksPanicDefault r && codeUnboxes decl.fvarId k then
+            throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type
@@ -840,6 +871,23 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         if let some sym := LeanNative.Runtime.baStrCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
           localCallees := localCallees ++ [(fn, sym)]
           if LeanNative.Runtime.baStrHasTrailingErasedProof r then
+            erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-STR-BASEIO-C12 (Slice 35): 20 extended String / BaseIO / Nat / Array / Expr shims,
+  -- gated on exact impure `(isErased, borrow, isVoid)` signature, expected `InitReason`,
+  -- `!arch.isFreestandingEmbedded` for hosted-only ops, and `!sliceInScope` for `ByteArray.get!`.
+  for fn in calleeSeeds do
+    if let some r := LeanNative.Runtime.strExtSymOfLCNFName? fn then
+      let targetOk :=
+        (!LeanNative.Runtime.strExtHostedOnly r || !st.arch.isFreestandingEmbedded) &&
+        (!LeanNative.Runtime.strExtNeedsBoxedBa r || !sliceInScope)
+      if targetOk && !localCallees.any (fun (n, _) => n == fn) then
+        let paramInfo? ← (do
+          let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+          pure (some (sig.params.toList.map fun p =>
+            (p.type.isErased, p.borrow, p.type.consumeMData == .const ``lcVoid []))))
+        if let some sym := LeanNative.Runtime.strExtCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
+          localCallees := localCallees ++ [(fn, sym)]
+          if LeanNative.Runtime.strExtDropsErased r then
             erasedDropCallees := erasedDropCallees ++ [fn]
   let mut papTargets : List (Lean.Name × Nat × Nat) := []
   if st.allowClosures then
@@ -1380,15 +1428,19 @@ partial def propagateSingleCtorCodeM (env : Lean.Environment)
           ok := ok.insert decl.fvarId cn
     | .oproj i x _ =>
       if let some ctorName := sk[x]? then
-        if let some lay ← (try some <$> Lean.Compiler.LCNF.getCtorLayout ctorName catch _ => pure none) then
-          if let some fieldPos := layoutOprojFieldIndex? lay.fieldInfo i then
-            let xTy := sm[x]?.getD (Lean.mkConst ``lcErased)
-            if let some fieldTy := ctorFieldTypeAt? env xTy ctorName fieldPos then
-              sm := sm.insert decl.fvarId fieldTy
-              if isImpureClosureObjType decl.type then
-                if let some fc ← singleCtorBoxedCtorM fieldTy then
-                  sk := sk.insert decl.fvarId fc
-                  ok := ok.insert decl.fvarId fc
+        -- Slice 35 Part 3: propagate `.oproj` field mono types ONLY from a known closed mono
+        -- type of the scrutinee (never from the generic ctor type).
+        if let some xTy := sm[x]? then
+          if !xTy.hasLooseBVars then
+            if let some lay ← (try some <$> Lean.Compiler.LCNF.getCtorLayout ctorName catch _ => pure none) then
+              if let some fieldPos := layoutOprojFieldIndex? lay.fieldInfo i then
+                if let some fieldTy := ctorFieldTypeAt? env xTy ctorName fieldPos then
+                  if !fieldTy.hasLooseBVars then
+                    sm := sm.insert decl.fvarId fieldTy
+                    if isImpureClosureObjType decl.type then
+                      if let some fc ← singleCtorBoxedCtorM fieldTy then
+                        sk := sk.insert decl.fvarId fc
+                        ok := ok.insert decl.fvarId fc
     | .fap fn args _ =>
       -- Strictly saturated calls only (never partial applications).
       if let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn then
@@ -1416,34 +1468,36 @@ partial def propagateSingleCtorCodeM (env : Lean.Environment)
                   let retTy := rawRet.consumeMData.headBeta
                   if !retTy.hasLooseBVars then
                     resolvedTy? := some retTy
+                  else if isImpureClosureObjType decl.type then
+                    -- Slice 35 Part 3: loose-bvar saturated `.fap` return seeds ONLY the single-ctor
+                    -- name when `singleCtorBoxedCtorM` accepts the head inductive — NEVER insert a
+                    -- loose-bvar type into `sm`!
+                    if let some rc ← singleCtorBoxedCtorM retTy then
+                      sk := sk.insert decl.fvarId rc
+                      ok := ok.insert decl.fvarId rc
           if let some rTy := resolvedTy? then
-            sm := sm.insert decl.fvarId rTy
-            if isImpureClosureObjType decl.type then
-              if let some rc ← singleCtorBoxedCtorM rTy then
-                sk := sk.insert decl.fvarId rc
-                ok := ok.insert decl.fvarId rc
+            if !rTy.hasLooseBVars then
+              sm := sm.insert decl.fvarId rTy
+              if isImpureClosureObjType decl.type then
+                if let some rc ← singleCtorBoxedCtorM rTy then
+                  sk := sk.insert decl.fvarId rc
+                  ok := ok.insert decl.fvarId rc
     | _ => pure ()
     propagateSingleCtorCodeM env sm sk ok k
   | .jp decl k =>
     let (sm1, ok1) ← propagateSingleCtorCodeM env scopeMono scopeKnown outKnown decl.value
-    propagateSingleCtorCodeM env sm1 scopeKnown ok1 k
+    let (sm2, ok2) ← propagateSingleCtorCodeM env scopeMono scopeKnown ok1 k
+    return (sm1.fold (fun m f t => if sm2.contains f || !scopeMono.contains f then m.insert f t else m) sm2, ok2)
   | .cases cs =>
     let mut smAcc := scopeMono
     let mut okAcc := outKnown
     for alt in cs.alts do
       match alt with
       | .ctorAlt info code _ =>
+        -- Slice 35 Part 3: keep scrutinee ctor facts strictly branch-local (`skAlt` only) and
+        -- never fabricate a generic mono type when `cs.discr` is absent from `scopeMono`.
         let skAlt := scopeKnown.insert cs.discr info.name
-        let smAlt :=
-          if scopeMono.contains cs.discr then scopeMono
-          else match env.find? info.name with
-            | some (.ctorInfo cval) =>
-              if cval.numParams == 0 && cval.levelParams.isEmpty then
-                scopeMono.insert cs.discr (.const cval.induct [])
-              else scopeMono
-            | _ => scopeMono
-        let (sm1, ok1) ← propagateSingleCtorCodeM env smAlt skAlt okAcc code
-        -- Merge newly bound fvars from the alt without letting branch-local `cs.discr` escape.
+        let (sm1, ok1) ← propagateSingleCtorCodeM env scopeMono skAlt okAcc code
         smAcc := sm1.fold (fun m f t => if f == cs.discr && !scopeMono.contains cs.discr then m else m.insert f t) smAcc
         okAcc := ok1
       | _ =>
@@ -1478,9 +1532,9 @@ def collectKnownFVarCtorsM (decl : Lean.Compiler.LCNF.Decl .impure)
       for (p, mp) in decl.params.toList.zip md.params.toList do
         if !mp.type.hasLooseBVars then
           monoTypes := monoTypes.insert p.fvarId mp.type
-          if isImpureClosureObjType p.type then
-            if let some ctorName ← singleCtorBoxedCtorM mp.type then
-              seed := seed.insert p.fvarId ctorName
+        if isImpureClosureObjType p.type then
+          if let some ctorName ← singleCtorBoxedCtorM mp.type then
+            seed := seed.insert p.fvarId ctorName
   let (mono1, seed1) ← propagateSingleCtorCodeM env monoTypes seed seed code
   let known1 := collectFVarCtors code seed1
   if known1.size > seed1.size then

@@ -90,6 +90,9 @@ static uint64_t probe_rnd(void) {
 extern void lean_native_dec_obj(lean_object *o, uint64_t c);
 extern lean_obj_res lean_io_promise_new(void);
 static lean_obj_res probe_dummy_fn(lean_obj_arg x) { return x; }
+static lean_obj_res probe_foldl_step(lean_obj_arg acc, lean_obj_arg c_box) {
+  return lean_string_push(acc, lean_unbox_uint32(c_box));
+}
 %(protos)s
 int main(void) {
   lean_initialize_runtime_module();
@@ -320,6 +323,133 @@ int main(void) {
     if (!lean_is_exclusive(s_mb_rt)) return 67;
     lean_native_dec_obj(s_mb_rt, 1);
     lean_native_dec_obj(s_mb, 1);
+  }
+  /* Slice 35 (H3.2-STR-BASEIO-C12): live C ABI probes for all 20 new shims/forwarders. */
+  {
+    /* 1. String.Internal.isEmpty (owned!) */
+    lean_object *se0 = lean_mk_string("");
+    lean_inc(se0);
+    if (lean_native_rt_string_isempty(se0) != 1 || !lean_is_exclusive(se0)) return 68;
+    lean_native_dec_obj(se0, 1);
+    if (lean_native_rt_string_isempty(lean_mk_string("abc")) != 0) return 69;
+    /* 2. String.Internal.foldl (all 3 owned!) */
+    lean_object *fcl = lean_alloc_closure((void *)probe_foldl_step, 2, 0);
+    lean_object *fres = lean_native_rt_string_foldl(fcl, lean_mk_string(">"), lean_mk_string("a\xc3\xa9"));
+    if (strcmp(lean_string_cstr(fres), ">a\xc3\xa9") != 0) return 70;
+    lean_native_dec_obj(fres, 1);
+    /* 3. String.extract (fast) + String.Pos.Raw.extract + get + next + set + atEnd + getUTF8Byte */
+    lean_object *sx = lean_mk_string("h\xc3\xa9llo");
+    lean_object *ex1 = lean_native_rt_string_utf8_extract_fast(sx, lean_box(1), lean_box(5));
+    lean_object *ex2 = lean_native_rt_string_utf8_extract(sx, lean_box(1), lean_box(5));
+    if (strcmp(lean_string_cstr(ex1), "\xc3\xa9ll") != 0 ||
+        strcmp(lean_string_cstr(ex2), "\xc3\xa9ll") != 0 || !lean_is_exclusive(sx)) return 71;
+    lean_native_dec_obj(ex1, 1);
+    lean_native_dec_obj(ex2, 1);
+    if (lean_native_rt_string_utf8_get(sx, lean_box(1)) != 0x00e9u) return 72;
+    if (lean_native_rt_string_utf8_get(sx, lean_box(99)) != (uint32_t)'A') return 73;
+    lean_object *sn1 = lean_native_rt_string_utf8_next(sx, lean_box(1));
+    lean_object *sn99 = lean_native_rt_string_utf8_next(sx, lean_box(99));
+    if (!lean_is_scalar(sn1) || lean_unbox(sn1) != 3) return 74;
+    if (!lean_is_scalar(sn99) || lean_unbox(sn99) != 100) return 75;
+    if (lean_native_rt_string_utf8_at_end(sx, lean_box(5)) != 0 ||
+        lean_native_rt_string_utf8_at_end(sx, lean_box(6)) != 1) return 76;
+    lean_object *big_p = lean_cstr_to_nat("123456789012345678901234567890");
+    if (lean_native_rt_string_utf8_at_end(sx, big_p) != 1 || !lean_is_exclusive(big_p)) return 77;
+    lean_dec(big_p);
+    if (lean_native_rt_string_get_byte_fast(sx, lean_box(0)) != 0x68u ||
+        lean_native_rt_string_get_byte_fast(sx, lean_box(1)) != 0xc3u ||
+        lean_native_rt_string_get_byte_fast(sx, lean_box(2)) != 0xa9u) return 78;
+    if (!lean_is_exclusive(sx)) return 79;
+    lean_native_dec_obj(sx, 1);
+    lean_object *sset = lean_native_rt_string_utf8_set(lean_mk_string("abc"), lean_box(1), 'Z');
+    if (strcmp(lean_string_cstr(sset), "aZc") != 0) return 80;
+    lean_native_dec_obj(sset, 1);
+    /* 4. String.Slice.Pattern.Internal.memcmpStr + String.compare */
+    lean_object *mc1 = lean_mk_string("hello world");
+    lean_object *mc2 = lean_mk_string("xxlloyy");
+    if (lean_native_rt_string_memcmp(mc1, mc2, lean_box(2), lean_box(2), lean_box(3)) != 1) return 81;
+    if (lean_native_rt_string_memcmp(mc1, mc2, lean_box(0), lean_box(2), lean_box(3)) != 0) return 82;
+    if (!lean_is_exclusive(mc1) || !lean_is_exclusive(mc2)) return 83;
+    lean_native_dec_obj(mc1, 1);
+    lean_native_dec_obj(mc2, 1);
+    lean_object *ca = lean_mk_string("abc");
+    lean_object *cb = lean_mk_string("abd");
+    if (lean_native_rt_string_compare(ca, cb) != 0 ||
+        lean_native_rt_string_compare(ca, ca) != 1 ||
+        lean_native_rt_string_compare(cb, ca) != 2) return 84;
+    if (!lean_is_exclusive(ca) || !lean_is_exclusive(cb)) return 85;
+    lean_native_dec_obj(ca, 1);
+    lean_native_dec_obj(cb, 1);
+    /* 5. Nat.gcd (small + big) */
+    lean_object *g0 = lean_native_rt_nat_gcd(lean_box(48), lean_box(18));
+    if (!lean_is_scalar(g0) || lean_unbox(g0) != 6) return 86;
+    lean_object *ga = lean_nat_pow(lean_box(2), lean_box(80));
+    lean_object *gb_p = lean_nat_pow(lean_box(2), lean_box(70));
+    lean_object *gb = lean_nat_mul(lean_box(3), gb_p);
+    lean_object *gg = lean_native_rt_nat_gcd(ga, gb);
+    if (!lean_nat_dec_eq(gg, gb_p) || !lean_is_exclusive(ga) || !lean_is_exclusive(gb)) return 87;
+    lean_native_dec_obj(gg, 1);
+    lean_native_dec_obj(gb, 1);
+    lean_native_dec_obj(gb_p, 1);
+    lean_native_dec_obj(ga, 1);
+    /* 6. IO.monoMsNow + IO.monoNanosNow + getHardwareConcurrency */
+    lean_object *ms1 = lean_native_rt_io_mono_ms_now();
+    lean_object *ms2 = lean_native_rt_io_mono_ms_now();
+    if (!lean_nat_dec_le(ms1, ms2)) return 88;
+    lean_native_dec_obj(ms1, 1);
+    lean_native_dec_obj(ms2, 1);
+    lean_object *ns1 = lean_native_rt_io_mono_nanos_now();
+    lean_object *ns2 = lean_native_rt_io_mono_nanos_now();
+    if (!lean_nat_dec_le(ns1, ns2)) return 89;
+    lean_native_dec_obj(ns1, 1);
+    lean_native_dec_obj(ns2, 1);
+    if (lean_native_rt_internal_get_hardware_concurrency(lean_box(0)) < 1u) return 90;
+    /* 7. Lean.Expr.data on a malloc'd Lean.Expr-layout ctor (verifying borrow!) */
+    lean_object *expr_obj = (lean_object *)calloc(1, sizeof(lean_object) + 2 * sizeof(void *) + sizeof(uint64_t));
+    expr_obj->m_rc = 1;
+    expr_obj->m_cs_sz = (uint16_t)(sizeof(lean_object) + 2 * sizeof(void *) + sizeof(uint64_t));
+    expr_obj->m_other = 2;
+    expr_obj->m_tag = 5;
+    lean_ctor_set_uint64(expr_obj, 2 * sizeof(void *), 0xdeadbeefcafebabeULL);
+    if (lean_native_rt_expr_data(expr_obj) != 0xdeadbeefcafebabeULL || expr_obj->m_rc != 1) return 91;
+    free(expr_obj);
+    /* 8. ByteArray.get! (in-bounds, OOB scalar, OOB big Nat) */
+    lean_object *bag = lean_native_rt_byte_array_empty();
+    bag = lean_native_rt_byte_array_push(bag, 0x41);
+    bag = lean_native_rt_byte_array_push(bag, 0x7a);
+    if (lean_native_rt_byte_array_get(bag, lean_box(0)) != 0x41u ||
+        lean_native_rt_byte_array_get(bag, lean_box(1)) != 0x7au ||
+        lean_native_rt_byte_array_get(bag, lean_box(99)) != 0u) return 92;
+    lean_object *big_bi = lean_cstr_to_nat("99999999999999999999999999999");
+    if (lean_native_rt_byte_array_get(bag, big_bi) != 0u ||
+        !lean_is_exclusive(bag) || !lean_is_exclusive(big_bi)) return 93;
+    lean_native_dec_obj(big_bi, 1);
+    lean_native_dec_obj(bag, 1);
+    /* 9. Array.get!Internal (in-bounds owned return + OOB panic default) */
+    lean_object *arr = lean_mk_empty_array();
+    lean_object *ae0 = lean_mk_string("a0");
+    lean_object *ae1 = lean_mk_string("a1");
+    arr = lean_array_push(arr, ae0);
+    arr = lean_array_push(arr, ae1);
+    lean_object *adef = lean_mk_string("def");
+    lean_object *ag1 = lean_native_rt_array_get(adef, arr, lean_box(1));
+    if (strcmp(lean_string_cstr(ag1), "a1") != 0 || lean_is_exclusive(ag1)) return 94;
+    lean_native_dec_obj(ag1, 1);
+    lean_object *ag_oob = lean_native_rt_array_get(adef, arr, lean_box(99));
+    if (ag_oob != adef || lean_is_exclusive(adef)) return 95;
+    lean_native_dec_obj(ag_oob, 1);
+    if (!lean_is_exclusive(adef) || !lean_is_exclusive(arr)) return 96;
+    if (lean_native_rt_array_get(lean_box(7), arr, lean_box(99)) != lean_box(7)) return 97;
+    lean_native_dec_obj(adef, 1);
+    lean_native_dec_obj(arr, 1);
+    /* 10. Char.ofNatAux (uint32_of_nat borrowed) + UInt32.ofBitVec (uint32_of_nat_mk owned!) */
+    lean_object *bn1 = lean_nat_add(lean_nat_pow(lean_box(2), lean_box(64)), lean_box(42));
+    if (lean_native_rt_uint32_of_nat(lean_box(0x12345678u)) != 0x12345678u ||
+        lean_native_rt_uint32_of_nat(bn1) != 42u || !lean_is_exclusive(bn1)) return 98;
+    lean_inc(bn1);
+    if (lean_native_rt_uint32_of_nat_mk(lean_box(99)) != 99u ||
+        lean_native_rt_uint32_of_nat_mk(bn1) != 42u || !lean_is_exclusive(bn1)) return 99;
+    lean_native_dec_obj(bn1, 1);
   }
   puts("ABI_PROBE_OK");
   return 0;

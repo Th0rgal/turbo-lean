@@ -92,7 +92,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 -- `libServedByShim`: shims never become library copies.
 #guard [``UInt8.toNat, ``UInt32.toNat, ``ByteArray.emptyWithCapacity, ``ByteArray.empty].all
   LeanNative.IR.libServedByShim
-#guard !LeanNative.IR.libServedByShim ``UInt16.toNat && !LeanNative.IR.libServedByShim ``ByteArray.get!
+#guard !LeanNative.IR.libServedByShim ``UInt16.toNat && !LeanNative.IR.libServedByShim ``ByteArray.mk
 
 /-! ## Models -/
 

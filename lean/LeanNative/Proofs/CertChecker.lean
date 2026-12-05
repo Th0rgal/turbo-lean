@@ -404,6 +404,17 @@ def verifiedTheoremRegistry : List String :=
     "singleCtorBoxedAdmit_zeroField_rejected", "singleCtorBoxedAdmit_multiCtor_rejected",
     "singleCtorBoxedAdmit_guards_rejected", "layoutOprojFieldIndex_shifted",
     "layoutOprojFieldIndex_empty_none", "arrayReadArgIndex_exact"]
+  let strExtBridge := [
+    "strExtSym_shim_not_builtin", "strExtSym_find_shim", "strExtBridgeFuncTable_sym",
+    "strExtBridgeFuncTable_shim", "funcsRel_strext", "lowerRealLCNFDecl_sound_strext",
+    "rtBaStrBridgeFuncTable_strext_none", "funcsRel_rt_strext",
+    "lowerRealLCNFDecl_sound_rt_strext", "libSymbol_ne_strExt", "rtStrExtBridgeFuncTable_lib_none",
+    "lowerRealLCNFDecl_sound_lib_rt_strext", "strExtLCNF_closed", "strExtLCNF_shims",
+    "strExt_ownership_mutant_rejected", "strExt_symbol_mutant_rejected",
+    "strExt_erased_shape_required", "strExt_admit_exact", "strExt_hosted_and_slice_guards",
+    "strExt_retTy_exact", "strExt_readOnly_pure", "strExt_byteArrayGet_oob_zero",
+    "strExt_arrayGet_bad_default_rejected", "strExt_ctorFieldTypeAt_rejects_loose",
+    "strExt_arrayReadArgIndex_arrayGet", "strExt_arity_rejected"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -505,6 +516,7 @@ def verifiedTheoremRegistry : List String :=
   (decObjBaSetTagBridge.map ("LeanNative.Proofs.H3.DecObjBaSetTagBridge." ++ ·)) ++
   (baStrBridge.map ("LeanNative.Proofs.H3.BaStrBridge." ++ ·)) ++
   (sigC12Bridge.map ("LeanNative.Proofs.H3.SigC12Bridge." ++ ·)) ++
+  (strExtBridge.map ("LeanNative.Proofs.H3.StrExtBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

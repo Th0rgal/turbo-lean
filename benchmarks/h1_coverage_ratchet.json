@@ -2,19 +2,19 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 376,
-      "lowered_unproved_share": 0.2121,
+      "lowered_unproved": 377,
+      "lowered_unproved_share": 0.2126,
       "proved": 144,
       "proved_share": 0.0812,
       "ratchet": {
-        "max_lowered_unproved": 376,
+        "max_lowered_unproved": 377,
         "proved_share_floor": {
           "proved": 144,
           "total_declarations": 1773
         }
       },
-      "rejected": 1253,
-      "rejected_share": 0.7067,
+      "rejected": 1252,
+      "rejected_share": 0.7061,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1773
     },
