@@ -1782,6 +1782,7 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
 
 def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Name))
     (ffiAllow : Array (Name × Name × String) := #[])
+    (ffiUnsafeAllow : Array (Name × Name) := #[])
     (patterns : List String := []) (csimpPatterns : List String := [])
     (stubs : Std.HashSet Name := {})
     (unsafePatterns : List String := []) (implByPatterns : List String := [])
@@ -1802,6 +1803,19 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     (Lean.Compiler.isUnsafeRecName? name).isNone && nameMatchesPolicy unsafePatterns name
   let implByAllowed := fun name : Name =>
     !(Lean.isExtern env name) && nameMatchesPolicy implByPatterns name
+  -- A pinned FFI package's `unsafe` (non-extern) declaration: the host lists it as
+  -- `--ffi-unsafe-allow=<module>=<decl>` only after verifying the pinned package source
+  -- hash (`PINNED_FFI_PACKAGES`), mirroring `isPinnedFfiOpaque`. A private declaration
+  -- is listed under its user-facing name; the module still pins it.
+  let pinnedFfiUnsafeAllowed := fun (modIdx : ModuleIdx) (cinfo : ConstantInfo) =>
+    (cinfo matches .defnInfo _ | .opaqueInfo _) &&
+      (Lean.Compiler.isUnsafeRecName? cinfo.name).isNone &&
+      !(Lean.isExtern env cinfo.name) &&
+      (Lean.Compiler.getImplementedBy? env cinfo.name).isNone &&
+      env.getModuleIdxFor? cinfo.name == some modIdx &&
+      ((env.header.moduleNames[modIdx.toNat]?).any fun m =>
+        ffiUnsafeAllow.contains (m, cinfo.name) ||
+          ffiUnsafeAllow.contains (m, Lean.privateToUserName cinfo.name))
   let hydratedEnvRef ← IO.mkRef (none : Option Environment)
   let compilerEnvRef ← IO.mkRef (none : Option Environment)
   let getCompilerAuditEnv : IO Environment := do
@@ -2139,7 +2153,8 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           if cinfo.isUnsafe && auditHelper declName &&
              !isWhitelistedInitExecUnsafe env modIdx cinfo &&
              !((safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name)) &&
-             !unsafeAllowed declName then
+             !unsafeAllowed declName &&
+             !pinnedFfiUnsafeAllowed modIdx cinfo then
             let usesUnsafeInd := cinfo.getUsedConstantsAsSet.any fun u =>
               match env.find? u with
               | some (.inductInfo iv) => iv.isUnsafe
@@ -2285,6 +2300,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     output) so the host can confirm every audited target was actually declared with the expected
     kernel type. -/
 def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name × String))
+    (ffiUnsafeAllow : Array (Name × Name))
     (stubOk : Array String) (fastMap : List (String × String) := [])
     (allowSorry : Bool := false) :
     IO (List String × Array String × List (String × String) × List String × List (String × String × String)) := do
@@ -2329,12 +2345,13 @@ def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name �
         if rawNm != userNm && !(seen[rawNm]?.getD false) then
           seen := seen.insert rawNm true
           declTypes := declTypes ++ [(rawNm, h)]
-    let (impViolations, impSorryDecls, impCSimpEntries) ← auditImportedModulesInEnv env #[target] ffiAllow patterns csimpPatterns stubs unsafePatterns implByPatterns false allowSorry
+    let (impViolations, impSorryDecls, impCSimpEntries) ← auditImportedModulesInEnv env #[target] ffiAllow ffiUnsafeAllow patterns csimpPatterns stubs unsafePatterns implByPatterns false allowSorry
     return (stubViolations ++ fastViolations ++ impViolations, decls, declTypes, impSorryDecls, impCSimpEntries)
   catch e =>
     return ([s!"[TurboLean.KernelGate] failed to import `{target.1}` for audit: {e}"], #[], [], [], [])
 
 def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name × Name × String) := #[])
+    (ffiUnsafeAllow : Array (Name × Name) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
     (isImportAudit : Bool := false) : IO (List String × List (String × String × String)) := do
   if slice.isEmpty then
@@ -2358,7 +2375,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     pure (Except.error (toString e))
   match batchRes with
   | .ok env =>
-    let (vs, sorryDecls, csimpEntries) ← auditImportedModulesInEnv env slice ffiAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit
+    let (vs, sorryDecls, csimpEntries) ← auditImportedModulesInEnv env slice ffiAllow ffiUnsafeAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit
     let vs := if !allowSorry && !sorryDecls.isEmpty then
       vs ++ [s!"[TurboLean.KernelGate] disallowed sorry declarations: {sorryDecls}"]
     else
@@ -2374,6 +2391,8 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     let app := (← IO.appPath).toString
     let ffiFlags : Array String := ffiAllow.map fun (m, d, sym) =>
       s!"--ffi-allow={m}={d}={sym}"
+    let ffiUnsafeFlags : Array String := ffiUnsafeAllow.map fun (m, d) =>
+      s!"--ffi-unsafe-allow={m}={d}"
     let replayFlags : Array String := if skipChildReplay then #["--skip-child-replay"] else #[]
     let sorryFlags : Array String := if allowSorry then #["--allow-sorry"] else #[]
     let importFlags : Array String := if isImportAudit then #["--audit-imports"] else #[]
@@ -2381,7 +2400,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
       let modFlags := sub.map (·.1)
       let child ← IO.Process.output {
         cmd := app
-        args := #["--audit-modules"] ++ importFlags ++ replayFlags ++ sorryFlags ++ ffiFlags ++ modFlags
+        args := #["--audit-modules"] ++ importFlags ++ replayFlags ++ sorryFlags ++ ffiFlags ++ ffiUnsafeFlags ++ modFlags
       }
       let nonEmptyLines := (child.stdout.splitOn "\n").filterMap fun l =>
         let t := l.trimAscii.toString
@@ -2424,6 +2443,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     return (v1 ++ v2, c1 ++ c2)
 
 def auditCompiledModules (modNames : List String) (ffiAllow : Array (Name × Name × String) := #[])
+    (ffiUnsafeAllow : Array (Name × Name) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
     (isImportAudit : Bool := false) : IO (Bool × List String × List (String × String × String)) := do
   let mut parsed : Array (String × Name) := #[]
@@ -2438,7 +2458,7 @@ def auditCompiledModules (modNames : List String) (ffiAllow : Array (Name × Nam
         parsed := parsed.push (trimmed, nm)
   if parsed.isEmpty then
     return (initViolations.isEmpty, initViolations, [])
-  let (sliceViolations, csimpEntries) ← auditModuleSlice parsed ffiAllow skipChildReplay allowSorry isImportAudit
+  let (sliceViolations, csimpEntries) ← auditModuleSlice parsed ffiAllow ffiUnsafeAllow skipChildReplay allowSorry isImportAudit
   let allViolations := initViolations ++ sliceViolations
   return (allViolations.isEmpty, allViolations, csimpEntries)
 
@@ -3258,6 +3278,7 @@ def main (args : List String) : IO Unit := do
   | "--audit-modules" :: modArgs =>
     let stdout ← IO.getStdout
     let (ffiArgs, rest) := modArgs.partition (·.startsWith "--ffi-allow=")
+    let (ffiUnsafeArgs, rest) := rest.partition (·.startsWith "--ffi-unsafe-allow=")
     let (stubArgs, rest) := rest.partition (·.startsWith "--stub-ok=")
     let (fastMapArgs, rest) := rest.partition (·.startsWith "--fast-map=")
     let (allowSorryFlags, rest) := rest.partition (· == "--allow-sorry")
@@ -3269,6 +3290,10 @@ def main (args : List String) : IO Unit := do
     let ffiAllow := ffiArgs.toArray.filterMap fun a =>
       match ((a.drop 12).toString.splitOn "=") with
       | [m, d, sym] => some (TurboLean.ZygoteWorker.parseModuleName m, TurboLean.ZygoteWorker.parseModuleName d, sym)
+      | _ => none
+    let ffiUnsafeAllow := ffiUnsafeArgs.toArray.filterMap fun a =>
+      match ((a.drop 19).toString.splitOn "=") with
+      | [m, d] => some (TurboLean.ZygoteWorker.parseModuleName m, TurboLean.ZygoteWorker.parseModuleName d)
       | _ => none
     let fastMapOpt : Option (List (String × String)) := Id.run do
       let mut out : List (String × String) := []
@@ -3287,7 +3312,7 @@ def main (args : List String) : IO Unit := do
     let (ok, violations, decls, declTypes, sorryDecls, csimpEntries) ← match shardFlag.isEmpty, audited, fastMapOpt with
       | true, _, _ =>
         if stubArgs.isEmpty && fastMapArgs.isEmpty then
-          let (ok, vs, cs) ← TurboLean.ZygoteWorker.auditCompiledModules mods ffiAllow (!skipReplayFlags.isEmpty) allowSorry isImportAudit
+          let (ok, vs, cs) ← TurboLean.ZygoteWorker.auditCompiledModules mods ffiAllow ffiUnsafeAllow (!skipReplayFlags.isEmpty) allowSorry isImportAudit
           pure (ok, vs, none, none, [], cs)
         else pure (false, ["[TurboLean.KernelGate] --stub-ok / --fast-map requires --shard"], none, none, [], [])
       | false, _, none =>
@@ -3298,10 +3323,10 @@ def main (args : List String) : IO Unit := do
         else
           let nm := TurboLean.ZygoteWorker.parseModuleName m.trimAscii.toString
           let (vs, ds, dts, sds, cs) ← TurboLean.ZygoteWorker.auditShardModule (m.trimAscii.toString, nm) ffiAllow
-            (stubArgs.toArray.map fun a => (a.drop 10).toString) fmap allowSorry
+            ffiUnsafeAllow (stubArgs.toArray.map fun a => (a.drop 10).toString) fmap allowSorry
           pure (vs.isEmpty && !nm.isAnonymous, vs, some ds, some dts, sds, cs)
       | false, _, _ => pure (false, ["[TurboLean.KernelGate] --shard audits exactly one module"], none, none, [], [])
-    let ok := ok && ffiAllow.size == ffiArgs.length
+    let ok := ok && ffiAllow.size == ffiArgs.length && ffiUnsafeAllow.size == ffiUnsafeArgs.length
     let declsJson := match decls with
       | some ds => s!",\"decls\":[{TurboLean.ZygoteWorker.jsonStrList ds.toList}]"
       | none => ""
