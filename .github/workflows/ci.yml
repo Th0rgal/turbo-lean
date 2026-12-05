@@ -135,10 +135,11 @@ jobs:
           mkdir -p ci-build-artifact/bin
           cp target/release/turbo-lean ci-build-artifact/turbo-lean
           cp -a lean/.lake/build/bin/. ci-build-artifact/bin/
-          # Pack prebuilt Lake build artifacts and the pinned lean-sys checkout so downstream
-          # fan-out jobs never re-compile Lean modules or trip lean-sys pin/package checks.
+          # Pack prebuilt Lake olean/ilean artifacts and the pinned lean-sys checkout so downstream
+          # fan-out jobs never re-compile Lean modules or trip lean-sys pin/package checks, while
+          # omitting large intermediate C/IR files (`build/ir`, `build/c`) to keep downloads <20s.
           LAKE_PATHS=()
-          for p in lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys; do
+          for p in lean/.lake/build/lib lean/.lake/packages/lean-sys; do
             if [ -e "$p" ]; then
               LAKE_PATHS+=("$p")
             fi
@@ -170,10 +171,10 @@ jobs:
             lean/.lake/build
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
 
-  rust-tests:
+  rust-tests-shard-1:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    name: Rust Tests (Parallel + Serial Env Partition)
+    name: Rust Tests (Shard 1/2 - Unit Partition)
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
@@ -253,12 +254,102 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
-      - name: Run partitioned Rust test suite (parallel non-env + serial --test-threads=1 env, exact count check)
-        run: python3 scripts/ci_rust_tests.py
+      - name: Run partitioned Rust test suite (Shard 1/2, exact count check)
+        run: python3 scripts/ci_rust_tests.py --shard 1/2
+
+  rust-tests-shard-2:
+    needs: [impact, build-core]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    name: Rust Tests (Shard 2/2 - Unit + Integration)
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Provision bubblewrap sandbox for untrusted PR verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --new-session --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --dev /dev --proc /proc --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /etc /etc true
+
+      - name: Restore Lean toolchain, Cargo registry, and build artifacts (read-only)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+
+      - name: Setup Lean 4 toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+          BACKOFFS=(2 4 8 16 20)
+          READY=0
+          for ATTEMPT in 1 2 3 4 5 6; do
+            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+              && [ -x "$HOME/.elan/bin/elan" ] \
+              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
+              READY=1
+              break
+            fi
+            rm -rf "$HOME/.elan/tmp"
+            if [ "$ATTEMPT" -lt 6 ]; then
+              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
+              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
+              sleep "$DELAY"
+            fi
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "elan setup failed after 6 attempts for $TOOLCHAIN" >&2
+            exit 1
+          fi
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
+          (cd lean && "$HOME/.elan/bin/lean" --version)
+
+      - name: Download build-core artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-core-x86_64
+          path: ci-build-artifact
+
+      - name: Verify SHA-256 and unpack build-core artifact
+        run: |
+          set -euo pipefail
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
+          mkdir -p target/release lean/.lake/build/bin
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
+          chmod +x target/release/turbo-lean
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
+
+      - name: Run partitioned Rust test suite (Shard 2/2, exact count check)
+        run: python3 scripts/ci_rust_tests.py --shard 2/2
 
   lean-gates:
     needs: [impact, build-core]
@@ -334,7 +425,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -478,7 +569,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -610,7 +701,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -653,10 +744,10 @@ jobs:
           ./target/release/turbo-lean --json pr-verify --project-dir lean --base "$PR_BASE_REF" --mode "$VERIFY_MODE"
           echo "[timing] pr-verify: $(($(date +%s) - t0))s"
 
-  post-verify:
-    needs: [impact, build-core, self-verify-ci, self-verify-pr]
+  dogfood-verify:
+    needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    name: Post-Verify (build, sharding, agent-step, dogfood, tlpack)
+    name: Dogfood & Sharding Verify (build, sharding, agent-step, action.yml)
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
@@ -742,7 +833,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -784,17 +875,91 @@ jobs:
           command: check
           check-file: lean/TurboLean/Spec.lean
 
-      # I1: GC + .tlpack export & cache save run ONLY on push to refs/heads/main after green self-verify-ci + self-verify-pr.
-      - name: Run GDSF Garbage Collection & Export Portable CAS Bundle (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # I1: GC + .tlpack export & cache save run ONLY on push to refs/heads/main strictly after green self-verify-ci + self-verify-pr.
+  publish-tlpack:
+    needs: [impact, build-core, self-verify-ci, self-verify-pr]
+    if: needs.impact.outputs.run_lean_build == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    name: Publish Portable CAS Bundle (.tlpack, main push only)
+    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Lean 4 toolchain
         run: |
           set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+          BACKOFFS=(2 4 8 16 20)
+          READY=0
+          for ATTEMPT in 1 2 3 4 5 6; do
+            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+              && [ -x "$HOME/.elan/bin/elan" ] \
+              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
+              READY=1
+              break
+            fi
+            rm -rf "$HOME/.elan/tmp"
+            if [ "$ATTEMPT" -lt 6 ]; then
+              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
+              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
+              sleep "$DELAY"
+            fi
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "elan setup failed after 6 attempts for $TOOLCHAIN" >&2
+            exit 1
+          fi
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
+
+      - name: Restore turbo-lean portable CAS bundle (.tlpack, read-only)
+        id: restore-tlpack
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .turbo-pack
+          key: turbo-lean-cas-${{ hashFiles('lean/lean-toolchain', 'lean/**/*.lean') }}
+          restore-keys: |
+            turbo-lean-cas-
+
+      - name: Download build-core artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-core-x86_64
+          path: ci-build-artifact
+
+      - name: Verify SHA-256 and unpack build-core artifact
+        run: |
+          set -euo pipefail
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
+          mkdir -p target/release lean/.lake/build/bin
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
+          chmod +x target/release/turbo-lean
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
+          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
+
+      - name: Import, populate, GC & export portable CAS bundle (main push only)
+        run: |
+          set -euo pipefail
+          mkdir -p .turbo-pack
+          if [ -f .turbo-pack/cache.tlpack ]; then
+            ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
+          fi
+          ./target/release/turbo-lean build --project-dir lean --json
+          ./target/release/turbo-lean seed-shards --project-dir lean --json
           ./target/release/turbo-lean status --json
           ./target/release/turbo-lean gc --max-reclaimable-bytes 2147483648 --json
           ./target/release/turbo-lean export -o .turbo-pack/cache.tlpack --json
 
       - name: Save turbo-lean portable CAS bundle (.tlpack, main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-tlpack.outputs.cache-hit != 'true'
+        if: steps.restore-tlpack.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .turbo-pack
@@ -802,29 +967,34 @@ jobs:
 
   # Fail-closed required-check roll-up preserving the exact check name.
   verify:
-    needs: [impact, build-core, rust-tests, lean-gates, self-verify-ci, self-verify-pr, post-verify]
+    needs: [impact, build-core, rust-tests-shard-1, rust-tests-shard-2, lean-gates, self-verify-ci, self-verify-pr, dogfood-verify, publish-tlpack]
     if: always() && needs.impact.outputs.run_lean_build == 'true'
     name: Build turbo-lean & Self-Verify Lean 4 Proofs
     runs-on: ubuntu-latest
     steps:
       - name: Enforce fail-closed roll-up of all CI verification jobs
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
           RES_BUILD_CORE: ${{ needs.build-core.result }}
-          RES_RUST_TESTS: ${{ needs.rust-tests.result }}
+          RES_RUST_SHARD_1: ${{ needs.rust-tests-shard-1.result }}
+          RES_RUST_SHARD_2: ${{ needs.rust-tests-shard-2.result }}
           RES_LEAN_GATES: ${{ needs.lean-gates.result }}
           RES_SELF_VERIFY_CI: ${{ needs.self-verify-ci.result }}
           RES_SELF_VERIFY_PR: ${{ needs.self-verify-pr.result }}
-          RES_POST_VERIFY: ${{ needs.post-verify.result }}
+          RES_DOGFOOD_VERIFY: ${{ needs.dogfood-verify.result }}
+          RES_PUBLISH_TLPACK: ${{ needs.publish-tlpack.result }}
         run: |
           set -euo pipefail
           FAILED=0
           for pair in \
             "build-core:${RES_BUILD_CORE}" \
-            "rust-tests:${RES_RUST_TESTS}" \
+            "rust-tests-shard-1:${RES_RUST_SHARD_1}" \
+            "rust-tests-shard-2:${RES_RUST_SHARD_2}" \
             "lean-gates:${RES_LEAN_GATES}" \
             "self-verify-ci:${RES_SELF_VERIFY_CI}" \
             "self-verify-pr:${RES_SELF_VERIFY_PR}" \
-            "post-verify:${RES_POST_VERIFY}"; do
+            "dogfood-verify:${RES_DOGFOOD_VERIFY}"; do
             name="${pair%%:*}"
             res="${pair#*:}"
             echo "  ${name}: ${res}"
@@ -832,11 +1002,17 @@ jobs:
               FAILED=1
             fi
           done
+          echo "  publish-tlpack:${RES_PUBLISH_TLPACK}"
+          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$RES_PUBLISH_TLPACK" != "success" ]; then
+              FAILED=1
+            fi
+          fi
           if [ "$FAILED" -ne 0 ]; then
             echo "[FAIL] One or more required fan-out verification jobs did not succeed" >&2
             exit 1
           fi
-          echo "[OK] All 6 fan-out verification jobs succeeded"
+          echo "[OK] All required fan-out verification jobs succeeded"
 
   build-test-arm64:
     needs: impact
