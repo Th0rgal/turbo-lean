@@ -21,6 +21,7 @@ def kwLen (_ : Unit) : Nat := kw.length
 def rng (n : Nat) : List Nat := List.range n
 def rep (n : Nat) : String := Nat.repr n
 def gcd' (a b : Nat) : Nat := Nat.gcd a b
+def log2' (a : Nat) : Nat := Nat.log2 a
 def bs (s : String) : Nat := s.utf8ByteSize
 def ap (a b : String) : String := a ++ b
 def mh (a b : UInt64) : UInt64 := mixHash a b
@@ -98,12 +99,14 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
   let some (d, cs) ← ingest ``rep | throwError "rep rejected"
   expect (calls d.body == [libSymbol ``Nat.reprFast]) "rep calls the Nat.reprFast copy"
   expect (!(cs.any fun c => c.name == libSymbol ``Nat.repr)) "Nat.repr itself is never copied"
-  -- An unshimmed extern (`Nat.gcd`) still keeps its caller fail-closed.
-  expect (← ingest ``gcd').isNone "gcd' stays fail-closed"
+  -- `Nat.gcd` is now admitted by Slice 35 (`H3.2-STR-BASEIO-C12`); an unshimmed extern (`Nat.log2`)
+  -- still keeps its caller fail-closed.
+  expect (← ingest ``gcd').isSome "gcd' lowered via Slice 35 shim"
+  expect (← ingest ``log2').isNone "log2' stays fail-closed"
 
 #guard !libCalleeAdmit (.implementedBy ``Nat.reprFast)
 #guard libCalleeAdmit .leanBody
-#guard libClosureMaxSize == 48
+#guard libClosureMaxSize == 96
 #guard (libSymbol ``List.range).startsWith "_lean_native_lib_"
 
 end LeanNative.Tests.H3LibClosureTests

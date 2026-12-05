@@ -43,7 +43,7 @@ def libClosureAccepts (base : Lean.Name → Bool) (es : List LibEntry) : Bool :=
     e.callees.all fun c => base c || es.any (·.name == c)
 
 /-- Upper bound on the size of a copied closure. -/
-def libClosureMaxSize : Nat := 48
+def libClosureMaxSize : Nat := 96
 
 #guard libSymbol `List.range.loop == "_lean_native_lib_List_range_loop"
 #guard libClosureAccepts (fun _ => false) [⟨`a, .leanBody, [`b], true⟩, ⟨`b, .leanBody, [], true⟩]

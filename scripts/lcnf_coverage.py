@@ -204,13 +204,24 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # by `lowerRealLCNFDecl_sound_nat_arr_ba_int` rather than the base theorem, so it counts as
 # `lowered_unproved` (matrix 1 -> 2); the fixed-width row stays rejected and `min_proved` is
 # unchanged.
+# Slice 34 (H3.2-SIG-C12, 0 protected files): signature classification under loose bvars (`Array #k`,
+# 1-relevant-field generic-ctor unwrapping rejecting bare `.bvar`, `Decidable p` and bare scalar
+# slots under binders) + single-ctor `knownFVarCtors` propagation (Rules A/B/C with shifted `.oproj`
+# layout indexing and zero-field `lean_box(0)` exclusion). Eighty-four `std_init_data` declarations
+# now lower (1337 -> 1253 rejected): 8 move to `proved` (136 -> 144, floor ratcheted 136 -> 144)
+# and 76 to `lowered_unproved` (300 -> 376, ceiling 300 -> 376); c1 and c2 are unchanged.
+# Slice 35 (H3.2-STR-BASEIO-C12, 0 protected files): 20 extended String/BaseIO/Nat/Array/Expr shims
+# (`StrExtRuntime`/`StrExtLowering`), `libClosureMaxSize` 48 -> 96, and Part 3 C1.2 `cases`-arm
+# `.oproj` (closed mono types with erased mono universe levels) + loose-bvar saturated `.fap` seeding.
+# One additional `std_init_data` declaration now lowers (1253 -> 1252 rejected) and moves to
+# `lowered_unproved` (376 -> 377, ceiling 376 -> 377); c1, c2 and proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 2},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (136, 1773),
-            "max_lowered_unproved": 300,
+            "proved_share_floor": (144, 1773),
+            "max_lowered_unproved": 377,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 100},
         "c2": {
@@ -308,13 +319,13 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "693d1468d100e8eefa0842c9496c0c2a760641df02b1fd972846689deb50ac39",
-    "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "03e4ee471ee7f20c72112aab5c613f763594ee6eb48084c007353df268d3e5ed",
+    "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "c0362630146bcf9f25785ec49d69473bcdebe3c4532c1523b74168495bf54037",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "8db5165fad04b2ab9aeceb3a1a7b36c72bc89a5935404312241928cc1d05fe3e",
     "lean/LeanNative/IR/BridgeHelpers/PanicNullaryFusion.lean": "06a8b335b1008a265ba7bdb6a12f57096b1743497f3a0667b4e0b14e02307f9c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "0142fbb7751a5ef25c6bd23c46d4697ef493a2876969ea5a50ef95b81eeae4f0",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "6bbe78baea3039097e66729b5d728d7682f4179d91d28cc3552103cd0804db7e",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "655f46f8bbf3f39ab486e9728d327aa1aec8c2d039b4dd5ac4637c06f0ca248c",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "17027ebd34c41c931009c57e86c4a6d7d2bb37c0b79353cc50576f0b7366e601",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "49b038f0b9a3b5aeb8824bde6f1d5d95fcd2d9414c866d235cea058543b85fc1",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -864,7 +875,8 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
           (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome
+          (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome
       | _ => false) || callsIntRuntime k
   | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _

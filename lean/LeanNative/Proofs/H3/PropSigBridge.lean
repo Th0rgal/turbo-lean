@@ -31,7 +31,7 @@ namespace LeanNative.Proofs.H3.PropSigBridge
 open Lean
 open LeanNative.IR
 
-/-- The Slice 27 slot classifier, before the proposition parameter branch. -/
+/-- The Slice 27 slot classifier, before the proposition parameter and Slice 34 `Decidable` branches. -/
 def stage1DSigSlotClassS27 (env : Environment) (arch : TargetArch) (dom : Expr)
     (allowClosures allowBoxed isRet : Bool) : Option Bool :=
   if dom.hasLooseBVars then
@@ -39,7 +39,8 @@ def stage1DSigSlotClassS27 (env : Environment) (arch : TargetArch) (dom : Expr)
     then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
-  else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
+  else if (!dom.consumeMData.isAppOfArity ``Decidable 1 && isStage1DHeapFieldExpr env arch dom) ||
+          isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
   then some true
@@ -79,30 +80,35 @@ theorem slot_prop_never_heap (env : Environment) (arch : TargetArch) (dom : Expr
     stage1DSigSlotClass env arch dom c b isRet = some false := by
   simp [stage1DSigSlotClass, h]
 
-/-- Under binders (a dependent slot), the classifier is the Slice 21/27 one except that a
-    proposition parameter is `some false`. -/
+/-- Under binders (a dependent slot), off Slice 34's loose-scalar branch, the classifier is the
+    Slice 21/27 one except that a proposition parameter is `some false`. -/
 theorem slot_class_loose_prop (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
-    (hl : dom.hasLooseBVars = true) :
+    (hl : dom.hasLooseBVars = true) (hlsc : stage1DLooseScalarSlot env arch dom b = false) :
     stage1DSigSlotClass env arch dom c b isRet =
       (if stage1DPropParamSlot env dom b isRet then some false
        else if b && (isBoxedSigSlotExpr env dom || (c && isKnownClosureSigSlotExpr env dom)) then some true
        else none) := by
-  simp [stage1DSigSlotClass, hl]
+  simp [stage1DSigSlotClass, hl, hlsc]
 
 /-! ### Exact deviation from Slice 27 -/
 
-/-- The slot classifier is the Slice 27 one, with the proposition parameter branch first. -/
-theorem slot_class_eq_s27_or_prop (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool) :
+/-- Off Slice 34's loose-scalar/`Decidable` branches, the slot classifier is the Slice 27 one, with
+    the proposition parameter branch first. -/
+theorem slot_class_eq_s27_or_prop (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false)
+    (hndec : b = false ∨ dom.consumeMData.isAppOfArity ``Decidable 1 = false) :
     stage1DSigSlotClass env arch dom c b isRet =
       (if stage1DPropParamSlot env dom b isRet then some false
        else stage1DSigSlotClassS27 env arch dom c b isRet) := by
-  simp only [stage1DSigSlotClass, stage1DSigSlotClassS27]
+  rcases hndec with rfl | hd <;> simp [stage1DSigSlotClass, stage1DSigSlotClassS27, *]
 
-/-- Off the branch, the slot classifier is exactly the Slice 27 one. -/
+/-- Off the proposition and Slice 34 branches, the slot classifier is exactly the Slice 27 one. -/
 theorem slot_class_eq_s27_of_not_prop (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
-    (h : stage1DPropParamSlot env dom b isRet = false) :
+    (h : stage1DPropParamSlot env dom b isRet = false)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false)
+    (hndec : b = false ∨ dom.consumeMData.isAppOfArity ``Decidable 1 = false) :
     stage1DSigSlotClass env arch dom c b isRet = stage1DSigSlotClassS27 env arch dom c b isRet := by
-  simp [slot_class_eq_s27_or_prop, h]
+  simp [slot_class_eq_s27_or_prop env arch dom c b isRet hlsc hndec, h]
 
 /-! ### Non-interference -/
 
@@ -110,11 +116,14 @@ theorem slot_class_eq_s27_of_not_prop (env : Environment) (arch : TargetArch) (d
 theorem slot_class_boxed_off_s27 (env : Environment) (arch : TargetArch) (dom : Expr) (c isRet : Bool) :
     stage1DSigSlotClass env arch dom c false isRet = stage1DSigSlotClassS27 env arch dom c false isRet :=
   slot_class_eq_s27_of_not_prop env arch dom c false isRet (propSlot_not_allowBoxed env dom isRet)
+    (by simp [stage1DLooseScalarSlot]) (Or.inl rfl)
 
-/-- A return slot: the slot class is the Slice 27 one. -/
-theorem slot_class_ret_s27 (env : Environment) (arch : TargetArch) (dom : Expr) (c b : Bool) :
+/-- A return slot (off Slice 34's loose-scalar/`Decidable` branches): the slot class is the Slice 27 one. -/
+theorem slot_class_ret_s27 (env : Environment) (arch : TargetArch) (dom : Expr) (c b : Bool)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false)
+    (hndec : b = false ∨ dom.consumeMData.isAppOfArity ``Decidable 1 = false) :
     stage1DSigSlotClass env arch dom c b true = stage1DSigSlotClassS27 env arch dom c b true :=
-  slot_class_eq_s27_of_not_prop env arch dom c b true (propSlot_ret env dom b)
+  slot_class_eq_s27_of_not_prop env arch dom c b true (propSlot_ret env dom b) hlsc hndec
 
 /-- `allowBoxed = false`: the signature class is the Slice 21 one. -/
 theorem signature_class_boxed_off_s21 (env : Environment) (arch : TargetArch) (type : Expr) (c : Bool) :

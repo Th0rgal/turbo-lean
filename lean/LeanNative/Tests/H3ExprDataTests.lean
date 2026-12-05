@@ -69,7 +69,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
   ["lean_native_rt_expr_mk_data", "lean_native_rt_level_mk_data", "lean_native_rt_expr_mk_app_data"]
 #guard ExprDataSym.all.all fun r => inInitRuntimeTable r.sym
 -- M2: `lean_expr_data` and the binder variant are not runtime-table members.
-#guard !inInitRuntimeTable "lean_expr_data" && !inExprDataRuntimeTable "lean_expr_mk_data_for_binder"
+#guard !inExprDataRuntimeTable "lean_expr_data" && !inInitRuntimeTable "lean_expr_mk_data_for_binder"
 -- Disjoint from every earlier family.
 #guard ExprDataSym.all.all fun r =>
   !inRuntimeTable r.sym && !inNatRuntimeTable r.sym && (StrSym.ofSym? r.sym).isNone &&
@@ -91,7 +91,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 #guard [``Lean.Expr.data, ``Lean.Expr.mkDataForBinder, ``Lean.Expr.hash, ``Lean.Level.data].all
   fun n => (exprDataRuntimeCalleeShim? n).isNone && (exprDataRuntimeArity? n).isNone
 #guard [``Lean.Expr.mkData, ``Lean.Level.mkData, ``Lean.Expr.mkAppData].all LeanNative.IR.libServedByShim
-#guard !LeanNative.IR.libServedByShim ``Lean.Expr.data
+#guard !LeanNative.IR.libServedByShim ``Lean.Expr.mkDataForBinder
 
 /-! ## Model -/
 
@@ -149,7 +149,8 @@ private def amk (args : List Val) := ok? (ExprDataSym.exprMkAppData.sem .x86_64 
   expect (initReasonOf env ``Lean.Expr.mkData == .runtimeTable "lean_expr_mk_data") "mkData reason"
   expect (initReasonOf env ``Lean.Level.mkData == .runtimeTable "lean_level_mk_data") "Level.mkData reason"
   expect (initReasonOf env ``Lean.Expr.mkAppData == .runtimeTable "lean_expr_mk_app_data") "mkAppData reason"
-  expect (initReasonOf env ``Lean.Expr.data != .runtimeTable "lean_expr_data") "Expr.data not admitted"
+  expect (initReasonOf env ``Lean.Expr.mkDataForBinder != .runtimeTable "lean_expr_mk_data_for_binder")
+    "Expr.mkDataForBinder not admitted"
   for (n, k) in [(``Lean.Expr.mkData, 7), (``Lean.Level.mkData, 4), (``Lean.Expr.mkAppData, 2)] do
     let some sig ← getImpureSignature? n | throwError "no signature for {n}"
     expect (sig.params.toList.map (·.borrow) == List.replicate k false) s!"{n} borrows"
@@ -161,9 +162,10 @@ private def amk (args : List Val) := ok? (ExprDataSym.exprMkAppData.sem .x86_64 
       expect ((calls d.body).contains shim) s!"{n} calls {shim}: {calls d.body}"
       expect (callArgs shim d.body == [k]) s!"{n} passes {k} arguments"
       expect (d.retTy == .i64) s!"{n} returns uint64_t"
-  -- M2: `Expr.data` stays rejected.
+  -- `Expr.data` is now served by Slice 35 (`H3.2-STR-BASEIO-C12`, derived borrowed shim);
+  -- `ExprDataLowering` itself still rejects it (`exprDataRuntimeCalleeShim? ``Lean.Expr.data == none`).
   match ← ingestE ``eDat with
-  | .ok _ => throwError "eDat must stay rejected"
-  | .error _ => pure ()
+  | .ok (d, _) => expect ((calls d.body).contains "lean_native_rt_expr_data") "eDat calls expr_data shim"
+  | .error m => throwError s!"eDat rejected: {m}"
 
 end LeanNative.Tests.H3ExprDataTests

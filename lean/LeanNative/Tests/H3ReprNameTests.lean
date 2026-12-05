@@ -79,7 +79,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 -- `libServedByShim`: shims never become library copies; a copy candidate is never shimmed.
 #guard [``Nat.pow, ``String.ofList, ``USize.repr, ``Lean.Name.beq, ``System.Platform.getNumBits].all
   LeanNative.IR.libServedByShim
-#guard !LeanNative.IR.libServedByShim ``String.toList && !LeanNative.IR.libServedByShim ``Nat.gcd
+#guard !LeanNative.IR.libServedByShim ``String.toList && !LeanNative.IR.libServedByShim ``Nat.log2
 
 /-! ## Models -/
 
@@ -196,9 +196,9 @@ private def sampleNames : List Name :=
   expect (cs.length == 11 && cs.all (·.name.startsWith libSymbolPrefix)) "reprFast closure copied whole"
   expect (cs.all fun c => (calls c.body).all fun f =>
     f.startsWith libSymbolPrefix || f.startsWith "lean_native_") "copies only call copies or shims"
-  -- `String.toUTF8` is now admitted by Slice 33 (`H3.2-BA-STR-PTR`); `Nat.gcd` stays rejected.
+  -- `String.toUTF8` (Slice 33) and `Nat.gcd` (Slice 35) are now admitted by sibling shim families.
   expect (← ingest ``utfSize).isSome "String.toUTF8 caller lowered by Slice 33"
-  expect (← ingest ``gcdRep).isNone "Nat.gcd caller stays rejected"
+  expect (← ingest ``gcdRep).isSome "Nat.gcd caller lowered by Slice 35"
   -- M5: `@[export]` caller unchanged.
   expect (← ingest ``repExp).isNone "exported repExp stays rejected"
 

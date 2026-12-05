@@ -18,68 +18,56 @@
   "lcnf": {
     "total_declarations": 41578,
     "counts": {
-      "proved": 3343,
-      "proved_nat": 156,
-      "proved_arr": 274,
-      "proved_closure": 1686,
-      "proved_str": 48,
-      "proved_lib": 458,
-      "lowered_unproved": 35008,
-      "rejected": 509,
+      "proved": 3355,
+      "proved_nat": 162,
+      "proved_arr": 280,
+      "proved_closure": 1695,
+      "proved_str": 58,
+      "proved_lib": 485,
+      "lowered_unproved": 35157,
+      "rejected": 290,
       "mutual_cycle": 96,
       "timeout": 0
     },
-    "lowered": 40973,
+    "lowered": 41192,
     "rejected_buckets": {
       "string": 0,
       "signed_int": 0,
       "big_nat": 0,
-      "closure_pap": 54,
-      "erased_arg": 149,
-      "non_scalar_object": 240,
-      "external_call": 9,
+      "closure_pap": 26,
+      "erased_arg": 125,
+      "non_scalar_object": 85,
+      "external_call": 6,
       "reset_reuse": 0,
-      "other": 57
+      "other": 48
     },
     "top_reasons": [
       {
         "reason": "[lean-native] unsupported erased runtime argument in pure core",
-        "declarations": 149
+        "declarations": 125
       },
       {
         "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 126
-      },
-      {
-        "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "declarations": 66
-      },
-      {
-        "reason": "[lean-native] Unsupported scalar projection: constructor of the heap object is not statically known (C1.2)",
-        "declarations": 42
+        "declarations": 74
       },
       {
         "reason": "[lean-native] Unsupported partial application (`_`) of an unknown target",
-        "declarations": 39
-      },
-      {
-        "reason": "[lean-native] Unsupported scalar field mutation: constructor of the heap object is not statically known (C1.2)",
-        "declarations": 11
-      },
-      {
-        "reason": "[lean-native] Unsupported external or non-scalar call `_` in Stage 1B",
-        "declarations": 9
+        "declarations": 15
       },
       {
         "reason": "[lean-native] unsupported higher-order fvar call with 27 arguments",
         "declarations": 8
       },
       {
+        "reason": "[lean-native] Unsupported external or non-scalar call `_` in Stage 1B",
+        "declarations": 6
+      },
+      {
         "reason": "[lean-native] Unsupported scalar projection [2,0] of `_`: no C1.2 slot",
         "declarations": 6
       },
       {
-        "reason": "[lean-native] Unsupported parameter `_` of `_` type `_` (function/closure type)",
+        "reason": "[lean-native] Unsupported scalar projection: constructor of the heap object is not statically known (C1.2)",
         "declarations": 4
       },
       {
@@ -88,6 +76,10 @@
       },
       {
         "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 84530152 LCNF nodes (budget 100000)",
+        "declarations": 2
+      },
+      {
+        "reason": "[lean-native] Unsupported scalar field mutation: constructor of the heap object is not statically known (C1.2)",
         "declarations": 2
       },
       {
@@ -100,6 +92,14 @@
       },
       {
         "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 117883957676661 LCNF nodes (budget 100000)",
+        "declarations": 1
+      },
+      {
+        "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 1230253944660 LCNF nodes (budget 100000)",
+        "declarations": 1
+      },
+      {
+        "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 126609 LCNF nodes (budget 100000)",
         "declarations": 1
       }
     ],
@@ -108,68 +108,56 @@
   "lcnf_excluding_pin_tables": {
     "total_declarations": 14415,
     "counts": {
-      "proved": 3167,
-      "proved_nat": 156,
-      "proved_arr": 274,
-      "proved_closure": 1686,
-      "proved_str": 48,
-      "proved_lib": 458,
-      "lowered_unproved": 8021,
-      "rejected": 509,
+      "proved": 3179,
+      "proved_nat": 162,
+      "proved_arr": 280,
+      "proved_closure": 1695,
+      "proved_str": 58,
+      "proved_lib": 485,
+      "lowered_unproved": 8170,
+      "rejected": 290,
       "mutual_cycle": 96,
       "timeout": 0
     },
-    "lowered": 13810,
+    "lowered": 14029,
     "rejected_buckets": {
       "string": 0,
       "signed_int": 0,
       "big_nat": 0,
-      "closure_pap": 54,
-      "erased_arg": 149,
-      "non_scalar_object": 240,
-      "external_call": 9,
+      "closure_pap": 26,
+      "erased_arg": 125,
+      "non_scalar_object": 85,
+      "external_call": 6,
       "reset_reuse": 0,
-      "other": 57
+      "other": 48
     },
     "top_reasons": [
       {
         "reason": "[lean-native] unsupported erased runtime argument in pure core",
-        "declarations": 149
+        "declarations": 125
       },
       {
         "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 126
-      },
-      {
-        "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "declarations": 66
-      },
-      {
-        "reason": "[lean-native] Unsupported scalar projection: constructor of the heap object is not statically known (C1.2)",
-        "declarations": 42
+        "declarations": 74
       },
       {
         "reason": "[lean-native] Unsupported partial application (`_`) of an unknown target",
-        "declarations": 39
-      },
-      {
-        "reason": "[lean-native] Unsupported scalar field mutation: constructor of the heap object is not statically known (C1.2)",
-        "declarations": 11
-      },
-      {
-        "reason": "[lean-native] Unsupported external or non-scalar call `_` in Stage 1B",
-        "declarations": 9
+        "declarations": 15
       },
       {
         "reason": "[lean-native] unsupported higher-order fvar call with 27 arguments",
         "declarations": 8
       },
       {
+        "reason": "[lean-native] Unsupported external or non-scalar call `_` in Stage 1B",
+        "declarations": 6
+      },
+      {
         "reason": "[lean-native] Unsupported scalar projection [2,0] of `_`: no C1.2 slot",
         "declarations": 6
       },
       {
-        "reason": "[lean-native] Unsupported parameter `_` of `_` type `_` (function/closure type)",
+        "reason": "[lean-native] Unsupported scalar projection: constructor of the heap object is not statically known (C1.2)",
         "declarations": 4
       },
       {
@@ -178,6 +166,10 @@
       },
       {
         "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 84530152 LCNF nodes (budget 100000)",
+        "declarations": 2
+      },
+      {
+        "reason": "[lean-native] Unsupported scalar field mutation: constructor of the heap object is not statically known (C1.2)",
         "declarations": 2
       },
       {
@@ -190,6 +182,14 @@
       },
       {
         "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 117883957676661 LCNF nodes (budget 100000)",
+        "declarations": 1
+      },
+      {
+        "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 1230253944660 LCNF nodes (budget 100000)",
+        "declarations": 1
+      },
+      {
+        "reason": "[lean-native] Unsupported join-point expansion in `_`: inlining every jump yields 126609 LCNF nodes (budget 100000)",
         "declarations": 1
       }
     ],
@@ -199,14 +199,14 @@
     "census_computational": 1875,
     "named_computational": 1845,
     "attributed": 1826,
-    "fully_lowered": 1517,
-    "fully_proved": 111,
-    "fully_proved_with_nat": 147,
-    "fully_proved_with_nat_arr": 180,
-    "fully_proved_with_nat_arr_closure": 214,
-    "fully_proved_with_runtime_shims": 223,
-    "fully_proved_with_lib": 246,
-    "partly_lowered": 241,
+    "fully_lowered": 1620,
+    "fully_proved": 112,
+    "fully_proved_with_nat": 148,
+    "fully_proved_with_nat_arr": 186,
+    "fully_proved_with_nat_arr_closure": 220,
+    "fully_proved_with_runtime_shims": 231,
+    "fully_proved_with_lib": 256,
+    "partly_lowered": 152,
     "unattributed_lcnf_declarations": 31517
   },
   "per_module": {
@@ -217,8 +217,8 @@
       "proved_closure": 5,
       "proved_str": 1,
       "proved_lib": 10,
-      "lowered_unproved": 298,
-      "rejected": 12,
+      "lowered_unproved": 302,
+      "rejected": 8,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -229,8 +229,8 @@
       "proved_closure": 8,
       "proved_str": 2,
       "proved_lib": 0,
-      "lowered_unproved": 207,
-      "rejected": 8,
+      "lowered_unproved": 211,
+      "rejected": 4,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -265,8 +265,8 @@
       "proved_closure": 30,
       "proved_str": 2,
       "proved_lib": 0,
-      "lowered_unproved": 80,
-      "rejected": 38,
+      "lowered_unproved": 82,
+      "rejected": 36,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -311,10 +311,10 @@
       "proved_nat": 0,
       "proved_arr": 2,
       "proved_closure": 24,
-      "proved_str": 0,
+      "proved_str": 1,
       "proved_lib": 4,
-      "lowered_unproved": 45,
-      "rejected": 8,
+      "lowered_unproved": 49,
+      "rejected": 3,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -322,11 +322,11 @@
       "proved": 19,
       "proved_nat": 1,
       "proved_arr": 3,
-      "proved_closure": 1,
-      "proved_str": 0,
+      "proved_closure": 2,
+      "proved_str": 1,
       "proved_lib": 1,
-      "lowered_unproved": 6,
-      "rejected": 22,
+      "lowered_unproved": 10,
+      "rejected": 16,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -335,10 +335,10 @@
       "proved_nat": 0,
       "proved_arr": 2,
       "proved_closure": 2,
-      "proved_str": 2,
+      "proved_str": 3,
       "proved_lib": 11,
-      "lowered_unproved": 53,
-      "rejected": 15,
+      "lowered_unproved": 56,
+      "rejected": 11,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -358,11 +358,11 @@
       "proved": 5,
       "proved_nat": 1,
       "proved_arr": 13,
-      "proved_closure": 3,
+      "proved_closure": 4,
       "proved_str": 5,
       "proved_lib": 4,
-      "lowered_unproved": 61,
-      "rejected": 26,
+      "lowered_unproved": 65,
+      "rejected": 21,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -373,8 +373,8 @@
       "proved_closure": 0,
       "proved_str": 1,
       "proved_lib": 0,
-      "lowered_unproved": 3,
-      "rejected": 8,
+      "lowered_unproved": 7,
+      "rejected": 4,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -385,8 +385,8 @@
       "proved_closure": 0,
       "proved_str": 2,
       "proved_lib": 1,
-      "lowered_unproved": 18,
-      "rejected": 8,
+      "lowered_unproved": 20,
+      "rejected": 6,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -407,10 +407,10 @@
       "proved_nat": 1,
       "proved_arr": 6,
       "proved_closure": 15,
-      "proved_str": 0,
+      "proved_str": 1,
       "proved_lib": 3,
-      "lowered_unproved": 44,
-      "rejected": 24,
+      "lowered_unproved": 46,
+      "rejected": 21,
       "mutual_cycle": 2,
       "timeout": 0
     },
@@ -427,14 +427,14 @@
       "timeout": 0
     },
     "ConLeche.Frontend.ExportC": {
-      "proved": 60,
+      "proved": 61,
       "proved_nat": 6,
       "proved_arr": 5,
       "proved_closure": 9,
       "proved_str": 1,
       "proved_lib": 20,
-      "lowered_unproved": 134,
-      "rejected": 5,
+      "lowered_unproved": 138,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -469,8 +469,8 @@
       "proved_closure": 2,
       "proved_str": 0,
       "proved_lib": 9,
-      "lowered_unproved": 22,
-      "rejected": 1,
+      "lowered_unproved": 23,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -490,11 +490,11 @@
       "proved": 7,
       "proved_nat": 0,
       "proved_arr": 14,
-      "proved_closure": 2,
+      "proved_closure": 3,
       "proved_str": 2,
       "proved_lib": 8,
       "lowered_unproved": 66,
-      "rejected": 5,
+      "rejected": 4,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -505,8 +505,8 @@
       "proved_closure": 6,
       "proved_str": 3,
       "proved_lib": 8,
-      "lowered_unproved": 51,
-      "rejected": 6,
+      "lowered_unproved": 52,
+      "rejected": 5,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -514,11 +514,11 @@
       "proved": 2,
       "proved_nat": 2,
       "proved_arr": 0,
-      "proved_closure": 0,
+      "proved_closure": 1,
       "proved_str": 0,
       "proved_lib": 0,
       "lowered_unproved": 8,
-      "rejected": 2,
+      "rejected": 1,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -526,11 +526,11 @@
       "proved": 14,
       "proved_nat": 3,
       "proved_arr": 7,
-      "proved_closure": 0,
+      "proved_closure": 1,
       "proved_str": 0,
       "proved_lib": 4,
-      "lowered_unproved": 71,
-      "rejected": 6,
+      "lowered_unproved": 74,
+      "rejected": 2,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -553,8 +553,8 @@
       "proved_closure": 0,
       "proved_str": 1,
       "proved_lib": 2,
-      "lowered_unproved": 50,
-      "rejected": 3,
+      "lowered_unproved": 52,
+      "rejected": 1,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -565,8 +565,8 @@
       "proved_closure": 0,
       "proved_str": 1,
       "proved_lib": 0,
-      "lowered_unproved": 2,
-      "rejected": 5,
+      "lowered_unproved": 3,
+      "rejected": 4,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -574,35 +574,35 @@
       "proved": 2,
       "proved_nat": 0,
       "proved_arr": 2,
-      "proved_closure": 0,
+      "proved_closure": 1,
       "proved_str": 1,
       "proved_lib": 2,
-      "lowered_unproved": 24,
-      "rejected": 4,
+      "lowered_unproved": 27,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
     "ConLeche.Frontend.Olean.Records": {
-      "proved": 55,
+      "proved": 56,
       "proved_nat": 2,
       "proved_arr": 6,
       "proved_closure": 3,
       "proved_str": 0,
       "proved_lib": 11,
-      "lowered_unproved": 95,
-      "rejected": 2,
+      "lowered_unproved": 96,
+      "rejected": 0,
       "mutual_cycle": 2,
       "timeout": 0
     },
     "ConLeche.Frontend.Olean.Region": {
       "proved": 22,
       "proved_nat": 1,
-      "proved_arr": 6,
+      "proved_arr": 9,
       "proved_closure": 6,
-      "proved_str": 2,
+      "proved_str": 3,
       "proved_lib": 1,
       "lowered_unproved": 24,
-      "rejected": 9,
+      "rejected": 5,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -613,8 +613,8 @@
       "proved_closure": 11,
       "proved_str": 0,
       "proved_lib": 3,
-      "lowered_unproved": 52,
-      "rejected": 1,
+      "lowered_unproved": 53,
+      "rejected": 0,
       "mutual_cycle": 2,
       "timeout": 0
     },
@@ -622,11 +622,11 @@
       "proved": 23,
       "proved_nat": 4,
       "proved_arr": 0,
-      "proved_closure": 9,
+      "proved_closure": 10,
       "proved_str": 0,
       "proved_lib": 0,
-      "lowered_unproved": 61,
-      "rejected": 5,
+      "lowered_unproved": 62,
+      "rejected": 3,
       "mutual_cycle": 2,
       "timeout": 0
     },
@@ -637,8 +637,8 @@
       "proved_closure": 0,
       "proved_str": 0,
       "proved_lib": 2,
-      "lowered_unproved": 11,
-      "rejected": 4,
+      "lowered_unproved": 13,
+      "rejected": 2,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -680,25 +680,25 @@
     },
     "ConLeche.Frontend.Rounds": {
       "proved": 9,
-      "proved_nat": 5,
+      "proved_nat": 7,
       "proved_arr": 10,
       "proved_closure": 2,
       "proved_str": 0,
       "proved_lib": 6,
       "lowered_unproved": 43,
-      "rejected": 2,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
     "ConLeche.Frontend.RoundsWork": {
-      "proved": 47,
+      "proved": 48,
       "proved_nat": 6,
-      "proved_arr": 38,
+      "proved_arr": 41,
       "proved_closure": 14,
       "proved_str": 1,
       "proved_lib": 9,
-      "lowered_unproved": 125,
-      "rejected": 27,
+      "lowered_unproved": 137,
+      "rejected": 11,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -768,21 +768,21 @@
       "proved_arr": 0,
       "proved_closure": 88,
       "proved_str": 1,
-      "proved_lib": 0,
+      "proved_lib": 1,
       "lowered_unproved": 69,
-      "rejected": 5,
+      "rejected": 4,
       "mutual_cycle": 0,
       "timeout": 0
     },
     "ConLeche.Frontend.Scan.Naive": {
-      "proved": 165,
+      "proved": 172,
       "proved_nat": 0,
       "proved_arr": 2,
       "proved_closure": 52,
       "proved_str": 1,
       "proved_lib": 1,
       "lowered_unproved": 448,
-      "rejected": 12,
+      "rejected": 5,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -805,8 +805,8 @@
       "proved_closure": 18,
       "proved_str": 0,
       "proved_lib": 1,
-      "lowered_unproved": 22,
-      "rejected": 1,
+      "lowered_unproved": 23,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -961,8 +961,8 @@
       "proved_closure": 37,
       "proved_str": 1,
       "proved_lib": 1,
-      "lowered_unproved": 231,
-      "rejected": 10,
+      "lowered_unproved": 238,
+      "rejected": 3,
       "mutual_cycle": 2,
       "timeout": 0
     },
@@ -973,8 +973,8 @@
       "proved_closure": 11,
       "proved_str": 1,
       "proved_lib": 2,
-      "lowered_unproved": 233,
-      "rejected": 17,
+      "lowered_unproved": 236,
+      "rejected": 14,
       "mutual_cycle": 2,
       "timeout": 0
     },
@@ -992,13 +992,13 @@
     },
     "ConLeche.Kernel.Env": {
       "proved": 84,
-      "proved_nat": 17,
+      "proved_nat": 18,
       "proved_arr": 2,
       "proved_closure": 0,
       "proved_str": 0,
-      "proved_lib": 7,
-      "lowered_unproved": 137,
-      "rejected": 18,
+      "proved_lib": 15,
+      "lowered_unproved": 145,
+      "rejected": 1,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1008,9 +1008,9 @@
       "proved_arr": 0,
       "proved_closure": 0,
       "proved_str": 1,
-      "proved_lib": 0,
+      "proved_lib": 1,
       "lowered_unproved": 8,
-      "rejected": 1,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1027,14 +1027,14 @@
       "timeout": 0
     },
     "ConLeche.Kernel.Expr": {
-      "proved": 42,
+      "proved": 43,
       "proved_nat": 9,
       "proved_arr": 2,
       "proved_closure": 1,
-      "proved_str": 6,
-      "proved_lib": 3,
-      "lowered_unproved": 94,
-      "rejected": 15,
+      "proved_str": 7,
+      "proved_lib": 6,
+      "lowered_unproved": 97,
+      "rejected": 7,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1045,8 +1045,8 @@
       "proved_closure": 50,
       "proved_str": 1,
       "proved_lib": 2,
-      "lowered_unproved": 73,
-      "rejected": 1,
+      "lowered_unproved": 74,
+      "rejected": 0,
       "mutual_cycle": 4,
       "timeout": 0
     },
@@ -1104,9 +1104,9 @@
       "proved_arr": 1,
       "proved_closure": 0,
       "proved_str": 0,
-      "proved_lib": 12,
-      "lowered_unproved": 83,
-      "rejected": 4,
+      "proved_lib": 15,
+      "lowered_unproved": 84,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1129,8 +1129,8 @@
       "proved_closure": 0,
       "proved_str": 0,
       "proved_lib": 2,
-      "lowered_unproved": 12,
-      "rejected": 1,
+      "lowered_unproved": 13,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1148,25 +1148,25 @@
     },
     "ConLeche.Kernel.Inductives.GenRec": {
       "proved": 54,
-      "proved_nat": 1,
+      "proved_nat": 2,
       "proved_arr": 3,
       "proved_closure": 22,
       "proved_str": 0,
       "proved_lib": 7,
       "lowered_unproved": 136,
-      "rejected": 2,
+      "rejected": 1,
       "mutual_cycle": 15,
       "timeout": 0
     },
     "ConLeche.Kernel.Inductives.Positivity": {
       "proved": 52,
-      "proved_nat": 5,
+      "proved_nat": 6,
       "proved_arr": 10,
       "proved_closure": 42,
       "proved_str": 0,
-      "proved_lib": 9,
-      "lowered_unproved": 223,
-      "rejected": 9,
+      "proved_lib": 12,
+      "lowered_unproved": 226,
+      "rejected": 2,
       "mutual_cycle": 17,
       "timeout": 0
     },
@@ -1176,9 +1176,9 @@
       "proved_arr": 3,
       "proved_closure": 18,
       "proved_str": 0,
-      "proved_lib": 7,
-      "lowered_unproved": 109,
-      "rejected": 7,
+      "proved_lib": 8,
+      "lowered_unproved": 112,
+      "rejected": 3,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1201,8 +1201,8 @@
       "proved_closure": 2,
       "proved_str": 0,
       "proved_lib": 7,
-      "lowered_unproved": 19,
-      "rejected": 1,
+      "lowered_unproved": 20,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1213,8 +1213,8 @@
       "proved_closure": 2,
       "proved_str": 0,
       "proved_lib": 7,
-      "lowered_unproved": 28,
-      "rejected": 1,
+      "lowered_unproved": 29,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1225,8 +1225,8 @@
       "proved_closure": 10,
       "proved_str": 0,
       "proved_lib": 0,
-      "lowered_unproved": 30,
-      "rejected": 1,
+      "lowered_unproved": 31,
+      "rejected": 0,
       "mutual_cycle": 2,
       "timeout": 0
     },
@@ -1237,8 +1237,8 @@
       "proved_closure": 2,
       "proved_str": 0,
       "proved_lib": 2,
-      "lowered_unproved": 38,
-      "rejected": 1,
+      "lowered_unproved": 39,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1249,8 +1249,8 @@
       "proved_closure": 2,
       "proved_str": 0,
       "proved_lib": 2,
-      "lowered_unproved": 42,
-      "rejected": 1,
+      "lowered_unproved": 43,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1260,9 +1260,9 @@
       "proved_arr": 0,
       "proved_closure": 0,
       "proved_str": 0,
-      "proved_lib": 0,
+      "proved_lib": 1,
       "lowered_unproved": 28,
-      "rejected": 1,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1273,8 +1273,8 @@
       "proved_closure": 0,
       "proved_str": 0,
       "proved_lib": 3,
-      "lowered_unproved": 11,
-      "rejected": 2,
+      "lowered_unproved": 13,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1295,10 +1295,10 @@
       "proved_nat": 2,
       "proved_arr": 0,
       "proved_closure": 0,
-      "proved_str": 0,
-      "proved_lib": 3,
+      "proved_str": 2,
+      "proved_lib": 4,
       "lowered_unproved": 31,
-      "rejected": 4,
+      "rejected": 1,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1344,9 +1344,9 @@
       "proved_arr": 0,
       "proved_closure": 7,
       "proved_str": 0,
-      "proved_lib": 1,
-      "lowered_unproved": 17,
-      "rejected": 2,
+      "proved_lib": 2,
+      "lowered_unproved": 18,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1369,8 +1369,8 @@
       "proved_closure": 0,
       "proved_str": 0,
       "proved_lib": 0,
-      "lowered_unproved": 63,
-      "rejected": 1,
+      "lowered_unproved": 64,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1393,20 +1393,20 @@
       "proved_closure": 2,
       "proved_str": 1,
       "proved_lib": 0,
-      "lowered_unproved": 117,
-      "rejected": 5,
+      "lowered_unproved": 120,
+      "rejected": 2,
       "mutual_cycle": 0,
       "timeout": 0
     },
     "ConLeche.PinGen.Dump": {
       "proved": 158,
-      "proved_nat": 3,
+      "proved_nat": 4,
       "proved_arr": 13,
       "proved_closure": 0,
       "proved_str": 2,
-      "proved_lib": 15,
-      "lowered_unproved": 274,
-      "rejected": 68,
+      "proved_lib": 19,
+      "lowered_unproved": 302,
+      "rejected": 35,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1555,14 +1555,14 @@
       "timeout": 0
     },
     "ConLeche.Verify.Frontend.Dense": {
-      "proved": 41,
+      "proved": 42,
       "proved_nat": 2,
       "proved_arr": 2,
       "proved_closure": 14,
       "proved_str": 0,
       "proved_lib": 8,
-      "lowered_unproved": 60,
-      "rejected": 2,
+      "lowered_unproved": 61,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1573,8 +1573,8 @@
       "proved_closure": 35,
       "proved_str": 0,
       "proved_lib": 2,
-      "lowered_unproved": 13,
-      "rejected": 5,
+      "lowered_unproved": 18,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1618,11 +1618,11 @@
       "proved": 2,
       "proved_nat": 2,
       "proved_arr": 9,
-      "proved_closure": 16,
+      "proved_closure": 18,
       "proved_str": 0,
       "proved_lib": 6,
-      "lowered_unproved": 19,
-      "rejected": 6,
+      "lowered_unproved": 23,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1633,8 +1633,8 @@
       "proved_closure": 40,
       "proved_str": 0,
       "proved_lib": 0,
-      "lowered_unproved": 7,
-      "rejected": 3,
+      "lowered_unproved": 10,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1691,10 +1691,10 @@
       "proved_nat": 0,
       "proved_arr": 8,
       "proved_closure": 0,
-      "proved_str": 0,
+      "proved_str": 2,
       "proved_lib": 5,
       "lowered_unproved": 67,
-      "rejected": 22,
+      "rejected": 20,
       "mutual_cycle": 0,
       "timeout": 0
     }
@@ -1831,12 +1831,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "Array.isEqvAux._at_.ConLeche.Frontend.Olean.instBEqModHeader.beq.spec_0._redArg",
+      "module": "ConLeche.Frontend.Olean.Reads",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "Array.isEqvAux._at_.Option.instBEq.beq._at_.ConLeche.Frontend.Olean.loadAt.spec_8.spec_8",
       "module": "ConLeche.Frontend.Olean.Lazy",
       "status": "lowered_unproved"
     },
     {
+      "name": "Array.isEqvAux._at_.Option.instBEq.beq._at_.ConLeche.Frontend.Olean.loadAt.spec_8.spec_8._redArg",
+      "module": "ConLeche.Frontend.Olean.Lazy",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "Array.isEqvAux._at_.Option.instBEq.beq._at_.ConLeche.Frontend.Olean.parseView.spec_0.spec_0",
+      "module": "ConLeche.Frontend.Olean.View",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "Array.isEqvAux._at_.Option.instBEq.beq._at_.ConLeche.Frontend.Olean.parseView.spec_0.spec_0._redArg",
       "module": "ConLeche.Frontend.Olean.View",
       "status": "lowered_unproved"
     },
@@ -2132,6 +2147,11 @@
     },
     {
       "name": "ConLeche.BlockShape.rulePrefixAt",
+      "module": "ConLeche.Kernel.Inductives.BlockShape",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.BlockShape.withSort",
       "module": "ConLeche.Kernel.Inductives.BlockShape",
       "status": "lowered_unproved"
     },
@@ -4051,6 +4071,11 @@
       "status": "proved_nat"
     },
     {
+      "name": "ConLeche.Cached.iotaRecI",
+      "module": "ConLeche.Cached.CoreC",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Cached.iotaRecI._closed_0",
       "module": "ConLeche.Cached.CoreC",
       "status": "lowered_unproved"
@@ -4067,6 +4092,11 @@
     },
     {
       "name": "ConLeche.Cached.iotaRecI._closed_3",
+      "module": "ConLeche.Cached.CoreC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Cached.iotaRecI._lam_0",
       "module": "ConLeche.Cached.CoreC",
       "status": "lowered_unproved"
     },
@@ -4881,6 +4911,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Cached.structEtaCertWithI",
+      "module": "ConLeche.Cached.CoreC",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Cached.structEtaCertWithI._closed_0",
       "module": "ConLeche.Cached.CoreC",
       "status": "proved_arr"
@@ -4899,6 +4934,11 @@
       "name": "ConLeche.Cached.structProjBodiesGoC._closed_0",
       "module": "ConLeche.Cached.CheckerC",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Cached.structUnitCertI",
+      "module": "ConLeche.Cached.CoreC",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Cached.structWalkersC",
@@ -5486,6 +5526,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Display.Acc.piece",
+      "module": "ConLeche.Kernel.Name",
+      "status": "proved_str"
+    },
+    {
       "name": "ConLeche.Display.codeEscape",
       "module": "ConLeche.Kernel.Name",
       "status": "lowered_unproved"
@@ -5566,6 +5611,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Driver.Live.report",
+      "module": "ConLeche.Driver.Stats",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.Live.report._closed_0",
       "module": "ConLeche.Driver.Stats",
       "status": "proved"
@@ -5591,7 +5641,17 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.OleanRun.done",
+      "module": "ConLeche.Driver.Run",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.OleanRun.pool",
+      "module": "ConLeche.Driver.Run",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Driver.OleanRun.pool._redArg",
       "module": "ConLeche.Driver.Run",
       "status": "lowered_unproved"
     },
@@ -5686,9 +5746,19 @@
       "status": "proved_str"
     },
     {
+      "name": "ConLeche.Driver.OwnerParse.await",
+      "module": "ConLeche.Driver.OwnerParse",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.OwnerParse.await._redArg._closed_0",
       "module": "ConLeche.Driver.OwnerParse",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Driver.OwnerParse.gather",
+      "module": "ConLeche.Driver.OwnerParse",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Driver.OwnerParse.idleRR",
@@ -5726,12 +5796,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Driver.OwnerParse.markEach",
+      "module": "ConLeche.Driver.OwnerParse",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.OwnerParse.markEach._redArg",
       "module": "ConLeche.Driver.OwnerParse",
       "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Driver.OwnerParse.markOne",
+      "module": "ConLeche.Driver.OwnerParse",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Driver.OwnerParse.markSlots",
       "module": "ConLeche.Driver.OwnerParse",
       "status": "lowered_unproved"
     },
@@ -5946,6 +6026,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.checkDone",
+      "module": "ConLeche.Driver.Run",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.checkDone._closed_0",
       "module": "ConLeche.Driver.Run",
       "status": "proved"
@@ -5999,6 +6084,11 @@
       "name": "ConLeche.Driver.checkDone._closed_9",
       "module": "ConLeche.Driver.Run",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Driver.checkHeartbeat",
+      "module": "ConLeche.Driver.CheckPool",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Driver.checkHeartbeat._closed_0",
@@ -6129,6 +6219,11 @@
       "name": "ConLeche.Driver.checkMainG._at_.ConLeche.Driver.runReq._at_.ConLeche.Driver.runArgs._at_.main.spec_0.spec_0.spec_1._closed_9",
       "module": "Main",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Driver.checkMainG._at_.ConLeche.Driver.runReq._at_.ConLeche.Driver.runArgs._at_.main.spec_0.spec_0.spec_1._lam_0",
+      "module": "Main",
+      "status": "proved_str"
     },
     {
       "name": "ConLeche.Driver.checkMainG._redArg",
@@ -6306,6 +6401,11 @@
       "status": "proved_closure"
     },
     {
+      "name": "ConLeche.Driver.checkOleansG",
+      "module": "ConLeche.Driver.CheckMain",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.checkOleansG._at_.ConLeche.Driver.checkMainG._at_.ConLeche.Driver.runReq._at_.ConLeche.Driver.runArgs._at_.main.spec_0.spec_0.spec_1.spec_4",
       "module": "Main",
       "status": "lowered_unproved"
@@ -6416,6 +6516,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.checkPool._lam_0",
+      "module": "ConLeche.Driver.CheckPool",
+      "status": "proved_str"
+    },
+    {
       "name": "ConLeche.Driver.checkPool._lam_1",
       "module": "ConLeche.Driver.CheckPool",
       "status": "proved_arr"
@@ -6428,6 +6533,11 @@
     {
       "name": "ConLeche.Driver.checkPool._lam_1._closed_1",
       "module": "ConLeche.Driver.CheckPool",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Driver.checkStarts",
+      "module": "ConLeche.Driver.Run",
       "status": "lowered_unproved"
     },
     {
@@ -6446,6 +6556,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.checkStep",
+      "module": "ConLeche.Driver.CheckPool",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.clockMs._redArg",
       "module": "ConLeche.Driver.CheckMain",
       "status": "lowered_unproved"
@@ -6453,6 +6568,16 @@
     {
       "name": "ConLeche.Driver.clockMs._redArg._closed_0",
       "module": "ConLeche.Driver.CheckMain",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Driver.clockMs._redArg._lam_0",
+      "module": "ConLeche.Driver.CheckMain",
+      "status": "proved_str"
+    },
+    {
+      "name": "ConLeche.Driver.collect",
+      "module": "ConLeche.Driver.CheckPool",
       "status": "lowered_unproved"
     },
     {
@@ -6851,6 +6976,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.jobRun",
+      "module": "ConLeche.Driver.CheckMain",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.jobRun._redArg",
       "module": "ConLeche.Driver.CheckMain",
       "status": "lowered_unproved"
@@ -6906,6 +7036,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.oleanJobRun",
+      "module": "ConLeche.Driver.CheckMain",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.oleanJobRun._at_.ConLeche.Driver.oleanStep._at_.ConLeche.Driver.checkOleansG._at_.ConLeche.Driver.checkMainG._at_.ConLeche.Driver.runReq._at_.ConLeche.Driver.runArgs._at_.main.spec_0.spec_0.spec_1.spec_4.spec_12.spec_18",
       "module": "Main",
       "status": "lowered_unproved"
@@ -6927,6 +7062,11 @@
     },
     {
       "name": "ConLeche.Driver.oleanJobRun._redArg._lam_0",
+      "module": "ConLeche.Driver.CheckMain",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Driver.oleanStep",
       "module": "ConLeche.Driver.CheckMain",
       "status": "lowered_unproved"
     },
@@ -6974,6 +7114,11 @@
       "name": "ConLeche.Driver.outLine._redArg._lam_1",
       "module": "ConLeche.Driver.CheckMain",
       "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Driver.parseArgs",
+      "module": "ConLeche.Driver.Cli",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Driver.parseArgs._closed_0",
@@ -7236,6 +7381,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.progressPace",
+      "module": "ConLeche.Driver.Cli",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.progressPace._closed_0",
       "module": "ConLeche.Driver.Cli",
       "status": "proved"
@@ -7366,6 +7516,11 @@
       "status": "proved_arr"
     },
     {
+      "name": "ConLeche.Driver.runArgs._at_.main.spec_0._closed_6",
+      "module": "Main",
+      "status": "proved_str"
+    },
+    {
       "name": "ConLeche.Driver.runArgs._at_.main.spec_0._closed_7",
       "module": "Main",
       "status": "lowered_unproved"
@@ -7486,6 +7641,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Driver.runArgs._redArg._closed_5",
+      "module": "ConLeche.Driver.Cli",
+      "status": "proved_str"
+    },
+    {
       "name": "ConLeche.Driver.runArgs._redArg._closed_6",
       "module": "ConLeche.Driver.Cli",
       "status": "lowered_unproved"
@@ -7531,6 +7691,11 @@
       "status": "proved_closure"
     },
     {
+      "name": "ConLeche.Driver.runAt",
+      "module": "ConLeche.Driver.CheckPool",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Driver.runAt._closed_0",
       "module": "ConLeche.Driver.CheckPool",
       "status": "proved"
@@ -7548,6 +7713,11 @@
     {
       "name": "ConLeche.Driver.runReq._redArg",
       "module": "ConLeche.Driver.Dispatch",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Driver.searchPathOf",
+      "module": "ConLeche.Driver.Cli",
       "status": "lowered_unproved"
     },
     {
@@ -7871,6 +8041,16 @@
       "status": "proved_lib"
     },
     {
+      "name": "ConLeche.Expr.BEnt.hit",
+      "module": "ConLeche.Cached.ExprOpsC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Expr.BEnt.hit._redArg",
+      "module": "ConLeche.Cached.ExprOpsC",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Expr.BeqMap.record",
       "module": "ConLeche.Kernel.Expr",
       "status": "proved_lib"
@@ -7884,6 +8064,11 @@
       "name": "ConLeche.Expr.BeqMap.record._closed_1",
       "module": "ConLeche.Kernel.Expr",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Expr.BeqOutX.mk",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "proved"
     },
     {
       "name": "ConLeche.Expr.BeqOutX.mk._redArg",
@@ -8556,6 +8741,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Expr.instantiateList",
+      "module": "ConLeche.Kernel.ExprOps",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Expr.instantiateList._closed_0",
       "module": "ConLeche.Kernel.ExprOps",
       "status": "proved_arr"
@@ -8957,6 +9147,11 @@
     },
     {
       "name": "ConLeche.Expr.proj._override",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Expr.ptrDec",
       "module": "ConLeche.Kernel.Expr",
       "status": "lowered_unproved"
     },
@@ -9946,9 +10141,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.ModSkel.read.spec_0._redArg",
+      "module": "ConLeche.Frontend.Olean.Fast",
+      "status": "proved_closure"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.importsIn.spec_0",
       "module": "ConLeche.Frontend.Olean.Header",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.importsIn.spec_0._redArg",
+      "module": "ConLeche.Frontend.Olean.Header",
+      "status": "proved_closure"
     },
     {
       "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.loadAt.spec_6",
@@ -9956,14 +10161,34 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.loadAt.spec_6._redArg",
+      "module": "ConLeche.Frontend.Olean.Lazy",
+      "status": "proved_closure"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.namePositionsAt.spec_0",
       "module": "ConLeche.Frontend.Olean.Reads",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.ImportF.mapM._at_.ConLeche.Frontend.Olean.namePositionsAt.spec_0._redArg",
+      "module": "ConLeche.Frontend.Olean.Reads",
+      "status": "proved_closure"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.ImportF.mapM._redArg",
+      "module": "ConLeche.Frontend.Olean.Spec",
       "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Olean.ImportF.mapM._redArg._lam_0",
       "module": "ConLeche.Frontend.Olean.Spec",
       "status": "proved_closure"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.ModFiles.isModule",
+      "module": "ConLeche.Frontend.Olean.View",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Olean.ModFiles.upTo",
@@ -10206,6 +10431,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.Region.locGo",
+      "module": "ConLeche.Frontend.Olean.Region",
+      "status": "proved_arr"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.Region.mpzAt",
       "module": "ConLeche.Frontend.Olean.Region",
       "status": "lowered_unproved"
@@ -10289,6 +10519,11 @@
       "name": "ConLeche.Frontend.Olean.Region.ptrFld",
       "module": "ConLeche.Frontend.Olean.Region",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.Region.single",
+      "module": "ConLeche.Frontend.Olean.Region",
+      "status": "proved_arr"
     },
     {
       "name": "ConLeche.Frontend.Olean.Region.strAt",
@@ -10776,6 +11011,11 @@
       "status": "proved_lib"
     },
     {
+      "name": "ConLeche.Frontend.Olean.closureGo._redArg._lam_4",
+      "module": "ConLeche.Frontend.Olean.Closure",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.closureGo._redArg._lam_4._closed_0",
       "module": "ConLeche.Frontend.Olean.Closure",
       "status": "proved_lib"
@@ -10924,6 +11164,11 @@
       "name": "ConLeche.Frontend.Olean.declsOf._closed_0",
       "module": "ConLeche.Frontend.Olean.Records",
       "status": "proved_arr"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.distinctGo",
+      "module": "ConLeche.Frontend.Olean.Reads",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Olean.distinctGo._at_.ConLeche.Frontend.Olean.namePositionsAt.spec_4",
@@ -11166,6 +11411,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.frontierWalk",
+      "module": "ConLeche.Frontend.Olean.Lazy",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.hdrChunk",
       "module": "ConLeche.Frontend.Olean.Files",
       "status": "proved"
@@ -11244,6 +11494,11 @@
       "name": "ConLeche.Frontend.Olean.instBEqImportF._redArg",
       "module": "ConLeche.Frontend.Olean.Spec",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.instBEqImportF._redArg._lam_0",
+      "module": "ConLeche.Frontend.Olean.Spec",
+      "status": "proved_closure"
     },
     {
       "name": "ConLeche.Frontend.Olean.instBEqModHeader",
@@ -12206,6 +12461,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.lookup",
+      "module": "ConLeche.Frontend.Olean.Sparse",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.lookup._redArg",
       "module": "ConLeche.Frontend.Olean.Sparse",
       "status": "lowered_unproved"
@@ -12401,6 +12661,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.namePositionsAt",
+      "module": "ConLeche.Frontend.Olean.Reads",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.parseAt",
       "module": "ConLeche.Frontend.Olean.Fast",
       "status": "lowered_unproved"
@@ -12454,6 +12719,11 @@
       "name": "ConLeche.Frontend.Olean.partExts._closed_5",
       "module": "ConLeche.Frontend.Olean.Files",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.partsOrdered",
+      "module": "ConLeche.Frontend.Olean.Region",
+      "status": "proved_arr"
     },
     {
       "name": "ConLeche.Frontend.Olean.pushKid",
@@ -12754,6 +13024,11 @@
       "name": "ConLeche.Frontend.Olean.readFiles._redArg._lam_4._closed_8",
       "module": "ConLeche.Frontend.Olean.Files",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.Olean.readFiles._redArg._lam_5",
+      "module": "ConLeche.Frontend.Olean.Files",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Olean.readImportsAt",
@@ -13281,6 +13556,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Olean.usesGo",
+      "module": "ConLeche.Frontend.Olean.Lazy",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Olean.usesGo._boxed_const_1",
       "module": "ConLeche.Frontend.Olean.Lazy",
       "status": "proved"
@@ -13374,6 +13654,11 @@
       "name": "ConLeche.Frontend.Olean.zeros",
       "module": "ConLeche.Frontend.Olean.Fast",
       "status": "proved_str"
+    },
+    {
+      "name": "ConLeche.Frontend.Pages.after",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Pages.after._redArg",
@@ -13651,6 +13936,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Seg.mk'",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Seg.mk'._redArg",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
@@ -13662,6 +13952,11 @@
     },
     {
       "name": "ConLeche.Frontend.Seg.rEnd._redArg",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Seg.setLate",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
     },
@@ -13681,9 +13976,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.Sel.inj",
+      "module": "ConLeche.Verify.Frontend.Good",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Sel.inj._redArg",
       "module": "ConLeche.Verify.Frontend.Good",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.Sel.join",
+      "module": "ConLeche.Verify.Frontend.Rounds",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Sel.join._redArg",
@@ -13696,9 +14001,19 @@
       "status": "proved_arr"
     },
     {
+      "name": "ConLeche.Frontend.Sel.pages",
+      "module": "ConLeche.Verify.Frontend.Good",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Sel.pages._redArg",
       "module": "ConLeche.Verify.Frontend.Good",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.Sel.part",
+      "module": "ConLeche.Verify.Frontend.Rounds",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Sel.part._redArg",
@@ -13706,9 +14021,19 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend.Sel.r0",
+      "module": "ConLeche.Verify.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Sel.r0._redArg",
       "module": "ConLeche.Verify.Frontend.RoundsWork",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.Sel.seg",
+      "module": "ConLeche.Verify.Frontend.RoundsWork",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.Sel.seg._redArg",
@@ -13716,7 +14041,17 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend.Sel.st",
+      "module": "ConLeche.Verify.Frontend.Good",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.Sel.st._redArg",
+      "module": "ConLeche.Verify.Frontend.Good",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.Sel.tab",
       "module": "ConLeche.Verify.Frontend.Good",
       "status": "lowered_unproved"
     },
@@ -13894,6 +14229,11 @@
       "name": "ConLeche.Frontend.StateD.name._closed_2",
       "module": "ConLeche.Frontend.ExportC",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.TB.get",
+      "module": "ConLeche.Verify.Frontend.RoundsWork",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.TB.get._redArg",
@@ -26336,6 +26676,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.applyFinalLine",
+      "module": "ConLeche.Frontend.ExportC",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.applyHoist",
       "module": "ConLeche.Frontend.NatOpGround",
       "status": "lowered_unproved"
@@ -26461,6 +26806,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.axiomFields._lam_0",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
       "name": "ConLeche.Frontend.binderFields",
       "module": "ConLeche.Frontend.Scan.Naive",
       "status": "lowered_unproved"
@@ -26556,6 +26906,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend.byteOff",
+      "module": "ConLeche.Verify.Frontend.Rounds",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.bytes._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Kit",
       "status": "proved_arr"
@@ -26578,6 +26933,11 @@
     {
       "name": "ConLeche.Frontend.chunkFinish",
       "module": "ConLeche.Frontend.ExportC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.chunkOff",
+      "module": "ConLeche.Verify.Frontend.Rounds",
       "status": "lowered_unproved"
     },
     {
@@ -26689,6 +27049,11 @@
       "name": "ConLeche.Frontend.constFields._lam_1",
       "module": "ConLeche.Frontend.Scan.Naive",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.ctrAt",
+      "module": "ConLeche.Verify.Frontend.Good",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.Frontend.ctrAt._closed_0",
@@ -27311,6 +27676,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.feedChunk",
+      "module": "ConLeche.Frontend.ExportC",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.feedChunk._closed_0",
       "module": "ConLeche.Frontend.ExportC",
       "status": "proved"
@@ -27318,6 +27688,11 @@
     {
       "name": "ConLeche.Frontend.feedChunk._closed_1",
       "module": "ConLeche.Frontend.ExportC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.finSlice",
+      "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
     },
     {
@@ -27592,6 +27967,11 @@
     },
     {
       "name": "ConLeche.Frontend.indCtorFields._lam_1",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.indCtorFields._lam_2",
       "module": "ConLeche.Frontend.Scan.Naive",
       "status": "proved"
     },
@@ -27886,6 +28266,16 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.indRecFields._lam_0",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.indRecFields._lam_1",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
       "name": "ConLeche.Frontend.indRecFields._lam_2",
       "module": "ConLeche.Frontend.Scan.Naive",
       "status": "proved"
@@ -28091,6 +28481,21 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend.indTypeFields._lam_1",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.indTypeFields._lam_2",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend.indTypeFields._lam_3",
+      "module": "ConLeche.Frontend.Scan.Naive",
+      "status": "proved"
+    },
+    {
       "name": "ConLeche.Frontend.indTypeFields._lam_4",
       "module": "ConLeche.Frontend.Scan.Naive",
       "status": "proved"
@@ -28211,6 +28616,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.instDecidableEqCtr.decEq",
+      "module": "ConLeche.Frontend.Rounds",
+      "status": "proved_nat"
+    },
+    {
       "name": "ConLeche.Frontend.instDecidableEqErrTag",
       "module": "ConLeche.Frontend.Scan.Types",
       "status": "proved_lib"
@@ -28224,6 +28634,11 @@
       "name": "ConLeche.Frontend.instDecidableEqRun",
       "module": "ConLeche.Frontend.Rounds",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.instDecidableEqRun.decEq",
+      "module": "ConLeche.Frontend.Rounds",
+      "status": "proved_nat"
     },
     {
       "name": "ConLeche.Frontend.instDecidableEqTb",
@@ -29426,6 +29841,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.lateVal",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "proved_arr"
+    },
+    {
       "name": "ConLeche.Frontend.lateVal._redArg",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "proved_arr"
@@ -30386,6 +30806,16 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.pageGo",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.pageOf",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.pageOf._redArg",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
@@ -30411,7 +30841,17 @@
       "status": "proved_nat"
     },
     {
+      "name": "ConLeche.Frontend.pagesSlice",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.pagesSlice._redArg",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.pagesSlice.go",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
     },
@@ -30676,6 +31116,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend.r0Look",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.r0Look._redArg",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
@@ -30696,6 +31141,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.rLk",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.Frontend.rLk._redArg",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
@@ -30708,6 +31158,11 @@
     {
       "name": "ConLeche.Frontend.rankView._redArg",
       "module": "ConLeche.Verify.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.rawLk",
+      "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
     },
     {
@@ -30982,6 +31437,11 @@
     },
     {
       "name": "ConLeche.Frontend.scanChunkCap",
+      "module": "ConLeche.Frontend.Stream",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.scanChunkGo",
       "module": "ConLeche.Frontend.Stream",
       "status": "lowered_unproved"
     },
@@ -31334,6 +31794,11 @@
       "name": "ConLeche.Frontend.slice",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "proved_nat"
+    },
+    {
+      "name": "ConLeche.Frontend.slotGet",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "proved_arr"
     },
     {
       "name": "ConLeche.Frontend.slotGet._redArg",
@@ -34491,6 +34956,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend.utf8Of",
+      "module": "ConLeche.Frontend.Scan.Fast",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend.utf8Of._closed_0",
       "module": "ConLeche.Frontend.Scan.Fast",
       "status": "proved"
@@ -34847,6 +35317,11 @@
     },
     {
       "name": "ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.processLineCoreD.spec_1.spec_3",
+      "module": "ConLeche.Frontend.ExportC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend.validateIndF._redArg",
       "module": "ConLeche.Frontend.ExportC",
       "status": "lowered_unproved"
     },
@@ -35721,6 +36196,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -36041,6 +36521,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.blobOfJson",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.blobOfJson._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -36052,6 +36537,11 @@
     },
     {
       "name": "ConLeche.PinGen.buildExprValue",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.dumpFileOfJson",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -36104,6 +36594,11 @@
       "name": "ConLeche.PinGen.dumpFileOfJson._closed_9",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.PinGen.dumpFileOfJson._lam_0",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.PinGen.dumpFormatTag",
@@ -36269,6 +36764,11 @@
       "name": "ConLeche.PinGen.instDecidableEqPinRef",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.instDecidableEqPinRef.decEq",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_nat"
     },
     {
       "name": "ConLeche.PinGen.instDecidableEqPinSort",
@@ -36486,6 +36986,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.levelListE",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.levelListE._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -36497,6 +37002,11 @@
     },
     {
       "name": "ConLeche.PinGen.levelListE._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.levelListE._closed_3",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -36531,6 +37041,16 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.PinGen.loadPinsFromTexts._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -36546,7 +37066,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_3",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_5",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -36584,6 +37114,11 @@
       "name": "ConLeche.PinGen.natJ",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.PinGen.opDumpOfJson",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.PinGen.opDumpOfJson._closed_0",
@@ -36736,6 +37271,11 @@
       "status": "proved_arr"
     },
     {
+      "name": "ConLeche.PinGen.quoteName",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.PinGen.quoteName._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -36841,6 +37381,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.relat",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.PinGen.shareExpr",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
@@ -36916,12 +37461,27 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_10",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.spliceOpDump._closed_2",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_3",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.spliceOpDump._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_5",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -36932,6 +37492,11 @@
     },
     {
       "name": "ConLeche.PinGen.spliceOpDump._closed_7",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_8",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -37848,6 +38413,11 @@
     {
       "name": "ConLeche.blockRecNamesUnreserved",
       "module": "ConLeche.Kernel.Inductives.BlockShape",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.blockRecs",
+      "module": "ConLeche.Kernel.Install",
       "status": "lowered_unproved"
     },
     {
@@ -40466,6 +41036,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.checkStructProjTable._redArg._lam_3",
+      "module": "ConLeche.Kernel.Inductives.StructInstall",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.checkStructProjTable._redArg._lam_3._closed_0",
       "module": "ConLeche.Kernel.Inductives.StructInstall",
       "status": "proved"
@@ -40646,6 +41221,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.checkStructProjTableF._redArg._lam_3",
+      "module": "ConLeche.Kernel.Inductives.StructInstallF",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.checkStructProjTableF._redArg._lam_3._closed_0",
       "module": "ConLeche.Kernel.Inductives.StructInstallF",
       "status": "proved"
@@ -40822,6 +41402,11 @@
     },
     {
       "name": "ConLeche.checkSumCtor._redArg._lam_6._closed_1",
+      "module": "ConLeche.Kernel.Inductives.SumInstall",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.checkSumCtor._redArg._lam_7",
       "module": "ConLeche.Kernel.Inductives.SumInstall",
       "status": "lowered_unproved"
     },
@@ -41057,6 +41642,11 @@
     },
     {
       "name": "ConLeche.checkSumCtorF._redArg._lam_6._closed_1",
+      "module": "ConLeche.Kernel.Inductives.SumInstallF",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.checkSumCtorF._redArg._lam_7",
       "module": "ConLeche.Kernel.Inductives.SumInstallF",
       "status": "lowered_unproved"
     },
@@ -41959,6 +42549,11 @@
       "name": "ConLeche.classReadMinor._closed_0",
       "module": "ConLeche.Kernel.Inductives.ClassRead",
       "status": "proved_arr"
+    },
+    {
+      "name": "ConLeche.classReadSlots",
+      "module": "ConLeche.Kernel.Inductives.ClassRead",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.classReadSlots._closed_0",
@@ -45406,7 +46001,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqClassField.decEq",
+      "module": "ConLeche.Kernel.Inductives.GenRec",
+      "status": "proved_nat"
+    },
+    {
       "name": "ConLeche.instDecidableEqConstantInfo",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqConstantInfo.decEq",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
     },
@@ -45416,7 +46021,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqConstantVal.decEq",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.instDecidableEqDeclaration",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqDeclaration.decEq",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
     },
@@ -45426,7 +46041,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqExpr.decEq",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.instDecidableEqIndCaps",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqIndCaps.decEq",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
     },
@@ -45436,9 +46061,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqLevel.decEq",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.instDecidableEqLiteral",
       "module": "ConLeche.Kernel.Expr",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqLiteral.decEq",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "proved_str"
     },
     {
       "name": "ConLeche.instDecidableEqName",
@@ -45446,12 +46081,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqName.decEq",
+      "module": "ConLeche.Kernel.Name",
+      "status": "proved_str"
+    },
+    {
       "name": "ConLeche.instDecidableEqNestFieldKind",
       "module": "ConLeche.Kernel.Inductives.Positivity",
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqNestFieldKind.decEq",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "proved_nat"
+    },
+    {
       "name": "ConLeche.instDecidableEqNestHole",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqNestHole.decEq",
       "module": "ConLeche.Kernel.Inductives.Positivity",
       "status": "lowered_unproved"
     },
@@ -45461,7 +46111,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqNestKey.decEq",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.instDecidableEqProjEntry",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqProjEntry.decEq",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
     },
@@ -45471,7 +46131,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqProjTable.decEq",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.instDecidableEqPropWhen",
+      "module": "ConLeche.Kernel.PropWhen",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqPropWhen.decEq",
       "module": "ConLeche.Kernel.PropWhen",
       "status": "lowered_unproved"
     },
@@ -45491,7 +46161,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instDecidableEqRecRule.decEq",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.instDecidableEqRecRuleFire",
+      "module": "ConLeche.Kernel.Env",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqRecRuleFire.decEq",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
     },
@@ -45499,6 +46179,11 @@
       "name": "ConLeche.instDecidableEqReducibilityHint",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instDecidableEqReducibilityHint.decEq",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_nat"
     },
     {
       "name": "ConLeche.instHashableExpr",
@@ -46091,6 +46776,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprBlockShape._closed_0",
+      "module": "ConLeche.Kernel.Inductives.BlockShape",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprBlockShape.repr._redArg._closed_0",
       "module": "ConLeche.Kernel.Inductives.BlockShape",
       "status": "proved"
@@ -46179,6 +46869,11 @@
       "name": "ConLeche.instReprBlockShape.repr._redArg._closed_9",
       "module": "ConLeche.Kernel.Inductives.BlockShape",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.instReprCheckError._closed_0",
+      "module": "ConLeche.Kernel.Error",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprCheckError.repr._closed_0",
@@ -46271,6 +46966,11 @@
       "status": "proved_nat"
     },
     {
+      "name": "ConLeche.instReprConstantInfo._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprConstantInfo.repr._closed_0",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
@@ -46359,6 +47059,11 @@
       "name": "ConLeche.instReprConstantInfo.repr._closed_9",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.instReprConstantVal._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprConstantVal.repr._redArg._closed_0",
@@ -46541,6 +47246,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.instReprEnv._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprEnv.repr._redArg._closed_0",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
@@ -46569,6 +47279,11 @@
       "name": "ConLeche.instReprEnv.repr._redArg._closed_5",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instReprExpr._closed_0",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprExpr.repr._closed_0",
@@ -46721,6 +47436,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.instReprIndCaps._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprIndCaps.repr._redArg._closed_0",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
@@ -46849,6 +47569,11 @@
       "name": "ConLeche.instReprIndCaps.repr._redArg._closed_9",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.instReprInductiveShape._closed_0",
+      "module": "ConLeche.Kernel.Inductives.SumParts",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprInductiveShape.repr._redArg._closed_0",
@@ -47031,6 +47756,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprLevel._closed_0",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprLevel.repr._closed_0",
       "module": "ConLeche.Kernel.Expr",
       "status": "proved"
@@ -47111,6 +47841,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprLiteral._closed_0",
+      "module": "ConLeche.Kernel.Expr",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprLiteral.repr._closed_0",
       "module": "ConLeche.Kernel.Expr",
       "status": "proved"
@@ -47139,6 +47874,11 @@
       "name": "ConLeche.instReprLiteral.repr._closed_5",
       "module": "ConLeche.Kernel.Expr",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instReprMemberShape._closed_0",
+      "module": "ConLeche.Kernel.Inductives.BlockShape",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprMemberShape.repr._redArg._closed_0",
@@ -47251,6 +47991,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprName._closed_0",
+      "module": "ConLeche.Kernel.Name",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprName.repr._closed_0",
       "module": "ConLeche.Kernel.Name",
       "status": "proved"
@@ -47301,6 +48046,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprNestHole._closed_0",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprNestHole.repr._redArg._closed_0",
       "module": "ConLeche.Kernel.Inductives.Positivity",
       "status": "proved"
@@ -47344,6 +48094,11 @@
       "name": "ConLeche.instReprNestHole.repr._redArg._closed_8",
       "module": "ConLeche.Kernel.Inductives.Positivity",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instReprNestKey._closed_0",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprNestKey.repr._redArg._closed_0",
@@ -47441,6 +48196,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprProjEntry._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprProjEntry.repr._redArg._closed_0",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
@@ -47459,6 +48219,11 @@
       "name": "ConLeche.instReprProjEntry.repr._redArg._closed_3",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instReprProjTable._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprProjTable.repr._redArg._closed_0",
@@ -47514,6 +48279,11 @@
       "name": "ConLeche.instReprProjTable.repr._redArg._closed_9",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instReprPropWhen._closed_0",
+      "module": "ConLeche.Kernel.PropWhen",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprPropWhen.repr._closed_0",
@@ -47671,6 +48441,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.instReprRecRule._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprRecRule.repr._redArg._closed_0",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
@@ -47731,6 +48506,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.instReprRecRuleFire._closed_0",
+      "module": "ConLeche.Kernel.Env",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.instReprRecRuleFire.repr._closed_0",
       "module": "ConLeche.Kernel.Env",
       "status": "proved"
@@ -47769,6 +48549,11 @@
       "name": "ConLeche.instReprRecRuleFire.repr._closed_7",
       "module": "ConLeche.Kernel.Env",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.instReprRecShape._closed_0",
+      "module": "ConLeche.Kernel.Inductives.BlockShape",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.instReprRecShape.repr._redArg._closed_0",
@@ -48031,6 +48816,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.iotaRec._at_.ConLeche.whnfCoreBody._at_.ConLeche.coreKnot._at_.ConLeche.pureFns.spec_0.spec_4.spec_14",
+      "module": "ConLeche.Kernel.TypeChecker",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.iotaRec._redArg",
       "module": "ConLeche.Kernel.Core",
       "status": "lowered_unproved"
@@ -48046,7 +48836,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.iotaRec._redArg._lam_1",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.iotaRec._redArg._lam_2",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.iotaRec._redArg._lam_3",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.iotaRec._redArg._lam_4",
       "module": "ConLeche.Kernel.Core",
       "status": "lowered_unproved"
     },
@@ -48089,6 +48894,11 @@
       "name": "ConLeche.lamsFuel",
       "module": "ConLeche.Kernel.Core",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.lastNewlineBelow",
+      "module": "ConLeche.Frontend.CheckerIO",
+      "status": "proved_str"
     },
     {
       "name": "ConLeche.lazyDeltaProjReduction",
@@ -48574,6 +49384,11 @@
       "name": "ConLeche.majorToCtor._redArg._lam_1",
       "module": "ConLeche.Kernel.Core",
       "status": "proved_closure"
+    },
+    {
+      "name": "ConLeche.majorToCtor._redArg._lam_12",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.majorToCtor._redArg._lam_2",
@@ -171616,6 +172431,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.natOpResult",
+      "module": "ConLeche.Kernel.CoreDefs",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.natOpStoredOk",
       "module": "ConLeche.Kernel.CoreDefs",
       "status": "lowered_unproved"
@@ -185556,6 +186376,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.nativeAxiomTactic?",
+      "module": "ConLeche.Kernel.TrustAxioms",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.nativeAxiomTactic?._closed_0",
       "module": "ConLeche.Kernel.TrustAxioms",
       "status": "proved"
@@ -185608,6 +186433,11 @@
     {
       "name": "ConLeche.nestCont",
       "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.nestCont._at_.ConLeche.nestPos._at_.ConLeche.nestSeeds._at_.ConLeche.Cached.checkBlockPassS.spec_5.spec_22.spec_41",
+      "module": "ConLeche.Cached.CheckerC",
       "status": "lowered_unproved"
     },
     {
@@ -185681,6 +186511,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.nestCont._redArg._lam_3",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.nestCont._redArg._lam_3._closed_0",
       "module": "ConLeche.Kernel.Inductives.Positivity",
       "status": "proved_arr"
@@ -185689,6 +186524,11 @@
       "name": "ConLeche.nestCont._redArg._lam_4",
       "module": "ConLeche.Kernel.Inductives.Positivity",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.nestCont._redArg._lam_5",
+      "module": "ConLeche.Kernel.Inductives.Positivity",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.nestCont._redArg._lam_5._closed_0",
@@ -187066,9 +187906,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.parShare",
+      "module": "ConLeche.Frontend.CheckerIO",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.parShare._redArg",
       "module": "ConLeche.Frontend.CheckerIO",
       "status": "proved_closure"
+    },
+    {
+      "name": "ConLeche.parWorker",
+      "module": "ConLeche.Frontend.CheckerIO",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.peelPisW",
@@ -188316,9 +189166,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.recFire",
+      "module": "ConLeche.Kernel.Install",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.recFire._closed_0",
       "module": "ConLeche.Kernel.Install",
       "status": "proved_arr"
+    },
+    {
+      "name": "ConLeche.recFireComparands",
+      "module": "ConLeche.Kernel.CoreDefs",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.recIdxOf",
@@ -189161,6 +190021,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.streamKCheck._at_.ConLeche.Cached.checkBlockTailS.spec_2",
+      "module": "ConLeche.Cached.CheckerC",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.streamKCheck._at_.ConLeche.Cached.checkBlockTailS.spec_2._closed_0",
       "module": "ConLeche.Cached.CheckerC",
       "status": "proved"
@@ -189481,6 +190346,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.structCtorResidOk",
+      "module": "ConLeche.Kernel.Inductives.StructParts",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.structCtorResidOk._closed_0",
       "module": "ConLeche.Kernel.Inductives.StructParts",
       "status": "proved_arr"
@@ -189521,12 +190391,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.structEtaCertWith._at_.ConLeche.structEtaCert._at_.ConLeche.stuckIrrel._at_.ConLeche.defeqStuck._at_.ConLeche.defeqBody._at_.ConLeche.coreKnot._at_.ConLeche.pureFns.spec_0.spec_1.spec_8.spec_18.spec_29.spec_34",
+      "module": "ConLeche.Kernel.TypeChecker",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.structEtaCertWith._at_.ConLeche.structEtaCert._at_.ConLeche.stuckIrrel._at_.ConLeche.defeqStuck._at_.ConLeche.defeqBody._at_.ConLeche.coreKnot._at_.ConLeche.pureFns.spec_0.spec_1.spec_8.spec_18.spec_29.spec_34._closed_0",
       "module": "ConLeche.Kernel.TypeChecker",
       "status": "proved_arr"
     },
     {
+      "name": "ConLeche.structEtaCertWith._redArg",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.structEtaCertWith._redArg._lam_0",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.structEtaCertWith._redArg._lam_1",
       "module": "ConLeche.Kernel.Core",
       "status": "lowered_unproved"
     },
@@ -189581,6 +190466,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.structUnitCert._at_.ConLeche.stuckIrrel._at_.ConLeche.defeqStuck._at_.ConLeche.defeqBody._at_.ConLeche.coreKnot._at_.ConLeche.pureFns.spec_0.spec_1.spec_8.spec_18.spec_30",
+      "module": "ConLeche.Kernel.TypeChecker",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.structUnitCert._redArg",
       "module": "ConLeche.Kernel.Core",
       "status": "lowered_unproved"
@@ -189594,6 +190484,11 @@
       "name": "ConLeche.structUnitCert._redArg._lam_1",
       "module": "ConLeche.Kernel.Core",
       "status": "proved_closure"
+    },
+    {
+      "name": "ConLeche.structUnitCert._redArg._lam_2",
+      "module": "ConLeche.Kernel.Core",
+      "status": "lowered_unproved"
     },
     {
       "name": "ConLeche.structUsedLater",
@@ -189731,6 +190626,16 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.targetK53._at_.ConLeche.classNodesAgree._at_.ConLeche.classFieldsAgree._at_.ConLeche.classCtorOf._at_.ConLeche.classCtorsOf._at_.ConLeche.classesCtors._at_.ConLeche.genRecCheck._at_.ConLeche.Cached.checkBlockTailS.spec_1.spec_6.spec_16.spec_22.spec_38.spec_47.spec_54",
+      "module": "ConLeche.Cached.CheckerC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.targetK53._redArg",
+      "module": "ConLeche.Kernel.Inductives.RecCheck",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.targetK53._redArg._closed_0",
       "module": "ConLeche.Kernel.Inductives.RecCheck",
       "status": "lowered_unproved"
@@ -189773,6 +190678,11 @@
     {
       "name": "ConLeche.targetMajorOf",
       "module": "ConLeche.Kernel.Inductives.RecCheck",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.targetMajorOf._at_.ConLeche.classMajors._at_.ConLeche.checkBlockClasses._at_.ConLeche.Cached.checkBlockPassS.spec_3.spec_11.spec_19",
+      "module": "ConLeche.Cached.CheckerC",
       "status": "lowered_unproved"
     },
     {
@@ -189926,12 +190836,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.targetMajorOf._redArg._lam_10",
+      "module": "ConLeche.Kernel.Inductives.RecCheck",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.targetMajorOf._redArg._lam_10._closed_0",
       "module": "ConLeche.Kernel.Inductives.RecCheck",
       "status": "proved"
     },
     {
       "name": "ConLeche.targetMajorOf._redArg._lam_10._closed_1",
+      "module": "ConLeche.Kernel.Inductives.RecCheck",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.targetMajorOf._redArg._lam_11",
+      "module": "ConLeche.Kernel.Inductives.RecCheck",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.targetMajorOf._redArg._lam_12",
       "module": "ConLeche.Kernel.Inductives.RecCheck",
       "status": "lowered_unproved"
     },
@@ -191106,6 +192031,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "Lean.Option.get._at_.Lean.Elab.addMacroStack._at_.Lean.throwError._at_.ConLeche.PinGen.spliceDump.spec_0.spec_1.spec_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "Lean.addMessageContextPartial._at_.Lean.throwError._at_.ConLeche.PinGen.loadPinsFromTexts.spec_0.spec_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
@@ -191219,6 +192149,11 @@
       "name": "List.all._at_.ConLeche.Frontend.Olean.parseMany.spec_2",
       "module": "ConLeche.Frontend.Olean.Fast",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "List.all._at_.ConLeche.Frontend.after0.spec_0",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "proved_arr"
     },
     {
       "name": "List.all._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.Olean.declsGo.spec_0.spec_1.spec_6",
@@ -191461,9 +192396,19 @@
       "status": "proved_nat"
     },
     {
+      "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.Olean.declsGo.spec_0.spec_1.spec_4",
+      "module": "ConLeche.Frontend.Olean.Records",
+      "status": "proved"
+    },
+    {
       "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.chunkDeclsGo.spec_0.spec_1.spec_16",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "proved_nat"
+    },
+    {
+      "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.chunkDeclsGo.spec_0.spec_1.spec_4",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "proved"
     },
     {
       "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.lineDecl.spec_0.spec_1.spec_16",
@@ -191471,9 +192416,19 @@
       "status": "proved_nat"
     },
     {
+      "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.lineDecl.spec_0.spec_1.spec_4",
+      "module": "ConLeche.Verify.Frontend.Dense",
+      "status": "proved"
+    },
+    {
       "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.processLineCoreD.spec_1.spec_3.spec_18",
       "module": "ConLeche.Frontend.ExportC",
       "status": "proved_nat"
+    },
+    {
+      "name": "List.any._at_.ConLeche.Frontend.validateIndF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.processLineCoreD.spec_1.spec_3.spec_6",
+      "module": "ConLeche.Frontend.ExportC",
+      "status": "proved"
     },
     {
       "name": "List.any._at_.ConLeche.andPinOk.spec_0",
@@ -192286,6 +193241,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "List.forIn'.loop._at_.ConLeche.Driver.peakRss.spec_1._redArg",
+      "module": "ConLeche.Driver.Stats",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "List.forIn'.loop._at_.ConLeche.Driver.peakRss.spec_1._redArg._closed_0",
       "module": "ConLeche.Driver.Stats",
       "status": "proved"
@@ -192307,6 +193267,11 @@
     },
     {
       "name": "List.forIn'.loop._at_.ConLeche.Frontend.Olean.checkViews.spec_1",
+      "module": "ConLeche.Frontend.Olean.Module",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "List.forIn'.loop._at_.ConLeche.Frontend.Olean.checkViews.spec_1._redArg",
       "module": "ConLeche.Frontend.Olean.Module",
       "status": "lowered_unproved"
     },
@@ -192367,6 +193332,11 @@
     },
     {
       "name": "List.forIn'.loop._at_.ConLeche.Frontend.Olean.residentSet.spec_1",
+      "module": "ConLeche.Frontend.Olean.Progress",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "List.forIn'.loop._at_.ConLeche.Frontend.Olean.residentSet.spec_1._redArg",
       "module": "ConLeche.Frontend.Olean.Progress",
       "status": "lowered_unproved"
     },
@@ -192761,9 +193731,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "List.forIn'.loop._at_.ConLeche.PinGen.spliceDump.spec_2._redArg",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "List.forIn'.loop._at_.ConLeche.PinGen.spliceDump.spec_2._redArg._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
+    },
+    {
+      "name": "List.forIn'.loop._at_.ConLeche.PinGen.spliceDump.spec_2._redArg._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
     },
     {
       "name": "List.forIn'.loop._at_.ConLeche.PinGen.spliceDump.spec_2._redArg._closed_2",
@@ -192771,7 +193751,17 @@
       "status": "proved"
     },
     {
+      "name": "List.forIn'.loop._at_.ConLeche.PinGen.spliceDump.spec_2._redArg._closed_3",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "List.forIn'.loop._at_.List.forIn'.loop._at_.ConLeche.Frontend.Olean.checkViews.spec_1.spec_1",
+      "module": "ConLeche.Frontend.Olean.Module",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "List.forIn'.loop._at_.List.forIn'.loop._at_.ConLeche.Frontend.Olean.checkViews.spec_1.spec_1._redArg",
       "module": "ConLeche.Frontend.Olean.Module",
       "status": "lowered_unproved"
     },
@@ -193291,6 +194281,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.Olean.declsGo.spec_0.spec_2.spec_24",
+      "module": "ConLeche.Frontend.Olean.Records",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.chunkDeclsGo.spec_0.spec_2.spec_21",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
@@ -193307,6 +194302,11 @@
     },
     {
       "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.chunkDeclsGo.spec_0.spec_2.spec_23",
+      "module": "ConLeche.Frontend.RoundsWork",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.chunkDeclsGo.spec_0.spec_2.spec_24",
       "module": "ConLeche.Frontend.RoundsWork",
       "status": "lowered_unproved"
     },
@@ -193331,6 +194331,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.lineDecl.spec_0.spec_2.spec_24",
+      "module": "ConLeche.Verify.Frontend.Dense",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.processLineCoreD.spec_1.spec_4.spec_23",
       "module": "ConLeche.Frontend.ExportC",
       "status": "lowered_unproved"
@@ -193342,6 +194347,11 @@
     },
     {
       "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.processLineCoreD.spec_1.spec_4.spec_25",
+      "module": "ConLeche.Frontend.ExportC",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "List.mapM.loop._at_.ConLeche.Frontend.indBlockOfF._at_.ConLeche.Frontend.declOfF._at_.ConLeche.Frontend.processLineCoreD.spec_1.spec_4.spec_26",
       "module": "ConLeche.Frontend.ExportC",
       "status": "lowered_unproved"
     },
@@ -194042,6 +195052,11 @@
     },
     {
       "name": "List.mapTR.loop._at_.ConLeche.recFireComparands.spec_1",
+      "module": "ConLeche.Kernel.CoreDefs",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "List.mapTR.loop._at_.ConLeche.recFireComparands.spec_2",
       "module": "ConLeche.Kernel.CoreDefs",
       "status": "lowered_unproved"
     },
@@ -197851,8 +198866,18 @@
       "status": "proved_closure"
     },
     {
+      "name": "_private.ConLeche.Driver.CheckPool.0.ConLeche.Driver.collectFrom.match_1.splitter",
+      "module": "ConLeche.Driver.CheckPool",
+      "status": "proved_closure"
+    },
+    {
       "name": "_private.ConLeche.Driver.CheckPool.0.ConLeche.Driver.collectFrom.match_1.splitter._redArg",
       "module": "ConLeche.Driver.CheckPool",
+      "status": "proved_closure"
+    },
+    {
+      "name": "_private.ConLeche.Driver.OwnerParse.0.ConLeche.Driver.OwnerParse.gather.match_1.splitter",
+      "module": "ConLeche.Driver.OwnerParse",
       "status": "proved_closure"
     },
     {
@@ -204416,7 +205441,17 @@
       "status": "proved_closure"
     },
     {
+      "name": "_private.ConLeche.Verify.Frontend.Rounds.0.ConLeche.Frontend.Sel.seg.match_1.splitter",
+      "module": "ConLeche.Verify.Frontend.Rounds",
+      "status": "proved_closure"
+    },
+    {
       "name": "_private.ConLeche.Verify.Frontend.Rounds.0.ConLeche.Frontend.Sel.seg.match_1.splitter._redArg",
+      "module": "ConLeche.Verify.Frontend.Rounds",
+      "status": "proved_closure"
+    },
+    {
+      "name": "_private.ConLeche.Verify.Frontend.Rounds.0.ConLeche.Frontend.Sel.tb.match_1.splitter",
       "module": "ConLeche.Verify.Frontend.Rounds",
       "status": "proved_closure"
     },
@@ -205106,6 +206141,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.ConLeche.Frontend.Olean.Region.ofParts.spec_0",
+      "module": "ConLeche.Frontend.Olean.Region",
+      "status": "proved_str"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.foldlMUnsafe.fold._at_.ConLeche.Frontend.Olean.Region.ofParts.spec_1",
       "module": "ConLeche.Frontend.Olean.Region",
       "status": "proved_arr"
@@ -205276,12 +206316,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.ConLeche.PinGen.spliceOpDump.spec_3",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.ConLeche.PinGen.spliceOpDump.spec_3._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
     {
       "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.ConLeche.PinGen.spliceOpDump.spec_3._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.ConLeche.PinGen.spliceOpDump.spec_3._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.levelListE.spec_0.spec_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -205307,6 +206362,16 @@
     },
     {
       "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.levelListE.spec_0.spec_0._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.loadPinsFromTexts.spec_3.spec_5",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.spliceOpDump.spec_1.spec_1",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -205386,9 +206451,19 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.ConLeche.PinGen.loadPinsFromTexts.spec_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.ConLeche.PinGen.loadPinsFromTexts.spec_1._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.ConLeche.PinGen.loadPinsFromTexts.spec_1._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
     },
     {
       "name": "_private.Init.Data.Array.Basic.0.Array.forIn'Unsafe.loop._at_.ConLeche.PinGen.spliceDump.spec_1",
@@ -205576,6 +206651,11 @@
       "status": "proved_lib"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.dumpFileOfJson.spec_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.dumpFileOfJson.spec_1._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -205596,6 +206676,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.opDumpOfJson.spec_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.opDumpOfJson.spec_1._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -205609,6 +206694,11 @@
       "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.«_aux_ConLeche_PinGen_Dump___elabRules_ConLeche_PinGen_command#load_natop_pins_,,_1».spec_2._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.«_aux_ConLeche_PinGen_Dump___elabRules_ConLeche_PinGen_command#load_natop_pins_,,_1».spec_2._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
     },
     {
       "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.«_aux_ConLeche_PinGen_Dump___elabRules_ConLeche_PinGen_command#load_natop_pins_,,_1».spec_2._closed_2",
@@ -205862,6 +206952,11 @@
     },
     {
       "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.assemble.spec_0",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.assemble.spec_0._redArg",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },

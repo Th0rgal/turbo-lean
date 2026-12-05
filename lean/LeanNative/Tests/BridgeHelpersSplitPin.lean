@@ -307,7 +307,31 @@ def expectedPublicDecls : List Name := [
   -- Hosted ByteArray/String shim helper surface (Slice 33: the target-split
   -- `ByteArray.isEmpty` slice normalizer and its recursion worker).
   `LeanNative.IR.normalizeSliceByteArrayIsEmpty,
-  `LeanNative.IR.normalizeSliceByteArrayIsEmptyAux
+  `LeanNative.IR.normalizeSliceByteArrayIsEmptyAux,
+  -- Signature-classification and single-ctor seeding surface (Slices 34-35: loose-bvar
+  -- signature gates, `.oproj` layout indexing, mono-type unfolding, ctor field typing and
+  -- seeded known-constructor propagation; the `.go`/`.walk`/`.dropGenParams` entries are
+  -- the lifted `let rec` workers of their parent definitions, not Lean-generated names).
+  `LeanNative.IR.arrayPreserveArgIndex?,
+  `LeanNative.IR.arrayReadArgIndex?,
+  `LeanNative.IR.collectKnownFVarCtorsM,
+  `LeanNative.IR.collectParamIsPropFormer,
+  `LeanNative.IR.ctorFieldTypeAt?,
+  `LeanNative.IR.ctorFieldTypeAt?.dropGenParams,
+  `LeanNative.IR.ctorFieldTypeAt?.walk,
+  `LeanNative.IR.exprMentionsBVarInRange,
+  `LeanNative.IR.isDefinitelyErasedGenericField,
+  `LeanNative.IR.isPropTypeFormer,
+  `LeanNative.IR.isStage1DBareScalarSlotExpr,
+  `LeanNative.IR.layoutOprojFieldIndex?,
+  `LeanNative.IR.layoutOprojFieldIndexAux,
+  `LeanNative.IR.propagateSingleCtorCodeM,
+  `LeanNative.IR.singleCtorBoxedAdmit,
+  `LeanNative.IR.singleCtorBoxedCtorM,
+  `LeanNative.IR.singleRelevantCtorFieldUnderBinder?,
+  `LeanNative.IR.singleRelevantCtorFieldUnderBinder?.go,
+  `LeanNative.IR.stage1DLooseScalarSlot,
+  `LeanNative.IR.unfoldMonoType
 ]
 
 def expectedPrivateDecls : List Name := [

@@ -71,22 +71,24 @@ theorem sigSlotClass_ba_branch_gated (arch : TargetArch) (dom : Expr) (isRet : B
     classified the slot the classes coincide, and where it rejected it the slot is `some isRet`
     exactly on that branch. -/
 theorem slot_class_ba_only_deviation (env : Environment) (arch : TargetArch) (dom : Expr) (isRet : Bool)
-    (hc : dom.hasLooseBVars = false) (hp : stage1DPropParamSlot env dom true isRet = false) :
+    (hc : dom.hasLooseBVars = false) (hp : stage1DPropParamSlot env dom true isRet = false)
+    (hndec : dom.consumeMData.isAppOfArity ``Decidable 1 = false) :
     stage1DSigSlotClass env arch dom false true isRet =
       (match ClosureSig.stage1DSigSlotClassS21 env arch dom false true with
         | some h => some h
         | none => if stage1DByteArrayParamSlot arch dom true isRet then some isRet else none) := by
-  simp only [stage1DSigSlotClass, ClosureSig.stage1DSigSlotClassS21, hc, hp]
+  simp only [stage1DSigSlotClass, ClosureSig.stage1DSigSlotClassS21, hc, hp, hndec]
   repeat' split <;> simp_all
 
 /-- A slot under binders (loose bound variables), off the H3.2-PROP-SIG (Slice 28) proposition
-    parameter branch, is classified exactly as in Slice 21. -/
+    parameter and H3.2-SIG-C12 (Slice 34) loose-scalar branches, is classified as in Slice 21. -/
 theorem slot_class_loose_unchanged (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
-    (hl : dom.hasLooseBVars = true) (hp : stage1DPropParamSlot env dom b isRet = false) :
+    (hl : dom.hasLooseBVars = true) (hp : stage1DPropParamSlot env dom b isRet = false)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false) :
     stage1DSigSlotClass env arch dom c b isRet =
       (if b && (isBoxedSigSlotExpr env dom || (c && isKnownClosureSigSlotExpr env dom)) then some true
        else none) := by
-  simp [stage1DSigSlotClass, hl, hp]
+  simp [stage1DSigSlotClass, hl, hp, hlsc]
 
 /-! ### `recoverParamType`
 
