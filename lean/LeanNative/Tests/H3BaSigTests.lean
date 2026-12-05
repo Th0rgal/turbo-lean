@@ -37,6 +37,10 @@ open LeanNative.IR LeanNative.IR.RealLCNFBridge
 @[noinline] def baSlice (b : @& ByteArray) : USize := b.usize
 @[noinline] def baOptNat (b : @& ByteArray) (o : Option Nat) : Nat :=
   match o with | some n => n + b.size | none => 0
+@[noinline] def baDropOwned (b : ByteArray) (o : Option Nat) : Nat :=
+  match o with | some n => b.size + n | none => 0
+@[noinline] def baRetClean (o : Option Nat) : ByteArray :=
+  match o with | some _ => ByteArray.empty | none => ByteArray.empty
 @[noinline] def baDrop (b : ByteArray) (o : Option Nat) : Nat :=
   match o with | some n => (b.push 0).size + n | none => 0
 @[noinline] def baEsc (b : @& ByteArray) (o : Option Nat) : Option (ByteArray × Nat) :=
@@ -103,8 +107,9 @@ private def isBoxedTy (t : LNIRType) : Bool := t == .objPtr || t == .taggedPtr
   fun a => !stage1DByteArrayParamSlot a (.const ``ByteArray []) true false
 #guard [TargetArch.x86_64, .arm64, .macosArm64, .wasm32].all
   fun a => stage1DByteArrayParamSlot a (.const ``ByteArray []) true false
--- M6: a return is never a boxed `ByteArray` slot; nor is anything without `allowBoxed`.
-#guard !stage1DByteArrayParamSlot .x86_64 (.const ``ByteArray []) true true
+-- M6 (Slice 32): hosted `ByteArray` return is admitted under `allowBoxed`; embedded and `allowBoxed=false` stay rejected.
+#guard stage1DByteArrayParamSlot .x86_64 (.const ``ByteArray []) true true
+#guard !stage1DByteArrayParamSlot .thumbv6m (.const ``ByteArray []) true true
 #guard !stage1DByteArrayParamSlot .x86_64 (.const ``ByteArray []) false false
 -- M4: `FloatArray` is not a `ByteArray` slot.
 #guard !stage1DByteArrayParamSlot .x86_64 (.const ``FloatArray []) true false
@@ -116,11 +121,15 @@ private def isBoxedTy (t : LNIRType) : Bool := t == .objPtr || t == .taggedPtr
 
 #eval show CoreM Unit from do
   let env ← getEnv
-  -- M6: the kernel classifier and the aux classifier agree on a `ByteArray` return (rejected).
-  expect (stage1DSigSlotClass env .x86_64 (.const ``ByteArray []) false true true).isNone
-    "kernel classifier rejects a ByteArray return"
-  expect (auxDeclSlotClass env .x86_64 false (.const ``ByteArray []) (.const `obj []) true).isNone
-    "aux classifier rejects a ByteArray return"
+  -- M6 (Slice 32): hosted kernel & aux classifiers admit a `ByteArray` return as `some true`; embedded rejects.
+  expect (stage1DSigSlotClass env .x86_64 (.const ``ByteArray []) false true true == some true)
+    "kernel classifier admits hosted ByteArray return as some true"
+  expect (auxDeclSlotClass env .x86_64 false (.const ``ByteArray []) (.const `obj []) true == some true)
+    "aux classifier admits hosted ByteArray return as some true"
+  expect (stage1DSigSlotClass env .thumbv6m (.const ``ByteArray []) false true true).isNone
+    "embedded kernel classifier rejects ByteArray return"
+  expect (auxDeclSlotClass env .thumbv6m false (.const ``ByteArray []) (.const `obj []) true).isNone
+    "embedded aux classifier rejects ByteArray return"
   expect (stage1DSigSlotClass env .x86_64 (.const ``ByteArray []) false true false == some false)
     "kernel classifier: hosted ByteArray parameter"
   expect (auxDeclSlotClass env .x86_64 false (.const ``ByteArray []) (.const `obj []) == some false)
@@ -171,44 +180,27 @@ private def isBoxedTy (t : LNIRType) : Bool := t == .objPtr || t == .taggedPtr
     expect (LeanNative.Backend.findUnsupportedLLVMCallWith? true { moduleName := "m", decls := [d] }
       |>.all fun (_, c) => c == "lean_native_rt_byte_array_size") "baOptNat LLVM gate"
   | .error m => throwError s!"baOptNat rejected: {m}"
-  -- M3: owned, escaping, or passed to an owned slot: rejected at ingestion (never reaches LLVM).
-  match ← ingestE ``baDrop with
-  | .ok _ => throwError "baDrop (owned ByteArray) must be rejected"
-  | .error m => expect (contains m "requires borrow `@&`") s!"baDrop: {m}"
-  for n in [``baEsc, ``baOwnedSlot] do
+  -- M3 / M6 / M8 (Slice 32): hosted owned/escaping/returning `ByteArray` declarations are now
+  -- safely lowered on hosted targets (backed by `@lean_native_dec_obj` `m_tag ≤ 244` -> `@lean_dec_ref_cold`);
+  -- `FloatArray`, `@[export]`, and freestanding embedded targets stay rejected.
+  for n in [``baDropOwned, ``baEsc, ``baRetClean] do
     match ← ingestE n with
-    | .ok _ => throwError s!"{n} must be rejected"
-    | .error m => expect (contains m "owned or escaping Stage 1D `ByteArray`") s!"{n}: {m}"
-  -- M3 (forced): the same `baDrop` body with the parameter flagged borrowed still fails the gate.
-  let some d ← getLocalImpureDecl? ``baDrop | throwError "no baDrop"
-  let d' : Decl .impure := { d with params := d.params.map fun p => { p with borrow := true } }
-  let forced : Except String (LNIRDecl × List LNIRDecl) ←
-    try .ok <$> ingestImpureDeclWithLibM d' #[] .x86_64 true true
-    catch e => pure (.error (← e.toMessageData.toString))
-  match forced with
-  | .ok _ => throwError "forced-borrow baDrop must be rejected"
-  | .error m => expect (contains m "owned or escaping Stage 1D `ByteArray`") s!"forced baDrop: {m}"
-  -- M8: owned `ByteArray`s through a polymorphic callee, an `Option ByteArray`, or an alias.
-  for n in [``baDirectDec, ``baCallerDecsIt, ``baAlias] do
-    match ← ingestE n with
-    | .ok _ => throwError s!"{n} must be rejected (owned ByteArray reaches dec_obj)"
-    | .error m => expect (contains m "owned or escaping Stage 1D `ByteArray`") s!"{n}: {m}"
+    | .ok (d, _) =>
+      expect (d.params.all fun p => p.ty != .sarray .i8) s!"hosted Stage 1D {n} must keep ByteArray boxed"
+    | .error m => throwError s!"Slice 32 hosted {n} unexpectedly rejected: {m}"
   -- M4: a Stage 1D `FloatArray` stays rejected.
   match ← ingestE ``faOptNat with
   | .ok _ => throwError "faOptNat must stay rejected"
-  | .error _ => pure ()
-  -- M6: a `ByteArray` return stays rejected.
-  match ← ingestE ``baRet with
-  | .ok _ => throwError "baRet must stay rejected"
   | .error _ => pure ()
   -- M5: `@[export]` unchanged (non-scalar exported parameter); embedded: no boxed `ByteArray`.
   match ← ingestE ``baExp with
   | .ok _ => throwError "baExp must stay rejected"
   | .error m => expect (contains m "exported parameter") s!"baExp: {m}"
-  match ← ingestE ``baOptNat .thumbv6m with
-  | .ok (d, _) =>
-    expect (d.params.head?.map (isBoxedTy ·.ty) != some true)
-      s!"embedded baOptNat boxed: {repr (d.params.map (·.ty))}"
-  | .error _ => pure ()
+  for n in [``baOptNat, ``baDrop, ``baRet] do
+    match ← ingestE n .thumbv6m with
+    | .ok (d, _) =>
+      expect (d.params.head?.map (isBoxedTy ·.ty) != some true)
+        s!"embedded {n} boxed: {repr (d.params.map (·.ty))}"
+    | .error _ => pure ()
 
 end LeanNative.Tests.H3BaSigTests

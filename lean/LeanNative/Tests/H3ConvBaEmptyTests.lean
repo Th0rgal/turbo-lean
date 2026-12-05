@@ -92,7 +92,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 -- `libServedByShim`: shims never become library copies.
 #guard [``UInt8.toNat, ``UInt32.toNat, ``ByteArray.emptyWithCapacity, ``ByteArray.empty].all
   LeanNative.IR.libServedByShim
-#guard !LeanNative.IR.libServedByShim ``UInt16.toNat && !LeanNative.IR.libServedByShim ``ByteArray.push
+#guard !LeanNative.IR.libServedByShim ``UInt16.toNat && !LeanNative.IR.libServedByShim ``ByteArray.get!
 
 /-! ## Models -/
 
@@ -171,7 +171,8 @@ private def emptyBuf? (r : Except UBError (Val × HeapState)) : Bool :=
   match ← ingestE ``u16n with
   | .ok _ => throwError "u16n must stay rejected"
   | .error m => expect ((m.splitOn "Unsupported external or non-scalar call `UInt16.toNat`").length > 1) s!"u16n: {m}"
-  expect (← ingest ``baPush).isNone "ByteArray.push caller stays rejected"
+  -- `ByteArray.push` is now admitted by Slice 33 (`H3.2-BA-STR-PTR`).
+  expect (← ingest ``baPush).isSome "ByteArray.push caller lowered by Slice 33"
   -- M6: `@[export]` unchanged.
   match ← ingestE ``expNat with
   | .ok _ => throwError "expNat must stay rejected"

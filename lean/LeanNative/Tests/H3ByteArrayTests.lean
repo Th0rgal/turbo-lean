@@ -95,7 +95,7 @@ private def srcErrors (ctx : RealBridgeCtx) (decl : Decl .impure) (args : List V
 #guard (byteArrayRuntimeTable .x86_64 "lean_byte_array_fget").isSome
 #guard (byteArrayRuntimeTable .x86_64 "lean_byte_array_get").isNone
 #guard inInitRuntimeTable "lean_byte_array_size" && inInitRuntimeTable "lean_sarray_size"
-#guard !inInitRuntimeTable "lean_byte_array_get" && !inInitRuntimeTable "lean_byte_array_set"
+#guard !inInitRuntimeTable "lean_byte_array_get" && !inInitRuntimeTable "lean_byte_array_data"
 
 -- Concrete heaps: buffer 1 holds bytes, buffer 2 holds one `FloatArray` word (`1.0`).
 private def tw (n : Nat) : Val := .u64 (tagSmallWord n)

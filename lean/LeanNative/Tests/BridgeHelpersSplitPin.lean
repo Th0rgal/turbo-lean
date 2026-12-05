@@ -303,7 +303,11 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.papTargetNoBaParamM,
   `LeanNative.IR.papTargetShimSymM,
   `LeanNative.IR.papZeroErasedShimAdmit?,
-  `LeanNative.IR.papZeroErasedShimTable
+  `LeanNative.IR.papZeroErasedShimTable,
+  -- Hosted ByteArray/String shim helper surface (Slice 33: the target-split
+  -- `ByteArray.isEmpty` slice normalizer and its recursion worker).
+  `LeanNative.IR.normalizeSliceByteArrayIsEmpty,
+  `LeanNative.IR.normalizeSliceByteArrayIsEmptyAux
 ]
 
 def expectedPrivateDecls : List Name := [

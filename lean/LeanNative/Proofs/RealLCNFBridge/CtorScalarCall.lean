@@ -437,7 +437,12 @@ theorem lowerSetTag_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (i
               exact ⟨_, rfl, hc.symm, hs.symm⟩
           · rw [hhs] at h_lower; simp only [↓reduceIte] at h_lower ⊢
             cases hfs : ctx.findSiblingCtor? cur cidx
-            · rw [hfs] at h_lower; exact nomatch h_lower
+            · rw [hfs] at h_lower; dsimp only at h_lower ⊢
+              cases hk : lowerImpureStepPure fuel ctx
+                  (((st.setActiveCtorOpt objVid none).freshVar .i64).2.freshVar .unit).2 (.inl k)
+              · rw [hk] at h_lower; exact nomatch h_lower
+              · rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨hc, hs⟩
+                exact ⟨_, rfl, hc.symm, hs.symm⟩
             · rename_i nextC
               rw [hfs] at h_lower; dsimp only at h_lower ⊢
               cases hk : lowerImpureStepPure fuel ctx
