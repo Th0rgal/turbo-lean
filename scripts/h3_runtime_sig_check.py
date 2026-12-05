@@ -40,6 +40,14 @@
    multibyte UTF-8 NUL stripping, `validateUTF8`, `ofByteArray`, `push`, in-bounds/OOB `set!`,
    `copySlice` (exact=0/1, aliasing, OOB), `utf8_get_fast`, `utf8_next_fast` (tagged Nat return),
    `isEmpty`, and `@lean_native_dec_obj` teardown.
+13. Slice 36 (Batch 2A — Hosted Allocator Unification): verifies `lean_alloc_object` and
+   `lean_free_object` prototypes in `lean.h` + `nm -D libleanshared.so` exports (plus
+   `lean_object_byte_size` and `lean_native_rt_alloc_ctor` in `entries`), and runs a **3-mode**
+   10,000-iteration live cross-boundary stress probe against the unmodified emitted LLVM IR:
+   - Mode 1 (Hosted: `lean_native_rt.o + libleanshared.so`, Priority 1 `@lean_native_rt_alloc_ctor`)
+   - Mode 2 (Direct `-lleanshared` without `lean_native_rt.o`, Priority 2 `@lean_alloc_object` +
+     `align8` + trailing-word zeroing + `m_cs_sz = align8(sz)` + `@lean_free_object`)
+   - Mode 3 (Standalone: NO `libleanshared.so`, NO `lean_native_rt.o`, Priority 3 `@malloc`/`@free`)
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -232,8 +240,8 @@ int main(void) {
       if (dc == 2) lean_inc_ref(ar);
       lean_native_dec_obj(ar, dc);
       lean_object *inner_ba = lean_mk_empty_byte_array(lean_box(0));
-      lean_object *ct = (lean_object *)calloc(1, 16);
-      ct->m_rc = (int)dc; ct->m_cs_sz = 16; ct->m_other = 1; ct->m_tag = 0;
+      lean_object *ct = lean_alloc_ctor(0, 1, 0);
+      if (dc == 2) lean_inc_ref(ct);
       lean_ctor_set(ct, 0, inner_ba);
       lean_native_dec_obj(ct, dc);
     }
@@ -456,6 +464,266 @@ int main(void) {
 }
 """
 
+LLVM_TRAMPOLINE_C = r"""
+#include <stdint.h>
+extern void *lean_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz);
+extern void *lean_native_alloc_raw(uint64_t sz);
+extern void lean_native_free_obj(void *o);
+extern void lean_native_dec_obj(void *o, uint64_t c);
+extern void *lean_native_ensure_exclusive_e1(void *arr);
+
+void *probe_llvm_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz);
+void *probe_llvm_alloc_raw(uint64_t sz);
+void probe_llvm_free_obj(void *o);
+void probe_llvm_dec_obj(void *o, uint64_t c);
+void *probe_llvm_ensure_exclusive_e1(void *arr);
+
+void *probe_llvm_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz) {
+  return lean_alloc_ctor(tag, num_objs, scalar_sz);
+}
+void *probe_llvm_alloc_raw(uint64_t sz) {
+  return lean_native_alloc_raw(sz);
+}
+void probe_llvm_free_obj(void *o) {
+  lean_native_free_obj(o);
+}
+void probe_llvm_dec_obj(void *o, uint64_t c) {
+  lean_native_dec_obj(o, c);
+}
+void *probe_llvm_ensure_exclusive_e1(void *arr) {
+  return lean_native_ensure_exclusive_e1(arr);
+}
+"""
+
+HOSTED_ALLOC_PROBE_C = r"""
+#include <lean/lean.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+void lean_initialize_runtime_module(void);
+lean_obj_res initialize_Init_System_IO(uint8_t builtin);
+lean_obj_res lean_get_stdout(void);
+extern void *probe_llvm_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz);
+extern void probe_llvm_dec_obj(void *o, uint64_t c);
+extern void *probe_llvm_ensure_exclusive_e1(void *arr);
+__attribute__((weak)) extern lean_obj_res lean_native_rt_alloc_ctor(unsigned, unsigned, unsigned);
+
+static size_t align8(size_t sz) { return (sz + 7u) & ~(size_t)7u; }
+
+static int check_ctor_alloc_and_teardown(unsigned tag, unsigned nobjs, unsigned ssz,
+                                         int use_lean_free, int with_lean_child) {
+  size_t raw_sz = sizeof(lean_object) + (size_t)nobjs * sizeof(void *) + (size_t)ssz;
+  size_t al_sz = align8(raw_sz);
+  /* Poison a mimalloc block of the exact aligned size class so any missing tail zeroing is caught. */
+  lean_object *poison = lean_alloc_object(al_sz);
+  memset((uint8_t *)poison + sizeof(lean_object), 0xAA, al_sz - sizeof(lean_object));
+  poison->m_rc = 1;
+  poison->m_cs_sz = (uint16_t)al_sz;
+  poison->m_other = (uint8_t)nobjs;
+  poison->m_tag = (uint8_t)tag;
+  lean_free_object(poison);
+
+  lean_object *o = (lean_object *)probe_llvm_alloc_ctor(tag, nobjs, ssz);
+  if (!o) return 10;
+  if (o->m_rc != 1 || o->m_tag != (uint8_t)tag || o->m_other != (uint8_t)nobjs) return 11;
+  if ((size_t)o->m_cs_sz != al_sz) return 12;
+  if (lean_object_byte_size(o) != al_sz) return 13;
+  /* Verify trailing padding bytes [raw_sz .. al_sz) are zeroed (lean.h:532-557). */
+  const uint8_t *bytes = (const uint8_t *)o;
+  for (size_t k = raw_sz; k < al_sz; k++) {
+    if (bytes[k] != 0) return 14;
+  }
+  for (unsigned j = 0; j < nobjs; j++) {
+    lean_object *child = (with_lean_child && j == 0) ? lean_mk_string("s36_child") : lean_box(j + 1);
+    lean_ctor_set(o, j, child);
+  }
+  if (use_lean_free) {
+    lean_dec_ref_cold(o);
+  } else {
+    probe_llvm_dec_obj(o, 1);
+  }
+  return 0;
+}
+
+int main(void) {
+  lean_initialize_runtime_module();
+  lean_object *io_init = initialize_Init_System_IO(1);
+  if (lean_io_result_is_error(io_init)) return 1;
+  probe_llvm_dec_obj(io_init, 1);
+
+#if PROBE_EXPECT_RT
+  if (lean_native_rt_alloc_ctor == NULL) return 2;
+#else
+  if (lean_native_rt_alloc_ctor != NULL) return 3;
+#endif
+
+  static const unsigned sszs[] = {0, 1, 2, 3, 5, 7, 8, 9, 12, 15, 16};
+  static const unsigned tags[] = {0, 1, 42, 243};
+  for (size_t ti = 0; ti < sizeof(tags) / sizeof(tags[0]); ti++) {
+    for (unsigned nobjs = 0; nobjs <= 3; nobjs++) {
+      for (size_t si = 0; si < sizeof(sszs) / sizeof(sszs[0]); si++) {
+        int rc = check_ctor_alloc_and_teardown(tags[ti], nobjs, sszs[si], 0, 1);
+        if (rc != 0) return rc;
+        rc = check_ctor_alloc_and_teardown(tags[ti], nobjs, sszs[si], 1, 1);
+        if (rc != 0) return rc + 20;
+      }
+    }
+  }
+
+  /* Verify IO.getStdout produces a real non-scalar stream ctor safely dec'd by lean_native_dec_obj. */
+  lean_object *out_stream = lean_get_stdout();
+  if (lean_is_scalar(out_stream) || lean_ptr_tag(out_stream) > LeanMaxCtorTag) return 40;
+  probe_llvm_dec_obj(out_stream, 1);
+
+  /* 10,000-iteration cross-boundary stress loop. */
+  for (int iter = 0; iter < 10000; iter++) {
+    unsigned ssz = sszs[(size_t)iter % (sizeof(sszs) / sizeof(sszs[0]))];
+    unsigned nobjs = (unsigned)(iter % 3);
+    unsigned tag = tags[(size_t)iter % (sizeof(tags) / sizeof(tags[0]))];
+    int rc = check_ctor_alloc_and_teardown(tag, nobjs, ssz, iter & 1, 1);
+    if (rc != 0) return 50 + rc;
+
+    /* Lean-allocated List Char (lean_string_data), IO.Result.ok, IO.Error, ByteArray.mk/data -> dec_obj. */
+    lean_object *chars = lean_string_data(lean_mk_string("ab\xc3\xa9"));
+    probe_llvm_dec_obj(chars, 1);
+
+    lean_object *ok_res = lean_io_result_mk_ok(lean_mk_string("ok"));
+    probe_llvm_dec_obj(ok_res, 1);
+
+    lean_object *err_obj = lean_mk_io_user_error(lean_mk_string("err"));
+    probe_llvm_dec_obj(err_obj, 1);
+
+    lean_object *u8arr = lean_mk_empty_array_with_capacity(lean_box(4));
+    u8arr = lean_array_push(u8arr, lean_box(0x41));
+    u8arr = lean_array_push(u8arr, lean_box(0x42));
+    lean_object *ba = lean_byte_array_mk(u8arr);
+    lean_object *arr_back = lean_byte_array_data(ba);
+    if (lean_array_size(arr_back) != 2) return 70;
+    probe_llvm_dec_obj(arr_back, 1);
+
+    if ((iter & 7) == 0) {
+      lean_object *st = lean_get_stdout();
+      probe_llvm_dec_obj(st, 1);
+    }
+
+    /* Shared ByteArray cloned via emitted @lean_native_ensure_exclusive_e1 -> assert m_cs_sz == 0,
+       free clone via lean_dec_ref_cold (and alternate with probe_llvm_dec_obj). */
+    lean_object *sba = lean_alloc_sarray(1, 37, 37);
+    for (size_t j = 0; j < 37; j++) lean_sarray_cptr(sba)[j] = (uint8_t)(j ^ (uint8_t)iter);
+    lean_inc_ref(sba);
+    lean_object *clone = (lean_object *)probe_llvm_ensure_exclusive_e1(sba);
+    if (clone == sba || clone->m_rc != 1 || clone->m_cs_sz != 0 ||
+        clone->m_tag != LeanScalarArray || lean_sarray_size(clone) != 37 ||
+        lean_sarray_capacity(clone) != 37 || sba->m_rc != 1) return 71;
+    if (memcmp(lean_sarray_cptr(clone), lean_sarray_cptr(sba), 37) != 0) return 72;
+    if (iter & 1) {
+      lean_dec_ref_cold(clone);
+      probe_llvm_dec_obj(sba, 1);
+    } else {
+      probe_llvm_dec_obj(clone, 1);
+      lean_dec_ref_cold(sba);
+    }
+  }
+
+  puts(PROBE_EXPECT_RT ? "MODE1_HOSTED_OK" : "MODE2_DIRECT_OK");
+  return 0;
+}
+"""
+
+STANDALONE_ALLOC_PROBE_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+  int32_t m_rc;
+  uint16_t m_cs_sz;
+  uint8_t m_other;
+  uint8_t m_tag;
+} std_obj;
+
+typedef struct {
+  std_obj m_header;
+  uint64_t m_size;
+  uint64_t m_capacity;
+  uint8_t m_data[];
+} std_sarray;
+
+extern void *probe_llvm_alloc_ctor(unsigned tag, unsigned num_objs, unsigned scalar_sz);
+extern void *probe_llvm_alloc_raw(uint64_t sz);
+extern void probe_llvm_free_obj(void *o);
+extern void probe_llvm_dec_obj(void *o, uint64_t c);
+extern void *probe_llvm_ensure_exclusive_e1(void *arr);
+
+__attribute__((weak)) extern void *lean_native_rt_alloc_ctor(unsigned, unsigned, unsigned);
+__attribute__((weak)) extern void *lean_alloc_object(size_t);
+__attribute__((weak)) extern void lean_free_object(void *);
+__attribute__((weak)) extern void lean_dec_ref_cold(void *);
+
+static size_t align8(size_t sz) { return (sz + 7u) & ~(size_t)7u; }
+
+int main(void) {
+  /* Confirm true standalone linkage: zero Lean runtime symbols present. */
+  if (lean_native_rt_alloc_ctor != NULL || lean_alloc_object != NULL ||
+      lean_free_object != NULL || lean_dec_ref_cold != NULL) return 1;
+
+  static const unsigned sszs[] = {0, 1, 2, 3, 5, 7, 8, 9, 12, 15, 16};
+  static const unsigned tags[] = {0, 1, 42, 243};
+
+  for (int iter = 0; iter < 10000; iter++) {
+    unsigned ssz = sszs[(size_t)iter % (sizeof(sszs) / sizeof(sszs[0]))];
+    unsigned tag = tags[(size_t)iter % (sizeof(tags) / sizeof(tags[0]))];
+    size_t raw_sz = 8u + 8u + (size_t)ssz;
+    size_t al_sz = align8(raw_sz);
+
+    /* Poison a freed malloc block so trailing-word zeroing is exercised. */
+    void *p = malloc(al_sz);
+    if (!p) return 2;
+    memset(p, 0xAA, al_sz);
+    free(p);
+
+    std_obj *child = (std_obj *)probe_llvm_alloc_ctor(1, 0, ssz);
+    if (!child || child->m_rc != 1 || child->m_cs_sz != (uint16_t)align8(8u + ssz) ||
+        child->m_other != 0 || child->m_tag != 1) return 3;
+
+    std_obj *outer = (std_obj *)probe_llvm_alloc_ctor(tag, 1, ssz);
+    if (!outer || outer->m_rc != 1 || outer->m_cs_sz != (uint16_t)al_sz ||
+        outer->m_other != 1 || outer->m_tag != (uint8_t)tag) return 4;
+    const uint8_t *bytes = (const uint8_t *)outer;
+    for (size_t k = raw_sz; k < al_sz; k++) {
+      if (bytes[k] != 0) return 5;
+    }
+    *(void **)((uint8_t *)outer + 8) = child;
+    probe_llvm_dec_obj(outer, 1);
+
+    /* Shared sarray cloned via emitted @lean_native_ensure_exclusive_e1: dirty m_cs_sz -> 0. */
+    std_sarray *arr = (std_sarray *)probe_llvm_alloc_raw(24u + 37u);
+    if (!arr) return 6;
+    arr->m_header.m_rc = 2;
+    arr->m_header.m_cs_sz = 0x1234u;
+    arr->m_header.m_other = 1;
+    arr->m_header.m_tag = 248;
+    arr->m_size = 37;
+    arr->m_capacity = 37;
+    for (size_t j = 0; j < 37; j++) arr->m_data[j] = (uint8_t)(j ^ (uint8_t)iter);
+
+    std_sarray *clone = (std_sarray *)probe_llvm_ensure_exclusive_e1(arr);
+    if (!clone || clone == arr || clone->m_header.m_rc != 1 || clone->m_header.m_cs_sz != 0 ||
+        clone->m_header.m_tag != 248 || clone->m_size != 37 || clone->m_capacity != 37 ||
+        arr->m_header.m_rc != 1) return 7;
+    if (memcmp(clone->m_data, arr->m_data, 37) != 0) return 8;
+    probe_llvm_free_obj(clone);
+    probe_llvm_free_obj(arr);
+  }
+
+  puts("MODE3_STANDALONE_OK");
+  return 0;
+}
+"""
+
 
 def fail(msg: str) -> None:
     print(f"[h3-runtime-sig-check] FAIL: {msg}", file=sys.stderr)
@@ -605,7 +873,9 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
             fail(f"shim symbols not defined: {missing}")
         done.append(f"nm {len(defined)} T symbols")
         exported = ([e["exported"] for e in derived if "exported" in e] +
-                    [e["sym"] for e in exported_fwds] + ["lean_dec_ref_cold"])
+                    [e["sym"] for e in exported_fwds] +
+                    ["lean_dec_ref_cold", "lean_alloc_object", "lean_free_object",
+                     "lean_object_byte_size"])
         if exported:
             dyn = subprocess.run(["nm", "-D", "--defined-only", str(lib / "libleanshared.so")], check=True,
                                  capture_output=True, text=True).stdout
@@ -622,6 +892,9 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         dec_ll.write_text(emit_dec_obj_llvm_ir(td))
         subprocess.run([ll_clang, "-c", "-O2", "-Wno-override-module", str(dec_ll), "-o", str(dec_obj)],
                        check=True)
+        tramp_c, tramp_o = Path(td, "llvm_trampoline.c"), Path(td, "llvm_trampoline.o")
+        tramp_c.write_text(LLVM_TRAMPOLINE_C)
+        subprocess.run(["cc", "-c", *CFLAGS, str(tramp_c), "-o", str(tramp_o)], check=True)
         protos = "\n".join(ln for ln in shim.splitlines()
                            if ln.startswith("LEAN_EXPORT") and ln.endswith(");"))
         probe = Path(td, "probe.c")
@@ -633,6 +906,35 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         if out.returncode != 0 or "ABI_PROBE_OK" not in out.stdout:
             fail(f"ABI probe failed rc={out.returncode} stderr={out.stderr}")
         done.append("ABI probe (+live LLVM dec_obj)")
+        # Slice 36 (Batch 2A): 3-mode live cross-boundary allocator stress probes
+        hosted_c = Path(td, "hosted_alloc_probe.c")
+        hosted_c.write_text(HOSTED_ALLOC_PROBE_C)
+        # Mode 1: Hosted (lean_native_rt.o + dec_obj.o + libleanshared.so -> Priority 1)
+        exe_m1 = Path(td, "probe_mode1")
+        subprocess.run(["cc", *CFLAGS, "-DPROBE_EXPECT_RT=1", f"-I{inc}", str(hosted_c),
+                        str(tramp_o), str(obj), str(dec_obj), f"-L{lib}", "-lleanshared",
+                        f"-Wl,-rpath,{lib}", "-o", str(exe_m1)], check=True)
+        out_m1 = subprocess.run([str(exe_m1)], capture_output=True, text=True)
+        if out_m1.returncode != 0 or "MODE1_HOSTED_OK" not in out_m1.stdout:
+            fail(f"Slice 36 Mode 1 (hosted) probe failed rc={out_m1.returncode} stderr={out_m1.stderr}")
+        # Mode 2: Direct -lleanshared WITHOUT lean_native_rt.o -> Priority 2
+        exe_m2 = Path(td, "probe_mode2")
+        subprocess.run(["cc", *CFLAGS, "-DPROBE_EXPECT_RT=0", f"-I{inc}", str(hosted_c),
+                        str(tramp_o), str(dec_obj), f"-L{lib}", "-lleanshared",
+                        f"-Wl,-rpath,{lib}", "-o", str(exe_m2)], check=True)
+        out_m2 = subprocess.run([str(exe_m2)], capture_output=True, text=True)
+        if out_m2.returncode != 0 or "MODE2_DIRECT_OK" not in out_m2.stdout:
+            fail(f"Slice 36 Mode 2 (direct -lleanshared) probe failed rc={out_m2.returncode} stderr={out_m2.stderr}")
+        # Mode 3: Standalone (NO libleanshared.so, NO lean_native_rt.o -> Priority 3)
+        std_c = Path(td, "standalone_alloc_probe.c")
+        std_c.write_text(STANDALONE_ALLOC_PROBE_C)
+        exe_m3 = Path(td, "probe_mode3")
+        subprocess.run(["cc", *CFLAGS, str(std_c), str(tramp_o), str(dec_obj), "-o", str(exe_m3)],
+                       check=True)
+        out_m3 = subprocess.run([str(exe_m3)], capture_output=True, text=True)
+        if out_m3.returncode != 0 or "MODE3_STANDALONE_OK" not in out_m3.stdout:
+            fail(f"Slice 36 Mode 3 (standalone) probe failed rc={out_m3.returncode} stderr={out_m3.stderr}")
+        done.append("Slice 36 3-mode alloc stress (10k x3)")
     return done
 
 
@@ -670,7 +972,15 @@ def main() -> None:
     exported_fwds = table.get("exported_forwarders", [])
     bad = (sig_disagreements(entries, protos) +
            derived_disagreements(derived, protos) +
-           exported_forwarder_disagreements(exported_fwds, protos))
+           exported_forwarder_disagreements(exported_fwds, protos) +
+           sig_disagreements([
+               {"sym": "lean_alloc_object", "args": ["size_t"], "ret": "lean_obj_res"},
+               {"sym": "lean_free_object", "args": ["lean_obj_arg"], "ret": "void"},
+               {"sym": "lean_object_byte_size", "args": ["b_lean_obj_arg"], "ret": "size_t"},
+           ], protos))
+    alloc_ctor_entry = next((e for e in entries if e["shim"] == "lean_native_rt_alloc_ctor"), None)
+    if not alloc_ctor_entry or alloc_ctor_entry["sym"] != "lean_alloc_ctor":
+        bad.append("lean_native_rt_alloc_ctor missing from RuntimeTable entries")
     if bad:
         fail("lean.h signature disagreements:\n  " + "\n  ".join(bad))
     if args.self_test:

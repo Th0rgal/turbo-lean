@@ -32,6 +32,7 @@ import LeanNative.Proofs.H3.DecObjBaSetTagBridge
 import LeanNative.Proofs.H3.BaStrBridge
 import LeanNative.Proofs.H3.SigC12Bridge
 import LeanNative.Proofs.H3.StrExtBridge
+import LeanNative.Proofs.H3.HostedAllocBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1763,9 +1764,21 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.StrExtBridge.strExt_ctorFieldTypeAt_rejects_loose
   , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arrayReadArgIndex_arrayGet
   , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arity_rejected
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.hostedAlloc_extern_decls_exact
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocRaw_checks_both_and_aborts_mismatch
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.freeObj_64_checks_both_and_aborts_mismatch
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.freeObj_ilp32_uses_free_only
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocCtor_64_prio1_checks_free_object
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocCtor_64_fallback_align8_zero_tail_and_cs_sz
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocCtor_ilp32_uses_malloc32
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_allocCtor_iff
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_rejects_tag_244
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_rejects_scalars_1024
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_accepts_max_boundary
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.freestanding_no_hosted_alloc_decls
   ]
 
-#guard auditedTheoremNames.length == 1796
+#guard auditedTheoremNames.length == 1808
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
