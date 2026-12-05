@@ -141,3 +141,24 @@
    trusts Lake's trace and `.hash` sidecars to bind the `.olean` to its source: an attacker who
    rewrites the `.olean`, its sidecar and its trace consistently is caught only by the kernel
    replay itself, not by the freshness check.
+
+## 9. Release Proof-Accounting & TCB Reduction Ledger (H4.3, aligned with `#608`)
+
+Starting in Phase 4, every `turbo-lean` / `LeanNative` release must report **`proved` (`fully_proved`)**
+separately from **`compiled` (`fully_lowered` / linked `native_symbols`)** so lowering coverage is
+never conflated with end-to-end semantic proof coverage:
+
+| Metric | Meaning | Current `con-leche@501589f5` Baseline | Evidence |
+| :--- | :--- | :--- | :--- |
+| **`compiled` (LCNF lowered)** | Non-aux impure LCNF declarations accepted by `ingestLCNFImpureDecl` (includes `lowered_unproved` cross-declaration calls). | `41,431 / 41,578` (`99.6%`); `14,268 / 14,415` (`99.0%`) ex-pin-tables | `benchmarks/h3_con_leche_lowering.json` |
+| **`compiled` (source `fully_lowered`)** | Source computational declarations whose attributed LCNF declarations all lowered. | `1,742 / 1,875` (`92.9%`) | `benchmarks/h3_con_leche_lowering.json` |
+| **`compiled` (linked native symbols)** | `nm`-verified LNIR symbols linked into `con-leche-native -O3` (`0` `--allow-multiple-definition`). | `1,179` (`590` `native_proved` + `589` `native_lowered`; `6.59%` of non-pin decls) | `benchmarks/h3_con_leche_native_receipt.json` |
+| **`proved` (source `fully_proved`, pure-leaf)** | Source declarations whose attributed LCNF decls all satisfy single-decl `lowerRealLCNFDecl_sound_rt` + `recRefinement` (no external/runtime shim or cross-decl call). | `112 / 1,875` (`6.0%`) | `benchmarks/h3_con_leche_lowering.json` |
+| **`proved` (source `fully_proved_with_lib`)** | Source declarations whose attributed LCNF decls all satisfy a proved single-decl runtime/lib-closure soundness theorem (no cross-decl `con-leche` call). | `273 / 1,875` (`14.6%`) | `benchmarks/h3_con_leche_lowering.json` |
+| **`lowered_unproved` (vacuous cross-decl calls)** | Declarations that lower cleanly to LNIR but call another `con-leche` declaration or outlined JP helper, leaving single-decl `lowerRealLCNFDecl_sound*` vacuous until whole-module `FuncsRel` closes them. | `35,344 / 41,578` LCNF decls (`8,357 / 14,415` ex-pin-tables) | `benchmarks/h3_con_leche_lowering.json` |
+
+### Release TCB Contraction Ratchets
+1. **Strict `fully_proved` closure metric (`#608`)**: Distinguish single-decl self-call/runtime-table `proved` buckets from **100% transitively proved closures** (every transitive local callee proved under a shared whole-module `FuncsRel` context), publishing both alongside `compiled` on every release.
+2. **Backend emitter contraction (§5)**: Track and monotonically reduce unverified string-interpolation sites in `lean/LeanNative/Backend/LLVM.lean` as production emission migrates onto proved `LLVMAst` pretty-printing.
+3. **Zero-string-registry certificate hygiene**: Keep `Proofs/CertChecker.lean` 100% elaboration-checked `Lean.Name` `ConstantInfo.thmInfo` references covered by `Proofs/AxiomAudit.lean` (`0 sorryAx`, `0` dangling references).
+4. **Runtime shim accountability (§7)**: Every `lean_native_rt_*` shim added to `lean_native_rt.c` stays explicitly enumerated in `leanRuntimeTable`, signature-checked by `scripts/h3_runtime_sig_check.py`, and accounted for in the release TCB diff.
