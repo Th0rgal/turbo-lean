@@ -50,7 +50,7 @@ def runFullSelfTest : IO UInt32 := do
   let turboOk ← runFastCheckBridgeSelfTest
   let ledgerSmokeOk ← LeanNative.Tests.LedgerEmbedded32Tests.runLedgerEmbeddedClangSmokeSuite
   IO.println s!"15. Turbo Lean Receipt & Fast-Check: {if turboOk then "PASSED" else "FAILED"}"
-  IO.println s!"16. Ledger 32-Bit Freestanding ELF : {if ledgerSmokeOk then "PASSED" else "FAILED"} (thumbv6m, thumbv8m.main, riscv32imac)"
+  IO.println s!"16. Ledger 32-Bit Freestanding ELF : {if ledgerSmokeOk then "PASSED" else "FAILED"} (thumbv6m, thumbv7em, thumbv8m.main, riscv32imac)"
   return if coreRc == 0 && turboOk && ledgerSmokeOk then 0 else 1
 
 def runMain (args : List String) : IO UInt32 := do
