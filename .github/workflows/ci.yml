@@ -252,6 +252,7 @@ jobs:
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
@@ -332,6 +333,7 @@ jobs:
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
@@ -475,6 +477,7 @@ jobs:
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
@@ -606,6 +609,7 @@ jobs:
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
@@ -737,6 +741,7 @@ jobs:
           cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
+          find lean/.lake/build/bin -type f -exec chmod +x {} +
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact

@@ -203,7 +203,47 @@ def run_suite(jobs: int) -> int:
     total_passed = 0
     total_ignored = 0
 
-    # 4. Run non-env-mutating integration test binaries in parallel across workers.
+    # 4. Run `--bin turbo-lean` unit tests BEFORE integration test binaries (matching
+    #    `cargo test`'s natural order so CLI integration tests that spawn `turbo-lean`
+    #    cannot pre-create default `/dev/shm/turbo-lean-staging-*` with umask 0o755
+    #    before `check::identity::memo_tests::*` verify private 0o700 staging dirs).
+    #    Start with the env-mutating serial bucket (`--test-threads=1`), then the
+    #    non-env-mutating parallel bucket (`--skip ...`).
+    bin_ser_out, bin_ser_dt = run_cmd(
+        [
+            "cargo", "test", "--release", "--locked", "--bin", "turbo-lean",
+            "--", *BIN_SERIAL_FILTERS, "--test-threads=1",
+        ],
+        env=env,
+        label="bin-unit:serial",
+    )
+    bs_p, bs_f, bs_ig = parse_test_results(bin_ser_out)
+    if bs_f != 0:
+        raise RuntimeError(f"bin-unit:serial reported {bs_f} failed tests")
+    verify_exact_count("bin-unit:serial", bs_p + bs_ig, len(exp_bin_ser))
+    total_passed += bs_p
+    total_ignored += bs_ig
+    print(f"  [serial-bin] {bs_p} passed, {bs_ig} ignored ({bin_ser_dt:.1f}s)", flush=True)
+
+    # 5. Run non-env-mutating `--bin turbo-lean` unit tests in parallel via `-- --skip ...`.
+    skip_args: list[str] = []
+    for pat in BIN_SERIAL_FILTERS:
+        skip_args.extend(["--skip", pat])
+    bin_par_out, bin_par_dt = run_cmd(
+        ["cargo", "test", "--release", "--locked", "--bin", "turbo-lean", "--", *skip_args],
+        env=env,
+        label="bin-unit:parallel",
+    )
+    bp_p, bp_f, bp_ig = parse_test_results(bin_par_out)
+    if bp_f != 0:
+        raise RuntimeError(f"bin-unit:parallel reported {bp_f} failed tests")
+    verify_exact_count("bin-unit:parallel", bp_p + bp_ig, len(exp_bin_par))
+    verify_exact_count("bin-unit:total", (bp_p + bp_ig) + (bs_p + bs_ig), expected_bin_total)
+    total_passed += bp_p
+    total_ignored += bp_ig
+    print(f"  [parallel-bin] {bp_p} passed, {bp_ig} ignored ({bin_par_dt:.1f}s)", flush=True)
+
+    # 6. Run non-env-mutating integration test binaries in parallel across workers.
     int_t0 = time.monotonic()
     max_workers = max(1, min(jobs, len(parallel_int_bins))) if parallel_int_bins else 1
     print(
@@ -232,7 +272,7 @@ def run_suite(jobs: int) -> int:
             print(f"  [parallel-int] {target}: {p} passed, {ig} ignored ({dt:.1f}s)", flush=True)
     print(f"[ci_rust_tests] Parallel integration bucket finished in {time.monotonic() - int_t0:.1f}s", flush=True)
 
-    # 5. Run env-mutating integration test binaries serially with --test-threads=1.
+    # 7. Run env-mutating integration test binaries serially with --test-threads=1.
     for target in serial_int_bins:
         out, dt = run_cmd(
             ["cargo", "test", "--release", "--locked", "--test", target, "--", "--test-threads=1"],
@@ -245,41 +285,6 @@ def run_suite(jobs: int) -> int:
         total_passed += p
         total_ignored += ig
         print(f"  [serial-int] {target}: {p} passed, {ig} ignored ({dt:.1f}s)", flush=True)
-
-    # 6. Run non-env-mutating `--bin turbo-lean` unit tests in parallel via `-- --skip ...`.
-    skip_args: list[str] = []
-    for pat in BIN_SERIAL_FILTERS:
-        skip_args.extend(["--skip", pat])
-    bin_par_out, bin_par_dt = run_cmd(
-        ["cargo", "test", "--release", "--locked", "--bin", "turbo-lean", "--", *skip_args],
-        env=env,
-        label="bin-unit:parallel",
-    )
-    bp_p, bp_f, bp_ig = parse_test_results(bin_par_out)
-    if bp_f != 0:
-        raise RuntimeError(f"bin-unit:parallel reported {bp_f} failed tests")
-    verify_exact_count("bin-unit:parallel", bp_p + bp_ig, len(exp_bin_par))
-    total_passed += bp_p
-    total_ignored += bp_ig
-    print(f"  [parallel-bin] {bp_p} passed, {bp_ig} ignored ({bin_par_dt:.1f}s)", flush=True)
-
-    # 7. Run env-mutating `--bin turbo-lean` unit tests serially with `-- --test-threads=1`.
-    bin_ser_out, bin_ser_dt = run_cmd(
-        [
-            "cargo", "test", "--release", "--locked", "--bin", "turbo-lean",
-            "--", *BIN_SERIAL_FILTERS, "--test-threads=1",
-        ],
-        env=env,
-        label="bin-unit:serial",
-    )
-    bs_p, bs_f, bs_ig = parse_test_results(bin_ser_out)
-    if bs_f != 0:
-        raise RuntimeError(f"bin-unit:serial reported {bs_f} failed tests")
-    verify_exact_count("bin-unit:serial", bs_p + bs_ig, len(exp_bin_ser))
-    verify_exact_count("bin-unit:total", (bp_p + bp_ig) + (bs_p + bs_ig), expected_bin_total)
-    total_passed += bs_p
-    total_ignored += bs_ig
-    print(f"  [serial-bin] {bs_p} passed, {bs_ig} ignored ({bin_ser_dt:.1f}s)", flush=True)
 
     # 8. Assert total executed tests across all buckets exactly equals listed workspace total.
     executed_total = total_passed + total_ignored
