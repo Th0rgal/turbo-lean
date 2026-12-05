@@ -28,8 +28,51 @@ mod lake_build {
     }
 }
 
+mod pack {
+    pub mod tests {
+        // Stub matching `crate::pack::tests::env_test_lock()` so the #[path]-included
+        // `kernel.rs` tests module compiles in this integration crate. The env-mutating
+        // integration tests below take the same lock, so included and local tests that
+        // touch process env serialize against each other.
+        pub fn env_test_lock() -> &'static std::sync::Mutex<()> {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            &LOCK
+        }
+    }
+}
+
+mod trusted_tools {
+    // Stub matching `crate::trusted_tools::git(...)` so the #[path]-included `kernel.rs`
+    // compiles in this integration crate; the fixtures here are repo-local temp checkouts.
+    // Honors `TURBO_LEAN_GIT` like the real resolver and `git_bin()` below, so a host whose
+    // PATH git is older than the trusted floor drives these tests with the same override.
+    pub fn git(_project: &std::path::Path) -> anyhow::Result<std::process::Command> {
+        let git_bin = std::env::var("TURBO_LEAN_GIT").unwrap_or_else(|_| "git".to_string());
+        Ok(std::process::Command::new(git_bin))
+    }
+}
+
 mod shm_cache {
-    pub(crate) fn record_child_exit_status(_: std::process::ExitStatus) {}
+    // Functional stand-in for `crate::shm_cache`'s child-exit ledger, so the
+    // #[path]-included `kernel.rs` and its tests compile and behave in this integration
+    // crate. Thread-local where the real ledger is process-global: each included test sees
+    // only its own records.
+    use std::cell::RefCell;
+    thread_local! {
+        static FAILED_CHILD_STATUSES: RefCell<Vec<std::process::ExitStatus>> =
+            RefCell::new(Vec::new());
+    }
+    pub(crate) fn record_child_exit_status(status: std::process::ExitStatus) {
+        if !status.success() {
+            FAILED_CHILD_STATUSES.with(|f| f.borrow_mut().push(status));
+        }
+    }
+    pub(crate) fn take_recorded_child_exit_status() -> Option<std::process::ExitStatus> {
+        FAILED_CHILD_STATUSES.with(|f| f.borrow_mut().drain(..).last())
+    }
+    pub(crate) fn reset_recorded_child_exit_status() {
+        FAILED_CHILD_STATUSES.with(|f| f.borrow_mut().clear());
+    }
 }
 
 mod splitter {
@@ -589,9 +632,43 @@ fn write_executable_script(path: &Path, body: &str) {
     fs::set_permissions(path, perms).unwrap();
 }
 
+/// The `Some(env)` variant of the bridge-path symlink case (case (a) of
+/// `test_bridge_symlink_along_the_bridge_path_is_refused_not_pinned` in the included
+/// `kernel.rs` tests): `TURBO_CON_LECHE_BIN` pointed at the in-checkout bridge path — exactly
+/// what `.github/workflows/roadmap-conformance.yml` does — where the checkout commits a
+/// symlink there. The env route must refuse the symlink like the bridge-search route does,
+/// never follow it out of the tree.
+#[cfg(unix)]
+#[test]
+fn env_bin_at_symlinked_in_checkout_bridge_path_is_refused() {
+    let f = KernelTestFixture::new("env_bridge_symlink");
+    // The out-of-tree executable the committed symlink points at.
+    let outside = f.root.join("outside-bin");
+    write_executable_script(&outside, "#!/bin/sh\nexit 0\n");
+    // A checkout whose bridge path is a symlink fixture (what a fresh clone materializes for
+    // a tree that commits a symlink there).
+    let ws = f.root.join("co");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    let bridge = ws.join(kernel::BRIDGE_CON_LECHE_BIN_REL);
+    fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&outside, &bridge).unwrap();
+    let err = kernel::discover_con_leche_binary_with_bin_env(Some(&ws), Some(bridge.as_os_str()))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "a symlinked in-checkout TURBO_CON_LECHE_BIN must be refused, not followed: {err}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn con_leche_exit_code_protocol_and_verified_cli_flags() {
+    // This test mutates process env (`MOCK_CODE`): serialize against the included kernel.rs
+    // tests and every other env-mutating test in this binary through the shared env lock, as
+    // the stub's contract above says.
+    let _env = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let f = KernelTestFixture::new("con_leche_runner");
     let mock_bin = f.root.join("mock-con-leche.sh");
     let args_log = f.root.join("args.log");

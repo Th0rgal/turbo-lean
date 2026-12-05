@@ -17,11 +17,14 @@
   (`parse_selection`, `resolve_kernel_engine_in_workspace` at `kernel.rs:281`), with the routing rule
   defined and proved in Lean: `routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`.
 - Production routing today: `auto` is routed by PolicyGates to con-leche when `conLecheSupported` is
-  true (`routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`), but the current Rust resolver
-  does not probe support for `auto` — `probe_con_leche_support_for_selection` probes only for explicit
-  `con-leche`/`both` selections and returns an unconditional `None` stub otherwise
-  (`crates/turbo-lean/src/kernel.rs:207-221`) — so production `auto` currently resolves to the
-  standard Lean kernel.
+  true (`routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`). The live Rust probe behind
+  that flag is `probe_con_leche_support_for_selection_with_bin_env`
+  (`crates/turbo-lean/src/kernel.rs:518`): it probes `auto`/`con-leche`/`both` on the pinned
+  toolchain through the one shared verified-binary discovery and its identity gates
+  (`discover_con_leche_binary_with_bin_env`), so `auto` resolves to con-leche only when that
+  discovery accepts a binary, and to the standard Lean kernel otherwise. Selections outside that
+  set still get the unconditional `None` stub `probe_con_leche_support`
+  (`crates/turbo-lean/src/kernel.rs:257-259`).
 - **Not yet inventoried**: end-to-end confirmation of the engine that executes for each CLI entrypoint
   on a built binary (needs a build; none were run for this docs pass).
 

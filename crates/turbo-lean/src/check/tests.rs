@@ -954,6 +954,7 @@ fn test_shard_key_binds_kernel_audit_digest() {
         kernel_engine: engine,
         lean_toolchain: tc.to_string(),
         con_leche_rev: rev.map(str::to_string),
+        con_leche_binary: None,
         fallback_reason: None,
     };
     let key = |p: &crate::kernel::KernelProvenance| {

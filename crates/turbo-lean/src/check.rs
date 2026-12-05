@@ -31,6 +31,8 @@ use crate::lake_build::{
 use crate::pr_verify::{try_fast_split_single_file, try_fast_split_single_file_from_path};
 use crate::splitter::{self, split_lean_source};
 
+// `mcp.rs` still reaches the goal-state, hint and truncation helpers through `crate::check::`;
+// keep the base re-export set until that module moves to the rewritten diagnostics surface.
 pub use diagnostics::{
     extract_goal_state, extract_mismatch_diagnostics, lean4_error_hints, truncate_at_char_boundary,
 };
@@ -434,10 +436,13 @@ pub(crate) fn run_check_command_inner(
     let (canon_dir, mut resolved_file) = resolve_check_project_and_target(&file, &project_dir);
     crate::module_builder::try_project_lake_inputs_tag(&canon_dir)?;
     let toolchain = detect_toolchain(&canon_dir);
-    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace_with_policy(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         emit_olean.then_some(canon_dir.as_path()),
+        // `check --emit-olean` runs in plain directories too; a tree without `.git` cannot
+        // have delivered the bridge binary.
+        crate::kernel::BridgeNoGitPolicy::PlainDirIsUntracked,
     )?;
 
     if resolved_file.is_dir() && decl.is_none() {
@@ -903,9 +908,13 @@ pub(crate) fn run_check_command_inner(
                     let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
                         .filter(|p| !p.as_os_str().is_empty())
                         .collect();
-                    let bin = crate::kernel::discover_con_leche_binary(Some(&canon_dir))?;
+                    // Execution runs EXACTLY the binary selection
+                    // resolved and stored in the provenance. No second discovery after the
+                    // build, which could otherwise pick up a binary created mid-flow; the
+                    // runner re-verifies the selection digest before the spawn.
+                    let resolved_binary = kernel_prov.resolved_con_leche_binary()?;
                     let rep = crate::kernel::verify_olean_modules_with_con_leche(
-                        &bin,
+                        resolved_binary,
                         &search_paths,
                         std::slice::from_ref(&mod_spec.module_name),
                         &[],
