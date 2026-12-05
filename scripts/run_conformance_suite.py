@@ -35,8 +35,8 @@ import fuzz_lcnf_conformance as fuzz
 
 ROOT = Path(__file__).resolve().parent.parent
 CORE = ROOT / "lean/.lake/build/bin/lean-native-core"
-PINNED_CON_LECHE_REV = "501589f5680d9599dee1bcef30a420bc8924c490"
-PINNED_CON_LECHE_TOOLCHAIN = "leanprover/lean4:v4.35.0"
+PINNED_CON_LECHE_REV = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
+PINNED_CON_LECHE_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 BRIDGE_CON_LECHE_BIN = (
     ROOT
     / "verification/con-leche-bridge/.lake/packages/con-leche/.lake/build/bin/con-leche"
@@ -239,13 +239,13 @@ def resolve_c2_packages_dir(cli_dir: str | None) -> tuple[str, Path | None]:
     return raw, None
 
 
-def find_v435_lean_and_init() -> tuple[Path, Path] | None:
+def find_pinned_con_leche_lean_and_init() -> tuple[Path, Path] | None:
     candidates: list[str | None] = [
         fuzz.find_lean_binary(),
         shutil.which("lean"),
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
+        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"),
+        "/root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
+        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
     ]
     for elan_cand in [shutil.which("elan"), "/var/lib/orb-node/work/caches/elan/bin/elan"]:
         if elan_cand and Path(elan_cand).is_file() and os.access(elan_cand, os.X_OK):
@@ -279,7 +279,7 @@ def find_v435_lean_and_init() -> tuple[Path, Path] | None:
                 capture_output=True,
                 text=True,
             ).stdout
-            if "4.35.0" not in ver:
+            if "4.36.0" not in ver:
                 continue
             prefix = subprocess.run(
                 [str(p), "--print-prefix"],
@@ -370,7 +370,7 @@ def run_c3_corpus(con_leche_bin_arg: str | None) -> dict[str, Any]:
                 f"binary via TURBO_CON_LECHE_BIN or --con-leche-bin (expected rev {PINNED_CON_LECHE_REV})"
             ),
         }
-    lean_env = find_v435_lean_and_init()
+    lean_env = find_pinned_con_leche_lean_and_init()
     if lean_env is None:
         return {
             "tier": "C3",

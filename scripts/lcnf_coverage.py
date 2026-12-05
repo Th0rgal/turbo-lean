@@ -56,7 +56,7 @@ from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 PINNED_TOOLCHAIN = "leanprover/lean4:v4.36.0"
-PINNED_CON_LECHE_REV = "501589f5680d9599dee1bcef30a420bc8924c490"
+PINNED_CON_LECHE_REV = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
 # Where a prebuilt, pinned con-leche `.olean` tree may be found. The pin is the
 # `verification/con-leche-bridge` one; nothing is fetched or built here.
 CON_LECHE_OLEANS_ENV = "TURBO_CON_LECHE_OLEANS"
@@ -262,13 +262,13 @@ CON_LECHE_EXCLUSION_REASON = (
     "The exclusion is by exact module name and is reported with the module count."
 )
 # Pinned con-leche revision -> expected module count after CON_LECHE_EXCLUDED_MODULES.
-# Obtained at commit 501589f5680d9599dee1bcef30a420bc8924c490 by enumerating all `.lean`
-# sources in `git ls-tree -r --name-only 501589f5680d9599dee1bcef30a420bc8924c490` (and
+# Obtained by enumerating all `.lean` sources in `git ls-tree -r --name-only <rev>` (and
 # matching `.olean` outputs of a full `lake build con-leche`) whose module name is
 # `ConLeche`, `Main`, or starts with `CON_LECHE_MODULE_PREFIXES`, minus `ConLeche.Kernel.NatOpPins`
-# (103 matching modules - 1 excluded = 102).
+# (`501589f5`: 103 - 1 = 102; `525bff7f`: 107 - 1 = 106).
 CON_LECHE_PINNED_MODULE_COUNTS: dict[str, int] = {
     "501589f5680d9599dee1bcef30a420bc8924c490": 102,
+    "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0": 106,
 }
 _LIVE_AUDIT_CACHE: dict[str, dict[str, Any]] = {}
 _CON_LECHE_CACHE: dict[str, dict[str, Any]] = {}
@@ -4078,7 +4078,10 @@ unsafe def main (_args : List String) : IO Unit := do
                     os.environ["TURBO_CON_LECHE_OLEANS"] = saved
         self.assertEqual(partial_corp["measurement_source"], "not_measured")
         self.assertEqual(partial_corp.get("module_count"), 2)
-        self.assertEqual(partial_corp.get("expected_module_count"), 102)
+        self.assertEqual(
+            partial_corp.get("expected_module_count"),
+            CON_LECHE_PINNED_MODULE_COUNTS[PINNED_CON_LECHE_REV],
+        )
         self.assertIn("NatOpPins", partial_corp.get("reason", ""))
         self.assertIn("exclusion", partial_corp)
         self.assertIn("ConLeche.Kernel.NatOpPins", partial_corp["exclusion"]["excluded_modules"])
