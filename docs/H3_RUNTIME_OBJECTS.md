@@ -1232,11 +1232,12 @@ agree except `lowered_unproved`):
 
 **H3.2-N3 Slice 17: `Nat` bitwise shims.**
 
-*Branch totals.* Slices 17-29 below are mainline's records, merged into this branch as they landed
+*Branch totals.* Slices 17-31 below are mainline's records, merged into this branch as they landed
 upstream, and their `AxiomAudit` totals are mainline's. This branch carries the RealLCNF proof
 stack's additional audited theorems; its totals after folding each slice are 1,269 (Slice 17),
 1,296 (Slice 18), 1,309 (Slice 19), 1,377 (Slice 20), 1,419 (Slices 21-22), 1,440 (Slice 23),
-1,466 (Slice 24), 1,494 (Slice 25), 1,564 (Slices 26-27) and 1,621 (Slices 28-29).
+1,466 (Slice 24), 1,494 (Slice 25), 1,564 (Slices 26-27), 1,621 (Slices 28-29) and 1,689
+(Slices 30-31).
 
 Five `NatRtSym` entries extend `natLCNFTable` (14 `NatRtSym` entries), each
 `(borrowed, borrowed) → owned` and forwarding to the pinned `v4.35.0` `lean.h` entry:
@@ -1946,6 +1947,138 @@ Measured on pinned `con-leche` (onto Slice 28 `936567d2`):
 - `std_init_data`: unchanged (`rejected` 1,355, `lowered_unproved` 284, ceiling 284); no
   `std_init_data`, c1 or c2 declaration calls these constructors.
 
+**Slice 30 (`H3.2-PAP-LIB`, partial application of copied `leanBody` library targets and zero-erased
+admitted runtime shims).** Until Slice 29, `pap` only admitted targets in the current module's
+`localDeclNames`; every `pap` to a pure library combinator (`Bool.decEq._boxed`,
+`instDecidableEqNat._boxed`, `Id.instMonad._lam_*`, `Except.instMonad._redArg._lam_0`,
+`instMonadEIO._aux_*`, `instBEq*._lam_0._boxed`) or an admitted runtime shim (`UInt64.ofNat._boxed`,
+`Nat.decEq._boxed`) was rejected as `Unsupported partial application of an unknown target`.
+
+Option A extends `pap` resolution across three disjoint, stable `funId` tiers without touching any
+protected bridge or backend file:
+
+1. **Disjoint 3-tier `funId` table (`IR/BoxedWrapper.lean`)**: `papTargetFunIdAt?` /
+   `papTargetFunId?` and `papTargetEntryWithExtAt?` / `papTargetEntryWithExt?` order the tiers
+   `(local, shim, lib)`: Tier 0 local targets keep `0 .. localNames.length - 1` bit-for-bit, Tier 1
+   zero-erased admitted runtime shims occupy `localBase + shimIdx` (fixed canonical 47-entry table,
+   completely independent of any root's library closure size), and Tier 2 copied `leanBody` library
+   targets occupy `localBase + shimNames.length + libIdx` (where `localNames.length ≤ localBase`).
+   Library copies keep `localDeclNames = #[]` (so they cannot call module-local declarations) while
+   receiving `papLocalBase = localDeclNames.size` and optional `papLibNames?` from
+   `collectLibClosureM` / `ingestImpureDeclWithLibM`: passing `papLibNames? := some moduleLibNames`
+   numbers Tier 2 `funId`s uniformly across distinct roots, library copies, and
+   `boxedWrapperDeclsM(moduleLocalDeclNames, moduleLibNames, ...)` (while still gating each root's
+   admitted `.libCopy` targets to its own verified `st.libDeclNames`). Trailing `._boxed` aliases
+   resolve to the exact same `(funId, arity)` as their base, and `papTargetBase?` /
+   `papTargetEntry?` remain unchanged.
+2. **Closed zero-erased shim gate & `ByteArray` exclusion (`IR/BridgeHelpers/RealBridgeCtxAndSlices.lean`)**:
+   `papZeroErasedShimTable` lists the 47 positive-arity zero-erased shims across the 7 non-extern
+   forwarder families (`natRuntimeCalleeShim?` excluding `UInt64.ofNatLT`/`USize.ofNatLT`/`USize.ofNat32`,
+   `intRuntimeCalleeShim?`, `mixHashCalleeShim?`, `strCalleeAdmit?`, `convBaEmptyCalleeAdmit?`
+   excluding 0-arity `ByteArray.empty`, `reprNameCalleeAdmit?` excluding 0-arity
+   `System.Platform.getNumBits`, and `exprDataCalleeAdmit?`). It excludes every `erasedDropCallees`
+   family (`Array.*`, `ByteArray.*`, `panicCore`), `ptrEq`, `externNotInTable`, and `IO.*`/`IO.FS.*`,
+   and requires every lowered parameter type to be non-`.unit` (`papShimParamTysOk`). Separately,
+   `papTargetNoBaParamM` rejects any `pap` target (all 3 tiers) whose mono/kernel parameter list
+   contains `ByteArray` (unfolding `abbrev` aliases), preventing `BoxedWrapper.wrapBorrowDec` from
+   emitting `@lean_native_dec_obj` on a `LeanScalarArray` (`m_tag = 248`).
+3. **Fail-closed library closure & boxed wrappers (`LibClosureIngest.lean`, `DeclIngestAndValidation.lean`)**:
+   When `allowClosures && allowRcAdt`, `collectLibClosureM` collects `pap` target bases (stripping
+   `._boxed`) alongside `fap` callees, recursively traverses copied library decls (running
+   `libImpureDeclM` under `withoutModifyingEnv` and threading `papLocalBase := localDeclNames.size`
+   and `papLibNames?`), and rejects the whole closure if any `pap` target fails
+   `papTargetLibWrapperOkM` (`papTargetNoBaParamM` + `mkBoxedWrapperDecl?`). `boxedWrapperDeclsM`
+   emits `closureBoxedSym funId` wrappers for local (`mangleDeclNameInEnv`), zero-erased shim
+   (`papTargetShimSymM`), and copied library (`libSymbol`) targets; when `allowClosures = false` or
+   no external `pap` appears, `collectLibClosureM` and `boxedWrapperDeclsM` are bit-for-bit unchanged.
+
+`Proofs/H3/PapLibBridge.lean` proves 35 registered theorems (36/36 strict-proofs, `AxiomAudit`:
+1,637 → 1,672): `funId` injectivity across all 3 tiers (`papTargetFunIdAt?_injective`,
+`papTargetFunId?_injective`), shim `funId` invariance across distinct library closures
+(`papTargetFunIdAt?_shim_indep_lib`), library-copy / root `funId` agreement and zero local-tier
+collision (`papTargetFunIdAt?_copy_eq_root`, `papTargetEntryWithExtAt?_copy_eq_root`,
+`papTargetFunIdAt?_copy_ge_localBase`), bit-for-bit local `funId` stability and `._boxed` aliasing,
+zero-erased shim gate completeness and exclusions (`Array.*`, `ByteArray.*`, `panicCore`,
+`UInt64.ofNatLT`, `USize.ofNatLT`, `USize.ofNat32`, `ptrEq`, `IO.eprintln`, `IO.FS.realPath`),
+`ByteArray` parameter detection and rejection, arity bounds (`0 < arity ≤ 65535`), and
+`allowClosures = false` non-interference. `Tests/H3PapLibTests.lean` exercises end-to-end lowering,
+3-local root/copy/`boxedWrapperDeclsM` `funId` agreement, 6-local multi-root module lowering with
+shared `papLibNames?` (verifying cross-root disjointness between shim and library `pap` targets and
+1-for-1 wrapper agreement), and wrapper generation for `Nat.decEq`, `Nat.add`, `UInt64.ofNat`,
+`Bool.decEq`, and `List.lengthTR`, and kills mutants M1–M6 (`IO.eprintln`, `IO.FS.realPath`,
+`Array.size`, direct and `abbrev` `ByteArray` parameters, saturated/zero-arity `pap`, and
+`allowClosures = false`).
+
+Measured on pinned `con-leche` (onto Slice 29 `2e86176a`):
+
+- `rejected`: 881 → 721 (-160 net: +172 newly lowered, minus 12 previously `lowered_unproved`
+  callers whose local `pap` target takes a `ByteArray` parameter — `ConLeche.winRead`,
+  `ConLeche.Driver.winFin`, and 6 `._lam_*` helpers that were already rejected in Slice 29 — now
+  closed by `papTargetNoBaParamM`).
+- Newly lowered breakdown: `proved_lib` 283 → 367 (+84), `proved_closure` 1,664 → 1,673 (+9),
+  `lowered_unproved` 34,844 → 34,911 (+67 net: +79 gained, -12 `ByteArray`-`pap` soundness closures;
+  7,857 → 7,924 without pin tables). `proved`, `proved_nat`, `proved_arr`, `proved_str`,
+  `mutual_cycle` (96) and `timeout` (0) are unchanged, with 0 `proved*` rows lost or changed.
+- source `fully_lowered`: 1,408 → 1,452 / 1,875 (+44 net: +45 gained, -1 `ConLeche.foldWindows`
+  whose `_redArg._lam_0` partially applies `ConLeche.winRead._boxed` taking `@& ByteArray`),
+  `fully_proved_with_lib`: 236 → 240 (+4), `partly_lowered`: 311 → 277 (-34).
+- Rejected buckets: `closure_pap` 220 → 69 (-151), `erased_arg` 122 → 148 (+26 rows in
+  `ConLeche.Cached.ExprOpsC` that moved past `pap Nat.decEq._boxed` to their next blocker),
+  `non_scalar_object` 464 → 431 (-33), `external_call` 11 → 9 (-2), `other` 64 (unchanged).
+- `std_init_data`: unchanged (`rejected` 1,355, `lowered_unproved` 284, ceiling 284); only the
+  bridge source digest moves.
+
+**Slice 31 (`H3.2-PANIC-DEFAULTS`, nullary and `obj` `panicCore` defaults).** Every declaration that
+reaches `Lean.addMacroScope` was rejected by the Slice 26 default gate, which admitted only `Nat` and
+`String` literal defaults. The closure has two other default shapes:
+`panic._at_..extractImported.spec_0` (default `Lean.instInhabitedMacroScopesView`, a full application
+of LCNF type `obj`) and `panic._at_..assembleParts.spec_0` (default `ctor_0[Lean.Name.anonymous._impl]`,
+result `tobj`). Neither the default gate's guarantee (`lean_inc` on a real heap object or a tagged
+scalar) nor the bridge's lowering of a nullary constructor (the untagged word `cidx`) allowed either.
+
+1. **`obj` defaults (`RealBridgeCtxAndSlices.lean`).** `checkPanicDefaultsM` also admits a binder whose
+   LCNF type is exactly `obj` (never a tagged scalar, unlike `tobj`) when `panicObjDefaultOk` holds: a
+   constructor with arguments and fields (a fresh heap object), a full application, or a `String`
+   literal. The call keeps `lean_native_rt_panic_fn_borrowed`, so Slice 26's soundness is unchanged.
+   A `tobj` call result, a parameter, a boxed scalar and a nullary constructor stay rejected.
+2. **Nullary defaults (`IR/BridgeHelpers/PanicNullaryFusion.lean`, trusted pre-pass).**
+   `fusePanicNullaryCode` runs after `PtrEqFusion` and rewrites `panicCore ◾ d msg` to the synthetic
+   callee `panicNullaryCallee d msg` (runtime arguments only, so no erased drop) **only** when `d` is
+   bound in scope by a `cidx = 0` nullary constructor with no scalar fields (`panicNullaryCtorOk`).
+   `cidx > 0` (`TT2.a`, untagged word `1`) is never fused and stays rejected by the default gate.
+3. **Derived shim (`Runtime/PanicRuntime.lean`, `PanicLowering.lean`).**
+   `lean_native_rt_panic_fn_nullary(b_lean_obj_arg a0, lean_obj_arg msg)` calls
+   `lean_panic_fn(lean_box(0), msg)` and returns `a0` unchanged (no `lean_inc`: the bridge word `0`
+   is not a heap pointer). `rtPanicFnNullary` accepts only `[.u64 0, .objPtr m]`, `dec`s `m` and
+   returns `.u64 0`. The admission loop maps the fused callee to the shim only when `panicCore`
+   itself passes `panicCalleeAdmit?` under its pinned impure borrows, and the call-site checks
+   require 2 runtime arguments, `panicRetTyOk` and no unboxing (`codeUnboxes`).
+   `h3_runtime_sig_check.py` probes the shim (NULL default returned, message consumed) and
+   `lean_native_rt.c` is regenerated (+2 lines).
+
+`Proofs/H3/PanicDefaultsBridge.lean` (33 theorems, 33/33 strict-proofs; AxiomAudit 1,672 → 1,705;
+CertChecker; `ci_verify.sh`) proves `funcsRel` and `lowerRealLCNFDecl_sound_{panicNullary,
+rt_panicNullary, lib_rt_panicNullary}`, the shim spec and its fail-closed rejections (non-zero word,
+object default, dead message, arity), symbol/ownership mutants, the constructor gate
+(`panicNullaryCtorOk_iff`), the recogniser (`fusePanicLet?`: exact shape, unrecorded default, other
+callee, arity) and the `obj` gate (box, nullary and projection rejected). The rewrite itself
+(`panicCore ◾ d msg` ≡ `rtPanicFnNullary [d, msg]` for a `cidx = 0` nullary `d`) is argued, not
+proved (T9). `Tests/H3PanicDefaultsTests.lean` kills: (a) a boxed `UInt64` default, (b) `cidx > 0`
+nullary defaults, (c) a `tobj` call-result default, (d) wrong borrows / symbol; `H3PanicTests` M6
+now expects `Option.none` / `List.nil` / `Unit.unit` to use the nullary shim.
+
+Measured on pinned `con-leche` (onto Slice 30 `8a5d2c1b`):
+
+- `rejected`: 721 → 632 (-89; 0 rows lost, 0 regressions). `ConLeche.Frontend.Scan.Equiv*` and
+  `ConLeche.PinGen.Dump` rejections: 164 → 81 (`Scan.Equiv.Objects` 47 → 0).
+- `proved_lib`: 367 → 455 (+88), `lowered_unproved`: 34,911 → 34,912 (+1; 7,924 → 7,925 without pin
+  tables). Other counts unchanged.
+- Rejected buckets: `non_scalar_object` 431 → 342 (-89); others unchanged. Source `fully_lowered`
+  unchanged (1,452 / 1,875).
+- `std_init_data`: `panic._at_.Array.eraseIdx!.spec_0._redArg` (default
+  `Array.instInhabited._redArg`, an `obj` application) now lowers: `rejected` 1,355 → 1,354,
+  `lowered_unproved` 284 → 285 (ceiling 284 → 285); c1, c2 and the proved floors are unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -1988,6 +2121,11 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   `LEAN_ABORT_ON_PANIC` (`abort()`), the exit-on-panic mode (`lean_set_exit_on_panic`, `exit(1)`) and the
   `LEAN_BACKTRACE` backtrace. A theorem about a lowered caller therefore holds only for a run that
   returns from the panic. The ownership round trip is probed by `h3_runtime_sig_check.py`.
+  H3.2-PANIC-DEFAULTS adds the derived `lean_native_rt_panic_fn_nullary` (`lean_panic_fn(lean_box(0),
+  msg); return a0`) with the same unmodelled effects, and the trusted `PanicNullaryFusion` pre-pass:
+  rewriting `panicCore ◾ d msg` to it when `d` is a `cidx = 0` nullary constructor is argued (the
+  bridge lowers that constructor to the word `0`, which the shim returns unchanged), not proved. The
+  recogniser and the lowering of the rewritten call are proved (`Proofs/H3/PanicDefaultsBridge.lean`).
 - **T10 `Expr`/`Level` data words (H3.2-EXPRDATA).** The derived `lean_native_rt_expr_mk_data`,
   `lean_native_rt_level_mk_data` and `lean_native_rt_expr_mk_app_data` compute the pinned
   `lean_expr_mk_data`/`lean_level_mk_data`/`lean_expr_mk_app_data` layout on the model's domain, with

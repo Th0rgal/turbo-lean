@@ -287,7 +287,23 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.calleeRetMayContainBa,
   -- Proposition-parameter signature-admission helper surface (Slice 28: the Stage 1D
   -- proposition parameter slot classifier).
-  `LeanNative.IR.stage1DPropParamSlot
+  `LeanNative.IR.stage1DPropParamSlot,
+  -- Partial-application library-target and panic-default helper surface (Slices 30-31:
+  -- the 3-tier `pap` funId gates, the zero-erased shim table and its admit, the
+  -- ByteArray-parameter `pap` exclusion, and the `obj` panic-default gate; the two
+  -- `BridgeState` entries are new structure-field projections, which this pin keeps).
+  `LeanNative.IR.BridgeState.papLibNames?,
+  `LeanNative.IR.BridgeState.papLocalBase,
+  `LeanNative.IR.forallParamDomains,
+  `LeanNative.IR.isByteArrayParamExpr,
+  `LeanNative.IR.panicObjDefaultOk,
+  `LeanNative.IR.papShimParamTysOk,
+  `LeanNative.IR.papTargetLibWrapperOkM,
+  `LeanNative.IR.papTargetNoBaParam,
+  `LeanNative.IR.papTargetNoBaParamM,
+  `LeanNative.IR.papTargetShimSymM,
+  `LeanNative.IR.papZeroErasedShimAdmit?,
+  `LeanNative.IR.papZeroErasedShimTable
 ]
 
 def expectedPrivateDecls : List Name := [

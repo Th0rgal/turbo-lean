@@ -27,8 +27,10 @@ import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.ExprDataBridge
+import LeanNative.Proofs.H3.PanicDefaultsBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
+import LeanNative.Proofs.H3.PapLibBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.LowerCalls
@@ -1594,9 +1596,77 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_bvar_head
   , ``LeanNative.Proofs.H3.PropSigBridge.returnsProp_succ
   , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_type_former
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_local_stable
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_local_eq
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_nil_ext
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_range
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_range
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_copy_eq_root
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExtAt?_copy_eq_root
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_copy_ge_localBase
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_shim_indep_lib
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_inv
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_boxed_alias_lib
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_boxed_alias_shim
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShimTable_nodup
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_ofNatLT
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_erasedDrop
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_ptrEq_and_zero_unit
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_io_and_extern
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_admits_nat_core
+  , ``LeanNative.Proofs.H3.PapLibBridge.papShimParamTysOk_rejects_unit
+  , ``LeanNative.Proofs.H3.PapLibBridge.papShimParamTysOk_rejects_nil
+  , ``LeanNative.Proofs.H3.PapLibBridge.isByteArrayParamExpr_zero
+  , ``LeanNative.Proofs.H3.PapLibBridge.isByteArrayParamExpr_byteArray
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_none_none
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_mono_ba_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_kernel_ba_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_arity_mismatch_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.collectLibRootCallees_closures_off
+  , ``LeanNative.Proofs.H3.PapLibBridge.stripBoxedSuffix_boxed
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_arity_bounds
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_over_max_arity_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papLib_saturated_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryShim_not_builtin
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.funcsRel_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.rtExprDataBridgeFuncTable_panicNullary_none
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.funcsRel_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.libSymbol_ne_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.rtPanicNullaryBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_lib_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryCallee_closed
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullarySig_borrows
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullary_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullary_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_spec
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_nonzero_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_obj_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_bad_msg_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_arity_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_returns_zero
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryCtorOk_iff
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_cidx_pos
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_args
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_box
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_fap
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_fvar
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_some
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_unrecorded
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_other_callee
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_arity
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_admits
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_box_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nullary_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nat_proj_rejected
   ]
 
-#guard auditedTheoremNames.length == 1621
+#guard auditedTheoremNames.length == 1689
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

@@ -129,4 +129,65 @@ def papTargetEntry? (localNames : List Lean.Name) (arityOf : Lean.Name → Optio
     | none => none
     | some arity => if 0 < arity && arity ≤ 65535 then some (fn, localNames.idxOf base, arity) else none
 
+/-- H3.2-PAP-LIB (Slice 30): strip a trailing `._boxed` component when present. -/
+def stripBoxedSuffix : Lean.Name → Lean.Name
+  | .str f "_boxed" => f
+  | n => n
+
+/-- H3.2-PAP-LIB (Slice 30): which tier of the closure table owns a `pap` target base. -/
+inductive PapTargetTier where
+  | localDecl
+  | libCopy
+  | rtShim
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+/-- H3.2-PAP-LIB (Slice 30): disjoint, stable `funId` assignment across the three `pap` target tiers
+    with an explicit tier-0 offset `localBase` (`localNames.length ≤ localBase`):
+    * Tier 0 (local): `0 .. localNames.length - 1` bit-for-bit (`papTargetBase? localNames`),
+    * Tier 1 (shim): `localBase + shimNames.idxOf base` (fixed canonical table, independent of any
+      root's library closure size),
+    * Tier 2 (lib): `localBase + shimNames.length + libNames.idxOf base`.
+    Threading the module's `localBase = moduleLocalDeclNames.size` and `libNames = moduleLibDeclNames`
+    into every root, library copy (`localNames = []`), and `boxedWrapperDeclsM` guarantees identical,
+    collision-free module-global `funId`s across all roots and copies.
+    `F` and `F._boxed` resolve to the exact same `(tier, base, funId)`. -/
+def papTargetFunIdAt? (localBase : Nat) (localNames libNames shimNames : List Lean.Name)
+    (fn : Lean.Name) : Option (PapTargetTier × Lean.Name × Nat) :=
+  match papTargetBase? localNames fn with
+  | some base => some (.localDecl, base, localNames.idxOf base)
+  | none =>
+    match papTargetBase? shimNames fn with
+    | some base => some (.rtShim, base, localBase + shimNames.idxOf base)
+    | none =>
+      match papTargetBase? libNames fn with
+      | some base =>
+        some (.libCopy, base, localBase + shimNames.length + libNames.idxOf base)
+      | none => none
+
+/-- H3.2-PAP-LIB (Slice 30): root-specialized 3-tier `funId` assignment (`localBase = localNames.length`). -/
+def papTargetFunId? (localNames libNames shimNames : List Lean.Name) (fn : Lean.Name) :
+    Option (PapTargetTier × Lean.Name × Nat) :=
+  papTargetFunIdAt? localNames.length localNames libNames shimNames fn
+
+/-- H3.2-PAP-LIB (Slice 30): 3-tier `(fn, funId, arity)` entry for `ctx.papTargets` with explicit
+    tier-0 offset `localBase`. Enforces `0 < arity ≤ 65535` and aliases `F` and `F._boxed` to the
+    exact same `(funId, arity)`. -/
+def papTargetEntryWithExtAt? (localBase : Nat) (localNames libNames shimNames : List Lean.Name)
+    (arityOf : Lean.Name → Option Nat) (fn : Lean.Name) :
+    Option (Lean.Name × Nat × Nat) :=
+  match papTargetFunIdAt? localBase localNames libNames shimNames fn with
+  | none => none
+  | some (_, base, funId) =>
+    match arityOf base with
+    | none => none
+    | some arity => if 0 < arity && arity ≤ 65535 then some (fn, funId, arity) else none
+
+/-- H3.2-PAP-LIB (Slice 30): root-specialized 3-tier `(fn, funId, arity)` entry
+    (`localBase = localNames.length`). Agrees bit-for-bit with `papTargetEntry?` on local targets
+    (and on all targets when `libNames = []` and `shimNames = []`). -/
+def papTargetEntryWithExt? (localNames libNames shimNames : List Lean.Name)
+    (arityOf : Lean.Name → Option Nat) (fn : Lean.Name) :
+    Option (Lean.Name × Nat × Nat) :=
+  papTargetEntryWithExtAt? localNames.length localNames libNames shimNames arityOf fn
+
 end LeanNative.IR.RealLCNFBridge

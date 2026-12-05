@@ -200,18 +200,21 @@ def inExprDataRuntimeTable (s : String) : Bool := (ExprDataSym.ofSym? s).isSome
 
 /-! ## Drift-checked C shim with the H3.2-EXPRDATA derived shims -/
 
-/-- Lines of `lean_native_rt.c`: the H3.2-PANIC shim, then one derived shim per `ExprDataSym`. -/
+/-- Lines of `lean_native_rt.c`: the H3.2-PANIC shim, then one derived shim per `ExprDataSym`, then
+    the H3.2-PANIC-DEFAULTS nullary-default shim (Slice 31). -/
 def emitShimLinesExprData : List String :=
   shimHeader ++ shimProtos ++ derivedShimProtos ++ IntSym.all.map (·.cHead ++ ";") ++
     RnSym.all.map (·.cHead ++ ";") ++ CbSym.all.map (·.cHead ++ ";") ++
-    PanicSym.all.map (·.cHead ++ ";") ++ ExprDataSym.all.map (·.cHead ++ ";") ++ [""] ++
+    PanicSym.all.map (·.cHead ++ ";") ++ ExprDataSym.all.map (·.cHead ++ ";") ++
+    [panicNullaryCHead ++ ";"] ++ [""] ++
     shimDefs ++ derivedShimDefs ++ IntSym.all.map IntSym.cDef ++ RnSym.all.map RnSym.cDef ++
     CbSym.all.map CbSym.cDef ++ PanicSym.all.map PanicSym.cDef ++ ExprDataSym.all.map ExprDataSym.cDef ++
-    shimFooter
+    [panicNullaryCDef] ++ shimFooter
 
 def emitShimExprData : String := "\n".intercalate emitShimLinesExprData ++ "\n"
 
-/-- The `sig` export with every family up to H3.2-EXPRDATA (all three under `derived`). -/
+/-- The `sig` export with every family up to H3.2-EXPRDATA (all three under `derived`) and the
+    H3.2-PANIC-DEFAULTS derived shim (built from `lean_panic_fn`). -/
 def emitTableJsonExprData : String :=
   "{\"schema\": \"h3-runtime-table-v1\", \"entries\": [\n  " ++
     ",\n  ".intercalate (RtSym.all.map RtSym.json ++ IntSym.all.map IntSym.json ++
@@ -221,11 +224,16 @@ def emitTableJsonExprData : String :=
     s!"\{\"shim\": \"{ptrEqShim}\", \"uses\": \"{ptrEqSym}\", \"uses_args\": [\"b_lean_obj_arg\"], " ++
     s!"\"args\": [\"b_lean_obj_arg\", \"b_lean_obj_arg\"], \"ret\": \"uint8_t\"}" ++
     ",\n  " ++ ",\n  ".intercalate ((RnSym.all.filter (·.isDerived)).map RnSym.json ++
-      (CbSym.all.filter (·.isDerived)).map CbSym.json ++ ExprDataSym.all.map ExprDataSym.json) ++ "\n]}\n"
+      (CbSym.all.filter (·.isDerived)).map CbSym.json ++ ExprDataSym.all.map ExprDataSym.json ++
+      [panicNullaryJson]) ++ "\n]}\n"
 
 /-- Every H3.2-EXPRDATA shim definition is emitted. -/
 theorem emitShimExprData_defs (r : ExprDataSym) : r.cDef ∈ emitShimLinesExprData := by
   cases r <;> simp [emitShimLinesExprData, ExprDataSym.all]
+
+/-- H3.2-PANIC-DEFAULTS: the derived nullary-default shim is emitted. -/
+theorem emitShimExprData_panic_nullary_def : panicNullaryCDef ∈ emitShimLinesExprData := by
+  simp [emitShimLinesExprData]
 
 /-- The H3.2-PANIC shim definition is kept. -/
 theorem emitShimExprData_panic_defs (r : PanicSym) : r.cDef ∈ emitShimLinesExprData := by
