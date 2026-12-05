@@ -331,10 +331,19 @@ private def sampleArity : Name → Option Nat
   expect (wsMod.any fun w => w.name == closureBoxedSym expListModFid && (calls w.body).contains (libSymbol ``List.lengthTR))
     s!"6-local wrapper at {expListModFid} must call {libSymbol ``List.lengthTR}"
 
-  -- M1 & M2: `IO.eprintln` and `IO.FS.realPath` MUST stay rejected.
+  -- M1 & M2 (Slice 37): `IO.eprintln` (calls `IO.getStderr`) and `IO.FS.realPath` now lower on
+  -- hosted targets (backed by Wave A `HostedIoFsLowering` + `BoxedWrapper.dropUnitArgs`) while
+  -- remaining strictly rejected on freestanding embedded targets (C4).
   for n in [``mutPapIoEprintlnDirect, ``mutPapIoRealPath] do
     match ← ingestE n with
-    | .ok _ => throwError "mutant {n} must be rejected"
+    | .ok _ => pure ()
+    | .error e => throwError "hosted Slice 37 {n} unexpectedly rejected: {e}"
+    let some dn ← getLocalImpureDecl? n | throwError "no impure decl for {n}"
+    let embRes : Except String (LNIRDecl × List LNIRDecl) ←
+      try .ok <$> ingestImpureDeclWithLibM dn #[] .thumbv6m true true
+      catch e => pure (.error (← e.toMessageData.toString))
+    match embRes with
+    | .ok _ => throwError "embedded mutant {n} must stay rejected"
     | .error _ => pure ()
 
   -- M3: `Array.size` (`erasedDropCallees`) MUST stay rejected as a `pap` target.

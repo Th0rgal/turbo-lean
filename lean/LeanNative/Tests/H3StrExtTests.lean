@@ -129,8 +129,9 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
     !inMixHashRuntimeTable r.sym && !inReprNameRuntimeTable r.sym && !inConvBaEmptyRuntimeTable r.sym &&
     !inPanicRuntimeTable r.sym && !inExprDataRuntimeTable r.sym && !inBaStrRuntimeTable r.sym
 #guard (strExtLCNFTable.map Prod.fst).all LeanNative.IR.libServedByShim
--- M1: deferred Batch-2 symbols stay out of `strExtRuntimeCalleeShim?` and `libServedByShim`.
-#guard ![``IO.getStdout, ``IO.getStderr, ``Runtime.markPersistent, ``ByteArray.mk,
+-- M1: deferred Batch-2B symbols stay out of `libServedByShim`; `IO.getStdout`/`IO.getStderr`
+-- stay out of `strExtRuntimeCalleeShim?` (served by Slice 37 `HostedIoFsLowering`).
+#guard ![``Runtime.markPersistent, ``ByteArray.mk,
     ``ByteArray.data, ``String.toList, ``ptrAddrUnsafe].any LeanNative.IR.libServedByShim
 #guard ![``IO.getStdout, ``IO.getStderr, ``Runtime.markPersistent, ``ByteArray.mk,
     ``ByteArray.data, ``String.toList, ``ptrAddrUnsafe].any fun n =>

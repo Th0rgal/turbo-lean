@@ -33,6 +33,7 @@ import LeanNative.Proofs.H3.BaStrBridge
 import LeanNative.Proofs.H3.SigC12Bridge
 import LeanNative.Proofs.H3.StrExtBridge
 import LeanNative.Proofs.H3.HostedAllocBridge
+import LeanNative.Proofs.H3.HostedIoFsBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1776,9 +1777,36 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_rejects_scalars_1024
   , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_accepts_max_boundary
   , ``LeanNative.Proofs.H3.HostedAllocBridge.freestanding_no_hosted_alloc_decls
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsSym_find_shim
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.funcsRel_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.lowerRealLCNFDecl_sound_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.rtStrExtBridgeFuncTable_hostedIoFs_none
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.funcsRel_rt_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.lowerRealLCNFDecl_sound_rt_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.libSymbol_ne_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.rtHostedIoFsBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.lowerRealLCNFDecl_sound_lib_rt_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsLCNF_closed
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsLCNF_shims
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_freestanding_excluded
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_erased_shape_required
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_admit_exact
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_retTy_exact
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_realPath_consumes_owned
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_arity_rejected
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.stage1DExportForeignAllowed_spec
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_dropUnitArgs_false_unchanged
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_dropUnitArgs_preserves_arity_and_guards
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_realPath_and_handleRead_exact
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.papTargetFunIdWithHostedAt_tier3_disjoint
   ]
 
-#guard auditedTheoremNames.length == 1808
+#guard auditedTheoremNames.length == 1835
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

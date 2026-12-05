@@ -422,6 +422,19 @@ def verifiedTheoremRegistry : List String :=
     "allocCtor_ilp32_uses_malloc32", "rcAdtLLVMLeafExpr_allocCtor_iff",
     "rcAdtLLVMLeafExpr_rejects_tag_244", "rcAdtLLVMLeafExpr_rejects_scalars_1024",
     "rcAdtLLVMLeafExpr_accepts_max_boundary", "freestanding_no_hosted_alloc_decls"]
+  let hostedIoFsBridge := [
+    "hostedIoFsSym_shim_not_builtin", "hostedIoFsSym_find_shim", "hostedIoFsBridgeFuncTable_sym",
+    "hostedIoFsBridgeFuncTable_shim", "funcsRel_hostedIoFs", "lowerRealLCNFDecl_sound_hostedIoFs",
+    "rtStrExtBridgeFuncTable_hostedIoFs_none", "funcsRel_rt_hostedIoFs",
+    "lowerRealLCNFDecl_sound_rt_hostedIoFs", "libSymbol_ne_hostedIoFs",
+    "rtHostedIoFsBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_hostedIoFs",
+    "hostedIoFsLCNF_closed", "hostedIoFsLCNF_shims", "hostedIoFs_freestanding_excluded",
+    "hostedIoFs_ownership_mutant_rejected", "hostedIoFs_symbol_mutant_rejected",
+    "hostedIoFs_erased_shape_required", "hostedIoFs_admit_exact", "hostedIoFs_retTy_exact",
+    "hostedIoFs_realPath_consumes_owned", "hostedIoFs_arity_rejected",
+    "stage1DExportForeignAllowed_spec", "boxedWrapper_dropUnitArgs_false_unchanged",
+    "boxedWrapper_dropUnitArgs_preserves_arity_and_guards",
+    "boxedWrapper_realPath_and_handleRead_exact", "papTargetFunIdWithHostedAt_tier3_disjoint"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -525,6 +538,7 @@ def verifiedTheoremRegistry : List String :=
   (sigC12Bridge.map ("LeanNative.Proofs.H3.SigC12Bridge." ++ ·)) ++
   (strExtBridge.map ("LeanNative.Proofs.H3.StrExtBridge." ++ ·)) ++
   (hostedAllocBridge.map ("LeanNative.Proofs.H3.HostedAllocBridge." ++ ·)) ++
+  (hostedIoFsBridge.map ("LeanNative.Proofs.H3.HostedIoFsBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

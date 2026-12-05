@@ -189,17 +189,18 @@ def boxedWrapperDeclsM (declNames : Array Lean.Name)
   let localList := declNames.toList
   let libList := libDeclNames.toList
   let shimList := papZeroErasedShimTable
-  let mut targets : List (RealLCNFBridge.PapTargetTier × Lean.Name × Nat) := []
+  let hostedShimList := LeanNative.Runtime.papHostedIoFsShimTable
+  let mut targets : List (RealLCNFBridge.PapTargetTier4 × Lean.Name × Nat) := []
   let addFromCode (fromLibCopy : Bool)
-      (acc : List (RealLCNFBridge.PapTargetTier × Lean.Name × Nat))
+      (acc : List (RealLCNFBridge.PapTargetTier4 × Lean.Name × Nat))
       (c : Lean.Compiler.LCNF.Code .impure) :
-      List (RealLCNFBridge.PapTargetTier × Lean.Name × Nat) :=
+      List (RealLCNFBridge.PapTargetTier4 × Lean.Name × Nat) :=
     (collectPapTargets [] c).foldl (fun cur fn =>
       let resolved :=
         if fromLibCopy then
-          RealLCNFBridge.papTargetFunIdAt? localList.length [] libList shimList fn
+          RealLCNFBridge.papTargetFunIdWithHostedAt? localList.length [] libList shimList hostedShimList fn
         else
-          RealLCNFBridge.papTargetFunId? localList libList shimList fn
+          RealLCNFBridge.papTargetFunIdWithHostedAt? localList.length localList libList shimList hostedShimList fn
       match resolved with
       | some entry@(_, _, funId) =>
         if cur.any (fun (_, _, id) => id == funId) then cur else cur ++ [entry]
@@ -221,17 +222,21 @@ def boxedWrapperDeclsM (declNames : Array Lean.Name)
     let ps := sig.params.toList.map fun p =>
       ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
     let retTy := lowerImpureType sig.type (some env)
-    let fSym ← match tier with
-      | .localDecl => pure (mangleDeclNameInEnv env base)
+    let (fSym, dropUnit) ← match tier with
+      | .localDecl => pure (mangleDeclNameInEnv env base, false)
       | .libCopy =>
         if !LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) then
           Lean.throwError s!"[lean-native] Library `pap` target `{base}` is not `leanBody`"
-        pure (LeanNative.Runtime.libSymbol base)
+        pure (LeanNative.Runtime.libSymbol base, false)
       | .rtShim =>
         match ← papTargetShimSymM base with
-        | some sym => pure sym
+        | some sym => pure (sym, false)
         | none => Lean.throwError s!"[lean-native] Unsupported runtime shim `pap` target `{base}`"
-    match RealLCNFBridge.mkBoxedWrapperDecl? funId fSym ps retTy with
+      | .hostedIoFsShim =>
+        match ← papTargetHostedIoFsShimSymM base arch with
+        | some sym => pure (sym, true)
+        | none => Lean.throwError s!"[lean-native] Unsupported hosted IO/FS runtime shim `pap` target `{base}`"
+    match RealLCNFBridge.mkBoxedWrapperDecl? funId fSym ps retTy (dropUnitArgs := dropUnit) with
     | some w => out := out ++ [w]
     | none => Lean.throwError s!"[lean-native] Unsupported boxed wrapper signature of `{base}`"
   return out
