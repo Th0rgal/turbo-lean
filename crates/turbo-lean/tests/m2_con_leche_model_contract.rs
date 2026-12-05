@@ -253,7 +253,7 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
     // Cross-check the pinned constants against the real toolchain `.olean` when available.
     let lean_version = literal_after(&src, "def realOleanLeanVersion");
     let githash = literal_after(&src, "def realOleanGithash");
-    assert_eq!(lean_version, "4.35.0");
+    assert_eq!(lean_version, "4.36.0");
     assert_eq!(githash.len(), 40, "githash field is 40 bytes");
     let toolchain = fs::read_to_string(root.join("lean/lean-toolchain")).unwrap();
     assert!(

@@ -16,7 +16,7 @@ env:
 
 jobs:
   c2-batteries:
-    name: Batteries v4.35.0 and C2 conformance
+    name: Batteries v4.36.0 and C2 conformance
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -31,9 +31,9 @@ jobs:
             ~/.elan
             lean/.lake/build
             verification/c2-lake-packages/batteries/.lake
-          key: ${{ runner.os }}-c2-batteries-v435-${{ hashFiles('lean/lean-toolchain', 'verification/c2-lake-packages/batteries/lean-toolchain', 'verification/c2-lake-packages/batteries/lakefile.toml', 'verification/c2-lake-packages/batteries/lake-manifest.json') }}
+          key: ${{ runner.os }}-c2-batteries-v436-${{ hashFiles('lean/lean-toolchain', 'verification/c2-lake-packages/batteries/lean-toolchain', 'verification/c2-lake-packages/batteries/lakefile.toml', 'verification/c2-lake-packages/batteries/lake-manifest.json') }}
 
-      - name: Set up Lean v4.35.0
+      - name: Set up Lean v4.36.0
         run: |
           TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
           if [ ! -x "$HOME/.elan/bin/elan" ]; then

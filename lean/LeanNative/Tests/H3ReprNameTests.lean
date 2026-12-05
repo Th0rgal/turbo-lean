@@ -196,8 +196,10 @@ private def sampleNames : List Name :=
   expect (cs.length == 11 && cs.all (·.name.startsWith libSymbolPrefix)) "reprFast closure copied whole"
   expect (cs.all fun c => (calls c.body).all fun f =>
     f.startsWith libSymbolPrefix || f.startsWith "lean_native_") "copies only call copies or shims"
-  -- `String.toUTF8` (Slice 33) and `Nat.gcd` (Slice 35) are now admitted by sibling shim families.
-  expect (← ingest ``utfSize).isSome "String.toUTF8 caller lowered by Slice 33"
+  -- Slice 33 (`H3.2-BA-STR-PTR`) admits `String.toUTF8` through its v4.35.0 `@[extern]`; on the
+  -- v4.36.0 basis core implements it in Lean (`leanBody`), so `utfSize` stays fail-closed here.
+  -- Slice 35 (`H3.2-STR-BASEIO-C12`) admits `Nat.gcd`, so `gcdRep` lowers.
+  expect (← ingest ``utfSize).isNone "String.toUTF8 caller stays rejected on the v4.36.0 basis"
   expect (← ingest ``gcdRep).isSome "Nat.gcd caller lowered by Slice 35"
   -- M5: `@[export]` caller unchanged.
   expect (← ingest ``repExp).isNone "exported repExp stays rejected"

@@ -2,38 +2,38 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 377,
-      "lowered_unproved_share": 0.2126,
+      "lowered_unproved": 376,
+      "lowered_unproved_share": 0.2127,
       "proved": 144,
-      "proved_share": 0.0812,
+      "proved_share": 0.0814,
       "ratchet": {
-        "max_lowered_unproved": 377,
+        "max_lowered_unproved": 376,
         "proved_share_floor": {
           "proved": 144,
-          "total_declarations": 1773
+          "total_declarations": 1768
         }
       },
-      "rejected": 1252,
-      "rejected_share": 0.7061,
+      "rejected": 1248,
+      "rejected_share": 0.7059,
       "source": "std_init_and_c2.std_init_data",
-      "total_declarations": 1773
+      "total_declarations": 1768
     },
     "c1": {
-      "lowered_unproved": 2583,
-      "lowered_unproved_share": 0.6983,
-      "proved": 1099,
-      "proved_share": 0.2971,
+      "lowered_unproved": 2580,
+      "lowered_unproved_share": 0.6999,
+      "proved": 1089,
+      "proved_share": 0.2954,
       "ratchet": {
-        "max_lowered_unproved": 2583,
+        "max_lowered_unproved": 2580,
         "proved_share_floor": {
-          "proved": 1099,
-          "total_declarations": 3699
+          "proved": 1089,
+          "total_declarations": 3686
         }
       },
       "rejected": 17,
       "rejected_share": 0.0046,
       "source": "c1_corpus",
-      "total_declarations": 3699
+      "total_declarations": 3686
     },
     "c2": {
       "lowered_unproved": 19,
@@ -53,80 +53,80 @@
       "total_declarations": 32
     },
     "external_batteries": {
-      "lowered_unproved": 1060,
-      "lowered_unproved_share": 0.0995,
-      "proved": 59,
-      "proved_share": 0.0055,
+      "lowered_unproved": 2779,
+      "lowered_unproved_share": 0.2825,
+      "proved": 2045,
+      "proved_share": 0.2079,
       "ratchet": {
-        "max_lowered_unproved": 1060,
+        "max_lowered_unproved": 2779,
         "proved_share_floor": {
-          "proved": 59,
-          "total_declarations": 10658
+          "proved": 2045,
+          "total_declarations": 9838
         }
       },
-      "rejected": 9539,
-      "rejected_share": 0.895,
+      "rejected": 5014,
+      "rejected_share": 0.5097,
       "source": "external_batteries",
-      "total_declarations": 10658
+      "total_declarations": 9838
     }
   },
   "external_batteries": {
-    "commit_sha": "66e469188fe07963e5cf666c7d4433f45b8131c5",
-    "distinct_rejection_blockers": 21,
-    "module_count": 195,
-    "rejected": 9539,
+    "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+    "distinct_rejection_blockers": 31,
+    "module_count": 187,
+    "rejected": 5014,
     "repository": "https://github.com/leanprover-community/batteries.git",
     "status": "measured",
     "top_rejection_blockers": [
       {
-        "blocker": "unsupported string literal",
-        "count": 1845,
-        "share_of_rejected": 0.1934
-      },
-      {
         "blocker": "Unsupported non-scalar argument of type `_`",
-        "count": 1568,
-        "share_of_rejected": 0.1644
+        "count": 2087,
+        "share_of_rejected": 0.4162
       },
       {
         "blocker": "Unsupported partial application (`_`) in Stage 1B",
-        "count": 915,
-        "share_of_rejected": 0.0959
-      },
-      {
-        "blocker": "Unsupported payload-carrying constructor `_` in Stage 1B",
-        "count": 776,
-        "share_of_rejected": 0.0814
-      },
-      {
-        "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "count": 721,
-        "share_of_rejected": 0.0756
+        "count": 850,
+        "share_of_rejected": 0.1695
       },
       {
         "blocker": "unsupported erased runtime argument in pure core",
-        "count": 628,
-        "share_of_rejected": 0.0658
+        "count": 336,
+        "share_of_rejected": 0.067
       },
       {
-        "blocker": "unsupported self-tail recursion in _: no qualified loop lowering",
-        "count": 574,
-        "share_of_rejected": 0.0602
+        "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
+        "count": 313,
+        "share_of_rejected": 0.0624
       },
       {
-        "blocker": "Unsupported parameter `_` of `_` type `_` (runtime Nat, tagged object, or function/closure type)",
-        "count": 492,
-        "share_of_rejected": 0.0516
+        "blocker": "Unsupported external or non-scalar call `_` in Stage 1B",
+        "count": 258,
+        "share_of_rejected": 0.0515
       },
       {
-        "blocker": "Unsupported constructor `_`",
-        "count": 367,
-        "share_of_rejected": 0.0385
+        "blocker": "unsupported higher-order fvar call",
+        "count": 235,
+        "share_of_rejected": 0.0469
       },
       {
-        "blocker": "Unsupported signed integer type (`_` / `_`) in `_`",
-        "count": 326,
-        "share_of_rejected": 0.0342
+        "blocker": "Unsupported parameter `_` of `_` type `_` (function/closure type)",
+        "count": 220,
+        "share_of_rejected": 0.0439
+      },
+      {
+        "blocker": "mutual_cycle",
+        "count": 205,
+        "share_of_rejected": 0.0409
+      },
+      {
+        "blocker": "Unsupported cases scrutinee type `_`",
+        "count": 204,
+        "share_of_rejected": 0.0407
+      },
+      {
+        "blocker": "Unsupported non-scalar return type of `_` type `_` (lowered as `_`)",
+        "count": 146,
+        "share_of_rejected": 0.0291
       }
     ]
   },
@@ -213,5 +213,5 @@
     "path": "lean/LeanNative/Proofs/H1/SpecLocked.lean",
     "pinned_sha256": "1139c286dd53ddd9aa63f599f24c6d286836f88e2c2f27fa96d5ce4ec7a93970"
   },
-  "toolchain": "leanprover/lean4:v4.35.0"
+  "toolchain": "leanprover/lean4:v4.36.0"
 }

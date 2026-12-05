@@ -1234,12 +1234,12 @@ def c11SyntaxCheck (src : String) (arch : TargetArch := .x86_64)
     let tcRoots : List System.FilePath :=
       (if sysrootEnv.isEmpty then [] else [System.FilePath.mk sysrootEnv]) ++
       appSysroot ++
-      (if elanHome.isEmpty then [] else [System.FilePath.mk s!"{elanHome}/toolchains/leanprover--lean4---v4.35.0"]) ++
-      (if home.isEmpty then [] else [System.FilePath.mk s!"{home}/.elan/toolchains/leanprover--lean4---v4.35.0"]) ++
-      [ System.FilePath.mk "/opt/orb/elan/toolchains/leanprover--lean4---v4.35.0",
-        System.FilePath.mk "/var/lib/orb-node/orb-warm/elan/toolchains/leanprover--lean4---v4.35.0",
-        System.FilePath.mk "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0",
-        System.FilePath.mk "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0" ]
+      (if elanHome.isEmpty then [] else [System.FilePath.mk s!"{elanHome}/toolchains/leanprover--lean4---v4.36.0"]) ++
+      (if home.isEmpty then [] else [System.FilePath.mk s!"{home}/.elan/toolchains/leanprover--lean4---v4.36.0"]) ++
+      [ System.FilePath.mk "/opt/orb/elan/toolchains/leanprover--lean4---v4.36.0",
+        System.FilePath.mk "/var/lib/orb-node/orb-warm/elan/toolchains/leanprover--lean4---v4.36.0",
+        System.FilePath.mk "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0",
+        System.FilePath.mk "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0" ]
     let mut tcClangFound : Option (String × Array String) := none
     for sr in tcRoots do
       let cand := sr / "bin" / "clang"

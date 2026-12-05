@@ -20,7 +20,7 @@ use super::*;
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let key = TurboStore::compute_lake_env_key(&dir);
         let poisoned = HashMap::from([
@@ -275,7 +275,7 @@ use super::*;
         let split_v1 = split_lean_source(src, &dep_hashes_v1);
         assert_eq!(split_v1.shards.len(), 1);
         let shard_v1 = &split_v1.shards[0];
-        let key_v1 = compute_shard_key("leanprover/lean4:v4.35.0", shard_v1);
+        let key_v1 = compute_shard_key("leanprover/lean4:v4.36.0", shard_v1);
 
         // Modify 1 byte inside the .olean file in place (preserving length)
         olean_bytes[128] ^= 0xFF;
@@ -286,7 +286,7 @@ use super::*;
 
         let split_v2 = split_lean_source(src, &dep_hashes_v2);
         let shard_v2 = &split_v2.shards[0];
-        let key_v2 = compute_shard_key("leanprover/lean4:v4.35.0", shard_v2);
+        let key_v2 = compute_shard_key("leanprover/lean4:v4.36.0", shard_v2);
 
         assert!(
             shard_v1.cone_env_hash != shard_v2.cone_env_hash
@@ -417,7 +417,7 @@ use super::*;
             std::env::temp_dir().join(format!("turbo_lean_lake_fresh_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -603,7 +603,7 @@ use super::*;
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -647,7 +647,7 @@ use super::*;
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -1504,7 +1504,7 @@ use super::*;
         let shadow = root.join("shadow");
         for (dir, val) in [(&ws, 1u32), (&shadow, 2u32)] {
             fs::create_dir_all(dir.join("P"))?;
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
             fs::write(
                 dir.join("lakefile.toml"),
                 "name = \"p\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
@@ -1579,13 +1579,13 @@ use super::*;
             None,
         )?;
         let shadow_split = split_lean_source(&b_src, &shadow_only_hashes);
-        let shadow_key = compute_shard_key("leanprover/lean4:v4.35.0", &shadow_split.shards[0]);
+        let shadow_key = compute_shard_key("leanprover/lean4:v4.36.0", &shadow_split.shards[0]);
         assert!(
             store.get_cached_action(&shadow_key, "trusted")?.is_none(),
             "fast workspace `.olean` check poisoned CAS under shadowed caller `LEAN_PATH` digest"
         );
         let clean_split = split_lean_source(&b_src, &clean_hashes);
-        let clean_key = compute_shard_key("leanprover/lean4:v4.35.0", &clean_split.shards[0]);
+        let clean_key = compute_shard_key("leanprover/lean4:v4.36.0", &clean_split.shards[0]);
         assert!(store.get_cached_action(&clean_key, "trusted")?.is_some());
 
         // When `P.A` is only on caller `LEAN_PATH = shadow_lp` (`k = 2`) in a project without
@@ -1594,7 +1594,7 @@ use super::*;
         fs::create_dir_all(&consumer)?;
         fs::write(
             consumer.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             consumer.join("lakefile.toml"),
@@ -2211,7 +2211,7 @@ public theorem pub_thm (n : Nat) : n + 0 = n := by
             "proof edit changing exportedAxiomsExt footprint (`[]` -> `[propext, Quot.sound]`) must not cut off downstream modules"
         );
 
-        // 2b. Blocking 1 regression: mutating a `private def` body alters `Smoke/A.ir` (which Lean 4.35
+        // 2b. Blocking 1 regression: mutating a `private def` body alters `Smoke/A.ir` (which Lean 4.36
         //     `PublicExport` passes via `importArts`), so Stage-2 cutoff MUST NOT skip `Smoke.B`/`Smoke.C`
         //     and must recheck all 3 modules so downstream `.trace` input hashes stay synchronized!
         let a_ir_mutating_edit = "\
@@ -2233,7 +2233,7 @@ public theorem pub_thm (n : Nat) : n + 0 = n := by
         rechecked_ir_mods.sort();
         assert_eq!(
             rechecked_ir_n, 3,
-            "`.ir`-mutating private def edit must not unsoundly cut off downstream modules in Lean 4.35 PublicExport"
+            "`.ir`-mutating private def edit must not unsoundly cut off downstream modules in Lean 4.36 PublicExport"
         );
         assert_eq!(
             rechecked_ir_mods,
@@ -3820,7 +3820,7 @@ public def api := by
         fs::create_dir_all(pb_pkg.join("Prebuilt"))?;
         fs::create_dir_all(&cache)?;
 
-        let tc = "leanprover/lean4:v4.35.0\n";
+        let tc = "leanprover/lean4:v4.36.0\n";
         fs::write(proj.join("lean-toolchain"), tc)?;
         fs::write(dep_dir.join("lean-toolchain"), tc)?;
         fs::write(pb_pkg.join("lean-toolchain"), tc)?;
@@ -4753,7 +4753,7 @@ public def api := by
         let _ = fs::remove_dir_all(&dir);
         let proj = dir.join("proj");
         fs::create_dir_all(&proj)?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p9-fixture\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n",
@@ -4772,7 +4772,7 @@ public def api := by
         let err = ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
-            Some("leanprover/lean4:v4.35.0"),
+            Some("leanprover/lean4:v4.36.0"),
             true,
         )
         .expect_err("uncovered project-owned csimp entry must fail closed before expensive work");
@@ -4792,7 +4792,7 @@ public def api := by
         ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
-            Some("leanprover/lean4:v4.35.0"),
+            Some("leanprover/lean4:v4.36.0"),
             true,
         )?;
 
@@ -4802,7 +4802,7 @@ public def api := by
         ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
-            Some("leanprover/lean4:v4.35.0"),
+            Some("leanprover/lean4:v4.36.0"),
             true,
         )?;
 
@@ -4840,8 +4840,8 @@ public def api := by
         let proj = dir.join("proj");
         let bat_dir = proj.join(".lake/packages/batteries");
         fs::create_dir_all(bat_dir.join("Batteries"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p9-auto\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n",
@@ -4939,8 +4939,8 @@ public def api := by
         fs::create_dir_all(proj.join("MyProj"))?;
         fs::create_dir_all(bat_dir.join("Batteries"))?;
         fs::create_dir_all(bat_dir.join(".lake/build/ir"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p9-adv\"\ndefaultTargets = [\"MyProj\"]\n[[lean_lib]]\nname = \"MyProj\"\n",
@@ -4978,7 +4978,7 @@ public def api := by
                 ]
             }))?,
         )?;
-        // Nested project-owned files attempting name collision (public & private) and Lean 4.35 modifiers.
+        // Nested project-owned files attempting name collision (public & private) and Lean 4.36 modifiers.
         let collide_pub = proj.join("MyProj/CollidePub.lean");
         fs::write(
             &collide_pub,
@@ -5031,7 +5031,7 @@ public def api := by
         .expect_err("project-owned private csimp colliding with dep private theorem must fail closed");
         assert!(format!("{err_priv:#}").contains("_private.MyProj.CollidePriv.0.List.helper_eq"));
 
-        // 3) Nested project-owned Lean 4.35 `public theorem` MUST FAIL CLOSED.
+        // 3) Nested project-owned Lean 4.36 `public theorem` MUST FAIL CLOSED.
         let err_mod = crate::lake_build::preflight_zero_config_csimp_import_policy(
             &canon,
             crate::lake_build::CsimpPreflightScope::Targets(vec![fs::canonicalize(&pub_mod)?]),
@@ -5066,7 +5066,7 @@ public def api := by
                 .as_nanos()
         ));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",

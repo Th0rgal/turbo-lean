@@ -2136,7 +2136,10 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
             let isStrict := (csimpReplacementPair? env cinfo).isSome
             if !cinfo.isTheorem || !isStrict || !(← csimpAllowed declName) then
               csimpCandidates := csimpCandidates.push (declName, lhs, rhs)
-          if cinfo.isUnsafe && auditHelper declName &&
+          -- Lean v4.36 derived-`ctorIdx` exemption, held once in `KernelAudit`: the unsafe
+          -- `_impl` half is admitted only with its pair direction (`implemented_by` on the
+          -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
+          if cinfo.isUnsafe && auditHelper declName && !isDerivedCtorIdxImplDecl env declName &&
              !isWhitelistedInitExecUnsafe env modIdx cinfo &&
              !((safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name)) &&
              !unsafeAllowed declName then
@@ -2151,7 +2154,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
              !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry) then
             violations := violations ++ [s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"]
-          if (Lean.isExtern env declName || (Lean.Compiler.getImplementedBy? env declName).isSome) &&
+          -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+          -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
+          -- `ctorIdx` still violates.
+          if (Lean.isExtern env declName ||
+              (Lean.Compiler.getImplementedBy? env declName).any
+                (fun tgt => !isDerivedCtorIdxImplPair env declName tgt)) &&
              !isWhitelistedInitExecBridge env modIdx declName &&
              !((safeUnsafeCallWrapperBridgeParent? env modIdx declName).any (fun pc => unsafeAllowed pc.name)) &&
              !isPinnedFfiOpaque env ffiAllow modIdx cinfo &&
@@ -2199,7 +2207,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                       importedScopedCands := importedScopedCands.push (entry.thmName, entry.fromDeclName, entry.toDeclName)
         violations := violations ++ (← auditModuleLocalCSimp modIdx rawStr csimpCandidates importedScopedCands)
         for extraName in mdata.extraConstNames do
-          if (Lean.isExtern env extraName || (Lean.Compiler.getImplementedBy? env extraName).isSome) &&
+          -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+          -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
+          -- `ctorIdx` still violates.
+          if (Lean.isExtern env extraName ||
+              (Lean.Compiler.getImplementedBy? env extraName).any
+                (fun tgt => !isDerivedCtorIdxImplPair env extraName tgt)) &&
              !isWhitelistedInitExecBridge env modIdx extraName &&
              !((safeUnsafeCallWrapperBridgeParent? env modIdx extraName).any (fun pc => unsafeAllowed pc.name)) &&
              !((env.find? extraName).any (isPinnedFfiOpaque env ffiAllow modIdx)) &&
@@ -2657,6 +2670,9 @@ private def formatCtorFieldInfo (norm : Name → Name) : Compiler.LCNF.CtorField
   | .scalar sz off ty =>
     let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
     s!"scalar:{sz}:{off}:{tyH}"
+  | .spilled depth i ty =>
+    let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
+    s!"spilled:{depth}:{i}:{tyH}"
 
 private def isWhitelistedPublicSigExtName (extStr : String) : Bool :=
   extStr == "Lean.Meta.simpExtension"

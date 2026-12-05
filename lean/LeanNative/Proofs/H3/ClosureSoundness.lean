@@ -3,7 +3,7 @@ import LeanNative.Runtime.ClosureLowering
 /-!
 # H3.3 Step 1: Closure & Partial Application (`PAP`) Soundness Proofs (`ClosureSoundness.lean`)
 
-Mechanized soundness proofs for Lean 4's closure & partial application runtime (`lean.h` v4.35.0,
+Mechanized soundness proofs for Lean 4's closure & partial application runtime (`lean.h` v4.36.0,
 `docs/H3_RUNTIME_OBJECTS.md` §3.5):
 1. Closure ABI layout (`LeanClosure = 245` disjoint from constructors `≤ 243` and `LeanMPZ = 250`,
    LP64/ILP32 `lean_closure_byte_size`, `ClosureRtSym` closure/distinctness/ABI agreement and
@@ -1622,7 +1622,7 @@ theorem closureGetSlot_borrowed_eq {st : HeapState} {v : Val} {funId arity idx :
   exact ⟨hslot, fun hlt => by simp [rtClosureGet, u64_toNat_of_lt hlt, hslot]⟩
 
 /-- `lean_closure_set` (`closureSetSlot`) rejects any shared (`rc > 1`) closure with
-    `.nonExclusiveWrite`, enforcing `u_lean_obj_arg` exclusivity (`lean.h:971`). -/
+    `.nonExclusiveWrite`, enforcing `u_lean_obj_arg` exclusivity (`lean.h:988`). -/
 theorem closureSetSlot_rejects_shared {st : HeapState} {objId funId arity idx : Nat}
     {fixed : List Val} {arg : Val}
     (hrep : ValRepresentsClosure st (.objPtr objId) funId arity fixed)

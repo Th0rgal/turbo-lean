@@ -684,7 +684,7 @@ pub(crate) fn submodule_filter_fixture(root: &Path, via_include: bool) -> Result
     plain(&sub, &["add", "."])?;
     plain(&sub, &["commit", "-qm", "sub"])?;
     plain(&repo, &["init", "-q"])?;
-    fs::write(repo.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+    fs::write(repo.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
     fs::write(repo.join(".gitignore"), ".lake/\ncache/\ncache-staging/\n")?;
     fs::write(
         repo.join("Demo.lean"),

@@ -4,7 +4,7 @@ import LeanNative.Runtime.CShim
 # H3.2-X Slice 10b: exact `mixHash` (`lean_uint64_mix_hash`)
 
 `mixHash : UInt64 → UInt64 → UInt64` is `@[extern "lean_uint64_mix_hash"]`. Its `lean.h`
-body (pinned `v4.35.0`, `lean.h:2293`) is the MurmurHash2-style step
+body (pinned `v4.36.0`, `lean.h:2348`) is the MurmurHash2-style step
 
 ```
 m = 0xc6a4a7935bd1e995; r = 47;

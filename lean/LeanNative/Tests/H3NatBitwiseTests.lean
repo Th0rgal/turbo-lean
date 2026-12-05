@@ -5,7 +5,7 @@ import LeanNative.Proofs.H3.NatBridge
 # H3.2-N3 bitwise `Nat` entries (`H3NatBitwiseTests.lean`)
 
 Kernel-checked (`decide` / `rfl`) and `#guard` tests for `lean_nat_shiftr`, `lean_nat_shiftl`,
-`lean_nat_land`, `lean_nat_lor` and `lean_nat_lxor` (`lean.h:1780-1820`, v4.35.0). Each check
+`lean_nat_land`, `lean_nat_lor` and `lean_nat_lxor` (`lean.h:1835-1875`, v4.36.0). Each check
 pins one mutant:
 
 * M1 `shiftr` computed as `<<<`;

@@ -1,7 +1,7 @@
 # Batteries nightly C2 dependency
 
 This Lake package pins the external `leanprover-community/batteries` corpus to
-`v4.35.0` (`66e469188fe07963e5cf666c7d4433f45b8131c5`) for the nightly C2
+`v4.36.0` (`b4b25a3886a16daacaf6615c2eea7170a6e8f458`) for the nightly C2
 workflow. Its `lean-toolchain` matches the C2 fixtures consumed by
 `scripts/run_conformance_suite.py`.
 

@@ -276,7 +276,7 @@ theorem rt_propagateMark_excl (arch : TargetArch) (st : HeapState) {src dst : Na
   exact ⟨by simp [ArrSym.sem, withArr, hs, hd], by simp [ArrSym.sem, h1]⟩
 
 /-- `lean_array_propagate_mark` on unmarked `src` and shared `dst` (`rc ≥ 2`) returns `dst`
-unchanged (`lean.h:1136-1139`), preserving pointer identity and refcount so
+unchanged (`lean.h:1153-1156`), preserving pointer identity and refcount so
 `lean_is_exclusive_obj` still observes `0`. -/
 theorem rt_propagateMark_shared_preserves (arch : TargetArch) (st : HeapState) {src dst : Nat}
     {es₁ es₂ : List Val} {c₁ c₂ : UInt64}

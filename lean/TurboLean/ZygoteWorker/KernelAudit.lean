@@ -81,7 +81,7 @@ def readAllowedAxiomPatterns : IO (List String) := do
     if t.isEmpty then none else some t
 
 /-- Structural alpha/binder-insensitive `Expr` equality modulo `letE` `nondep` flags and binder names/infos
-    (in Lean 4.35, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
+    (in Lean 4.36, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
     and `nondep := false` inside the `sorryAx` motive of an explicit stub). -/
 partial def exprEqModLetNondep : Expr → Expr → Bool
   | .bvar i, .bvar j => i == j
@@ -1018,6 +1018,24 @@ def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
     return none
   return some (out.qsort (· < ·)).toList
 
+/-- The `implemented_by` half of the pair Lean v4.36 auto-derives for an inductive's
+    `ctorIdx` (`Lean.Meta.Constructions.CtorIdx`): `c` is a recognized `ctorIdx`
+    (`Lean.isCtorIdxCore?`) and `tgt` is exactly `c._impl`. The audits apply this exemption
+    to the `implemented_by` conjunct of the bridge check only; an `@[extern]` on a derived
+    `ctorIdx` still violates. -/
+def isDerivedCtorIdxImplPair (env : Environment) (c tgt : Name) : Bool :=
+  (Lean.isCtorIdxCore? env c).isSome && tgt == Lean.Name.mkStr c "_impl"
+
+/-- The unsafe `_impl` half of the same derived pair: `n = c._impl` for a recognized
+    `ctorIdx` `c` (`Lean.isCtorIdxCore?`) whose `implemented_by` points back at exactly `n`
+    (the pair direction). A free-standing `c._impl` that `c` never names is not admitted. -/
+def isDerivedCtorIdxImplDecl (env : Environment) (n : Name) : Bool :=
+  match n with
+  | .str c "_impl" =>
+    (Lean.isCtorIdxCore? env c).isSome &&
+    Lean.Compiler.getImplementedBy? env c == some n
+  | _ => false
+
 /-- In-kernel soundness gate auditing all newly added declarations in `afterEnv.constants.map₂`
     (relative to `beforeEnv.constants.map₂`) for unapproved axioms, compiler-trusted evaluation,
     extern/implemented_by bypasses, nested inductives (sea-monster risk), and prior-environment tampering. -/
@@ -1046,7 +1064,9 @@ def auditNewKernelDecls
   let hydratedEnvRef ← IO.mkRef (none : Option Environment)
   let cliqueCacheRef ← IO.mkRef ({} : Std.HashMap (Option ModuleIdx × Name) Bool)
   for (name, cinfo) in orderedNewDecls do
-    if cinfo.isUnsafe then
+    -- Lean v4.36 derived-`ctorIdx` exemption, held once above: the unsafe `_impl` half is
+    -- admitted only with its pair direction (see `isDerivedCtorIdxImplDecl`).
+    if cinfo.isUnsafe && !isDerivedCtorIdxImplDecl afterEnv name then
       violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{name}` is forbidden"]
     if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? name).isSome) &&
        !(← isCompilerPartialRecDefn afterEnv hydratedEnvRef cliqueCacheRef patterns beforeMap none cinfo #[] stubExempt allowSorry) then
@@ -1056,7 +1076,11 @@ def auditNewKernelDecls
       | _ => false
     if isNestedInd then
       violations := violations ++ [s!"[TurboLean.KernelGate] nested inductive type `{name}` (sea-monster risk) is forbidden in theorem shards"]
-    if Lean.isExtern afterEnv name || (Lean.Compiler.getImplementedBy? afterEnv name).isSome then
+    -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair`), applied to the
+    -- `implemented_by` conjunct only: an `@[extern]` on a derived `ctorIdx` still violates.
+    if Lean.isExtern afterEnv name ||
+       (Lean.Compiler.getImplementedBy? afterEnv name).any
+         (fun tgt => !isDerivedCtorIdxImplPair afterEnv name tgt) then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
     let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
     if csimpSt.thmNames.contains name || csimpSt.map.contains name then

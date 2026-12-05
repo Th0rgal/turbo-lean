@@ -2257,27 +2257,27 @@ fn execute_transpiled_cuda_kernel_raw(
     } else {
         let mut candidates: Vec<(PathBuf, &[&str])> = Vec::new();
         if let Ok(eh) = std::env::var("ELAN_HOME") {
-            let p = PathBuf::from(&eh).join("toolchains/leanprover--lean4---v4.35.0/bin/clang");
+            let p = PathBuf::from(&eh).join("toolchains/leanprover--lean4---v4.36.0/bin/clang");
             if p.exists() {
                 candidates.push((p, &["-x", "c++", "-O3", "-std=c++17"]));
             }
         }
         if let Ok(home) = std::env::var("HOME") {
             let p =
-                PathBuf::from(&home).join(".elan/toolchains/leanprover--lean4---v4.35.0/bin/clang");
+                PathBuf::from(&home).join(".elan/toolchains/leanprover--lean4---v4.36.0/bin/clang");
             if p.exists() {
                 candidates.push((p, &["-x", "c++", "-O3", "-std=c++17"]));
             }
             if let Some(parent) = Path::new(&home).parent() {
                 let p2 =
-                    parent.join("caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/clang");
+                    parent.join("caches/elan/toolchains/leanprover--lean4---v4.36.0/bin/clang");
                 if p2.exists() {
                     candidates.push((p2, &["-x", "c++", "-O3", "-std=c++17"]));
                 }
             }
         }
         for orb_elan in crate::module_builder::FLEET_SYSTEM_ELAN_ROOTS {
-            let p = Path::new(orb_elan).join("toolchains/leanprover--lean4---v4.35.0/bin/clang");
+            let p = Path::new(orb_elan).join("toolchains/leanprover--lean4---v4.36.0/bin/clang");
             if p.exists() {
                 candidates.push((p, &["-x", "c++", "-O3", "-std=c++17"]));
             }
@@ -8408,7 +8408,7 @@ allow_decl_names = [\"ShadowAst\"]
             "import Lake\nopen Lake DSL\npackage shadowValid\nlean_lib ShadowValid\n",
         )
         .unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let src_file = tmp_dir.join("ShadowValid.lean");
         fs::write(
             &src_file,

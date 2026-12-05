@@ -13,7 +13,7 @@ Also serves as the dual-import check (`NatLowering` + `String` + `ClosureLowerin
 Kernel-checked theorems (`rfl` / `decide` / `lowerIOAction_sound`, zero `native_decide`,
 zero `sorry`) plus `#guard` differential checks verifying `evalIOAction` against lowered
 LNIR execution (`evalCodeRt ∘ lowerIOAction`) across:
-* `IORtSym` closure (21 entries), `lean.h` v4.35.0 ABI signatures, H3.2-0 agreement,
+* `IORtSym` closure (21 entries), `lean.h` v4.36.0 ABI signatures, H3.2-0 agreement,
   disjointness from `RtSym`, `NatRtSym`, `StrSym`, and `ClosureRtSym`, and C shim golden text;
 * B1 boxed scalar payloads in `IO.Result` (`lean_box_uint64` for `UInt64`, `lean_box` for `Bool`,
   fail-closed rejection of raw scalars, and runtime separation `pure () ≠ pure (1 : UInt64)`);

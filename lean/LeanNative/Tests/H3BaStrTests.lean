@@ -14,7 +14,7 @@ declaration compiled in this file):
 - M2 trailing erased proof: `String.ofByteArray`, `String.decodeChar`/`String.Pos.Raw.get'`, and
   `String.Pos.next`/`String.Pos.Raw.next'` require the trailing erased proof in both signature
   admission and call-site checks, and drop it via `erasedDropCallees` (passing 1, 2, 2 runtime args).
-- M3 excluded constants: `ptrAddrUnsafe` (standing H3 policy), `String.toList`, and
+- M3 excluded constants: `ptrAddrUnsafe` (standing H3 policy), `Nat.log2`, and
   `Array.get!Internal` stay rejected.
 - M4 return type: `String.Pos.next` / `String.Pos.Raw.next'` return `.taggedPtr` (boxed `Nat`),
   never unboxed `.i64`.
@@ -50,7 +50,7 @@ def tIsEmptyHosted (b : ByteArray) : Bool × ByteArray := (b.isEmpty, b)
 def tIsEmptySlice (b : ByteArray) : Bool := b.isEmpty
 def tExtract (b : ByteArray) : ByteArray := b.extract 1 3
 def tFromUtf8 (b : ByteArray) : String := String.fromUTF8! b
-def tStrToList (s : String) : List Char := s.toList
+def tLog2 (n : Nat) : Nat := Nat.log2 n
 
 private partial def calls : LNIRCode → List String
   | .letBind _ _ (.call f _ _) k => f :: calls k
@@ -163,20 +163,26 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 #eval show CoreM Unit from do
   let env ← getEnv
   -- Verify real Init impure signatures & InitReason for all 11 admitted LCNF constants.
+  -- v4.36.0 basis: core implements `String.toUTF8` in Lean (no `@[extern]`), so that row reads
+  -- `.leanBody` and `baStrCalleeAdmit?` keeps it fail-closed; the other 10 rows hold as shipped.
   for (n, r) in baStrLCNFTable do
-    expect (initReasonOf env n == baStrReason r) s!"{n}: expected reason {reprStr (baStrReason r)}"
     let some sig ← getImpureSignature? n | throwError "missing impure signature for {n}"
     let paramInfo := sig.params.toList.map fun p => (p.type.isErased, p.borrow)
-    expect (baStrCalleeAdmit? n (initReasonOf env n) (some paramInfo) == some r.shim)
-      s!"{n}: real Init signature not admitted ({reprStr paramInfo})"
+    if n == ``String.toUTF8 then
+      expect (initReasonOf env n == .leanBody) s!"{n}: expected reason leanBody (v4.36.0 basis)"
+      expect (baStrCalleeAdmit? n (initReasonOf env n) (some paramInfo) == none)
+        s!"{n}: must stay fail-closed on the v4.36.0 basis"
+    else
+      expect (initReasonOf env n == baStrReason r) s!"{n}: expected reason {reprStr (baStrReason r)}"
+      expect (baStrCalleeAdmit? n (initReasonOf env n) (some paramInfo) == some r.shim)
+        s!"{n}: real Init signature not admitted ({reprStr paramInfo})"
   -- 1. ByteArray.push
   let .ok (dPush, csPush) ← ingestWith .x86_64 ``tPush | throwError "tPush failed"
   expect (calls dPush.body == ["lean_native_rt_byte_array_push"] && csPush.isEmpty &&
     callArgs "lean_native_rt_byte_array_push" dPush.body == [2]) "tPush lowering"
-  -- 2. String.toUTF8
-  let .ok (dUtf8, csUtf8) ← ingestWith .x86_64 ``tToUtf8 | throwError "tToUtf8 failed"
-  expect (calls dUtf8.body == ["lean_native_rt_string_to_utf8"] && csUtf8.isEmpty &&
-    callArgs "lean_native_rt_string_to_utf8" dUtf8.body == [1]) "tToUtf8 lowering"
+  -- 2. String.toUTF8 (v4.36.0 basis: `leanBody` in core, not in the admitted reason; fails closed)
+  let .error _ ← ingestWith .x86_64 ``tToUtf8
+    | throwError "tToUtf8 must fail closed on the v4.36.0 basis"
   -- 3. ByteArray.copySlice (exact 6 runtime args)
   let .ok (dCs, csCs) ← ingestWith .x86_64 ``tCopySlice | throwError "tCopySlice failed"
   expect (calls dCs.body == ["lean_native_rt_byte_array_copy_slice"] && csCs.isEmpty &&
@@ -232,8 +238,8 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
   expect ((calls dFrom.body).contains "lean_native_rt_string_validate_utf8" &&
     (calls dFrom.body).contains "lean_native_rt_string_from_utf8_unchecked")
     "tFromUtf8 calls validate_utf8 + string_from_utf8_unchecked"
-  -- M3: deferred String.toList stays rejected
-  let .error _ ← ingestWith .x86_64 ``tStrToList | throwError "M3: tStrToList must stay rejected"
+  -- M3: unmodeled Nat.log2 stays rejected (on v4.36.0 + Slices 35-37, String.toList now lowers)
+  let .error _ ← ingestWith .x86_64 ``tLog2 | throwError "M3: tLog2 must stay rejected"
   IO.println "H3BaStrTests: all Slice 33 checks and mutants passed"
 
 end LeanNative.Tests.H3BaStrTests
