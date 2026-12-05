@@ -17,6 +17,7 @@ import argparse
 import concurrent.futures
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -26,6 +27,7 @@ from typing import Sequence
 
 ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = ROOT / "crates" / "turbo-lean" / "tests"
+SERIAL_BIN_BATCH_SIZE: int = 160
 
 # Integration test binaries (top-level files in crates/turbo-lean/tests/*.rs)
 # that mutate process-wide environment variables or assert process-table quiescence
@@ -92,16 +94,122 @@ def parse_listed_tests(stdout: str) -> list[str]:
 
 
 def parse_test_results(output: str) -> tuple[int, int, int]:
-    """Sum (passed, failed, ignored) across all `test result:` summary lines."""
-    passed = failed = ignored = 0
+    """Return (passed, failed, ignored) from the outer `cargo test` summary line.
+
+    Each invocation in this runner targets a single test binary (`--bin` or `--test`),
+    so its authoritative summary is the final `test result:` line. Taking `matches[-1]`
+    avoids double-counting child `test result:` lines printed by self-re-execing tests
+    (e.g. subprocess tests that invoke `current_exe() --exact <test>` with inherited stdout).
+    """
     matches = list(TEST_RESULT_RE.finditer(output))
     if not matches:
         raise RuntimeError("No `test result:` summary line found in cargo test output")
-    for m in matches:
-        passed += int(m.group("passed"))
-        failed += int(m.group("failed"))
-        ignored += int(m.group("ignored"))
-    return passed, failed, ignored
+    m = matches[-1]
+    return int(m.group("passed")), int(m.group("failed")), int(m.group("ignored"))
+
+
+def chunk_items(items: Sequence[str], batch_size: int) -> list[list[str]]:
+    """Split `items` into contiguous non-empty batches of at most `batch_size`."""
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    return [list(items[i : i + batch_size]) for i in range(0, len(items), batch_size)]
+
+
+def self_and_ancestor_pids() -> set[int]:
+    """Return this process's PID and its Linux `/proc` ancestor chain (never reapable)."""
+    protected: set[int] = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in protected:
+        protected.add(pid)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat.rfind(")")
+            if rparen < 0:
+                break
+            fields = stat[rparen + 2 :].split()
+            ppid = int(fields[1])
+            if ppid <= 1 or ppid == pid:
+                break
+            pid = ppid
+        except OSError:
+            break
+    return protected
+
+
+def snapshot_user_pids() -> set[int]:
+    """Return all PIDs currently owned by `os.getuid()` on Linux (`/proc`)."""
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return set()
+    uid = os.getuid()
+    out: set[int] = set()
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid == uid:
+                out.add(int(entry.name))
+        except OSError:
+            continue
+    return out
+
+
+def is_reapable_test_orphan_process(comm: str, cmdline: str, workspace_root: str) -> bool:
+    """Return True only for test-spawned turbo-lean daemons / zygote workers."""
+    c = comm.strip()
+    if c.startswith("turbo_zygote_"):
+        return True
+    if c == "turbo-lean":
+        return (
+            (bool(workspace_root) and workspace_root in cmdline)
+            or "--daemon" in cmdline
+            or "turbo_" in cmdline
+        )
+    return False
+
+
+def reap_new_test_orphans(pre_pids: set[int], workspace_root: str = str(ROOT)) -> int:
+    """Terminate newly-spawned test orphan daemons/zygotes created since `pre_pids`.
+
+    Only inspects PIDs absent from `pre_pids`, owned by `os.getuid()`, outside this
+    process's ancestor chain, and matching `is_reapable_test_orphan_process`, so
+    unrelated host processes are never touched.
+    """
+    if not Path("/proc").is_dir():
+        return 0
+    protected = self_and_ancestor_pids()
+    candidates = snapshot_user_pids() - pre_pids - protected
+    targets: list[int] = []
+    for pid in sorted(candidates):
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+            raw_cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+            cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        if is_reapable_test_orphan_process(comm, cmdline, workspace_root):
+            targets.append(pid)
+    if not targets:
+        return 0
+    for pid in targets:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 0.5
+    alive = set(targets)
+    while alive and time.monotonic() < deadline:
+        for pid in list(alive):
+            if not Path(f"/proc/{pid}").exists():
+                alive.discard(pid)
+        if alive:
+            time.sleep(0.05)
+    for pid in list(alive):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    return len(targets)
 
 
 def partition_bin_test_names(
@@ -207,23 +315,41 @@ def run_suite(jobs: int) -> int:
     #    `cargo test`'s natural order so CLI integration tests that spawn `turbo-lean`
     #    cannot pre-create default `/dev/shm/turbo-lean-staging-*` with umask 0o755
     #    before `check::identity::memo_tests::*` verify private 0o700 staging dirs).
-    #    Start with the env-mutating serial bucket (`--test-threads=1`), then the
-    #    non-env-mutating parallel bucket (`--skip ...`).
-    bin_ser_out, bin_ser_dt = run_cmd(
-        [
-            "cargo", "test", "--release", "--locked", "--bin", "turbo-lean",
-            "--", *BIN_SERIAL_FILTERS, "--test-threads=1",
-        ],
-        env=env,
-        label="bin-unit:serial",
-    )
-    bs_p, bs_f, bs_ig = parse_test_results(bin_ser_out)
-    if bs_f != 0:
-        raise RuntimeError(f"bin-unit:serial reported {bs_f} failed tests")
+    #    Split the env-mutating serial bucket (`--test-threads=1`) into bounded batches
+    #    of `SERIAL_BIN_BATCH_SIZE` exact test names and reap any newly-spawned orphan
+    #    `turbo_zygote_*` / test-daemon processes between batches to prevent ENOMEM.
+    serial_batches = chunk_items(exp_bin_ser, SERIAL_BIN_BATCH_SIZE)
+    bs_p = bs_ig = 0
+    bin_ser_dt = 0.0
+    for idx, batch in enumerate(serial_batches, 1):
+        pre_pids = snapshot_user_pids()
+        try:
+            out, dt = run_cmd(
+                [
+                    "cargo", "test", "--release", "--locked", "--bin", "turbo-lean",
+                    "--", "--exact", *batch, "--test-threads=1",
+                ],
+                env=env,
+                label=f"bin-unit:serial[{idx}/{len(serial_batches)}]",
+            )
+        finally:
+            reaped = reap_new_test_orphans(pre_pids)
+        bp, bf, big = parse_test_results(out)
+        if bf != 0:
+            raise RuntimeError(f"bin-unit:serial[{idx}/{len(serial_batches)}] reported {bf} failed tests")
+        verify_exact_count(f"bin-unit:serial[{idx}/{len(serial_batches)}]", bp + big, len(batch))
+        bs_p += bp
+        bs_ig += big
+        bin_ser_dt += dt
+        reap_note = f", reaped {reaped} orphan(s)" if reaped else ""
+        print(
+            f"  [serial-bin {idx}/{len(serial_batches)}] {bp} passed, {big} ignored ({dt:.1f}s{reap_note})",
+            flush=True,
+        )
     verify_exact_count("bin-unit:serial", bs_p + bs_ig, len(exp_bin_ser))
     total_passed += bs_p
     total_ignored += bs_ig
-    print(f"  [serial-bin] {bs_p} passed, {bs_ig} ignored ({bin_ser_dt:.1f}s)", flush=True)
+    print(f"  [serial-bin] total {bs_p} passed, {bs_ig} ignored ({bin_ser_dt:.1f}s)", flush=True)
 
     # 5. Run non-env-mutating `--bin turbo-lean` unit tests in parallel via `-- --skip ...`.
     skip_args: list[str] = []
@@ -340,6 +466,33 @@ class CiRustTestsSelfTest(unittest.TestCase):
         self.assertEqual(parse_test_results(out), (4, 0, 1))
         with self.assertRaises(RuntimeError):
             parse_test_results("no summary here")
+
+    def test_parse_results_uses_outer_summary_ignoring_child_reexec_lines(self) -> None:
+        out = (
+            "running 829 tests\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.03s\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 889 filtered out; finished in 0.02s\n"
+            "test result: ok. 827 passed; 0 failed; 2 ignored; 0 measured; 61 filtered out; finished in 850.00s\n"
+        )
+        self.assertEqual(parse_test_results(out), (827, 0, 2))
+
+    def test_chunk_items_exact_cover(self) -> None:
+        names = [f"mod::t{i}" for i in range(350)]
+        batches = chunk_items(names, 160)
+        self.assertEqual([len(b) for b in batches], [160, 160, 30])
+        self.assertEqual([x for b in batches for x in b], names)
+        self.assertEqual(chunk_items([], 160), [])
+        with self.assertRaises(ValueError):
+            chunk_items(names, 0)
+
+    def test_is_reapable_test_orphan_process_strict_filtering(self) -> None:
+        ws = "/opt/actions-runner/_work/turbo-lean/turbo-lean"
+        self.assertTrue(is_reapable_test_orphan_process("turbo_zygote_78aecb8e29ccb63d", "turbo_zygote_78aecb8e29ccb63d", ws))
+        self.assertTrue(is_reapable_test_orphan_process("turbo-lean", f"{ws}/target/release/turbo-lean daemon", ws))
+        self.assertTrue(is_reapable_test_orphan_process("turbo-lean", "/tmp/turbo_test/turbo-lean --daemon", ws))
+        self.assertFalse(is_reapable_test_orphan_process("sshd", "/usr/sbin/sshd -D", ws))
+        self.assertFalse(is_reapable_test_orphan_process("python3", "python3 scripts/ci_rust_tests.py", ws))
+        self.assertFalse(is_reapable_test_orphan_process("turbo-lean", "/usr/local/bin/turbo-lean --version", ws))
 
     def test_repo_integration_discovery_and_serial_subset(self) -> None:
         bins = discover_integration_tests()
