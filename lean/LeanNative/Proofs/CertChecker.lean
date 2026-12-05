@@ -342,6 +342,24 @@ def verifiedTheoremRegistry : List String :=
     "slot_class_eq_s27_of_not_prop", "slot_class_boxed_off_s27", "slot_class_ret_s27",
     "signature_class_boxed_off_s21", "declQualifies_eq_s21", "exported_unchanged", "propSlot_sort",
     "propSlot_bvar_head", "returnsProp_succ", "propSlot_type_former"]
+  let papLibBridge := [
+    "papTargetFunId?_local_stable", "papTargetEntryWithExt?_local_eq",
+    "papTargetEntryWithExt?_nil_ext", "papTargetFunIdAt?_range", "papTargetFunId?_range",
+    "papTargetFunIdAt?_injective", "papTargetFunId?_injective",
+    "papTargetFunIdAt?_copy_eq_root", "papTargetEntryWithExtAt?_copy_eq_root",
+    "papTargetFunIdAt?_copy_ge_localBase", "papTargetFunIdAt?_shim_indep_lib",
+    "papTargetEntryWithExt?_inv", "papTargetEntryWithExt?_injective",
+    "papTargetEntryWithExt?_boxed_alias_lib", "papTargetEntryWithExt?_boxed_alias_shim",
+    "papZeroErasedShimTable_nodup", "papZeroErasedShim_excludes_ofNatLT",
+    "papZeroErasedShim_excludes_erasedDrop", "papZeroErasedShim_excludes_ptrEq_and_zero_unit",
+    "papZeroErasedShim_excludes_io_and_extern", "papZeroErasedShim_admits_nat_core",
+    "papShimParamTysOk_rejects_unit", "papShimParamTysOk_rejects_nil",
+    "isByteArrayParamExpr_zero", "isByteArrayParamExpr_byteArray",
+    "papTargetNoBaParam_none_none", "papTargetNoBaParam_mono_ba_rejected",
+    "papTargetNoBaParam_kernel_ba_rejected", "papTargetNoBaParam_arity_mismatch_rejected",
+    "collectLibRootCallees_closures_off", "stripBoxedSuffix_boxed",
+    "papTargetEntryWithExt?_arity_bounds", "papTargetEntryWithExt?_zero_arity_rejected",
+    "papTargetEntryWithExt?_over_max_arity_rejected", "papLib_saturated_rejected"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -438,6 +456,7 @@ def verifiedTheoremRegistry : List String :=
   (exprDataBridge.map ("LeanNative.Proofs.H3.ExprDataBridge." ++ ·)) ++
   (baSigBridge.map ("LeanNative.Proofs.H3.BaSigBridge." ++ ·)) ++
   (propSigBridge.map ("LeanNative.Proofs.H3.PropSigBridge." ++ ·)) ++
+  (papLibBridge.map ("LeanNative.Proofs.H3.PapLibBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

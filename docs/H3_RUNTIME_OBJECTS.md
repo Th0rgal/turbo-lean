@@ -1940,6 +1940,87 @@ Measured on pinned `con-leche` (onto Slice 28 `936567d2`):
 - `std_init_data`: unchanged (`rejected` 1,355, `lowered_unproved` 284, ceiling 284); no
   `std_init_data`, c1 or c2 declaration calls these constructors.
 
+**Slice 30 (`H3.2-PAP-LIB`, partial application of copied `leanBody` library targets and zero-erased
+admitted runtime shims).** Until Slice 29, `pap` only admitted targets in the current module's
+`localDeclNames`; every `pap` to a pure library combinator (`Bool.decEq._boxed`,
+`instDecidableEqNat._boxed`, `Id.instMonad._lam_*`, `Except.instMonad._redArg._lam_0`,
+`instMonadEIO._aux_*`, `instBEq*._lam_0._boxed`) or an admitted runtime shim (`UInt64.ofNat._boxed`,
+`Nat.decEq._boxed`) was rejected as `Unsupported partial application of an unknown target`.
+
+Option A extends `pap` resolution across three disjoint, stable `funId` tiers without touching any
+protected bridge or backend file:
+
+1. **Disjoint 3-tier `funId` table (`IR/BoxedWrapper.lean`)**: `papTargetFunIdAt?` /
+   `papTargetFunId?` and `papTargetEntryWithExtAt?` / `papTargetEntryWithExt?` order the tiers
+   `(local, shim, lib)`: Tier 0 local targets keep `0 .. localNames.length - 1` bit-for-bit, Tier 1
+   zero-erased admitted runtime shims occupy `localBase + shimIdx` (fixed canonical 47-entry table,
+   completely independent of any root's library closure size), and Tier 2 copied `leanBody` library
+   targets occupy `localBase + shimNames.length + libIdx` (where `localNames.length ≤ localBase`).
+   Library copies keep `localDeclNames = #[]` (so they cannot call module-local declarations) while
+   receiving `papLocalBase = localDeclNames.size` and optional `papLibNames?` from
+   `collectLibClosureM` / `ingestImpureDeclWithLibM`: passing `papLibNames? := some moduleLibNames`
+   numbers Tier 2 `funId`s uniformly across distinct roots, library copies, and
+   `boxedWrapperDeclsM(moduleLocalDeclNames, moduleLibNames, ...)` (while still gating each root's
+   admitted `.libCopy` targets to its own verified `st.libDeclNames`). Trailing `._boxed` aliases
+   resolve to the exact same `(funId, arity)` as their base, and `papTargetBase?` /
+   `papTargetEntry?` remain unchanged.
+2. **Closed zero-erased shim gate & `ByteArray` exclusion (`IR/BridgeHelpers/RealBridgeCtxAndSlices.lean`)**:
+   `papZeroErasedShimTable` lists the 47 positive-arity zero-erased shims across the 7 non-extern
+   forwarder families (`natRuntimeCalleeShim?` excluding `UInt64.ofNatLT`/`USize.ofNatLT`/`USize.ofNat32`,
+   `intRuntimeCalleeShim?`, `mixHashCalleeShim?`, `strCalleeAdmit?`, `convBaEmptyCalleeAdmit?`
+   excluding 0-arity `ByteArray.empty`, `reprNameCalleeAdmit?` excluding 0-arity
+   `System.Platform.getNumBits`, and `exprDataCalleeAdmit?`). It excludes every `erasedDropCallees`
+   family (`Array.*`, `ByteArray.*`, `panicCore`), `ptrEq`, `externNotInTable`, and `IO.*`/`IO.FS.*`,
+   and requires every lowered parameter type to be non-`.unit` (`papShimParamTysOk`). Separately,
+   `papTargetNoBaParamM` rejects any `pap` target (all 3 tiers) whose mono/kernel parameter list
+   contains `ByteArray` (unfolding `abbrev` aliases), preventing `BoxedWrapper.wrapBorrowDec` from
+   emitting `@lean_native_dec_obj` on a `LeanScalarArray` (`m_tag = 248`).
+3. **Fail-closed library closure & boxed wrappers (`LibClosureIngest.lean`, `DeclIngestAndValidation.lean`)**:
+   When `allowClosures && allowRcAdt`, `collectLibClosureM` collects `pap` target bases (stripping
+   `._boxed`) alongside `fap` callees, recursively traverses copied library decls (running
+   `libImpureDeclM` under `withoutModifyingEnv` and threading `papLocalBase := localDeclNames.size`
+   and `papLibNames?`), and rejects the whole closure if any `pap` target fails
+   `papTargetLibWrapperOkM` (`papTargetNoBaParamM` + `mkBoxedWrapperDecl?`). `boxedWrapperDeclsM`
+   emits `closureBoxedSym funId` wrappers for local (`mangleDeclNameInEnv`), zero-erased shim
+   (`papTargetShimSymM`), and copied library (`libSymbol`) targets; when `allowClosures = false` or
+   no external `pap` appears, `collectLibClosureM` and `boxedWrapperDeclsM` are bit-for-bit unchanged.
+
+`Proofs/H3/PapLibBridge.lean` proves 35 registered theorems (36/36 strict-proofs, `AxiomAudit`:
+1,637 → 1,672): `funId` injectivity across all 3 tiers (`papTargetFunIdAt?_injective`,
+`papTargetFunId?_injective`), shim `funId` invariance across distinct library closures
+(`papTargetFunIdAt?_shim_indep_lib`), library-copy / root `funId` agreement and zero local-tier
+collision (`papTargetFunIdAt?_copy_eq_root`, `papTargetEntryWithExtAt?_copy_eq_root`,
+`papTargetFunIdAt?_copy_ge_localBase`), bit-for-bit local `funId` stability and `._boxed` aliasing,
+zero-erased shim gate completeness and exclusions (`Array.*`, `ByteArray.*`, `panicCore`,
+`UInt64.ofNatLT`, `USize.ofNatLT`, `USize.ofNat32`, `ptrEq`, `IO.eprintln`, `IO.FS.realPath`),
+`ByteArray` parameter detection and rejection, arity bounds (`0 < arity ≤ 65535`), and
+`allowClosures = false` non-interference. `Tests/H3PapLibTests.lean` exercises end-to-end lowering,
+3-local root/copy/`boxedWrapperDeclsM` `funId` agreement, 6-local multi-root module lowering with
+shared `papLibNames?` (verifying cross-root disjointness between shim and library `pap` targets and
+1-for-1 wrapper agreement), and wrapper generation for `Nat.decEq`, `Nat.add`, `UInt64.ofNat`,
+`Bool.decEq`, and `List.lengthTR`, and kills mutants M1–M6 (`IO.eprintln`, `IO.FS.realPath`,
+`Array.size`, direct and `abbrev` `ByteArray` parameters, saturated/zero-arity `pap`, and
+`allowClosures = false`).
+
+Measured on pinned `con-leche` (onto Slice 29 `2e86176a`):
+
+- `rejected`: 881 → 721 (-160 net: +172 newly lowered, minus 12 previously `lowered_unproved`
+  callers whose local `pap` target takes a `ByteArray` parameter — `ConLeche.winRead`,
+  `ConLeche.Driver.winFin`, and 6 `._lam_*` helpers that were already rejected in Slice 29 — now
+  closed by `papTargetNoBaParamM`).
+- Newly lowered breakdown: `proved_lib` 283 → 367 (+84), `proved_closure` 1,664 → 1,673 (+9),
+  `lowered_unproved` 34,844 → 34,911 (+67 net: +79 gained, -12 `ByteArray`-`pap` soundness closures;
+  7,857 → 7,924 without pin tables). `proved`, `proved_nat`, `proved_arr`, `proved_str`,
+  `mutual_cycle` (96) and `timeout` (0) are unchanged, with 0 `proved*` rows lost or changed.
+- source `fully_lowered`: 1,408 → 1,452 / 1,875 (+44 net: +45 gained, -1 `ConLeche.foldWindows`
+  whose `_redArg._lam_0` partially applies `ConLeche.winRead._boxed` taking `@& ByteArray`),
+  `fully_proved_with_lib`: 236 → 240 (+4), `partly_lowered`: 311 → 277 (-34).
+- Rejected buckets: `closure_pap` 220 → 69 (-151), `erased_arg` 122 → 148 (+26 rows in
+  `ConLeche.Cached.ExprOpsC` that moved past `pap Nat.decEq._boxed` to their next blocker),
+  `non_scalar_object` 464 → 431 (-33), `external_call` 11 → 9 (-2), `other` 64 (unchanged).
+- `std_init_data`: unchanged (`rejected` 1,355, `lowered_unproved` 284, ceiling 284); only the
+  bridge source digest moves.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

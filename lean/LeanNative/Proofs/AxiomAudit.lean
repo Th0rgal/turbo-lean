@@ -29,6 +29,7 @@ import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.ExprDataBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
+import LeanNative.Proofs.H3.PapLibBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1598,9 +1599,44 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_bvar_head
   , ``LeanNative.Proofs.H3.PropSigBridge.returnsProp_succ
   , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_type_former
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_local_stable
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_local_eq
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_nil_ext
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_range
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_range
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_copy_eq_root
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExtAt?_copy_eq_root
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_copy_ge_localBase
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_shim_indep_lib
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_inv
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_boxed_alias_lib
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_boxed_alias_shim
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShimTable_nodup
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_ofNatLT
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_erasedDrop
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_ptrEq_and_zero_unit
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_io_and_extern
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_admits_nat_core
+  , ``LeanNative.Proofs.H3.PapLibBridge.papShimParamTysOk_rejects_unit
+  , ``LeanNative.Proofs.H3.PapLibBridge.papShimParamTysOk_rejects_nil
+  , ``LeanNative.Proofs.H3.PapLibBridge.isByteArrayParamExpr_zero
+  , ``LeanNative.Proofs.H3.PapLibBridge.isByteArrayParamExpr_byteArray
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_none_none
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_mono_ba_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_kernel_ba_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_arity_mismatch_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.collectLibRootCallees_closures_off
+  , ``LeanNative.Proofs.H3.PapLibBridge.stripBoxedSuffix_boxed
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_arity_bounds
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_over_max_arity_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papLib_saturated_rejected
   ]
 
-#guard auditedTheoremNames.length == 1637
+#guard auditedTheoremNames.length == 1672
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

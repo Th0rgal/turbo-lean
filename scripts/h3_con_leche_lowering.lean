@@ -70,12 +70,13 @@ partial def collectLocalCalleesInto (localSet : Std.HashSet Name) (acc : Std.Has
   | .cases cs => cs.alts.foldl (fun a alt => collectLocalCalleesInto localSet a alt.getCode boxedAlias) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
 
-/-- H3.2-N1: does the body call an admitted `Nat` operation/conversion (a bridge shim callee)? -/
+/-- H3.2-N1: does the body call or partially apply an admitted `Nat` operation/conversion? -/
 partial def callsNatRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
     (match d.value with
-      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome
+      | .fap fn _ _ | .const fn _ _ _ => (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome
+      | .pap fn _ _ => (LeanNative.Runtime.natRuntimeCalleeShim? (RealLCNFBridge.stripBoxedSuffix fn)).isSome
       | _ => false) || callsNatRuntime k
   | .fun d k _ | .jp d k => callsNatRuntime d.value || callsNatRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
@@ -122,23 +123,24 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
   | .cases cs => cs.alts.any (fun alt => callsIntRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
 
-/-- H3.2-X 10a′/10b, H3.2-P1, H3.2-REPR-NAME: does the body call an admitted `String` operation,
-    `mixHash`, the fused `ptrEq` (checked on the `PtrEqFusion` output) or an H3.2-REPR-NAME shim
-    (`Nat.pow`, `String.ofList`, `USize.repr`, `Lean.Name.beq`, `getNumBits`) or H3.2-CONV-BA-EMPTY
-    shim (`UInt8.toNat`, `UInt32.toNat`, `ByteArray.emptyWithCapacity`, `ByteArray.empty`) or the
-    H3.2-PANIC `panicCore` shim or an H3.2-EXPRDATA shim (`Expr.mkData`, `Level.mkData`,
-    `Expr.mkAppData`)? -/
+/-- H3.2-X 10a′/10b, H3.2-P1, H3.2-REPR-NAME, H3.2-PAP-LIB: does the body call (or partially apply,
+    stripping `._boxed`) an admitted `String` operation, `mixHash`, fused `ptrEq`, `Int` (in `pap`),
+    H3.2-REPR-NAME, H3.2-CONV-BA-EMPTY, H3.2-PANIC, or H3.2-EXPRDATA shim? -/
 partial def callsStrRuntime (c : Code .impure) : Bool :=
+  let isStrShim (fn : Name) : Bool :=
+    (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
   match c with
   | .let d k =>
     (match d.value with
-      | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
-        (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
+      | .fap fn _ _ | .const fn _ _ _ => isStrShim fn
+      | .pap fn _ _ =>
+        let base := RealLCNFBridge.stripBoxedSuffix fn
+        isStrShim base || (LeanNative.Runtime.intRuntimeCalleeShim? base).isSome
       | _ => false) || callsStrRuntime k
   | .fun d k _ | .jp d k => callsStrRuntime d.value || callsStrRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
