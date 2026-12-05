@@ -82,7 +82,7 @@ The `con-leche` number is the H3 exit metric (§6), not a per-leaf gate.
   `Unsupported` (`TypesAndSigs.lean:339-342`).
 - **Finding.** `Array α ↦ .sarray _` is wrong for every `α`. In the runtime, `Array α` is always a
   `lean_array_object` (kind tag `LeanArray = 246`) of boxed `lean_object*` elements, even for
-  `Array UInt64`. Only `ByteArray`/`FloatArray` are `LeanScalarArray = 248` (`lean.h:104,106`). An
+  `Array UInt64`. Only `ByteArray`/`FloatArray` are `LeanScalarArray = 248` (`lean.h:116,118`). An
   `Array`-typed value modelled as an `ArrayBuffer` of packed `UInt64` (`Value.lean:110`) has the wrong
   element layout. This document does not establish whether such a value can reach LLVM emission today.
   H3.2-A1 removes the mapping and adds a regression test (§3.3).
@@ -90,25 +90,25 @@ The `con-leche` number is the H3 exit metric (§6), not a per-leaf gate.
   `.allocCtor` plus tag dispatch (C8). It does not model the `lean_closure_object` runtime layout. It
   stays as an optimization for known closures (§3.5).
 
-### 1.3 What the pinned runtime actually does (`v4.35.0`)
+### 1.3 What the pinned runtime actually does (`v4.36.0`)
 
 Facts from `include/lean/lean.h`:
 
 - Object kinds:
   - `LeanMaxCtorTag 243`, `LeanClosure 245`, `LeanArray 246`, `LeanScalarArray 248`, `LeanString 249`,
-    `LeanMPZ 250` (`lean.h:101-108`).
-  - `LEAN_MAX_SMALL_NAT = SIZE_MAX >> 1` (`lean.h:1615`): `2^63 − 1` on LP64 and `2^31 − 1` on ILP32
+    `LeanMPZ 250` (`lean.h:113-120`).
+  - `LEAN_MAX_SMALL_NAT = SIZE_MAX >> 1` (`lean.h:1670`): `2^63 − 1` on LP64 and `2^31 − 1` on ILP32
     (`TargetArch.isILP32`).
-  - `LEAN_CLOSURE_MAX_ARGS 16` (`lean.h:31`).
+  - `LEAN_CLOSURE_MAX_ARGS 16` (`lean.h:43`).
 - Some ABI entry points are `static inline` and are **not linkable symbols**:
   - `lean_nat_add`, `lean_nat_sub`, `lean_nat_mul`, `lean_nat_div`, `lean_nat_mod`, `lean_nat_dec_*`
-    (`lean.h:1658-1776`);
+    (`lean.h:1713-1831`);
   - `lean_array_get_size`, `lean_array_fget`, `lean_array_get_borrowed`, `lean_array_fset`,
-    `lean_array_set` (`lean.h:1058-1159`);
+    `lean_array_set` (`lean.h:1075-1176`);
   - `lean_string_length`, `lean_string_utf8_byte_size`, `lean_string_dec_eq`, `lean_string_dec_lt`
-    (`lean.h:1458-1504`);
-  - `lean_alloc_closure`, `lean_closure_set` (`lean.h:957,971`);
-  - `lean_io_result_mk_ok`, `lean_io_mk_world` (`lean.h:3168,3190`).
+    (`lean.h:1513-1559`);
+  - `lean_alloc_closure`, `lean_closure_set` (`lean.h:974,988`);
+  - `lean_io_result_mk_ok`, `lean_io_mk_world` (`lean.h:3223,3245`).
 
   Only `lean_nat_big_*`, `lean_array_push`, `lean_copy_expand_array`, `lean_string_{append,push,
   utf8_get,utf8_next,utf8_extract,lt,hash}` and `lean_apply_*` are `LEAN_EXPORT`.
@@ -135,7 +135,7 @@ Calling convention, from `lean -c` on a probe (`def hello (s : String) : IO Unit
   `static inline`.
 - `EST ε σ α := Void σ → EST.Out ε σ α`, with `EST.Out.ok : α → Void σ → _` and `.error : ε → Void σ → _`
   (`Init/System/ST.lean:68-76`). `Void σ` is erased, so `ok a` is ctor 0 with one object field, which is
-  exactly `lean_io_result_mk_ok` (`lean_alloc_ctor(0, 1, 0)`, `lean.h:3190`).
+  exactly `lean_io_result_mk_ok` (`lean_alloc_ctor(0, 1, 0)`, `lean.h:3245`).
 
 ---
 
@@ -271,7 +271,7 @@ gate template that every leaf instantiates is in §4.
     `dec_eq`/`dec_lt`/`dec_le` → `.bool`.
   - All are `rfl`/`simp` facts, which pin the model to `Nat`'s Lean definition.
 - **RC is a no-op on `.nat`, and this is sound.** No `lean_nat_*` entry has a `u_lean_obj_arg` or tests
-  exclusivity: all `Nat` arguments are `b_lean_obj_arg` (`lean.h:1658-1776`), so sharing is unobservable.
+  exclusivity: all `Nat` arguments are `b_lean_obj_arg` (`lean.h:1713-1831`), so sharing is unobservable.
   The obligation is `theorem nat_entries_borrow_all : ∀ e ∈ natEntries, e.sig.1.all (· = .borrowed)`,
   checked against `lean.h` by R4.
 - Lowering: `LetValue.fap Nat.add [a, b]` ↦ `.call "lean_nat_add" [a, b] .taggedPtr true`, covered by
@@ -308,13 +308,13 @@ gate template that every leaf instantiates is in §4.
 - `LNIRType.objPtr`. A string value is `.objPtr id`, with
   `HeapObj { kind := .string, tag := 0, objFields := [], scalarFields := [.str s] }`.
 - `lowerImpureType` gains `String ↦ .objPtr` and `Char ↦ .i32`. `Char` is `uint32_t` in the ABI
-  (`lean_string_push(lean_obj_arg, uint32_t)`, `lean.h:1456`).
+  (`lean_string_push(lean_obj_arg, uint32_t)`, `lean.h:1478`).
 - Literals become fresh `rc = 1` objects (K4). The LLVM side emits a persistent static `lean_string_object`
   with the probe's layout (`m_tag = 249`, `m_rc = 0`, `m_size`, `m_capacity`, `m_length`, `m_data`). The
   size and length fields come from a proved Lean function `utf8Layout : String → (size × length)`.
 
 **Ownership.** Taken from `lean.h`:
-- `append`: `(owned, borrowed) → owned` (`lean.h:1457`);
+- `append`: `(owned, borrowed) → owned` (`lean.h:1512`);
 - `push`: `(owned, u32) → owned` (`:1456`);
 - `length`, `utf8_byte_size`, `dec_eq`, `dec_lt`, `hash`: all borrowed;
 - `utf8_get`: `(borrowed, borrowed Nat) → u32` (`:1461`);
@@ -360,7 +360,7 @@ gate template that every leaf instantiates is in §4.
   `.u64` per HEAPOBJ C2). C3 multiplicity holds as is: an array holding the same object twice holds two
   references.
 
-**Ownership** (`lean.h:1058-1198`):
+**Ownership** (`lean.h:1075-1215`):
 - `get_size`, `fget`, `get_borrowed` borrow the array and the index. `fget` returns an **owned** element
   (an inc of the field). `get_borrowed` returns a borrowed one, and the lowerer must not `decRef` it.
 - `fset`/`set` take `(owned arr, borrowed idx, owned val) → owned`;
@@ -369,7 +369,7 @@ gate template that every leaf instantiates is in §4.
 **Copy-on-write model.**
 `arrayEnsureExclusive st a`: when `rc a = 1`, it is `a`. Otherwise it allocates `a'` with the same
 `objFields`, `incRef`s each owning element once, and `decRef`s `a` once. This is
-`lean_ensure_exclusive_array` / `lean_copy_expand_array` (`lean.h:1120-1125`). `fset` is
+`lean_ensure_exclusive_array` / `lean_copy_expand_array` (`lean.h:1137-1142`). `fset` is
 `ensureExclusive` followed by an in-place slot write. The old element is released through
 `decRefValsFuel`.
 
@@ -389,7 +389,7 @@ gate template that every leaf instantiates is in §4.
 - No dedicated runtime. `Std.HashMap` is Lean code over `Array` of `AssocList` buckets (recursive
   inductive, H3.1), a `Nat` size, `USize` indexing and `Hashable.hash`.
 - A2 adds **no** table entries beyond A1 + N2 + S1 (`lean_string_hash`) and, if a decl calls it,
-  `lean_hashmap_mk_idx` (`lean.h:3418`, `(owned Nat, u64) → usize`).
+  `lean_hashmap_mk_idx` (`lean.h:3641`, `(owned Nat, u64) → usize`).
 - Correctness is the L2/L3 call proofs applied to `Std` code that lowers through this path.
 
 **Leaves.**
@@ -590,7 +590,7 @@ every leaf merged so far. It is added by H3.2-0 and extended one line per leaf.
 ### H3.1 Slice 1 (landed)
 
 The prerequisite named in §1 is in place for the first slice: recursive and mutual heap ADTs on the real
-expanded path. Stock Lean v4.35 runs `expandResetReuse`, so the bridge sees `isShared` (passed through a
+expanded path. Stock Lean v4.36 runs `expandResetReuse`, so the bridge sees `isShared` (passed through a
 `UInt8` join-point parameter), `oset`/`sset`/`setTag` and `del`, never raw `reset`/`reuse`. These lower to
 `isExclusive`, `lean_native_ctor_set`/`ctor_set_scalar`/`ctor_set_tag` and `lean_native_del_obj`; a `dec` of a
 constructor object lowers to `lean_native_dec_obj`, which frees the shell and releases object fields
@@ -846,7 +846,7 @@ runs with `allowClosures := false`; its counts are unchanged, and its `callsClos
 keeps closure-calling declarations out of `proved` should the default change.
 
 **H3.2-A2 Slice 8: raw `size_t` and allocation `Array` shims.** Seven `ArrSym` entries join
-`arrLCNFTable`, each checked against the pinned `v4.35.0` `lean.h`/`object.cpp`:
+`arrLCNFTable`, each checked against the pinned `v4.36.0` `lean.h`/`object.cpp`:
 `Array.mkEmpty`/`emptyWithCapacity` → `lean_mk_empty_array_with_capacity` (borrowed tagged capacity; a
 non-scalar capacity panics), `Array.usize` → `lean_array_size` (raw `size_t` result, never boxed),
 `Array.uget` → `lean_array_uget` (raw index, `lean_inc` of the element), `Array.ugetBorrowed` →
@@ -874,10 +874,10 @@ declarations out of `rejected` (1,417 → 1,380) into `lowered_unproved` (222 �
 **H3.2-C1b Slice 9: empty `pap` and local `pap F._boxed`.** `lowerPapPure` now admits
 `0 ≤ n < k`: an empty `pap` (`num_fixed = 0`) lowers to `lean_alloc_closure(funId, k, 0)` with no
 `lean_closure_set`. A saturated `pap` (`n = k`) and a zero-arity target stay rejected, as
-`allocClosureRaw` rejects them (`lean.h:957`). `pap F._boxed` of a local `F` now resolves through
+`allocClosureRaw` rejects them (`lean.h:974`). `pap F._boxed` of a local `F` now resolves through
 `papTargetEntry?` (`IR/BoxedWrapper.lean`) to `F`'s own `funId` (its index in the local list) and
 arity, so the alias allocates and shifts no `funId`. With `allowClosures`, `ingestModuleDecls` appends
-one LNIR wrapper `closureBoxedSym funId` per partially applied local `F`, following the stock v4.35
+one LNIR wrapper `closureBoxedSym funId` per partially applied local `F`, following the stock v4.36
 `F._boxed`. Its arity is `F`'s impure arity, erased parameters included. It unboxes every scalar
 parameter, releases the box of a `UInt64`/`USize`/`Float`/`Float32` parameter right after unboxing it,
 calls `F`, releases the object parameters `F` borrows, and boxes the result at its own width (heap for
@@ -1057,7 +1057,7 @@ in `ConLeche.Cached`, `winLast`/`winRead`) stay rejected. Their other slots (a m
 
 **H3.2-P1 Slice 13b: fused pointer equality on `ptrAddrUnsafe` (trusted rewrite).**
 
-`ptrAddrUnsafe : @& α → USize` is `@[extern "lean_ptr_addr"]`, and the pinned `lean.h:3236` defines it as
+`ptrAddrUnsafe : @& α → USize` is `@[extern "lean_ptr_addr"]`, and the pinned `lean.h:3291` defines it as
 `static inline size_t lean_ptr_addr(b_lean_obj_arg a) { return (size_t)a; }`. The LNIR value model has
 no addresses (a heap object is an id), so a bare `ptrAddrUnsafe` stays fail-closed (`unsupported erased
 runtime argument in pure core`; `ArrayBridge.ptrAddrUnsafe_not_admitted` is unchanged). Only one use is
@@ -1194,18 +1194,18 @@ declarations with a newly admitted slot have another blocker this slice does not
 **H3.2-A3 Slice 13a: remaining `Array` shims and `isExclusiveUnsafe`.**
 
 Five `ArrSym` entries extend `arrLCNFTable` and `erasedDropCallees` (21 `ArrSym` entries, 20
-`arrLCNFTable` mappings; every signature matches pinned `v4.35.0` `lean.h`):
-- `Array.propagateMark` (`lean_array_propagate_mark`, `lean.h:1136-1139`): `(borrowed src, owned dst) → owned`,
+`arrLCNFTable` mappings; every signature matches pinned `v4.36.0` `lean.h`):
+- `Array.propagateMark` (`lean_array_propagate_mark`, `lean.h:1153-1156`): `(borrowed src, owned dst) → owned`,
   validates both `src` and `dst` as live arrays and returns `dst` untouched (pointer identity and
   refcount preserved, never consuming `src`), matching unmarked `src` in `lean.h`;
-- `Array.markLinear` (`lean_array_mark_linear`, `lean.h:1130`): `(owned a) → owned`, models
+- `Array.markLinear` (`lean_array_mark_linear`, `lean.h:1147`): `(owned a) → owned`, models
   unmarked arrays via exclusive-copy semantics (`lean_ensure_exclusive_array`; the linear-mark
   hint bit is not tracked in `HeapObj`);
-- `Array.toList` (`lean_array_to_list`, `lean.h:1048`): `(owned a) → owned`, allocates a fresh
+- `Array.toList` (`lean_array_to_list`, `lean.h:1065`): `(owned a) → owned`, allocates a fresh
   `List α` spine preserving element order and ownership;
-- `Array.mk` (`lean_array_mk`, `lean.h:1047`): `(owned l) → owned`, consumes a `List α` chain
+- `Array.mk` (`lean_array_mk`, `lean.h:1064`): `(owned l) → owned`, consumes a `List α` chain
   into a fresh exclusive `Array α` preserving element order and ownership;
-- `isExclusiveUnsafe` (`lean_is_exclusive_obj`, `lean.h:767`): `(borrowed o) → uint8_t`, returns
+- `isExclusiveUnsafe` (`lean_is_exclusive_obj`, `lean.h:784`): `(borrowed o) → uint8_t`, returns
   `1` on exclusive (`rc = 1`), `0` on shared (`rc > 1`), fails closed on freed objects (`rc = 0`).
 
 `RealLCNFBridge.lean`, `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean`, `Scalar.lean`,
@@ -1233,9 +1233,9 @@ agree except `lowered_unproved`):
 **H3.2-N3 Slice 17: `Nat` bitwise shims.**
 
 Five `NatRtSym` entries extend `natLCNFTable` (14 `NatRtSym` entries), each
-`(borrowed, borrowed) → owned` and forwarding to the pinned `v4.35.0` `lean.h` entry:
-`Nat.shiftRight` (`lean_nat_shiftr`, `lean.h:1813-1820`), `Nat.shiftLeft` (`lean_nat_shiftl`,
-`lean.h:1804`), `Nat.land`/`lor`/`xor` (`lean_nat_land`/`lor`/`lxor`, `lean.h:1780/1788/1796`).
+`(borrowed, borrowed) → owned` and forwarding to the pinned `v4.36.0` `lean.h` entry:
+`Nat.shiftRight` (`lean_nat_shiftr`, `lean.h:1868-1875`), `Nat.shiftLeft` (`lean_nat_shiftl`,
+`lean.h:1859`), `Nat.land`/`lor`/`xor` (`lean_nat_land`/`lor`/`lxor`, `lean.h:1835/1843/1851`).
 Semantics share one `rtNatBin`: two valid tagged words take the small fast path (for `shiftr`,
 `n2 ≥ wordBits` gives `0`, as in `lean.h`), anything else decodes both arguments and re-encodes the
 exact `Nat` result (so `shiftLeft` promotes to a fresh exclusive `LeanMPZ`); invalid tags and wrong
@@ -1261,7 +1261,7 @@ Measured on pinned `con-leche` (onto Slice 13a `2513fedb`):
 **H3.2-BA Slice 18: `ByteArray` read shims.**
 
 `Runtime/ByteArrayRuntime.lean` adds a closed `BaSym` of four read-only entries, each a one-line
-forwarder of the pinned `v4.35.0` `lean.h` helper named by the `@[extern]` in
+forwarder of the pinned `v4.36.0` `lean.h` helper named by the `@[extern]` in
 `Init/Data/ByteArray/Basic.lean`: `ByteArray.size` (`lean_byte_array_size`, `(b_obj) → obj`, the
 boxed `m_size`), `ByteArray.get` (`lean_byte_array_fget`, `(b_obj, b_obj) → uint8_t`), `ByteArray.uget`
 (`lean_byte_array_uget`, `(b_obj, size_t) → uint8_t`) and `ByteArray.usize` (`lean_sarray_size`,
@@ -1367,7 +1367,7 @@ Measured on pinned `con-leche` (onto Slice 18 `c16134df`):
 **H3.2-INT Slice 20: arbitrary-precision `Int` shims.**
 
 `Runtime/IntRuntime.lean` adds a closed `IntSym` of six entries, each a one-line forwarder
-(`lean_native_rt_<stem>`) of the pinned `v4.35.0` `lean.h` helper: `Int.ofNat` (`lean_nat_to_int`,
+(`lean_native_rt_<stem>`) of the pinned `v4.36.0` `lean.h` helper: `Int.ofNat` (`lean_nat_to_int`,
 owned argument), `Int.add`/`Int.sub` (`lean_int_add`/`_sub`, borrowed, owned result) and
 `Int.decEq`/`decLt`/`decLe` (`lean_int_dec_*`, borrowed, `uint8_t`). `Runtime/IntLowering.lean`
 holds the closed `intLCNFTable`; `Int.neg`, `Int.mul`, `Int.natAbs`, `Int.toNat`, `Int.ediv`/`emod`
@@ -2175,6 +2175,12 @@ end-to-end lowering of all 9 items + `ByteArray.extract`/`String.fromUTF8!` + ta
 `ByteArray.isEmpty` + killed mutants. `scripts/h3_runtime_sig_check.py` checks 46 `entries`,
 8 `derived`, and 4 `exported_forwarders` (58 `T` symbols, 8 `nm -D` exported symbols) with live C
 ABI probes across all 9 shims and `@lean_native_dec_obj` teardown.
+
+**v4.36.0 basis.** On the pinned `v4.36.0` toolchain this branch targets, eight of the nine shims
+above are reachable. The `String.toUTF8` → `lean_string_to_utf8` row is dead on this basis: core
+implements `String.toUTF8` in Lean (no `@[extern]`), so its init reason reads `leanBody` where
+admission requires `runtimeTable`, and callers fail closed, pinned by
+`Tests/H3BaStrTests.lean:170-173` and `:183-184`.
 
 Measured on pinned `con-leche` (onto Slice 32 v2 `d0ca421f`):
 

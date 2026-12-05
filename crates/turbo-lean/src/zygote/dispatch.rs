@@ -3402,7 +3402,7 @@ pub fn try_local_zygote_eval_with_args(
         }
     };
     let effective_tc = if toolchain.is_empty() || toolchain == "unknown" {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         toolchain
     };

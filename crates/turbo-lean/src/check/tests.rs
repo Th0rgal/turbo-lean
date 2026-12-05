@@ -17,7 +17,7 @@ fn declaration_identity_rejects_mislabeled_shards_and_unavailable_elaboration() 
         crate::pack::next_tmp_id()
     ));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     let file = dir.join("Identity.lean");
     let src = "namespace A\ntheorem same : True := True.intro\nend A\nnamespace B\ntheorem same (n : Nat) : n = n + 1 := by rfl\nend B\n";
     let split = split_lean_source(src, &[]);
@@ -136,7 +136,7 @@ fn test_verify_subshards_out_of_core_disk_checkpoint_resume() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
     let mut store = TurboStore::open(Some(&tmp_dir)).unwrap();
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     let (env_vars, lean_bin) =
         crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "").unwrap();
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
@@ -207,7 +207,7 @@ fn test_closed_loop_fission_plan_incremental_edit_skips_unchanged_have_cuts() {
     fs::create_dir_all(&store_dir).unwrap();
     fs::create_dir_all(&proj_dir).unwrap();
 
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     fs::write(proj_dir.join("lean-toolchain"), format!("{}\n", toolchain)).unwrap();
     let mut store = TurboStore::open(Some(&store_dir)).unwrap();
     let (env_vars, lean_bin) =
@@ -317,7 +317,7 @@ fn test_batch_fission_ipc_verifies_multiple_have_cuts_in_single_roundtrip() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
     let store = TurboStore::open(Some(&tmp_dir)).unwrap();
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     let (env_vars, lean_bin) =
         crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "").unwrap();
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
@@ -376,7 +376,7 @@ fn test_race_candidates_single_roundtrip_speculative_tactic_replay() {
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();
     let store = TurboStore::open(Some(&tmp_dir)).unwrap();
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     let (env_vars, lean_bin) =
         crate::pack::resolve_server_lean_env_and_bin(&store, toolchain, "").unwrap();
     if !lean_bin.exists() && Command::new(&lean_bin).arg("--version").output().is_err() {
@@ -467,7 +467,7 @@ fn test_stage1_qualified_decl_selection_cli_and_stateful() {
         crate::pack::next_tmp_id()
     ));
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     let file = dir.join("Selection.lean");
     let good = "namespace A\ntheorem same (n : Nat) : n = n := rfl\nend A\n";
     let bad = "namespace B\ntheorem same (n : Nat) : n = n + 1 := by rfl\nend B\n";
@@ -586,7 +586,7 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
     ));
     let proj = dir.join("proj");
     fs::create_dir_all(&proj).unwrap();
-    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     let file = proj.join("Legacy.lean");
     // Checking A must succeed even though the later, same-spelled B theorem is invalid.
     let src = "namespace A\ntheorem same : True := True.intro\nend A\nnamespace B\ntheorem same : False := True.intro\nend B\n";
@@ -698,7 +698,7 @@ fn test_check_decl_stat_cache_reconstructs_signature_and_proof_telemetry() {
     fs::create_dir_all(&store_dir).unwrap();
     fs::create_dir_all(&proj_dir).unwrap();
 
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     fs::write(proj_dir.join("lean-toolchain"), format!("{}\n", toolchain)).unwrap();
     let lean_file = proj_dir.join("StatCacheTelemetry.lean");
     let src = "theorem stat_cache_eq_thm (a b : Nat) (h : a = b) : Nat.succ a = Nat.succ b := by\n  simp only [h]\n";
@@ -790,7 +790,7 @@ fn test_fission_store_key_namespaces_axiom_allowlist_and_mcp_rechecks_dependents
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("P")).unwrap();
-    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n[[lean_exe]]\nname = \"app\"\nroot = \"Main\"\n",
@@ -875,7 +875,7 @@ fn invalid_config_errors_before_empty_option_cache_lookup() -> Result<()> {
     let file = project.join("Options.lean");
     let source = "theorem option_error : True := by trivial\n";
     fs::write(&file, source)?;
-    let tc = "leanprover/lean4:v4.35.0";
+    let tc = "leanprover/lean4:v4.36.0";
     let split = split_lean_source(source, &[]);
     let shard = &split.shards[0];
     let key = compute_shard_key(tc, shard);
@@ -909,7 +909,7 @@ fn test_lean_args_digest_isolates_shard_and_fission_cache_keys() {
     let src = "theorem hb_thm (n : Nat) : n + 0 = n := by\n  simp\n";
     let split = split_lean_source(src, &[]);
     let shard = &split.shards[0];
-    let tc = "leanprover/lean4:v4.35.0";
+    let tc = "leanprover/lean4:v4.36.0";
     let bare = compute_shard_key(tc, shard);
     let with_hb = crate::lake_build::compute_shard_key_with_args(
         tc,
@@ -948,7 +948,7 @@ fn test_shard_key_binds_kernel_audit_digest() {
     let src = "theorem posture_thm (n : Nat) : n + 0 = n := by\n  simp\n";
     let split = split_lean_source(src, &[]);
     let shard = &split.shards[0];
-    let tc = "leanprover/lean4:v4.35.0";
+    let tc = "leanprover/lean4:v4.36.0";
     let prov = |engine, rev: Option<&str>| crate::kernel::KernelProvenance {
         requested_engine: crate::kernel::KernelEngineSelection::Auto,
         kernel_engine: engine,
@@ -991,7 +991,7 @@ fn test_shard_key_binds_csimp_allowlist() {
         .unwrap_or_else(|e| e.into_inner());
     let split = split_lean_source("theorem csimp_key_thm : True := trivial\n", &[]);
     let shard = &split.shards[0];
-    let tc = "leanprover/lean4:v4.35.0";
+    let tc = "leanprover/lean4:v4.36.0";
     let key = || crate::lake_build::compute_shard_key_with_args(tc, shard, &[], None);
     let prev = std::env::var_os("TURBO_LEAN_ALLOWED_CSIMP");
     std::env::remove_var("TURBO_LEAN_ALLOWED_CSIMP");
@@ -1017,7 +1017,7 @@ fn literal_and_layout_edits_miss_warm_check_and_agent_step_caches() -> Result<()
         session_fixture_root().join(format!("turbo_check_lit_layout_{}", pack::next_tmp_id()));
     let project = dir.join("project");
     fs::create_dir_all(&project)?;
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
     let file = project.join("Lit.lean");
     let valid_src = "theorem t_str : \"a b\" = \"a b\" := rfl\ntheorem t_chr : ' ' = ' ' := rfl\ntheorem t_lay : True := by\n  skip\n  trivial\n";
     fs::write(&file, valid_src)?;
@@ -1092,7 +1092,7 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
     ));
     let proj = dir.join("proj");
     fs::create_dir_all(proj.join("P")).unwrap();
-    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
         proj.join("lakefile.toml"),
         "name = \"P\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
@@ -1220,10 +1220,10 @@ fn test_active_check_staging_writer_protected_against_store_local_gc_and_shm_spi
     let store_root = dir.join("store");
     let store_staging = store_root.join("staging");
     let fake_elan_root = dir.join("fake_elan");
-    let tc_name = "leanprover/lean4:v4.35.0-check-gc-race";
+    let tc_name = "leanprover/lean4:v4.36.0-check-gc-race";
     let tc_root = fake_elan_root
         .join("toolchains")
-        .join("leanprover--lean4---v4.35.0-check-gc-race");
+        .join("leanprover--lean4---v4.36.0-check-gc-race");
     let bin_dir = tc_root.join("bin");
     fs::create_dir_all(&project)?;
     fs::create_dir_all(&store_staging)?;
@@ -1811,7 +1811,7 @@ theorem after_macro : ext_magic = 7 := rfl
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
     }
 
-    // 2) Lean 4.35 `module` header emits `.olean`, `.olean.server`, `.olean.private`, `.ir`, `.ir.sig`.
+    // 2) Lean 4.36 `module` header emits `.olean`, `.olean.server`, `.olean.private`, `.ir`, `.ir.sig`.
     let mod_src = "module\npublic theorem pub_mod_thm : True := True.intro\ntheorem priv_mod_thm : (1 : Nat) = 1 := rfl\n";
     let mod_file = project.join("ModFile.lean");
     fs::write(&mod_file, mod_src)?;
@@ -1864,7 +1864,7 @@ fn test_fission_subshard_rejects_legacy_v2_keys_and_unattested_v3_receipts() {
     fs::create_dir_all(&store_dir).unwrap();
     fs::create_dir_all(&proj_dir).unwrap();
 
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     let f_key = compute_fission_store_key(toolchain, "pref_hash", "sub_hash");
     assert!(
         f_key.starts_with(&format!(
@@ -2111,7 +2111,7 @@ fn test_check_deferred_axiom_policy_single_file_cold_and_directory() {
     let _ = fs::remove_dir_all(&tmp_dir);
     let proj = tmp_dir.join("proj");
     fs::create_dir_all(proj.join("Mod")).unwrap();
-    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
             proj.join("lakefile.toml"),
             "name = \"def_pol\"\ndefaultTargets = [\"Mod\"]\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
@@ -2198,7 +2198,7 @@ fn test_check_single_file_remote_http_never_offloads_deferred_hygiene() {
     let _ = fs::remove_dir_all(&tmp_dir);
     let proj = tmp_dir.join("proj");
     fs::create_dir_all(proj.join("Mod")).unwrap();
-    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
             proj.join("lakefile.toml"),
             "name = \"rem_def_pol\"\ndefaultTargets = [\"Mod\"]\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
@@ -2359,7 +2359,7 @@ fn test_check_directory_allow_sorry_routes_sorry_files_and_rejects_forbidden_hyg
     let _ = fs::remove_dir_all(&tmp_dir);
     let proj = tmp_dir.join("proj");
     fs::create_dir_all(proj.join("Mod")).unwrap();
-    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
             proj.join("lakefile.toml"),
             "name = \"dir_sorry\"\ndefaultTargets = [\"Mod\"]\n[[lean_lib]]\nname = \"Mod\"\nglobs = [\"Mod.+\"]\n",
@@ -2533,7 +2533,7 @@ fn test_check_single_decl_after_multiline_comment_close_on_same_line() {
     let (store_dir, proj_dir) = (tmp_dir.join("store"), tmp_dir.join("proj"));
     fs::create_dir_all(&store_dir).unwrap();
     fs::create_dir_all(&proj_dir).unwrap();
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     fs::write(proj_dir.join("lean-toolchain"), format!("{toolchain}\n")).unwrap();
     let mut store = TurboStore::open(Some(&store_dir)).unwrap();
     let (_env_vars, lean_bin) =
@@ -2765,7 +2765,7 @@ fn test_cached_directory_check_does_not_require_local_toolchain_compiler() -> Re
 
 #[test]
 fn test_deep_decl_auto_prefix_outline_olean_without_prebuilt_module() {
-    let toolchain = "leanprover/lean4:v4.35.0";
+    let toolchain = "leanprover/lean4:v4.36.0";
     let tmp_dir = session_fixture_root().join(format!(
         "turbo_check_prefix_outline_{}_{}",
         std::process::id(),

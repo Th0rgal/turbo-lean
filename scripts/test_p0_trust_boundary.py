@@ -62,9 +62,9 @@ CPU_ARCH_TRIPLES = {"x86_64": "x86_64-unknown-linux-gnu", "arm64": "aarch64-unkn
 def find_clang() -> str:
     for cand in [
         "/usr/bin/clang",
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/clang"),
-        "/root/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang",
+        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/clang"),
+        "/root/.elan/toolchains/leanprover--lean4---v4.36.0/bin/clang",
+        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin/clang",
         shutil.which("clang"),
     ]:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):

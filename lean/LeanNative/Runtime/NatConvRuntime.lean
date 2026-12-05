@@ -90,8 +90,8 @@ def sym (r : NatConvSym) : String := "lean_" ++ r.stem
 /-- Linkable shim forwarder: `lean_<x>` ↦ `lean_native_rt_<x>`. -/
 def shim (r : NatConvSym) : String := "lean_native_rt_" ++ r.stem
 
-/-- `lean.h` (v4.35.0) ABI signature. The `*_of_nat` entries borrow their `Nat`
-    (`b_lean_obj_arg`, `lean.h:2267,2313`) and return a scalar; the `*_to_nat` entries take a
+/-- `lean.h` (v4.36.0) ABI signature. The `*_of_nat` entries borrow their `Nat`
+    (`b_lean_obj_arg`, `lean.h:2322,2368`) and return a scalar; the `*_to_nat` entries take a
     scalar and return a fresh owned `Nat`. -/
 def sig : NatConvSym → AbiSig
   | .uint64OfNat => ⟨[.borrowed], .scalar .u64⟩

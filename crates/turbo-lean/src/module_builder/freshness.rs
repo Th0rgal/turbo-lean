@@ -8708,7 +8708,7 @@ lean_lib Smoke where
         olean_bytes[0..5].copy_from_slice(b"olean");
         olean_bytes[5] = 2;
         olean_bytes[6] = 1;
-        olean_bytes[7..13].copy_from_slice(b"4.35.0");
+        olean_bytes[7..13].copy_from_slice(b"4.36.0");
         olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
         fs::write(&node.olean_path, &olean_bytes)?;
         fs::write(&node.ilean_path, b"{}")?;

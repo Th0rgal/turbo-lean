@@ -9,9 +9,9 @@ open LeanNative.Proofs.HeapObjAbi
 # Multi-Threaded `m_rc`, Sticky Saturation, Linearity Bit & Big/Closure/External `HeapObj` Layout Proofs
 
 Stage 5 formal ABI guarantees (`0 sorryAx`, standard kernel axioms only) complementing
-`HeapObjAbiProofs.lean` across four `include/lean/lean.h` (`v4.35.0`) runtime contracts:
+`HeapObjAbiProofs.lean` across four `include/lean/lean.h` (`v4.36.0`) runtime contracts:
 
-1. **Multi-Threaded (`m_rc < 0`) Reference Counting & Sticky Saturation (`lean.h:618-727`)**:
+1. **Multi-Threaded (`m_rc < 0`) Reference Counting & Sticky Saturation (`lean.h:631-740`)**:
    - Exact unsigned-comparison equivalence of `lean_is_unstuck_mt` (`(unsigned)rc > (unsigned)LEAN_RC_STICKY`
      iff `LEAN_RC_STICKY <_s rc ∧ rc <_s 0`) and `lean_is_never_freed` (for non-`st` `rc ≤_s 0`,
      `(unsigned)rc <= (unsigned)LEAN_RC_STICKY_DROP` iff `rc == 0 ∨ rc ≤_s LEAN_RC_STICKY_DROP`).
@@ -24,12 +24,12 @@ Stage 5 formal ABI guarantees (`0 sorryAx`, standard kernel axioms only) complem
      without freeing, triggers deallocation iff pre-state `rc == -1`, and otherwise steps `rc + 1 <_s 0`
      without crossing into persistent (`0`) or single-threaded (`> 0`) states.
 
-2. **`LEAN_LINEAR_MARK_MASK` (`0x80u`) Bit-Slice Isolation (`lean.h:231, 779-787, 1214-1225`)**:
+2. **`LEAN_LINEAR_MARK_MASK` (`0x80u`) Bit-Slice Isolation (`lean.h:244, 796-804, 1231-1242`)**:
    - Marking an exclusive scalar array/array/string linear (`m_other |= 0x80u`) sets
      `lean_is_marked_linear_core` to `true`, preserves `lean_sarray_elem_size` (`m_other & ~0x80u`)
      for every valid `elem_size < 0x80`, and leaves `m_rc`, `m_cs_sz`, and `m_tag` bit-identical.
 
-3. **Runtime Tag Partitioning & LP64 Byte Layouts (`lean.h:101-120, 206-239, 342-346`)**:
+3. **Runtime Tag Partitioning & LP64 Byte Layouts (`lean.h:113-133, 219-252, 355-359`)**:
    - Mutual exclusivity of `lean_is_ctor` (`≤ 243`), `lean_is_closure` (`245`),
      `lean_is_big_object_tag` (`246..249`), and `lean_is_external` (`254`).
    - Exact LP64 field byte-span disjointness for `lean_sarray_object` / `lean_array_object` (`24`-byte prefix),
@@ -37,7 +37,7 @@ Stage 5 formal ABI guarantees (`0 sorryAx`, standard kernel axioms only) complem
      `m_arity` `[16..18)`, `m_num_fixed` `[18..20)`, padding `[20..24)`, `m_objs[i]` `[24+8*i..32+8*i)`),
      and `lean_external_object` (`m_header` `[0..8)`, `m_class` `[8..16)`, `m_data` `[16..24)`).
 
-4. **`lean_alloc_sarray_would_overflow` Checked Allocation Arithmetic (`lean.h:432-448, 1203-1211`)**:
+4. **`lean_alloc_sarray_would_overflow` Checked Allocation Arithmetic (`lean.h:445-461, 1220-1228`)**:
    - `sarrayAllocWouldOverflow elemSize capacity = false` iff `24 + elemSize * capacity < 2 ^ 64`.
 -/
 
@@ -52,22 +52,22 @@ def leanRcSticky : BitVec 32 := 0x90000000#32
 /-- `LEAN_RC_STICKY_DROP` (`INT_MIN + 0x20000000 = 0xA0000000`, `-1610612736`). -/
 def leanRcStickyDrop : BitVec 32 := 0xA0000000#32
 
-/-- `LEAN_RC_INC_MAX` (`0x10000 = 65536`) inline increment bound (`lean.h:679`). -/
+/-- `LEAN_RC_INC_MAX` (`0x10000 = 65536`) inline increment bound (`lean.h:692`). -/
 def leanRcIncMax : BitVec 32 := 0x00010000#32
 
-/-- `lean_is_st(o)`: `0 <_s m_rc` (`lean.h:622`). -/
+/-- `lean_is_st(o)`: `0 <_s m_rc` (`lean.h:635`). -/
 def leanIsStRc (rc : BitVec 32) : Bool :=
   BitVec.slt 0#32 rc
 
-/-- `lean_is_mt(o)`: `m_rc <_s 0` (`lean.h:618`). -/
+/-- `lean_is_mt(o)`: `m_rc <_s 0` (`lean.h:631`). -/
 def leanIsMtRc (rc : BitVec 32) : Bool :=
   BitVec.slt rc 0#32
 
-/-- `lean_is_unstuck_mt(o)`: `(unsigned)rc > (unsigned)LEAN_RC_STICKY` (`lean.h:658`). -/
+/-- `lean_is_unstuck_mt(o)`: `(unsigned)rc > (unsigned)LEAN_RC_STICKY` (`lean.h:671`). -/
 def leanIsUnstuckMtUnsigned (rc : BitVec 32) : Bool :=
   BitVec.ult leanRcSticky rc
 
-/-- `lean_is_never_freed(o)` (under `!lean_is_st(o)`): `(unsigned)rc <= (unsigned)LEAN_RC_STICKY_DROP` (`lean.h:666`). -/
+/-- `lean_is_never_freed(o)` (under `!lean_is_st(o)`): `(unsigned)rc <= (unsigned)LEAN_RC_STICKY_DROP` (`lean.h:679`). -/
 def leanIsNeverFreedUnsigned (rc : BitVec 32) : Bool :=
   BitVec.ule rc leanRcStickyDrop
 
@@ -76,7 +76,7 @@ def leanIsNeverFreedUnsigned (rc : BitVec 32) : Bool :=
 def stepMarkMtHeader (h : LeanObjectHeader) : LeanObjectHeader :=
   if leanIsStRc h.rc then { h with rc := 0#32 - h.rc } else h
 
-/-- Inline multi-threaded `lean_inc_ref_n(o, n)` transition for `1 ≤ n ≤ LEAN_RC_INC_MAX` (`lean.h:694-712`):
+/-- Inline multi-threaded `lean_inc_ref_n(o, n)` transition for `1 ≤ n ≤ LEAN_RC_INC_MAX` (`lean.h:707-725`):
     if `st`, adds `n`; else if `lean_is_unstuck_mt`, atomically subtracts `n`; else leaves sticky/persistent `rc` frozen. -/
 def stepMtIncRefHeader (h : LeanObjectHeader) (n : BitVec 32) : LeanObjectHeader :=
   if leanIsStRc h.rc then
@@ -86,7 +86,7 @@ def stepMtIncRefHeader (h : LeanObjectHeader) (n : BitVec 32) : LeanObjectHeader
   else
     h
 
-/-- Multi-threaded `lean_dec_ref` / `lean_dec_ref_cold` transition (`lean.h:721-727`):
+/-- Multi-threaded `lean_dec_ref` / `lean_dec_ref_cold` transition (`lean.h:734-740`):
     - If `1 <_s rc`, decrements `st` count to `rc - 1` without freeing (`false`).
     - If `rc == 1`, transitions to `0` and frees (`true`).
     - If `!lean_is_st(o)` and `lean_is_never_freed(o)` (`rc == 0` or `rc ≤_s LEAN_RC_STICKY_DROP`), stays frozen (`false`).
@@ -347,18 +347,18 @@ theorem mt_dec_ref_shared_stays_mt_live (h : LeanObjectHeader)
 
 /-! ## 2. `LEAN_LINEAR_MARK_MASK` (`0x80u`) Bit-Slice Isolation in `m_other` -/
 
-/-- `LEAN_LINEAR_MARK_MASK` (`0x80u` in `lean.h:231`). -/
+/-- `LEAN_LINEAR_MARK_MASK` (`0x80u` in `lean.h:244`). -/
 def leanLinearMarkMask : BitVec 8 := 0x80#8
 
-/-- `lean_is_marked_linear_core` (`(o->m_other & 0x80u) != 0` in `lean.h:779`). -/
+/-- `lean_is_marked_linear_core` (`(o->m_other & 0x80u) != 0` in `lean.h:796`). -/
 def leanIsMarkedLinearHeader (h : LeanObjectHeader) : Bool :=
   (h.other &&& leanLinearMarkMask) != 0#8
 
-/-- `lean_sarray_elem_size` (`o->m_other & ~0x80u` in `lean.h:1222`). -/
+/-- `lean_sarray_elem_size` (`o->m_other & ~0x80u` in `lean.h:1239`). -/
 def leanSarrayElemSizeHeader (h : LeanObjectHeader) : BitVec 8 :=
   h.other &&& (~~~leanLinearMarkMask)
 
-/-- `lean_mark_linear_core` (`o->m_other |= 0x80u` in `lean.h:784`). -/
+/-- `lean_mark_linear_core` (`o->m_other |= 0x80u` in `lean.h:801`). -/
 def stepMarkLinearHeader (h : LeanObjectHeader) : LeanObjectHeader :=
   { h with other := h.other ||| leanLinearMarkMask }
 
@@ -399,7 +399,7 @@ theorem markLinear_preserves_elem_size_and_header (h : LeanObjectHeader) :
         rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
       simp only [hf, Bool.or_false]
 
-/-- Every valid scalar-array `elem_size < 0x80` (`lean_alloc_sarray` guard `lean.h:1214`) starts unmarked
+/-- Every valid scalar-array `elem_size < 0x80` (`lean_alloc_sarray` guard `lean.h:1231`) starts unmarked
     and round-trips identically through `leanSarrayElemSizeHeader` before and after `stepMarkLinearHeader`. -/
 theorem sarray_elem_size_roundtrip_under_markLinear (h : LeanObjectHeader)
     (helem : h.other.toNat < 0x80) :
@@ -466,7 +466,7 @@ def isBigObjectTag (tag : UInt8) : Bool :=
   tag.toNat == leanScalarArrayTag || tag.toNat == leanStringTag
 def isExternalTag (tag : UInt8) : Bool := tag.toNat == leanExternalTag
 
-/-- Runtime object tag classes (`ctor`, `closure`, `big_object`, `external`) are pairwise disjoint (`lean.h:101-120`). -/
+/-- Runtime object tag classes (`ctor`, `closure`, `big_object`, `external`) are pairwise disjoint (`lean.h:113-133`). -/
 theorem runtime_tag_classes_disjoint (tag : UInt8) :
     ¬(isCtorTag tag = true ∧ isClosureTag tag = true) ∧
     ¬(isCtorTag tag = true ∧ isBigObjectTag tag = true) ∧
@@ -479,7 +479,7 @@ theorem runtime_tag_classes_disjoint (tag : UInt8) :
   simp only [Bool.or_eq_true, decide_eq_true_eq, beq_iff_eq]
   omega
 
-/-- LP64 `lean_closure_object` (`lean.h:233-239`) fixed-field offsets and widths:
+/-- LP64 `lean_closure_object` (`lean.h:246-252`) fixed-field offsets and widths:
     `0`: `m_header` `[0, 8)`, `1`: `m_fun` `[8, 16)`, `2`: `m_arity` `[16, 18)`,
     `3`: `m_num_fixed` `[18, 20)`, `4`: LP64 tail padding `[20, 24)` before `lean_object * m_objs[]` at `24`. -/
 def closureFixedOffset : Fin 5 → Nat
@@ -523,7 +523,7 @@ theorem closure_layout_fields_disjoint (f₁ f₂ : Fin 5) (b idx : Nat)
     rcases hc₁ with rfl | rfl | rfl | rfl | rfl <;>
     simp_all <;> omega
 
-/-- LP64 `lean_external_object` (`lean.h:342-346`) fields (`m_header` `[0..8)`, `m_class` `[8..16)`, `m_data` `[16..24)`)
+/-- LP64 `lean_external_object` (`lean.h:355-359`) fields (`m_header` `[0..8)`, `m_class` `[8..16)`, `m_data` `[16..24)`)
     partition `[0, 24)` into three disjoint 8-byte pointer-aligned words. -/
 def externalFieldOffset (f : Fin 3) : Nat := 8 * f.val
 
@@ -562,7 +562,7 @@ theorem sarray_header_and_elems_disjoint (f : Fin 3) (b elemSize idx subI j subJ
     rw [Nat.mul_add, Nat.mul_one] at hmul
     omega
 
-/-! ## 4. `lean_alloc_sarray_would_overflow` Soundness (`lean.h:432-448, 1203-1211`) -/
+/-! ## 4. `lean_alloc_sarray_would_overflow` Soundness (`lean.h:445-461, 1220-1228`) -/
 
 /-- Executable model of `lean_alloc_sarray_would_overflow(elem_size, capacity)` on LP64 (`sizeof(lean_sarray_object) = 24`,
     `SIZE_MAX = 2^64 - 1`). -/

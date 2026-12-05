@@ -780,7 +780,7 @@ def runCoreSelfTest (tag : String) : IO UInt32 := do
     let tmpLl := s!"{tmpDir}/ln_sve2_verify.ll"
     let (home, sysroot, rawClangEnv) := ((← IO.getEnv "HOME").getD "/root", (← IO.getEnv "LEAN_SYSROOT").getD "", (← IO.getEnv "LEAN_NATIVE_CLANG_RAW").getD "")
     let clangCandidates := (if rawClangEnv.isEmpty then [] else [rawClangEnv]) ++ (if sysroot.isEmpty then [] else [s!"{sysroot}/bin/clang"]) ++
-      [s!"{home}/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang", s!"{home}/.elan/toolchains/leanprover--lean4---v4.31.0/bin/clang", "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/clang", "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/clang"]
+      [s!"{home}/.elan/toolchains/leanprover--lean4---v4.36.0/bin/clang", s!"{home}/.elan/toolchains/leanprover--lean4---v4.31.0/bin/clang", "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin/clang", "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin/clang"]
     let mut clangCmd := "clang"
     for cand in clangCandidates do
       if ← System.FilePath.pathExists cand then clangCmd := cand; break

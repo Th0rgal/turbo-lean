@@ -13,7 +13,7 @@ Proves:
    (`nat_entries_borrow_all`), RC no-op on small `Nat`, single-step release on `LeanMPZ`, and
    `Val.wfField` compatibility for `Nat` fields in constructors.
 6. Exact soundness of all 9 `lean_nat_*` operations across both scalar fast paths (including
-   `lean.h:1685`'s `r / n1 == n2` overflow guard) and `lean_nat_big_*` slow paths.
+   `lean.h:1740`'s `r / n1 == n2` overflow guard) and `lean_nat_big_*` slow paths.
 7. Decimal literal codec invertibility (`decodeNatDec? (encodeNatDec n) = some n`) and
    `natRuntimeTableFull` literal entry soundness.
 
@@ -184,7 +184,7 @@ theorem tagSmallWord_injective {arch : TargetArch} {a b : Nat}
   have := congrArg untagSmallWord h
   rwa [untagSmallWord_tagSmallWord ha, untagSmallWord_tagSmallWord hb] at this
 
-/-- Fast-path equality on tagged scalar words matches mathematical `Nat` equality (`lean.h:1737`). -/
+/-- Fast-path equality on tagged scalar words matches mathematical `Nat` equality (`lean.h:1792`). -/
 theorem tagSmallWord_eq_iff {arch : TargetArch} {a b : Nat}
     (ha : a ≤ maxSmallNat arch) (hb : b ≤ maxSmallNat arch) :
     (tagSmallWord a == tagSmallWord b) = (a == b) := by
@@ -193,7 +193,7 @@ theorem tagSmallWord_eq_iff {arch : TargetArch} {a b : Nat}
   · have hne : tagSmallWord a ≠ tagSmallWord b := fun heq => h (tagSmallWord_injective ha hb heq)
     rw [beq_false_of_ne hne, beq_false_of_ne h]
 
-/-- Fast-path strict inequality on tagged scalar words matches mathematical `<` (`lean.h:1769`). -/
+/-- Fast-path strict inequality on tagged scalar words matches mathematical `<` (`lean.h:1824`). -/
 theorem tagSmallWord_lt_iff {arch : TargetArch} {a b : Nat}
     (ha : a ≤ maxSmallNat arch) (hb : b ≤ maxSmallNat arch) :
     tagSmallWord a < tagSmallWord b ↔ a < b := by
@@ -201,7 +201,7 @@ theorem tagSmallWord_lt_iff {arch : TargetArch} {a b : Nat}
   rw [tagSmallWord_toNat ha, tagSmallWord_toNat hb]
   omega
 
-/-- Fast-path non-strict inequality on tagged scalar words matches mathematical `≤` (`lean.h:1754`). -/
+/-- Fast-path non-strict inequality on tagged scalar words matches mathematical `≤` (`lean.h:1809`). -/
 theorem tagSmallWord_le_iff {arch : TargetArch} {a b : Nat}
     (ha : a ≤ maxSmallNat arch) (hb : b ≤ maxSmallNat arch) :
     tagSmallWord a ≤ tagSmallWord b ↔ a ≤ b := by
@@ -715,7 +715,7 @@ theorem nat_big_decRef_single_step {st : HeapState} {objId : Nat} {o : HeapObj}
 
 /-! ## 6. Operation soundness theorems (scalar fast paths + `lean_nat_big_*` slow paths) -/
 
-/-- Core C overflow-guard soundness (`lean.h:1685`): if `n1 > 0` and the modular product
+/-- Core C overflow-guard soundness (`lean.h:1740`): if `n1 > 0` and the modular product
     `r = (n1 * n2) % sizeMod arch` satisfies `r / n1 = n2`, then `n1 * n2` did not overflow. -/
 theorem lean_nat_mul_overflow_guard_sound {arch : TargetArch} {n1 n2 : Nat}
     (_hn1 : 0 < n1) (hdiv : ((n1 * n2) % sizeMod arch) / n1 = n2) :
@@ -1120,7 +1120,7 @@ theorem rtNatBin_preserves {arch : TargetArch} {name : String} {fast slow : Nat 
       · cases hrun
   · cases hrun
 
-/-- `lean.h:1817`: a small `Nat` shifted right by the word width or more is `0`, so the guarded fast
+/-- `lean.h:1872`: a small `Nat` shifted right by the word width or more is `0`, so the guarded fast
     path agrees with the mathematical shift. -/
 theorem natShiftrFast_eq {arch : TargetArch} {a b : Nat} (ha : a ≤ maxSmallNat arch) :
     natShiftrFast arch a b = a >>> b := by

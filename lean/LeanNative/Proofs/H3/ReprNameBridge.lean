@@ -206,16 +206,24 @@ theorem rn_admit_exact :
 
 /-! ### `RnSym.sem` against `lean.h` -/
 
+-- v4.36.0: naming `rtPlatformNBits` in a simp set diverges while its equation lemmas are
+-- realized; rewrite `wordBits` propositionally and step the semantics definitionally instead.
 /-- `getNumBits` on ILP32 is `lean_box(32)`. -/
 theorem nbits_ilp32 (arch : TargetArch) (h : arch.isILP32 = true) (st : HeapState) :
     RnSym.platformNBits.sem arch [.u64 0] st = .ok (.u64 (tagSmallWord 32), st) := by
-  simp [RnSym.sem, rtPlatformNBits, wordBits, h]
+  have hw : wordBits arch = 32 := by simp [wordBits, h]
+  show (Except.ok (Val.u64 (tagSmallWord (wordBits arch)), st) : Except UBError (Val × HeapState)) =
+    Except.ok (Val.u64 (tagSmallWord 32), st)
+  rw [hw]
 
 /-- `getNumBits` on LP64 is `lean_box(64)` (`mov $0x81, %eax`). -/
 theorem nbits_lp64 (arch : TargetArch) (h : arch.isILP32 = false) (st : HeapState) :
     RnSym.platformNBits.sem arch [.u64 0] st = .ok (.u64 0x81, st) := by
-  simp [RnSym.sem, rtPlatformNBits, wordBits, h, tagSmallWord]
-  decide
+  have hw : wordBits arch = 64 := by simp [wordBits, h]
+  have ht : tagSmallWord 64 = 0x81 := by decide
+  show (Except.ok (Val.u64 (tagSmallWord (wordBits arch)), st) : Except UBError (Val × HeapState)) =
+    Except.ok (Val.u64 0x81, st)
+  rw [hw, ht]
 
 /-- `Nat.pow` below the exponent limit is the exact power, encoded as a fresh `Nat`. -/
 theorem natPow_spec (arch : TargetArch) (st : HeapState) (v₁ v₂ : Val) (a b : Nat)

@@ -128,7 +128,6 @@ theorem decodeBytes (bs : List UInt8) : decodeStr (bytesVal bs) = ofBytes? bs :=
 
 theorem ofBytes?_utf8Layout (s : String) : ofBytes? (utf8Layout s).data = some s := by
   simp [ofBytes?, utf8Layout, String.fromUTF8?, s.isValidUTF8]
-  rfl
 
 theorem decodeStr_encodeStr (s : String) : decodeStr (encodeStr s) = some s := by
   rw [encodeStr, decodeBytes, ofBytes?_utf8Layout]

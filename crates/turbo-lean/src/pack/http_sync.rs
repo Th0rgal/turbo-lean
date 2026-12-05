@@ -546,7 +546,7 @@ pub fn offload_check_shards_batch_http(
         lean_args: filtered_args,
     };
     let tc = if toolchain.is_empty() {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         toolchain
     };

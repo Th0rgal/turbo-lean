@@ -7,7 +7,7 @@ import LeanNative.Runtime.NatLowering
 
 Arrays of boxed objects: `lean_mk_empty_array`, `lean_array_{get_size,fget,fget_borrowed,
 get_borrowed,fset,set,push}` and `lean_copy_expand_array` (pinned `lean.h` / `object.cpp` of
-`v4.35.0`).
+`v4.36.0`).
 
 **Representation.** An `Array α` value is `.objPtr id` of a heap object with the `lean.h` tag
 `LeanArray = 246` (never `.sarray`: only `ByteArray`/`FloatArray` are scalar arrays). Its

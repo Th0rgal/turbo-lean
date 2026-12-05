@@ -50,7 +50,7 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
     if let Ok(s) = fs::read_to_string(&root_tc) {
         return s.trim().to_string();
     }
-    "leanprover/lean4:v4.35.0".to_string()
+    "leanprover/lean4:v4.36.0".to_string()
 }
 
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
