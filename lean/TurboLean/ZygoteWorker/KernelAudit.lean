@@ -1022,7 +1022,7 @@ def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
 /-- Check that after stripping `k` leading `forallE` binders (the inductive's parameters and
     indices), the resulting type is a non-`Prop` sort (`Sort l` with `l.normalize ≠ 0`).
     Fails closed on unreduced/non-sort codomains (e.g. an `abbrev` hiding `Prop`). -/
-private def isNonPropSortAfter (k : Nat) : Expr → Bool
+def isNonPropSortAfter (k : Nat) : Expr → Bool
   | .forallE _ _ body _ =>
     match k with
     | 0 => false
@@ -1031,7 +1031,7 @@ private def isNonPropSortAfter (k : Nat) : Expr → Bool
   | _ => false
 
 /-- Build `Ind.{us} (#(n-1+shift)) ... (#(0+shift))` for an inductive with `n` params+indices. -/
-private def mkExpectedIndApp (indName : Name) (us : List Level) (n shift : Nat) : Expr := Id.run do
+def mkExpectedIndApp (indName : Name) (us : List Level) (n shift : Nat) : Expr := Id.run do
   let mut acc := Expr.const indName us
   for i in [:n] do
     acc := .app acc (.bvar (n - 1 - i + shift))
@@ -1039,7 +1039,7 @@ private def mkExpectedIndApp (indName : Name) (us : List Level) (n shift : Nat) 
 
 /-- Verify `ctorIdx`'s type matches the shape emitted by `Lean.Meta.Constructions.CtorIdx.mkCtorIdx`:
     `n = numParams + numIndices` binders followed by `(x : Ind.{us} params indices) → Nat`. -/
-private def ctorIdxTypeMatches (indName : Name) (indInfo : InductiveVal) (ty : Expr) : Bool :=
+def ctorIdxTypeMatches (indName : Name) (indInfo : InductiveVal) (ty : Expr) : Bool :=
   let n := indInfo.numParams + indInfo.numIndices
   let us := indInfo.levelParams.map Level.param
   let expectedInd := mkExpectedIndApp indName us n 0
@@ -1052,7 +1052,7 @@ private def ctorIdxTypeMatches (indName : Name) (indInfo : InductiveVal) (ty : E
 
 /-- Verify `ctorIdx._impl`'s value matches the exact AST emitted by `mkCtorIdxImpl`:
     `n + 1` lambdas whose body is `getObjTagNat.{_} (Ind.{us} params indices) #0`. -/
-private def ctorIdxImplValueMatches (indName : Name) (indInfo : InductiveVal) (val : Expr) : Bool :=
+def ctorIdxImplValueMatches (indName : Name) (indInfo : InductiveVal) (val : Expr) : Bool :=
   let n := indInfo.numParams + indInfo.numIndices
   let us := indInfo.levelParams.map Level.param
   let expectedInd := mkExpectedIndApp indName us n 1
@@ -1066,7 +1066,7 @@ private def ctorIdxImplValueMatches (indName : Name) (indInfo : InductiveVal) (v
 
 /-- Strip leading lambdas (and `letE` binders, if any) to check that a `casesOn` branch in
     `ctorIdx`'s kernel definition is a constant constructor-index literal. -/
-private def ctorIdxAltMatches (expectedCidx : Nat) : Expr → Bool
+def ctorIdxAltMatches (expectedCidx : Nat) : Expr → Bool
   | .lam _ _ body _ => ctorIdxAltMatches expectedCidx body
   | .letE _ _ _ body _ => ctorIdxAltMatches expectedCidx body
   | .lit (.natVal k) => k == expectedCidx
@@ -1075,7 +1075,7 @@ private def ctorIdxAltMatches (expectedCidx : Nat) : Expr → Bool
 /-- Verify `ctorIdx`'s safe kernel definition matches the `casesOn` tag-dispatch body emitted by
     `mkCtorIdx` (for `numCtors ≠ 1`), preventing a `set_option genCtorIdx false` hand-written
     `ctorIdx` whose kernel value disagrees with `getObjTagNat`. -/
-private def ctorIdxValueMatches (env : Environment) (indName : Name) (indInfo : InductiveVal)
+def ctorIdxValueMatches (env : Environment) (indName : Name) (indInfo : InductiveVal)
     (val : Expr) : Bool :=
   let p := indInfo.numParams
   let idx := indInfo.numIndices
@@ -1128,7 +1128,7 @@ private def ctorIdxValueMatches (env : Environment) (indName : Name) (indInfo : 
     - `c` is a safe `defnInfo` with the derived `Ind → Nat` type and `casesOn` tag-dispatch body;
     - `implName` is an unsafe `defnInfo` with identical `levelParams` and `type`, whose value is
       exactly `fun params indices discr => getObjTagNat (Ind params indices) discr`. -/
-private def isDerivedCtorIdxCore (env : Environment) (c implName : Name) : Bool :=
+def isDerivedCtorIdxCore (env : Environment) (c implName : Name) : Bool :=
   if implName != Lean.Name.mkStr c "_impl" then
     false
   else
