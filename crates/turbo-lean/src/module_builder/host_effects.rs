@@ -410,6 +410,47 @@ impl std::fmt::Display for CommandTimedOut {
 
 impl std::error::Error for CommandTimedOut {}
 
+/// Context attached to a [`CommandTimedOut`] from a single module's `lean` compile, naming the
+/// module and the `TURBO_LEAN_MODULE_TIMEOUT_SECS` budget. The typed timeout stays the root cause
+/// (downcastable), and the error is never relabelled as a failure to invoke `lean`.
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleCompileTimedOut {
+    pub(crate) module: String,
+    pub(crate) module_timeout_secs: u64,
+}
+
+impl std::fmt::Display for ModuleCompileTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Native Lean compilation of module `{}` timed out (module_timeout_secs={}, set TURBO_LEAN_MODULE_TIMEOUT_SECS to raise it)",
+            self.module, self.module_timeout_secs
+        )
+    }
+}
+
+/// Label an error from running one module's `lean` compile: a timeout keeps its typed
+/// [`CommandTimedOut`] cause and gets a [`ModuleCompileTimedOut`] context; only an actual
+/// spawn/exec failure is reported as a failure to invoke the compiler.
+pub(crate) fn label_module_compile_run_err(
+    err: anyhow::Error,
+    lean_bin: &Path,
+    module: &str,
+    module_timeout_secs: u64,
+) -> anyhow::Error {
+    if err.downcast_ref::<CommandTimedOut>().is_some() {
+        return err.context(ModuleCompileTimedOut {
+            module: module.to_string(),
+            module_timeout_secs,
+        });
+    }
+    err.context(format!(
+        "Failed to invoke `lean` compiler ({}) for module `{}`",
+        lean_bin.display(),
+        module
+    ))
+}
+
 pub(crate) fn run_command_with_timeout(
     cmd: &mut Command,
     timeout: std::time::Duration,
@@ -1166,13 +1207,7 @@ pub(super) fn compile_single_module_staged(
         std::time::Duration::from_secs(timeout_secs),
         is_untrusted,
     )
-    .with_context(|| {
-        format!(
-            "Failed to invoke `lean` compiler ({}) for module `{}`",
-            cfg.lean_bin.display(),
-            node.module_name
-        )
-    })?;
+    .map_err(|e| label_module_compile_run_err(e, &cfg.lean_bin, &node.module_name, timeout_secs))?;
     record_scheduler_test_event(
         "compile_subprocess_end",
         std::slice::from_ref(&node.module_name),
@@ -2491,3 +2526,39 @@ pub(super) fn run_audit_or_replay_batch_worker(
 
 #[cfg(test)]
 pub(crate) static BWRAP_TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+#[test]
+pub(super) fn host_effects_module_compile_timeout_is_preserved_not_mislabelled() -> Result<()> {
+    // A real `run_command_with_timeout` timeout: the typed cause survives labelling, the
+    // message names the module and `module_timeout_secs`, never "Failed to invoke `lean`".
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "sleep 5"]);
+    let err = run_command_with_timeout(&mut cmd, std::time::Duration::from_millis(50), false)
+        .expect_err("sleep 5 must time out after 50ms");
+    let labelled =
+        label_module_compile_run_err(err, Path::new("/usr/bin/lean"), "Foo.Bar", 300);
+    assert!(labelled.downcast_ref::<CommandTimedOut>().is_some());
+    let ctx = labelled
+        .downcast_ref::<ModuleCompileTimedOut>()
+        .expect("timeout context must be typed");
+    assert_eq!(ctx.module, "Foo.Bar");
+    assert_eq!(ctx.module_timeout_secs, 300);
+    let full = format!("{labelled:#}");
+    assert!(!full.contains("Failed to invoke"), "timeout mislabelled: {full}");
+    assert!(full.contains("module `Foo.Bar` timed out"), "{full}");
+    assert!(full.contains("module_timeout_secs=300"), "{full}");
+    assert!(full.contains("`lean` command timed out after 50ms"), "{full}");
+
+    // A genuine spawn failure keeps the "Failed to invoke" label and is not a timeout.
+    let mut missing = Command::new("/nonexistent/turbo-lean-test-lean-bin");
+    let spawn_err = run_command_with_timeout(&mut missing, std::time::Duration::from_secs(5), false)
+        .expect_err("missing binary must fail to spawn");
+    let spawn_labelled =
+        label_module_compile_run_err(spawn_err, Path::new("/nonexistent/lean"), "Foo.Bar", 300);
+    assert!(spawn_labelled.downcast_ref::<CommandTimedOut>().is_none());
+    assert!(spawn_labelled.downcast_ref::<ModuleCompileTimedOut>().is_none());
+    assert!(format!("{spawn_labelled}")
+        .starts_with("Failed to invoke `lean` compiler (/nonexistent/lean) for module `Foo.Bar`"));
+    Ok(())
+}
