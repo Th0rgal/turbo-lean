@@ -30,6 +30,7 @@ import LeanNative.Proofs.H3.ExprDataBridge
 import LeanNative.Proofs.H3.PanicDefaultsBridge
 import LeanNative.Proofs.H3.DecObjBaSetTagBridge
 import LeanNative.Proofs.H3.BaStrBridge
+import LeanNative.Proofs.H3.SigC12Bridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1711,9 +1712,33 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.BaStrBridge.baStr_stringFromUtf8Unchecked_invalid_rejected
   , ``LeanNative.Proofs.H3.BaStrBridge.baStr_stringUtf8NextFast_tagged
   , ``LeanNative.Proofs.H3.BaStrBridge.baStr_arity_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.hiddenClosure_array_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.isBoxedSigSlot_array_loose
+  , ``LeanNative.Proofs.H3.SigC12Bridge.isBoxedSigSlot_floatArray_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.isPropTypeFormer_prop_vs_sortParam
+  , ``LeanNative.Proofs.H3.SigC12Bridge.genericErased_sortParam_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.genericErased_propParam_true
+  , ``LeanNative.Proofs.H3.SigC12Bridge.exprMentionsBVarInRange_earlier_field
+  , ``LeanNative.Proofs.H3.SigC12Bridge.hiddenClosure_singleField_bvar_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.hiddenClosure_singleField_unwrap_recurses
+  , ``LeanNative.Proofs.H3.SigC12Bridge.decidable_i1_not_boxed_and_bareScalar
+  , ``LeanNative.Proofs.H3.SigC12Bridge.bareScalarSlot_unit_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.bareScalarSlot_tuple_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.looseScalarSlot_boxed_off
+  , ``LeanNative.Proofs.H3.SigC12Bridge.slot_loose_decidable_admit
+  , ``LeanNative.Proofs.H3.SigC12Bridge.slot_loose_bareScalar_admit
+  , ``LeanNative.Proofs.H3.SigC12Bridge.slot_boxed_off_unchanged_s34
+  , ``LeanNative.Proofs.H3.SigC12Bridge.declQualifies_unchanged_s34
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_iff
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_zeroField_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_multiCtor_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_guards_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.layoutOprojFieldIndex_shifted
+  , ``LeanNative.Proofs.H3.SigC12Bridge.layoutOprojFieldIndex_empty_none
+  , ``LeanNative.Proofs.H3.SigC12Bridge.arrayReadArgIndex_exact
   ]
 
-#guard auditedTheoremNames.length == 1746
+#guard auditedTheoremNames.length == 1770
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

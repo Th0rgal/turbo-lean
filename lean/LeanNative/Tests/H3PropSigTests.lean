@@ -124,9 +124,12 @@ private partial def binderDom? : Expr → Nat → Option Expr
   -- M1: a proposition alone never makes a declaration Stage 1D.
   expect (stage1DSignatureClass env .x86_64 (← ty ``propOnly) false true != some true)
     "propOnly: a proposition is not a heap slot"
-  -- M3: an explicit `Decidable p` stays inadmissible.
-  expect (stage1DSignatureClass env .x86_64 (← ty ``decExplicit) false true).isNone
-    "decExplicit: Decidable stays rejected"
+  -- M3: an explicit `Decidable p` stays rejected without `allowBoxed`, and under Slice 34 with
+  -- `allowBoxed` is admitted as a runtime scalar `u8` (never erased to `.unit`).
+  expect (stage1DSignatureClass env .x86_64 (← ty ``decExplicit) false false).isNone
+    "decExplicit: Decidable rejected without allowBoxed"
+  expect (stage1DSignatureClass env .x86_64 (← ty ``decExplicit) false true == some true)
+    "decExplicit: Decidable admitted under Slice 34 allowBoxed"
 
 /-! ## End to end -/
 
@@ -145,8 +148,10 @@ private partial def binderDom? : Expr → Nat → Option Expr
       s!"decInst params: {repr (d.params.map (·.ty))}"
   | .error m => throwError s!"decInst rejected: {m}"
   match ← ingestE ``decExplicit with
-  | .ok _ => throwError "decExplicit (explicit Decidable) must stay rejected"
-  | .error m => expect (contains m "Decidable") s!"decExplicit: {m}"
+  | .ok (d, _) =>
+    expect (d.params.map (·.ty) == [.unit, .i8, .taggedPtr])
+      s!"decExplicit params (Decidable stays runtime u8, never erased): {repr (d.params.map (·.ty))}"
+  | .error m => throwError s!"decExplicit (Slice 34) rejected: {m}"
   -- M1: `propOnly` (Nat + proposition) is not Stage 1D: its proof parameter is still erased.
   match ← ingestE ``propOnly with
   | .ok (d, _) =>
