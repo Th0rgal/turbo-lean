@@ -19,6 +19,12 @@ structure BridgeState where
   isSimpleGround   : Bool := false
   selfDeclName     : Lean.Name := .anonymous
   localDeclNames   : Array Lean.Name := #[]
+  /-- H3.2-PAP-LIB (Slice 30): tier-0 local `funId` offset for `pap` targets; matches the root's
+      `localDeclNames.size` even when lowering a library copy (`localDeclNames = #[]`). -/
+  papLocalBase     : Nat := 0
+  /-- H3.2-PAP-LIB (Slice 30): optional module-wide library `pap` target table for Tier 2
+      (`.libCopy`) `funId` numbering; defaults to `libDeclNames` when `none`. -/
+  papLibNames?     : Option (Array Lean.Name) := none
   /-- H3.2-X 10a: library constants copied into the module (`libSymbol` callees). -/
   libDeclNames     : Array Lean.Name := #[]
   arch             : TargetArch := .x86_64

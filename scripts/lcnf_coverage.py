@@ -131,6 +131,10 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # H3.2-EXPRDATA (Slice 29): `Lean.Expr.mkData` / `Level.mkData` / `Expr.mkAppData` lower to derived
 # runtime shims. No `std_init_data`, c1 or c2 declaration calls them, so every count and the ceiling
 # are unchanged (1355 rejected, 284 lowered_unproved); only the bridge source digest moves.
+# H3.2-PAP-LIB (Slice 30): `pap` admits copied `leanBody` library targets and zero-erased admitted
+# runtime-shim targets (disjoint 3-tier `funId`s, `ByteArray` parameter exclusion across
+# `BoxedWrapper`, fail-closed library closure). `std_init_data`, c1 and c2 are unchanged (1355
+# rejected, 284 lowered_unproved, ceiling 284); only the bridge source digest moves.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
@@ -207,7 +211,7 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "48c2250e5a0a5bd0fa760e7c04ac86d103872f87a68a40d6d0eaa2d8640a8eb9",
-    "lean/LeanNative/IR/BoxedWrapper.lean": "bf275a2857d086ab6a9e7a8fa889436b1351022b8858bab85784467ebce03a8b",
+    "lean/LeanNative/IR/BoxedWrapper.lean": "09bdb5b179c730730aa2e3c6fe7805d629b2fd13a0659f5ec78e8fece270a24e",
     "lean/LeanNative/IR/RealLCNFBridge.lean": "56ff4d2d66fa1171de9dfb6caf45c5969b8127b7968b01cb535f50728b681308",
     "lean/LeanNative/IR/RealLCNFSemantics.lean": "242f1b79fd8bffc7c6146a31689f37e0850eac3509a7b1fa8b752bbdeef8c053",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "70d7c888c4383e00837d78af065cb2c067c002973ac1a2d442ad891be10e211b",
@@ -223,13 +227,13 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "4114247c4e75ecf08f87e720b2fdef2456cb56a1c5183037f90dfde45c3c2862",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
-    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "c0ec07d320bc90c659cbe0da81cb57204ea3043d6869ba6176f8869201995dd0",
+    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "99cc2df423000a78ec17397cea1286449e10c30436e13da00f6d0ddc7570edb4",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "90f8c245fef2af4a2467cf3b1fef30ef1abcc39562a48e5a7c65130c8b0a62e3",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "03cb28e41dcef49559e716d28260a83b064d70672ed13b330acbd694345f91e8",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "751a454a53832299fba86b4f43efdcc29a8ebf607642676ff8ca1b3b48406b98",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "7e16b91a7299abd23b85ddce080f8f95dcbfe6c6137fb16874ca5d5ab5a1d160",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
-    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
+    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "c419d0389c915cae10a426d3a1d0ba4c0454c5e568f2f50fe98e8411e5516c70",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "6947652d3c11fa1b54c8f4790faff6c56cb2b68f9c7c4da0f6df70a1ae69dfc1",
 }
 

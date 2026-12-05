@@ -171,26 +171,65 @@ partial def collectPapTargets (acc : List Lean.Name) (c : Lean.Compiler.LCNF.Cod
   | .cases cs => cs.alts.foldl (fun a alt => collectPapTargets a alt.getCode) acc
   | .jmp _ _ | .return _ | .unreach _ => acc
 
-/-- H3.2-C1b: the `closureBoxedSym funId` wrapper of every local declaration that some declaration
-    of `declNames` partially applies (as `F` or `F._boxed`), `funId` = index of `F` in `declNames`.
-    A target whose signature the wrapper cannot carry fails closed. -/
-def boxedWrapperDeclsM (declNames : Array Lean.Name) : Lean.CoreM (List LNIRDecl) := do
+/-- H3.2-C1b / H3.2-PAP-LIB (Slice 30): the `closureBoxedSym funId` wrappers for every `pap` target
+    referenced by `declNames` (and optional `extraImpureDecls`, e.g. copied library declarations):
+    * Tier 0 local targets (`0 .. declNames.size - 1`), calling `mangleDeclNameInEnv env base`,
+    * Tier 1 zero-erased runtime-shim targets (`declNames.size + idx`), calling `papTargetShimSymM base`,
+    * Tier 2 admitted copied `leanBody` library targets
+      (`declNames.size + papZeroErasedShimTable.length + idx`), calling `libSymbol base`.
+    A target with a `ByteArray` parameter or an unsupported wrapper signature fails closed.
+    When `libDeclNames = #[]`, `extraImpureDecls = []`, and no external `pap` appears, the output
+    is bit-for-bit identical to H3.2-C1b. -/
+def boxedWrapperDeclsM (declNames : Array Lean.Name)
+    (libDeclNames : Array Lean.Name := #[])
+    (extraImpureDecls : List (Lean.Compiler.LCNF.Decl .impure) := []) :
+    Lean.CoreM (List LNIRDecl) := do
   let env ← getEnv
   let localList := declNames.toList
-  let mut bases : List Lean.Name := []
+  let libList := libDeclNames.toList
+  let shimList := papZeroErasedShimTable
+  let mut targets : List (RealLCNFBridge.PapTargetTier × Lean.Name × Nat) := []
+  let addFromCode (fromLibCopy : Bool)
+      (acc : List (RealLCNFBridge.PapTargetTier × Lean.Name × Nat))
+      (c : Lean.Compiler.LCNF.Code .impure) :
+      List (RealLCNFBridge.PapTargetTier × Lean.Name × Nat) :=
+    (collectPapTargets [] c).foldl (fun cur fn =>
+      let resolved :=
+        if fromLibCopy then
+          RealLCNFBridge.papTargetFunIdAt? localList.length [] libList shimList fn
+        else
+          RealLCNFBridge.papTargetFunId? localList libList shimList fn
+      match resolved with
+      | some entry@(_, _, funId) =>
+        if cur.any (fun (_, _, id) => id == funId) then cur else cur ++ [entry]
+      | none => cur) acc
   for name in declNames do
     if let some d ← Lean.Compiler.LCNF.getLocalImpureDecl? name then
       if let .code c := d.value then
-        for fn in collectPapTargets [] c do
-          if let some base := RealLCNFBridge.papTargetBase? localList fn then
-            if !bases.contains base then bases := bases ++ [base]
+        targets := addFromCode false targets c
+  for d in extraImpureDecls do
+    if let .code c := d.value then
+      targets := addFromCode true targets c
   let mut out : List LNIRDecl := []
-  for base in bases do
+  for (tier, base, funId) in targets do
     let some sig ← Lean.Compiler.LCNF.getImpureSignature? base
       | Lean.throwError s!"[lean-native] `pap {base}`: no impure signature for its boxed wrapper"
-    let ps := sig.params.toList.map fun p => ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
-    let funId := localList.idxOf base
-    match RealLCNFBridge.mkBoxedWrapperDecl? funId (mangleDeclNameInEnv env base) ps (lowerImpureType sig.type (some env)) with
+    if !(← papTargetNoBaParamM base sig.params.size) then
+      Lean.throwError s!"[lean-native] Unsupported `ByteArray` parameter in boxed wrapper of `{base}`"
+    let ps := sig.params.toList.map fun p =>
+      ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
+    let retTy := lowerImpureType sig.type (some env)
+    let fSym ← match tier with
+      | .localDecl => pure (mangleDeclNameInEnv env base)
+      | .libCopy =>
+        if !LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) then
+          Lean.throwError s!"[lean-native] Library `pap` target `{base}` is not `leanBody`"
+        pure (LeanNative.Runtime.libSymbol base)
+      | .rtShim =>
+        match ← papTargetShimSymM base with
+        | some sym => pure sym
+        | none => Lean.throwError s!"[lean-native] Unsupported runtime shim `pap` target `{base}`"
+    match RealLCNFBridge.mkBoxedWrapperDecl? funId fSym ps retTy with
     | some w => out := out ++ [w]
     | none => Lean.throwError s!"[lean-native] Unsupported boxed wrapper signature of `{base}`"
   return out
