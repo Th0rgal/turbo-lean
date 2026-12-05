@@ -2,19 +2,19 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 299,
-      "lowered_unproved_share": 0.1691,
-      "proved": 136,
-      "proved_share": 0.0769,
+      "lowered_unproved": 375,
+      "lowered_unproved_share": 0.2121,
+      "proved": 144,
+      "proved_share": 0.0814,
       "ratchet": {
-        "max_lowered_unproved": 299,
+        "max_lowered_unproved": 375,
         "proved_share_floor": {
-          "proved": 136,
+          "proved": 144,
           "total_declarations": 1768
         }
       },
-      "rejected": 1333,
-      "rejected_share": 0.754,
+      "rejected": 1249,
+      "rejected_share": 0.7064,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1768
     },
@@ -53,19 +53,19 @@
       "total_declarations": 32
     },
     "external_batteries": {
-      "lowered_unproved": 2662,
-      "lowered_unproved_share": 0.2706,
-      "proved": 2019,
-      "proved_share": 0.2052,
+      "lowered_unproved": 2779,
+      "lowered_unproved_share": 0.2825,
+      "proved": 2045,
+      "proved_share": 0.2079,
       "ratchet": {
-        "max_lowered_unproved": 2662,
+        "max_lowered_unproved": 2779,
         "proved_share_floor": {
-          "proved": 2019,
+          "proved": 2045,
           "total_declarations": 9838
         }
       },
-      "rejected": 5157,
-      "rejected_share": 0.5242,
+      "rejected": 5014,
+      "rejected_share": 0.5097,
       "source": "external_batteries",
       "total_declarations": 9838
     }
@@ -74,59 +74,59 @@
     "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
     "distinct_rejection_blockers": 31,
     "module_count": 187,
-    "rejected": 5157,
+    "rejected": 5014,
     "repository": "https://github.com/leanprover-community/batteries.git",
     "status": "measured",
     "top_rejection_blockers": [
       {
         "blocker": "Unsupported non-scalar argument of type `_`",
-        "count": 2048,
-        "share_of_rejected": 0.3971
+        "count": 2087,
+        "share_of_rejected": 0.4162
       },
       {
         "blocker": "Unsupported partial application (`_`) in Stage 1B",
-        "count": 828,
-        "share_of_rejected": 0.1606
-      },
-      {
-        "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "count": 484,
-        "share_of_rejected": 0.0939
+        "count": 850,
+        "share_of_rejected": 0.1695
       },
       {
         "blocker": "unsupported erased runtime argument in pure core",
-        "count": 334,
-        "share_of_rejected": 0.0648
+        "count": 336,
+        "share_of_rejected": 0.067
+      },
+      {
+        "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
+        "count": 313,
+        "share_of_rejected": 0.0624
       },
       {
         "blocker": "Unsupported external or non-scalar call `_` in Stage 1B",
-        "count": 257,
-        "share_of_rejected": 0.0498
+        "count": 258,
+        "share_of_rejected": 0.0515
       },
       {
         "blocker": "unsupported higher-order fvar call",
-        "count": 232,
-        "share_of_rejected": 0.045
+        "count": 235,
+        "share_of_rejected": 0.0469
       },
       {
         "blocker": "Unsupported parameter `_` of `_` type `_` (function/closure type)",
         "count": 220,
-        "share_of_rejected": 0.0427
+        "share_of_rejected": 0.0439
       },
       {
         "blocker": "mutual_cycle",
         "count": 205,
-        "share_of_rejected": 0.0398
+        "share_of_rejected": 0.0409
       },
       {
         "blocker": "Unsupported cases scrutinee type `_`",
         "count": 204,
-        "share_of_rejected": 0.0396
+        "share_of_rejected": 0.0407
       },
       {
         "blocker": "Unsupported non-scalar return type of `_` type `_` (lowered as `_`)",
         "count": 146,
-        "share_of_rejected": 0.0283
+        "share_of_rejected": 0.0291
       }
     ]
   },

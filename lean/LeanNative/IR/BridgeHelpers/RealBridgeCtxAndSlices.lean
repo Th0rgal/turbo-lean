@@ -1325,6 +1325,170 @@ def collectRecordParamCtorsM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : Ta
       out := out ++ [(p.fvarId, ctorName)]
   return out
 
+/-- H3.2-SIG-C12 (Slice 34): `some ctorName` iff `ty` (after fuel-bounded unfolding of `defnInfo`
+    abbreviations) is a safe, non-builtin, non-trivial single-constructor inductive whose layout
+    spec (`getRcCtorLayoutSpecM`) has at least one real heap slot (object, usize, or scalar — never
+    a zero-field `lean_box(0)`). Multi-ctor inductives always return `none`. -/
+def singleCtorBoxedCtorM (ty : Lean.Expr) : Lean.CoreM (Option Lean.Name) := do
+  let env ← getEnv
+  let ty' := unfoldMonoType env 4 ty
+  let some typeName := ty'.getAppFn.constName? | return none
+  let some (.inductInfo ival) := env.find? typeName | return none
+  let [ctorName] := ival.ctors | return none
+  if ival.isUnsafe || Lean.Compiler.LCNF.isRuntimeBuiltinType typeName then return none
+  let trivial ← try
+      let mono ← Lean.Compiler.LCNF.hasTrivialStructure? typeName
+      let imp ← Lean.Compiler.LCNF.hasTrivialImpureStructure? typeName
+      pure (mono.isSome || imp.isSome)
+    catch _ => pure true
+  if trivial then return none
+  let some spec ← (try some <$> getRcCtorLayoutSpecM ctorName catch _ => pure none) | return none
+  if singleCtorBoxedAdmit ival.isUnsafe ival.ctors.length
+      (Lean.Compiler.LCNF.isRuntimeBuiltinType typeName) trivial
+      spec.objSlots spec.usizeSlots spec.scalarSlots.length then
+    return some ctorName
+  else
+    return none
+
+/-- H3.2-SIG-C12 (Slice 34, Rule B): forward propagation of mono types and single-ctor seeds
+    across `Code .impure`. `scopeKnown` tracks branch-local ctor facts (including `cases` alt
+    scrutinees, which NEVER escape into `outKnown`); `outKnown` collects SSA-unique `let` / param
+    seeds and erases any variable touched by `setTag`. -/
+partial def propagateSingleCtorCodeM (env : Lean.Environment)
+    (scopeMono : Std.HashMap Lean.FVarId Lean.Expr)
+    (scopeKnown : Std.HashMap Lean.FVarId Lean.Name)
+    (outKnown : Std.HashMap Lean.FVarId Lean.Name)
+    (code : Lean.Compiler.LCNF.Code .impure) :
+    Lean.CoreM (Std.HashMap Lean.FVarId Lean.Expr × Std.HashMap Lean.FVarId Lean.Name) := do
+  match code with
+  | .let decl k =>
+    let mut sm := scopeMono
+    let mut sk := scopeKnown
+    let mut ok := outKnown
+    match decl.value with
+    | .ctor info _ _ | .reuse _ info _ _ _ =>
+      sk := sk.insert decl.fvarId info.name
+      ok := ok.insert decl.fvarId info.name
+      if let some (.ctorInfo cval) := env.find? info.name then
+        if cval.numParams == 0 && cval.levelParams.isEmpty then
+          sm := sm.insert decl.fvarId (.const cval.induct [])
+    | .fvar y args =>
+      if args.isEmpty then
+        if let some ty := sm[y]? then sm := sm.insert decl.fvarId ty
+        if let some cn := sk[y]? then
+          sk := sk.insert decl.fvarId cn
+          ok := ok.insert decl.fvarId cn
+    | .oproj i x _ =>
+      if let some ctorName := sk[x]? then
+        if let some lay ← (try some <$> Lean.Compiler.LCNF.getCtorLayout ctorName catch _ => pure none) then
+          if let some fieldPos := layoutOprojFieldIndex? lay.fieldInfo i then
+            let xTy := sm[x]?.getD (Lean.mkConst ``lcErased)
+            if let some fieldTy := ctorFieldTypeAt? env xTy ctorName fieldPos then
+              sm := sm.insert decl.fvarId fieldTy
+              if isImpureClosureObjType decl.type then
+                if let some fc ← singleCtorBoxedCtorM fieldTy then
+                  sk := sk.insert decl.fvarId fc
+                  ok := ok.insert decl.fvarId fc
+    | .fap fn args _ =>
+      -- Strictly saturated calls only (never partial applications).
+      if let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn then
+        if args.size == sig.params.size then
+          let mut resolvedTy? : Option Lean.Expr := none
+          if let some arrIdx := arrayReadArgIndex? fn then
+            if let some (.fvar arrFv) := args[arrIdx]? then
+              if let some arrTy := sm[arrFv]? then
+                let arrTy' := unfoldMonoType env 4 arrTy
+                if arrTy'.isAppOfArity ``Array 1 then
+                  let elemTy := arrTy'.appArg!.consumeMData.headBeta
+                  if !elemTy.hasLooseBVars then
+                    resolvedTy? := some elemTy
+          if resolvedTy?.isNone then
+            if let some arrIdx := arrayPreserveArgIndex? fn then
+              if let some (.fvar arrFv) := args[arrIdx]? then
+                if let some arrTy := sm[arrFv]? then
+                  let arrTy' := unfoldMonoType env 4 arrTy
+                  if arrTy'.isAppOfArity ``Array 1 && !arrTy'.hasLooseBVars then
+                    resolvedTy? := some arrTy'
+          if resolvedTy?.isNone then
+            if let some md ← Lean.Compiler.LCNF.getMonoDecl? fn then
+              if args.size == md.params.size then
+                if let some rawRet := peelForallN md.params.size md.type then
+                  let retTy := rawRet.consumeMData.headBeta
+                  if !retTy.hasLooseBVars then
+                    resolvedTy? := some retTy
+          if let some rTy := resolvedTy? then
+            sm := sm.insert decl.fvarId rTy
+            if isImpureClosureObjType decl.type then
+              if let some rc ← singleCtorBoxedCtorM rTy then
+                sk := sk.insert decl.fvarId rc
+                ok := ok.insert decl.fvarId rc
+    | _ => pure ()
+    propagateSingleCtorCodeM env sm sk ok k
+  | .jp decl k =>
+    let (sm1, ok1) ← propagateSingleCtorCodeM env scopeMono scopeKnown outKnown decl.value
+    propagateSingleCtorCodeM env sm1 scopeKnown ok1 k
+  | .cases cs =>
+    let mut smAcc := scopeMono
+    let mut okAcc := outKnown
+    for alt in cs.alts do
+      match alt with
+      | .ctorAlt info code _ =>
+        let skAlt := scopeKnown.insert cs.discr info.name
+        let smAlt :=
+          if scopeMono.contains cs.discr then scopeMono
+          else match env.find? info.name with
+            | some (.ctorInfo cval) =>
+              if cval.numParams == 0 && cval.levelParams.isEmpty then
+                scopeMono.insert cs.discr (.const cval.induct [])
+              else scopeMono
+            | _ => scopeMono
+        let (sm1, ok1) ← propagateSingleCtorCodeM env smAlt skAlt okAcc code
+        -- Merge newly bound fvars from the alt without letting branch-local `cs.discr` escape.
+        smAcc := sm1.fold (fun m f t => if f == cs.discr && !scopeMono.contains cs.discr then m else m.insert f t) smAcc
+        okAcc := ok1
+      | _ =>
+        let (sm1, ok1) ← propagateSingleCtorCodeM env scopeMono scopeKnown okAcc alt.getCode
+        smAcc := sm1.fold (fun m f t => m.insert f t) smAcc
+        okAcc := ok1
+    return (smAcc, okAcc)
+  | .setTag x _ k _ =>
+    propagateSingleCtorCodeM env (scopeMono.erase x) (scopeKnown.erase x) (outKnown.erase x) k
+  | .fun _ k _ | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ =>
+    propagateSingleCtorCodeM env scopeMono scopeKnown outKnown k
+  | .jmp .. | .return _ | .unreach _ => return (scopeMono, outKnown)
+
+/-- H3.2-SIG-C12 (Slice 34, Rules A+B+C): seed `knownFVarCtors` for Stage 1D declarations.
+    Rule A seeds parameters from `singleCtorBoxedCtorM` ONLY when mono param `FVarId`s line up
+    with impure param `FVarId`s; Rule B propagates mono types and single-ctor seeds across
+    `.fvar y #[]`, layout-indexed `.oproj`, and saturated `.fap`; Rule C feeds the seed into
+    `collectFVarCtors` so unanimous-`jmp` join-point params inherit seeded ctors (with one
+    refinement pass for `.oproj` inside resolved join points). -/
+def collectKnownFVarCtorsM (decl : Lean.Compiler.LCNF.Decl .impure)
+    (code : Lean.Compiler.LCNF.Code .impure) (isStage1DHeap : Bool) :
+    Lean.CoreM (Std.HashMap Lean.FVarId Lean.Name) := do
+  if !isStage1DHeap then
+    return collectFVarCtors code
+  let env ← getEnv
+  let mut monoTypes : Std.HashMap Lean.FVarId Lean.Expr := {}
+  let mut seed : Std.HashMap Lean.FVarId Lean.Name := {}
+  if let some md ← Lean.Compiler.LCNF.getMonoDecl? decl.name then
+    if md.params.size == decl.params.size &&
+        (decl.params.toList.zip md.params.toList).all (fun (p, mp) => p.fvarId == mp.fvarId) then
+      for (p, mp) in decl.params.toList.zip md.params.toList do
+        if !mp.type.hasLooseBVars then
+          monoTypes := monoTypes.insert p.fvarId mp.type
+          if isImpureClosureObjType p.type then
+            if let some ctorName ← singleCtorBoxedCtorM mp.type then
+              seed := seed.insert p.fvarId ctorName
+  let (mono1, seed1) ← propagateSingleCtorCodeM env monoTypes seed seed code
+  let known1 := collectFVarCtors code seed1
+  if known1.size > seed1.size then
+    let (_, seed2) ← propagateSingleCtorCodeM env mono1 known1 known1 code
+    return collectFVarCtors code seed2
+  else
+    return known1
+
 /-- H3.2-X 10a: metadata of a module-private library copy. Its symbol is `libSymbol` (never the
     stock `l_<c>`), and it is never a simple ground (persistent, statically initialised) value: a
     copied closed term is recomputed by its copy at each use. -/
@@ -1359,7 +1523,6 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     else pure false
   let closuresOn := allowClosures && isStage1DHeap
   checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap closuresOn (allowBoxed := true)
-  let recordParamCtors ← if isStage1DHeap then collectRecordParamCtorsM decl arch else pure []
   let initSt : BridgeState := {
     mangledSymbol := metaInfo.mangledSymbol, isSimpleGround := metaInfo.isSimpleGround,
     selfDeclName := decl.name, localDeclNames := if libCopy then #[] else localDeclNames,
@@ -1424,8 +1587,7 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       let expanded := jpExpandedSize {} c
       if expanded > jpExpansionBudget then
         Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"
-      let knownCtors := recordParamCtors.foldl (fun m (f, n) => if m.contains f then m else m.insert f n)
-        (collectFVarCtors c)
+      let knownCtors ← collectKnownFVarCtorsM decl c isStage1DHeap
       let typeExprs := decl.type :: (decl.params.toList.map (·.type) ++ collectCodeTypeExprs [] c)
       let (ctors, callees) := collectCodeCtorAndCalleeNames [] [] c
       let ctx ← buildRealBridgeCtxM typeExprs (ctors ++ knownCtors.toList.map Prod.snd)

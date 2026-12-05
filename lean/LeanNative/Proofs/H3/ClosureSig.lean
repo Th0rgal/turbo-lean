@@ -31,14 +31,15 @@ namespace LeanNative.Proofs.H3.ClosureSig
 
 open Lean LeanNative.IR
 
-/-- The Slice 21 slot classifier, before closure-typed signatures. -/
+/-- The Slice 21 slot classifier, before closure-typed signatures (and before Slice 34 `Decidable`). -/
 def stage1DSigSlotClassS21 (env : Environment) (arch : TargetArch) (dom : Expr)
     (allowClosures allowBoxed : Bool) : Option Bool :=
   if dom.hasLooseBVars then
     if allowBoxed && isBoxedSigSlotExpr env dom then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
-  else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
+  else if (!dom.consumeMData.isAppOfArity ``Decidable 1 && isStage1DHeapFieldExpr env arch dom) ||
+          isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else if allowBoxed && isBoxedSigSlotExpr env dom then some true
   else none
@@ -68,27 +69,33 @@ def stage1DSignatureClassS21 (env : Environment) (arch : TargetArch) (type : Exp
     branch (`stage1DPropParamSlot`, which is off whenever `allowBoxed = false`). -/
 theorem slot_class_eq_s21 (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
     (h : c = false ∨ b = false) (hba : b = false ∨ arch.isFreestandingEmbedded = true)
-    (hp : stage1DPropParamSlot env dom b isRet = false) :
+    (hp : stage1DPropParamSlot env dom b isRet = false)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false)
+    (hndec : b = false ∨ dom.consumeMData.isAppOfArity ``Decidable 1 = false) :
     stage1DSigSlotClass env arch dom c b isRet = stage1DSigSlotClassS21 env arch dom c b := by
   have hs : stage1DByteArrayParamSlot arch dom b isRet = false := by
     rcases hba with rfl | he
     · simp [stage1DByteArrayParamSlot]
     · simp [stage1DByteArrayParamSlot, he]
-  rcases h with rfl | rfl <;> simp [stage1DSigSlotClass, stage1DSigSlotClassS21, hs, hp]
+  rcases h with rfl | rfl
+  · rcases hndec with rfl | hd <;> simp [stage1DSigSlotClass, stage1DSigSlotClassS21, *]
+  · simp [stage1DSigSlotClass, stage1DSigSlotClassS21, hs, hp, hlsc]
 
-/-- `allowClosures = false`: the slot class is the Slice 21 one (off the Slice 27 `ByteArray` and
-    Slice 28 proposition parameter branches). -/
+/-- `allowClosures = false`: the slot class is the Slice 21 one (off the Slice 27 `ByteArray`,
+    Slice 28 proposition parameter, and Slice 34 loose-scalar/`Decidable` branches). -/
 theorem slot_class_closures_off (env : Environment) (arch : TargetArch) (dom : Expr) (b isRet : Bool)
     (hba : b = false ∨ arch.isFreestandingEmbedded = true)
-    (hp : stage1DPropParamSlot env dom b isRet = false) :
+    (hp : stage1DPropParamSlot env dom b isRet = false)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false)
+    (hndec : b = false ∨ dom.consumeMData.isAppOfArity ``Decidable 1 = false) :
     stage1DSigSlotClass env arch dom false b isRet = stage1DSigSlotClassS21 env arch dom false b :=
-  slot_class_eq_s21 env arch dom false b isRet (Or.inl rfl) hba hp
+  slot_class_eq_s21 env arch dom false b isRet (Or.inl rfl) hba hp hlsc hndec
 
 /-- `allowBoxed = false`: the slot class is the Slice 21 one. -/
 theorem slot_class_boxed_off (env : Environment) (arch : TargetArch) (dom : Expr) (c isRet : Bool) :
     stage1DSigSlotClass env arch dom c false isRet = stage1DSigSlotClassS21 env arch dom c false :=
   slot_class_eq_s21 env arch dom c false isRet (Or.inr rfl) (Or.inl rfl)
-    (by simp [stage1DPropParamSlot])
+    (by simp [stage1DPropParamSlot]) (by simp [stage1DLooseScalarSlot]) (Or.inl rfl)
 
 private theorem go_eq_s21 (env : Environment) (arch : TargetArch) (c : Bool) (t : Expr) :
     ∀ (hasHeap : Bool) (motives : List Nat) (depth : Nat),
@@ -251,15 +258,16 @@ theorem slot_admits_closed_known (env : Environment) (arch : TargetArch) (dom : 
 /-- Without `allowClosures`, the known-closure classifier is never consulted: under binders a
     non-proposition slot is admitted exactly by `isBoxedSigSlotExpr`. -/
 theorem loose_slot_closures_off (env : Environment) (arch : TargetArch) (dom : Expr) (b : Bool)
-    (hl : dom.hasLooseBVars = true) (hp : stage1DPropParamSlot env dom b false = false) :
+    (hl : dom.hasLooseBVars = true) (hp : stage1DPropParamSlot env dom b false = false)
+    (hlsc : stage1DLooseScalarSlot env arch dom b = false) :
     stage1DSigSlotClass env arch dom false b =
       (if b && isBoxedSigSlotExpr env dom then some true else none) := by
-  simp [stage1DSigSlotClass, hl, hp]
+  simp [stage1DSigSlotClass, hl, hp, hlsc]
 
 /-- Without `allowBoxed`, a slot under binders is never admitted. -/
 theorem loose_slot_boxed_off (env : Environment) (arch : TargetArch) (dom : Expr) (c : Bool)
     (hl : dom.hasLooseBVars = true) :
     stage1DSigSlotClass env arch dom c false = none := by
-  simp [stage1DSigSlotClass, stage1DPropParamSlot, hl]
+  simp [stage1DSigSlotClass, stage1DPropParamSlot, stage1DLooseScalarSlot, hl]
 
 end LeanNative.Proofs.H3.ClosureSig
