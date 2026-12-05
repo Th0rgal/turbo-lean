@@ -2385,6 +2385,70 @@ exported symbols) and runs a **3-mode 10,000-iteration live cross-boundary stres
 the unmodified emitted LLVM IR (Mode 1 hosted `lean_native_rt.o + libleanshared.so`, Mode 2 direct
 `-lleanshared` without `lean_native_rt.o`, Mode 3 standalone with zero Lean libraries).
 
+**Slice 37 (`H3.2-HOSTED-IO-FS`, 0 protected files — Wave A Hosted IO/FS/Process/Sync Shims + C6/C7).**
+Adds 15 Wave A direct exported `libleanshared.so` forwarders (`Runtime/HostedIoFsRuntime.lean` /
+`Runtime/HostedIoFsLowering.lean`, keeping all 6 protected files untouched and deferring
+`String.toList`, `ByteArray.mk`, `ByteArray.data` to Batch 2B per C1/C5; `ptrAddrUnsafe`,
+`Runtime.markPersistent`, `ST.Prim.*`, `BaseIO.asTask`, `IO.Promise.*`, `IO.wait` remain excluded):
+
+1. **15 Wave A hosted-only shims (C2, C3, C4)**:
+   - Entire family gated on `!arch.isFreestandingEmbedded` (`hostedIoFsCalleeAdmitOnArch?`).
+     `IO.getStdout`/`IO.getStderr` share the Slice 36 non-blocking N3 note (MT/persistent `m_rc ≤ 0`
+     skip handled in `@lean_native_dec_obj`).
+   - Exact `v4.35.0` signatures, borrows, `erasedDrop` shapes, and LNIR return types:
+     - `IO.getStdout` → `lean_get_stdout(void) → lean_obj_res` (`.objPtr`)
+     - `IO.getStderr` → `lean_get_stderr(void) → lean_obj_res` (`.objPtr`)
+     - `IO.FS.Handle.mk` → `lean_io_prim_handle_mk(b_lean_obj_arg, uint8_t) → lean_obj_res` (`.objPtr`)
+     - `IO.FS.Handle.read` → `lean_io_prim_handle_read(b_lean_obj_arg, size_t) → lean_obj_res` (`.objPtr`)
+     - `IO.FS.realPath` → `lean_io_realpath(lean_obj_arg) → lean_obj_res` (**owned `fname`**, `.objPtr`)
+     - `System.FilePath.metadata` → `lean_io_metadata(b_lean_obj_arg) → lean_obj_res` (`.objPtr`)
+     - `IO.Process.exit` → `lean_io_exit(uint8_t) → lean_obj_res` (drops leading `lcErased` `α` + trailing `lcVoid`, `.objPtr`, noreturn)
+     - `Std.BaseMutex.new` → `lean_io_basemutex_new(void) → lean_obj_res` (`.taggedPtr`, `LeanExternal`)
+     - `Std.BaseMutex.lock` / `unlock` → `lean_io_basemutex_{lock,unlock}(b_lean_obj_arg) → lean_obj_res` (`.taggedPtr`, returns `lean_box(0)`)
+     - `Std.BaseMutex.tryLock` → `lean_io_basemutex_try_lock(b_lean_obj_arg) → uint8_t` (`.i8`)
+     - `Std.Condvar.new` → `lean_io_condvar_new(void) → lean_obj_res` (`.taggedPtr`, `LeanExternal`)
+     - `Std.Condvar.wait` → `lean_io_condvar_wait(b_lean_obj_arg, b_lean_obj_arg) → lean_obj_res` (`.taggedPtr`)
+     - `Std.Condvar.notifyOne` / `notifyAll` → `lean_io_condvar_notify_{one,all}(b_lean_obj_arg) → lean_obj_res` (`.taggedPtr`)
+   - Fallible IO operations (`realPath`, `Handle.mk`, `Handle.read`, `metadata`) return `.objPtr`
+     (`IO.Result` ctor tag 0 ok / tag 1 error); both branches lower via heap `ctor_tag` and
+     `IO.Error` tears down cleanly through `@lean_native_dec_obj` / `@lean_dec_ref_cold`.
+2. **Companion Fix (a) — C6 (`ignoreExport := libCopy`)**:
+   `declQualifiesForStage1DHeapM` takes `(ignoreExport : Bool := false)` (`stage1DExportForeignAllowed`),
+   passed `ignoreExport := libCopy` at the `libCopy` callsite only. Library copies such as
+   `IO.userError` and `IO.Error.toString` lower under their private `_lean_native_lib_*` symbols
+   while `hasForeignImpl`, `libCalleeAdmit`, and local `@[export]` (`libCopy = false`) stay fail-closed.
+3. **Companion Fix (b) — C7 (`BoxedWrapper.dropUnitArgs`)**:
+   `boxedWrapperBody` / `mkBoxedWrapperDecl?` take `(dropUnitArgs : Bool := false)` (default `false`
+   bit-for-bit unchanged). With `dropUnitArgs = true`, full wrapper arity (`2` for `realPath._boxed`,
+   `3` for `Handle.read._boxed`), original `n + i` variable IDs, and `wrapBorrowDec` indices are
+   preserved while filtering only `.unit` (`lcVoid`/`lcErased`, `decAfter = false`) arguments from
+   the underlying C shim call. Tier-3 `hostedIoFsShim` `funId`s (`papTargetFunIdWithHostedAt?`)
+   sit strictly above Tiers 0–2 without shifting any existing `funId`.
+
+`Proofs/H3/HostedIoFsBridge.lean` proves 27 registered theorems (27/27 `strict-proofs`;
+`AxiomAudit`: 1,808 → 1,835; `CertChecker`; `ci_verify.sh`). `Tests/H3HostedIoFsTests.lean` checks
+end-to-end Wave A lowering, C6 `IO.userError`/`IO.Error.toString` `libCopy` vs local `@[export]`,
+C7 `realPath._boxed`/`Handle.read._boxed` wrappers, freestanding rejections, and excluded Batch 2B
+mutants. `scripts/h3_runtime_sig_check.py` checks 59 `entries`, 9 `derived`, and 25
+`exported_forwarders` (93 `T` symbols, 32 `nm -D` exported symbols) with live C ABI &
+`@lean_native_dec_obj` teardown probes for all 15 Wave A shims (including `realPath`/`Handle.mk`/
+`metadata` error paths verifying refcounts return to starting values).
+
+Measured on pinned `con-leche` (onto Slice 36 `bd11c8b8`):
+
+- `rejected`: 290 → 239 (-51; 0 rows lost, 0 regressions, `names_sha256` unchanged).
+- **`Main.main` (`main`) now lowers** (`Main` module rejected: 20 → 2, -18).
+- Breakdown: `proved` 3,355 → 3,362 (+7; 3,179 → 3,186 excl. pins), `proved_closure` 1,695 → 1,700
+  (+5), `proved_lib` 485 → 494 (+9), `lowered_unproved` 35,157 → 35,187 (+30; 8,170 → 8,200 excl.
+  pins). `proved_nat` (162), `proved_arr` (280), `proved_str` (58), `mutual_cycle` (96), and
+  `timeout` (0) are unchanged.
+- source `fully_lowered`: 1,620 → 1,632 / 1,875 (+12), `partly_lowered`: 152 → 142 (-10),
+  `fully_proved`: 112 → 113 (+1), `fully_proved_with_nat`: 148 → 149 (+1),
+  `fully_proved_with_nat_arr`: 186 → 187 (+1), `fully_proved_with_nat_arr_closure`: 220 → 221 (+1),
+  `fully_proved_with_runtime_shims`: 231 → 232 (+1), `fully_proved_with_lib`: 256 → 258 (+2).
+- Rejected buckets: `closure_pap` 26 → 13 (-13), `erased_arg` 125 → 114 (-11), `non_scalar_object`
+  85 → 58 (-27), `external_call` 6 (0), `other` 48 (0).
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

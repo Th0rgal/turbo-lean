@@ -9,6 +9,7 @@ import LeanNative.Runtime.PanicLowering
 import LeanNative.Runtime.ExprDataLowering
 import LeanNative.Runtime.BaStrLowering
 import LeanNative.Runtime.StrExtLowering
+import LeanNative.Runtime.HostedIoFsLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -549,6 +550,24 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
               s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.strExtCalleeRetTy r)}`")
           if LeanNative.Runtime.strExtChecksPanicDefault r && codeUnboxes decl.fvarId k then
             throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
+      -- H3.2-HOSTED-IO-FS (Slice 37): Wave A hosted-only IO/FS/Process/Sync shims:
+      -- exact runtime/total arity, erased/lcVoid positions, and exact LNIR return type (C2, C3, C4).
+      if let some r := LeanNative.Runtime.hostedIoFsSymOfLCNFName? fn then
+        let arch := (← get).arch
+        if !arch.isFreestandingEmbedded then
+          let firstErased := match args[0]? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          let lastErased := match args.back? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          if !LeanNative.Runtime.hostedIoFsCallArgsOk fn args.size nRt firstErased lastErased then
+            throwError (s!"[lean-native] Unsupported hosted IO/FS runtime call `{fn}`: " ++
+              s!"{args.size} total ({nRt} runtime) arguments, C arity {r.sig.args.length}")
+          let retTy ← lowerBridgeType decl.type
+          if retTy != LeanNative.Runtime.hostedIoFsCalleeRetTy r then
+            throwError (s!"[lean-native] Unsupported hosted IO/FS runtime call `{fn}`: " ++
+              s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.hostedIoFsCalleeRetTy r)}`")
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type
@@ -688,6 +707,31 @@ def papTargetLibWrapperOkM (base : Lean.Name) (arch : TargetArch := .x86_64) : L
     ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
   let retTy := lowerImpureType sig.type (some env)
   return (RealLCNFBridge.mkBoxedWrapperDecl? 0 (LeanNative.Runtime.libSymbol base) ps retTy).isSome
+
+/-- H3.2-HOSTED-IO-FS (Slice 37, C4 + C7): verify a hosted IO/FS runtime-shim `pap` target and
+    return its shim symbol (`none` = fail-closed). Enforces `!arch.isFreestandingEmbedded`,
+    `hostedIoFsCalleeAdmitOnArch?`, that every `.unit` param originates from `lcVoid`/`lcErased`
+    with `borrow = false`, exact `hostedIoFsCalleeRetTy`, and `mkBoxedWrapperDecl? (dropUnitArgs := true)`. -/
+def papTargetHostedIoFsShimSymM (base : Lean.Name) (arch : TargetArch) : Lean.CoreM (Option String) := do
+  let env ← getEnv
+  if arch.isFreestandingEmbedded then return none
+  if !LeanNative.Runtime.papHostedIoFsShimTable.contains base then return none
+  let some r := LeanNative.Runtime.hostedIoFsSymOfLCNFName? base | return none
+  let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | return none
+  let paramInfo := sig.params.toList.map fun p =>
+    (p.type.isErased, p.borrow, p.type.consumeMData == .const ``lcVoid [])
+  let some sym := LeanNative.Runtime.hostedIoFsCalleeAdmitOnArch? arch base
+      (LeanNative.Runtime.initReasonOf env base) (some paramInfo)
+    | return none
+  let ps := sig.params.toList.map fun p =>
+    ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
+  let unitOriginOk := (sig.params.toList.zip ps).all fun (ip, wp) =>
+    wp.ty != .unit || ((ip.type.isErased || ip.type.consumeMData == .const ``lcVoid []) && !ip.borrow)
+  if !unitOriginOk then return none
+  let retTy := lowerImpureType sig.type (some env)
+  if retTy != LeanNative.Runtime.hostedIoFsCalleeRetTy r then return none
+  if (RealLCNFBridge.mkBoxedWrapperDecl? 0 sym ps retTy (dropUnitArgs := true)).isNone then return none
+  return some sym
 
 /-- Build a pure `RealBridgeCtx` from `Lean.Environment` and `BridgeState` for `RealLCNFBridge`. -/
 def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : List Lean.Name)
@@ -889,6 +933,19 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
           localCallees := localCallees ++ [(fn, sym)]
           if LeanNative.Runtime.strExtDropsErased r then
             erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-HOSTED-IO-FS (Slice 37, C2 + C4): 15 Wave A hosted-only IO/FS/Process/Sync shims,
+  -- gated on `!arch.isFreestandingEmbedded`, exact `InitReason`, and exact impure `(isErased, borrow, isVoid)`.
+  for fn in calleeSeeds do
+    if let some _ := LeanNative.Runtime.hostedIoFsSymOfLCNFName? fn then
+      if !st.arch.isFreestandingEmbedded && !localCallees.any (fun (n, _) => n == fn) then
+        let paramInfo? ← (do
+          let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+          pure (some (sig.params.toList.map fun p =>
+            (p.type.isErased, p.borrow, p.type.consumeMData == .const ``lcVoid []))))
+        if let some sym := LeanNative.Runtime.hostedIoFsCalleeAdmitOnArch? st.arch fn
+            (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
+          localCallees := localCallees ++ [(fn, sym)]
+          erasedDropCallees := erasedDropCallees ++ [fn]
   let mut papTargets : List (Lean.Name × Nat × Nat) := []
   if st.allowClosures then
     for r in LeanNative.Runtime.ClosureRtSym.all do
@@ -903,10 +960,11 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     let localBase := Nat.max st.papLocalBase localList.length
     let libList := (st.papLibNames?.getD st.libDeclNames).toList
     let shimList := papZeroErasedShimTable
+    let hostedShimList := LeanNative.Runtime.papHostedIoFsShimTable
     for fn in calleeSeeds do
       if !papTargets.any (fun (n, _, _) => n == fn) then
         if let some (tier, base, funId) :=
-            RealLCNFBridge.papTargetFunIdAt? localBase localList libList shimList fn then
+            RealLCNFBridge.papTargetFunIdWithHostedAt? localBase localList libList shimList hostedShimList fn then
           if let some sig ← Lean.Compiler.LCNF.getImpureSignature? base then
             let ps := sig.params.toList.map fun p =>
               ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
@@ -923,8 +981,9 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
                   else pure true
                 else pure false
               | .rtShim => pure (← papTargetShimSymM base).isSome
+              | .hostedIoFsShim => pure (← papTargetHostedIoFsShimSymM base st.arch).isSome
             if targetOk then
-              if let some e := RealLCNFBridge.papTargetEntryWithExtAt? localBase localList libList shimList
+              if let some e := RealLCNFBridge.papTargetEntryWithHostedAt? localBase localList libList shimList hostedShimList
                   (fun n => if n == base then some sig.params.size else none) fn then
                 papTargets := papTargets ++ [e]
   return {
@@ -1138,6 +1197,12 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch)
   return auxDeclStage1DSigClass env arch allowClosures
     (md.params.toList.map (·.type)) impParamTys md.type impRetTy
 
+/-- Pure Stage 1D export/foreign qualification gate (Slice 37 C6):
+    `ignoreExport` is passed `true` ONLY at the `libCopy` callsite (where the declaration is emitted
+    under its private `libSymbol`, never the `@[export]` name); `hasForeign` is ALWAYS unconditional. -/
+def stage1DExportForeignAllowed (ignoreExport hasExport hasForeign : Bool) : Bool :=
+  !((!ignoreExport && hasExport) || hasForeign)
+
 /-- H3.1 Slice 5: whether `decl` lowers as Stage 1D (`allowRcAdt` and not exported assumed by the
     caller). A kernel declaration qualifies by its signature (`declQualifiesForStage1DHeap`), or by
     an admissible heap-free signature together with a heap ADT operation in its body; a
@@ -1146,9 +1211,12 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch)
     (`isBoxedSigSlotExpr`) is a heap slot, as a mono-phase `object`/`tobject` slot already is for a
     synthesised one. -/
 def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch)
-    (allowClosures : Bool := false) (allowBoxed : Bool := false) : Lean.CoreM Bool := do
+    (allowClosures : Bool := false) (allowBoxed : Bool := false)
+    (ignoreExport : Bool := false) : Lean.CoreM Bool := do
   let env ← getEnv
-  if (Lean.getExportNameFor? env decl.name).isSome || LeanNative.Runtime.hasForeignImpl env decl.name then
+  if !stage1DExportForeignAllowed ignoreExport
+      (Lean.getExportNameFor? env decl.name).isSome
+      (LeanNative.Runtime.hasForeignImpl env decl.name) then
     return false
   let bodyHeap := match decl.value with
     | .code c => codeHasHeapAdtOp env c
@@ -1573,7 +1641,7 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
   -- H3.2-S1: boxed-pointer signature slots come with Stage 1D heap lowering: they are only
   -- consulted for a non-exported declaration under `allowRcAdt` that qualifies as Stage 1D.
   let isStage1DHeap ← if allowRcAdt && !isExported then
-      declQualifiesForStage1DHeapM decl arch (allowClosures && allowRcAdt) (allowBoxed := true)
+      declQualifiesForStage1DHeapM decl arch (allowClosures && allowRcAdt) (allowBoxed := true) (ignoreExport := libCopy)
     else pure false
   let closuresOn := allowClosures && isStage1DHeap
   checkEnvConstSignatureM env decl.name arch isExported isStage1DHeap closuresOn (allowBoxed := true)

@@ -17,6 +17,21 @@ extern lean_obj_res lean_string_utf8_extract_fast(b_lean_obj_arg a0, b_lean_obj_
 extern lean_obj_res lean_io_mono_ms_now(void);
 extern lean_obj_res lean_io_mono_nanos_now(void);
 extern uint32_t lean_internal_get_hardware_concurrency(lean_obj_arg a0);
+extern lean_obj_res lean_get_stdout(void);
+extern lean_obj_res lean_get_stderr(void);
+extern lean_obj_res lean_io_prim_handle_mk(b_lean_obj_arg a0, uint8_t a1);
+extern lean_obj_res lean_io_prim_handle_read(b_lean_obj_arg a0, size_t a1);
+extern lean_obj_res lean_io_realpath(lean_obj_arg a0);
+extern lean_obj_res lean_io_metadata(b_lean_obj_arg a0);
+extern lean_obj_res lean_io_exit(uint8_t a0);
+extern lean_obj_res lean_io_basemutex_new(void);
+extern lean_obj_res lean_io_basemutex_lock(b_lean_obj_arg a0);
+extern uint8_t lean_io_basemutex_try_lock(b_lean_obj_arg a0);
+extern lean_obj_res lean_io_basemutex_unlock(b_lean_obj_arg a0);
+extern lean_obj_res lean_io_condvar_new(void);
+extern lean_obj_res lean_io_condvar_wait(b_lean_obj_arg a0, b_lean_obj_arg a1);
+extern lean_obj_res lean_io_condvar_notify_one(b_lean_obj_arg a0);
+extern lean_obj_res lean_io_condvar_notify_all(b_lean_obj_arg a0);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0);
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0);
@@ -96,6 +111,21 @@ LEAN_EXPORT uint8_t lean_native_rt_byte_array_get(b_lean_obj_arg a0, b_lean_obj_
 LEAN_EXPORT lean_obj_res lean_native_rt_array_get(b_lean_obj_arg a0, b_lean_obj_arg a1, b_lean_obj_arg a2);
 LEAN_EXPORT uint32_t lean_native_rt_uint32_of_nat(b_lean_obj_arg a0);
 LEAN_EXPORT uint32_t lean_native_rt_uint32_of_nat_mk(lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_get_stdout(void);
+LEAN_EXPORT lean_obj_res lean_native_rt_get_stderr(void);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_prim_handle_mk(b_lean_obj_arg a0, uint8_t a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_prim_handle_read(b_lean_obj_arg a0, size_t a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_realpath(lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_metadata(b_lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_exit(uint8_t a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_basemutex_new(void);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_basemutex_lock(b_lean_obj_arg a0);
+LEAN_EXPORT uint8_t lean_native_rt_io_basemutex_try_lock(b_lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_basemutex_unlock(b_lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_new(void);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_wait(b_lean_obj_arg a0, b_lean_obj_arg a1);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_notify_one(b_lean_obj_arg a0);
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_notify_all(b_lean_obj_arg a0);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }
@@ -175,6 +205,21 @@ LEAN_EXPORT uint8_t lean_native_rt_byte_array_get(b_lean_obj_arg a0, b_lean_obj_
 LEAN_EXPORT lean_obj_res lean_native_rt_array_get(b_lean_obj_arg a0, b_lean_obj_arg a1, b_lean_obj_arg a2) { return lean_array_get(a0, a1, a2); }
 LEAN_EXPORT uint32_t lean_native_rt_uint32_of_nat(b_lean_obj_arg a0) { return lean_uint32_of_nat(a0); }
 LEAN_EXPORT uint32_t lean_native_rt_uint32_of_nat_mk(lean_obj_arg a0) { return lean_uint32_of_nat_mk(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_get_stdout(void) { return lean_get_stdout(); }
+LEAN_EXPORT lean_obj_res lean_native_rt_get_stderr(void) { return lean_get_stderr(); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_prim_handle_mk(b_lean_obj_arg a0, uint8_t a1) { return lean_io_prim_handle_mk(a0, a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_prim_handle_read(b_lean_obj_arg a0, size_t a1) { return lean_io_prim_handle_read(a0, a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_realpath(lean_obj_arg a0) { return lean_io_realpath(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_metadata(b_lean_obj_arg a0) { return lean_io_metadata(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_exit(uint8_t a0) { return lean_io_exit(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_basemutex_new(void) { return lean_io_basemutex_new(); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_basemutex_lock(b_lean_obj_arg a0) { return lean_io_basemutex_lock(a0); }
+LEAN_EXPORT uint8_t lean_native_rt_io_basemutex_try_lock(b_lean_obj_arg a0) { return lean_io_basemutex_try_lock(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_basemutex_unlock(b_lean_obj_arg a0) { return lean_io_basemutex_unlock(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_new(void) { return lean_io_condvar_new(); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_wait(b_lean_obj_arg a0, b_lean_obj_arg a1) { return lean_io_condvar_wait(a0, a1); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_notify_one(b_lean_obj_arg a0) { return lean_io_condvar_notify_one(a0); }
+LEAN_EXPORT lean_obj_res lean_native_rt_io_condvar_notify_all(b_lean_obj_arg a0) { return lean_io_condvar_notify_all(a0); }
 
 #ifdef __cplusplus
 }

@@ -48,6 +48,14 @@
    - Mode 2 (Direct `-lleanshared` without `lean_native_rt.o`, Priority 2 `@lean_alloc_object` +
      `align8` + trailing-word zeroing + `m_cs_sz = align8(sz)` + `@lean_free_object`)
    - Mode 3 (Standalone: NO `libleanshared.so`, NO `lean_native_rt.o`, Priority 3 `@malloc`/`@free`)
+14. H3.2-HOSTED-IO-FS (Slice 37): fifteen Wave A direct exported `libleanshared.so` forwarders
+   (`get_stdout`, `get_stderr`, `io_prim_handle_mk`, `io_prim_handle_read`, `io_realpath`,
+   `io_metadata`, `io_exit`, `io_basemutex_{new,lock,try_lock,unlock}`,
+   `io_condvar_{new,wait,notify_one,notify_all}`). Live C ABI & `@lean_native_dec_obj` teardown
+   probes check `getStdout`/`getStderr`, `realPath` ok + error path (verifying owned `fname` RC
+   returns to its starting value after teardown), `Handle.mk`/`read` ok + error path, `metadata`
+   ok + error path, `BaseMutex` lock/tryLock/unlock, `Condvar` new/notifyOne/notifyAll + `wait`
+   prototype, and `IO.Process.exit` prototype + `nm`/`nm -D` export.
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -86,6 +94,7 @@ PROBE_C = r"""
 #include <string.h>
 #include <stdlib.h>
 void lean_initialize_runtime_module(void);
+lean_obj_res initialize_Init_System_IO(uint8_t builtin);
 lean_obj_res lean_system_platform_nbits(lean_obj_arg);
 uint64_t lean_expr_mk_data(uint64_t, lean_obj_arg, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t);
 uint64_t lean_level_mk_data(uint64_t, lean_obj_arg, uint8_t, uint8_t);
@@ -458,6 +467,87 @@ int main(void) {
     if (lean_native_rt_uint32_of_nat_mk(lean_box(99)) != 99u ||
         lean_native_rt_uint32_of_nat_mk(bn1) != 42u || !lean_is_exclusive(bn1)) return 99;
     lean_native_dec_obj(bn1, 1);
+  }
+  /* Slice 37 (H3.2-HOSTED-IO-FS): live C ABI & @lean_native_dec_obj teardown probes for all 15 Wave A shims. */
+  {
+    lean_object *io_init = initialize_Init_System_IO(1);
+    if (lean_io_result_is_error(io_init)) return 100;
+    lean_native_dec_obj(io_init, 1);
+    /* 1. getStdout / getStderr */
+    lean_object *st_out = lean_native_rt_get_stdout();
+    lean_object *st_err = lean_native_rt_get_stderr();
+    if (lean_is_scalar(st_out) || lean_ptr_tag(st_out) > LeanMaxCtorTag) return 101;
+    if (lean_is_scalar(st_err) || lean_ptr_tag(st_err) > LeanMaxCtorTag) return 102;
+    lean_native_dec_obj(st_out, 1);
+    lean_native_dec_obj(st_err, 1);
+    /* 2. IO.FS.realPath (owned fname!): success path AND error path verifying RC returns to starting value */
+    lean_object *rp_ok_arg = lean_mk_string("/tmp");
+    lean_inc_ref(rp_ok_arg); /* RC = 2 */
+    lean_object *rp_ok_res = lean_native_rt_io_realpath(rp_ok_arg); /* consumes 1 ref -> RC = 1 */
+    if (lean_io_result_is_error(rp_ok_res) || !lean_is_exclusive(rp_ok_arg)) return 103;
+    lean_native_dec_obj(rp_ok_res, 1);
+    lean_native_dec_obj(rp_ok_arg, 1);
+    lean_object *rp_err_arg = lean_mk_string("/nonexistent_s37_probe_path_xyz_999");
+    lean_inc_ref(rp_err_arg); /* starting RC = 2 (we hold 1 ref, pass 1 owned ref to realPath) */
+    lean_object *rp_err_res = lean_native_rt_io_realpath(rp_err_arg);
+    if (!lean_io_result_is_error(rp_err_res)) return 104;
+    lean_native_dec_obj(rp_err_res, 1);
+    /* After releasing the IO.Error result, rp_err_arg's RC must return to 1 (our retained ref)! */
+    if (!lean_is_exclusive(rp_err_arg)) return 105;
+    lean_native_dec_obj(rp_err_arg, 1);
+    /* 3. IO.FS.Handle.mk + Handle.read + System.FilePath.metadata (ok + error paths) */
+    const char *tmp_path = "/tmp/s37_abi_probe_fixture.txt";
+    FILE *fp = fopen(tmp_path, "wb");
+    if (!fp) return 106;
+    if (fwrite("hello_s37", 1, 9, fp) != 9) { fclose(fp); return 107; }
+    fclose(fp);
+    lean_object *p_ok = lean_mk_string(tmp_path);
+    lean_object *h_res = lean_native_rt_io_prim_handle_mk(p_ok, 0 /* read */);
+    if (lean_io_result_is_error(h_res) || !lean_is_exclusive(p_ok)) return 108;
+    lean_object *h_obj = lean_io_result_get_value(h_res);
+    lean_object *rd_res = lean_native_rt_io_prim_handle_read(h_obj, 5);
+    if (lean_io_result_is_error(rd_res)) return 109;
+    lean_object *rd_ba = lean_io_result_get_value(rd_res);
+    if (lean_sarray_size(rd_ba) != 5 || memcmp(lean_sarray_cptr(rd_ba), "hello", 5) != 0) return 110;
+    lean_native_dec_obj(rd_res, 1);
+    lean_native_dec_obj(h_res, 1);
+    lean_object *md_res = lean_native_rt_io_metadata(p_ok);
+    if (lean_io_result_is_error(md_res) || !lean_is_exclusive(p_ok)) return 111;
+    lean_native_dec_obj(md_res, 1);
+    lean_native_dec_obj(p_ok, 1);
+    remove(tmp_path);
+    lean_object *p_bad = lean_mk_string("/nonexistent_s37_handle_xyz_999");
+    lean_object *h_err = lean_native_rt_io_prim_handle_mk(p_bad, 0);
+    if (!lean_io_result_is_error(h_err)) return 112;
+    lean_native_dec_obj(h_err, 1);
+    if (!lean_is_exclusive(p_bad)) return 122;
+    lean_object *md_err = lean_native_rt_io_metadata(p_bad);
+    if (!lean_io_result_is_error(md_err)) return 113;
+    lean_native_dec_obj(md_err, 1);
+    if (!lean_is_exclusive(p_bad)) return 123;
+    lean_native_dec_obj(p_bad, 1);
+    /* 4. Std.BaseMutex (new / tryLock / unlock / lock / unlock + dec_obj external teardown) */
+    lean_object *mtx = lean_native_rt_io_basemutex_new();
+    if (lean_is_scalar(mtx) || lean_ptr_tag(mtx) != LeanExternal) return 114;
+    if (lean_native_rt_io_basemutex_try_lock(mtx) != 1 || !lean_is_exclusive(mtx)) return 115;
+    if (lean_native_rt_io_basemutex_try_lock(mtx) != 0) return 116;
+    lean_object *u1 = lean_native_rt_io_basemutex_unlock(mtx);
+    lean_object *u2 = lean_native_rt_io_basemutex_lock(mtx);
+    lean_object *u3 = lean_native_rt_io_basemutex_unlock(mtx);
+    if (u1 != lean_box(0) || u2 != lean_box(0) || u3 != lean_box(0) || !lean_is_exclusive(mtx)) return 117;
+    lean_native_dec_obj(mtx, 1);
+    /* 5. Std.Condvar (new / notifyOne / notifyAll + wait signature check + dec_obj external teardown) */
+    lean_object *cv = lean_native_rt_io_condvar_new();
+    if (lean_is_scalar(cv) || lean_ptr_tag(cv) != LeanExternal) return 118;
+    lean_object *u4 = lean_native_rt_io_condvar_notify_one(cv);
+    lean_object *u5 = lean_native_rt_io_condvar_notify_all(cv);
+    if (u4 != lean_box(0) || u5 != lean_box(0) || !lean_is_exclusive(cv)) return 119;
+    lean_obj_res (*wait_fn)(b_lean_obj_arg, b_lean_obj_arg) = lean_native_rt_io_condvar_wait;
+    if (!wait_fn) return 120;
+    lean_native_dec_obj(cv, 1);
+    /* 6. IO.Process.exit signature check (noreturn; symbol also verified by nm + nm -D) */
+    lean_obj_res (*exit_fn)(uint8_t) = lean_native_rt_io_exit;
+    if (!exit_fn) return 121;
   }
   puts("ABI_PROBE_OK");
   return 0;

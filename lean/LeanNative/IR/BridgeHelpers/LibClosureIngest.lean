@@ -74,7 +74,8 @@ def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome ||
   (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome ||
-  (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome
+  (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome ||
+  (LeanNative.Runtime.hostedIoFsRuntimeCalleeShim? fn).isSome
 
 /-- `fn` is a library copy candidate: not a module declaration, not a shim, and `leanBody`. -/
 def libCopyCandidate (env : Environment) (localSet : Array Name) (fn : Name) : Bool :=

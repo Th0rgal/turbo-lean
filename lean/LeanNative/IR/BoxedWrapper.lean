@@ -60,7 +60,7 @@ def WParam.decBox (p : WParam) : Bool := p.cls == .heap
 /-- Type of the boxed value the wrapper receives or returns for an unboxed type. -/
 def boxedTyOf (ty : LNIRType) : LNIRType :=
   match boxClsOf ty with
-  | .obj => if ty == .unit then .taggedPtr else ty
+  | .obj => match ty with | .unit => .taggedPtr | _ => ty
   | .tagged => .taggedPtr
   | .heap => .objPtr
 
@@ -88,28 +88,46 @@ def wrapperBoxExpr (r : VarId) (retTy : LNIRType) : LNIRExpr :=
   | .obj => .scalar (.var r)
   | _ => .boxScalar r retTy
 
-/-- Body of the wrapper of `fSym` with parameters `ps` and result type `retTy`. -/
-def boxedWrapperBody (fSym : String) (ps : List WParam) (retTy : LNIRType) : LNIRCode :=
+/-- Call argument variable IDs for the wrapped call: `[n, n+1, ..., 2n-1]` by default
+    (`dropUnitArgs = false`), or with `.unit` (`lcVoid`/`lcErased`) parameters filtered out
+    (`dropUnitArgs = true`, Slice 37 C7) while preserving every original variable ID `n + i`. -/
+def boxedWrapperCallArgs (ps : List WParam) (dropUnitArgs : Bool := false) : List VarId :=
+  let n := ps.length
+  if dropUnitArgs then
+    ((List.range n).zip ps).filterMap fun (i, p) =>
+      match p.ty with | .unit => none | _ => some (n + i)
+  else
+    (List.range n).map (n + ·)
+
+/-- Body of the wrapper of `fSym` with parameters `ps` and result type `retTy`.
+    With `dropUnitArgs = true` (Slice 37 C7), keeps full wrapper arity `ps.length`, original
+    unboxed variable IDs `n + i`, and `wrapBorrowDec` indices, filtering only the call's argument
+    list to omit `.unit` (`lcVoid`/`lcErased`) arguments. -/
+def boxedWrapperBody (fSym : String) (ps : List WParam) (retTy : LNIRType)
+    (dropUnitArgs : Bool := false) : LNIRCode :=
   let n := ps.length
   wrapUnbox n 0 ps
-    (.letBind (2 * n) retTy (.call fSym ((List.range n).map (n + ·)) retTy false)
+    (.letBind (2 * n) retTy (.call fSym (boxedWrapperCallArgs ps dropUnitArgs) retTy false)
       (wrapBorrowDec 0 ps
         (.letBind (2 * n + 1) (boxedTyOf retTy) (wrapperBoxExpr (2 * n) retTy) (.ret (2 * n + 1)))))
 
 /-- The `closureBoxedSym funId` declaration wrapping `fSym`. -/
-def mkBoxedWrapperDecl (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType) : LNIRDecl where
+def mkBoxedWrapperDecl (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType)
+    (dropUnitArgs : Bool := false) : LNIRDecl where
   name := closureBoxedSym funId
   params := (List.range ps.length).zip ps |>.map fun (i, p) =>
     { id := i, name := s!"x_{i}", ty := boxedTyOf p.ty, borrow := false }
   retTy := boxedTyOf retTy
-  body := boxedWrapperBody fSym ps retTy
+  body := boxedWrapperBody fSym ps retTy dropUnitArgs
   assurance := .tested
 
-/-- Fail-closed wrapper construction: `none` on an arity outside `1..65535` or an unsupported type. -/
-def mkBoxedWrapperDecl? (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType) :
-    Option LNIRDecl :=
-  if 0 < ps.length && ps.length ≤ 65535 && ps.all (boxedWrapperTyOk ·.ty) && boxedWrapperTyOk retTy then
-    some (mkBoxedWrapperDecl funId fSym ps retTy)
+/-- Fail-closed wrapper construction: `none` on an arity outside `1..65535`, an unsupported type,
+    or (when `dropUnitArgs = true`) a `.unit` parameter with `decAfter = true`. -/
+def mkBoxedWrapperDecl? (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType)
+    (dropUnitArgs : Bool := false) : Option LNIRDecl :=
+  if 0 < ps.length && ps.length ≤ 65535 && ps.all (boxedWrapperTyOk ·.ty) &&
+     (boxedWrapperTyOk retTy && (!dropUnitArgs || ps.all fun p => match p.ty with | .unit => !p.decAfter | _ => true)) then
+    some (mkBoxedWrapperDecl funId fSym ps retTy dropUnitArgs)
   else none
 
 /-- The local declaration a `pap` target names: `F` itself, or `F` for `F._boxed` when `F` is local. -/
@@ -189,5 +207,44 @@ def papTargetEntryWithExt? (localNames libNames shimNames : List Lean.Name)
     (arityOf : Lean.Name → Option Nat) (fn : Lean.Name) :
     Option (Lean.Name × Nat × Nat) :=
   papTargetEntryWithExtAt? localNames.length localNames libNames shimNames arityOf fn
+
+/-- H3.2-HOSTED-IO-FS (Slice 37): 4-tier closure table owner, preserving Tiers 0–2 bit-for-bit
+    and appending Tier 3 (`hostedIoFsShim`) for hosted IO/FS shims with dropped `lcVoid`/`lcErased`. -/
+inductive PapTargetTier4 where
+  | localDecl
+  | libCopy
+  | rtShim
+  | hostedIoFsShim
+  deriving DecidableEq, Repr, BEq, Inhabited
+
+/-- H3.2-HOSTED-IO-FS (Slice 37): 4-tier disjoint `funId` assignment with explicit `localBase`.
+    * Tiers 0–2 agree bit-for-bit with `papTargetFunIdAt?`.
+    * Tier 3 (`hostedIoFsShim`): `localBase + shimNames.length + libNames.length + hostedShimNames.idxOf base`. -/
+def papTargetFunIdWithHostedAt? (localBase : Nat)
+    (localNames libNames shimNames hostedShimNames : List Lean.Name)
+    (fn : Lean.Name) : Option (PapTargetTier4 × Lean.Name × Nat) :=
+  match papTargetFunIdAt? localBase localNames libNames shimNames fn with
+  | some (.localDecl, base, fid) => some (.localDecl, base, fid)
+  | some (.libCopy,   base, fid) => some (.libCopy,   base, fid)
+  | some (.rtShim,    base, fid) => some (.rtShim,    base, fid)
+  | none =>
+    match papTargetBase? hostedShimNames fn with
+    | some base =>
+      some (.hostedIoFsShim, base,
+            localBase + shimNames.length + libNames.length + hostedShimNames.idxOf base)
+    | none => none
+
+/-- H3.2-HOSTED-IO-FS (Slice 37): 4-tier `(fn, funId, arity)` entry for `ctx.papTargets`, keeping
+    full impure arity (`0 < arity ≤ 65535`) and aliasing `F` and `F._boxed`. -/
+def papTargetEntryWithHostedAt? (localBase : Nat)
+    (localNames libNames shimNames hostedShimNames : List Lean.Name)
+    (arityOf : Lean.Name → Option Nat) (fn : Lean.Name) :
+    Option (Lean.Name × Nat × Nat) :=
+  match papTargetFunIdWithHostedAt? localBase localNames libNames shimNames hostedShimNames fn with
+  | none => none
+  | some (_, base, funId) =>
+    match arityOf base with
+    | none => none
+    | some arity => if 0 < arity && arity ≤ 65535 then some (fn, funId, arity) else none
 
 end LeanNative.IR.RealLCNFBridge
