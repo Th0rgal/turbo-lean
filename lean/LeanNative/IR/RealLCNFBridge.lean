@@ -1376,7 +1376,7 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
             if ctx.hasSiblingEntry cur then
               match ctx.findSiblingCtor? cur cidx with
               | some nextC => .ok (some nextC)
-              | none => .error s!"[lean-native] setTag {cidx} out of range for `{cur}`"
+              | none => .ok none
             else .ok none
           | none => .ok none
         let st1 := st.setActiveCtorOpt objVid nextCtor?

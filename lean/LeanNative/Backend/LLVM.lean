@@ -1751,6 +1751,87 @@ def emitDeclLLVM (optimized : Bool) (d : LNIRDecl) (target : TargetArch := .x86_
     s!"define dso_local {retTypeStr} @{fnSym}({paramSigStr}) {fnAttr} \{\nentry:"
   ] ++ allocaLines ++ evmScratchLines ++ storeArgLines ++ finalState.lines ++ ["}"])
 
+/-- Slice 32: `extern_weak` declaration of Lean's `lean_dec_ref_cold`, resolved to `libleanshared`
+    in hosted builds and `null` (fail-closed `@abort`) in standalone builds. -/
+def decRefColdDecl : String :=
+  "declare extern_weak void @lean_dec_ref_cold(ptr)"
+
+/-- Slice 32: LLVM IR lines of `@lean_native_dec_obj(ptr %o, i64 %c)`.
+    When `rc == c` reaches 0, dispatches on byte 7 (`m_tag`):
+    * `m_tag ≤ 243` (`LeanMaxCtorTag` in `lean.h`): decrement object fields and call `@lean_native_free_obj`.
+    * `m_tag > 243` (non-ctor runtime objects: `LeanPromise 244`, `Closure 245`, `Array 246`,
+      `StructArray 247`, `ScalarArray`/`ByteArray 248`, `String 249`, `LeanMPZ 250`, …):
+      restore `m_rc = 1` (`store i32 1, ptr %o, align 4`, satisfying `lean_dec_ref_cold`'s
+      precondition even when `c > 1`) and delegate to `@lean_dec_ref_cold(ptr %o)` (fail-closed
+      `@abort` when no Lean runtime is linked). -/
+def decObjFnLines (attr : String) : List String := [
+  s!"define weak_odr dso_local void @lean_native_dec_obj(ptr %o, i64 %c) {attr} \{",
+  "entry:",
+  "  %nul = icmp eq ptr %o, null",
+  "  br i1 %nul, label %done, label %chk",
+  "chk:",
+  "  %pi = ptrtoint ptr %o to i64",
+  "  %tb = and i64 %pi, 1",
+  "  %imm = icmp ne i64 %tb, 0",
+  "  br i1 %imm, label %done, label %rc",
+  "rc:",
+  "  %r = load i32, ptr %o, align 4",
+  "  %pos = icmp sgt i32 %r, 0",
+  "  br i1 %pos, label %sub, label %done",
+  "sub:",
+  "  %cbig = icmp ugt i64 %c, 4294967295",
+  "  br i1 %cbig, label %over, label %cmp",
+  "cmp:",
+  "  %c32 = trunc i64 %c to i32",
+  "  %live = icmp ugt i32 %r, %c32",
+  "  br i1 %live, label %keep, label %last",
+  "keep:",
+  "  %nr = sub i32 %r, %c32",
+  "  store i32 %nr, ptr %o, align 4",
+  "  br label %done",
+  "last:",
+  "  %eq = icmp eq i32 %r, %c32",
+  "  br i1 %eq, label %rel, label %over",
+  "over:",
+  "  call void @abort()",
+  "  unreachable",
+  "rel:",
+  "  %tga = getelementptr inbounds i8, ptr %o, i64 7",
+  "  %t8 = load i8, ptr %tga, align 1",
+  "  %is_ctor = icmp ule i8 %t8, 243",
+  "  br i1 %is_ctor, label %ctor_rel, label %non_ctor",
+  "non_ctor:",
+  "  store i32 1, ptr %o, align 4",
+  "  %has_cold = icmp ne ptr @lean_dec_ref_cold, null",
+  "  br i1 %has_cold, label %call_cold, label %over",
+  "call_cold:",
+  "  call void @lean_dec_ref_cold(ptr %o)",
+  "  br label %done",
+  "ctor_rel:",
+  "  %ota = getelementptr inbounds i8, ptr %o, i64 6",
+  "  %n8 = load i8, ptr %ota, align 1",
+  "  %n = zext i8 %n8 to i64",
+  "  br label %loop",
+  "loop:",
+  "  %i = phi i64 [ 0, %ctor_rel ], [ %i1, %body ]",
+  "  %more = icmp ult i64 %i, %n",
+  "  br i1 %more, label %body, label %free",
+  "body:",
+  "  %w = shl i64 %i, 3",
+  "  %off = add i64 %w, 8",
+  "  %fa = getelementptr inbounds i8, ptr %o, i64 %off",
+  "  %f = load ptr, ptr %fa, align 8",
+  "  call void @lean_native_dec_obj(ptr %f, i64 1)",
+  "  %i1 = add i64 %i, 1",
+  "  br label %loop",
+  "free:",
+  "  call void @lean_native_free_obj(ptr %o)",
+  "  br label %done",
+  "done:",
+  "  ret void",
+  "}"
+]
+
 /-- Emit self-contained `weak_odr` runtime and C ABI benchmark kernels in LLVM 18 opaque-pointer IR. -/
 def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64) : String :=
   let attr := if optimized then "#0" else "#1"
@@ -2043,7 +2124,8 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
       "declare i256 @llvm.ctlz.i256(i256, i1 immarg) #2\ndeclare void @llvm.trap()",
       "declare void @lean_native_evm_sload(ptr, ptr, ptr)\ndeclare void @lean_native_evm_sstore(ptr, ptr, ptr)\ndeclare i64 @lean_native_trm_matryoshka_parity_u64(i64)",
       (if target.isILP32 then "declare noalias ptr @malloc(i32 noundef)" else "declare noalias ptr @malloc(i64 noundef)") ++
-        "\ndeclare void @free(ptr noundef)\ndeclare void @abort() noreturn nounwind\ndeclare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)"
+        "\ndeclare void @free(ptr noundef)\ndeclare void @abort() noreturn nounwind\n" ++ decRefColdDecl ++
+        "\ndeclare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)"
     ],
     mkU256LimbOpFn "lean_native_u256_uadd_limbs" "uadd",
     mkU256LimbOpFn "lean_native_u256_usub_limbs" "usub",
@@ -2065,26 +2147,9 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
       "  %ot = getelementptr inbounds i8, ptr %o, i64 6\n  %n8 = trunc i32 %nobjs to i8\n  store i8 %n8, ptr %ot, align 1\n" ++
       "  %tg = getelementptr inbounds i8, ptr %o, i64 7\n  %t8 = trunc i32 %tag to i8\n  store i8 %t8, ptr %tg, align 1\n" ++
       "  ret ptr %o\n}",
-    -- H3.1 (C3.2 / C4.2 / C5): stock `lean_ctor_object` helpers. `dec_obj` releases the object
-    -- fields of a ctor reaching `rc = 0` (sticky/persistent `rc ≤ 0` objects are never touched).
+    -- H3.1 (C3.2 / C4.2 / C5) / H3.2 (Slice 32): stock `lean_ctor_object` & non-ctor release.
     s!"define weak_odr dso_local void @lean_native_free_obj(ptr %o) {attr} \{\nentry:\n  call void @free(ptr %o)\n  ret void\n}",
-    s!"define weak_odr dso_local void @lean_native_dec_obj(ptr %o, i64 %c) {attr} \{\nentry:\n" ++
-      "  %nul = icmp eq ptr %o, null\n  br i1 %nul, label %done, label %chk\n" ++
-      "chk:\n  %pi = ptrtoint ptr %o to i64\n  %tb = and i64 %pi, 1\n  %imm = icmp ne i64 %tb, 0\n  br i1 %imm, label %done, label %rc\n" ++
-      "rc:\n  %r = load i32, ptr %o, align 4\n  %pos = icmp sgt i32 %r, 0\n  br i1 %pos, label %sub, label %done\n" ++
-      -- Unsigned, fail-closed, matching `HeapState.decRefObjFuel`: `count < rc` decrements, `count == rc`
-      -- releases, `count > rc` (an over-release, including a `count` that does not fit in 32 bits) aborts.
-      "sub:\n  %cbig = icmp ugt i64 %c, 4294967295\n  br i1 %cbig, label %over, label %cmp\n" ++
-      "cmp:\n  %c32 = trunc i64 %c to i32\n  %live = icmp ugt i32 %r, %c32\n  br i1 %live, label %keep, label %last\n" ++
-      "keep:\n  %nr = sub i32 %r, %c32\n  store i32 %nr, ptr %o, align 4\n  br label %done\n" ++
-      "last:\n  %eq = icmp eq i32 %r, %c32\n  br i1 %eq, label %rel, label %over\n" ++
-      "over:\n  call void @abort()\n  unreachable\n" ++
-      "rel:\n  %ota = getelementptr inbounds i8, ptr %o, i64 6\n  %n8 = load i8, ptr %ota, align 1\n  %n = zext i8 %n8 to i64\n  br label %loop\n" ++
-      "loop:\n  %i = phi i64 [ 0, %rel ], [ %i1, %body ]\n  %more = icmp ult i64 %i, %n\n  br i1 %more, label %body, label %free\n" ++
-      "body:\n  %w = shl i64 %i, 3\n  %off = add i64 %w, 8\n  %fa = getelementptr inbounds i8, ptr %o, i64 %off\n" ++
-      "  %f = load ptr, ptr %fa, align 8\n  call void @lean_native_dec_obj(ptr %f, i64 1)\n  %i1 = add i64 %i, 1\n  br label %loop\n" ++
-      "free:\n  call void @lean_native_free_obj(ptr %o)\n  br label %done\n" ++
-      "done:\n  ret void\n}",
+    String.intercalate "\n" (decObjFnLines attr),
     s!"define weak_odr dso_local void @lean_native_ctor_set(ptr %o, i64 %i, ptr %v) {attr} \{\nentry:\n" ++
       "  %w = shl i64 %i, 3\n  %off = add i64 %w, 8\n  %a = getelementptr inbounds i8, ptr %o, i64 %off\n  store ptr %v, ptr %a, align 8\n  ret void\n}",
     s!"define weak_odr dso_local void @lean_native_ctor_set_scalar(ptr %o, i64 %i, i64 %v) {attr} \{\nentry:\n" ++
@@ -2682,17 +2747,19 @@ def checkFreestandingModule (m : LNIRModule) (target : TargetArch := .x86_64) : 
 
 /-- Minimal pure LLVM intrinsic declarations for freestanding embedded emission (zero `@malloc`, zero `@free`,
     zero `@lean_alloc_ctor`, zero `@lean_native_inc`/`dec`, zero hosted runtime helpers). -/
+def emitFreestandingIntrinsicLines : List String := [
+  "; --- LeanNative Freestanding Intrinsics (zero heap / zero runtime) ---",
+  "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64) #2",
+  "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64) #2",
+  "declare { i256, i1 } @llvm.uadd.with.overflow.i256(i256, i256) #2",
+  "declare { i256, i1 } @llvm.usub.with.overflow.i256(i256, i256) #2",
+  "declare { i256, i1 } @llvm.umul.with.overflow.i256(i256, i256) #2",
+  "declare i256 @llvm.ctlz.i256(i256, i1 immarg) #2",
+  "declare void @llvm.trap()"
+]
+
 def emitFreestandingIntrinsics : String :=
-  String.intercalate "\n" [
-    "; --- LeanNative Freestanding Intrinsics (zero heap / zero runtime) ---",
-    "declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64) #2",
-    "declare { i64, i1 } @llvm.usub.with.overflow.i64(i64, i64) #2",
-    "declare { i256, i1 } @llvm.uadd.with.overflow.i256(i256, i256) #2",
-    "declare { i256, i1 } @llvm.usub.with.overflow.i256(i256, i256) #2",
-    "declare { i256, i1 } @llvm.umul.with.overflow.i256(i256, i256) #2",
-    "declare i256 @llvm.ctlz.i256(i256, i1 immarg) #2",
-    "declare void @llvm.trap()"
-  ]
+  String.intercalate "\n" emitFreestandingIntrinsicLines
 
 def emitLLVMModule (optimized : Bool) (m : LNIRModule) (target : TargetArch := .x86_64)
     (isaOverride? : Option IsaLevel := none) (wasmSimd128 : Bool := false)

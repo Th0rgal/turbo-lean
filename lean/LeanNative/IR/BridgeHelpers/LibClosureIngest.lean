@@ -143,7 +143,7 @@ def collectLibClosureM (decl : Decl .impure) (localDeclNames : Array Name) (arch
     for m in members do
       if let .code c := m.value then papBases := addPapBases papBases c
     for b in papBases do
-      if !(← papTargetLibWrapperOkM b) then return none
+      if !(← papTargetLibWrapperOkM b arch) then return none
   let mut lowered : List LNIRDecl := []
   let mut entries : List LeanNative.Runtime.LibEntry := []
   for m in members do
