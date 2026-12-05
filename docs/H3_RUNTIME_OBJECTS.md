@@ -2021,6 +2021,57 @@ Measured on pinned `con-leche` (onto Slice 29 `2e86176a`):
 - `std_init_data`: unchanged (`rejected` 1,355, `lowered_unproved` 284, ceiling 284); only the
   bridge source digest moves.
 
+**Slice 31 (`H3.2-PANIC-DEFAULTS`, nullary and `obj` `panicCore` defaults).** Every declaration that
+reaches `Lean.addMacroScope` was rejected by the Slice 26 default gate, which admitted only `Nat` and
+`String` literal defaults. The closure has two other default shapes:
+`panic._at_..extractImported.spec_0` (default `Lean.instInhabitedMacroScopesView`, a full application
+of LCNF type `obj`) and `panic._at_..assembleParts.spec_0` (default `ctor_0[Lean.Name.anonymous._impl]`,
+result `tobj`). Neither the default gate's guarantee (`lean_inc` on a real heap object or a tagged
+scalar) nor the bridge's lowering of a nullary constructor (the untagged word `cidx`) allowed either.
+
+1. **`obj` defaults (`RealBridgeCtxAndSlices.lean`).** `checkPanicDefaultsM` also admits a binder whose
+   LCNF type is exactly `obj` (never a tagged scalar, unlike `tobj`) when `panicObjDefaultOk` holds: a
+   constructor with arguments and fields (a fresh heap object), a full application, or a `String`
+   literal. The call keeps `lean_native_rt_panic_fn_borrowed`, so Slice 26's soundness is unchanged.
+   A `tobj` call result, a parameter, a boxed scalar and a nullary constructor stay rejected.
+2. **Nullary defaults (`IR/BridgeHelpers/PanicNullaryFusion.lean`, trusted pre-pass).**
+   `fusePanicNullaryCode` runs after `PtrEqFusion` and rewrites `panicCore ◾ d msg` to the synthetic
+   callee `panicNullaryCallee d msg` (runtime arguments only, so no erased drop) **only** when `d` is
+   bound in scope by a `cidx = 0` nullary constructor with no scalar fields (`panicNullaryCtorOk`).
+   `cidx > 0` (`TT2.a`, untagged word `1`) is never fused and stays rejected by the default gate.
+3. **Derived shim (`Runtime/PanicRuntime.lean`, `PanicLowering.lean`).**
+   `lean_native_rt_panic_fn_nullary(b_lean_obj_arg a0, lean_obj_arg msg)` calls
+   `lean_panic_fn(lean_box(0), msg)` and returns `a0` unchanged (no `lean_inc`: the bridge word `0`
+   is not a heap pointer). `rtPanicFnNullary` accepts only `[.u64 0, .objPtr m]`, `dec`s `m` and
+   returns `.u64 0`. The admission loop maps the fused callee to the shim only when `panicCore`
+   itself passes `panicCalleeAdmit?` under its pinned impure borrows, and the call-site checks
+   require 2 runtime arguments, `panicRetTyOk` and no unboxing (`codeUnboxes`).
+   `h3_runtime_sig_check.py` probes the shim (NULL default returned, message consumed) and
+   `lean_native_rt.c` is regenerated (+2 lines).
+
+`Proofs/H3/PanicDefaultsBridge.lean` (33 theorems, 33/33 strict-proofs; AxiomAudit 1,672 → 1,705;
+CertChecker; `ci_verify.sh`) proves `funcsRel` and `lowerRealLCNFDecl_sound_{panicNullary,
+rt_panicNullary, lib_rt_panicNullary}`, the shim spec and its fail-closed rejections (non-zero word,
+object default, dead message, arity), symbol/ownership mutants, the constructor gate
+(`panicNullaryCtorOk_iff`), the recogniser (`fusePanicLet?`: exact shape, unrecorded default, other
+callee, arity) and the `obj` gate (box, nullary and projection rejected). The rewrite itself
+(`panicCore ◾ d msg` ≡ `rtPanicFnNullary [d, msg]` for a `cidx = 0` nullary `d`) is argued, not
+proved (T9). `Tests/H3PanicDefaultsTests.lean` kills: (a) a boxed `UInt64` default, (b) `cidx > 0`
+nullary defaults, (c) a `tobj` call-result default, (d) wrong borrows / symbol; `H3PanicTests` M6
+now expects `Option.none` / `List.nil` / `Unit.unit` to use the nullary shim.
+
+Measured on pinned `con-leche` (onto Slice 30 `8a5d2c1b`):
+
+- `rejected`: 721 → 632 (-89; 0 rows lost, 0 regressions). `ConLeche.Frontend.Scan.Equiv*` and
+  `ConLeche.PinGen.Dump` rejections: 164 → 81 (`Scan.Equiv.Objects` 47 → 0).
+- `proved_lib`: 367 → 455 (+88), `lowered_unproved`: 34,911 → 34,912 (+1; 7,924 → 7,925 without pin
+  tables). Other counts unchanged.
+- Rejected buckets: `non_scalar_object` 431 → 342 (-89); others unchanged. Source `fully_lowered`
+  unchanged (1,452 / 1,875).
+- `std_init_data`: `panic._at_.Array.eraseIdx!.spec_0._redArg` (default
+  `Array.instInhabited._redArg`, an `obj` application) now lowers: `rejected` 1,355 → 1,354,
+  `lowered_unproved` 284 → 285 (ceiling 284 → 285); c1, c2 and the proved floors are unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -2063,6 +2114,11 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   `LEAN_ABORT_ON_PANIC` (`abort()`), the exit-on-panic mode (`lean_set_exit_on_panic`, `exit(1)`) and the
   `LEAN_BACKTRACE` backtrace. A theorem about a lowered caller therefore holds only for a run that
   returns from the panic. The ownership round trip is probed by `h3_runtime_sig_check.py`.
+  H3.2-PANIC-DEFAULTS adds the derived `lean_native_rt_panic_fn_nullary` (`lean_panic_fn(lean_box(0),
+  msg); return a0`) with the same unmodelled effects, and the trusted `PanicNullaryFusion` pre-pass:
+  rewriting `panicCore ◾ d msg` to it when `d` is a `cidx = 0` nullary constructor is argued (the
+  bridge lowers that constructor to the word `0`, which the shim returns unchanged), not proved. The
+  recogniser and the lowering of the rewritten call are proved (`Proofs/H3/PanicDefaultsBridge.lean`).
 - **T10 `Expr`/`Level` data words (H3.2-EXPRDATA).** The derived `lean_native_rt_expr_mk_data`,
   `lean_native_rt_level_mk_data` and `lean_native_rt_expr_mk_app_data` compute the pinned
   `lean_expr_mk_data`/`lean_level_mk_data`/`lean_expr_mk_app_data` layout on the model's domain, with

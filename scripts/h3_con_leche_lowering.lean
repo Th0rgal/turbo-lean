@@ -125,7 +125,7 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
 
 /-- H3.2-X 10a′/10b, H3.2-P1, H3.2-REPR-NAME, H3.2-PAP-LIB: does the body call (or partially apply,
     stripping `._boxed`) an admitted `String` operation, `mixHash`, fused `ptrEq`, `Int` (in `pap`),
-    H3.2-REPR-NAME, H3.2-CONV-BA-EMPTY, H3.2-PANIC, or H3.2-EXPRDATA shim? -/
+    H3.2-REPR-NAME, H3.2-CONV-BA-EMPTY, H3.2-PANIC (nullary default included), or H3.2-EXPRDATA shim? -/
 partial def callsStrRuntime (c : Code .impure) : Bool :=
   let isStrShim (fn : Name) : Bool :=
     (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
@@ -133,6 +133,7 @@ partial def callsStrRuntime (c : Code .impure) : Bool :=
       (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
       (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
       (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome ||
       (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
   match c with
   | .let d k =>

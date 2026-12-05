@@ -62,7 +62,7 @@ def collectLibRootCallees (allowClosures : Bool) (c : Code .impure) : List Name 
     collectFapCallees [] c
 
 /-- `fn` is served without a library copy: a runtime shim (`Nat`, `Array`, `ByteArray`, `Int`, `String`, `mixHash`,
-    `ptrEq`, H3.2-REPR-NAME, H3.2-CONV-BA-EMPTY, H3.2-PANIC, H3.2-EXPRDATA). -/
+    `ptrEq`, H3.2-REPR-NAME, H3.2-CONV-BA-EMPTY, H3.2-PANIC, H3.2-PANIC-DEFAULTS, H3.2-EXPRDATA). -/
 def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.natRuntimeCalleeShim? fn).isSome || (LeanNative.Runtime.arrRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.baRuntimeCalleeShim? fn).isSome || (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome ||
@@ -70,6 +70,7 @@ def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome || (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
+  (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome ||
   (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
 
 /-- `fn` is a library copy candidate: not a module declaration, not a shim, and `leanBody`. -/

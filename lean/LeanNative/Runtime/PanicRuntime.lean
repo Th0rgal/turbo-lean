@@ -148,6 +148,67 @@ theorem emitShimPanic_defs (r : PanicSym) : r.cDef ∈ emitShimLinesPanic := by
 theorem emitShimPanic_cb_defs (r : CbSym) : r.cDef ∈ emitShimLinesPanic := by
   cases r <;> simp [emitShimLinesPanic, CbSym.all]
 
+/-! ## H3.2-PANIC-DEFAULTS (Slice 31): the nullary-constructor default shim
+
+`RealLCNFBridge` lowers a nullary constructor (`Name.anonymous`, `Option.none`, `List.nil`,
+`Unit.unit`, all `ctor_0`) to the untagged word `cidx` (`.u64 0`), which `lean_panic_fn_borrowed`
+must never `lean_inc`. The trusted pre-pass `PanicNullaryFusion` therefore rewrites
+`panicCore ◾ d msg`, with `d` bound to a `cidx = 0` nullary constructor, to the synthetic callee
+`panicNullaryCallee d msg`, served by the derived shim
+
+```
+lean_native_rt_panic_fn_nullary(b_lean_obj_arg a0, lean_obj_arg a1)
+  { (void)lean_panic_fn(lean_box(0), a1); return a0; }
+```
+
+`lean_panic_fn(d, msg)` (`object.cpp`) reports the message, `lean_dec(msg)` and returns `d`; with
+`d = lean_box(0)` (a scalar) nothing else is reference-counted. `a0` is borrowed and returned as is
+(no `lean_inc`; the bridge word `0` is not a heap pointer). The model `rtPanicFnNullary` is exactly
+the heap part: only the default word `0` is accepted, the owned message is consumed, the default is
+returned. The stderr / abort / exit effects are those of T9. -/
+
+/-- The derived nullary-default shim: accept only the bridge word `0` (a `cidx = 0` nullary
+    constructor), consume the owned message, return the default unchanged (no `inc`). -/
+def rtPanicFnNullary : FnSem := fun args st =>
+  match args with
+  | [.u64 w, .objPtr m] =>
+    if w == 0 then
+      match decRefVal st (.objPtr m) with
+      | .ok st₁ => .ok (.u64 0, st₁)
+      | .error e => .error e
+    else .error (.typeError "lean_native_rt_panic_fn_nullary: default is not the nullary word 0")
+  | [_, .objPtr _] => .error (.typeError "lean_native_rt_panic_fn_nullary: default is not the nullary word 0")
+  | [_, _] => .error (.typeError "lean_native_rt_panic_fn_nullary: message is not an object")
+  | _ => .error (.typeError "lean_native_rt_panic_fn_nullary expects 2 arguments")
+
+/-- The `lean.h` helper the derived shim is built from. -/
+def panicNullaryUses : String := "lean_panic_fn"
+
+/-- The non-extern derived shim. -/
+def panicNullaryShim : String := "lean_native_rt_panic_fn_nullary"
+
+/-- Shim prototype: borrowed default, owned message, owned result. -/
+def panicNullarySig : AbiSig := ⟨[.borrowed, .owned], .owned⟩
+
+def panicNullaryCHead : String :=
+  s!"LEAN_EXPORT {panicNullarySig.ret.cName} {panicNullaryShim}({cParams panicNullarySig.args})"
+
+def panicNullaryCDef : String :=
+  s!"{panicNullaryCHead} \{ (void){panicNullaryUses}(lean_box(0), a1); return a0; }"
+
+/-- JSON record matching `scripts/h3_runtime_sig_check.py` (`derived`): `lean_panic_fn` consumes
+    both its arguments (`lean.h:423`, unannotated `lean_object *`). -/
+def panicNullaryJson : String :=
+  let q (s : String) := "\"" ++ s ++ "\""
+  let args := ", ".intercalate (panicNullarySig.args.map (q ∘ ArgMode.cName))
+  s!"\{\"shim\": {q panicNullaryShim}, \"uses\": {q panicNullaryUses}, " ++
+    s!"\"uses_args\": [\"lean_obj_arg\", \"lean_obj_arg\"], \"args\": [{args}], " ++
+    s!"\"ret\": {q panicNullarySig.ret.cName}}"
+
+#guard panicNullaryCDef ==
+  "LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_nullary(b_lean_obj_arg a0, lean_obj_arg a1) " ++
+    "{ (void)lean_panic_fn(lean_box(0), a1); return a0; }"
+
 #guard PanicSym.cDef .panicFnBorrowed ==
   "LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_borrowed(b_lean_obj_arg a0, lean_obj_arg a1) { return lean_panic_fn_borrowed(a0, a1); }"
 #guard inPanicRuntimeTable "lean_panic_fn_borrowed" && !inPanicRuntimeTable "lean_panic_fn" &&

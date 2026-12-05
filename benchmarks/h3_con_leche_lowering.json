@@ -23,32 +23,32 @@
       "proved_arr": 270,
       "proved_closure": 1673,
       "proved_str": 41,
-      "proved_lib": 367,
-      "lowered_unproved": 34911,
-      "rejected": 721,
+      "proved_lib": 455,
+      "lowered_unproved": 34912,
+      "rejected": 632,
       "mutual_cycle": 96,
       "timeout": 0
     },
-    "lowered": 40761,
+    "lowered": 40850,
     "rejected_buckets": {
       "string": 0,
       "signed_int": 0,
       "big_nat": 0,
       "closure_pap": 69,
       "erased_arg": 148,
-      "non_scalar_object": 431,
+      "non_scalar_object": 342,
       "external_call": 9,
       "reset_reuse": 0,
       "other": 64
     },
     "top_reasons": [
       {
-        "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 231
-      },
-      {
         "reason": "[lean-native] unsupported erased runtime argument in pure core",
         "declarations": 148
+      },
+      {
+        "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
+        "declarations": 142
       },
       {
         "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
@@ -113,32 +113,32 @@
       "proved_arr": 270,
       "proved_closure": 1673,
       "proved_str": 41,
-      "proved_lib": 367,
-      "lowered_unproved": 7924,
-      "rejected": 721,
+      "proved_lib": 455,
+      "lowered_unproved": 7925,
+      "rejected": 632,
       "mutual_cycle": 96,
       "timeout": 0
     },
-    "lowered": 13598,
+    "lowered": 13687,
     "rejected_buckets": {
       "string": 0,
       "signed_int": 0,
       "big_nat": 0,
       "closure_pap": 69,
       "erased_arg": 148,
-      "non_scalar_object": 431,
+      "non_scalar_object": 342,
       "external_call": 9,
       "reset_reuse": 0,
       "other": 64
     },
     "top_reasons": [
       {
-        "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 231
-      },
-      {
         "reason": "[lean-native] unsupported erased runtime argument in pure core",
         "declarations": 148
+      },
+      {
+        "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
+        "declarations": 142
       },
       {
         "reason": "[lean-native] Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
@@ -708,9 +708,9 @@
       "proved_arr": 0,
       "proved_closure": 70,
       "proved_str": 0,
-      "proved_lib": 39,
+      "proved_lib": 75,
       "lowered_unproved": 862,
-      "rejected": 41,
+      "rejected": 5,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -744,9 +744,9 @@
       "proved_arr": 0,
       "proved_closure": 102,
       "proved_str": 0,
-      "proved_lib": 48,
-      "lowered_unproved": 736,
-      "rejected": 47,
+      "proved_lib": 94,
+      "lowered_unproved": 737,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1428,9 +1428,9 @@
       "proved_arr": 0,
       "proved_closure": 24,
       "proved_str": 0,
-      "proved_lib": 6,
+      "proved_lib": 9,
       "lowered_unproved": 56,
-      "rejected": 3,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1488,9 +1488,9 @@
       "proved_arr": 0,
       "proved_closure": 142,
       "proved_str": 0,
-      "proved_lib": 4,
+      "proved_lib": 5,
       "lowered_unproved": 46,
-      "rejected": 1,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -1596,9 +1596,9 @@
       "proved_arr": 0,
       "proved_closure": 94,
       "proved_str": 0,
-      "proved_lib": 17,
+      "proved_lib": 19,
       "lowered_unproved": 322,
-      "rejected": 2,
+      "rejected": 0,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -2196,6 +2196,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYbind_1",
+      "module": "ConLeche.Verify.Cached.DeclPushes",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYbind_1._closed_0",
       "module": "ConLeche.Verify.Cached.DeclPushes",
       "status": "proved"
@@ -2234,6 +2239,11 @@
       "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYields_1._closed_4",
       "module": "ConLeche.Verify.Cached.DeclPushes",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYields_step_1",
+      "module": "ConLeche.Verify.Cached.DeclPushes",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYields_step_1._closed_0",
@@ -2586,6 +2596,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYlet_1",
+      "module": "ConLeche.Verify.Cached.DeclPushes",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_DeclPushes___macroRules_ConLeche_Cached_tacticYlet_1._closed_0",
       "module": "ConLeche.Verify.Cached.DeclPushes",
       "status": "proved"
@@ -2649,6 +2664,11 @@
       "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_ViewCongr___macroRules_ConLeche_Cached_tacticRelrun_1._closed_4",
       "module": "ConLeche.Verify.Cached.ViewCongr",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_ViewCongr___macroRules_ConLeche_Cached_tacticRelrun_step_1",
+      "module": "ConLeche.Verify.Cached.ViewCongr",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Cached._aux_ConLeche_Verify_Cached_ViewCongr___macroRules_ConLeche_Cached_tacticRelrun_step_1._closed_0",
@@ -13781,6 +13801,11 @@
       "status": "proved_arr"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_close_err_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_close_err_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -13841,6 +13866,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_close_ok_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_close_ok_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -13871,6 +13901,16 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_comma__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_comma_err_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_comma_err_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -13899,6 +13939,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_comma_err_1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_end_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_end_1._closed_0",
@@ -13959,6 +14004,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_end_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_item___1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_item___1._closed_0",
@@ -14051,6 +14101,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_item_err__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_item_err__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14126,6 +14181,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_item_stuck___1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_item_stuck___1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14176,6 +14236,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_notwant_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_notwant_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14204,6 +14269,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_notwant_1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_other_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_other_1._closed_0",
@@ -14249,6 +14319,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_other_1._closed_8",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_ws__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticL_ws__1._closed_0",
@@ -14311,6 +14386,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticLst_all___1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticLst_all___1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14341,6 +14421,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14369,6 +14454,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi__1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi_none_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi_none_1._closed_0",
@@ -14444,6 +14534,16 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi_none_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_bi_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_brace_key_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_brace_key_1._closed_0",
@@ -14536,6 +14636,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_brace_ok_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_brace_ok_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14596,6 +14701,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_brace_req_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_brace_req_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14646,6 +14756,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_comma__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_comma__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -14659,6 +14774,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_comma__1._closed_2",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_comma_key_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_comma_key_1._closed_0",
@@ -14704,6 +14824,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_comma_key_1._closed_8",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_dup_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_dup_1._closed_0",
@@ -14794,6 +14919,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_dup_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_end_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_end_1._closed_0",
@@ -14894,6 +15024,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_end_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_nocolon_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_nocolon_1._closed_0",
@@ -15136,6 +15271,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_nokey_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_nokey_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -15266,6 +15406,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_notwant_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_notwant_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -15294,6 +15439,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_notwant_1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num__1._closed_0",
@@ -15474,6 +15624,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num__1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num_none_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num_none_1._closed_0",
@@ -15811,6 +15966,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num_stuck_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -15824,6 +15984,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_num_stuck_1._closed_2",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_other_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_other_1._closed_0",
@@ -15871,6 +16036,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -15914,6 +16084,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub__1._closed_8",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub_err_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub_err_1._closed_0",
@@ -16057,6 +16232,16 @@
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub_err_1._closed_9",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_sub_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_unknown_____1",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
     },
@@ -16516,6 +16701,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_ws__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticO_ws__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -16721,6 +16911,11 @@
       "status": "proved_lib"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticObj_head__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticObj_head__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -16881,6 +17076,11 @@
       "status": "proved_lib"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticObj_rest__1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticObj_rest__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -16952,6 +17152,11 @@
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticObj_sub______1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSlot_rest_1",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved_lib"
     },
@@ -17139,6 +17344,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSlot_rest_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_1._closed_0",
@@ -17431,6 +17641,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_2",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_2._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -17459,6 +17674,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_2._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_3",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_3._closed_0",
@@ -17491,6 +17711,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_4",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_4._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -17521,6 +17746,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_5",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_5._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -17549,6 +17779,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_suffix_5._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___1",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___1._closed_0",
@@ -17701,6 +17936,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___2",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___2._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -17729,6 +17969,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___2._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___3",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___3._closed_0",
@@ -17761,6 +18006,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___4",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___4._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -17791,6 +18041,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___5",
+      "module": "ConLeche.Frontend.Scan.Equiv.Objects",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___5._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "proved"
@@ -17819,6 +18074,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv_Objects___macroRules_ConLeche_Frontend_tacticSub_twin___5._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv.Objects",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLine_key_case_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLine_key_case_1._closed_0",
@@ -19071,6 +19331,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLine_sub_suffix1_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLine_sub_suffix1_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -19696,6 +19961,16 @@
       "status": "proved_lib"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_absent_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_decl_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_decl_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -19724,6 +19999,16 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_decl_1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_header_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_key_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_key_1._closed_0",
@@ -19819,6 +20104,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_key_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_mixed_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_mixed_1._closed_0",
@@ -20176,6 +20466,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_ok__1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_brace_ok__1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -20221,6 +20516,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_comma_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_comma_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -20236,6 +20536,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_comma_key_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_comma_key_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -20249,6 +20554,16 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_comma_key_1._closed_2",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_dup_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_end_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_end_1._closed_0",
@@ -20454,6 +20769,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_end_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_dup_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_dup_1._closed_0",
@@ -20766,6 +21086,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_none_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_none_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -21051,6 +21376,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_step_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_step_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -21251,6 +21581,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_stuck_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -21289,6 +21624,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_idx_stuck_1._closed_7",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_list_bad_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_list_bad_1._closed_0",
@@ -21381,6 +21721,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_list_step_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_list_step_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -21424,6 +21769,16 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_list_step_1._closed_8",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_list_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_nobrace_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_nobrace_1._closed_0",
@@ -21621,6 +21976,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_none_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_none_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -21711,6 +22071,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_step_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_step_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -21739,6 +22104,16 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_step_1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_meta_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_nocolon_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_nocolon_1._closed_0",
@@ -21854,6 +22229,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_nocolon_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_nokey_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_nokey_1._closed_0",
@@ -21986,6 +22366,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_notwant_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_notwant_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -22014,6 +22399,31 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_notwant_1._closed_5",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_num_none_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_num_step_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_num_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_other_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_sub_err_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_sub_err_1._closed_0",
@@ -22146,6 +22556,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_sub_step_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_sub_step_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -22189,6 +22604,16 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_sub_step_1._closed_8",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_sub_stuck_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_twin___1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_twin___1._closed_0",
@@ -22701,6 +23126,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_unknown_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_unknown_1._closed_0",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "proved"
@@ -22814,6 +23244,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_unknown_1._closed_9",
       "module": "ConLeche.Frontend.Scan.Equiv",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_ws_1",
+      "module": "ConLeche.Frontend.Scan.Equiv",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Frontend_Scan_Equiv___macroRules_ConLeche_Frontend_tacticLn_ws_1._closed_0",
@@ -24906,6 +25341,11 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.Frontend._aux_ConLeche_Verify_Frontend_Local___macroRules_ConLeche_Frontend_tacticSlot_local_1",
+      "module": "ConLeche.Verify.Frontend.Local",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.Frontend._aux_ConLeche_Verify_Frontend_Local___macroRules_ConLeche_Frontend_tacticSlot_local_1._closed_0",
       "module": "ConLeche.Verify.Frontend.Local",
       "status": "proved"
@@ -25269,6 +25709,11 @@
       "name": "ConLeche.Frontend._aux_ConLeche_Verify_Frontend_Local___macroRules_ConLeche_Frontend_tacticSlot_local_1._closed_9",
       "module": "ConLeche.Verify.Frontend.Local",
       "status": "proved"
+    },
+    {
+      "name": "ConLeche.Frontend._aux_ConLeche_Verify_Frontend_Local___macroRules_ConLeche_Frontend_tacticTable_local__1",
+      "module": "ConLeche.Verify.Frontend.Local",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.Frontend._aux_ConLeche_Verify_Frontend_Local___macroRules_ConLeche_Frontend_tacticTable_local__1._closed_0",
