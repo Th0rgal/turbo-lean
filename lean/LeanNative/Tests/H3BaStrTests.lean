@@ -111,8 +111,9 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 #guard [``ByteArray.push, ``String.toUTF8, ``ByteArray.copySlice, ``ByteArray.validateUTF8,
     ``String.ofByteArray, ``ByteArray.set!, ``String.decodeChar, ``String.Pos.Raw.get',
     ``String.Pos.next, ``String.Pos.Raw.next', ``ByteArray.isEmpty].all LeanNative.IR.libServedByShim
--- M3: excluded names stay out of `libServedByShim` and `baStrRuntimeCalleeShim?`.
-#guard ![``ptrAddrUnsafe, ``String.toList, ``Array.get!Internal].any LeanNative.IR.libServedByShim
+-- M3: excluded names stay out of `baStrRuntimeCalleeShim?` (`ptrAddrUnsafe` and `String.toList`
+-- also stay out of `libServedByShim`; `Array.get!Internal` is served by Slice 35 `StrExtLowering`).
+#guard ![``ptrAddrUnsafe, ``String.toList].any LeanNative.IR.libServedByShim
 #guard ![``ptrAddrUnsafe, ``String.toList, ``Array.get!Internal].any fun n =>
   (baStrRuntimeCalleeShim? n).isSome
 

@@ -31,6 +31,7 @@ import LeanNative.Proofs.H3.PanicDefaultsBridge
 import LeanNative.Proofs.H3.DecObjBaSetTagBridge
 import LeanNative.Proofs.H3.BaStrBridge
 import LeanNative.Proofs.H3.SigC12Bridge
+import LeanNative.Proofs.H3.StrExtBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1736,9 +1737,35 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.SigC12Bridge.layoutOprojFieldIndex_shifted
   , ``LeanNative.Proofs.H3.SigC12Bridge.layoutOprojFieldIndex_empty_none
   , ``LeanNative.Proofs.H3.SigC12Bridge.arrayReadArgIndex_exact
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtSym_find_shim
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.StrExtBridge.funcsRel_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.lowerRealLCNFDecl_sound_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.rtBaStrBridgeFuncTable_strext_none
+  , ``LeanNative.Proofs.H3.StrExtBridge.funcsRel_rt_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.lowerRealLCNFDecl_sound_rt_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.libSymbol_ne_strExt
+  , ``LeanNative.Proofs.H3.StrExtBridge.rtStrExtBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.StrExtBridge.lowerRealLCNFDecl_sound_lib_rt_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtLCNF_closed
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtLCNF_shims
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_erased_shape_required
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_admit_exact
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_hosted_and_slice_guards
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_retTy_exact
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_readOnly_pure
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_byteArrayGet_oob_zero
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arrayGet_bad_default_rejected
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_ctorFieldTypeAt_rejects_loose
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arrayReadArgIndex_arrayGet
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arity_rejected
   ]
 
-#guard auditedTheoremNames.length == 1770
+#guard auditedTheoremNames.length == 1796
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

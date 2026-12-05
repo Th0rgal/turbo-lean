@@ -37,7 +37,7 @@ def arrayReadArgIndex? (fn : Lean.Name) : Option Nat :=
   if fn == ``Array.getInternal || fn == ``Array.getInternalBorrowed ||
      fn == ``Array.uget || fn == ``Array.ugetBorrowed then
     some 1
-  else if fn == ``Array.get!InternalBorrowed then
+  else if fn == ``Array.get!InternalBorrowed || fn == ``Array.get!Internal then
     some 2
   else none
 
@@ -63,29 +63,36 @@ def unfoldMonoType (env : Lean.Environment) : Nat → Lean.Expr → Lean.Expr
       | some (.defnInfo dval) =>
         if dval.levelParams.length == us.length then
           unfoldMonoType env fuel ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
+        else if us.isEmpty then
+          let zs := dval.levelParams.map (fun _ => Lean.Level.zero)
+          unfoldMonoType env fuel ((dval.value.instantiateLevelParams dval.levelParams zs).beta e.getAppArgs)
         else e
       | _ => e
     | _ => e
 
-/-- H3.2-SIG-C12 (Slice 34): resolve the instantiated mono type of constructor `ctorName`'s
-    `fieldPos`-th kernel field (from `layoutOprojFieldIndex?`) on a scrutinee of mono type `xTy`.
-    Fails closed (`none`) if `fieldPos` depends on an earlier field or still has loose bvars. -/
+/-- H3.2-SIG-C12 (Slice 34) / H3.2-STR-BASEIO-C12 (Slice 35): resolve the instantiated mono type
+    of constructor `ctorName`'s `fieldPos`-th kernel field (from `layoutOprojFieldIndex?`) on a
+    scrutinee with a known **closed** mono type `xTy` matching `cval.induct`.
+    Fails closed (`none`) if `xTy` has loose bvars, does not match `cval.induct` with at least
+    `cval.numParams` arguments (never falling back to the generic ctor type), or if `fieldPos`
+    depends on an earlier field or still has loose bvars. -/
 def ctorFieldTypeAt? (env : Lean.Environment) (xTy : Lean.Expr) (ctorName : Lean.Name)
     (fieldPos : Nat) : Option Lean.Expr :=
-  match env.find? ctorName with
+  if xTy.hasLooseBVars then none
+  else match env.find? ctorName with
   | some (.ctorInfo cval) =>
     let xTy' := unfoldMonoType env 4 xTy
     let paramInst? : Option (List Lean.Level × List Lean.Expr) :=
       match xTy'.getAppFn with
       | .const declName us =>
-        if declName == cval.induct && xTy'.getAppNumArgs ≥ cval.numParams &&
-            us.length == cval.levelParams.length then
-          some (us, xTy'.getAppArgs.toList.take cval.numParams)
-        else if cval.numParams == 0 && cval.levelParams.isEmpty then some ([], [])
+        if declName == cval.induct && xTy'.getAppNumArgs ≥ cval.numParams then
+          if us.length == cval.levelParams.length then
+            some (us, xTy'.getAppArgs.toList.take cval.numParams)
+          else if us.isEmpty then
+            some (cval.levelParams.map (fun _ => Lean.Level.zero), xTy'.getAppArgs.toList.take cval.numParams)
+          else none
         else none
-      | _ =>
-        if cval.numParams == 0 && cval.levelParams.isEmpty then some ([], [])
-        else none
+      | _ => none
     match paramInst? with
     | none => none
     | some (us, paramArgs) =>

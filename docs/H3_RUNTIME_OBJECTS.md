@@ -2252,6 +2252,83 @@ Measured on pinned `con-leche` (onto Slice 33 `d9cf7855`):
   floor ratcheted 136 → 144) and `lowered_unproved` 300 → 376 (+76, ceiling 300 → 376); c1 and c2
   are unchanged.
 
+**Slice 35 (`H3.2-STR-BASEIO-C12`, 0 protected files).** Adds 20 extended `String` / `BaseIO` /
+`Nat` / `Array` / `Expr` runtime shims in sibling family `Runtime/StrExtRuntime.lean` /
+`Runtime/StrExtLowering.lean` (keeping `StrSym`, `BaSym`, `ArrSym`, `ExprDataSym`, `BaStrSym`,
+and all six protected files untouched), bumps `libClosureMaxSize` `48 → 96`, and refines C1.2
+`cases`-arm `.oproj` & loose-bvar `.fap` propagation:
+
+1. **Thirteen direct exported `libleanshared` forwarders**:
+   - `String.Internal.isEmpty` → `lean_string_isempty(lean_obj_arg) → uint8_t` (owned).
+   - `String.Internal.foldl` → `lean_string_foldl(lean_obj_arg × 3) → lean_obj_res` (all 3 owned),
+     paired with `libClosureMaxSize` `48 → 96` in `Runtime/LibClosure.lean` (recorded non-ConLeche
+     library closure sizes: `Std.Format.pretty` = 36, `Std.Format.defWidth` = 1,
+     `ConLeche.instReprExpr.repr` = 17, `ConLeche.instReprLiteral.repr` = 17,
+     `ConLeche.instReprLevel.repr` = 1, `ConLeche.Frontend.Olean.instReprOLeanLevel.repr` = 1).
+   - `String.extract` (`lean_string_utf8_extract_fast`, `[true, true, true]`),
+     `String.Pos.Raw.extract` (`lean_string_utf8_extract`, `[true, true, true]`),
+     `String.Pos.Raw.get` (`lean_string_utf8_get`, `[true, true]`),
+     `String.Pos.Raw.next` (`lean_string_utf8_next`, `[true, true]`, `.taggedPtr` return),
+     `String.Pos.Raw.set` (`lean_string_utf8_set`, `[false, true, false]`, string owned).
+   - `String.Slice.Pattern.Internal.memcmpStr` (`lean_string_memcmp`, 5 borrowed + drops 2 trailing
+     erased proofs via `erasedDropCallees`, returns `uint8_t`).
+   - `String.compare` (`lean_string_compare`, `[true, true]`, returns `uint8_t` `0`/`1`/`2`).
+   - `Nat.gcd` (`lean_nat_gcd`, `[true, true]` → owned boxed `Nat`).
+   - `IO.monoMsNow` (`lean_io_mono_ms_now`, hosted-only, drops erased `lcVoid` → owned boxed `Nat`),
+     `IO.monoNanosNow` (`lean_io_mono_nanos_now`, hosted-only, drops erased `lcVoid` → owned boxed `Nat`).
+   - `System.Platform.Internal.getHardwareConcurrency` (`lean_internal_get_hardware_concurrency`,
+     hosted-only, `lean_box(0)` unit arg → `uint32_t`).
+2. **Seven `static inline` `lean.h` shims (`lean_native_rt_*` in `lean_native_rt.c`)**:
+   - `String.Pos.Raw.atEnd` → `lean_native_rt_string_utf8_at_end(b_lean_obj_arg × 2) → uint8_t`.
+   - `String.getUTF8Byte` → `lean_native_rt_string_get_byte_fast(b_lean_obj_arg × 2) → uint8_t`
+     (drops trailing erased proof; pinned `v4.35.0` omits `@&` on bounded scalar `p`).
+   - `Lean.Expr.data` → `lean_native_rt_expr_data(b_lean_obj_arg) → uint64_t` (derived borrowed
+     forwarder calling `lean_expr_data`, verified via `derived` + live `malloc`-ctor RC probe).
+   - `ByteArray.get!` → `lean_native_rt_byte_array_get(b_lean_obj_arg × 2) → uint8_t` (hosted-only
+     `!sliceInScope && !arch.isFreestandingEmbedded`, returns `0` on OOB / big `Nat`).
+   - `Array.get!Internal` → `lean_native_rt_array_get(b_lean_obj_arg × 3) → lean_obj_res` (drops
+     leading erased `α`; reuses `checkPanicDefaultsM` and `!codeUnboxes` so untagged nullary or
+     `.box`-ed scalar defaults stay fail-closed; tracked at arg 2 in `arrayReadArgIndex?`).
+   - `Char.ofNatAux` → `lean_native_rt_uint32_of_nat(b_lean_obj_arg) → uint32_t` (borrowed, drops
+     trailing erased proof).
+   - `UInt32.ofBitVec` → `lean_native_rt_uint32_of_nat_mk(lean_obj_arg) → uint32_t` (owned — drops arg).
+3. **Part 3 — C1.2 `cases`-arm `.oproj` & loose-bvar `.fap` returns (`HeapAndConstructors.lean` +
+   `RealBridgeCtxAndSlices.lean`)**:
+   - `ctorFieldTypeAt?` and `unfoldMonoType` handle Lean's mono-phase erased universe levels
+     (`us = []`) and fail closed on loose bvars or mismatched/erased scrutinee types (never falling
+     back to the generic ctor type).
+   - Inside `cases` arms of multi-ctor inductives, `.oproj` propagates field mono types strictly
+     from a known closed mono type of the scrutinee (`sm[x]?`) while keeping scrutinee ctor facts
+     branch-local (`skAlt` only) and preserving `setTag` invalidation.
+   - Saturated `.fap` calls (and parameters) whose mono type has `hasLooseBVars` seed only the
+     single-constructor name when `singleCtorBoxedCtorM` accepts the head inductive, without ever
+     inserting loose-bvar types into `sm`.
+
+Batch-2 symbols (`IO.getStdout`, `IO.getStderr`, `Runtime.markPersistent`, `ByteArray.mk`,
+`ByteArray.data`, `EIO`/`IO.FS.*`, `ST.Ref`/`Task`/`Promise`, `String.toList`, `ptrAddrUnsafe`)
+stay deferred. `Proofs/H3/StrExtBridge.lean` proves 26 registered theorems (26/26 strict-proofs;
+`AxiomAudit`: 1,770 → 1,796; `CertChecker`; `ci_verify.sh`). `Tests/H3StrExtTests.lean` covers
+end-to-end lowering of all 20 shims, Batch-2 exclusions, hosted-only / panic-default / unbox
+mutants, and Part 3 C1.2 cases. `scripts/h3_runtime_sig_check.py` checks 59 `entries`, 9 `derived`,
+and 10 `exported_forwarders` (78 `T` symbols, 14 `nm -D` exported symbols) with live C ABI probes
+for all 20 new shims (including a `malloc`'d `Lean.Expr`-layout ctor probe verifying `m_rc == 1`).
+
+Measured on pinned `con-leche` (onto Slice 34 `0e048833`):
+
+- `rejected`: 380 → 290 (-90; 0 rows lost, 0 regressions, `names_sha256` unchanged).
+- Newly lowered breakdown: `proved` 3,351 → 3,355 (+4), `proved_arr` 279 → 280 (+1), `proved_str`
+  52 → 58 (+6), `proved_lib` 460 → 485 (+25), `lowered_unproved` 35,103 → 35,157 (+54; 8,116 →
+  8,170 without pin tables). `proved_nat` (162), `proved_closure` (1,695), `mutual_cycle` (96),
+  and `timeout` (0) are unchanged.
+- source `fully_lowered`: 1,589 → 1,620 / 1,875 (+31), `fully_proved_with_nat_arr`: 185 → 186 (+1),
+  `fully_proved_with_nat_arr_closure`: 219 → 220 (+1), `fully_proved_with_runtime_shims`: 229 →
+  231 (+2), `fully_proved_with_lib`: 252 → 256 (+4), `partly_lowered`: 178 → 152 (-26).
+- Rejected buckets: `closure_pap` 46 → 26 (-20), `erased_arg` 138 → 125 (-13), `non_scalar_object`
+  139 → 85 (-54), `external_call` 9 → 6 (-3), `other` 48 → 48 (0). C1.2 unknown-constructor scalar
+  projection dropped 21 → 4 (-17).
+- `std_init_data`: 1 additional declaration now lowers (`rejected` 1,253 → 1,252) and moves to
+  `lowered_unproved` (376 → 377, ceiling 376 → 377); c1, c2 and proved floors are unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

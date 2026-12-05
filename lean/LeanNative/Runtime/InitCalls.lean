@@ -11,6 +11,7 @@ import LeanNative.Runtime.ConvBaEmptyRuntime
 import LeanNative.Runtime.PanicRuntime
 import LeanNative.Runtime.ExprDataRuntime
 import LeanNative.Runtime.BaStrRuntime
+import LeanNative.Runtime.StrExtRuntime
 
 /-!
 # H3.2-X `Init` call classification (`docs/H3_RUNTIME_OBJECTS.md` §3.4)
@@ -154,7 +155,7 @@ def inInitRuntimeTable (s : String) : Bool :=
   inRuntimeTable s || inNatRuntimeTable s || (StrSym.ofSym? s).isSome || (ArrSym.ofSym? s).isSome ||
     (BaSym.ofSym? s).isSome || inIntRuntimeTable s || inClosureRuntimeTable s || inIORuntimeTable s || inMixHashRuntimeTable s ||
     inReprNameRuntimeTable s || inConvBaEmptyRuntimeTable s || inPanicRuntimeTable s || inExprDataRuntimeTable s ||
-    inBaStrRuntimeTable s
+    inBaStrRuntimeTable s || inStrExtRuntimeTable s
 
 def initClassOfFact (f : InitCallFact) : InitClass := initClassWith inInitRuntimeTable f
 

@@ -159,13 +159,18 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # layout indexing and zero-field `lean_box(0)` exclusion). Eighty-four `std_init_data` declarations
 # now lower (1337 -> 1253 rejected): 8 move to `proved` (136 -> 144, floor ratcheted 136 -> 144)
 # and 76 to `lowered_unproved` (300 -> 376, ceiling 300 -> 376); c1 and c2 are unchanged.
+# Slice 35 (H3.2-STR-BASEIO-C12, 0 protected files): 20 extended String/BaseIO/Nat/Array/Expr shims
+# (`StrExtRuntime`/`StrExtLowering`), `libClosureMaxSize` 48 -> 96, and Part 3 C1.2 `cases`-arm
+# `.oproj` (closed mono types with erased mono universe levels) + loose-bvar saturated `.fap` seeding.
+# One additional `std_init_data` declaration now lowers (1253 -> 1252 rejected) and moves to
+# `lowered_unproved` (376 -> 377, ceiling 376 -> 377); c1, c2 and proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (144, 1773),
-            "max_lowered_unproved": 376,
+            "max_lowered_unproved": 377,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
         "c2": {
@@ -252,11 +257,11 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "655c3150fdaaa33f284c09d279042ff06e6f5528730609531ed8e95fa84d33b3",
-    "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "7821ed48ba10f6db86ab347464f6b56e6d69b1de87bf85ae7786076fe8a72bcf",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "03e4ee471ee7f20c72112aab5c613f763594ee6eb48084c007353df268d3e5ed",
+    "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "f746a5dcae58592e19167cf184559a0f730b7982bed0f74e3fa77e1ab0632601",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "8db5165fad04b2ab9aeceb3a1a7b36c72bc89a5935404312241928cc1d05fe3e",
     "lean/LeanNative/IR/BridgeHelpers/PanicNullaryFusion.lean": "06a8b335b1008a265ba7bdb6a12f57096b1743497f3a0667b4e0b14e02307f9c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "e88609d99483b7be8c9087747cb7a0cd2496a20ce61d78961cfad5d4a4fd263b",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "268afc2b915153ef44274449c22aa870147ce7345ffc014501c3ea4cc3a8a2a3",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "c419d0389c915cae10a426d3a1d0ba4c0454c5e568f2f50fe98e8411e5516c70",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "090a276faecf10c56750d763beac2dfa53dd7b880ca806b0be138b3590d16d05",
@@ -811,7 +816,8 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
           (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome
+          (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome
       | _ => false) || callsIntRuntime k
   | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
