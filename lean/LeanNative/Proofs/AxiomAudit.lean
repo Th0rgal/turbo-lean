@@ -28,6 +28,7 @@ import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.ExprDataBridge
 import LeanNative.Proofs.H3.PanicDefaultsBridge
+import LeanNative.Proofs.H3.DecObjBaSetTagBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1668,9 +1669,23 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_box_rejected
   , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nullary_rejected
   , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nat_proj_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_declares_dec_ref_cold
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_dec_obj_checks_tag_243
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_dec_obj_restores_rc_one
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_freestanding_no_dec_obj_or_cold
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.setActiveCtorOpt_none_clears_both
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.lowerSetTag_crossType_clears_activeCtor
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.lowerSetTag_nonHeap_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_hosted_ret
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_embedded_ret_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_allowBoxed_false_ret_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_ret_obj
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_ret_arm64_obj
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_param_still_false
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.stage1DQualifies_ba_ret_vs_param
   ]
 
-#guard auditedTheoremNames.length == 1705
+#guard auditedTheoremNames.length == 1719
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

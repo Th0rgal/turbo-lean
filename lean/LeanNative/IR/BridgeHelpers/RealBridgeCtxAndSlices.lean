@@ -571,13 +571,15 @@ def papTargetShimSymM (base : Lean.Name) : Lean.CoreM (Option String) := do
   if (RealLCNFBridge.mkBoxedWrapperDecl? 0 sym ps retTy).isNone then return none
   return some sym
 
-/-- H3.2-PAP-LIB (Slice 30): verify a copied `leanBody` library `pap` target can cross
-    `BoxedWrapper` (must be `leanBody`, pass `papTargetNoBaParamM`, and pass `mkBoxedWrapperDecl?`). -/
-def papTargetLibWrapperOkM (base : Lean.Name) : Lean.CoreM Bool := do
+/-- H3.2-PAP-LIB (Slice 30) / Slice 32: verify a copied `leanBody` library `pap` target can cross
+    `BoxedWrapper` (must be `leanBody`, pass `mkBoxedWrapperDecl?`, and on freestanding embedded
+    targets also pass `papTargetNoBaParamM`). -/
+def papTargetLibWrapperOkM (base : Lean.Name) (arch : TargetArch := .x86_64) : Lean.CoreM Bool := do
   let env ← getEnv
   if !LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) then return false
   let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | return false
-  if !(← papTargetNoBaParamM base sig.params.size) then return false
+  if arch.isFreestandingEmbedded then
+    if !(← papTargetNoBaParamM base sig.params.size) then return false
   let ps := sig.params.toList.map fun p =>
     ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
   let retTy := lowerImpureType sig.type (some env)
@@ -774,12 +776,15 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
               ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
             let retTy := lowerImpureType sig.type (some env)
             let targetOk ← match tier with
-              | .localDecl => papTargetNoBaParamM base sig.params.size
+              | .localDecl =>
+                if st.arch.isFreestandingEmbedded then papTargetNoBaParamM base sig.params.size
+                else pure true
               | .libCopy =>
                 if st.libDeclNames.contains base &&
                    LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) &&
                    (RealLCNFBridge.mkBoxedWrapperDecl? funId (LeanNative.Runtime.libSymbol base) ps retTy).isSome then
-                  papTargetNoBaParamM base sig.params.size
+                  if st.arch.isFreestandingEmbedded then papTargetNoBaParamM base sig.params.size
+                  else pure true
                 else pure false
               | .rtShim => pure (← papTargetShimSymM base).isSome
             if targetOk then
@@ -946,11 +951,11 @@ def isImpureClosureObjType (e : Lean.Expr) : Bool :=
 def auxDeclSlotClass (env : Lean.Environment) (arch : TargetArch) (allowClosures : Bool)
     (monoTy impTy : Lean.Expr) (isRet : Bool := false) : Option Bool :=
   let ty := lowerImpureType monoTy (some env)
-  -- H3.2-BA-SIG (Slice 27): a `ByteArray` parameter whose impure type is `obj`/`tobj` is the boxed
-  -- object (`some false`), exactly as `stage1DByteArrayParamSlot` for a kernel signature; a
-  -- `ByteArray` return still lowers to a slice and is rejected (`none`) in both.
+  -- H3.2-BA-SIG (Slice 27) / Slice 32: a hosted `ByteArray` slot whose impure type is `obj`/`tobj`
+  -- is a boxed object (`some false` for a parameter so pure Stage 1B slices keep `.sarray .i8`,
+  -- `some true` for a return so a `ByteArray`-returning declaration qualifies as Stage 1D).
   if stage1DByteArrayParamSlot arch monoTy true isRet && isImpureClosureObjType impTy then
-    some false
+    some isRet
   else if isSupportedSliceType ty || ty matches .tuple _ then none
   else if ty == .unit || isErasedFieldExpr env monoTy then some false
   else if closureSigClassAux env 8 monoTy.consumeMData == .knownClosure || isClosureTypeExpr monoTy then
@@ -1012,9 +1017,19 @@ def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch 
   let bodyHeap := match decl.value with
     | .code c => codeHasHeapAdtOp env c
     | .extern _ => false
+  let hasOwnedBaParam ← if allowBoxed && !arch.isFreestandingEmbedded then
+    match ← Lean.Compiler.LCNF.getMonoDecl? decl.name with
+    | some md =>
+      if md.params.size == decl.params.size then
+        pure ((decl.params.toList.zip (md.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray))).any
+          fun (p, isBa) => isBa && !p.borrow)
+      else pure false
+    | none => pure false
+  else pure false
+  let heapTrigger := bodyHeap || hasOwnedBaParam
   match env.find? decl.name with
-  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) bodyHeap
-  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) bodyHeap
+  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) heapTrigger
+  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) heapTrigger
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
     kernel-signature type `envTy?`. A `FloatArray` slice always recovers its `.sarray` type; a scalar
@@ -1270,25 +1285,11 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     let mut paramTypesList : List LNIRType := []
     let mut paramIds : List VarId := []
     let mut embeddedExportSliceFVars : Lean.FVarIdSet := {}
-    let mut baParams : Lean.FVarIdSet := {}
-    let baMask ← if isStage1DHeap && !arch.isFreestandingEmbedded then baParamMaskM decl else pure none
-    if isStage1DHeap && !arch.isFreestandingEmbedded && baMask.isNone &&
-       envParamTys.any (· == .sarray .i8) then
-      Lean.throwError s!"[lean-native] Unsupported Stage 1D `ByteArray` signature of `{decl.name}` (no aligned mono signature)"
     let mut normParams : Array (Lean.Compiler.LCNF.Param .impure) := #[]
     let mut pIdx : Nat := 0
     for p in decl.params do
       let rawPTy ← lowerBridgeType p.type
       let pTy := recoverParamType isStage1DHeap rawPTy envParamTys[pIdx]? arch.isFreestandingEmbedded
-      -- H3.2-BA-SIG (Slice 27): a boxed `ByteArray` parameter (by its kernel or mono type) of a
-      -- Stage 1D declaration must be `@&` and is tracked for `checkBaBorrowOnlyM`.
-      let isBa := isStage1DBaParam pTy envParamTys[pIdx]? ||
-        ((pTy == .objPtr || pTy == .taggedPtr) && (baMask.bind (·[pIdx]?)).getD false)
-      if isBa then
-        if !p.borrow then
-          Lean.throwError (s!"[lean-native] Unsupported owned Stage 1D `ByteArray` parameter `{p.binderName}` " ++
-            s!"in `{decl.name}` (requires borrow `@&`)")
-        baParams := baParams.insert p.fvarId
       let forceEmbeddedBorrow := isSupportedSliceType pTy && isExported && arch.isFreestandingEmbedded
       if isSupportedSliceType pTy && !p.borrow && !forceEmbeddedBorrow then
         Lean.throwError s!"[lean-native] Non-borrowed slice parameter `{p.binderName}` in `{decl.name}` requires borrow (@&)"
@@ -1327,7 +1328,6 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- like mutual ones, since `ModuleCallees` only requires the callee be a module symbol.
       checkImpureLetTypesM c
       checkPanicDefaultsM {} c
-      checkBaBorrowOnlyM decl.name baParams c
       let expanded := jpExpandedSize {} c
       if expanded > jpExpansionBudget then
         Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"

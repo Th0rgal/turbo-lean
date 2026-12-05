@@ -68,6 +68,7 @@ PROBE_C = r"""
 #include <lean/lean.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 void lean_initialize_runtime_module(void);
 lean_obj_res lean_system_platform_nbits(lean_obj_arg);
 uint64_t lean_expr_mk_data(uint64_t, lean_obj_arg, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t);
@@ -78,6 +79,9 @@ static uint64_t probe_rnd(void) {
   probe_rnd_s ^= probe_rnd_s << 13; probe_rnd_s ^= probe_rnd_s >> 7; probe_rnd_s ^= probe_rnd_s << 17;
   return probe_rnd_s;
 }
+extern void lean_native_dec_obj(lean_object *o, uint64_t c);
+extern lean_obj_res lean_io_promise_new(void);
+static lean_obj_res probe_dummy_fn(lean_obj_arg x) { return x; }
 %(protos)s
 int main(void) {
   lean_initialize_runtime_module();
@@ -177,6 +181,53 @@ int main(void) {
     for (int j = 0; j < 3; j++)
       if (lean_native_rt_expr_mk_app_data(edges[i] << 32, edges[j] << 32) !=
           lean_expr_mk_app_data(edges[i] << 32, edges[j] << 32)) return 34;
+  /* Slice 32: live @lean_native_dec_obj probe (c = 1 and c = 2) on IO.Promise (tag 244),
+     small/large ByteArray (tag 248), String (tag 249), big Nat / LeanMPZ (tag 250),
+     Closure (tag 245), Array (tag 246), nested malloc ctor, scalar, NULL, persistent. */
+  if (LeanMaxCtorTag != 243 || LeanPromise != 244 || LeanScalarArray != 248) return 38;
+  lean_init_task_manager();
+  lean_native_dec_obj(NULL, 1);
+  lean_native_dec_obj(lean_box(42), 1);
+  lean_object *pers = (lean_object *)calloc(1, 16);
+  pers->m_rc = 0; pers->m_cs_sz = 16; pers->m_other = 0; pers->m_tag = 0;
+  lean_native_dec_obj(pers, 1);
+  free(pers);
+  for (int iter = 0; iter < 64; iter++) {
+    for (int k = 0; k < 2; k++) {
+      uint64_t dc = (uint64_t)(k + 1);
+      lean_object *pr = lean_io_promise_new();
+      if (lean_is_scalar(pr) || lean_ptr_tag(pr) != LeanPromise) return 39;
+      if (dc == 2) lean_inc_ref(pr);
+      lean_native_dec_obj(pr, dc);
+      lean_object *ba_s = lean_mk_empty_byte_array(lean_box(0));
+      if (dc == 2) lean_inc_ref(ba_s);
+      lean_native_dec_obj(ba_s, dc);
+      lean_object *ba_l = lean_alloc_sarray(1, 4096, 4096);
+      if (dc == 2) lean_inc_ref(ba_l);
+      lean_native_dec_obj(ba_l, dc);
+      lean_object *st = lean_mk_string("slice32_dec_obj_probe_string");
+      if (dc == 2) lean_inc_ref(st);
+      lean_native_dec_obj(st, dc);
+      lean_object *bn = lean_cstr_to_nat("1234567890123456789012345678901234567890");
+      if (dc == 2) lean_inc_ref(bn);
+      lean_native_dec_obj(bn, dc);
+      lean_object *cl_ba = lean_mk_empty_byte_array(lean_box(0));
+      lean_object *cl = lean_alloc_closure((void *)probe_dummy_fn, 2, 1);
+      lean_closure_set(cl, 0, cl_ba);
+      if (dc == 2) lean_inc_ref(cl);
+      lean_native_dec_obj(cl, dc);
+      lean_object *ar = lean_mk_empty_array();
+      ar = lean_array_push(ar, lean_mk_empty_byte_array(lean_box(0)));
+      if (dc == 2) lean_inc_ref(ar);
+      lean_native_dec_obj(ar, dc);
+      lean_object *inner_ba = lean_mk_empty_byte_array(lean_box(0));
+      lean_object *ct = (lean_object *)calloc(1, 16);
+      ct->m_rc = (int)dc; ct->m_cs_sz = 16; ct->m_other = 1; ct->m_tag = 0;
+      lean_ctor_set(ct, 0, inner_ba);
+      lean_native_dec_obj(ct, dc);
+    }
+  }
+  lean_finalize_task_manager();
   puts("ABI_PROBE_OK");
   return 0;
 }
@@ -276,8 +327,27 @@ def find_clang() -> tuple[str, list[str]] | None:
     return clang, extra
 
 
+def emit_dec_obj_llvm_ir(td: str) -> str:
+    """Emit the actual LLVM runtime helpers from LeanNative.Backend.LLVM for the live dec_obj probe."""
+    env = {**os.environ, "SANDBOXED_ALLOW_RAW_LAKE": "1"}
+    snippet_file = Path(td, "emit_dec_obj.lean")
+    snippet_file.write_text(
+        "import LeanNative.Backend.LLVM\n"
+        "open LeanNative.IR in\n"
+        "def main : IO Unit := do\n"
+        "  let d : LNIRDecl := { name := \"probe_noop\", "
+        "params := [{ id := 0, name := \"x\", ty := .i64 }], retTy := .i64, "
+        "body := .ret 0, assurance := .tested }\n"
+        "  IO.println (LeanNative.Backend.LLVM.emitLLVMOptimized "
+        "{ moduleName := \"dec_obj_probe\", decls := [d] })\n"
+    )
+    out = subprocess.run(["lake", "env", "lean", "--run", str(snippet_file)], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
 def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
-                      derived: list[dict] = ()) -> list[str]:
+                      derived: list[dict] = (), lean_bin_clang: Path | None = None) -> list[str]:
     done = []
     with tempfile.TemporaryDirectory() as td:
         src, obj = Path(td, "lean_native_rt.c"), Path(td, "lean_native_rt.o")
@@ -302,7 +372,7 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         if missing:
             fail(f"shim symbols not defined: {missing}")
         done.append(f"nm {len(defined)} T symbols")
-        exported = [e["exported"] for e in derived if "exported" in e]
+        exported = [e["exported"] for e in derived if "exported" in e] + ["lean_dec_ref_cold"]
         if exported:
             dyn = subprocess.run(["nm", "-D", "--defined-only", str(lib / "libleanshared.so")], check=True,
                                  capture_output=True, text=True).stdout
@@ -311,17 +381,25 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
             if gone:
                 fail(f"derived shims replace symbols libleanshared does not export: {gone}")
             done.append(f"nm -D {len(exported)} exported")
+        ll_clang = (str(lean_bin_clang) if lean_bin_clang and lean_bin_clang.exists()
+                    else (clang_info[0] if clang_info else None))
+        if not ll_clang:
+            fail("no clang binary available to compile emitted LLVM @lean_native_dec_obj IR")
+        dec_ll, dec_obj = Path(td, "dec_obj.ll"), Path(td, "dec_obj.o")
+        dec_ll.write_text(emit_dec_obj_llvm_ir(td))
+        subprocess.run([ll_clang, "-c", "-O2", "-Wno-override-module", str(dec_ll), "-o", str(dec_obj)],
+                       check=True)
         protos = "\n".join(ln for ln in shim.splitlines()
                            if ln.startswith("LEAN_EXPORT") and ln.endswith(");"))
         probe = Path(td, "probe.c")
         probe.write_text(PROBE_C % {"protos": protos})
         exe = Path(td, "probe")
-        subprocess.run(["cc", *CFLAGS, f"-I{inc}", str(probe), str(obj), f"-L{lib}",
+        subprocess.run(["cc", *CFLAGS, f"-I{inc}", str(probe), str(obj), str(dec_obj), f"-L{lib}",
                         "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe)], check=True)
         out = subprocess.run([str(exe)], capture_output=True, text=True)
         if out.returncode != 0 or "ABI_PROBE_OK" not in out.stdout:
-            fail(f"ABI probe failed rc={out.returncode}")
-        done.append("ABI probe")
+            fail(f"ABI probe failed rc={out.returncode} stderr={out.stderr}")
+        done.append("ABI probe (+live LLVM dec_obj)")
     return done
 
 
@@ -366,7 +444,8 @@ def main() -> None:
         SHIM_PATH.write_text(shim)
     elif not SHIM_PATH.exists() or SHIM_PATH.read_text() != shim:
         fail(f"{SHIM_PATH.relative_to(ROOT)} is stale; run with --write")
-    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean", derived)
+    done = compile_and_probe(shim, entries, prefix / "include", prefix / "lib/lean", derived,
+                             prefix / "bin/clang")
     receipt = {"entries": len(entries), "derived": len(derived), "sig_disagreements": 0, "checks": done}
     print(json.dumps(receipt) if args.json else
           f"[h3-runtime-sig-check] OK: {len(entries)} entries, {len(derived)} derived, 0 disagreements; " +

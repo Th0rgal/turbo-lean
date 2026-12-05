@@ -217,6 +217,7 @@ theorem aux_sig_peel_none_rejects (env : Environment) (arch : TargetArch) (allow
     `tobject` return type is admitted as `some true` when `allowClosures = true`. -/
 theorem aux_sig_closed_closure_admitted (env : Environment) (arch : TargetArch)
     (monoType impRetTy : Expr)
+    (hNotBa : stage1DByteArrayParamSlot arch monoType true true = false)
     (hBoxed : lowerImpureType monoType (some env) = .objPtr ∨
       lowerImpureType monoType (some env) = .taggedPtr)
     (hNonUnit : (lowerImpureType monoType (some env) == .unit) = false)
@@ -225,19 +226,20 @@ theorem aux_sig_closed_closure_admitted (env : Environment) (arch : TargetArch)
     (hImpObj : isImpureClosureObjType impRetTy = true) :
     auxDeclStage1DSigClass env arch true [] [] monoType impRetTy = some true := by
   have hSlot := aux_slot_closure_admitted_when_enabled env arch monoType impRetTy true
-    (by simp [stage1DByteArrayParamSlot]) hBoxed hNonUnit hNotErased hKnown hImpObj
+    hNotBa hBoxed hNonUnit hNotErased hKnown hImpObj
   simp [auxDeclStage1DSigClass, peelForallN, hSlot]
 
 /-- A 0-parameter `_closed_N` declaration returning a known closure is rejected (`none`) when
     `allowClosures = false`. -/
 theorem aux_sig_closed_closure_rejected_off (env : Environment) (arch : TargetArch)
     (monoType impRetTy : Expr)
+    (hNotBa : stage1DByteArrayParamSlot arch monoType true true = false)
     (hNonUnit : (lowerImpureType monoType (some env) == .unit) = false)
     (hNotErased : isErasedFieldExpr env monoType = false)
     (hKnown : closureSigClassAux env 8 monoType.consumeMData = .knownClosure) :
     auxDeclStage1DSigClass env arch false [] [] monoType impRetTy = none := by
   have hSlot := aux_slot_closure_rejected_when_closures_off env arch monoType impRetTy true
-    (by simp [stage1DByteArrayParamSlot]) hNonUnit hNotErased hKnown
+    hNotBa hNonUnit hNotErased hKnown
   simp [auxDeclStage1DSigClass, peelForallN, hSlot]
 
 /-- A 0-parameter `_closed_N` declaration returning a known closure whose impure return type is
@@ -321,13 +323,14 @@ theorem aux_sig_eq_s22_of_non_closure (env : Environment) (arch : TargetArch)
     (hParams : ∀ p ∈ monoParamTys.zip impParamTys,
       closureSigClassAux env 8 p.1.consumeMData ≠ .knownClosure ∧
       isClosureTypeExpr p.1 = false ∧ stage1DByteArrayParamSlot arch p.1 true false = false)
+    (hRetNotBa : stage1DByteArrayParamSlot arch monoType.getForallBody true true = false)
     (hRetNotKnown : closureSigClassAux env 8 monoType.getForallBody.consumeMData ≠ .knownClosure)
     (hRetNotClos : isClosureTypeExpr monoType.getForallBody = false) :
     auxDeclStage1DSigClass env arch allowClosures monoParamTys impParamTys monoType impRetTy =
       auxDeclStage1DSigClassS22 env arch allowClosures monoParamTys monoType := by
   have hMap := zip_map_eq_left_map env arch allowClosures monoParamTys impParamTys hLen hParams
   have hRet := aux_slot_eq_s22_of_non_closure env arch allowClosures
-    monoType.getForallBody impRetTy true (by simp [stage1DByteArrayParamSlot]) hRetNotKnown hRetNotClos
+    monoType.getForallBody impRetTy true hRetNotBa hRetNotKnown hRetNotClos
   unfold auxDeclStage1DSigClass auxDeclStage1DSigClassS22
   rw [hPeel, hLen]
   simp [hMap, hRet]

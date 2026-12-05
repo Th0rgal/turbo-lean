@@ -43,7 +43,7 @@ def stage1DSigSlotClassS27 (env : Environment) (arch : TargetArch) (dom : Expr)
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
   then some true
-  else if stage1DByteArrayParamSlot arch dom allowBoxed isRet then some false
+  else if stage1DByteArrayParamSlot arch dom allowBoxed isRet then some isRet
   else none
 
 /-! ### The branch predicate -/

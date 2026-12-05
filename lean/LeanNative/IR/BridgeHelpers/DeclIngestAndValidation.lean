@@ -182,7 +182,8 @@ partial def collectPapTargets (acc : List Lean.Name) (c : Lean.Compiler.LCNF.Cod
     is bit-for-bit identical to H3.2-C1b. -/
 def boxedWrapperDeclsM (declNames : Array Lean.Name)
     (libDeclNames : Array Lean.Name := #[])
-    (extraImpureDecls : List (Lean.Compiler.LCNF.Decl .impure) := []) :
+    (extraImpureDecls : List (Lean.Compiler.LCNF.Decl .impure) := [])
+    (arch : TargetArch := .x86_64) :
     Lean.CoreM (List LNIRDecl) := do
   let env ← getEnv
   let localList := declNames.toList
@@ -214,8 +215,9 @@ def boxedWrapperDeclsM (declNames : Array Lean.Name)
   for (tier, base, funId) in targets do
     let some sig ← Lean.Compiler.LCNF.getImpureSignature? base
       | Lean.throwError s!"[lean-native] `pap {base}`: no impure signature for its boxed wrapper"
-    if !(← papTargetNoBaParamM base sig.params.size) then
-      Lean.throwError s!"[lean-native] Unsupported `ByteArray` parameter in boxed wrapper of `{base}`"
+    if arch.isFreestandingEmbedded then
+      if !(← papTargetNoBaParamM base sig.params.size) then
+        Lean.throwError s!"[lean-native] Unsupported `ByteArray` parameter in boxed wrapper of `{base}`"
     let ps := sig.params.toList.map fun p =>
       ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
     let retTy := lowerImpureType sig.type (some env)
