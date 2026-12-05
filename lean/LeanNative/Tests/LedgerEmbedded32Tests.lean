@@ -114,9 +114,107 @@ private def resolveLlvmNm : IO String := do
     catch _ => pure ()
   return "llvm-nm"
 
+/-- The embedded smoke gate's measured clang requirement: the emitted IR carries a
+    `memory(none)` attribute group (LLVM 16+ syntax; clang 15 rejects it with
+    "unterminated attribute group" on every host arch, backends present or not), and
+    the three Ledger targets need the ARM Thumb and RISC-V backends compiled in. -/
+def embeddedClangRequirement : String :=
+  "a clang >= 16 (the emitted IR uses `memory(none)`, an LLVM 16+ attribute syntax) built with the thumbv6m/thumbv8m.main/riscv32imac backends"
+
+#guard (embeddedClangRequirement.splitOn "clang >= 16").length > 1
+
+/-- One-function probe in the emitter's known attribute shape; compiled per Ledger
+    target to decide whether a candidate clang can drive the smoke suite at all. -/
+private def embeddedClangProbeIr : String :=
+  "define void @turbo_lean_embedded_clang_probe() #0 {\nentry:\n  ret void\n}\nattributes #0 = { memory(none) }\n"
+
+private def firstNonEmptyLine (s : String) : String :=
+  (((s.splitOn "\n").filter (fun l => !l.trimAscii.isEmpty)).headD "(no output)").trimAscii.toString
+
+/-- `none` when `clangBin` compiles the probe for every Ledger target; otherwise the
+    first refusal, naming the target and clang's first diagnostic line. -/
+private def probeEmbeddedTargets (clangBin : String) : IO (Option String) := do
+  let nonce ← IO.monoNanosNow
+  let tmpDir := (← IO.getEnv "TMPDIR").getD "/tmp"
+  let ll := s!"{tmpDir}/ln_ledger_clang_probe_{nonce}.ll"
+  let obj := s!"{tmpDir}/ln_ledger_clang_probe_{nonce}.o"
+  IO.FS.writeFile ll embeddedClangProbeIr
+  let mut verdict : Option String := none
+  for arch in ([.thumbv6m, .thumbv8mMain, .riscv32imac] : List TargetArch) do
+    if verdict.isNone then
+      let out? ← try
+          pure (some (← IO.Process.output { cmd := clangBin, args := arch.clangFlags ++ #["-c", ll, "-o", obj] }))
+        catch _ => pure none
+      match out? with
+      | none => verdict := some s!"{arch.triple}: failed to execute '{clangBin}'"
+      | some res =>
+        if res.exitCode != 0 then
+          verdict := some s!"{arch.triple}: exit {res.exitCode}: {firstNonEmptyLine res.stderr}"
+  try IO.FS.removeFile ll catch _ => pure ()
+  try IO.FS.removeFile obj catch _ => pure ()
+  return verdict
+
+/-- Resolution ladder: the smoke suite finds a capable clang itself instead of trusting
+    the bare PATH `clang`. `LEAN_NATIVE_CLANG_RAW` is used as given and fails closed when
+    it cannot drive the gate (no fallthrough); then the PATH `clang`, the versioned system
+    clangs, `LEAN_SYSROOT`, and the pinned elan toolchain's bundled clang (directory name
+    derived from the repo's `lean-toolchain` when readable). Every candidate must compile
+    the `memory(none)` probe for all three Ledger targets; when none qualifies the error
+    names `embeddedClangRequirement`, every probed candidate's failure, and the hand-fix. -/
+private def resolveEmbeddedClang : IO (Except String String) := do
+  let rawOverride := ((← IO.getEnv "LEAN_NATIVE_CLANG_RAW").getD "").trimAscii.toString
+  if !rawOverride.isEmpty then
+    match ← probeEmbeddedTargets rawOverride with
+    | none => return .ok rawOverride
+    | some reason =>
+      return .error s!"LEAN_NATIVE_CLANG_RAW='{rawOverride}' cannot drive the embedded gate ({reason}); it needs {embeddedClangRequirement}. Unset it or point it at a capable clang."
+  let home := (← IO.getEnv "HOME").getD "/root"
+  let sysroot := ((← IO.getEnv "LEAN_SYSROOT").getD "").trimAscii.toString
+  -- elan's on-disk encoding of the pinned channel (`/` -> `--`, `:` -> `---`), read from
+  -- the repo's lean-toolchain when the cwd allows; the current pin's literal is the
+  -- fallback so the ladder also works outside a checkout.
+  let mut toolchainDir? : Option String := none
+  for p in ["lean/lean-toolchain", "lean-toolchain", "../lean-toolchain"] do
+    if toolchainDir?.isNone then
+      let raw? ← try pure (some (← IO.FS.readFile p)) catch _ => pure none
+      if let some raw := raw? then
+        let t := raw.trimAscii.toString
+        if !t.isEmpty then
+          toolchainDir? := some ((t.replace "/" "--").replace ":" "---")
+  let toolchainDir := toolchainDir?.getD "leanprover--lean4---v4.35.0"
+  let candidates : List String :=
+    ["clang", "/usr/bin/clang", "/usr/bin/clang-16", "/usr/bin/clang-17", "/usr/bin/clang-18", "/usr/bin/clang-19", "/usr/bin/clang-20"]
+    ++ (if sysroot.isEmpty then [] else [s!"{sysroot}/bin/clang"])
+    ++ [s!"{home}/.elan/toolchains/{toolchainDir}/bin/clang",
+        s!"/var/lib/sandboxed-node/.elan/toolchains/{toolchainDir}/bin/clang",
+        s!"/var/lib/sandboxed-node/caches/elan/toolchains/{toolchainDir}/bin/clang"]
+  let mut reasons : List String := []
+  for cand in candidates do
+    match ← probeEmbeddedTargets cand with
+    | none => return .ok cand
+    | some reason => reasons := reasons ++ [s!"{cand}: {reason}"]
+  return .error (s!"no capable clang found for the Ledger freestanding smoke suite; it needs {embeddedClangRequirement}. Install one (e.g. a distro clang/LLVM >= 16 built with the ARM and RISC-V backends) or point LEAN_NATIVE_CLANG_RAW at one. Probed: " ++ String.intercalate "; " reasons)
+
 /-- Concrete end-to-end `LLVMLower` + `emitLLVMFreestanding?` + `clang -c` + `llvm-nm -u` + `-fstack-usage`
-    smoke suite across `.thumbv6m`, `.thumbv8mMain`, and `.riscv32imac`. -/
-def runLedgerEmbeddedClangSmokeSuite (clangBin : String := "clang") : IO Bool := do
+    smoke suite across `.thumbv6m`, `.thumbv8mMain`, and `.riscv32imac`.
+
+    With no explicit `clangBin?` the suite resolves a capable clang itself via
+    `resolveEmbeddedClang`; when none qualifies it refuses with a diagnostic naming
+    `embeddedClangRequirement`, every probed candidate's failure, and the hand-fix,
+    instead of failing silently. An explicit `clangBin?` is used as given
+    (fail-closed: no ladder fallthrough). -/
+def runLedgerEmbeddedClangSmokeSuite (clangBin? : Option String := none) : IO Bool := do
+  let resolved? : Option String ← match clangBin? with
+    | some c => pure (some c)
+    | none => do
+      match ← resolveEmbeddedClang with
+      | .ok c => do
+        IO.eprintln s!"[ledger-smoke] clang: {c}"
+        pure (some c)
+      | .error msg => do
+        IO.eprintln s!"[ledger-smoke] {msg}"
+        pure none
+  let some clangBin := resolved? | return false
   let nmBin ← resolveLlvmNm
   let pid ← IO.monoNanosNow
   let targets : List TargetArch := [.thumbv6m, .thumbv8mMain, .riscv32imac]
@@ -134,6 +232,7 @@ def runLedgerEmbeddedClangSmokeSuite (clangBin : String := "clang") : IO Bool :=
     }
     try IO.FS.removeFile lowLl catch _ => pure ()
     if lowOut.exitCode != 0 || !(← System.FilePath.pathExists lowObj) then
+      IO.eprintln s!"[ledger-smoke] {arch.triple}: lowered-decl compile failed via '{clangBin}' (exit {lowOut.exitCode}): {firstNonEmptyLine lowOut.stderr}"
       try IO.FS.removeFile lowObj catch _ => pure ()
       try IO.FS.removeFile lowSu catch _ => pure ()
       return false
@@ -146,6 +245,7 @@ def runLedgerEmbeddedClangSmokeSuite (clangBin : String := "clang") : IO Bool :=
     try IO.FS.removeFile lowSu catch _ => pure ()
     if !lowElfOk || lowNm.exitCode != 0 || !lowNm.stdout.trimAscii.isEmpty ||
        !lowSuOk || (lowSuTxt.splitOn "ledger_bip32_varint_meta").length < 2 then
+      IO.eprintln s!"[ledger-smoke] {arch.triple}: lowered-object checks failed (elfOk={lowElfOk}, nmExit={lowNm.exitCode}, undef={firstNonEmptyLine lowNm.stdout}, suOk={lowSuOk})"
       return false
     -- 2) Compile full freestanding `emitLLVMFreestanding?` slice+scalar module via `clang -c`
     let .ok fsIr := emitLLVMFreestanding? ledgerSliceAndScalarModule arch
@@ -160,6 +260,7 @@ def runLedgerEmbeddedClangSmokeSuite (clangBin : String := "clang") : IO Bool :=
     }
     try IO.FS.removeFile fsLl catch _ => pure ()
     if fsOut.exitCode != 0 || !(← System.FilePath.pathExists fsObj) then
+      IO.eprintln s!"[ledger-smoke] {arch.triple}: freestanding-module compile failed via '{clangBin}' (exit {fsOut.exitCode}): {firstNonEmptyLine fsOut.stderr}"
       try IO.FS.removeFile fsObj catch _ => pure ()
       try IO.FS.removeFile fsSu catch _ => pure ()
       return false
@@ -175,6 +276,7 @@ def runLedgerEmbeddedClangSmokeSuite (clangBin : String := "clang") : IO Bool :=
        (fsNmAll.stdout.splitOn "malloc").length > 1 ||
        (fsNmAll.stdout.splitOn "lean_alloc").length > 1 ||
        !fsSuOk || (fsSuTxt.splitOn "ledger_read_bip32_be32").length < 2 then
+      IO.eprintln s!"[ledger-smoke] {arch.triple}: freestanding-object checks failed (elfOk={fsElfOk}, nmExit={fsNmU.exitCode}, undef={firstNonEmptyLine fsNmU.stdout}, suOk={fsSuOk})"
       return false
   return true
 

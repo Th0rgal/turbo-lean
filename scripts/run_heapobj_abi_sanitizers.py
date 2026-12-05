@@ -42,7 +42,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -52,6 +51,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clang_probe
 import fuzz_lcnf_conformance as fuzz_san
 import host_arch
 
@@ -131,106 +131,32 @@ def find_host_clangxx() -> str | None:
     return None
 
 
-# The core binary's LLVM backend emits a `memory(none)` attribute group (LLVM 16+
-# syntax). clang 15 cannot parse it ("error: unterminated attribute group"), so a
-# system clang can compile that IR only from LLVM 16 on.
-MIN_SYSTEM_CLANG_MAJOR = 16
-_CLANG_IR_PROBE = (
-    "define void @turbo_lean_clang_probe() #0 {\n"
-    "entry:\n"
-    "  ret void\n"
-    "}\n"
-    "attributes #0 = { memory(none) }\n"
-)
-_clang_ir_probe_cache: dict[str, bool] = {}
-
-
-def clang_version_major(clang_bin: str) -> int | None:
-    """Major number of a `clang version N` banner, or None when it cannot be read."""
-    try:
-        out = subprocess.run(
-            [clang_bin, "--version"], check=True, capture_output=True, text=True, timeout=30
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return None
-    m = re.search(r"clang version (\d+)", out)
-    return int(m.group(1)) if m else None
-
-
-def clang_can_compile_emitted_ir(clang_bin: str) -> bool:
-    """Functional decider: compile a one-function `.ll` carrying a `memory(none)`
-    attribute group, the way the core binary's LLVM backend emits it, to an
-    object. Covers Apple clang, whose banner major is not the LLVM major, and
-    wrappers whose banner the version parse cannot read. Cached per clang path
-    in-process."""
-    cached = _clang_ir_probe_cache.get(clang_bin)
-    if cached is not None:
-        return cached
-    ok = False
-    try:
-        with tempfile.TemporaryDirectory(prefix="turbo_clang_ir_probe_") as tmp:
-            ll = Path(tmp) / "probe.ll"
-            ll.write_text(_CLANG_IR_PROBE, encoding="utf-8")
-            res = subprocess.run(
-                [clang_bin, "-Wno-override-module", "-c", str(ll), "-o", os.devnull],
-                capture_output=True,
-                text=True,
-                # A wrapper (ccache, a site shim) that blocks on a lock would
-                # otherwise hang the whole gate.
-                timeout=30,
-            )
-            ok = res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        ok = False
-    _clang_ir_probe_cache[clang_bin] = ok
-    return ok
-
+# Shared clang-selection decider (scripts/clang_probe.py), used here and by
+# `fuzz_lcnf_conformance.find_clang_binary`: the probe module is the core
+# binary's own `compile-llvm --canonical-benchmark` emission when that binary
+# is built (new emitter syntax re-arms the probe automatically), else the
+# pinned `memory(none)` snippet; a readable banner major below
+# `MIN_SYSTEM_CLANG_MAJOR` is only a fast reject, and the functional probe is
+# the only accept path.
 
 def find_host_clang() -> str | None:
     """Resolve the clang that compiles the core binary's emitted LLVM IR.
 
     The emitted IR carries a `memory(none)` attribute group (LLVM 16+ syntax),
     so a bare "first clang on the PATH" pick breaks on clang 15 hosts with
-    "unterminated attribute group". Precedence: a `CLANG` override (used as
-    given; an unusable override fails closed instead of falling through), then
-    the first system clang that can parse that IR (a banner major >=
-    `MIN_SYSTEM_CLANG_MAJOR` is the fast path, otherwise the functional
-    `memory(none)` probe decides), then the bundled clang of the Lean toolchain
-    that `find_lean_prefix` resolves. Only the IR-to-object compile uses this
-    clang, so the bundled clang's missing sanitizer runtimes do not matter
-    here; the harness link goes through `find_host_clangxx`."""
-    override = os.environ.get("CLANG")
-    if override:
-        p = Path(override)
-        if p.is_file() and os.access(p, os.X_OK):
-            return str(p)
-        return None
-    for cand in (
-        "/usr/bin/clang",
-        "/usr/bin/clang-16",
-        "/usr/bin/clang-17",
-        "/usr/bin/clang-18",
-        "/usr/bin/clang-19",
-        "/usr/bin/clang-20",
-        shutil.which("clang"),
-        shutil.which("clang-18"),
-    ):
-        if not cand:
-            continue
-        if ".elan" in cand or "caches/elan" in cand:
-            continue
-        p = Path(cand)
-        if not (p.is_file() and os.access(p, os.X_OK)):
-            continue
-        major = clang_version_major(cand)
-        if (major is not None and major >= MIN_SYSTEM_CLANG_MAJOR) or clang_can_compile_emitted_ir(cand):
-            return str(p)
+    "unterminated attribute group". Precedence and the gate live in
+    `clang_probe.find_host_clang`: a `CLANG` override (used as given; an
+    unusable override fails closed instead of falling through), then the
+    system clangs, then the bundled clang of the Lean toolchain (the prefix
+    `find_lean_prefix` resolves is passed as an extra candidate; the rest are
+    derived from `lean/lean-toolchain`). Every candidate is fast-rejected on a
+    sub-16 banner and accepted ONLY by the functional probe — a >=16 banner
+    does not short-circuit it. Only the IR-to-object compile uses this clang,
+    so the bundled clang's missing sanitizer runtimes do not matter here; the
+    harness link goes through `find_host_clangxx`."""
     lean_prefix = find_lean_prefix()
-    if lean_prefix is not None:
-        bundled = lean_prefix / "bin" / "clang"
-        if bundled.is_file() and os.access(bundled, os.X_OK):
-            return str(bundled)
-    return None
+    extra = [str(lean_prefix / "bin" / "clang")] if lean_prefix is not None else []
+    return clang_probe.find_host_clang(extra_toolchain_candidates=extra)
 
 
 def lean_runtime_link_flags(lean_prefix: Path) -> list[str]:
