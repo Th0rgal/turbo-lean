@@ -18,12 +18,15 @@ module's own environment:
    is rejected — the pair direction;
 3. negative: `attribute [extern ...]` on a derived `ctorIdx` is rejected — the exemption
    covers only the `implemented_by` conjunct, never the extern half;
-4. measured pin: `Lean.isCtorIdxCore?` is name-shape based (it recognizes a hand-written
-   `ctorIdx` on a `Prop` inductive, which the deriver skips), so a hand-written pair that
-   also carries the real `implemented_by` attribute is ADMITTED by the audit. The pin keeps
-   that residual admission visible; tightening it (rejecting `Prop` parents, or checking the
-   `_impl` value against the shape `mkCtorIdx` produces) is a policy change, not a
-   regression, and flips test 4 deliberately.
+4. negative: a hand-written `Prop` inductive `ctorIdx` / `ctorIdx._impl` pair carrying the
+   real `@[implemented_by]` attribute is rejected even though `Lean.isCtorIdxCore?` still
+   recognizes the name shape (`Prop` parents and arbitrary `_impl` bodies are forbidden);
+5. negative: a hand-written 1-ctor non-`Prop` inductive `ctorIdx._impl` pair is rejected
+   (Lean uses `.macroInline` with no `_impl` for 1-ctor inductives);
+6. negative: a hand-written 2-ctor non-`Prop` inductive `ctorIdx._impl` pair with an
+   arbitrary unsafe body (using `set_option genCtorIdx false`) is rejected;
+7. positive: a universe-polymorphic parameterized & indexed 2-ctor inductive passes —
+   verifying exact De Bruijn matching of the derived `ctorIdx` / `ctorIdx._impl` ASTs.
 -/
 
 namespace LeanNative.Tests.KernelAuditCtorIdxTests
@@ -35,10 +38,9 @@ inductive PinC
   | a
   | b
 
-/-- A `Prop` inductive gets no derived `ctorIdx`, so this hand-written one elaborates; by
-    the measured pin in the module docstring, `Lean.isCtorIdxCore?` still recognizes it.
-    Nothing here names a `PinP.ctorIdx._impl`, which is what the pair-direction predicate
-    check below relies on. -/
+/-- A `Prop` inductive gets no derived `ctorIdx`, so this hand-written one elaborates;
+    `Lean.isCtorIdxCore?` still recognizes it by name shape, while our tightened predicates
+    reject both directions. -/
 inductive PinP : Prop
   | mk
 
@@ -54,16 +56,18 @@ def PinP.ctorIdx : PinP → Nat := fun _ => 0
     throwError "predicate: derived pair not recognized in the implemented_by direction"
   unless isDerivedCtorIdxImplDecl env cImpl do
     throwError "predicate: derived `_impl` not recognized in the declaration direction"
-  -- ...and nothing else is: a non-`_impl` target, a non-`_impl` declaration, and an
-  -- `_impl` whose parent never names it via `implemented_by` (the pair direction).
+  -- ...and nothing else is: a non-`_impl` target, a non-`_impl` declaration, and any
+  -- `Prop` / unpaired / non-derived `ctorIdx._impl`.
   if isDerivedCtorIdxImplPair env c c then
     throwError "predicate: a non-`_impl` target must not be exempt"
   if isDerivedCtorIdxImplDecl env c then
     throwError "predicate: a non-`_impl` declaration must not be exempt"
   unless (Lean.isCtorIdxCore? env ``PinP.ctorIdx).isSome do
-    throwError "measured pin moved: Lean.isCtorIdxCore? no longer recognizes a hand-written `Prop` ctorIdx, so its name-shape basis changed; re-measure test 4 and the module docstring"
+    throwError "measured pin moved: Lean.isCtorIdxCore? no longer recognizes a hand-written `Prop` ctorIdx"
+  if isDerivedCtorIdxImplPair env ``PinP.ctorIdx (Lean.Name.mkStr ``PinP.ctorIdx "_impl") then
+    throwError "predicate: a `Prop` inductive `ctorIdx` pair must not be exempt"
   if isDerivedCtorIdxImplDecl env (Lean.Name.mkStr ``PinP.ctorIdx "_impl") then
-    throwError "predicate: an `_impl` whose parent never names it must not be exempt"
+    throwError "predicate: an unpaired / `Prop` `_impl` must not be exempt"
 
 -- Audit layer: each shard elaborates on this module's environment through the worker's own
 -- entry point, so the verdicts below are the production pipeline's.
@@ -74,9 +78,7 @@ def PinP.ctorIdx : PinP → Nat := fun _ => 0
   let (ok1, _, _, _, errs1, _, _, _, _, _) ← checkShardWithEnv env "inductive KAShardT1 | a | b"
   unless ok1 && errs1.isEmpty do
     failures := failures ++ [s!"test 1 (derived pair admitted): expected pass, got ok={ok1} errs={errs1}"]
-  -- 2. negative: an unsafe `c._impl` without `implemented_by c._impl` on `c`. The parent is
-  -- a hand-written `Prop` ctorIdx, which `Lean.isCtorIdxCore?` recognizes, so only the pair
-  -- direction separates this from the derived shape.
+  -- 2. negative: an unsafe `c._impl` without `implemented_by c._impl` on `c`.
   let src2 := "inductive KAShardP2 : Prop | mk
 def KAShardP2.ctorIdx : KAShardP2 → Nat := fun _ => 0
 unsafe def KAShardP2.ctorIdx._impl : KAShardP2 → Nat := fun _ => 0"
@@ -94,14 +96,48 @@ attribute [extern \"turbo_lean_test_fake_ctoridx_symbol\"] KAShardT3.ctorIdx"
     e.startsWith "[TurboLean.KernelGate]" && e.contains "bypass on" && e.contains "KAShardT3.ctorIdx"
   unless rejected3 do
     failures := failures ++ [s!"test 3 (extern'd ctorIdx rejected): expected a KernelGate bypass rejection of KAShardT3.ctorIdx, got ok={ok3} errs={errs3}"]
-  -- 4. measured pin: the hand-written `Prop` pair with the real attribute is admitted
-  -- (`Lean.isCtorIdxCore?` is name-shape based; see the module docstring).
+  -- 4. negative: a hand-written `Prop` pair carrying the real `@[implemented_by]` attribute
+  -- MUST be rejected (rejects `Prop` parents and arbitrary unsafe `_impl` bodies).
   let src4 := "inductive KAShardP4 : Prop | mk
 unsafe def KAShardP4.ctorIdx._impl : KAShardP4 → Nat := fun _ => 0
 @[implemented_by KAShardP4.ctorIdx._impl] def KAShardP4.ctorIdx : KAShardP4 → Nat := fun _ => 0"
   let (ok4, _, _, _, errs4, _, _, _, _, _) ← checkShardWithEnv env src4
-  unless ok4 && errs4.isEmpty do
-    failures := failures ++ [s!"test 4 (measured pin, hand-written pair admitted): the audit now rejects it, so the residual admission closed; update the pin and the module docstring, got ok={ok4} errs={errs4}"]
+  let rejected4 := !ok4 &&
+    errs4.any (fun e => e.startsWith "[TurboLean.KernelGate]" && e.contains "KAShardP4.ctorIdx._impl" && e.contains "is forbidden") &&
+    errs4.any (fun e => e.startsWith "[TurboLean.KernelGate]" && e.contains "bypass on" && e.contains "KAShardP4.ctorIdx")
+  unless rejected4 do
+    failures := failures ++ [s!"test 4 (hand-written Prop pair rejected): expected KernelGate rejections for KAShardP4.ctorIdx._impl and KAShardP4.ctorIdx, got ok={ok4} errs={errs4}"]
+  -- 5. negative: a hand-written 1-ctor non-`Prop` inductive pair with unsafe `_impl` is rejected.
+  let src5 := "set_option genCtorIdx false in
+inductive KAShardS5 | mk
+unsafe def KAShardS5.ctorIdx._impl : KAShardS5 → Nat := fun _ => 0
+@[implemented_by KAShardS5.ctorIdx._impl] def KAShardS5.ctorIdx : KAShardS5 → Nat := fun _ => 0"
+  let (ok5, _, _, _, errs5, _, _, _, _, _) ← checkShardWithEnv env src5
+  let rejected5 := !ok5 &&
+    errs5.any (fun e => e.startsWith "[TurboLean.KernelGate]" && e.contains "KAShardS5.ctorIdx._impl" && e.contains "is forbidden") &&
+    errs5.any (fun e => e.startsWith "[TurboLean.KernelGate]" && e.contains "bypass on" && e.contains "KAShardS5.ctorIdx")
+  unless rejected5 do
+    failures := failures ++ [s!"test 5 (1-ctor forged pair rejected): expected KernelGate rejections for KAShardS5.ctorIdx._impl and KAShardS5.ctorIdx, got ok={ok5} errs={errs5}"]
+  -- 6. negative: a hand-written 2-ctor non-`Prop` inductive pair with arbitrary unsafe `_impl`
+  -- body is rejected even when `genCtorIdx` is disabled.
+  let src6 := "set_option genCtorIdx false in
+inductive KAShardF6 | a | b
+unsafe def KAShardF6.ctorIdx._impl : KAShardF6 → Nat := fun _ => 42
+@[implemented_by KAShardF6.ctorIdx._impl] def KAShardF6.ctorIdx : KAShardF6 → Nat := fun _ => 0"
+  let (ok6, _, _, _, errs6, _, _, _, _, _) ← checkShardWithEnv env src6
+  let rejected6 := !ok6 &&
+    errs6.any (fun e => e.startsWith "[TurboLean.KernelGate]" && e.contains "KAShardF6.ctorIdx._impl" && e.contains "is forbidden") &&
+    errs6.any (fun e => e.startsWith "[TurboLean.KernelGate]" && e.contains "bypass on" && e.contains "KAShardF6.ctorIdx")
+  unless rejected6 do
+    failures := failures ++ [s!"test 6 (2-ctor forged unsafe `_impl` rejected): expected KernelGate rejections for KAShardF6.ctorIdx._impl and KAShardF6.ctorIdx, got ok={ok6} errs={errs6}"]
+  -- 7. positive: a universe-polymorphic parameterized & indexed 2-ctor inductive is admitted.
+  let src7 := "universe u
+inductive KAShardT7 (α : Type u) : Nat → Type u
+  | a (x : α) : KAShardT7 α 0
+  | b : KAShardT7 α 1"
+  let (ok7, _, _, _, errs7, _, _, _, _, _) ← checkShardWithEnv env src7
+  unless ok7 && errs7.isEmpty do
+    failures := failures ++ [s!"test 7 (parameterized & indexed derived pair admitted): expected pass, got ok={ok7} errs={errs7}"]
   unless failures.isEmpty do
     throwError s!"KernelAuditCtorIdxTests failures:\n{String.intercalate "\n" failures}"
 

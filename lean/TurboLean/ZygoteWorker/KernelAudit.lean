@@ -15,6 +15,7 @@ import Lean.Compiler.ExportAttr
 import Lean.Compiler.NoncomputableAttr
 import Lean.Compiler.ModPkgExt
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Util
 import Lean.Compiler.LCNF.ToDecl
 import Lean.Compiler.LCNF.Main
 import Lean.Compiler.LCNF.Passes
@@ -1018,21 +1019,155 @@ def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
     return none
   return some (out.qsort (· < ·)).toList
 
-/-- The `implemented_by` half of the pair Lean v4.36 auto-derives for an inductive's
-    `ctorIdx` (`Lean.Meta.Constructions.CtorIdx`): `c` is a recognized `ctorIdx`
-    (`Lean.isCtorIdxCore?`) and `tgt` is exactly `c._impl`. The audits apply this exemption
-    to the `implemented_by` conjunct of the bridge check only; an `@[extern]` on a derived
-    `ctorIdx` still violates. -/
-def isDerivedCtorIdxImplPair (env : Environment) (c tgt : Name) : Bool :=
-  (Lean.isCtorIdxCore? env c).isSome && tgt == Lean.Name.mkStr c "_impl"
+/-- Check that after stripping `k` leading `forallE` binders (the inductive's parameters and
+    indices), the resulting type is a non-`Prop` sort (`Sort l` with `l.normalize ≠ 0`).
+    Fails closed on unreduced/non-sort codomains (e.g. an `abbrev` hiding `Prop`). -/
+private def isNonPropSortAfter (k : Nat) : Expr → Bool
+  | .forallE _ _ body _ =>
+    match k with
+    | 0 => false
+    | k' + 1 => isNonPropSortAfter k' body
+  | .sort l => k == 0 && !l.normalize.isZero
+  | _ => false
 
-/-- The unsafe `_impl` half of the same derived pair: `n = c._impl` for a recognized
-    `ctorIdx` `c` (`Lean.isCtorIdxCore?`) whose `implemented_by` points back at exactly `n`
+/-- Build `Ind.{us} (#(n-1+shift)) ... (#(0+shift))` for an inductive with `n` params+indices. -/
+private def mkExpectedIndApp (indName : Name) (us : List Level) (n shift : Nat) : Expr := Id.run do
+  let mut acc := Expr.const indName us
+  for i in [:n] do
+    acc := .app acc (.bvar (n - 1 - i + shift))
+  return acc
+
+/-- Verify `ctorIdx`'s type matches the shape emitted by `Lean.Meta.Constructions.CtorIdx.mkCtorIdx`:
+    `n = numParams + numIndices` binders followed by `(x : Ind.{us} params indices) → Nat`. -/
+private def ctorIdxTypeMatches (indName : Name) (indInfo : InductiveVal) (ty : Expr) : Bool :=
+  let n := indInfo.numParams + indInfo.numIndices
+  let us := indInfo.levelParams.map Level.param
+  let expectedInd := mkExpectedIndApp indName us n 0
+  let rec stripForalls (k : Nat) (e : Expr) : Bool :=
+    match k, e with
+    | 0, .forallE _ dom (.const ``Nat []) _ => dom == expectedInd
+    | k' + 1, .forallE _ _ body _ => stripForalls k' body
+    | _, _ => false
+  stripForalls n ty
+
+/-- Verify `ctorIdx._impl`'s value matches the exact AST emitted by `mkCtorIdxImpl`:
+    `n + 1` lambdas whose body is `getObjTagNat.{_} (Ind.{us} params indices) #0`. -/
+private def ctorIdxImplValueMatches (indName : Name) (indInfo : InductiveVal) (val : Expr) : Bool :=
+  let n := indInfo.numParams + indInfo.numIndices
+  let us := indInfo.levelParams.map Level.param
+  let expectedInd := mkExpectedIndApp indName us n 1
+  let rec stripLams (k : Nat) (e : Expr) : Bool :=
+    match k, e with
+    | 0, .app (.app (.const fnName [_]) indArg) (.bvar 0) =>
+      fnName == Name.mkSimple "getObjTagNat" && indArg == expectedInd
+    | k' + 1, .lam _ _ body _ => stripLams k' body
+    | _, _ => false
+  stripLams (n + 1) val
+
+/-- Strip leading lambdas (and `letE` binders, if any) to check that a `casesOn` branch in
+    `ctorIdx`'s kernel definition is a constant constructor-index literal. -/
+private def ctorIdxAltMatches (expectedCidx : Nat) : Expr → Bool
+  | .lam _ _ body _ => ctorIdxAltMatches expectedCidx body
+  | .letE _ _ _ body _ => ctorIdxAltMatches expectedCidx body
+  | .lit (.natVal k) => k == expectedCidx
+  | _ => false
+
+/-- Verify `ctorIdx`'s safe kernel definition matches the `casesOn` tag-dispatch body emitted by
+    `mkCtorIdx` (for `numCtors ≠ 1`), preventing a `set_option genCtorIdx false` hand-written
+    `ctorIdx` whose kernel value disagrees with `getObjTagNat`. -/
+private def ctorIdxValueMatches (env : Environment) (indName : Name) (indInfo : InductiveVal)
+    (val : Expr) : Bool :=
+  let p := indInfo.numParams
+  let idx := indInfo.numIndices
+  let n := p + idx
+  let us := indInfo.levelParams.map Level.param
+  let rec stripLams (k : Nat) (e : Expr) : Option Expr :=
+    match k, e with
+    | 0, body => some body
+    | k' + 1, .lam _ _ body _ => stripLams k' body
+    | _, _ => none
+  let rec isConstNatMotive (k : Nat) (e : Expr) : Bool :=
+    match k, e with
+    | 0, .const ``Nat [] => true
+    | k' + 1, .lam _ _ body _ => isConstNatMotive k' body
+    | _, _ => false
+  match stripLams (n + 1) val with
+  | none => false
+  | some body =>
+    let fn := body.getAppFn
+    let args := body.getAppArgs
+    if fn != .const (Lean.mkCasesOnName indName) (Level.one :: us) then
+      false
+    else if args.size != p + 1 + idx + 1 + indInfo.numCtors then
+      false
+    else Id.run do
+      for i in [:p] do
+        if args[i]! != .bvar (n - i) then
+          return false
+      if !isConstNatMotive (idx + 1) args[p]! then
+        return false
+      for j in [:idx] do
+        if args[p + 1 + j]! != .bvar (idx - j) then
+          return false
+      if args[p + 1 + idx]! != .bvar 0 then
+        return false
+      let mut k := 0
+      for ctorName in indInfo.ctors do
+        match env.find? ctorName with
+        | some (.ctorInfo ctorInfo) =>
+          if !ctorIdxAltMatches ctorInfo.cidx args[p + 1 + idx + 1 + k]! then
+            return false
+        | _ => return false
+        k := k + 1
+      return true
+
+/-- Structural check that `(c, implName)` is the exact `ctorIdx` / `ctorIdx._impl` pair
+    auto-derived by Lean v4.36's `Lean.Meta.Constructions.CtorIdx`:
+    - `implName == c._impl` and `c == <Ind>.ctorIdx` for a safe, non-`Prop`, non-builtin
+      inductive with `numCtors ≠ 1` whose `casesOn` eliminates into `Type`;
+    - `c` is a safe `defnInfo` with the derived `Ind → Nat` type and `casesOn` tag-dispatch body;
+    - `implName` is an unsafe `defnInfo` with identical `levelParams` and `type`, whose value is
+      exactly `fun params indices discr => getObjTagNat (Ind params indices) discr`. -/
+private def isDerivedCtorIdxCore (env : Environment) (c implName : Name) : Bool :=
+  if implName != Lean.Name.mkStr c "_impl" then
+    false
+  else
+    match Lean.isCtorIdxCore? env c with
+    | none => false
+    | some indInfo =>
+      if indInfo.isUnsafe || indInfo.numCtors == 1 ||
+         Lean.Compiler.LCNF.isRuntimeBuiltinType indInfo.name ||
+         !isNonPropSortAfter (indInfo.numParams + indInfo.numIndices) indInfo.type then
+        false
+      else
+        match env.find? (Lean.mkCasesOnName indInfo.name), env.find? c, env.find? implName with
+        | some casesOnInfo, some (.defnInfo cDef), some (.defnInfo implDef) =>
+          casesOnInfo.levelParams.length > indInfo.levelParams.length &&
+          cDef.safety == .safe &&
+          cDef.levelParams == indInfo.levelParams &&
+          ctorIdxTypeMatches indInfo.name indInfo cDef.type &&
+          ctorIdxValueMatches env indInfo.name indInfo cDef.value &&
+          implDef.safety == .unsafe &&
+          implDef.levelParams == indInfo.levelParams &&
+          implDef.type == cDef.type &&
+          ctorIdxImplValueMatches indInfo.name indInfo implDef.value
+        | _, _, _ => false
+
+/-- The `implemented_by` half of the pair Lean v4.36 auto-derives for an inductive's
+    `ctorIdx` (`Lean.Meta.Constructions.CtorIdx`): `c` and `tgt = c._impl` match the
+    exact compiler-synthesized shape (`isDerivedCtorIdxCore`). The audits apply this
+    exemption to the `implemented_by` conjunct of the bridge check only; an `@[extern]`
+    on a derived `ctorIdx` still violates. -/
+def isDerivedCtorIdxImplPair (env : Environment) (c tgt : Name) : Bool :=
+  isDerivedCtorIdxCore env c tgt
+
+/-- The unsafe `_impl` half of the same derived pair: `n = c._impl` matches
+    `isDerivedCtorIdxCore` and `c`'s `implemented_by` points back at exactly `n`
     (the pair direction). A free-standing `c._impl` that `c` never names is not admitted. -/
 def isDerivedCtorIdxImplDecl (env : Environment) (n : Name) : Bool :=
   match n with
   | .str c "_impl" =>
-    (Lean.isCtorIdxCore? env c).isSome &&
+    isDerivedCtorIdxCore env c n &&
     Lean.Compiler.getImplementedBy? env c == some n
   | _ => false
 

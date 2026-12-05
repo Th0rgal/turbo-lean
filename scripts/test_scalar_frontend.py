@@ -55,6 +55,14 @@ def _record_sanitizer_receipt(meta: dict[str, object]) -> None:
 
 
 class ScalarFrontend(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        env = fuzzer.lean_toolchain_env()
+        for k in ("ELAN_TOOLCHAIN", "LEAN_SYSROOT"):
+            if env.get(k):
+                os.environ[k] = env[k]
+
     def _assert_batch_sanitizer_receipts(self, result: dict[str, object]) -> None:
         asan, ubsan = _requested_sanitizers()
         receipts = result["receipts"]

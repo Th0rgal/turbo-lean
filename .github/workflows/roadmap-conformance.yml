@@ -154,6 +154,7 @@ jobs:
           else
             "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
           fi
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
           echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
           (cd lean && "$HOME/.elan/bin/lean" --version)
