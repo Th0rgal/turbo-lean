@@ -135,11 +135,11 @@ jobs:
           mkdir -p ci-build-artifact/bin
           cp target/release/turbo-lean ci-build-artifact/turbo-lean
           cp -a lean/.lake/build/bin/. ci-build-artifact/bin/
-          # Pack prebuilt Lake olean/ilean artifacts and the pinned lean-sys checkout so downstream
-          # fan-out jobs never re-compile Lean modules or trip lean-sys pin/package checks, while
-          # omitting large intermediate C/IR files (`build/ir`, `build/c`) to keep downloads <20s.
+          # Pack prebuilt Lake lib (olean/ilean), ir (.c/.c.o/.hash/.setup.json), and the pinned
+          # lean-sys checkout so downstream fan-out jobs (including dogfood-verify & publish-tlpack)
+          # reuse all prebuilt artifacts without triggering a 367-module Lake/clang rebuild.
           LAKE_PATHS=()
-          for p in lean/.lake/build/lib lean/.lake/packages/lean-sys; do
+          for p in lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys; do
             if [ -e "$p" ]; then
               LAKE_PATHS+=("$p")
             fi
@@ -254,7 +254,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -344,7 +344,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -425,7 +425,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -569,7 +569,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -701,7 +701,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -833,7 +833,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -856,7 +856,7 @@ jobs:
         run: |
           set -euo pipefail
           t0=$(date +%s)
-          ./target/release/turbo-lean build --project-dir lean --json
+          TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --project-dir lean --json
           t1=$(date +%s)
           echo "[timing] turbo-lean build: $((t1 - t0))s"
           ./target/release/turbo-lean check lean/TurboLean/Reflection.lean --decl lookup_chain_sound --project-dir lean --json
@@ -941,7 +941,7 @@ jobs:
           chmod +x target/release/turbo-lean
           cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           find lean/.lake/build/bin -type f -exec chmod +x {} +
-          rm -rf lean/.lake/build/lib lean/.lake/packages/lean-sys
+          rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
@@ -952,7 +952,7 @@ jobs:
           if [ -f .turbo-pack/cache.tlpack ]; then
             ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
           fi
-          ./target/release/turbo-lean build --project-dir lean --json
+          TURBO_LEAN_JOBS=2 ./target/release/turbo-lean build --project-dir lean --json
           ./target/release/turbo-lean seed-shards --project-dir lean --json
           ./target/release/turbo-lean status --json
           ./target/release/turbo-lean gc --max-reclaimable-bytes 2147483648 --json
