@@ -115,60 +115,65 @@ theorem impure_non_obj_not_closure_obj (e : Expr)
 /-- When `allowClosures = false`, any non-erased, non-unit slot whose mono type is a known closure
     is rejected (`none`) even if `lowerImpureType` yields `.objPtr`/`.taggedPtr`. -/
 theorem aux_slot_closure_rejected_when_closures_off (env : Environment) (arch : TargetArch)
-    (monoTy impTy : Expr)
+    (monoTy impTy : Expr) (isRet : Bool)
+    (hBa : stage1DByteArrayParamSlot arch monoTy true isRet = false)
     (hNonUnit : (lowerImpureType monoTy (some env) == .unit) = false)
     (hNotErased : isErasedFieldExpr env monoTy = false)
     (hKnown : closureSigClassAux env 8 monoTy.consumeMData = .knownClosure) :
-    auxDeclSlotClass env arch false monoTy impTy = none := by
-  simp [auxDeclSlotClass, hNonUnit, hNotErased, hKnown]
+    auxDeclSlotClass env arch false monoTy impTy isRet = none := by
+  simp [auxDeclSlotClass, hBa, hNonUnit, hNotErased, hKnown]
 
 /-- When Lean's impure type is not `object`/`tobject`, any non-erased, non-unit known-closure slot
     is rejected (`none`) even when `allowClosures = true`. -/
 theorem aux_slot_closure_rejected_when_impure_not_obj (env : Environment) (arch : TargetArch)
-    (allowClosures : Bool) (monoTy impTy : Expr)
+    (allowClosures : Bool) (monoTy impTy : Expr) (isRet : Bool)
     (hNonUnit : (lowerImpureType monoTy (some env) == .unit) = false)
     (hNotErased : isErasedFieldExpr env monoTy = false)
     (hKnown : closureSigClassAux env 8 monoTy.consumeMData = .knownClosure)
     (hNotObj : isImpureClosureObjType impTy = false) :
-    auxDeclSlotClass env arch allowClosures monoTy impTy = none := by
+    auxDeclSlotClass env arch allowClosures monoTy impTy isRet = none := by
   simp [auxDeclSlotClass, hNonUnit, hNotErased, hKnown, hNotObj]
 
 /-- When `allowClosures = true`, positive evidence (`isKnownClosureSigSlotExpr`) plus boxed
     lowering and impure heap-object agreement (`isImpureClosureObjType`) admits a non-erased slot
     as `some true`. -/
 theorem aux_slot_closure_admitted_when_enabled (env : Environment) (arch : TargetArch)
-    (monoTy impTy : Expr)
+    (monoTy impTy : Expr) (isRet : Bool)
+    (hBa : stage1DByteArrayParamSlot arch monoTy true isRet = false)
     (hBoxed : lowerImpureType monoTy (some env) = .objPtr ∨
       lowerImpureType monoTy (some env) = .taggedPtr)
     (hNonUnit : (lowerImpureType monoTy (some env) == .unit) = false)
     (hNotErased : isErasedFieldExpr env monoTy = false)
     (hKnown : isKnownClosureSigSlotExpr env monoTy = true)
     (hImpObj : isImpureClosureObjType impTy = true) :
-    auxDeclSlotClass env arch true monoTy impTy = some true := by
+    auxDeclSlotClass env arch true monoTy impTy isRet = some true := by
   have hCls : closureSigClassAux env 8 monoTy.consumeMData = .knownClosure := by
     simp only [isKnownClosureSigSlotExpr, Bool.and_eq_true, beq_iff_eq] at hKnown
     exact hKnown.1.1
   rcases hBoxed with hTy | hTy
   · rw [hTy] at hNonUnit
-    simp [auxDeclSlotClass, hTy, isSupportedSliceType, hNonUnit, hNotErased, hCls, hKnown, hImpObj]
+    simp [auxDeclSlotClass, hBa, hTy, isSupportedSliceType, hNonUnit, hNotErased, hCls, hKnown, hImpObj]
   · rw [hTy] at hNonUnit
-    simp [auxDeclSlotClass, hTy, isSupportedSliceType, hNonUnit, hNotErased, hCls, hKnown, hImpObj]
+    simp [auxDeclSlotClass, hBa, hTy, isSupportedSliceType, hNonUnit, hNotErased, hCls, hKnown, hImpObj]
 
-/-- A slice slot (`ByteArray`/`FloatArray`) always stays inadmissible (`none`). -/
+/-- A slice slot (`ByteArray`/`FloatArray`) stays inadmissible (`none`), except a hosted `ByteArray`
+    parameter with an object impure type (H3.2-BA-SIG, Slice 27: `hBa` excludes it). -/
 theorem aux_slot_slice_rejected (env : Environment) (arch : TargetArch) (allowClosures : Bool)
-    (monoTy impTy : Expr)
+    (monoTy impTy : Expr) (isRet : Bool)
+    (hBa : stage1DByteArrayParamSlot arch monoTy true isRet = false)
     (hSlice : isSupportedSliceType (lowerImpureType monoTy (some env)) = true) :
-    auxDeclSlotClass env arch allowClosures monoTy impTy = none := by
+    auxDeclSlotClass env arch allowClosures monoTy impTy isRet = none := by
   dsimp only [auxDeclSlotClass]
-  simp [hSlice]
+  simp [hBa, hSlice]
 
 /-- A scalar tuple slot always stays inadmissible (`none`). -/
 theorem aux_slot_tuple_rejected (env : Environment) (arch : TargetArch) (allowClosures : Bool)
-    (monoTy impTy : Expr) (fs : List LNIRType)
+    (monoTy impTy : Expr) (isRet : Bool) (fs : List LNIRType)
+    (hBa : stage1DByteArrayParamSlot arch monoTy true isRet = false)
     (hTuple : lowerImpureType monoTy (some env) = .tuple fs) :
-    auxDeclSlotClass env arch allowClosures monoTy impTy = none := by
+    auxDeclSlotClass env arch allowClosures monoTy impTy isRet = none := by
   dsimp only [auxDeclSlotClass]
-  simp [hTuple]
+  simp [hBa, hTuple]
 
 /-! ## Full `auxDeclStage1DSigClass` soundness and admission -/
 
@@ -219,8 +224,8 @@ theorem aux_sig_closed_closure_admitted (env : Environment) (arch : TargetArch)
     (hKnown : isKnownClosureSigSlotExpr env monoType = true)
     (hImpObj : isImpureClosureObjType impRetTy = true) :
     auxDeclStage1DSigClass env arch true [] [] monoType impRetTy = some true := by
-  have hSlot := aux_slot_closure_admitted_when_enabled env arch monoType impRetTy
-    hBoxed hNonUnit hNotErased hKnown hImpObj
+  have hSlot := aux_slot_closure_admitted_when_enabled env arch monoType impRetTy true
+    (by simp [stage1DByteArrayParamSlot]) hBoxed hNonUnit hNotErased hKnown hImpObj
   simp [auxDeclStage1DSigClass, peelForallN, hSlot]
 
 /-- A 0-parameter `_closed_N` declaration returning a known closure is rejected (`none`) when
@@ -231,8 +236,8 @@ theorem aux_sig_closed_closure_rejected_off (env : Environment) (arch : TargetAr
     (hNotErased : isErasedFieldExpr env monoType = false)
     (hKnown : closureSigClassAux env 8 monoType.consumeMData = .knownClosure) :
     auxDeclStage1DSigClass env arch false [] [] monoType impRetTy = none := by
-  have hSlot := aux_slot_closure_rejected_when_closures_off env arch monoType impRetTy
-    hNonUnit hNotErased hKnown
+  have hSlot := aux_slot_closure_rejected_when_closures_off env arch monoType impRetTy true
+    (by simp [stage1DByteArrayParamSlot]) hNonUnit hNotErased hKnown
   simp [auxDeclStage1DSigClass, peelForallN, hSlot]
 
 /-- A 0-parameter `_closed_N` declaration returning a known closure whose impure return type is
@@ -244,7 +249,7 @@ theorem aux_sig_closed_closure_rejected_non_obj (env : Environment) (arch : Targ
     (hKnown : closureSigClassAux env 8 monoType.consumeMData = .knownClosure)
     (hNotObj : isImpureClosureObjType impRetTy = false) :
     auxDeclStage1DSigClass env arch allowClosures [] [] monoType impRetTy = none := by
-  have hSlot := aux_slot_closure_rejected_when_impure_not_obj env arch allowClosures monoType impRetTy
+  have hSlot := aux_slot_closure_rejected_when_impure_not_obj env arch allowClosures monoType impRetTy true
     hNonUnit hNotErased hKnown hNotObj
   simp [auxDeclStage1DSigClass, peelForallN, hSlot]
 
@@ -272,18 +277,20 @@ theorem stage1DQualifies_none_false (bodyHasHeapOp : Bool) :
 
 /-! ## Non-interference and Slice 22 agreement -/
 
-/-- On any non-closure slot (`closureSigClassAux ≠ .knownClosure` and `isClosureTypeExpr = false`),
-    `auxDeclSlotClass` agrees identically with the Slice 22 slot classifier. -/
+/-- On any non-closure slot (`closureSigClassAux ≠ .knownClosure` and `isClosureTypeExpr = false`)
+    off the H3.2-BA-SIG (Slice 27) hosted `ByteArray` parameter branch, `auxDeclSlotClass` agrees
+    identically with the Slice 22 slot classifier. -/
 theorem aux_slot_eq_s22_of_non_closure (env : Environment) (arch : TargetArch)
-    (allowClosures : Bool) (monoTy impTy : Expr)
+    (allowClosures : Bool) (monoTy impTy : Expr) (isRet : Bool)
+    (hBa : stage1DByteArrayParamSlot arch monoTy true isRet = false)
     (hNotKnown : closureSigClassAux env 8 monoTy.consumeMData ≠ .knownClosure)
     (hNotClos : isClosureTypeExpr monoTy = false) :
-    auxDeclSlotClass env arch allowClosures monoTy impTy =
+    auxDeclSlotClass env arch allowClosures monoTy impTy isRet =
       auxDeclSlotClassS22 env arch allowClosures monoTy := by
   have hBeq : (closureSigClassAux env 8 monoTy.consumeMData == .knownClosure) = false :=
     beq_eq_false_iff_ne.mpr hNotKnown
-  simp only [auxDeclSlotClass, auxDeclSlotClassS22, hBeq, hNotClos, Bool.false_or,
-    Bool.false_eq_true, ↓reduceIte]
+  simp only [auxDeclSlotClass, auxDeclSlotClassS22, hBa, hBeq, hNotClos, Bool.false_or,
+    Bool.false_and, Bool.false_eq_true, ↓reduceIte]
   cases lowerImpureType monoTy (some env) <;> rfl
 
 private theorem zip_map_eq_left_map (env : Environment) (arch : TargetArch) (allowClosures : Bool) :
@@ -291,35 +298,36 @@ private theorem zip_map_eq_left_map (env : Environment) (arch : TargetArch) (all
       ms.length = is.length →
       (∀ p ∈ ms.zip is,
         closureSigClassAux env 8 p.1.consumeMData ≠ .knownClosure ∧
-        isClosureTypeExpr p.1 = false) →
+        isClosureTypeExpr p.1 = false ∧ stage1DByteArrayParamSlot arch p.1 true false = false) →
       (ms.zip is).map (fun (mTy, iTy) => auxDeclSlotClass env arch allowClosures mTy iTy) =
         ms.map (auxDeclSlotClassS22 env arch allowClosures)
   | [], [], _, _ => rfl
   | m :: ms, i :: is, hLen, hAll => by
     have hHead := hAll (m, i) (by simp)
-    have hEq := aux_slot_eq_s22_of_non_closure env arch allowClosures m i hHead.1 hHead.2
+    have hEq := aux_slot_eq_s22_of_non_closure env arch allowClosures m i false hHead.2.2 hHead.1 hHead.2.1
     have hTail : ms.length = is.length := Nat.succ.inj hLen
     have hRest := zip_map_eq_left_map env arch allowClosures ms is hTail
       (fun p hp => hAll p (by simp [hp]))
     simp only [List.zip_cons_cons, List.map_cons, hEq, hRest]
 
 /-- Exact Slice 22 baseline agreement: on a declaration with matching parameter counts where
-    `peelForallN` produces `monoType.getForallBody` and no parameter or return slot is a closure,
-    `auxDeclStage1DSigClass` returns the exact Slice 22 result. -/
+    `peelForallN` produces `monoType.getForallBody` and no parameter or return slot is a closure
+    (nor a parameter a hosted Slice 27 `ByteArray` slot), `auxDeclStage1DSigClass` returns the exact
+    Slice 22 result. -/
 theorem aux_sig_eq_s22_of_non_closure (env : Environment) (arch : TargetArch)
     (allowClosures : Bool) (monoParamTys impParamTys : List Expr) (monoType impRetTy : Expr)
     (hLen : monoParamTys.length = impParamTys.length)
     (hPeel : peelForallN monoParamTys.length monoType = some monoType.getForallBody)
     (hParams : ∀ p ∈ monoParamTys.zip impParamTys,
       closureSigClassAux env 8 p.1.consumeMData ≠ .knownClosure ∧
-      isClosureTypeExpr p.1 = false)
+      isClosureTypeExpr p.1 = false ∧ stage1DByteArrayParamSlot arch p.1 true false = false)
     (hRetNotKnown : closureSigClassAux env 8 monoType.getForallBody.consumeMData ≠ .knownClosure)
     (hRetNotClos : isClosureTypeExpr monoType.getForallBody = false) :
     auxDeclStage1DSigClass env arch allowClosures monoParamTys impParamTys monoType impRetTy =
       auxDeclStage1DSigClassS22 env arch allowClosures monoParamTys monoType := by
   have hMap := zip_map_eq_left_map env arch allowClosures monoParamTys impParamTys hLen hParams
   have hRet := aux_slot_eq_s22_of_non_closure env arch allowClosures
-    monoType.getForallBody impRetTy hRetNotKnown hRetNotClos
+    monoType.getForallBody impRetTy true (by simp [stage1DByteArrayParamSlot]) hRetNotKnown hRetNotClos
   unfold auxDeclStage1DSigClass auxDeclStage1DSigClassS22
   rw [hPeel, hLen]
   simp [hMap, hRet]

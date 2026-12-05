@@ -264,7 +264,27 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.isMultiFieldBoxedStruct,
   `LeanNative.IR.isDefinitelyRelevantField,
   `LeanNative.IR.instReprClosureSigClass,
-  `LeanNative.IR.ClosureSigClass.notClosure.elim
+  `LeanNative.IR.ClosureSigClass.notClosure.elim,
+  -- ByteArray signature-admission and panic-default helper surface (Slices 26-27:
+  -- the Stage 1D ByteArray parameter and return trackers, the borrow-only checkers,
+  -- and the panic-default check entry point).
+  `LeanNative.IR.isStage1DBaParam,
+  `LeanNative.IR.baGroundTypeNames,
+  `LeanNative.IR.baLetValueEscapes,
+  `LeanNative.IR.baTrackLet,
+  `LeanNative.IR.baTypeFuel,
+  `LeanNative.IR.baParamAdmit,
+  `LeanNative.IR.stage1DByteArrayParamSlot,
+  `LeanNative.IR.baArgHits,
+  `LeanNative.IR.calleeMayReturnBaM,
+  `LeanNative.IR.checkPanicDefaultsM,
+  `LeanNative.IR.baBorrowOnly,
+  `LeanNative.IR.exprMayContainBa,
+  `LeanNative.IR.checkBaBorrowOnlyM,
+  `LeanNative.IR.baCtorFieldDoms,
+  `LeanNative.IR.baParamMaskM,
+  `LeanNative.IR.codeUnboxes,
+  `LeanNative.IR.calleeRetMayContainBa
 ]
 
 def expectedPrivateDecls : List Name := [

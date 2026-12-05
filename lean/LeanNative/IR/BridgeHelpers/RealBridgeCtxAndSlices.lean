@@ -5,6 +5,7 @@ import LeanNative.Runtime.ByteArrayRuntime
 import LeanNative.Runtime.IntLowering
 import LeanNative.Runtime.ReprNameLowering
 import LeanNative.Runtime.ConvBaEmptyLowering
+import LeanNative.Runtime.PanicLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -262,6 +263,56 @@ def normalizeEmbeddedSliceGetBang (u2n : Std.HashMap Lean.FVarId Lean.FVarId)
   let eligible := gbUses.foldl (fun acc f => if otherUses.contains f then acc else acc.insert f) ({} : Lean.FVarIdSet)
   return (normalizeEmbeddedSliceGetBangAux eligible u2n natFVars code).run' 0
 
+/-- H3.2-PANIC: does `code` `unbox` `x`? In impure IR a scalar `α` reaches `panicCore` boxed and its
+    `tobj` result is `unbox`ed, so this is the fail-closed scalar-`α` detector. -/
+partial def codeUnboxes (x : Lean.FVarId) : Lean.Compiler.LCNF.Code .impure → Bool
+  | .let decl k =>
+    (match decl.value with | .unbox y _ => y == x | _ => false) || codeUnboxes x k
+  | .jp decl k => codeUnboxes x decl.value || codeUnboxes x k
+  | .fun decl k _ => codeUnboxes x decl.value || codeUnboxes x k
+  | .cases c => c.alts.any fun alt => codeUnboxes x alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => codeUnboxes x k
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- H3.2-PANIC default gate: is the `panicCore` default (its first runtime argument) a guaranteed
+    `tobj`? `lean_panic_fn_borrowed` `lean_inc`s it, so it must be a real heap object or a tagged
+    scalar. `RealLCNFBridge` lowers a nullary constructor to an untagged `constU64 cidx` and `box` of
+    a scalar to the identity, and a parameter, projection, join-point parameter or call result may
+    carry either, so only a positive allow-list is admitted: an argument bound (directly or through
+    `.fvar` aliases) by a `Nat` literal (a tagged word or a fresh `LeanMPZ`) or a `String` literal (a
+    fresh string object) of heap type. `ok` is the set of such binders in scope. -/
+partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code .impure → BridgeM Unit
+  | .let decl k => do
+    if let .fap fn args _ := decl.value then
+      if (LeanNative.Runtime.panicSymOfLCNFName? fn).isSome then
+        let dflt? := (args.toList.filter RealLCNFBridge.isRuntimeArg).head?
+        let isOk := match dflt? with
+          | some (.fvar x) => ok.contains x
+          | _ => false
+        if !isOk then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: the default is not a " ++
+            "guaranteed `tobj` (only a `Nat` or `String` literal is admitted)")
+    let heapTy ← do
+      let t ← lowerBridgeType decl.type
+      pure (t == .taggedPtr || t == .objPtr)
+    let isTobj := heapTy && match decl.value with
+      | .lit (.nat _) | .lit (.str _) => true
+      | .fvar y args => args.isEmpty && ok.contains y
+      | _ => false
+    checkPanicDefaultsM (if isTobj then ok.insert decl.fvarId else ok) k
+  | .jp decl k => do
+    checkPanicDefaultsM ok decl.value
+    checkPanicDefaultsM ok k
+  | .fun decl k _ => do
+    checkPanicDefaultsM ok decl.value
+    checkPanicDefaultsM ok k
+  | .cases c => do
+    for alt in c.alts do checkPanicDefaultsM ok alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => checkPanicDefaultsM ok k
+  | .jmp _ _ | .return _ | .unreach _ => pure ()
+
 /-- Pre-validate `LetDecl .impure` binder types recursively before delegating to `RealLCNFBridge`. -/
 partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : BridgeM Unit := do
   match code with
@@ -300,6 +351,18 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.convBaEmptyCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
             s!"is not `{reprStr (LeanNative.Runtime.convBaEmptyCalleeRetTy r)}`")
+      -- H3.2-PANIC: `panicCore` passes exactly the two `lean.h` runtime arguments (after the erased
+      -- `α` drop), and only a heap result (`tobj`/`obj`) is admitted: a scalar `α` stays rejected.
+      if let some r := LeanNative.Runtime.panicSymOfLCNFName? fn then
+        if !LeanNative.Runtime.panicCallArityOk fn nRt then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {nRt} runtime arguments, " ++
+            s!"lean.h arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if !LeanNative.Runtime.panicRetTyOk retTy then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            "is not a heap value (`tobj`/`obj`)")
+        if codeUnboxes decl.fvarId k then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -457,6 +520,18 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
         erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-PANIC: `panicCore` calls `lean_native_rt_panic_fn_borrowed` on its runtime arguments (the
+  -- erased `α` is dropped) when the `runtime_table` reason names `lean_panic_fn_borrowed` and the
+  -- runtime parameters carry the `lean.h` borrow flags (`@&inst`, owned `msg`).
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.panicSymOfLCNFName? fn).isSome then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+        pure (some ((sig.params.toList.filter (!·.type.isErased)).map (·.borrow))))
+      if let some sym := LeanNative.Runtime.panicCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
+        if !localCallees.any (fun (n, _) => n == fn) then
+          localCallees := localCallees ++ [(fn, sym)]
+          erasedDropCallees := erasedDropCallees ++ [fn]
   -- H3.2-BA: admitted `ByteArray` reads call their forwarders on the runtime arguments (a boxed
   -- `lean_object *`). I2: no shim is registered when a `.sarray` slice type is in scope, so the
   -- zero-copy `.sarrayLen`/`.sarrayGet` intrinsic (non-local callees only) keeps precedence and no
@@ -646,9 +721,14 @@ def isImpureClosureObjType (e : Lean.Expr) : Bool :=
     `allowClosures = true`, positive evidence (`isKnownClosureSigSlotExpr`), AND Lean impure
     heap-object agreement (`isImpureClosureObjType impTy`). -/
 def auxDeclSlotClass (env : Lean.Environment) (arch : TargetArch) (allowClosures : Bool)
-    (monoTy impTy : Lean.Expr) : Option Bool :=
+    (monoTy impTy : Lean.Expr) (isRet : Bool := false) : Option Bool :=
   let ty := lowerImpureType monoTy (some env)
-  if isSupportedSliceType ty || ty matches .tuple _ then none
+  -- H3.2-BA-SIG (Slice 27): a `ByteArray` parameter whose impure type is `obj`/`tobj` is the boxed
+  -- object (`some false`), exactly as `stage1DByteArrayParamSlot` for a kernel signature; a
+  -- `ByteArray` return still lowers to a slice and is rejected (`none`) in both.
+  if stage1DByteArrayParamSlot arch monoTy true isRet && isImpureClosureObjType impTy then
+    some false
+  else if isSupportedSliceType ty || ty matches .tuple _ then none
   else if ty == .unit || isErasedFieldExpr env monoTy then some false
   else if closureSigClassAux env 8 monoTy.consumeMData == .knownClosure || isClosureTypeExpr monoTy then
     if allowClosures && isKnownClosureSigSlotExpr env monoTy && isImpureClosureObjType impTy then
@@ -671,7 +751,7 @@ def auxDeclStage1DSigClass (env : Lean.Environment) (arch : TargetArch) (allowCl
     | some retMonoTy =>
       let paramClasses := (monoParamTys.zip impParamTys).map fun (mTy, iTy) =>
         auxDeclSlotClass env arch allowClosures mTy iTy
-      let all := paramClasses ++ [auxDeclSlotClass env arch allowClosures retMonoTy impRetTy]
+      let all := paramClasses ++ [auxDeclSlotClass env arch allowClosures retMonoTy impRetTy (isRet := true)]
       all.foldl (fun acc c => acc.bind fun h => c.map (h || ·)) (some false)
 
 /-- H3.1 Slice 5 / H3.2-PAP-CLOSED (Slice 23): the signature class of a compiler-synthesised
@@ -714,17 +794,181 @@ def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch 
   | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) bodyHeap
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
-    kernel-signature type `envTy?`. A `ByteArray`/`FloatArray` slice always recovers its `.sarray`
-    type; a scalar tuple recovers `.tuple` only outside Stage 1D (a Stage 1D declaration keeps the
-    boxed pair it receives). -/
-def recoverParamType (isStage1DHeap : Bool) (rawTy : LNIRType) (envTy? : Option LNIRType) : LNIRType :=
+    kernel-signature type `envTy?`. A `FloatArray` slice always recovers its `.sarray` type; a scalar
+    tuple recovers `.tuple` only outside Stage 1D (a Stage 1D declaration keeps the boxed pair it
+    receives). H3.2-BA-SIG (Slice 27): so does a `ByteArray` on a hosted target (a Stage 1D
+    declaration keeps the boxed object; `embedded` keeps the `.sarray .i8` slice). -/
+def recoverParamType (isStage1DHeap : Bool) (rawTy : LNIRType) (envTy? : Option LNIRType)
+    (embedded : Bool := false) : LNIRType :=
   if rawTy == .objPtr || rawTy == .taggedPtr then
     match envTy? with
     | some (.tuple fs) => if isStage1DHeap then rawTy else .tuple fs
-    | some (.sarray .i8) => .sarray .i8
+    | some (.sarray .i8) => if isStage1DHeap && !embedded then rawTy else .sarray .i8
     | some (.sarray .f64) => .sarray .f64
     | _ => rawTy
   else rawTy
+
+/-- H3.2-BA-SIG (Slice 27): a parameter lowers to a Stage 1D boxed `ByteArray` when it is boxed
+    (`.objPtr`/`.taggedPtr`) and its kernel/mono type is the `ByteArray` slice. -/
+def isStage1DBaParam (pTy : LNIRType) (envTy? : Option LNIRType) : Bool :=
+  (pTy == .objPtr || pTy == .taggedPtr) && envTy? == some (.sarray .i8)
+
+/-- H3.2-BA-SIG (Slice 27): parameter admission: a Stage 1D boxed `ByteArray` must be `@&`. -/
+def baParamAdmit (pTy : LNIRType) (envTy? : Option LNIRType) (borrow : Bool) : Bool :=
+  !isStage1DBaParam pTy envTy? || borrow
+
+/-- H3.2-BA-SIG (Slice 27): the `ByteArray` parameters of `decl`, by position, read from its
+    mono-phase signature (whose parameters align with the impure ones, erased type parameters
+    included; the explicit kernel binders do not when the kernel type has implicit binders).
+    `none` (fail closed) when the mono declaration is missing or its arity differs. -/
+def baParamMaskM (decl : Lean.Compiler.LCNF.Decl .impure) : Lean.CoreM (Option (List Bool)) := do
+  let some md ← Lean.Compiler.LCNF.getMonoDecl? decl.name | return none
+  if md.params.size != decl.params.size then return none
+  return some (md.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray))
+
+/-- H3.2-BA-SIG (Slice 27): an argument list mentions one of the tracked `ByteArray` binders. -/
+def baArgHits (xs : Lean.FVarIdSet) (args : Array (Lean.Compiler.LCNF.Arg .impure)) : Bool :=
+  args.any fun | .fvar y => xs.contains y | _ => false
+
+/-- H3.2-BA-SIG (Slice 27): a `let` value through which a tracked `ByteArray` escapes or is
+    released: stored in a constructor or a reused cell, captured by a partial application, applied
+    or passed to a closure, aliased (`.fvar x #[]`), or `reset`/`reuse`d. A `fap` argument is not an
+    escape by itself: when the callee slot is owned, Lean's RC pass inserts an `inc`, which
+    `baBorrowOnly` rejects. -/
+def baLetValueEscapes (xs : Lean.FVarIdSet) : Lean.Compiler.LCNF.LetValue .impure → Bool
+  | .ctor _ args _ | .pap _ args _ => baArgHits xs args
+  | .reuse x _ _ args _ => xs.contains x || baArgHits xs args
+  | .reset _ x _ => xs.contains x
+  | .fvar f args => xs.contains f || baArgHits xs args
+  | _ => false
+
+/-- H3.2-BA-SIG (Slice 27): the tracked binders after a `let`, once a `ByteArray` parameter is
+    tracked: a full application of a function whose result may be or contain a `ByteArray`
+    (`baFn`, decided fail-closed by `calleeMayReturnBaM`), a closure application (whose result
+    type is not visible here) and an object projection of a tracked binder may hold an owned
+    `ByteArray`, so they are tracked too and their release or transfer fails closed. -/
+def baTrackLet (baFn : Lean.Name → Bool) (xs : Lean.FVarIdSet)
+    (decl : Lean.Compiler.LCNF.LetDecl .impure) : Lean.FVarIdSet :=
+  match decl.value with
+  | .fap fn _ _ => if !xs.isEmpty && baFn fn then xs.insert decl.fvarId else xs
+  | .oproj _ x _ => if xs.contains x then xs.insert decl.fvarId else xs
+  | .fvar _ args => if !xs.isEmpty && !args.isEmpty then xs.insert decl.fvarId else xs
+  | _ => xs
+
+/-- H3.2-BA-SIG (Slice 27): a Stage 1D `ByteArray` parameter is the boxed `lean_object *`
+    (`LeanScalarArray`, `m_tag = 248`). The `--allow-rc-adt-llvm` `@lean_native_dec_obj` reads
+    `m_other` as the object-field count, which for a scalar array is `elem_size`, so releasing one
+    there is undefined behaviour. The declaration therefore must never own it: the parameter is
+    `@&` (`baParamAdmit`) and the body never transfers or releases a tracked binder of `xs`: no
+    `inc`/`dec`/`del`, no escaping `let` value (`baLetValueEscapes`), no `oset`, `return` or `jmp`
+    argument. Lean's RC pass inserts an `inc` whenever a borrowed value is consumed, so a borrowed
+    parameter with none of these uses is only ever passed to borrowed callee slots
+    (`ByteArray.size`/`get`, `@&` callees). Total by `fuel`; running out of fuel rejects. -/
+def baBorrowOnly (baFn : Lean.Name → Bool) : Nat → Lean.FVarIdSet → Lean.Compiler.LCNF.Code .impure → Bool
+  | 0, _, _ => false
+  | fuel + 1, xs, c =>
+    match c with
+    | .let decl k => !baLetValueEscapes xs decl.value && baBorrowOnly baFn fuel (baTrackLet baFn xs decl) k
+    | .jp decl k => baBorrowOnly baFn fuel xs decl.value && baBorrowOnly baFn fuel xs k
+    | .fun decl k _ => baBorrowOnly baFn fuel xs decl.value && baBorrowOnly baFn fuel xs k
+    | .cases cs => cs.alts.all fun alt => baBorrowOnly baFn fuel xs alt.getCode
+    | .inc x _ _ _ k _ | .dec x _ _ _ _ k _ | .del x k _ => !xs.contains x && baBorrowOnly baFn fuel xs k
+    | .oset _ _ y k _ => !baArgHits xs #[y] && baBorrowOnly baFn fuel xs k
+    | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => baBorrowOnly baFn fuel xs k
+    | .return x => !xs.contains x
+    | .jmp _ args => !baArgHits xs args
+    | .unreach _ => true
+
+/-- H3.2-BA-SIG (Slice 27): ground types whose values can never be or contain a `ByteArray`. -/
+def baGroundTypeNames : List Lean.Name :=
+  [``Bool, ``UInt8, ``UInt16, ``UInt32, ``UInt64, ``USize, ``Float, ``Float32, ``Char, ``Unit,
+   ``PUnit, ``Nat, ``Int, ``String]
+
+/-- H3.2-BA-SIG (Slice 27): the field domains of a constructor type whose parameters are already
+    instantiated, each later field instantiated with `lcErased` (so a field depending on an earlier
+    type field fails closed). A constructor type with fewer binders than fields yields `lcErased`. -/
+def baCtorFieldDoms : Nat → Lean.Expr → List Lean.Expr
+  | 0, _ => []
+  | k + 1, e =>
+    match e.consumeMData with
+    | .forallE _ dom body _ => dom :: baCtorFieldDoms k (body.instantiate1 (Lean.mkConst ``lcErased))
+    | _ => [Lean.mkConst ``lcErased]
+
+/-- H3.2-BA-SIG (Slice 27): fail-closed check that a value of type `e` may be or contain a
+    `ByteArray`. It is `false` only on positive evidence: a proposition or a type (erased), a ground
+    type of `baGroundTypeNames`, `Void σ`, or an inductive (applied to at least its parameters)
+    every constructor field of which, after instantiating the parameters with the actual arguments,
+    is again `false` (an inductive application already on `visited` is assumed `false`, which
+    covers recursive types such as `List Nat`); a definition (`abbrev Bytes := ByteArray`) is
+    unfolded. It is `true` on `ByteArray`, `lcErased`, `lcAny`, a bound or free variable, a function
+    type (a closure may capture it), an opaque, `axiomInfo` or missing constant, any other
+    expression and fuel exhaustion. -/
+def exprMayContainBa (env : Lean.Environment) : Nat → List Lean.Expr → Lean.Expr → Bool
+  | 0, _, _ => true
+  | fuel + 1, visited, e0 =>
+    let e := e0.consumeMData.headBeta
+    match e.getAppFn with
+    | .sort _ => false
+    | .const n us =>
+      if n == ``ByteArray || n == ``lcErased || n == ``lcAny then true
+      else if baGroundTypeNames.contains n || n == ``Void || exprCodomainIsProp (some env) e then false
+      else
+        let args := e.getAppArgs
+        match env.find? n with
+        | some (.inductInfo iv) =>
+          if visited.contains e then false
+          else if args.size < iv.numParams then true
+          else iv.ctors.any fun c =>
+            match env.find? c with
+            | some (.ctorInfo cv) =>
+              let cty := instantiateInductExprParams (args.toList.take cv.numParams) cv.numParams
+                (cv.type.instantiateLevelParams cv.levelParams us)
+              (baCtorFieldDoms cv.numFields cty).any fun d =>
+                !(d.consumeMData.headBeta.getForallBody.isSort) &&
+                  exprMayContainBa env fuel (e :: visited) d
+            | _ => true
+        | some (.defnInfo dv) =>
+          if dv.levelParams.length == us.length then
+            exprMayContainBa env fuel visited
+              ((dv.value.instantiateLevelParams dv.levelParams us).beta args)
+          else true
+        | _ => true
+    | _ => true
+
+/-- H3.2-BA-SIG (Slice 27): fuel of `exprMayContainBa` for callee return types. -/
+def baTypeFuel : Nat := 32
+
+/-- H3.2-BA-SIG (Slice 27): a callee's result may be or contain a `ByteArray`, given its return
+    type (`none` when it could not be read): fail closed on a missing type. -/
+def calleeRetMayContainBa (env : Lean.Environment) : Option Lean.Expr → Bool
+  | none => true
+  | some ret => exprMayContainBa env baTypeFuel [] ret
+
+/-- H3.2-BA-SIG (Slice 27): whether a callee's result may be or contain a `ByteArray`, from its
+    mono-phase type (peeling its own parameters), or, without a mono declaration, from its kernel
+    type peeled by its impure arity. Fail closed (`true`) when neither is available, when the type
+    has fewer arrows than parameters, and on every `exprMayContainBa` uncertainty (a polymorphic
+    `lcAny` result such as `borrowId._redArg`, an `Option ByteArray`, an alias of `ByteArray`). -/
+def calleeMayReturnBaM (fn : Lean.Name) : Lean.CoreM Bool := do
+  let env ← Lean.getEnv
+  match ← Lean.Compiler.LCNF.getMonoDecl? fn with
+  | some md => return calleeRetMayContainBa env (peelForallN md.params.size md.type)
+  | none =>
+    match env.find? fn, ← Lean.Compiler.LCNF.getImpureSignature? fn with
+    | some ci, some sig => return calleeRetMayContainBa env (peelForallN sig.params.size ci.type)
+    | _, _ => return true
+
+/-- H3.2-BA-SIG (Slice 27): run `baBorrowOnly` on `c` (fuel `codeAstFuel c + 1`) when a Stage 1D
+    `ByteArray` parameter is tracked. -/
+def checkBaBorrowOnlyM (declName : Lean.Name) (xs : Lean.FVarIdSet)
+    (c : Lean.Compiler.LCNF.Code .impure) : Lean.CoreM Unit := do
+  if xs.isEmpty then return
+  let mut baFns : List Lean.Name := []
+  for fn in (collectCodeCtorAndCalleeNames [] [] c).2 do
+    if ← calleeMayReturnBaM fn then baFns := fn :: baFns
+  if !baBorrowOnly (fun fn => baFns.contains fn) (codeAstFuel c + 1) xs c then
+    Lean.throwError (s!"[lean-native] Unsupported owned or escaping Stage 1D `ByteArray` in `{declName}` " ++
+      "(only a borrowed `@&` parameter passed to borrowed slots is admitted)")
 
 /-- H3.1 Slice 5: a parameter of single-constructor type is seeded into `knownFVarCtors` only when
     the type is a Stage 1D heap record and Lean does not unbox it (`trivial`: `hasTrivialStructure?`
@@ -903,11 +1147,25 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     let mut paramTypesList : List LNIRType := []
     let mut paramIds : List VarId := []
     let mut embeddedExportSliceFVars : Lean.FVarIdSet := {}
+    let mut baParams : Lean.FVarIdSet := {}
+    let baMask ← if isStage1DHeap && !arch.isFreestandingEmbedded then baParamMaskM decl else pure none
+    if isStage1DHeap && !arch.isFreestandingEmbedded && baMask.isNone &&
+       envParamTys.any (· == .sarray .i8) then
+      Lean.throwError s!"[lean-native] Unsupported Stage 1D `ByteArray` signature of `{decl.name}` (no aligned mono signature)"
     let mut normParams : Array (Lean.Compiler.LCNF.Param .impure) := #[]
     let mut pIdx : Nat := 0
     for p in decl.params do
       let rawPTy ← lowerBridgeType p.type
-      let pTy := recoverParamType isStage1DHeap rawPTy envParamTys[pIdx]?
+      let pTy := recoverParamType isStage1DHeap rawPTy envParamTys[pIdx]? arch.isFreestandingEmbedded
+      -- H3.2-BA-SIG (Slice 27): a boxed `ByteArray` parameter (by its kernel or mono type) of a
+      -- Stage 1D declaration must be `@&` and is tracked for `checkBaBorrowOnlyM`.
+      let isBa := isStage1DBaParam pTy envParamTys[pIdx]? ||
+        ((pTy == .objPtr || pTy == .taggedPtr) && (baMask.bind (·[pIdx]?)).getD false)
+      if isBa then
+        if !p.borrow then
+          Lean.throwError (s!"[lean-native] Unsupported owned Stage 1D `ByteArray` parameter `{p.binderName}` " ++
+            s!"in `{decl.name}` (requires borrow `@&`)")
+        baParams := baParams.insert p.fvarId
       let forceEmbeddedBorrow := isSupportedSliceType pTy && isExported && arch.isFreestandingEmbedded
       if isSupportedSliceType pTy && !p.borrow && !forceEmbeddedBorrow then
         Lean.throwError s!"[lean-native] Non-borrowed slice parameter `{p.binderName}` in `{decl.name}` requires borrow (@&)"
@@ -951,6 +1209,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- (`evalRealLCNFDeclR`; value guards in `Tests/RealLCNFRecTests.lean`), which is what
       -- the pass-2 classification reflects.
       checkImpureLetTypesM c
+      checkPanicDefaultsM {} c
+      checkBaBorrowOnlyM decl.name baParams c
       let expanded := jpExpandedSize {} c
       if expanded > jpExpansionBudget then
         Lean.throwError s!"[lean-native] Unsupported join-point expansion in `{decl.name}`: inlining every jump yields {expanded} LCNF nodes (budget {jpExpansionBudget})"

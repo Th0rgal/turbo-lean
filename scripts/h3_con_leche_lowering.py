@@ -88,7 +88,9 @@ REASON_BUCKETS = (
     ("erased_arg", re.compile(r"erased runtime argument")),
     ("non_scalar_object", re.compile(r"non-scalar (parameter|argument|return)|cases scrutinee|"
                                      r"payload-carrying constructor|Unsupported constructor|"
-                                     r"scalar projection|Non-borrowed slice")),
+                                     r"scalar projection|Non-borrowed slice|"
+                                     # H3.2-BA-SIG (Slice 27): an owned or escaping boxed `ByteArray`.
+                                     r"Stage 1D `ByteArray`")),
     ("external_call", re.compile(r"external or non-scalar call|extern|implemented_by|foreign")),
     ("reset_reuse", re.compile(r"isShared|reset|reuse")),
 )
@@ -577,6 +579,12 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(bucket("[lean-native] Unsupported partial application (`pap f`) in Stage 1B"),
                          "closure_pap")
         self.assertEqual(bucket("something new"), "other")
+        # Slice 27: the owned / escaping Stage 1D `ByteArray` gates are non-scalar object rejections.
+        self.assertEqual(bucket("[lean-native] Unsupported owned Stage 1D `ByteArray` parameter `b` in "
+                                "`ConLeche.Frontend.bytes` (requires borrow `@&`)"), "non_scalar_object")
+        self.assertEqual(bucket("[lean-native] Unsupported owned or escaping Stage 1D `ByteArray` in "
+                                "`ConLeche.windowsOf` (only a borrowed `@&` parameter passed to borrowed "
+                                "slots is admitted)"), "non_scalar_object")
 
     def test_bucket_cause_m6(self):
         # M6: a closure parameter whose type mentions `Nat`/`String` is `closure_pap`, never `big_nat`.

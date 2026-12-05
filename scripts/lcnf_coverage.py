@@ -140,6 +140,13 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # `ByteArray.empty` shims admit four more `std_init_data` declarations (1362 -> 1358 rejected). They are
 # covered by `lowerRealLCNFDecl_sound_rt_cb`, not `lowerRealLCNFDecl_sound`, so they count as
 # `lowered_unproved` (277 -> 281, at the 281 ceiling); the proved floors are unchanged.
+# H3.2-PANIC (Slice 26, 2026-12-04): the `panicCore` shim admits only a `Nat`/`String` literal default,
+# so no `std_init_data` declaration changes (1358 rejected, 281 lowered_unproved; ceiling unchanged).
+# H3.2-BA-SIG (Slice 27): a borrowed (`@&`) hosted Stage 1D `ByteArray` parameter that reaches only
+# borrowed slots is a boxed `.objPtr`, so one `std_init_data` declaration (`ByteArray.toList`, whose
+# `@&bs` reaches only `ByteArray.size`/`get!` and the borrowed `ByteArray.toList.loop` slot) now
+# lowers (1358 -> 1357 rejected). It is not covered by `lowerRealLCNFDecl_sound` and counts as
+# `lowered_unproved` (281 -> 282, ceiling 281 -> 282); c1, c2 and the proved floors are unchanged.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -173,7 +180,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 281,
+            "max_lowered_unproved": 282,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 100},
         "c2": {
@@ -272,11 +279,11 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "90a83f84b874a0e6d28ba84427aa15dfc2718896c19a762f05e1118f4c0b1563",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "96b992202a3bc47f2e9a028d2572d6a8c9bbc2f05e2f85a20f112ee260e5fc44",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "620c467cc88626bea2cac0175bbef2ccc4ccc6a2d56032e0046981b13eddef5c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "d2c3c613d6e27436ad444837f349b2c40c9085d439a553a56d7deff737cbe471",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "6ac12187c6c79009a5b9208e2556577d216e8b87e53cefb6933785ddb100fe1d",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "9dd51a15f3b955c049bf7254c069adf40194e6a3fcc60ab676ef0dbb7ecb6c11",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "247a57538cedb502e6ecf9ea546f52b92a9e8696d1395b42a77bcf5efe069a66",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -816,6 +823,7 @@ partial def callsBaRuntime (c : Code .impure) : Bool :=
 -- count too: their callers are covered by `lowerRealLCNFDecl_sound_rt_rn`, never `proved`.
 -- H3.2-CONV-BA-EMPTY: likewise `UInt8.toNat`/`UInt32.toNat`/`ByteArray.emptyWithCapacity`/
 -- `ByteArray.empty` (`lowerRealLCNFDecl_sound_rt_cb`).
+-- H3.2-PANIC: likewise `panicCore` (`lowerRealLCNFDecl_sound_rt_panic`).
 partial def callsIntRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
@@ -823,7 +831,8 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
       | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
         (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome
+          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome
       | _ => false) || callsIntRuntime k
   | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
