@@ -380,6 +380,18 @@ def verifiedTheoremRegistry : List String :=
     "lowerSetTag_nonHeap_rejected", "baSlot_hosted_ret", "baSlot_embedded_ret_rejected",
     "baSlot_allowBoxed_false_ret_rejected", "aux_ba_ret_obj", "aux_ba_ret_arm64_obj",
     "aux_ba_param_still_false", "stage1DQualifies_ba_ret_vs_param"]
+  let baStrBridge := [
+    "baStrSym_shim_not_builtin", "baStrSym_find_shim", "baStrBridgeFuncTable_sym",
+    "baStrBridgeFuncTable_shim", "funcsRel_bastr", "lowerRealLCNFDecl_sound_bastr",
+    "rtPanicNullaryBridgeFuncTable_bastr_none", "funcsRel_rt_bastr",
+    "lowerRealLCNFDecl_sound_rt_bastr", "libSymbol_ne_baStr", "rtBaStrBridgeFuncTable_lib_none",
+    "lowerRealLCNFDecl_sound_lib_rt_bastr", "baStrLCNF_closed", "baStrLCNF_shims",
+    "baStr_copySlice_borrows_exact", "baStr_ownership_mutant_rejected",
+    "baStr_symbol_mutant_rejected", "baStr_trailing_proof_required", "baStr_admit_exact",
+    "baStr_posNext_retTy_tagged", "baStr_sliceGuard_needsBoxedBa", "baStr_readOnly_pure",
+    "baStr_byteArrayIsEmpty_spec", "baStr_byteArraySet_oob_unchanged",
+    "baStr_stringFromUtf8Unchecked_invalid_rejected", "baStr_stringUtf8NextFast_tagged",
+    "baStr_arity_rejected"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -479,6 +491,7 @@ def verifiedTheoremRegistry : List String :=
   (papLibBridge.map ("LeanNative.Proofs.H3.PapLibBridge." ++ ·)) ++
   (panicDefaultsBridge.map ("LeanNative.Proofs.H3.PanicDefaultsBridge." ++ ·)) ++
   (decObjBaSetTagBridge.map ("LeanNative.Proofs.H3.DecObjBaSetTagBridge." ++ ·)) ++
+  (baStrBridge.map ("LeanNative.Proofs.H3.BaStrBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
