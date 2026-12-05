@@ -64,25 +64,27 @@ theorem sigSlotClass_ba_branch_gated (arch : TargetArch) (dom : Expr) (isRet : B
       stage1DByteArrayParamSlot arch dom true true = false :=
   ⟨baSlot_not_allowBoxed arch dom isRet, baSlot_ret arch dom true⟩
 
-/-- The only deviation from the Slice 21 slot classifier with `allowBoxed` (and no closures) on a
-    closed slot is the hosted `ByteArray` parameter branch: wherever Slice 21 classified the slot the
+/-- Off the H3.2-PROP-SIG (Slice 28) proposition parameter branch, the only deviation from the
+    Slice 21 slot classifier with `allowBoxed` (and no closures) on a closed slot is the hosted
+    `ByteArray` parameter branch: wherever Slice 21 classified the slot the
     classes coincide, and where it rejected it the slot is `some false` exactly on that branch. -/
 theorem slot_class_ba_only_deviation (env : Environment) (arch : TargetArch) (dom : Expr) (isRet : Bool)
-    (hc : dom.hasLooseBVars = false) :
+    (hc : dom.hasLooseBVars = false) (hp : stage1DPropParamSlot env dom true isRet = false) :
     stage1DSigSlotClass env arch dom false true isRet =
       (match ClosureSig.stage1DSigSlotClassS21 env arch dom false true with
         | some h => some h
         | none => if stage1DByteArrayParamSlot arch dom true isRet then some false else none) := by
-  simp only [stage1DSigSlotClass, ClosureSig.stage1DSigSlotClassS21, hc]
+  simp only [stage1DSigSlotClass, ClosureSig.stage1DSigSlotClassS21, hc, hp]
   repeat' split <;> simp_all
 
-/-- A slot under binders (loose bound variables) is classified exactly as in Slice 21. -/
+/-- A slot under binders (loose bound variables), off the H3.2-PROP-SIG (Slice 28) proposition
+    parameter branch, is classified exactly as in Slice 21. -/
 theorem slot_class_loose_unchanged (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
-    (hl : dom.hasLooseBVars = true) :
+    (hl : dom.hasLooseBVars = true) (hp : stage1DPropParamSlot env dom b isRet = false) :
     stage1DSigSlotClass env arch dom c b isRet =
       (if b && (isBoxedSigSlotExpr env dom || (c && isKnownClosureSigSlotExpr env dom)) then some true
        else none) := by
-  simp [stage1DSigSlotClass, hl]
+  simp [stage1DSigSlotClass, hl, hp]
 
 /-! ### `recoverParamType`
 

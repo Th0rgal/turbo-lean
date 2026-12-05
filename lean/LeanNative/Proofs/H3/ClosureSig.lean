@@ -12,10 +12,11 @@ type. `stage1DSigSlotClass` admits such a slot only when both `allowBoxed` and `
 This module proves:
 - **Non-interference (`slot_class_eq_s21`, `signature_class_eq_s21`, `slot_class_closures_off`,
   `slot_class_boxed_off`, `exported_never_stage1D`)**: with `allowClosures = false` or
-  `allowBoxed = false`, slot and signature classes are exactly the Slice 21 ones (for
-  `allowClosures = false` with `allowBoxed`, only on a freestanding embedded target: on a hosted one
-  H3.2-BA-SIG, Slice 27, also admits a `ByteArray` parameter, see `Proofs/H3/BaSigBridge.lean`); an
-  `@[export]` declaration is never Stage 1D.
+  `allowBoxed = false`, slot and signature classes are exactly the Slice 21 ones (for a slot with
+  `allowClosures = false` and `allowBoxed`, only on a freestanding embedded target and off the
+  proposition parameter branch: on a hosted one H3.2-BA-SIG, Slice 27, also admits a `ByteArray`
+  parameter, see `Proofs/H3/BaSigBridge.lean`, and H3.2-PROP-SIG, Slice 28, erases a proposition
+  parameter, see `Proofs/H3/PropSigBridge.lean`); an `@[export]` declaration is never Stage 1D.
 - **Positive-evidence soundness (`fuel_zero_unknown`, `indexed_not_closure`,
   `multi_or_zero_field_not_closure`, `erased_codomain_not_closure`, `sort_not_known`,
   `opaque_unknown`, `missing_unknown`, `known_slot_boxed`, `known_slot_unsigned`,
@@ -63,49 +64,52 @@ def stage1DSignatureClassS21 (env : Environment) (arch : TargetArch) (type : Exp
 
 /-- Unless both `allowClosures` and `allowBoxed` hold, the slot class is the Slice 21 one, provided
     the H3.2-BA-SIG (Slice 27) hosted `ByteArray` parameter branch is off (`allowBoxed = false`, or a
-    freestanding embedded target). -/
+    freestanding embedded target) and so is the H3.2-PROP-SIG (Slice 28) proposition parameter
+    branch (`stage1DPropParamSlot`, which is off whenever `allowBoxed = false`). -/
 theorem slot_class_eq_s21 (env : Environment) (arch : TargetArch) (dom : Expr) (c b isRet : Bool)
-    (h : c = false ∨ b = false) (hba : b = false ∨ arch.isFreestandingEmbedded = true) :
+    (h : c = false ∨ b = false) (hba : b = false ∨ arch.isFreestandingEmbedded = true)
+    (hp : stage1DPropParamSlot env dom b isRet = false) :
     stage1DSigSlotClass env arch dom c b isRet = stage1DSigSlotClassS21 env arch dom c b := by
   have hs : stage1DByteArrayParamSlot arch dom b isRet = false := by
     rcases hba with rfl | he
     · simp [stage1DByteArrayParamSlot]
     · simp [stage1DByteArrayParamSlot, he]
-  rcases h with rfl | rfl <;> simp [stage1DSigSlotClass, stage1DSigSlotClassS21, hs]
+  rcases h with rfl | rfl <;> simp [stage1DSigSlotClass, stage1DSigSlotClassS21, hs, hp]
 
-/-- `allowClosures = false`: the slot class is the Slice 21 one (off the Slice 27 `ByteArray`
-    branch). -/
+/-- `allowClosures = false`: the slot class is the Slice 21 one (off the Slice 27 `ByteArray` and
+    Slice 28 proposition parameter branches). -/
 theorem slot_class_closures_off (env : Environment) (arch : TargetArch) (dom : Expr) (b isRet : Bool)
-    (hba : b = false ∨ arch.isFreestandingEmbedded = true) :
+    (hba : b = false ∨ arch.isFreestandingEmbedded = true)
+    (hp : stage1DPropParamSlot env dom b isRet = false) :
     stage1DSigSlotClass env arch dom false b isRet = stage1DSigSlotClassS21 env arch dom false b :=
-  slot_class_eq_s21 env arch dom false b isRet (Or.inl rfl) hba
+  slot_class_eq_s21 env arch dom false b isRet (Or.inl rfl) hba hp
 
 /-- `allowBoxed = false`: the slot class is the Slice 21 one. -/
 theorem slot_class_boxed_off (env : Environment) (arch : TargetArch) (dom : Expr) (c isRet : Bool) :
     stage1DSigSlotClass env arch dom c false isRet = stage1DSigSlotClassS21 env arch dom c false :=
   slot_class_eq_s21 env arch dom c false isRet (Or.inr rfl) (Or.inl rfl)
+    (by simp [stage1DPropParamSlot])
 
-private theorem go_eq_s21 (env : Environment) (arch : TargetArch) (c b : Bool)
-    (h : c = false ∨ b = false) (hba : b = false ∨ arch.isFreestandingEmbedded = true) (t : Expr) :
+private theorem go_eq_s21 (env : Environment) (arch : TargetArch) (c : Bool) (t : Expr) :
     ∀ (hasHeap : Bool) (motives : List Nat) (depth : Nat),
-      stage1DSignatureClass.go env arch c b hasHeap motives depth t =
-        stage1DSignatureClassS21.go env arch c b hasHeap motives depth t := by
+      stage1DSignatureClass.go env arch c false hasHeap motives depth t =
+        stage1DSignatureClassS21.go env arch c false hasHeap motives depth t := by
   induction t with
   | forallE n dom body bi _ ihb =>
     intro hasHeap motives depth
-    simp only [stage1DSignatureClass.go, stage1DSignatureClassS21.go, slot_class_eq_s21 env arch dom c b false h hba, ihb]
+    simp only [stage1DSignatureClass.go, stage1DSignatureClassS21.go, slot_class_boxed_off env arch dom c false, ihb]
     rfl
   | _ =>
     intro hasHeap motives depth
-    simp only [stage1DSignatureClass.go, stage1DSignatureClassS21.go, slot_class_eq_s21 _ _ _ c b true h hba]
+    simp only [stage1DSignatureClass.go, stage1DSignatureClassS21.go, slot_class_boxed_off _ _ _ c true]
 
-/-- Signature composition: unless both flags hold, the signature class is the Slice 21 one (off the
-    Slice 27 hosted `ByteArray` parameter branch). -/
-theorem signature_class_eq_s21 (env : Environment) (arch : TargetArch) (type : Expr) (c b : Bool)
-    (h : c = false ∨ b = false) (hba : b = false ∨ arch.isFreestandingEmbedded = true) :
-    stage1DSignatureClass env arch type c b = stage1DSignatureClassS21 env arch type c b := by
+/-- Signature composition: with `allowBoxed = false` the signature class is the Slice 21 one.
+    (With `allowBoxed` the Slice 27 `ByteArray` and Slice 28 proposition parameter branches may
+    admit more; see `Proofs/H3/BaSigBridge.lean` and `Proofs/H3/PropSigBridge.lean`.) -/
+theorem signature_class_eq_s21 (env : Environment) (arch : TargetArch) (type : Expr) (c : Bool) :
+    stage1DSignatureClass env arch type c false = stage1DSignatureClassS21 env arch type c false := by
   simp only [stage1DSignatureClass, stage1DSignatureClassS21]
-  exact go_eq_s21 env arch c b h hba type false [] 0
+  exact go_eq_s21 env arch c type false [] 0
 
 /-- An `@[export]` declaration is never Stage 1D (with or without closures). -/
 theorem exported_never_stage1D (env : Environment) (n : Name) (arch : TargetArch) (c : Bool)
@@ -229,9 +233,10 @@ theorem bvar_app_known (env : Environment) (fuel : Nat) (e : Expr) (k : Nat)
 
 /-- With both flags, a known closure slot under binders is a heap slot. -/
 theorem slot_admits_loose_known (env : Environment) (arch : TargetArch) (dom : Expr)
-    (hl : dom.hasLooseBVars = true) (hk : isKnownClosureSigSlotExpr env dom = true) :
+    (hl : dom.hasLooseBVars = true) (hk : isKnownClosureSigSlotExpr env dom = true)
+    (hp : exprCodomainIsProp (some env) dom = false) :
     stage1DSigSlotClass env arch dom true true = some true := by
-  simp [stage1DSigSlotClass, hl, hk]
+  simp [stage1DSigSlotClass, stage1DPropParamSlot, hl, hk, hp]
 
 /-- With both flags, a closed known closure slot is admitted (as a heap slot or by an earlier
     class). -/
@@ -243,18 +248,18 @@ theorem slot_admits_closed_known (env : Environment) (arch : TargetArch) (dom : 
   repeat' split
   all_goals simp
 
-/-- Without `allowClosures`, the known-closure classifier is never consulted: under binders the
-    slot is admitted exactly by `isBoxedSigSlotExpr`. -/
+/-- Without `allowClosures`, the known-closure classifier is never consulted: under binders a
+    non-proposition slot is admitted exactly by `isBoxedSigSlotExpr`. -/
 theorem loose_slot_closures_off (env : Environment) (arch : TargetArch) (dom : Expr) (b : Bool)
-    (hl : dom.hasLooseBVars = true) :
+    (hl : dom.hasLooseBVars = true) (hp : stage1DPropParamSlot env dom b false = false) :
     stage1DSigSlotClass env arch dom false b =
       (if b && isBoxedSigSlotExpr env dom then some true else none) := by
-  simp [stage1DSigSlotClass, hl]
+  simp [stage1DSigSlotClass, hl, hp]
 
 /-- Without `allowBoxed`, a slot under binders is never admitted. -/
 theorem loose_slot_boxed_off (env : Environment) (arch : TargetArch) (dom : Expr) (c : Bool)
     (hl : dom.hasLooseBVars = true) :
     stage1DSigSlotClass env arch dom c false = none := by
-  simp [stage1DSigSlotClass, hl]
+  simp [stage1DSigSlotClass, stage1DPropParamSlot, hl]
 
 end LeanNative.Proofs.H3.ClosureSig

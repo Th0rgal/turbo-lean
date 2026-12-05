@@ -147,6 +147,14 @@ MUTANT_GUARD_PIN_FLOOR = 15
 # `@&bs` reaches only `ByteArray.size`/`get!` and the borrowed `ByteArray.toList.loop` slot) now
 # lowers (1358 -> 1357 rejected). It is not covered by `lowerRealLCNFDecl_sound` and counts as
 # `lowered_unproved` (281 -> 282, ceiling 281 -> 282); c1, c2 and the proved floors are unchanged.
+# H3.2-PROP-SIG (Slice 28): a proposition parameter of a Stage 1D signature (`allowBoxed`) is erased
+# (`some false`), including a dependent one, so two `std_init_data` declarations whose only
+# inadmissible slot was a proof (`ByteArray.Iterator.curr'`/`next'`, `it.hasNext = true`) now lower
+# (1357 -> 1355 rejected). They are not covered by `lowerRealLCNFDecl_sound` and count as
+# `lowered_unproved` (282 -> 284, ceiling 282 -> 284); c1, c2 and the proved floors are unchanged.
+# H3.2-EXPRDATA (Slice 29): `Lean.Expr.mkData` / `Level.mkData` / `Expr.mkAppData` lower to derived
+# runtime shims. No `std_init_data`, c1 or c2 declaration calls them, so every count and the ceiling
+# are unchanged (1355 rejected, 284 lowered_unproved); only the bridge source digest moves.
 # The `c1` row was re-derived when `test_c1x_scalar_corpus_to_250` retired with
 # Tests/C1xCorpus.lean: the corpus's ~2,794 sampled declarations (almost all
 # vacuous_local_call) left the bucket, so the denominator moved from (1099, 3699,
@@ -180,7 +188,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 282,
+            "max_lowered_unproved": 284,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (788, 905), "max_lowered_unproved": 100},
         "c2": {
@@ -279,11 +287,11 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "687c123e3c79502ea6b61f001b71f29caa12a23a5628888a7b081b242ffcdfb4",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "90a83f84b874a0e6d28ba84427aa15dfc2718896c19a762f05e1118f4c0b1563",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "0c77f9348b49eb7678e5901b608e6d51c35df6177ebf60689e6a9b06de74cf69",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "620c467cc88626bea2cac0175bbef2ccc4ccc6a2d56032e0046981b13eddef5c",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "90f8c245fef2af4a2467cf3b1fef30ef1abcc39562a48e5a7c65130c8b0a62e3",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "6ac12187c6c79009a5b9208e2556577d216e8b87e53cefb6933785ddb100fe1d",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "7f77830eae82861a35c73dc2714db248bea005ee4da3b5269deee1bb26cffecf",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "66dd7e585246f753ef770a175bb9c71d974b4cda3fb0ca9fb808385735cea013",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "247a57538cedb502e6ecf9ea546f52b92a9e8696d1395b42a77bcf5efe069a66",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "b4996ea434f03a2390f7fdfd8643850b0b915fc404450ead65dbe085ce53ea95",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (

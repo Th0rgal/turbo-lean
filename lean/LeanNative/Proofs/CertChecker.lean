@@ -312,6 +312,18 @@ def verifiedTheoremRegistry : List String :=
     "panic_admit_exact", "panicRetTy_scalar_rejected", "panicFn_obj_spec", "panicFn_scalar_spec",
     "panicFn_returns_default", "panicFn_inc_default", "panicFn_bad_default_rejected",
     "panicFn_bad_msg_rejected", "panicFn_arity_rejected"]
+  let exprDataBridge := [
+    "exprDataSym_shim_not_builtin", "exprDataSym_find_shim", "exprDataBridgeFuncTable_sym",
+    "exprDataBridgeFuncTable_shim", "funcsRel_exprdata", "lowerRealLCNFDecl_sound_exprdata",
+    "rtPanicBridgeFuncTable_exprdata_none", "funcsRel_rt_exprdata", "lowerRealLCNFDecl_sound_rt_exprdata",
+    "rtExprDataBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_exprdata", "exprDataLCNF_closed",
+    "exprDataLCNF_shims", "exprDataSig", "exprDataCallArity_exact", "exprData_ownership_mutant_rejected",
+    "exprData_symbol_mutant_rejected", "exprData_admit_exact", "exprMkData_spec", "levelMkData_spec",
+    "exprMkAppData_spec", "exprData_pure", "edFlag_le_one", "ed_bit_hi", "ed_mask_bit", "ed_m32", "ed_m255",
+    "ed_m1", "ed_mflags", "ed_toNat_le_one", "exprMkData_fields", "levelMkData_fields", "ed_app_mid",
+    "exprMkAppData_depth", "exprMkData_range_rejected", "exprMkData_nonscalar_rejected",
+    "exprMkData_flag_rejected", "levelMkData_range_rejected", "levelMkData_nonscalar_rejected",
+    "exprData_arity_rejected"]
   let baSigBridge := [
     "baSlot_not_allowBoxed", "baSlot_embedded", "baSlot_ret", "baSlot_embedded_targets",
     "baSlot_floatArray", "baSlot_hosted_param", "sigSlotClass_ba_branch_gated",
@@ -324,6 +336,12 @@ def verifiedTheoremRegistry : List String :=
     "baEscapes_fap", "baTrackLet_fap", "baBorrowOnly_zero",
     "baMay_zero", "baMay_byteArray", "baMay_lcAny", "baMay_lcErased", "baMay_bvar", "baMay_fvar",
     "baMay_forall", "baMay_ground", "calleeRet_none", "baTrackLet_oproj", "baTrackLet_fvar_app"]
+  let propSigBridge := [
+    "propSlot_iff", "propSlot_not_allowBoxed", "propSlot_ret", "slot_prop_admit",
+    "slot_prop_never_heap", "slot_class_loose_prop", "slot_class_eq_s27_or_prop",
+    "slot_class_eq_s27_of_not_prop", "slot_class_boxed_off_s27", "slot_class_ret_s27",
+    "signature_class_boxed_off_s21", "declQualifies_eq_s21", "exported_unchanged", "propSlot_sort",
+    "propSlot_bvar_head", "returnsProp_succ", "propSlot_type_former"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -417,7 +435,9 @@ def verifiedTheoremRegistry : List String :=
   (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
   (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
   (panicBridge.map ("LeanNative.Proofs.H3.PanicBridge." ++ ·)) ++
+  (exprDataBridge.map ("LeanNative.Proofs.H3.ExprDataBridge." ++ ·)) ++
   (baSigBridge.map ("LeanNative.Proofs.H3.BaSigBridge." ++ ·)) ++
+  (propSigBridge.map ("LeanNative.Proofs.H3.PropSigBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

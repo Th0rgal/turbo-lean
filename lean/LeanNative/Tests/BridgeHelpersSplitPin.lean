@@ -284,7 +284,10 @@ def expectedPublicDecls : List Name := [
   `LeanNative.IR.baCtorFieldDoms,
   `LeanNative.IR.baParamMaskM,
   `LeanNative.IR.codeUnboxes,
-  `LeanNative.IR.calleeRetMayContainBa
+  `LeanNative.IR.calleeRetMayContainBa,
+  -- Proposition-parameter signature-admission helper surface (Slice 28: the Stage 1D
+  -- proposition parameter slot classifier).
+  `LeanNative.IR.stage1DPropParamSlot
 ]
 
 def expectedPrivateDecls : List Name := [

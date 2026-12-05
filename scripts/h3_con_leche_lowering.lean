@@ -32,7 +32,8 @@ a closure is not a call, so the `mutual_cycle` graph keeps the call edges only.
 with the families above: covered by `lowerRealLCNFDecl_sound_rt_all` (every runtime shim table); with an
 H3.2-REPR-NAME shim call, by `lowerRealLCNFDecl_sound_rt_rn` (every table plus REPR-NAME); with an
 H3.2-CONV-BA-EMPTY shim call, by `lowerRealLCNFDecl_sound_rt_cb` (every table plus CONV-BA-EMPTY); with an
-H3.2-PANIC `panicCore` call, by `lowerRealLCNFDecl_sound_rt_panic` (every table plus PANIC). A
+H3.2-PANIC `panicCore` call, by `lowerRealLCNFDecl_sound_rt_panic` (every table plus PANIC); with an
+H3.2-EXPRDATA shim call, by `lowerRealLCNFDecl_sound_rt_exprdata` (every table plus EXPRDATA). A
 `ByteArray` read next to a closure application is also `proved_str`: covered by
 `lowerRealLCNFDecl_sound_rt_ba` (every runtime shim table, `ptrEq` and `ByteArray`).
 `proved_lib` = no local callee, but calls copied library constants (H3.2-X 10a: `leanBody` closure
@@ -40,7 +41,7 @@ under private `_lean_native_lib_*` symbols), possibly with runtime shims: covere
 `lowerRealLCNFDecl_sound_lib_rt` (`lowerRealLCNFDecl_sound_lib_rt_ba` with `ByteArray` reads,
 `lowerRealLCNFDecl_sound_lib_rt_rn` with H3.2-REPR-NAME shims, e.g. the `Nat.reprFast` closure,
 `lowerRealLCNFDecl_sound_lib_rt_cb` with H3.2-CONV-BA-EMPTY shims, `lowerRealLCNFDecl_sound_lib_rt_panic`
-with the H3.2-PANIC shim). A library closure that does not fully lower is not copied, so its
+with the H3.2-PANIC shim, `lowerRealLCNFDecl_sound_lib_rt_exprdata` with H3.2-EXPRDATA shims). A library closure that does not fully lower is not copied, so its
 caller is rejected (fail-closed).
 stderr carries `L\t<module>\t<name>` (flushed) before each lowering so the Python
 watchdog can name a declaration whose lowering does not return.
@@ -125,7 +126,8 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
     `mixHash`, the fused `ptrEq` (checked on the `PtrEqFusion` output) or an H3.2-REPR-NAME shim
     (`Nat.pow`, `String.ofList`, `USize.repr`, `Lean.Name.beq`, `getNumBits`) or H3.2-CONV-BA-EMPTY
     shim (`UInt8.toNat`, `UInt32.toNat`, `ByteArray.emptyWithCapacity`, `ByteArray.empty`) or the
-    H3.2-PANIC `panicCore` shim? -/
+    H3.2-PANIC `panicCore` shim or an H3.2-EXPRDATA shim (`Expr.mkData`, `Level.mkData`,
+    `Expr.mkAppData`)? -/
 partial def callsStrRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
@@ -135,7 +137,8 @@ partial def callsStrRuntime (c : Code .impure) : Bool :=
           (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome ||
           (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome
+          (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
       | _ => false) || callsStrRuntime k
   | .fun d k _ | .jp d k => callsStrRuntime d.value || callsStrRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
