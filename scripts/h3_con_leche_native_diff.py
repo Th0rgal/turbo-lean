@@ -189,14 +189,36 @@ def ensure_source(rev: str, cache: Path, url: str = UPSTREAM) -> str:
     return "fetched"
 
 
-def build_con_leche(src: Path) -> None:
+def root_toolchain() -> str:
+    return (ROOT / "lean/lean-toolchain").read_text().strip()
+
+
+def prepare_con_leche_for_toolchain(src: Path, scratch: Path, target_tc: str) -> tuple[Path, dict[str, str]]:
+    """Build the two scalar con-leche modules under `target_tc` without mutating `src`.
+
+    When `src`'s own `lean-toolchain` matches `target_tc`, builds directly in `src` (the
+    fast path). When `lean-native` has moved to a newer root toolchain (e.g. v4.36.0)
+    while `verification/con-leche-bridge` stays pinned on an earlier toolchain (e.g.
+    v4.35.0), copies `src` (excluding `.git`/`.lake`) into `scratch`, pins `ELAN_TOOLCHAIN`
+    to `target_tc`, and builds the two modules there so `lean-native` reads matching
+    `.olean` headers while `src` stays clean and untouched.
+    """
     tc_cl = (src / "lean-toolchain").read_text().strip()
     tc_br = (ROOT / "verification/con-leche-bridge/lean-toolchain").read_text().strip()
     if tc_cl != tc_br:
         raise Fail(f"con-leche toolchain {tc_cl} != con-leche-bridge toolchain {tc_br}")
-    # GIT_ALLOW_PROTOCOL=file: a Lake dependency fetch in the comparison fails instead of reaching a host.
-    run(["lake", "build", "ConLeche.Kernel.Expr", "ConLeche.Frontend.Scan.Fast"], cwd=src,
-        env=dict(os.environ, SANDBOXED_ALLOW_RAW_LAKE="1", GIT_ALLOW_PROTOCOL="file"))
+    tc_env = dict(os.environ, ELAN_TOOLCHAIN=target_tc)
+    build_env = dict(tc_env, SANDBOXED_ALLOW_RAW_LAKE="1", GIT_ALLOW_PROTOCOL="file")
+    if tc_cl == target_tc:
+        run(["lake", "build", "ConLeche.Kernel.Expr", "ConLeche.Frontend.Scan.Fast"],
+            cwd=src, env=build_env)
+        return src, tc_env
+    eval_src = scratch / "con-leche-eval"
+    shutil.copytree(src, eval_src, ignore=shutil.ignore_patterns(".git", ".lake"))
+    (eval_src / "lean-toolchain").write_text(target_tc + "\n", encoding="utf-8")
+    run(["lake", "build", "ConLeche.Kernel.Expr", "ConLeche.Frontend.Scan.Fast"],
+        cwd=eval_src, env=build_env)
+    return eval_src, tc_env
 
 
 def sources(prefix: str):
@@ -342,25 +364,26 @@ def main() -> int:
     explicit = Path(a.con_leche_src).expanduser().resolve() if a.con_leche_src else None
     src, src_kind = resolve_source(rev, explicit, cache_dir(rev),
                                    ROOT / "verification/con-leche-bridge/.lake/packages/con-leche")
-    build_con_leche(src)
-    lean_bin = Path(run(["lean", "--print-prefix"], cwd=src).strip()) / "bin" / "lean"
-    version = run([str(lean_bin), "--version"]).strip()
+    target_tc = root_toolchain()
     with tempfile.TemporaryDirectory(prefix="h34-") as td:
         w = Path(td)
-        sysroot = run([str(lean_bin), "--print-prefix"]).strip()
-        lp = f"{sysroot}/lib/lean:{src}/.lake/build/lib/lean"
+        eval_src, tc_env = prepare_con_leche_for_toolchain(src, w, target_tc)
+        lean_bin = Path(run(["lean", "--print-prefix"], cwd=eval_src, env=tc_env).strip()) / "bin" / "lean"
+        version = run([str(lean_bin), "--version"], env=tc_env).strip()
+        sysroot = run([str(lean_bin), "--print-prefix"], env=tc_env).strip()
+        lp = f"{sysroot}/lib/lean:{eval_src}/.lake/build/lib/lean"
         report = {"con_leche_rev": rev, "con_leche_source": src_kind, "lean": version,
                   "lean_native": str(ln), "clang": run([clang, "--version"]).splitlines()[0],
                   "g2": {}, "native": {}, "mutants": {}}
         for mod, need in MODULES.items():  # G2 on the real source modules
-            d = json.loads(run([str(ln), "eval-lcnf", "--json", mod], cwd=src))
+            d = json.loads(run([str(ln), "eval-lcnf", "--json", mod], cwd=eval_src, env=tc_env))
             report["g2"][mod] = {k: d[k] for k in ("compared_count", "mismatch_count", "skipped_count", "verdict")}
             report["g2"][mod]["compared"] = sorted(d["decl_references"])
             if d["verdict"] != "pass" or d["mismatch_count"] or d["compared_count"] < need:
                 raise Fail(f"eval-lcnf on {mod}: {report['g2'][mod]}")
         wl, rl, hc = sources("ClH34W")
         (w / "ClH34W.lean").write_text(wl); (w / "ref.lean").write_text(rl); (w / "h.c").write_text(hc)
-        env = dict(os.environ, LEAN_PATH=lp)
+        env = dict(tc_env, LEAN_PATH=lp)
         run([str(lean_bin), "-o", "ClH34W.olean", "ClH34W.lean"], env=env, cwd=w)
         ref = run([str(lean_bin), "--run", "ref.lean"], env=dict(env, LEAN_PATH=f"{lp}:{w}"), cwd=w)
         run([str(ln), "compile-llvm", "--input", "ClH34W.lean", "-o", "cl.ll"], env=env, cwd=w)
