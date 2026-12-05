@@ -79,6 +79,11 @@ pub(crate) struct PinnedFfiPackage {
     pub rel_src: &'static str,
     pub src_sha256: &'static str,
     pub decls: &'static [(&'static str, &'static str)],
+    /// `unsafe` (non-extern) declarations the pinned module defines, emitted as
+    /// `--ffi-unsafe-allow=<module>=<decl>` under the same rev/url/source-hash
+    /// conditions as `decls`. A private declaration is listed under its
+    /// user-facing name, like `decls`.
+    pub unsafe_decls: &'static [&'static str],
 }
 
 pub(crate) const PINNED_FFI_PACKAGES: &[PinnedFfiPackage] = &[
@@ -98,7 +103,10 @@ pub(crate) const PINNED_FFI_PACKAGES: &[PinnedFfiPackage] = &[
             ("LeanSys.Posix.rawKillWaitGroup", "leansys_kill_wait_group"),
             ("LeanSys.Posix.rawNetListen", "leansys_net_listen"),
             ("LeanSys.Posix.rawNetAcceptPoll", "leansys_net_accept_poll"),
+            ("LeanSys.Posix.rawPtrRead", "leansys_ptr_read"),
+            ("LeanSys.Posix.rawPtrLoadIO", "leansys_ptr_load_io"),
         ],
+        unsafe_decls: &["LeanSys.Posix.BorrowedSlice.unsafeFromRawParts?"],
     },
     PinnedFfiPackage {
         name: "evmyul",
@@ -113,6 +121,7 @@ pub(crate) const PINNED_FFI_PACKAGES: &[PinnedFfiPackage] = &[
             ("ffi.ByteArray.zeroes", "memset_zero"),
             ("ffi.keccak256", "keccak256"),
         ],
+        unsafe_decls: &[],
     },
 ];
 
@@ -168,6 +177,9 @@ pub(crate) fn hardcoded_pinned_ffi_allow_args(
         }
         for (decl, sym) in pin.decls {
             out.push(format!("--ffi-allow={}={}={}", pin.module, decl, sym));
+        }
+        for decl in pin.unsafe_decls {
+            out.push(format!("--ffi-unsafe-allow={}={}", pin.module, decl));
         }
     }
     out
