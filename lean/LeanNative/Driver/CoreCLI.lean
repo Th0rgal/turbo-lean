@@ -717,6 +717,15 @@ def runCoreSelfTest (tag : String) : IO UInt32 := do
     TargetArch.macosArm64.isAArch64 && TargetArch.macosArm64.isMacOS && !TargetArch.macosArm64.isIOS &&
     parseTargetArch? "macos-arm64" == some .macosArm64 && parseTargetArch? "ios-arm64" == some .iosArm64 &&
     parseTargetArch? "bogus-unknown-arch" == none &&
+    TargetArch.riscv64.triple == "riscv64-unknown-linux-gnu" && TargetArch.riscv64.llvmTriple == "riscv64-unknown-linux-gnu" &&
+    TargetArch.riscv64.dataLayout == "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128" &&
+    !TargetArch.riscv64.isAArch64 && !TargetArch.riscv64.isApple && !TargetArch.riscv64.isILP32 &&
+    !TargetArch.riscv64.isFreestandingEmbedded && TargetArch.riscv64.symbolPrefix == "" &&
+    parseTargetArch? "riscv64" == some .riscv64 && parseTargetArch? "riscv64-unknown-linux-gnu" == some .riscv64 &&
+    parseTargetArch? "rv64gc" == some .riscv64 &&
+    SuperoptTarget.ofTargetArch .riscv64 == .x86_64 &&
+    ((emitLLVMOptimized optMod .riscv64).splitOn "+m,+a,+f,+d,+c").length > 1 &&
+    ((emitLLVMOptimized optMod .riscv64).splitOn "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128").length > 1 &&
     ((emitLLVMOptimized optMod .wasm32).splitOn "+simd128").length == 1 &&
     ((emitLLVMOptimized optMod .wasm32 none true).splitOn "+simd128").length > 1 &&
     optMod.decls.all (fun d =>

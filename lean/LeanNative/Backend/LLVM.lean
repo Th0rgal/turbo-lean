@@ -2638,6 +2638,8 @@ def emitMetadataFooter (target : TargetArch) (isaOverride? : Option IsaLevel := 
       ""
     else if target == .riscv32imac then
       "\"target-features\"=\"+m,+a,+c\""
+    else if target == .riscv64 then
+      "\"target-features\"=\"+m,+a,+f,+d,+c\""
     else if target == .x86_64 || target == .hybridCpuGpu then
       "\"target-cpu\"=\"x86-64-v2\""
     else if !target.isAArch64 then
