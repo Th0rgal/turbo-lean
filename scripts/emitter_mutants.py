@@ -940,6 +940,28 @@ def run_unit_tests() -> bool:
                     self.assertNotIn("not_applicable", mutation)
                     self.assertTrue((ROOT / mutation["file"]).is_file(), mutation["file"])
 
+        def test_prepare_env_path_keeps_pinned_prefix_ahead_of_inherited_path(self):
+            # PATH-order guard: prepare_env's pinned prefix (repo-local build
+            # bins, then the pinned toolchain dirs) must stay ahead of the
+            # caller's inherited PATH, so a mixed-pin host whose PATH already
+            # carries another `lean`/`clang` cannot shadow the pinned tools.
+            decoy_dir = self.root / "decoy-bin"
+            pinned_dir = self.root / "lean/.lake/build/bin"
+            for directory in (decoy_dir, pinned_dir):
+                directory.mkdir(parents=True, exist_ok=True)
+            for name in ("lean", "clang"):
+                for directory in (decoy_dir, pinned_dir):
+                    tool = directory / name
+                    tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                    tool.chmod(0o755)
+            with patch.dict(os.environ, {"PATH": str(decoy_dir)}):
+                env = prepare_env(self.root, self.root / "turbo-home")
+            entries = env["PATH"].split(os.pathsep)
+            self.assertEqual(entries[-1], str(decoy_dir))
+            self.assertLess(entries.index(str(pinned_dir)), entries.index(str(decoy_dir)))
+            for name in ("lean", "clang"):
+                self.assertEqual(shutil.which(name, path=env["PATH"]), str(pinned_dir / name))
+
         def rows(self) -> list[dict]:
             return [{"id": mid, "backend": "llvm", "outcome": "SURVIVED"} for mid in COMPARISON_UNIVERSE]
 
