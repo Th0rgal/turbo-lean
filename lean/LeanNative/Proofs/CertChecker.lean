@@ -324,6 +324,12 @@ def verifiedTheoremRegistry : List String :=
     "baEscapes_fap", "baTrackLet_fap", "baBorrowOnly_zero",
     "baMay_zero", "baMay_byteArray", "baMay_lcAny", "baMay_lcErased", "baMay_bvar", "baMay_fvar",
     "baMay_forall", "baMay_ground", "calleeRet_none", "baTrackLet_oproj", "baTrackLet_fvar_app"]
+  let propSigBridge := [
+    "propSlot_iff", "propSlot_not_allowBoxed", "propSlot_ret", "slot_prop_admit",
+    "slot_prop_never_heap", "slot_class_loose_prop", "slot_class_eq_s27_or_prop",
+    "slot_class_eq_s27_of_not_prop", "slot_class_boxed_off_s27", "slot_class_ret_s27",
+    "signature_class_boxed_off_s21", "declQualifies_eq_s21", "exported_unchanged", "propSlot_sort",
+    "propSlot_bvar_head", "returnsProp_succ", "propSlot_type_former"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -418,6 +424,7 @@ def verifiedTheoremRegistry : List String :=
   (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
   (panicBridge.map ("LeanNative.Proofs.H3.PanicBridge." ++ ·)) ++
   (baSigBridge.map ("LeanNative.Proofs.H3.BaSigBridge." ++ ·)) ++
+  (propSigBridge.map ("LeanNative.Proofs.H3.PropSigBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

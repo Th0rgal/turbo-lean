@@ -27,6 +27,7 @@ import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.BaSigBridge
+import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.StrBridge
 import LeanNative.Proofs.H3.LibClosure
 import LeanNative.Proofs.H1.SpecLocked
@@ -1539,9 +1540,26 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.BaSigBridge.calleeRet_none
   , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_oproj
   , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_fvar_app
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_iff
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_not_allowBoxed
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_ret
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_prop_admit
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_prop_never_heap
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_loose_prop
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_eq_s27_or_prop
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_eq_s27_of_not_prop
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_boxed_off_s27
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_ret_s27
+  , ``LeanNative.Proofs.H3.PropSigBridge.signature_class_boxed_off_s21
+  , ``LeanNative.Proofs.H3.PropSigBridge.declQualifies_eq_s21
+  , ``LeanNative.Proofs.H3.PropSigBridge.exported_unchanged
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_sort
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_bvar_head
+  , ``LeanNative.Proofs.H3.PropSigBridge.returnsProp_succ
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_type_former
   ]
 
-#guard auditedTheoremNames.length == 1580
+#guard auditedTheoremNames.length == 1597
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

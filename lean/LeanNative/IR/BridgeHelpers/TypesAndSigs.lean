@@ -762,6 +762,16 @@ def isKnownClosureSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool 
 def stage1DByteArrayParamSlot (arch : TargetArch) (dom : Lean.Expr) (allowBoxed isRet : Bool) : Bool :=
   allowBoxed && !isRet && !arch.isFreestandingEmbedded && dom.consumeMData.isConstOf ``ByteArray
 
+/-- H3.2-PROP-SIG (Slice 28): a kernel-signature parameter slot whose type is a proposition
+    (`exprCodomainIsProp`: `x ≤ y`, `¬ p`, `a = b`, `p ∧ q`, …, including one that mentions earlier
+    binders, such as a dependent `hcut : ¬ (x ≤ y)`). Lean erases a proof (impure type `◾`), so it is
+    admissible without requiring Stage 1D (`some false`). Only with `allowBoxed` (so the
+    `allowBoxed = false` classifier and `declQualifiesForStage1DHeap` are unchanged) and only for a
+    parameter (`isRet`). A `Decidable p`, `Bool`, `Sort _` or `Subtype` slot is not a proposition and
+    is not affected. -/
+def stage1DPropParamSlot (env : Lean.Environment) (dom : Lean.Expr) (allowBoxed isRet : Bool) : Bool :=
+  allowBoxed && !isRet && exprCodomainIsProp (some env) dom
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
@@ -770,10 +780,13 @@ def stage1DByteArrayParamSlot (arch : TargetArch) (dom : Lean.Expr) (allowBoxed 
     `isBoxedSigSlotExpr` holds, including under binders; the other classes are unchanged.
     H3.2-S1D-CLOSURE-SIG (Slice 22): with both `allowBoxed` and `allowClosures`, a slot that is
     positively a closure (`isKnownClosureSigSlotExpr`: `α → β`, `BEq α`, `m α`, `IO α`) is a heap
-    slot too, including under binders. With `allowClosures = false` nothing changes. -/
+    slot too, including under binders. With `allowClosures = false` nothing changes.
+    H3.2-PROP-SIG (Slice 28): a proposition parameter (`stage1DPropParamSlot`) is erased
+    (`some false`), checked first so that a dependent one (with loose bound variables) is too. -/
 def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
     (allowClosures : Bool := false) (allowBoxed : Bool := false) (isRet : Bool := false) : Option Bool :=
-  if dom.hasLooseBVars then
+  if stage1DPropParamSlot env dom allowBoxed isRet then some false
+  else if dom.hasLooseBVars then
     if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
     then some true else none
   else if allowClosures && isClosureTypeExpr dom then some true
