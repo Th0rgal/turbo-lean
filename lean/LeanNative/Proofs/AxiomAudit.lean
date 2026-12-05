@@ -27,6 +27,7 @@ import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
 import LeanNative.Proofs.H3.ExprDataBridge
+import LeanNative.Proofs.H3.PanicDefaultsBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -1634,9 +1635,42 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_zero_arity_rejected
   , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_over_max_arity_rejected
   , ``LeanNative.Proofs.H3.PapLibBridge.papLib_saturated_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryShim_not_builtin
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.funcsRel_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.rtExprDataBridgeFuncTable_panicNullary_none
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.funcsRel_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.libSymbol_ne_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.rtPanicNullaryBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_lib_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryCallee_closed
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullarySig_borrows
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullary_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullary_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_spec
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_nonzero_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_obj_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_bad_msg_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_arity_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_returns_zero
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryCtorOk_iff
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_cidx_pos
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_args
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_box
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_fap
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_fvar
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_some
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_unrecorded
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_other_callee
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_arity
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_admits
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_box_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nullary_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nat_proj_rejected
   ]
 
-#guard auditedTheoremNames.length == 1672
+#guard auditedTheoremNames.length == 1705
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

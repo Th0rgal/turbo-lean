@@ -11,6 +11,7 @@ import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
 import LeanNative.IR.BridgeHelpers.PtrEqFusion
+import LeanNative.IR.BridgeHelpers.PanicNullaryFusion
 
 set_option autoImplicit true
 
@@ -313,13 +314,27 @@ partial def codeUnboxes (x : Lean.FVarId) : Lean.Compiler.LCNF.Code .impure → 
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => codeUnboxes x k
   | .jmp _ _ | .return _ | .unreach _ => false
 
+/-- H3.2-PANIC-DEFAULTS: values admitted as a panic default when their binder has LCNF type exactly
+    `obj`: a constructor with fields, a full application, or a `String` literal. -/
+def panicObjDefaultOk : Lean.Compiler.LCNF.LetValue .impure → Bool
+  | .ctor info args _ => !args.isEmpty && (info.size > 0 || info.usize > 0 || info.ssize > 0)
+  | .fap _ _ _ => true
+  | .lit (.str _) => true
+  | _ => false
+
 /-- H3.2-PANIC default gate: is the `panicCore` default (its first runtime argument) a guaranteed
     `tobj`? `lean_panic_fn_borrowed` `lean_inc`s it, so it must be a real heap object or a tagged
     scalar. `RealLCNFBridge` lowers a nullary constructor to an untagged `constU64 cidx` and `box` of
     a scalar to the identity, and a parameter, projection, join-point parameter or call result may
     carry either, so only a positive allow-list is admitted: an argument bound (directly or through
     `.fvar` aliases) by a `Nat` literal (a tagged word or a fresh `LeanMPZ`) or a `String` literal (a
-    fresh string object) of heap type. `ok` is the set of such binders in scope. -/
+    fresh string object) of heap type. `ok` is the set of such binders in scope.
+
+    H3.2-PANIC-DEFAULTS (Slice 31): a binder of LCNF type exactly `obj` (never a tagged scalar, unlike
+    `tobj`) is also admitted when its value is a constructor with fields (a fresh heap object), a
+    full application `.fap` (a heap result of an `obj` callee) or a `String` literal. `box`, `unbox`,
+    erased values, nullary constructors (an untagged word in the bridge), other literals, parameters
+    and projections stay rejected. The `cidx = 0` nullary case is served by `PanicNullaryFusion`. -/
 partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code .impure → BridgeM Unit
   | .let decl k => do
     if let .fap fn args _ := decl.value then
@@ -334,10 +349,11 @@ partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code 
     let heapTy ← do
       let t ← lowerBridgeType decl.type
       pure (t == .taggedPtr || t == .objPtr)
-    let isTobj := heapTy && match decl.value with
+    let isObjTy := decl.type.consumeMData == Lean.Compiler.LCNF.ImpureType.object
+    let isTobj := heapTy && (match decl.value with
       | .lit (.nat _) | .lit (.str _) => true
       | .fvar y args => args.isEmpty && ok.contains y
-      | _ => false
+      | _ => false) || isObjTy && panicObjDefaultOk decl.value
     checkPanicDefaultsM (if isTobj then ok.insert decl.fvarId else ok) k
   | .jp decl k => do
     checkPanicDefaultsM ok decl.value
@@ -404,6 +420,17 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if !LeanNative.Runtime.panicCallArityOk fn nRt then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {nRt} runtime arguments, " ++
             s!"lean.h arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if !LeanNative.Runtime.panicRetTyOk retTy then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            "is not a heap value (`tobj`/`obj`)")
+        if codeUnboxes decl.fvarId k then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
+      -- H3.2-PANIC-DEFAULTS: the fused nullary-default call has the same gates (exactly two runtime
+      -- arguments, a heap result, no scalar `α`).
+      if (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome then
+        if nRt != 2 || args.size != 2 then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {args.size} arguments, arity 2")
         let retTy ← lowerBridgeType decl.type
         if !LeanNative.Runtime.panicRetTyOk retTy then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
@@ -702,6 +729,17 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         if !localCallees.any (fun (n, _) => n == fn) then
           localCallees := localCallees ++ [(fn, sym)]
           erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-PANIC-DEFAULTS: the fused nullary-default `panicCore` (`PanicNullaryFusion`) calls its
+  -- derived shim on its two runtime arguments, under the same `panicCore` admission facts.
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.panicNullaryCalleeShim? fn then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? ``panicCore | pure none
+        pure (some ((sig.params.toList.filter (!·.type.isErased)).map (·.borrow))))
+      let admitted := LeanNative.Runtime.panicCalleeAdmit? ``panicCore
+        (LeanNative.Runtime.initReasonOf env ``panicCore) borrows?
+      if admitted.isSome && !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-BA: admitted `ByteArray` reads call their forwarders on the runtime arguments (a boxed
   -- `lean_object *`). I2: no shim is registered when a `.sarray` slice type is in scope, so the
   -- zero-copy `.sarrayLen`/`.sarrayGet` intrinsic (non-local callees only) keeps precedence and no
@@ -1270,7 +1308,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       Lean.throwError s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
     | .code rawC0 =>
       -- H3.2-P1: fuse admitted `ptrAddrUnsafe`/`USize.decEq` triples (trusted pre-pass).
-      let rawC := PtrEqFusion.fusePtrEqCode rawC0
+      -- H3.2-PANIC-DEFAULTS: fuse `panicCore` calls on a `cidx = 0` nullary default (trusted pre-pass).
+      let rawC := PanicNullaryFusion.fusePanicNullaryCode {} (PtrEqFusion.fusePtrEqCode rawC0)
       let c ← if arch.isFreestandingEmbedded then
         normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC
       else pure rawC

@@ -9,7 +9,7 @@ import LeanNative.Runtime.ExprDataRuntime
     appends the six `Int` forwarders, H3.2-REPR-NAME the four `lean.h` forwarders and the derived
     `nbits` shim, H3.2-CONV-BA-EMPTY the `uint8`/`uint32` to `Nat` and empty `ByteArray` forwarders,
     H3.2-PANIC the `lean_panic_fn_borrowed` forwarder, H3.2-EXPRDATA the three derived `Expr`/`Level`
-    data shims). -/
+    data shims, H3.2-PANIC-DEFAULTS the derived `lean_native_rt_panic_fn_nullary` shim). -/
 
 def main : List String → IO UInt32
   | ["--json"] => IO.print LeanNative.Runtime.emitTableJsonExprData *> pure 0

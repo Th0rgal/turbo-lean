@@ -74,6 +74,42 @@ def panicRetTyOk : LNIRType → Bool
 def panicBridgeFuncTable : String → Option FnSem := fun s =>
   (PanicSym.all.find? (·.shim == s)).map PanicSym.sem
 
+/-! ## H3.2-PANIC-DEFAULTS (Slice 31): the fused nullary-default callee
+
+The trusted pre-pass `PanicNullaryFusion` rewrites `panicCore ◾ d msg`, with `d` bound to a
+`cidx = 0` nullary constructor of heap type, to `panicNullaryCallee d msg` (runtime arguments only,
+so no erased drop). The callee is a synthetic name (never an LCNF constant) served by the derived
+shim `lean_native_rt_panic_fn_nullary` with semantics `rtPanicFnNullary`. -/
+
+/-- Synthetic local-callee name of the fused nullary-default panic (never an LCNF constant). -/
+def panicNullaryCallee : Lean.Name := `_lean_native.panic_nullary
+
+/-- Shim of the fused callee (`none` = fail-closed). -/
+def panicNullaryCalleeShim? (n : Lean.Name) : Option String :=
+  if n == panicNullaryCallee then some panicNullaryShim else none
+
+/-- Reference semantics of the fused callee. -/
+def panicNullaryCalleeSem? (n : Lean.Name) : Option FnSem :=
+  if n == panicNullaryCallee then some rtPanicFnNullary else none
+
+/-- LNIR call table of the derived shim. -/
+def panicNullaryBridgeFuncTable (s : String) : Option FnSem :=
+  if s == panicNullaryShim then some rtPanicFnNullary else none
+
+/-- Borrow flags of the derived shim (`b_lean_obj_arg` default, owned message). -/
+def panicNullaryBorrows : List Bool := panicNullarySig.args.map fun m => m == .borrowed
+
+/-- Fusion gate on the default constructor: nullary, constructor index `0`, no scalar fields. A
+    `cidx > 0` constructor (`Option.some`-free `true`, `List.cons`-free tags) is never fused. -/
+def panicNullaryCtorOk (cidx size usize ssize nargs : Nat) : Bool :=
+  cidx == 0 && size == 0 && usize == 0 && ssize == 0 && nargs == 0
+
+#guard panicNullaryCalleeShim? panicNullaryCallee == some "lean_native_rt_panic_fn_nullary"
+#guard panicNullaryCalleeShim? ``panicCore == none
+#guard panicNullaryBorrows == [true, false]
+#guard panicNullaryCtorOk 0 0 0 0 0 && !panicNullaryCtorOk 1 0 0 0 0 && !panicNullaryCtorOk 0 0 0 0 1 &&
+  !panicNullaryCtorOk 0 0 0 8 0
+
 #guard panicCalleeAdmit? ``panicCore (.runtimeTable "lean_panic_fn_borrowed") (some [true, false]) ==
   some "lean_native_rt_panic_fn_borrowed"
 #guard panicCalleeAdmit? ``panicCore (.runtimeTable "lean_panic_fn_borrowed") (some [false, false]) == none

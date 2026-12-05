@@ -25,6 +25,9 @@
 10. H3.2-PANIC: `panic_fn_borrowed` (messages off via `lean_set_panic_messages(false)`) returns
    its borrowed default with one more reference (object) or unchanged (`lean_box(3)`), and consumes
    the owned message.
+   H3.2-PANIC-DEFAULTS: the derived `lean_native_rt_panic_fn_nullary` (built from `lean_panic_fn`,
+   which must consume both arguments) returns its borrowed nullary default word (`NULL`, the bridge
+   word `0`) unchanged and consumes the owned message (one reference dropped).
 11. H3.2-EXPRDATA: the derived `lean_native_rt_{expr_mk_data,level_mk_data,expr_mk_app_data}` (no
    `lean.h` prototype; built from `lean_unbox` / `lean_uint64_mix_hash`) agree with the exported
    `libleanshared` symbols they replace (`exported`, checked with `nm -D`) on a fixed pseudo-random
@@ -147,6 +150,11 @@ int main(void) {
   if (!lean_is_exclusive(pd)) return 29;
   lean_dec(pd);
   if (lean_native_rt_panic_fn_borrowed(lean_box(3), lean_mk_string("probe")) != lean_box(3)) return 30;
+  lean_object *nm = lean_mk_string("probe");
+  lean_inc(nm);
+  if (lean_native_rt_panic_fn_nullary(NULL, nm) != NULL) return 36;
+  if (!lean_is_exclusive(nm)) return 37;
+  lean_dec(nm);
   for (int i = 0; i < 200000; i++) {
     uint64_t h = probe_rnd(), fl = probe_rnd();
     size_t l = probe_rnd() %% ((size_t)1 << 20), dp = probe_rnd() %% ((size_t)1 << 24);

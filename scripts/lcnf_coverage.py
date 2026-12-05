@@ -135,13 +135,20 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # runtime-shim targets (disjoint 3-tier `funId`s, `ByteArray` parameter exclusion across
 # `BoxedWrapper`, fail-closed library closure). `std_init_data`, c1 and c2 are unchanged (1355
 # rejected, 284 lowered_unproved, ceiling 284); only the bridge source digest moves.
+# H3.2-PANIC-DEFAULTS (Slice 31): a `panicCore` default bound at LCNF type `obj` by a full application
+# (or a constructor with fields, or a `String` literal) is admitted on the borrowed forwarder, and a
+# `cidx = 0` nullary-constructor default is fused to `lean_native_rt_panic_fn_nullary`. One
+# `std_init_data` declaration (`panic._at_.Array.eraseIdx!.spec_0._redArg`, default
+# `Array.instInhabited._redArg`) now lowers (1355 -> 1354 rejected). It calls a runtime shim, so it
+# counts as `lowered_unproved` (284 -> 285, ceiling 284 -> 285); c1, c2 and the proved floors are
+# unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 284,
+            "max_lowered_unproved": 285,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
         "c2": {
@@ -229,9 +236,10 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "99cc2df423000a78ec17397cea1286449e10c30436e13da00f6d0ddc7570edb4",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "03cb28e41dcef49559e716d28260a83b064d70672ed13b330acbd694345f91e8",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "36eb44eaa56e36d07e9637de4eeb86314328de587cbc9181f200c5176e73d829",
+    "lean/LeanNative/IR/BridgeHelpers/PanicNullaryFusion.lean": "06a8b335b1008a265ba7bdb6a12f57096b1743497f3a0667b4e0b14e02307f9c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "7e16b91a7299abd23b85ddce080f8f95dcbfe6c6137fb16874ca5d5ab5a1d160",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "24c2501970525829707cc332f23a2464314d30a81ef4364b2c71bf1f8f279a44",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "c419d0389c915cae10a426d3a1d0ba4c0454c5e568f2f50fe98e8411e5516c70",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "6947652d3c11fa1b54c8f4790faff6c56cb2b68f9c7c4da0f6df70a1ae69dfc1",
