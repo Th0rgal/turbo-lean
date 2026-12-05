@@ -6920,14 +6920,22 @@ struct DepHostEffectViolation {
     dep_name: String,
     pinned: bool,
     first_offending_file: String,
+    /// `Some(reason)` when the dep was scanned in full because its import cone fell back.
+    cone_fallback_reason: Option<String>,
 }
 
 impl DepHostEffectViolation {
     fn format_diag(&self) -> String {
-        format!(
-            "dep_pkg_elab_host_effects(dep={}, pinned={}, first_offending_file={})",
-            self.dep_name, self.pinned, self.first_offending_file
-        )
+        match &self.cone_fallback_reason {
+            Some(reason) => format!(
+                "dep_pkg_elab_host_effects(dep={}, pinned={}, first_offending_file={}, cone_fallback_reason={})",
+                self.dep_name, self.pinned, self.first_offending_file, reason
+            ),
+            None => format!(
+                "dep_pkg_elab_host_effects(dep={}, pinned={}, first_offending_file={})",
+                self.dep_name, self.pinned, self.first_offending_file
+            ),
+        }
     }
 }
 
@@ -6942,16 +6950,25 @@ type DepConeFileMap = BTreeMap<PathBuf, (String, String)>;
 
 /// Per-dependency transitive import cone for host-effects scanning.
 ///
-/// `per_dep[i] == Some(map)` maps canonical `.lean` path -> `(module_name, rel_path_from_dep_root)`
-/// for in-cone modules of `cfg.dep_pkgs[i]`. `per_dep[i] == None` means fail closed to full scan.
+/// `per_dep[i] == Ok(map)` maps canonical `.lean` path -> `(module_name, rel_path_from_dep_root)`
+/// for in-cone modules of `cfg.dep_pkgs[i]`. `per_dep[i] == Err(reason)` means dep `i` fails
+/// closed to a full scan; `reason` is a concise diagnostic of why.
 struct DepImportCone {
-    per_dep: Vec<Option<DepConeFileMap>>,
+    per_dep: Vec<std::result::Result<DepConeFileMap, String>>,
 }
 
 impl DepImportCone {
-    fn full_scan(dep_count: usize) -> Self {
+    fn full_scan(dep_count: usize, reason: &str) -> Self {
         Self {
-            per_dep: vec![None; dep_count],
+            per_dep: vec![Err(reason.to_string()); dep_count],
+        }
+    }
+
+    /// Cone of dep `idx`: `Ok(map)` when cone-scoped, `Err(reason)` when it falls back to full scan.
+    fn get(&self, idx: usize) -> std::result::Result<&DepConeFileMap, &str> {
+        match &self.per_dep[idx] {
+            Ok(m) => Ok(m),
+            Err(r) => Err(r.as_str()),
         }
     }
 }
@@ -6976,27 +6993,60 @@ fn dep_cone_digest(cone_files: Option<&DepConeFileMap>) -> String {
     format!("cone:{}", h.finalize().to_hex())
 }
 
-fn dep_pkg_has_plugins_or_precompile(dp: &crate::module_builder::PackageConfig) -> bool {
-    let args_have_plugin = |args: &[String]| {
-        args.iter().any(|a| {
-            a == "--plugin"
-                || a.starts_with("--plugin=")
-                || a == "--load-dynlib"
-                || a.starts_with("--load-dynlib=")
-        })
-    };
-    dp.precompile_modules
-        || !dp.extern_libs.is_empty()
-        || args_have_plugin(&dp.more_lean_args)
-        || args_have_plugin(&dp.weak_lean_args)
-        || dp.libs.iter().any(|l| {
-            l.precompile_modules == Some(true)
-                || args_have_plugin(&l.more_lean_args)
-                || args_have_plugin(&l.weak_lean_args)
-        })
-        || dp.exes.iter().any(|e| {
-            args_have_plugin(&e.more_lean_args) || args_have_plugin(&e.weak_lean_args)
-        })
+fn lean_args_have_plugin(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--plugin"
+            || a.starts_with("--plugin=")
+            || a == "--load-dynlib"
+            || a.starts_with("--load-dynlib=")
+    })
+}
+
+/// Whether native code from dependency `dp` can be loaded while elaborating its in-cone modules.
+///
+/// Package-wide `precompileModules`, `extern_lib`s and package-level `--plugin`/`--load-dynlib`
+/// always count. A `lean_lib` with `precompileModules` or plugin args only counts when one of its
+/// buildable modules is actually in the cone, and a `lean_exe` with plugin args only when its root
+/// is in the cone: an unimported `exe` (Mathlib's `Cache`) or `lib` never loads its native code.
+/// Returns the offending target label.
+fn dep_pkg_plugins_or_precompile_in_cone(
+    dp: &crate::module_builder::PackageConfig,
+    cone: &DepConeFileMap,
+) -> Option<String> {
+    if dp.precompile_modules {
+        return Some("package:precompileModules".to_string());
+    }
+    if let Some(e) = dp.extern_libs.first() {
+        return Some(format!("extern_lib:{}", e.name));
+    }
+    if lean_args_have_plugin(&dp.more_lean_args) || lean_args_have_plugin(&dp.weak_lean_args) {
+        return Some("package:plugin_args".to_string());
+    }
+    let mut cone_mods: Vec<&str> = cone.values().map(|(m, _)| m.as_str()).collect();
+    cone_mods.sort_unstable();
+    cone_mods.dedup();
+    for lib in &dp.libs {
+        let risky = lib.precompile_modules == Some(true)
+            || lean_args_have_plugin(&lib.more_lean_args)
+            || lean_args_have_plugin(&lib.weak_lean_args);
+        // A lib without globs is treated as owning every module (fail closed).
+        if risky
+            && (lib.globs.is_empty()
+                || cone_mods
+                    .iter()
+                    .any(|m| crate::module_builder::lib_can_build_module(lib, m)))
+        {
+            return Some(format!("lib:{}", lib.name));
+        }
+    }
+    for exe in &dp.exes {
+        let risky =
+            lean_args_have_plugin(&exe.more_lean_args) || lean_args_have_plugin(&exe.weak_lean_args);
+        if risky && cone_mods.iter().any(|m| *m == exe.root) {
+            return Some(format!("exe:{}", exe.name));
+        }
+    }
+    None
 }
 
 fn dep_pkg_lib_roots(
@@ -7034,13 +7084,13 @@ fn dep_pkg_lib_roots(
     lib_roots
 }
 
-fn insert_root_mod_names_for_rel(
+fn root_mod_names_for_rel(
     root_pkg: &crate::module_builder::PackageConfig,
     rel: &Path,
-    root_mod_names: &mut std::collections::HashSet<String>,
-) {
+) -> Vec<String> {
+    let mut out = Vec::new();
     if let Some(m) = resolve_lean_module_name_for_rel_path(root_pkg, rel) {
-        root_mod_names.insert(m);
+        out.push(m);
     }
     let no_ext = rel.with_extension("");
     let parts: Vec<&str> = no_ext
@@ -7048,22 +7098,126 @@ fn insert_root_mod_names_for_rel(
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
     if !parts.is_empty() {
-        root_mod_names.insert(crate::module_builder::format_lean_module_name_from_parts(
+        out.push(crate::module_builder::format_lean_module_name_from_parts(
             parts,
         ));
     }
+    out
+}
+
+/// Root seed of the dependency import cone.
+struct RootSeed {
+    /// `(imported_module, importer)` pairs from every non-excluded root `.lean` file.
+    seed_imports: Vec<(String, String)>,
+    /// Module names of every root `.lean` file (excluded ones included).
+    root_mod_names: std::collections::HashSet<String>,
+    /// Root modules under `[project] exclude`: not seeds, but if a seed imports one, its
+    /// imports are followed (`Err` = its header was unusable, fail closed when reached).
+    deferred_excluded: std::collections::HashMap<String, std::result::Result<Vec<String>, String>>,
+}
+
+impl RootSeed {
+    fn add_file(
+        &mut self,
+        root_pkg: &crate::module_builder::PackageConfig,
+        rel: &Path,
+        src: std::result::Result<&str, String>,
+        excluded: bool,
+    ) -> std::result::Result<(), String> {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        let names = root_mod_names_for_rel(root_pkg, rel);
+        let imports = match src {
+            Ok(src) => {
+                let header = crate::module_builder::parse_header_info(src);
+                match header.header_error {
+                    Some(_) => Err(format!("root_seed_header_err({rel_s})")),
+                    None => Ok(header.imports),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.root_mod_names.extend(names.iter().cloned());
+        if excluded {
+            for n in names {
+                self.deferred_excluded.insert(n, imports.clone());
+            }
+            return Ok(());
+        }
+        let imports = imports?;
+        self.seed_imports
+            .extend(imports.into_iter().map(|m| (m, rel_s.clone())));
+        Ok(())
+    }
+}
+
+/// Prefix under which `collect_project_lean_files(canon_root, _, None)` (and so
+/// `statement_source_modules_with_trust`) matches `[project] exclude` patterns, or `None` when it
+/// applies no excludes there. Mirrors its `apply_excludes` / `exclude_base` gating exactly so a
+/// root file is skipped as a seed only if the statement build skips it too.
+fn root_seed_exclude_prefix(canon_root: &Path) -> Option<PathBuf> {
+    if crate::splitter::active_exclude_patterns().is_empty()
+        || canon_root
+            .components()
+            .any(|c| c.as_os_str() == "packages" || c.as_os_str() == ".lake")
+    {
+        return None;
+    }
+    match std::env::var(crate::splitter::EXCLUDE_ROOT_ENV) {
+        Ok(er) if !er.trim().is_empty() => {
+            let canon_er = Path::new(er.trim())
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(er.trim()));
+            canon_root
+                .strip_prefix(&canon_er)
+                .ok()
+                .map(Path::to_path_buf)
+        }
+        _ => Some(PathBuf::new()),
+    }
+}
+
+/// Whether a root-relative `.lean` path is under `[project] exclude` (see
+/// [`root_seed_exclude_prefix`]) AND no root `lean_lib` / `lean_exe` can build it. Lake may still
+/// compile an excluded file that a (default) target can build (e.g. the stock fallback build), and
+/// with it the dep modules it imports, so such a file stays a fail-closed seed.
+fn root_seed_rel_excluded(
+    root_pkg: &crate::module_builder::PackageConfig,
+    prefix: Option<&Path>,
+    rel: &str,
+) -> bool {
+    let Some(prefix) = prefix else {
+        return false;
+    };
+    let full = prefix.join(rel).to_string_lossy().replace('\\', "/");
+    if !crate::splitter::rel_path_excluded(&full) {
+        return false;
+    }
+    let buildable = root_mod_names_for_rel(root_pkg, Path::new(rel))
+        .iter()
+        .any(|m| {
+            root_pkg.exes.iter().any(|e| e.root == *m)
+                || root_pkg.libs.iter().any(|l| {
+                    l.globs.is_empty() || crate::module_builder::lib_can_build_module(l, m)
+                })
+        });
+    !buildable
 }
 
 fn collect_root_seed_imports(
     cfg: &crate::module_builder::ProjectConfig,
     source: RootImportSeedSource<'_>,
     exempt_canon_paths: Option<&std::collections::HashSet<PathBuf>>,
-) -> Option<(Vec<String>, std::collections::HashSet<String>)> {
-    let mut seed_imports: Vec<String> = Vec::new();
-    let mut root_mod_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+) -> std::result::Result<RootSeed, String> {
+    let mut seed = RootSeed {
+        seed_imports: Vec::new(),
+        root_mod_names: std::collections::HashSet::new(),
+        deferred_excluded: std::collections::HashMap::new(),
+    };
     match source {
         RootImportSeedSource::WorktreeAt(root_dir) => {
-            let canon_root = root_dir.canonicalize().ok()?;
+            let canon_root = root_dir
+                .canonicalize()
+                .map_err(|e| format!("root_seed_io(canonicalize:{e})"))?;
             let build_abs = canon_root.join(&cfg.root_pkg.build_dir);
             let pkgs_abs = canon_root.join(&cfg.root_pkg.packages_dir);
             let lake_abs = canon_root.join(".lake");
@@ -7073,12 +7227,16 @@ fn collect_root_seed_imports(
                 .filter_map(|dp| dp.pkg_root.canonicalize().ok())
                 .filter(|r| *r != canon_root)
                 .collect();
+            let excl_prefix = root_seed_exclude_prefix(&canon_root);
             let mut stack = vec![canon_root.clone()];
             while let Some(dir) = stack.pop() {
-                let rd = fs::read_dir(&dir).ok()?;
+                let rd = fs::read_dir(&dir)
+                    .map_err(|e| format!("root_seed_io(read_dir:{}:{e})", dir.display()))?;
                 let mut children: Vec<PathBuf> = Vec::new();
                 for ent in rd {
-                    children.push(ent.ok()?.path());
+                    let ent =
+                        ent.map_err(|e| format!("root_seed_io(read_dir:{}:{e})", dir.display()))?;
+                    children.push(ent.path());
                 }
                 children.sort();
                 for p in children {
@@ -7091,10 +7249,19 @@ fn collect_root_seed_imports(
                     {
                         continue;
                     }
-                    let st = fs::symlink_metadata(&p).ok()?;
+                    let st = fs::symlink_metadata(&p)
+                        .map_err(|e| format!("root_seed_io(stat:{}:{e})", p.display()))?;
+                    let rel = p.strip_prefix(&canon_root).unwrap_or(&p).to_path_buf();
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
                     if st.file_type().is_symlink() {
                         if name.ends_with(".lean") {
-                            return None;
+                            let excluded = root_seed_rel_excluded(&cfg.root_pkg, excl_prefix.as_deref(), &rel_s);
+                            seed.add_file(
+                                &cfg.root_pkg,
+                                &rel,
+                                Err(format!("root_seed_symlink({rel_s})")),
+                                excluded,
+                            )?;
                         }
                         continue;
                     }
@@ -7107,15 +7274,10 @@ fn collect_root_seed_imports(
                         if exempt_canon_paths.is_some_and(|ex| ex.contains(&p)) {
                             continue;
                         }
-                        let src = fs::read_to_string(&p).ok()?;
-                        let header = crate::module_builder::parse_header_info(&src);
-                        if header.header_error.is_some() {
-                            return None;
-                        }
-                        if let Ok(rel) = p.strip_prefix(&canon_root) {
-                            insert_root_mod_names_for_rel(&cfg.root_pkg, rel, &mut root_mod_names);
-                        }
-                        seed_imports.extend(header.imports);
+                        let excluded = root_seed_rel_excluded(&cfg.root_pkg, excl_prefix.as_deref(), &rel_s);
+                        let src = fs::read_to_string(&p)
+                            .map_err(|e| format!("root_seed_io(read:{rel_s}:{e})"));
+                        seed.add_file(&cfg.root_pkg, &rel, src.as_deref().map_err(Clone::clone), excluded)?;
                     }
                 }
             }
@@ -7123,15 +7285,21 @@ fn collect_root_seed_imports(
         RootImportSeedSource::GitTree { repo, tree_oid } => {
             use std::io::{BufRead, BufReader, Read, Write};
             let ls = crate::trusted_tools::git(repo)
-                .ok()?
+                .map_err(|e| format!("root_seed_git_tree_parse(git_tool:{e})"))?
                 .arg("-C")
                 .arg(repo)
                 .args(["ls-tree", "-r", "-z", tree_oid])
                 .output()
-                .ok()?;
+                .map_err(|e| format!("root_seed_git_tree_parse(ls_tree_io:{e})"))?;
             if !ls.status.success() {
-                return None;
+                return Err("root_seed_git_tree_parse(ls_tree_failed)".to_string());
             }
+            let excl_prefix = cfg
+                .root_pkg
+                .pkg_root
+                .canonicalize()
+                .ok()
+                .and_then(|r| root_seed_exclude_prefix(&r));
             let dep_rel_prefixes: Vec<PathBuf> = cfg
                 .root_pkg
                 .pkg_root
@@ -7147,34 +7315,50 @@ fn collect_root_seed_imports(
                         .collect()
                 })
                 .unwrap_or_default();
-            let mut entries: Vec<(String, String)> = Vec::new();
+            // (rel, oid, excluded)
+            let mut entries: Vec<(String, String, bool)> = Vec::new();
             for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-                let tab = entry.iter().position(|&b| b == b'\t')?;
-                let rel = std::str::from_utf8(&entry[tab + 1..]).ok()?;
-                if !rel.ends_with(".lean")
-                    || rel == "lakefile.lean"
-                    || rel.starts_with(".lake/")
-                {
+                let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                    return Err("root_seed_git_tree_parse(missing_tab)".to_string());
+                };
+                let path_bytes = &entry[tab + 1..];
+                // Skip non-`.lean` entries before any further parsing.
+                if !path_bytes.ends_with(b".lean") {
+                    continue;
+                }
+                let rel = std::str::from_utf8(path_bytes)
+                    .map_err(|_| "root_seed_git_tree_parse(non_utf8_lean_path)".to_string())?;
+                if rel == "lakefile.lean" || rel.starts_with(".lake/") {
                     continue;
                 }
                 let rel_norm = normalize_lexical_rel_path(Path::new(rel));
                 if dep_rel_prefixes.iter().any(|pref| rel_norm.starts_with(pref)) {
                     continue;
                 }
-                let header = std::str::from_utf8(&entry[..tab]).ok()?;
-                let mut fields = header.split(' ');
-                let _mode = fields.next()?;
-                let kind = fields.next()?;
-                let oid = fields.next()?;
-                if fields.next().is_some() {
-                    return None;
+                let header = std::str::from_utf8(&entry[..tab])
+                    .map_err(|_| format!("root_seed_git_tree_parse(non_utf8_header:{rel})"))?;
+                let fields: Vec<&str> = header.split(' ').collect();
+                let [mode, kind, oid] = fields.as_slice() else {
+                    return Err(format!("root_seed_git_tree_parse(bad_header:{rel})"));
+                };
+                if *kind != "blob" {
+                    continue;
                 }
-                if kind == "blob" {
-                    entries.push((rel.to_owned(), oid.to_owned()));
+                let excluded = root_seed_rel_excluded(&cfg.root_pkg, excl_prefix.as_deref(), rel);
+                if *mode == "120000" {
+                    seed.add_file(
+                        &cfg.root_pkg,
+                        Path::new(rel),
+                        Err(format!("root_seed_symlink({rel})")),
+                        excluded,
+                    )?;
+                    continue;
                 }
+                entries.push((rel.to_owned(), (*oid).to_owned(), excluded));
             }
             if !entries.is_empty() {
-                let mut git = crate::trusted_tools::git(repo).ok()?;
+                let mut git = crate::trusted_tools::git(repo)
+                    .map_err(|e| format!("root_seed_git_tree_parse(git_tool:{e})"))?;
                 let mut child = git
                     .arg("-C")
                     .arg(repo)
@@ -7183,52 +7367,53 @@ fn collect_root_seed_imports(
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
                     .spawn()
-                    .ok()?;
-                let mut input = child.stdin.take()?;
-                let request: String = entries.iter().map(|(_, oid)| format!("{oid}\n")).collect();
+                    .map_err(|e| format!("root_seed_git_tree_parse(cat_file_spawn:{e})"))?;
+                let mut input = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| "root_seed_git_tree_parse(cat_file_stdin)".to_string())?;
+                let request: String =
+                    entries.iter().map(|(_, oid, _)| format!("{oid}\n")).collect();
                 let writer = std::thread::spawn(move || input.write_all(request.as_bytes()));
-                let parse_ok = (|| -> Option<()> {
-                    let stdout = child.stdout.take()?;
+                let parse_res = (|| -> std::result::Result<(), String> {
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| "root_seed_git_tree_parse(cat_file_stdout)".to_string())?;
                     let mut output = BufReader::new(stdout);
-                    for (rel, oid) in &entries {
+                    for (rel, oid, excluded) in &entries {
+                        let bad = |what: &str| format!("root_seed_git_tree_parse({what}:{rel})");
                         let mut hdr = String::new();
-                        output.read_line(&mut hdr).ok()?;
+                        output.read_line(&mut hdr).map_err(|_| bad("cat_file_read"))?;
                         let fields: Vec<_> = hdr.trim_end().split(' ').collect();
                         if fields.len() != 3 || fields[0] != oid || fields[1] != "blob" {
-                            return None;
+                            return Err(bad("cat_file_header"));
                         }
-                        let size: usize = fields[2].parse().ok()?;
+                        let size: usize = fields[2].parse().map_err(|_| bad("cat_file_size"))?;
                         let mut bytes = vec![0u8; size + 1];
-                        output.read_exact(&mut bytes).ok()?;
+                        output.read_exact(&mut bytes).map_err(|_| bad("cat_file_read"))?;
                         if bytes.pop() != Some(b'\n') {
-                            return None;
+                            return Err(bad("cat_file_trailer"));
                         }
-                        let src = std::str::from_utf8(&bytes).ok()?;
-                        let header = crate::module_builder::parse_header_info(src);
-                        if header.header_error.is_some() {
-                            return None;
-                        }
-                        insert_root_mod_names_for_rel(
-                            &cfg.root_pkg,
-                            Path::new(rel),
-                            &mut root_mod_names,
-                        );
-                        seed_imports.extend(header.imports);
+                        let src = std::str::from_utf8(&bytes)
+                            .map_err(|_| format!("root_seed_header_err({rel})"));
+                        seed.add_file(&cfg.root_pkg, Path::new(rel), src, *excluded)?;
                     }
-                    Some(())
+                    Ok(())
                 })();
                 let write_ok = writer.join().ok().and_then(Result::ok).is_some();
                 let status_ok = child.wait().ok().is_some_and(|s| s.success());
-                if parse_ok.is_none() || !write_ok || !status_ok {
-                    return None;
+                parse_res?;
+                if !write_ok || !status_ok {
+                    return Err("root_seed_git_tree_parse(cat_file_failed)".to_string());
                 }
             }
         }
     }
-    if root_mod_names.is_empty() {
-        return None;
+    if seed.root_mod_names.is_empty() {
+        return Err("root_seed_empty".to_string());
     }
-    Some((seed_imports, root_mod_names))
+    Ok(seed)
 }
 
 fn compute_dep_import_cone(
@@ -7243,13 +7428,17 @@ fn compute_dep_import_cone(
         };
     }
     if cfg.is_untrusted {
-        return DepImportCone::full_scan(dep_count);
+        return DepImportCone::full_scan(dep_count, "untrusted");
     }
-    let Some((seed_imports, root_mod_names)) =
-        collect_root_seed_imports(cfg, source, exempt_canon_paths)
-    else {
-        return DepImportCone::full_scan(dep_count);
+    let seed = match collect_root_seed_imports(cfg, source, exempt_canon_paths) {
+        Ok(seed) => seed,
+        Err(reason) => return DepImportCone::full_scan(dep_count, &reason),
     };
+    let RootSeed {
+        seed_imports,
+        root_mod_names,
+        deferred_excluded,
+    } = seed;
 
     struct DepConeInfo {
         dep_root: PathBuf,
@@ -7260,7 +7449,8 @@ fn compute_dep_import_cone(
     let mut dep_infos: Vec<DepConeInfo> = Vec::with_capacity(dep_count);
     for dp in &cfg.dep_pkgs {
         let Ok(dep_root) = dp.pkg_root.canonicalize() else {
-            return DepImportCone::full_scan(dep_count);
+            // An unlocatable dep cannot attribute modules: every cone may be incomplete.
+            return DepImportCone::full_scan(dep_count, &format!("dep_root_canonicalize({})", dp.name));
         };
         let build_lean_abs = dep_root.join(&dp.build_dir).join(&dp.lean_lib_dir);
         let lib_roots = dep_pkg_lib_roots(&dep_root, dp);
@@ -7274,10 +7464,17 @@ fn compute_dep_import_cone(
     }
 
     let mut per_dep_maps: Vec<DepConeFileMap> = vec![BTreeMap::new(); dep_count];
-    let mut queue: std::collections::VecDeque<String> = seed_imports.into_iter().collect();
+    // First dep-local fallback reason per dep (`None` = cone-scoped so far).
+    let mut dep_err: Vec<Option<String>> = vec![None; dep_count];
+    let mut queue: std::collections::VecDeque<(String, String)> = seed_imports.into_iter().collect();
     let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let header_imports = |path: &Path| -> Option<Vec<String>> {
+        let src = fs::read_to_string(path).ok()?;
+        let header = crate::module_builder::parse_header_info(&src);
+        header.header_error.is_none().then_some(header.imports)
+    };
 
-    while let Some(mod_name) = queue.pop_front() {
+    while let Some((mod_name, importer)) = queue.pop_front() {
         if !visited.insert(mod_name.clone()) {
             continue;
         }
@@ -7307,61 +7504,82 @@ fn compute_dep_import_cone(
                 continue;
             }
             matched_any_dep = true;
-            let Some(src_path) = src_cand else {
-                return DepImportCone::full_scan(dep_count);
-            };
-            let Ok(st) = fs::symlink_metadata(&src_path) else {
-                return DepImportCone::full_scan(dep_count);
-            };
-            if st.file_type().is_symlink() || !st.is_file() {
-                return DepImportCone::full_scan(dep_count);
-            }
-            let Ok(canon_src) = src_path.canonicalize() else {
-                return DepImportCone::full_scan(dep_count);
-            };
-            let Ok(rel_from_dep) = canon_src.strip_prefix(&info.dep_root) else {
-                return DepImportCone::full_scan(dep_count);
-            };
-            let rel_str = rel_from_dep.to_string_lossy().replace('\\', "/");
-            per_dep_maps[dp_idx].insert(canon_src.clone(), (mod_name.clone(), rel_str));
-
+            let mut local_err: Option<String> = None;
+            let mut imports_known = false;
             if has_olean {
                 match crate::module_builder::read_olean_binary_imports_cached(&olean_path) {
                     Ok((imps, _)) => {
+                        imports_known = true;
                         for imp in imps {
-                            queue.push_back(imp.module);
+                            queue.push_back((imp.module, mod_name.clone()));
                         }
                     }
                     Err(_) => {
-                        return DepImportCone::full_scan(dep_count);
+                        local_err = Some(format!("dep_olean_read_err({mod_name})"));
                     }
                 }
-                if !info.pinned {
-                    let Ok(src_raw) = fs::read_to_string(&canon_src) else {
-                        return DepImportCone::full_scan(dep_count);
-                    };
-                    let header = crate::module_builder::parse_header_info(&src_raw);
-                    if header.header_error.is_some() {
-                        return DepImportCone::full_scan(dep_count);
+            }
+            match src_cand {
+                None => {
+                    local_err.get_or_insert_with(|| format!("dep_missing_src({},{mod_name})", dp.name));
+                }
+                Some(src_path) => {
+                    let st = fs::symlink_metadata(&src_path).ok();
+                    let canon_rel = src_path.canonicalize().ok().and_then(|c| {
+                        let rel = c.strip_prefix(&info.dep_root).ok()?.to_path_buf();
+                        Some((c, rel))
+                    });
+                    match (st, canon_rel) {
+                        (Some(st), Some((canon_src, rel_from_dep)))
+                            if !st.file_type().is_symlink() && st.is_file() =>
+                        {
+                            let rel_str = rel_from_dep.to_string_lossy().replace('\\', "/");
+                            per_dep_maps[dp_idx].insert(canon_src, (mod_name.clone(), rel_str));
+                        }
+                        _ => {
+                            local_err.get_or_insert_with(|| {
+                                format!("dep_src_not_regular({},{mod_name})", dp.name)
+                            });
+                        }
                     }
-                    for imp in header.imports {
-                        queue.push_back(imp);
+                    // Source imports: always for unpinned deps (the source may be rebuilt), and
+                    // whenever the `.olean` imports are unknown (missing or unreadable `.olean`).
+                    if !has_olean || !info.pinned || !imports_known {
+                        let Some(imps) = header_imports(&src_path) else {
+                            return DepImportCone::full_scan(
+                                dep_count,
+                                &format!("dep_src_header_err({},{mod_name})", dp.name),
+                            );
+                        };
+                        imports_known = true;
+                        for imp in imps {
+                            queue.push_back((imp, mod_name.clone()));
+                        }
                     }
                 }
-            } else {
-                let Ok(src_raw) = fs::read_to_string(&canon_src) else {
-                    return DepImportCone::full_scan(dep_count);
-                };
-                let header = crate::module_builder::parse_header_info(&src_raw);
-                if header.header_error.is_some() {
-                    return DepImportCone::full_scan(dep_count);
-                }
-                for imp in header.imports {
-                    queue.push_back(imp);
-                }
+            }
+            if !imports_known {
+                // Neither a readable `.olean` nor a source: this module's imports are unknown,
+                // so no cone (of any dep) can be proven complete.
+                let reason = local_err.unwrap_or_else(|| format!("dep_imports_unknown({mod_name})"));
+                return DepImportCone::full_scan(dep_count, &reason);
+            }
+            // Dep-local failure: this module's imports are still known (traversed above), so the
+            // other deps' cones stay complete; only dep `dp_idx` falls back to a full scan.
+            if let Some(reason) = local_err {
+                dep_err[dp_idx].get_or_insert(reason);
             }
         }
         if !matched_any_dep {
+            if let Some(deferred) = deferred_excluded.get(&mod_name) {
+                match deferred {
+                    Ok(imps) => {
+                        queue.extend(imps.iter().map(|m| (m.clone(), mod_name.clone())));
+                        continue;
+                    }
+                    Err(reason) => return DepImportCone::full_scan(dep_count, reason),
+                }
+            }
             if root_mod_names.contains(&mod_name)
                 || crate::module_builder::is_builtin_toolchain_module(
                     &cfg.toolchain_lib_lean,
@@ -7371,18 +7589,39 @@ fn compute_dep_import_cone(
             {
                 continue;
             }
-            return DepImportCone::full_scan(dep_count);
+            if let Some(spec) =
+                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &mod_name)
+            {
+                // A root module (e.g. under a custom `srcDir`) the seed walk named differently:
+                // follow its imports from its source too, so the cone stays a superset.
+                let Some(imps) = header_imports(&spec.src_path) else {
+                    return DepImportCone::full_scan(
+                        dep_count,
+                        &format!("root_module_header_err({mod_name})"),
+                    );
+                };
+                queue.extend(imps.into_iter().map(|m| (m, mod_name.clone())));
+                continue;
+            }
+            return DepImportCone::full_scan(
+                dep_count,
+                &format!("unresolved_import({mod_name},from={importer})"),
+            );
         }
     }
 
     let per_dep = per_dep_maps
         .into_iter()
+        .zip(dep_err)
         .enumerate()
-        .map(|(idx, map)| {
-            if dep_pkg_has_plugins_or_precompile(&cfg.dep_pkgs[idx]) {
-                None
-            } else {
-                Some(map)
+        .map(|(idx, (map, err))| {
+            if let Some(reason) = err {
+                return Err(reason);
+            }
+            let dp = &cfg.dep_pkgs[idx];
+            match dep_pkg_plugins_or_precompile_in_cone(dp, &map) {
+                Some(target) => Err(format!("dep_precompile_or_plugin({},{target})", dp.name)),
+                None => Ok(map),
             }
         })
         .collect();
@@ -7603,9 +7842,10 @@ fn scan_dep_package_elab_host_effects(
     cfg: &crate::module_builder::ProjectConfig,
     dep: &crate::module_builder::PackageConfig,
     policy: Option<&StatementPolicy>,
-    cone_files: Option<&DepConeFileMap>,
+    cone: std::result::Result<&DepConeFileMap, &str>,
 ) -> std::result::Result<(), DepHostEffectViolation> {
     let pinned = is_pinned_git_manifest_dep(cfg, dep);
+    let cone_files = cone.ok();
     let offending = if pinned {
         package_may_read_host_state_in_cone(cfg, dep, cone_files)
     } else {
@@ -7616,6 +7856,7 @@ fn scan_dep_package_elab_host_effects(
             dep_name: dep.name.clone(),
             pinned,
             first_offending_file,
+            cone_fallback_reason: cone.err().map(str::to_string),
         }),
         None => Ok(()),
     }
@@ -7631,12 +7872,12 @@ fn dep_package_has_disallowed_elab_host_effects(
         RootImportSeedSource::WorktreeAt(&cfg.root_pkg.pkg_root),
         None,
     );
-    let cone_files = cfg
+    let cone = cfg
         .dep_pkgs
         .iter()
         .position(|d| d.name == dep.name && d.pkg_root == dep.pkg_root)
-        .and_then(|idx| dep_cone.per_dep[idx].as_ref());
-    scan_dep_package_elab_host_effects(cfg, dep, None, cone_files).is_err()
+        .map_or(Err("dep_not_in_cfg"), |idx| dep_cone.get(idx));
+    scan_dep_package_elab_host_effects(cfg, dep, None, cone).is_err()
 }
 
 fn strip_snapshot_build_products_and_oleans(dir: &Path) -> Result<()> {
@@ -7742,14 +7983,20 @@ fn seed_trusted_statement_dependencies(
         }
         let source = dep.pkg_root.canonicalize()?;
         if source.is_absolute() && source.is_dir() {
-            if scan_dep_package_elab_host_effects(
-                cfg,
-                dep,
-                None,
-                dep_cone.per_dep[dep_idx].as_ref(),
-            )
-            .is_err()
+            if let Err(violation) =
+                scan_dep_package_elab_host_effects(cfg, dep, None, dep_cone.get(dep_idx))
             {
+                // Not symlinking the prebuilt `.olean`s: say why, so a fallback that rebuilds a
+                // whole dependency (e.g. Mathlib) from source is never silent.
+                eprintln!(
+                    "[turbo-lean] seed_trusted_dep_fallback: dep={} reason={} first_offending_file={}",
+                    dep.name,
+                    violation
+                        .cone_fallback_reason
+                        .as_deref()
+                        .unwrap_or("in_cone_host_effects"),
+                    violation.first_offending_file
+                );
                 if let Some(pinned_rev) =
                     pinned_git_manifest_dep_rev(cfg, dep).filter(|_| source.join(".git").exists())
                 {
@@ -8043,6 +8290,20 @@ fn compute_stock_statement_lake_targets(
     let mut lake_targets = input_targets;
     lake_targets.extend(olean_targets);
     (lake_targets, standalone)
+}
+
+/// Fail-fast message when a native statement build failed because a module compile timed out
+/// (a typed [`crate::module_builder::CommandTimedOut`] in the error chain). The stock `lake build`
+/// fallback would compile the same module and time out too, after up to 1800s.
+fn native_build_timeout_fail_fast_message(err: &anyhow::Error, phase: &str) -> Option<String> {
+    let timed_out = err.downcast_ref::<crate::module_builder::CommandTimedOut>()?;
+    let (module, secs) = match err.downcast_ref::<crate::module_builder::ModuleCompileTimedOut>() {
+        Some(ctx) => (ctx.module.clone(), ctx.module_timeout_secs),
+        None => ("<unknown>".to_string(), timed_out.timeout.as_secs()),
+    };
+    Some(format!(
+        "{phase}: native compile of module `{module}` timed out (module_timeout_secs={secs}); not falling back to the stock `lake build` (it would time out too). Raise TURBO_LEAN_MODULE_TIMEOUT_SECS or split the module"
+    ))
 }
 
 fn stock_statement_build_with_trust(
@@ -10294,9 +10555,9 @@ fn base_statement_cache_action_key_with_policy_and_diag(
         {
             return Err(format!("dep_pkg_unsupported(dep={})", dp.name));
         }
-        let dp_cone_files = dep_cone.per_dep[dep_idx].as_ref();
+        let dp_cone_files = dep_cone.get(dep_idx).ok();
         if let Err(violation) =
-            scan_dep_package_elab_host_effects(cfg, dp, Some(policy), dp_cone_files)
+            scan_dep_package_elab_host_effects(cfg, dp, Some(policy), dep_cone.get(dep_idx))
         {
             return Err(violation.format_diag());
         }
@@ -11690,12 +11951,9 @@ fn statement_inputs_identical_with_policy_and_diag(
         Some(&exempted_untracked_lean_canon_paths),
     );
     for (dep_idx, dp) in cur_cfg.dep_pkgs.iter().enumerate() {
-        if let Err(violation) = scan_dep_package_elab_host_effects(
-            cur_cfg,
-            dp,
-            Some(policy),
-            dep_cone.per_dep[dep_idx].as_ref(),
-        ) {
+        if let Err(violation) =
+            scan_dep_package_elab_host_effects(cur_cfg, dp, Some(policy), dep_cone.get(dep_idx))
+        {
             return (Some(false), Some(violation.format_diag()));
         }
     }
@@ -11745,7 +12003,7 @@ fn statement_inputs_identical_with_policy_and_diag(
     for (dep_idx, dp) in cur_cfg.dep_pkgs.iter().enumerate() {
         if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
             if canon_dp.starts_with(&canon_repo) && !canon_dp.starts_with(&canon_project) {
-                if let Some(cone) = dep_cone.per_dep[dep_idx].as_ref() {
+                if let Ok(cone) = dep_cone.get(dep_idx) {
                     lean_files.extend(cone.keys().cloned());
                 } else {
                     lean_files.extend(crate::lake_build::collect_project_lean_files(
@@ -12195,7 +12453,18 @@ fn kernel_statement_changes_and_csimp_with_trust(
             ) {
                 Ok(_) => true,
                 Err(err) => {
-                    eprintln!("[turbo-lean] trusted_statement_build fallback: native_build_err={err}");
+                    eprintln!(
+                        "[turbo-lean] trusted_statement_build fallback: native_build_err={err:#}"
+                    );
+                    // A per-module timeout would recur in the 1800s stock `lake build`
+                    // fallback: fail fast instead, naming the module and the budget.
+                    if let Some(msg) = native_build_timeout_fail_fast_message(&err, phase_prefix) {
+                        eprintln!(
+                            "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok=false, fallback=false, timed_out=true",
+                            build_t0.elapsed().as_secs_f64(),
+                        );
+                        return Err(err.context(msg));
+                    }
                     false
                 }
             }
@@ -12441,12 +12710,9 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 None,
             );
             for (dep_idx, dp) in cfg.dep_pkgs.iter().enumerate() {
-                if let Err(violation) = scan_dep_package_elab_host_effects(
-                    cfg,
-                    dp,
-                    Some(&policy),
-                    dep_cone.per_dep[dep_idx].as_ref(),
-                ) {
+                if let Err(violation) =
+                    scan_dep_package_elab_host_effects(cfg, dp, Some(&policy), dep_cone.get(dep_idx))
+                {
                     return Err(violation.format_diag());
                 }
             }
@@ -28487,12 +28753,12 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
 
             // Out-of-cone `DepPkg/UnusedEval.lean` and `DepPkg/BadInCone.lean` must NOT trip scan.
             let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
-            let cone_map = cone.per_dep[0]
-                .as_ref()
-                .context("trusted clean dep must produce cone-scoped file map")?;
+            let cone_map = cone
+                .get(0)
+                .map_err(|r| anyhow::anyhow!("trusted clean dep must produce cone-scoped file map: {r}"))?;
             assert_eq!(cone_map.len(), 2, "only Used + TransitivePure are in cone");
             assert!(
-                scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[0], Some(&policy), Some(cone_map))
+                scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[0], Some(&policy), Ok(cone_map))
                     .is_ok(),
                 "out-of-cone dep #eval/IO.FS must not trip trusted cone-scoped scan"
             );
@@ -28533,7 +28799,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 &cfg,
                 &cfg.dep_pkgs[0],
                 Some(&policy),
-                bad_cone.per_dep[0].as_ref(),
+                bad_cone.get(0),
             )
             .expect_err("in-cone offending dep file must fail");
             assert_eq!(
@@ -28573,7 +28839,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 &cfg,
                 &cfg.dep_pkgs[0],
                 Some(&policy),
-                bad_cone.per_dep[0].as_ref(),
+                bad_cone.get(0),
             )
             .expect_err("dirty in-cone offending dep file must fail");
             assert_eq!(
@@ -28610,16 +28876,16 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
 
             let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(
-                cone.per_dep[0].is_none(),
+                cone.get(0).is_err(),
                 "untrusted mode must always fall back to full scan"
             );
-            assert_eq!(dep_cone_digest(cone.per_dep[0].as_ref()), "full_scan");
+            assert_eq!(dep_cone_digest(cone.get(0).ok()), "full_scan");
 
             let err = scan_dep_package_elab_host_effects(
                 &cfg,
                 &cfg.dep_pkgs[0],
                 Some(&policy),
-                cone.per_dep[0].as_ref(),
+                cone.get(0),
             )
             .expect_err("untrusted mode must catch out-of-cone dep #eval");
             assert_eq!(err.first_offending_file, "DepPkg/UnusedEval.lean");
@@ -28658,12 +28924,12 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 RootImportSeedSource::WorktreeAt(&proj),
                 None,
             );
-            assert!(cone_pkg_pre.per_dep[0].is_none());
+            assert!(cone_pkg_pre.get(0).is_err());
             let err_pre = scan_dep_package_elab_host_effects(
                 &cfg_pkg_pre,
                 &cfg_pkg_pre.dep_pkgs[0],
                 Some(&policy),
-                cone_pkg_pre.per_dep[0].as_ref(),
+                cone_pkg_pre.get(0),
             )
             .expect_err("precompileModules dep must fail closed to full scan");
             assert_eq!(err_pre.first_offending_file, "DepPkg/UnusedEval.lean");
@@ -28676,7 +28942,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 RootImportSeedSource::WorktreeAt(&proj),
                 None,
             );
-            assert!(cone_lib_pre.per_dep[0].is_none());
+            assert!(cone_lib_pre.get(0).is_err());
 
             // 3. Non-empty `extern_libs` -> full scan.
             let mut cfg_ext = base_cfg.clone();
@@ -28690,7 +28956,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 });
             let cone_ext =
                 compute_dep_import_cone(&cfg_ext, RootImportSeedSource::WorktreeAt(&proj), None);
-            assert!(cone_ext.per_dep[0].is_none());
+            assert!(cone_ext.get(0).is_err());
 
             // 4. Corrupt `.olean` on in-cone dep module -> fail closed to full scan.
             let bad_olean = dep_dir.join(".lake/build/lib/lean/DepPkg/Used.olean");
@@ -28699,7 +28965,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let cone_corrupt =
                 compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(
-                cone_corrupt.per_dep[0].is_none(),
+                cone_corrupt.get(0).is_err(),
                 "corrupt imported dep .olean must fail closed to full scan"
             );
             fs::remove_dir_all(dep_dir.join(".lake"))?;
@@ -28712,7 +28978,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let cone_unres =
                 compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
             assert!(
-                cone_unres.per_dep[0].is_none(),
+                cone_unres.get(0).is_err(),
                 "unresolved import must fail closed to full scan"
             );
             Ok(())
@@ -28762,7 +29028,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 },
                 None,
             );
-            let dig1 = dep_cone_digest(cone1.per_dep[0].as_ref());
+            let dig1 = dep_cone_digest(cone1.get(0).ok());
             assert!(dig1.starts_with("cone:"), "expected cone digest, got {dig1}");
 
             // Commit base2 importing an additional pure dep module `DepPkg.PureExtra`.
@@ -28782,7 +29048,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 },
                 None,
             );
-            let dig2 = dep_cone_digest(cone2.per_dep[0].as_ref());
+            let dig2 = dep_cone_digest(cone2.get(0).ok());
             assert!(dig2.starts_with("cone:"));
             assert_ne!(
                 dig1, dig2,
@@ -28828,7 +29094,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 &cfg,
                 &cfg.dep_pkgs[0],
                 Some(&policy),
-                head_cone.per_dep[0].as_ref(),
+                head_cone.get(0),
             )
             .expect_err("HEAD worktree cone must catch newly imported DepPkg/UnusedEval.lean");
             assert_eq!(head_err.first_offending_file, "DepPkg/UnusedEval.lean");
@@ -28837,5 +29103,392 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         let res = run();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    /// Two path deps (`dep_a` with `DepA.*`, `dep_b` with `DepB.*`), each with one in-cone pure
+    /// module and one out-of-cone offending module, plus a root `P` lib importing both.
+    fn setup_v4_two_dep_workspace(label: &str) -> Result<(PathBuf, PathBuf)> {
+        let dir = make_temp_test_dir(label);
+        let proj = dir.join("proj");
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let bad = "import Lean\n#eval IO.println \"out-of-cone\"\n";
+        for (pkg, lib) in [("dep_a", "DepA"), ("dep_b", "DepB")] {
+            let root = proj.join(".lake/packages").join(pkg);
+            fs::create_dir_all(root.join(lib))?;
+            fs::write(root.join("lean-toolchain"), tc)?;
+            fs::write(
+                root.join("lakefile.toml"),
+                format!(
+                    "name = \"{pkg}\"\n[[lean_lib]]\nname = \"{lib}\"\nglobs = [\"{lib}.+\"]\n"
+                ),
+            )?;
+            fs::write(root.join(lib).join("Used.lean"), "def usedVal : Nat := 1\n")?;
+            fs::write(root.join(lib).join("UnusedEval.lean"), bad)?;
+        }
+        fs::create_dir_all(proj.join("P"))?;
+        fs::write(proj.join("lean-toolchain"), tc)?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep_a\"\npath = \".lake/packages/dep_a\"\n[[require]]\nname = \"dep_b\"\npath = \".lake/packages/dep_b\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "name": "fixture",
+                "packages": [
+                    { "type": "path", "name": "dep_a", "dir": ".lake/packages/dep_a", "configFile": "lakefile.toml", "inherited": false },
+                    { "type": "path", "name": "dep_b", "dir": ".lake/packages/dep_b", "configFile": "lakefile.toml", "inherited": false }
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            proj.join("P/Lib.lean"),
+            "import DepA.Used\nimport DepB.Used\ndef rootVal : Nat := 0\n",
+        )?;
+        Ok((dir, proj))
+    }
+
+    /// Restores an env var on drop (callers hold `env_test_lock`).
+    struct V4EnvVar {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl V4EnvVar {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for V4EnvVar {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn v4_dep_idx(cfg: &crate::module_builder::ProjectConfig, name: &str) -> usize {
+        cfg.dep_pkgs
+            .iter()
+            .position(|d| d.name == name)
+            .unwrap_or_else(|| panic!("dep {name} missing from cfg"))
+    }
+
+    fn v4_lib(name: &str, glob: &str, precompile: Option<bool>) -> crate::module_builder::LeanLibConfig {
+        crate::module_builder::LeanLibConfig {
+            name: name.to_string(),
+            src_dir: None,
+            roots: vec![name.to_string()],
+            globs: vec![crate::module_builder::GlobSpec::Submodules(glob.to_string())],
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: precompile,
+            platform_independent: None,
+            default_facets: Vec::new(),
+            is_default_target: false,
+            needs: Vec::new(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        }
+    }
+
+    #[test]
+    fn test_v4_unimported_precompile_exe_or_lib_keeps_cone_in_cone_lib_fails_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_precompile_scope")?;
+        let run = || -> Result<()> {
+            let base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let a = v4_dep_idx(&base_cfg, "dep_a");
+            let src = RootImportSeedSource::WorktreeAt(&proj);
+            assert!(compute_dep_import_cone(&base_cfg, src, None).get(a).is_ok());
+
+            // 1. An unimported `lean_exe` (Mathlib's `Cache`) with plugin args and an unimported
+            //    `lean_lib` with `precompileModules = true` must NOT collapse dep_a's cone.
+            let mut cfg = base_cfg.clone();
+            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig {
+                name: "cache".to_string(),
+                exe_name: None,
+                src_dir: None,
+                root: "Cache.Main".to_string(),
+                support_interpreter: false,
+                more_lean_args: vec!["--load-dynlib=libcache.so".to_string()],
+                weak_lean_args: Vec::new(),
+                lean_options: Default::default(),
+                platform_independent: None,
+                is_default_target: false,
+                needs: Vec::new(),
+                custom_target_needs: Vec::new(),
+                unsupported: None,
+                native_unsupported: None,
+                link_unsupported: None,
+            });
+            cfg.dep_pkgs[a].libs.push(v4_lib("Cache", "Cache", Some(true)));
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let map = cone
+                .get(a)
+                .map_err(|r| anyhow::anyhow!("unimported precompile exe/lib collapsed cone: {r}"))?;
+            assert_eq!(map.len(), 1, "only DepA.Used is in cone");
+            assert!(scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[a], None, Ok(map)).is_ok());
+
+            // 2. An in-cone `lean_lib` with `precompileModules = true` fails closed, naming it.
+            let mut cfg_in = base_cfg.clone();
+            cfg_in.dep_pkgs[a].libs[0].precompile_modules = Some(true);
+            let cone_in =
+                compute_dep_import_cone(&cfg_in, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(
+                cone_in.get(a).err(),
+                Some("dep_precompile_or_plugin(dep_a,lib:DepA)")
+            );
+            // ...while unrelated dep_b keeps its cone.
+            assert!(cone_in.get(v4_dep_idx(&cfg_in, "dep_b")).is_ok());
+
+            // 3. Package-wide `precompileModules` still fails closed regardless of cone.
+            let mut cfg_pkg = base_cfg.clone();
+            cfg_pkg.dep_pkgs[a].precompile_modules = true;
+            let cone_pkg =
+                compute_dep_import_cone(&cfg_pkg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(
+                cone_pkg.get(a).err(),
+                Some("dep_precompile_or_plugin(dep_a,package:precompileModules)")
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_format_diag_includes_cone_fallback_reason() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_fallback_diag")?;
+        let run = || -> Result<()> {
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let a = v4_dep_idx(&cfg, "dep_a");
+            cfg.dep_pkgs[a].libs[0].precompile_modules = Some(true);
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let err = scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[a], None, cone.get(a))
+                .expect_err("full-scan fallback must catch out-of-cone DepA/UnusedEval.lean");
+            assert_eq!(
+                err.format_diag(),
+                "dep_pkg_elab_host_effects(dep=dep_a, pinned=false, first_offending_file=DepA/UnusedEval.lean, cone_fallback_reason=dep_precompile_or_plugin(dep_a,lib:DepA))"
+            );
+
+            // Unresolved root import: every dep falls back with the importer named.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport Ghost.Missing\ndef rootVal : Nat := 0\n",
+            )?;
+            let cfg2 = crate::module_builder::resolve_project_config(&proj)?;
+            let cone2 = compute_dep_import_cone(&cfg2, RootImportSeedSource::WorktreeAt(&proj), None);
+            for i in 0..cfg2.dep_pkgs.len() {
+                assert_eq!(
+                    cone2.get(i).err(),
+                    Some("unresolved_import(Ghost.Missing,from=P/Lib.lean)")
+                );
+            }
+            let b = v4_dep_idx(&cfg2, "dep_b");
+            let err_b =
+                scan_dep_package_elab_host_effects(&cfg2, &cfg2.dep_pkgs[b], None, cone2.get(b))
+                    .expect_err("unresolved import must fail closed for dep_b too");
+            assert!(err_b
+                .format_diag()
+                .ends_with("cone_fallback_reason=unresolved_import(Ghost.Missing,from=P/Lib.lean))"));
+
+            // In-cone violation (no fallback): no `cone_fallback_reason` field.
+            let in_cone = DepHostEffectViolation {
+                dep_name: "d".to_string(),
+                pinned: true,
+                first_offending_file: "D/X.lean".to_string(),
+                cone_fallback_reason: None,
+            };
+            assert_eq!(
+                in_cone.format_diag(),
+                "dep_pkg_elab_host_effects(dep=d, pinned=true, first_offending_file=D/X.lean)"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_per_dep_isolation_one_dep_failure_keeps_other_cone() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_isolation")?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let a = v4_dep_idx(&cfg, "dep_a");
+            let b = v4_dep_idx(&cfg, "dep_b");
+            let dep_a_root = cfg.dep_pkgs[a].pkg_root.clone();
+
+            // Corrupt `.olean` for in-cone `DepA.Used`: only dep_a degrades.
+            let bad_olean = dep_a_root.join(".lake/build/lib/lean/DepA/Used.olean");
+            fs::create_dir_all(bad_olean.parent().unwrap())?;
+            fs::write(&bad_olean, b"corrupt-olean-bytes")?;
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(cone.get(a).err(), Some("dep_olean_read_err(DepA.Used)"));
+            let map_b = cone
+                .get(b)
+                .map_err(|r| anyhow::anyhow!("dep_a failure nuked dep_b cone: {r}"))?;
+            assert_eq!(map_b.len(), 1);
+            assert!(scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[b], None, Ok(map_b)).is_ok());
+            // dep_a still fails closed: its full scan catches the out-of-cone offender.
+            let err_a = scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[a], None, cone.get(a))
+                .expect_err("degraded dep_a must be fully scanned");
+            assert_eq!(err_a.first_offending_file, "DepA/UnusedEval.lean");
+
+            // `.olean` without any source (`dep_missing_src`): only dep_a degrades, and the
+            // module's `.olean` imports are still traversed.
+            fs::remove_dir_all(dep_a_root.join(".lake"))?;
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport DepA.Ghost\nimport DepB.Used\ndef rootVal : Nat := 0\n",
+            )?;
+            let ghost_olean = dep_a_root.join(".lake/build/lib/lean/DepA/Ghost.olean");
+            fs::create_dir_all(ghost_olean.parent().unwrap())?;
+            fs::write(&ghost_olean, b"corrupt-olean-bytes")?;
+            let cone2 = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            // Neither source nor readable `.olean`: imports unknown -> global fail-closed.
+            assert_eq!(cone2.get(a).err(), Some("dep_olean_read_err(DepA.Ghost)"));
+            assert_eq!(
+                cone2.get(b).err(),
+                Some("dep_olean_read_err(DepA.Ghost)"),
+                "a dep module with unknown imports must fail closed for every dep"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_root_seed_tolerates_excluded_and_custom_src_dir_and_non_lean_entries() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_root_seed")?;
+        let run = || -> Result<()> {
+            // A broken (header-error) and a ghost-importing test fixture under `[project] exclude`,
+            // plus non-`.lean` files: none may poison the cone.
+            fs::create_dir_all(proj.join("tests/fixtures"))?;
+            fs::write(proj.join("tests/fixtures/Broken.lean"), "import\n")?;
+            fs::write(
+                proj.join("tests/fixtures/Ghost.lean"),
+                "import Ghost.Missing\n",
+            )?;
+            fs::write(proj.join("README.md"), "not lean\n")?;
+            fs::write(proj.join(".gitignore"), ".lake/\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let tree = git_rev_parse_tree(&proj, "HEAD")?;
+
+            // Without excludes the fixtures fail closed.
+            let _no_ex = V4EnvVar::unset(crate::splitter::EXCLUDE_ENV);
+            let _no_root = V4EnvVar::unset(crate::splitter::EXCLUDE_ROOT_ENV);
+            let c = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(c.get(0).err(), Some("root_seed_header_err(tests/fixtures/Broken.lean)"));
+            let g = compute_dep_import_cone(
+                &cfg,
+                RootImportSeedSource::GitTree { repo: &proj, tree_oid: &tree },
+                None,
+            );
+            assert_eq!(g.get(0).err(), Some("root_seed_header_err(tests/fixtures/Broken.lean)"));
+            drop(_no_ex);
+
+            // With `[project] exclude = ["tests/**"]` both seed sources keep both cones.
+            let _ex = V4EnvVar::set(crate::splitter::EXCLUDE_ENV, "tests/**");
+            for cone in [
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None),
+                compute_dep_import_cone(
+                    &cfg,
+                    RootImportSeedSource::GitTree { repo: &proj, tree_oid: &tree },
+                    None,
+                ),
+            ] {
+                for i in 0..cfg.dep_pkgs.len() {
+                    let m = cone
+                        .get(i)
+                        .map_err(|r| anyhow::anyhow!("excluded fixture poisoned cone: {r}"))?;
+                    assert_eq!(m.len(), 1);
+                }
+            }
+
+            // A non-excluded root module importing an excluded one still follows its imports
+            // (fail closed on the broken one).
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport tests.fixtures.Broken\ndef rootVal : Nat := 0\n",
+            )?;
+            let c3 = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(c3.get(0).err(), Some("root_seed_header_err(tests/fixtures/Broken.lean)"));
+            drop(_ex);
+            fs::remove_dir_all(proj.join("tests"))?;
+
+            // Root lib under a custom `srcDir`: importing it never triggers `unresolved_import`.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport Extra.Mod\ndef rootVal : Nat := 0\n",
+            )?;
+            fs::create_dir_all(proj.join("src/extra/Extra"))?;
+            fs::write(proj.join("src/extra/Extra/Mod.lean"), "import DepB.Used\n")?;
+            let mut cfg_sd = crate::module_builder::resolve_project_config(&proj)?;
+            let mut extra = v4_lib("Extra", "Extra", None);
+            extra.src_dir = Some(PathBuf::from("src/extra"));
+            cfg_sd.root_pkg.libs.push(extra);
+            let c4 = compute_dep_import_cone(&cfg_sd, RootImportSeedSource::WorktreeAt(&proj), None);
+            for i in 0..cfg_sd.dep_pkgs.len() {
+                assert!(c4.get(i).is_ok(), "custom srcDir root module: {:?}", c4.get(i).err());
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_native_build_timeout_fails_fast_without_mislabel() {
+        let timed_out = anyhow::Error::new(crate::module_builder::CommandTimedOut {
+            timeout: std::time::Duration::from_secs(300),
+        })
+        .context(crate::module_builder::ModuleCompileTimedOut {
+            module: "Mathlib.Big".to_string(),
+            module_timeout_secs: 300,
+        })
+        .context("native scheduler failed");
+        let msg = native_build_timeout_fail_fast_message(&timed_out, "baseline_build")
+            .expect("typed timeout must fail fast");
+        assert!(msg.contains("module `Mathlib.Big` timed out (module_timeout_secs=300)"), "{msg}");
+        assert!(!format!("{timed_out:#}").contains("Failed to invoke"));
+        assert!(format!("{timed_out:#}").contains("`lean` command timed out after 300000ms"));
+
+        let real_failure = anyhow::anyhow!("Native Lean compilation failed for module `X`")
+            .context("native scheduler failed");
+        assert!(native_build_timeout_fail_fast_message(&real_failure, "head_build").is_none());
     }
 }

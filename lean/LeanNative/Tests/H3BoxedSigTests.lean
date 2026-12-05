@@ -178,10 +178,22 @@ private def listOf (e : Expr) : Expr := mkApp (mkConst ``List [0]) e
   let env ← getEnv
   let pair := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``UInt64) (mkConst ``UInt64)
   expect (stage1DSigSlotClass env .x86_64 pair false true == some false) "a scalar pair stays heap-free"
-  expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) false true == none)
-    "a ByteArray slot stays inadmissible"
-  expect ((← sigClass ``polyBytes false true) == none) "polyBytes stays inadmissible"
-  let .error _ ← lower ``polyBytes true | throwError "polyBytes must stay rejected"
+  -- H3.2-BA-SIG (Slice 27): a hosted `ByteArray` parameter is a boxed heap-free slot; a return and
+  -- a freestanding embedded slot stay inadmissible.
+  expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) false true == some false)
+    "a hosted ByteArray parameter slot"
+  expect (stage1DSigSlotClass env .x86_64 (mkConst ``ByteArray) false true (isRet := true) == none)
+    "a ByteArray return slot stays inadmissible"
+  expect (stage1DSigSlotClass env .riscv32imac (mkConst ``ByteArray) false true == none)
+    "an embedded ByteArray slot stays inadmissible"
+  expect ((← sigClass ``polyBytes false true) == some true) "polyBytes is heap through its List α"
+  expect (stage1DSignatureClass env .riscv32imac (← getConstInfo ``polyBytes).type false true == none)
+    "polyBytes stays inadmissible on an embedded target"
+  -- Its `ByteArray` is inferred `@&` and only read (`ByteArray.size`): admitted as a boxed object.
+  let .ok d ← lower ``polyBytes true | throwError "polyBytes (borrowed ByteArray) must be admitted"
+  expect (d.params.getLast?.map (fun p => p.ty == .objPtr || p.ty == .taggedPtr) == some true)
+    "polyBytes keeps its ByteArray boxed"
+  let .error _ ← lower ``polyBytes false | throwError "polyBytes must stay rejected without allowRcAdt"
   expect ((← sigClass ``polyPair false true) == some true) "polyPair is heap through its List α"
 
 /-! ## M2: an exported declaration never gets boxed slots -/

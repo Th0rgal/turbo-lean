@@ -116,6 +116,13 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `ByteArray.empty` shims admit four more `std_init_data` declarations (1362 -> 1358 rejected). They are
 # covered by `lowerRealLCNFDecl_sound_rt_cb`, not `lowerRealLCNFDecl_sound`, so they count as
 # `lowered_unproved` (277 -> 281, at the 281 ceiling); the proved floors are unchanged.
+# H3.2-PANIC (Slice 26, 2026-12-04): the `panicCore` shim admits only a `Nat`/`String` literal default,
+# so no `std_init_data` declaration changes (1358 rejected, 281 lowered_unproved; ceiling unchanged).
+# H3.2-BA-SIG (Slice 27): a borrowed (`@&`) hosted Stage 1D `ByteArray` parameter that reaches only
+# borrowed slots is a boxed `.objPtr`, so one `std_init_data` declaration (`ByteArray.toList`, whose
+# `@&bs` reaches only `ByteArray.size`/`get!` and the borrowed `ByteArray.toList.loop` slot) now
+# lowers (1358 -> 1357 rejected). It is not covered by `lowerRealLCNFDecl_sound` and counts as
+# `lowered_unproved` (281 -> 282, ceiling 281 -> 282); c1, c2 and the proved floors are unchanged.
 # Lean v4.36.0 migration: the measured corpora themselves move with the toolchain, so every floor
 # is re-based to the new live counts (the one legitimate wholesale re-base; later commits ratchet
 # from here). `batteries` (`Init`/`Std` subcorpus of the new toolchain): 134/1773 -> 134/1768
@@ -129,13 +136,21 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # floors move to the merged live counts: 17 shim callers leave the plain-soundness class (11 to
 # `lowered_unproved`, 6 to `rejected`), proved 2036/9838 -> 2019/9838, lowered_unproved 2636 -> 2647.
 # `batteries`, `c1`, `c2` and the matrix hold at the migration floors.
+# Merge with main at Slice 27: main's `batteries` ceiling move (281 -> 282, `ByteArray.toList`) is an
+# increment on the pre-migration 1773-declaration basis, while this branch's re-base (280) is a
+# re-measure on the 1768-declaration v4.36.0 basis; cross-basis values cannot be composed
+# arithmetically, so the `batteries` pair and ceiling are set to the live counts on the merged tree:
+# proved 134/1768 (unchanged), lowered_unproved 280 -> 281 (`ByteArray.toList` lowers on this basis
+# too). On the external corpus main's panic and `ByteArray`-signature shims move 6 callers out of
+# `rejected` (5172 -> 5166) into `lowered_unproved` (2647 -> 2653, total constant), so that ceiling
+# moves to the merged live count; `c1`, `c2`, the proved floors and the matrix are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1768),
-            "max_lowered_unproved": 280,
+            "max_lowered_unproved": 281,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1089, 3686), "max_lowered_unproved": 2580},
         "c2": {
@@ -146,7 +161,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "external_batteries": {
             "source": ("external_batteries", None),
             "proved_share_floor": (2019, 9838),
-            "max_lowered_unproved": 2647,
+            "max_lowered_unproved": 2653,
         },
     },
 }
@@ -223,12 +238,12 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "c0ec07d320bc90c659cbe0da81cb57204ea3043d6869ba6176f8869201995dd0",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "96b992202a3bc47f2e9a028d2572d6a8c9bbc2f05e2f85a20f112ee260e5fc44",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "620c467cc88626bea2cac0175bbef2ccc4ccc6a2d56032e0046981b13eddef5c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "e7a48c13668309e2ca1239b4a8e341d678d980a441290efba7f07f1950418f00",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "d9a34275e901432f46f1f841605bad521245dad815c609fd4961a5f968ec1bc2",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "68154e072cacc033920bc1bbd2dbbded5241fc61bca5c01c3e0d49db01235d44",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "bf7d7f7683de9773e2f0db182eea22f6ee93242bec119f02f698b888b234cb3a",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (
@@ -770,6 +785,7 @@ partial def callsBaRuntime (c : Code .impure) : Bool :=
 -- count too: their callers are covered by `lowerRealLCNFDecl_sound_rt_rn`, never `proved`.
 -- H3.2-CONV-BA-EMPTY: likewise `UInt8.toNat`/`UInt32.toNat`/`ByteArray.emptyWithCapacity`/
 -- `ByteArray.empty` (`lowerRealLCNFDecl_sound_rt_cb`).
+-- H3.2-PANIC: likewise `panicCore` (`lowerRealLCNFDecl_sound_rt_panic`).
 partial def callsIntRuntime (c : Code .impure) : Bool :=
   match c with
   | .let d k =>
@@ -777,7 +793,8 @@ partial def callsIntRuntime (c : Code .impure) : Bool :=
       | .fap fn _ _ | .pap fn _ _ | .const fn _ _ _ =>
         (LeanNative.Runtime.intRuntimeCalleeShim? fn).isSome ||
           (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
-          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome
+          (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
+          (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome
       | _ => false) || callsIntRuntime k
   | .fun d k _ | .jp d k => callsIntRuntime d.value || callsIntRuntime k
   | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
