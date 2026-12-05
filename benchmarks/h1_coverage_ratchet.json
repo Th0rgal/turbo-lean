@@ -2,19 +2,19 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 281,
-      "lowered_unproved_share": 0.1589,
+      "lowered_unproved": 283,
+      "lowered_unproved_share": 0.1601,
       "proved": 134,
       "proved_share": 0.0758,
       "ratchet": {
-        "max_lowered_unproved": 281,
+        "max_lowered_unproved": 283,
         "proved_share_floor": {
           "proved": 134,
           "total_declarations": 1768
         }
       },
-      "rejected": 1353,
-      "rejected_share": 0.7653,
+      "rejected": 1351,
+      "rejected_share": 0.7641,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1768
     },
@@ -53,19 +53,19 @@
       "total_declarations": 32
     },
     "external_batteries": {
-      "lowered_unproved": 2653,
-      "lowered_unproved_share": 0.2697,
+      "lowered_unproved": 2656,
+      "lowered_unproved_share": 0.27,
       "proved": 2019,
       "proved_share": 0.2052,
       "ratchet": {
-        "max_lowered_unproved": 2653,
+        "max_lowered_unproved": 2656,
         "proved_share_floor": {
           "proved": 2019,
           "total_declarations": 9838
         }
       },
-      "rejected": 5166,
-      "rejected_share": 0.5251,
+      "rejected": 5163,
+      "rejected_share": 0.5248,
       "source": "external_batteries",
       "total_declarations": 9838
     }
@@ -74,24 +74,24 @@
     "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
     "distinct_rejection_blockers": 33,
     "module_count": 187,
-    "rejected": 5166,
+    "rejected": 5163,
     "repository": "https://github.com/leanprover-community/batteries.git",
     "status": "measured",
     "top_rejection_blockers": [
       {
         "blocker": "Unsupported non-scalar argument of type `_`",
         "count": 2048,
-        "share_of_rejected": 0.3964
+        "share_of_rejected": 0.3967
       },
       {
         "blocker": "Unsupported partial application (`_`) in Stage 1B",
         "count": 828,
-        "share_of_rejected": 0.1603
+        "share_of_rejected": 0.1604
       },
       {
         "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
-        "count": 489,
-        "share_of_rejected": 0.0947
+        "count": 486,
+        "share_of_rejected": 0.0941
       },
       {
         "blocker": "unsupported erased runtime argument in pure core",

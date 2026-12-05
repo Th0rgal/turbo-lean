@@ -9,17 +9,17 @@
       "total_declarations": 3686
     },
     "external_batteries": {
-      "lowered_unproved": 2653,
+      "lowered_unproved": 2656,
       "proved": 2019,
-      "rejected": 5166,
+      "rejected": 5163,
       "rejected_not_lowered": 205,
       "rejected_not_lowered_reason": "mutual_cycle",
       "total_declarations": 9838
     },
     "std_init_and_c2": {
-      "lowered_unproved": 300,
+      "lowered_unproved": 302,
       "proved": 147,
-      "rejected": 1353,
+      "rejected": 1351,
       "rejected_not_lowered": 0,
       "rejected_not_lowered_reason": "mutual_cycle",
       "subcorpora": {
@@ -32,9 +32,9 @@
           "total_declarations": 32
         },
         "std_init_data": {
-          "lowered_unproved": 281,
+          "lowered_unproved": 283,
           "proved": 134,
-          "rejected": 1353,
+          "rejected": 1351,
           "rejected_not_lowered": 0,
           "rejected_not_lowered_reason": "mutual_cycle",
           "total_declarations": 1768
@@ -45,7 +45,7 @@
   },
   "external_batteries": {
     "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
-    "measured_source_commit": "d8ae2c8dcbc977fc5853999a9a80f086b193b524",
+    "measured_source_commit": "11925f4e083d9595117e4dc4f723b4da292960dc",
     "module_count": 187,
     "rejection_blockers": {
       "Non-borrowed slice parameter `_` in `_` requires borrow (@&)": 7,
@@ -65,7 +65,7 @@
       "Unsupported join-point expansion in `_`: inlining every jump yields 6869514 LCNF nodes (budget 100000)": 1,
       "Unsupported join-point expansion in `_`: inlining every jump yields 979035 LCNF nodes (budget 100000)": 1,
       "Unsupported non-scalar argument of type `_`": 2048,
-      "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)": 489,
+      "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)": 486,
       "Unsupported non-scalar return type of `_` type `_` (lowered as `_`)": 146,
       "Unsupported owned Stage 1D `_` parameter `_` in `_` (requires borrow `_`)": 1,
       "Unsupported parameter `_` of `_` type `_` (function/closure type)": 220,
@@ -84,7 +84,7 @@
     },
     "repository": "https://github.com/leanprover-community/batteries.git"
   },
-  "measured_source_commit": "d8ae2c8dcbc977fc5853999a9a80f086b193b524",
+  "measured_source_commit": "11925f4e083d9595117e4dc4f723b4da292960dc",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
   "toolchain": "leanprover/lean4:v4.36.0"

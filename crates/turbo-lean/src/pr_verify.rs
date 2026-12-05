@@ -6326,8 +6326,54 @@ fn ensure_statement_snapshot_path(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Like [`ensure_statement_snapshot_path`], but only for the components strictly before the
+/// final leaf: every parent directory must be a plain (non-symlink) `Normal` component. The leaf
+/// itself is left to the caller to classify (it may be a tracked, HEAD-identical symlink).
+fn ensure_statement_snapshot_parents(root: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(root)?;
+    let components: Vec<_> = rel.components().collect();
+    anyhow::ensure!(
+        !components.is_empty()
+            && components
+                .iter()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "Invalid statement snapshot path"
+    );
+    let mut path = root.to_path_buf();
+    for part in &components[..components.len() - 1] {
+        path.push(part);
+        anyhow::ensure!(
+            !path.is_symlink(),
+            "Symlink in statement snapshot output path: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// A path Lean/Lake reads as a build input by name: `.lean` sources, `lakefile.*`,
+/// `lean-toolchain`, `lake-manifest.json`, or anything under a `.lake` component. Such paths must
+/// never be symlinks in a statement snapshot.
+fn statement_snapshot_rel_is_lean_build_input(rel: &Path) -> bool {
+    if rel.components().any(|c| c.as_os_str() == ".lake") {
+        return true;
+    }
+    if rel.extension().is_some_and(|e| e == "lean") {
+        return true;
+    }
+    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with("lakefile.") || name == "lean-toolchain" || name == "lake-manifest.json"
+}
+
 // Overlay only Git's tracked/unignored source files on a clean HEAD snapshot.
 // Never bring across .olean files, traces, or native build products from head.
+//
+// Symlinks: a non-Lean-input symlink (e.g. a Solidity remapping fixture) is accepted only when
+// the HEAD snapshot already materialized the byte-identical symlink and it resolves inside the
+// snapshot; it is then left untouched. Every other symlink fails closed. Writes never go through
+// a symlinked parent or leaf.
 fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
     let out = crate::trusted_tools::git(repo)?
         .arg("-C")
@@ -6344,6 +6390,7 @@ fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
         out.status.success(),
         "Cannot enumerate head statement sources"
     );
+    let snapshot_canon = fs::canonicalize(snapshot)?;
     for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let rel = Path::new(std::str::from_utf8(entry)?);
         if rel.components().any(|c| c.as_os_str() == ".lake") {
@@ -6358,23 +6405,70 @@ fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
         );
         let source = repo.join(rel);
         let target = snapshot.join(rel);
-        ensure_statement_snapshot_path(snapshot, &target)?;
-        if !source.exists() {
-            if target.is_file() {
-                fs::remove_file(target)?;
+        ensure_statement_snapshot_parents(snapshot, &target)?;
+        let meta = match fs::symlink_metadata(&source) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Deleted in the worktree: unlink the HEAD copy (file or symlink) without
+                // following it.
+                match fs::symlink_metadata(&target) {
+                    Ok(tmeta) if tmeta.is_file() || tmeta.file_type().is_symlink() => {
+                        fs::remove_file(&target)?;
+                    }
+                    Ok(tmeta) if tmeta.is_dir() => anyhow::bail!(
+                        "Statement snapshot deletion target is a directory: {}",
+                        target.display()
+                    ),
+                    Ok(_) => anyhow::bail!(
+                        "Statement snapshot deletion target is not a regular file or symlink: {}",
+                        target.display()
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                continue;
             }
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() {
+            anyhow::ensure!(
+                !statement_snapshot_rel_is_lean_build_input(rel),
+                "Statement snapshots forbid symlinked Lean/Lake build inputs: {}",
+                source.display()
+            );
+            let target_is_symlink = fs::symlink_metadata(&target)
+                .map(|tmeta| tmeta.file_type().is_symlink())
+                .unwrap_or(false);
+            anyhow::ensure!(
+                target_is_symlink,
+                "Statement snapshot symlink is not a symlink in the HEAD snapshot (untracked or changed type): {}",
+                rel.display()
+            );
+            anyhow::ensure!(
+                fs::read_link(&source)? == fs::read_link(&target)?,
+                "Statement snapshot symlink was retargeted relative to HEAD: {}",
+                rel.display()
+            );
+            let contained = fs::canonicalize(&target)
+                .map(|c| c.starts_with(&snapshot_canon))
+                .unwrap_or(false);
+            anyhow::ensure!(
+                contained,
+                "Statement snapshot symlink is dangling or escapes the snapshot: {}",
+                rel.display()
+            );
             continue;
         }
-        let meta = fs::symlink_metadata(&source)?;
         anyhow::ensure!(
-            meta.is_file() && !meta.file_type().is_symlink(),
+            meta.is_file(),
             "Statement snapshots require regular source files: {}",
             source.display()
         );
+        ensure_statement_snapshot_path(snapshot, &target)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(source, target)?;
+        fs::copy(&source, &target)?;
     }
     Ok(())
 }
@@ -29490,5 +29584,228 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         let real_failure = anyhow::anyhow!("Native Lean compilation failed for module `X`")
             .context("native scheduler failed");
         assert!(native_build_timeout_fail_fast_message(&real_failure, "head_build").is_none());
+    }
+
+    /// v5 overlay fixture: a committed repo (the "worktree") plus a `git clone` of its HEAD
+    /// (the "HEAD snapshot", symlinks materialized as symlinks, `.git` removed).
+    /// `Contracts/S/deps/dep/remappings.txt -> ../../elsewhere.txt` is a tracked in-repo symlink.
+    struct V5OverlayFixture {
+        dir: PathBuf,
+        repo: PathBuf,
+        snap: PathBuf,
+    }
+
+    impl V5OverlayFixture {
+        const LINK: &'static str = "Contracts/S/deps/dep/remappings.txt";
+
+        fn new(label: &str, extra: impl FnOnce(&Path) -> Result<()>) -> Result<Self> {
+            use std::os::unix::fs::symlink;
+            let dir = make_temp_test_dir(label);
+            let repo = dir.join("repo");
+            fs::create_dir_all(repo.join("Contracts/S/deps/dep"))?;
+            fs::write(repo.join("Contracts/S/elsewhere.txt"), "ds-test/=lib/ds-test/\n")?;
+            fs::write(repo.join("Contracts/S/other.txt"), "other/=lib/other/\n")?;
+            fs::write(repo.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+            symlink("../../elsewhere.txt", repo.join(Self::LINK))?;
+            extra(&repo)?;
+            git_init_and_commit(&repo, "base")?;
+            let snap = dir.join("snap");
+            assert!(Command::new("git")
+                .args(["clone", "-q", "-c", "core.symlinks=true"])
+                .arg(&repo)
+                .arg(&snap)
+                .status()?
+                .success());
+            fs::remove_dir_all(snap.join(".git"))?;
+            Ok(Self { dir, repo, snap })
+        }
+
+        fn overlay(&self) -> Result<()> {
+            overlay_statement_sources(&self.repo, &self.snap)
+        }
+    }
+
+    impl Drop for V5OverlayFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn v5_err_contains(res: Result<()>, needle: &str) {
+        let err = res.expect_err("overlay must fail closed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(needle), "expected `{needle}` in: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_preserves_tracked_in_repo_fixture_symlink() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_ok", |_| Ok(()))?;
+        // An ordinary edit elsewhere is still overlaid.
+        fs::write(fx.repo.join("Main.lean"), "def main : IO Unit := pure () -- edited\n")?;
+        fx.overlay()?;
+        let target = fx.snap.join(V5OverlayFixture::LINK);
+        assert!(fs::symlink_metadata(&target)?.file_type().is_symlink());
+        assert_eq!(fs::read_link(&target)?, PathBuf::from("../../elsewhere.txt"));
+        assert_eq!(fs::read_to_string(&target)?, "ds-test/=lib/ds-test/\n");
+        assert!(fs::read_to_string(fx.snap.join("Main.lean"))?.contains("edited"));
+        // Idempotent.
+        fx.overlay()?;
+        assert_eq!(fs::read_link(&target)?, PathBuf::from("../../elsewhere.txt"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_symlinked_lean_or_lake_inputs_fail_closed() -> Result<()> {
+        for name in ["Foo.lean", "lakefile.lean", "lean-toolchain", "lake-manifest.json"] {
+            let fx = V5OverlayFixture::new("v5_lean_input", |repo| {
+                fs::write(repo.join("real_input"), "x\n")?;
+                std::os::unix::fs::symlink("real_input", repo.join(name))?;
+                Ok(())
+            })?;
+            assert!(fs::symlink_metadata(fx.snap.join(name))?.file_type().is_symlink());
+            v5_err_contains(fx.overlay(), "symlinked Lean/Lake build inputs");
+        }
+        for (rel, expect) in [
+            ("A/B.lean", true),
+            ("lakefile.toml", true),
+            ("pkg/lean-toolchain", true),
+            (".lake/packages/x/y.txt", true),
+            ("remappings.txt", false),
+            ("lean.txt", false),
+            ("Contracts/lakefile", false),
+        ] {
+            assert_eq!(statement_snapshot_rel_is_lean_build_input(Path::new(rel)), expect, "{rel}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_symlinked_parent_dir_fails_closed_writes_nothing_outside() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_parent", |repo| {
+            fs::create_dir_all(repo.join("Contracts/link"))?;
+            fs::write(repo.join("Contracts/link/x.txt"), "head\n")?;
+            Ok(())
+        })?;
+        // The snapshot's parent directory is a symlink escaping the snapshot.
+        let outside = fx.dir.join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::remove_dir_all(fx.snap.join("Contracts/link"))?;
+        std::os::unix::fs::symlink(&outside, fx.snap.join("Contracts/link"))?;
+        fs::write(fx.repo.join("Contracts/link/x.txt"), "edited\n")?;
+        v5_err_contains(fx.overlay(), "Symlink in statement snapshot output path");
+        assert!(!outside.join("x.txt").exists(), "overlay wrote through a symlinked parent");
+
+        // Relative `..` parent symlink: also rejected before any write.
+        fs::remove_file(fx.snap.join("Contracts/link"))?;
+        std::os::unix::fs::symlink("..", fx.snap.join("Contracts/link"))?;
+        v5_err_contains(fx.overlay(), "Symlink in statement snapshot output path");
+        assert!(!fx.snap.join("x.txt").exists());
+
+        // Direct helper semantics: parents only, leaf exempt.
+        let leaf = fx.snap.join(V5OverlayFixture::LINK);
+        ensure_statement_snapshot_parents(&fx.snap, &leaf)?;
+        assert!(ensure_statement_snapshot_path(&fx.snap, &leaf).is_err());
+        assert!(ensure_statement_snapshot_parents(&fx.snap, &fx.snap.join("Contracts/link/x.txt")).is_err());
+        assert!(ensure_statement_snapshot_parents(&fx.snap, &fx.snap).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_retargeted_symlink_fails_closed() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_retarget", |_| Ok(()))?;
+        let link = fx.repo.join(V5OverlayFixture::LINK);
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink("../../other.txt", &link)?;
+        v5_err_contains(fx.overlay(), "retargeted relative to HEAD");
+        assert_eq!(
+            fs::read_link(fx.snap.join(V5OverlayFixture::LINK))?,
+            PathBuf::from("../../elsewhere.txt")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_untracked_symlink_fails_closed() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_untracked", |_| Ok(()))?;
+        std::os::unix::fs::symlink("elsewhere.txt", fx.repo.join("Contracts/S/new_link.txt"))?;
+        v5_err_contains(fx.overlay(), "not a symlink in the HEAD snapshot");
+        assert!(fs::symlink_metadata(fx.snap.join("Contracts/S/new_link.txt")).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_escaping_or_dangling_symlink_fails_closed() -> Result<()> {
+        let outside = std::env::temp_dir().join(format!(
+            "turbo_v5_outside_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        fs::write(&outside, "secret\n")?;
+        let outside_for_fixture = outside.clone();
+        let fx = V5OverlayFixture::new("v5_escape", move |repo| {
+            std::os::unix::fs::symlink(&outside_for_fixture, repo.join("escape.txt"))?;
+            Ok(())
+        })?;
+        v5_err_contains(fx.overlay(), "dangling or escapes the snapshot");
+        let _ = fs::remove_file(&outside);
+
+        let fx2 = V5OverlayFixture::new("v5_dangling", |repo| {
+            std::os::unix::fs::symlink("does/not/exist.txt", repo.join("dangling.txt"))?;
+            Ok(())
+        })?;
+        v5_err_contains(fx2.overlay(), "dangling or escapes the snapshot");
+
+        // In-repo `..` hop that escapes the snapshot root.
+        let fx3 = V5OverlayFixture::new("v5_dotdot", |repo| {
+            std::os::unix::fs::symlink("../../../../../../../../etc/hostname", repo.join("up.txt"))?;
+            Ok(())
+        })?;
+        v5_err_contains(fx3.overlay(), "dangling or escapes the snapshot");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_head_deleted_symlink_unlinked_without_following() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_deleted", |_| Ok(()))?;
+        fs::remove_file(fx.repo.join(V5OverlayFixture::LINK))?;
+        fs::remove_file(fx.repo.join("Contracts/S/other.txt"))?;
+        fx.overlay()?;
+        assert!(fs::symlink_metadata(fx.snap.join(V5OverlayFixture::LINK)).is_err());
+        assert!(!fx.snap.join("Contracts/S/other.txt").exists());
+        // The symlink's referent was not followed/removed.
+        assert_eq!(
+            fs::read_to_string(fx.snap.join("Contracts/S/elsewhere.txt"))?,
+            "ds-test/=lib/ds-test/\n"
+        );
+        // A deletion whose snapshot target is a directory fails closed.
+        fs::create_dir_all(fx.snap.join("Contracts/S/other.txt"))?;
+        v5_err_contains(fx.overlay(), "deletion target is a directory");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_regular_file_replacing_head_symlink_fails_closed() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_replace", |_| Ok(()))?;
+        let link = fx.repo.join(V5OverlayFixture::LINK);
+        fs::remove_file(&link)?;
+        fs::write(&link, "evil/=lib/evil/\n")?;
+        v5_err_contains(fx.overlay(), "Symlink in statement snapshot output path");
+        // Never wrote through the HEAD symlink.
+        assert_eq!(
+            fs::read_to_string(fx.snap.join("Contracts/S/elsewhere.txt"))?,
+            "ds-test/=lib/ds-test/\n"
+        );
+        assert!(fs::symlink_metadata(fx.snap.join(V5OverlayFixture::LINK))?
+            .file_type()
+            .is_symlink());
+        Ok(())
     }
 }
