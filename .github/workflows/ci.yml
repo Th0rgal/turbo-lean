@@ -131,10 +131,10 @@ jobs:
       - name: Stage SHA-256-verified build artifact for downstream fan-out jobs
         run: |
           set -euo pipefail
-          rm -rf .ci-build-artifact
-          mkdir -p .ci-build-artifact/bin
-          cp target/release/turbo-lean .ci-build-artifact/turbo-lean
-          cp -a lean/.lake/build/bin/. .ci-build-artifact/bin/
+          rm -rf ci-build-artifact
+          mkdir -p ci-build-artifact/bin
+          cp target/release/turbo-lean ci-build-artifact/turbo-lean
+          cp -a lean/.lake/build/bin/. ci-build-artifact/bin/
           # Pack prebuilt Lake build artifacts and the pinned lean-sys checkout so downstream
           # fan-out jobs never re-compile Lean modules or trip lean-sys pin/package checks.
           LAKE_PATHS=()
@@ -143,9 +143,9 @@ jobs:
               LAKE_PATHS+=("$p")
             fi
           done
-          tar -cf - "${LAKE_PATHS[@]}" | gzip -1 > .ci-build-artifact/lean-lake-state.tar.gz
+          tar -cf - "${LAKE_PATHS[@]}" | gzip -1 > ci-build-artifact/lean-lake-state.tar.gz
           (
-            cd .ci-build-artifact
+            cd ci-build-artifact
             find turbo-lean lean-lake-state.tar.gz bin -type f | LC_ALL=C sort | xargs sha256sum > sha256sums.txt
             cat sha256sums.txt
           )
@@ -154,7 +154,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-core-x86_64
-          path: .ci-build-artifact/
+          path: ci-build-artifact/
+          if-no-files-found: error
           retention-days: 1
 
       - name: Save Lean toolchain, Cargo registry, and build artifacts (main push only)
@@ -241,19 +242,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-core-x86_64
-          path: .ci-build-artifact
+          path: ci-build-artifact
 
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
-          (cd .ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
-          cp .ci-build-artifact/turbo-lean target/release/turbo-lean
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
-          cp -a .ci-build-artifact/bin/. lean/.lake/build/bin/
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
-          tar -xzf .ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf .ci-build-artifact
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
 
       - name: Run partitioned Rust test suite (parallel non-env + serial --test-threads=1 env, exact count check)
         run: python3 scripts/ci_rust_tests.py
@@ -321,19 +322,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-core-x86_64
-          path: .ci-build-artifact
+          path: ci-build-artifact
 
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
-          (cd .ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
-          cp .ci-build-artifact/turbo-lean target/release/turbo-lean
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
-          cp -a .ci-build-artifact/bin/. lean/.lake/build/bin/
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
-          tar -xzf .ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf .ci-build-artifact
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
 
       - name: Run scripts/ci_verify.sh (parallel strict-proofs audit + C7 C11 + HeapObj meta gate)
         run: |
@@ -464,19 +465,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-core-x86_64
-          path: .ci-build-artifact
+          path: ci-build-artifact
 
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
-          (cd .ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
-          cp .ci-build-artifact/turbo-lean target/release/turbo-lean
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
-          cp -a .ci-build-artifact/bin/. lean/.lake/build/bin/
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
-          tar -xzf .ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf .ci-build-artifact
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main.
       - name: Import cached .tlpack bundle if present
@@ -595,19 +596,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-core-x86_64
-          path: .ci-build-artifact
+          path: ci-build-artifact
 
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
-          (cd .ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
-          cp .ci-build-artifact/turbo-lean target/release/turbo-lean
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
-          cp -a .ci-build-artifact/bin/. lean/.lake/build/bin/
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
-          tar -xzf .ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf .ci-build-artifact
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
 
       # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main.
       - name: Import cached .tlpack bundle if present
@@ -726,19 +727,19 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: build-core-x86_64
-          path: .ci-build-artifact
+          path: ci-build-artifact
 
       - name: Verify SHA-256 and unpack build-core artifact
         run: |
           set -euo pipefail
-          (cd .ci-build-artifact && sha256sum -c sha256sums.txt)
+          (cd ci-build-artifact && sha256sum -c sha256sums.txt)
           mkdir -p target/release lean/.lake/build/bin
-          cp .ci-build-artifact/turbo-lean target/release/turbo-lean
+          cp ci-build-artifact/turbo-lean target/release/turbo-lean
           chmod +x target/release/turbo-lean
-          cp -a .ci-build-artifact/bin/. lean/.lake/build/bin/
+          cp -a ci-build-artifact/bin/. lean/.lake/build/bin/
           rm -rf lean/.lake/build/lib lean/.lake/build/ir lean/.lake/build/c lean/.lake/packages/lean-sys
-          tar -xzf .ci-build-artifact/lean-lake-state.tar.gz
-          rm -rf .ci-build-artifact
+          tar -xzf ci-build-artifact/lean-lake-state.tar.gz
+          rm -rf ci-build-artifact
 
       - name: Import cached .tlpack bundle if present
         env:

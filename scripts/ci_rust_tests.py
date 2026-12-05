@@ -28,8 +28,11 @@ ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = ROOT / "crates" / "turbo-lean" / "tests"
 
 # Integration test binaries (top-level files in crates/turbo-lean/tests/*.rs)
-# that mutate process-wide environment variables and must run with --test-threads=1.
+# that mutate process-wide environment variables or assert process-table quiescence
+# (`daemon_lifecycle::check_no_daemon_leaves_no_processes_or_staging`) and must run
+# isolated with --test-threads=1.
 SERIAL_INTEGRATION_TESTS: frozenset[str] = frozenset({
+    "daemon_lifecycle",
     "pluggable_kernel_cli",
 })
 
@@ -336,6 +339,8 @@ class CiRustTestsSelfTest(unittest.TestCase):
     def test_repo_integration_discovery_and_serial_subset(self) -> None:
         bins = discover_integration_tests()
         self.assertGreaterEqual(len(bins), 10)
+        self.assertIn("daemon_lifecycle", SERIAL_INTEGRATION_TESTS)
+        self.assertIn("pluggable_kernel_cli", SERIAL_INTEGRATION_TESTS)
         self.assertTrue(SERIAL_INTEGRATION_TESTS.issubset(set(bins)))
         self.assertNotIn("support", bins)
 
