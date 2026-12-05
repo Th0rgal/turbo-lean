@@ -73,7 +73,8 @@ theorem normSymUnaryOpStep_pureU64In (vars : List VarId) (op : UnaryOp) (a : Sym
       dsimp only []
       cases x with
       | constU64 _ => exact hx
-      | symVar _ | unaryOp _ _ => exact ha
+      | symVar _ => exact ha
+      | unaryOp _ _ => split <;> (try split) <;> simp_all [isPureU64SymExprIn]
       | binOp _ _ _ => cases atomDefinitelyBool _ <;> exact hx
       | constU256 _ | constBool _ | allocTag _ | rcSym _ _ | ctorTag _ _ | ctorLen _ _ _
       | sarrayLen _ | mulDiv256 _ _ _ _ | ite _ _ _ | tuple _ | bufElem _ _ _ | unit =>

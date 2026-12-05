@@ -1,4 +1,4 @@
-import LeanNative.IR.BridgeHelpers.ScalarDagAndJoinPoints
+import LeanNative.IR.BridgeHelpers.StateAndIntrinsics
 
 set_option autoImplicit true
 
@@ -10,6 +10,16 @@ open Lean.Compiler.LCNF
 export LeanNative.IR.RealLCNFBridge (
   lowerScalarIntrinsicExpr? lowerBoolBinIntrinsic? lowerUnaryScalarIntrinsic?
 )
+
+/-!
+L1 (`roadmap/HORIZONS.md` rung L1): the `BridgeM` constructor/heap lowering that lived
+here (`lowerTupleOrEnumCtor`, `lowerTupleProj`, `lowerTuplePatternAlt`, `lowerOsetInstr`,
+`withActiveCtor`, `withActiveCtor?`, `heapCtorLayoutOfM`, `lowerScalarProjM`,
+`lowerRcCtorWithScalarsM`, `lowerScalarSetM`, `lowerSetTagM`, `lowerDelM`) was the deleted
+second lowering's heap path; the proved path has its own pure heap lowering in
+`RealLCNFBridge.lean`. What stays is the C1.2 constructor pre-pass the driver feeds into
+`buildRealBridgeCtxM`.
+-/
 
 /-- H3.2-SIG-C12 (Slice 34): pure admission gate for seeding a single-constructor boxed structure
     into `knownFVarCtors` (Opus Condition 4): safe inductive, single constructor, not a runtime

@@ -1232,6 +1232,13 @@ agree except `lowered_unproved`):
 
 **H3.2-N3 Slice 17: `Nat` bitwise shims.**
 
+*Branch totals.* Slices 17-36 below are mainline's records, merged into this branch as they landed
+upstream, and their `AxiomAudit` totals are mainline's. This branch carries the RealLCNF proof
+stack's additional audited theorems; its totals after folding each slice are 1,269 (Slice 17),
+1,296 (Slice 18), 1,309 (Slice 19), 1,377 (Slice 20), 1,419 (Slices 21-22), 1,440 (Slice 23),
+1,466 (Slice 24), 1,494 (Slice 25), 1,564 (Slices 26-27), 1,621 (Slices 28-29), 1,689
+(Slices 30-31), 1,730 (Slices 32-33), 1,780 (Slices 34-35) and 1,792 (Slice 36).
+
 Five `NatRtSym` entries extend `natLCNFTable` (14 `NatRtSym` entries), each
 `(borrowed, borrowed) → owned` and forwarding to the pinned `v4.35.0` `lean.h` entry:
 `Nat.shiftRight` (`lean_nat_shiftr`, `lean.h:1813-1820`), `Nat.shiftLeft` (`lean_nat_shiftl`,
@@ -1362,7 +1369,7 @@ Measured on pinned `con-leche` (onto Slice 18 `c16134df`):
   previously rejected);
 - source `fully_lowered`: 1,024 → 1,057 (+33), `partly_lowered`: 577 → 558 (-19);
 - `batteries` ratchet: `rejected` 1,363 → 1,362, `max_lowered_unproved` 276 → 277; `c1`
-  `max_lowered_unproved` 2,582 → 2,583.
+  `max_lowered_unproved` 99 → 100 (this branch's re-derived corpus).
 
 **H3.2-INT Slice 20: arbitrary-precision `Int` shims.**
 

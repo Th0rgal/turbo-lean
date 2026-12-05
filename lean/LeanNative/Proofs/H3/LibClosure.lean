@@ -1,4 +1,4 @@
-import LeanNative.Proofs.H1.RecursionAndJoinPoints
+import LeanNative.Proofs.RealLCNFBridge.RecModule
 import LeanNative.IR.BridgeHelpers.LibClosureIngest
 import LeanNative.Proofs.H3.StrBridge
 
@@ -10,7 +10,7 @@ A library constant is copied into the module only if it is compiled from its Lea
 transitive closure (`libClosureAccepts`), under a private symbol that is never a stock `l_<c>`
 symbol nor a runtime intrinsic (`libSymbol`), and never as a persistent simple ground value
 (`libCopyMetadata`). The copies plus the caller form a (possibly recursive) module lowered by
-`lowerRealLCNFDecl`, so `H1.lowerRealLCNFRecModule_sound` is the end-to-end theorem
+`lowerRealLCNFDecl`, so `lowerRealLCNFRecModule_sound` is the end-to-end theorem
 (`lowerRealLCNFDecl_sound_lib`).
 -/
 
@@ -22,7 +22,7 @@ open LeanNative.IR.RealLCNFBridge
 open LeanNative.IR.RealLCNFSemantics
 open LeanNative.Semantics
 open LeanNative.Runtime
-open LeanNative.Proofs.H1 (ModuleCallees lowerRealLCNFRecModule_sound)
+open LeanNative.Proofs (ModuleCallees lowerRealLCNFRecModule_sound)
 
 /-! ### Private symbols (mutant M6) -/
 
@@ -168,7 +168,7 @@ open LeanNative.IR.RealLCNFSemantics
 open LeanNative.Semantics
 open LeanNative.Runtime
 open LeanNative.Proofs (FuncsRel lowerRealLCNFDecl_sound_with)
-open LeanNative.Proofs.H1 (ModuleCallees funcsRel_with)
+open LeanNative.Proofs (ModuleCallees funcsRel_with)
 
 /-- Library copies over a base (runtime shim) table: at depth `k + 1` every copy runs under the
     depth-`k` table, and every name that is not a copy falls back to the base table. -/
@@ -198,10 +198,10 @@ theorem lowerRealLCNFModule_names {fuel : Nat} {ctx : RealBridgeCtx} :
       lowerRealLCNFModule fuel ctx entries = .ok ds → ∀ d ∈ ds, ∃ e ∈ entries, d.name = e.2
   | [], ds, h => by cases h; intro d hd; exact nomatch hd
   | (decl, sym) :: rest, ds, h => by
-    rcases LeanNative.Proofs.H1.lowerRealLCNFModule_cons h with ⟨d, ds', hd, hrest, rfl⟩
+    rcases LeanNative.Proofs.lowerRealLCNFModule_cons h with ⟨d, ds', hd, hrest, rfl⟩
     intro d' hd'
     rcases List.mem_cons.1 hd' with rfl | hd'
-    · exact ⟨_, .head _, LeanNative.Proofs.H1.lowerRealLCNFDecl_name hd⟩
+    · exact ⟨_, .head _, LeanNative.Proofs.lowerRealLCNFDecl_name hd⟩
     · rcases lowerRealLCNFModule_names hrest d' hd' with ⟨e, he, hn⟩
       exact ⟨e, .tail _ he, hn⟩
 

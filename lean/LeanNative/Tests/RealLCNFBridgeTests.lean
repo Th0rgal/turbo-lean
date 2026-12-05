@@ -3,6 +3,7 @@ import Lean.Compiler.LCNF.ToImpureType
 import LeanNative.IR.RealLCNFBridge
 import LeanNative.IR.RealLCNFSemantics
 import LeanNative.IR.BridgeHelpers
+import LeanNative.IR.Bridge
 import LeanNative.Transform.EqSat
 import LeanNative.Semantics.Eval
 import LeanNative.Proofs.RealLCNFBridgeProofs
@@ -159,13 +160,134 @@ private def recJpDecl : Decl .impure :=
 
 #guard (lowerRealLCNFDecl 32 { arch := .x86_64 } recJpDecl).isOk == false
 
+/-! ### L1: explicit requests fail closed
+
+An explicitly requested declaration whose constant kind carries compiled code (a computable
+`defnInfo`/`opaqueInfo`) but that the Stage 1B ingest cannot lower raises a named
+`Unsupported` error instead of being dropped silently — the "imported declarations are
+outside" wording for an imported name, "no impure LCNF form" for a local one. A request
+that names NO environment constant at all (a CLI typo) throws "Unknown constant". A local
+`opaque` is NOT a refusal case: Lean compiles it (an impure LCNF `code` form over its
+`Inhabited` default; `params=0 value=code`, measured on this branch), so it lowers like any
+computable def. A constant with no compiled code (a theorem, a `noncomputable def`) is
+skipped silently. Red evidence for the older cases lives in revisions that accepted
+`UInt64.add` and the LOCAL type-alias case below as EMPTY modules; the unknown-constant
+case read the same way before its fix (`ingestModuleDecls #[typo]` returned an empty
+module, measured on this branch). The `#eval` block below is the durable regression for
+all of these. -/
+
+private theorem l1NonCodeProbe : True := trivial
+
+/-- A local `def` with a compiled-code kind but no runtime code: `defnInfo`, computable,
+    and the LCNF pipeline compiles no impure form for a `Type`-valued definition
+    (measured on this branch). -/
+private def l1TypeAliasProbe : Type := UInt64
+
+/-- A local `opaque`: `opaqueInfo` IS compiled code (Lean implements it through its
+    `Inhabited` default), so the ingest lowers it — not private, because the module-level
+    helper filter drops private names and would turn this into a filter test instead. -/
+opaque l1OpaqueProbe : UInt64
+
+/-- A local `noncomputable def`: `defnInfo`, but `Lean.isNoncomputable` — no code is
+    generated, so an explicit request is skipped like a theorem. -/
+private noncomputable def l1NoncompProbe : UInt64 := Classical.choice ⟨42⟩
+
+private def expectIngestThrows (names : Array Lean.Name) (tag expected : String) :
+    Lean.CoreM Unit := do
+  let threw ← try
+    let _ ← ingestModuleDecls names tag .x86_64 false
+    pure false
+  catch e =>
+    let msg ← e.toMessageData.toString
+    unless (msg.splitOn expected).length > 1 do
+      Lean.throwError s!"wrong rejection ({tag}): {msg}"
+    pure true
+  unless threw do
+    Lean.throwError s!"ingestModuleDecls accepted an explicit request it must refuse ({tag})"
+
+#eval show Lean.CoreM Unit from do
+  -- imported computable def: its home module may well have an impure form; this ingest
+  -- sees only the current module's, so the request fails closed with the real reason
+  expectIngestThrows #[``UInt64.add] "l1_f4_imported" "imported declarations are outside"
+  -- local declaration with a compiled-code kind but no impure LCNF form
+  expectIngestThrows #[``l1TypeAliasProbe] "l1_f4_local" "no impure LCNF form"
+  -- a name that resolves to no constant at all (a CLI typo) fails closed by name
+  expectIngestThrows #[`LeanNative.Tests.l1NoSuchConstantProbe] "l1_f5_unknown" "Unknown constant"
+  -- a local `opaque` has compiled code AND an impure LCNF form, so it lowers (one decl)
+  let mOp ← ingestModuleDecls #[``l1OpaqueProbe] "l1_f5_opaque" .x86_64 false
+  unless mOp.decls.length == 1 do
+    Lean.throwError s!"opaque did not lower to one declaration: {mOp.decls.map (·.name)}"
+  -- a constant with no compiled code stays silently skipped
+  let m ← ingestModuleDecls #[``l1NonCodeProbe] "l1_f4_noncode" .x86_64 false
+  unless m.decls.isEmpty do
+    Lean.throwError "non-code constant unexpectedly lowered"
+  -- a `noncomputable def` carries no compiled code: skipped the same way
+  let mNc ← ingestModuleDecls #[``l1NoncompProbe] "l1_f5_noncomp" .x86_64 false
+  unless mNc.decls.isEmpty do
+    Lean.throwError "noncomputable def unexpectedly lowered"
+
+/-! ### H1-WIRE: source-semantics jp unfolding
+
+The module ingest accepts call cycles (`validateIngestedModule`; its in-file recursive
+regression module passes the gate, and the scalar frontend suite lowers direct and
+mutual recursion end to end), so the retired `Tests/H1RecursionDriverTests.lean` left
+one behavior needing an executable gate here (review 074ffbc0, F2): the
+`LowerRefines.lean` port note rests on `evalRealLCNFDecl` UNFOLDING a terminating
+recursive join point once per jump. Recursion VALUE coverage (self and mutual, through
+the call environments and the lowered bodies) lives in `Tests/RealLCNFRecTests.lean`. -/
+
+/-! The source semantics runs the recursive join points the lowerer rejects (Test 5):
+`evalRealLCNFDecl` unfolds once per jump, spending fuel. -/
+
+private def isFuelExhausted : Except UBError (Val × HeapState) → Bool
+  | .error .fuelExhausted => true
+  | _ => false
+
+-- The non-terminating loop of Test 5's fixture spends all its fuel, never a partial `.ok`.
+#guard isFuelExhausted (evalRealLCNFDecl 64 { arch := .x86_64 } recJpDecl [.u64 3])
+
+/-- `jp loop (y acc) := if y == 0 then acc else jmp loop (y - 1) (acc + 2)` then
+    `jmp loop x x`: a TERMINATING recursive join point. -/
+private def countLoopDecl : Decl .impure :=
+  let u64 := ImpureType.uint64
+  let bTy := mkConst ``Bool
+  let step : Code .impure :=
+    .let (mkLet 15 u64 (.lit (.uint64 1))) <|
+    .let (mkLet 16 u64 (.fap ``UInt64.sub #[.fvar (fv 11), .fvar (fv 15)] rfl)) <|
+    .let (mkLet 17 u64 (.lit (.uint64 2))) <|
+    .let (mkLet 18 u64 (.fap ``UInt64.add #[.fvar (fv 12), .fvar (fv 17)] rfl)) <|
+    .jmp (fv 10) #[.fvar (fv 16), .fvar (fv 18)]
+  let body : Code .impure :=
+    .let (mkLet 14 u64 (.lit (.uint64 0))) <|
+    .let (mkLet 13 bTy (.fap ``UInt64.decEq #[.fvar (fv 11), .fvar (fv 14)] rfl)) <|
+    .cases (Cases.mk ``Bool u64 (fv 13) #[
+      .ctorAlt { name := ``Bool.false, cidx := 0, size := 0, usize := 0, ssize := 0 } step rfl,
+      .ctorAlt { name := ``Bool.true, cidx := 1, size := 0, usize := 0, ssize := 0 }
+        (.return (fv 12)) rfl
+    ])
+  let jpLoop : FunDecl .impure :=
+    FunDecl.mk (fv 10) `jp_count #[mkParam 11 u64, mkParam 12 u64] u64 body
+  mkDecl `h1_wire_count #[mkParam 1 u64] u64 <|
+    .jp jpLoop (.jmp (fv 10) #[.fvar (fv 1), .fvar (fv 1)])
+
+-- Three unfoldings of the terminating loop give `3 + 2 * 3 = 9` on an untouched heap.
+#guard match evalRealLCNFDecl 64 { arch := .x86_64 } countLoopDecl [.u64 3] with
+  | .ok (v, st) => v == .u64 9 && st == HeapState.empty
+  | .error _ => false
+
+-- Too little fuel for the same loop fails with `fuelExhausted`, never a partial `.ok`.
+#guard isFuelExhausted (evalRealLCNFDecl 8 { arch := .x86_64 } countLoopDecl [.u64 3])
+
+-- The lowerer still rejects the terminating loop: unfolding stays semantics-side.
+#guard (lowerRealLCNFDecl 32 { arch := .x86_64 } countLoopDecl).isOk == false
+
 private def evalDeclProduces (fuel : Nat) (d : LNIRDecl) (args : List Val) (expected : Val) : Bool :=
   match evalLoweredDecl fuel d args with
   | .ok (v, hst) => v == expected && hst == HeapState.empty
   | .error _ => false
 
-/-- Test 6: Regression against branch-local `letBind` shadowing outer parameters in `flattenInlinedHelperBody`,
-    `normalizeAndInlineLocalDefs`, and `compressScalarCode` (TV-gated fail-closed fallback). -/
+/-- Test 6: Regression against branch-local `letBind` shadowing outer parameters in
+    `flattenInlinedHelperBody` and `normalizeAndInlineLocalDefs`. -/
 private def shadowedIteDecl : LNIRDecl :=
   { name := "test_shadowed_ite"
     params := [{ id := 0, name := "cond", ty := .i1 }, { id := 1, name := "x", ty := .i64 }]
@@ -207,19 +329,6 @@ private def shadowedInlineMod : LNIRModule :=
     evalDeclProduces 16 d [.bool false, .u64 42] (.u64 42) &&
     evalDeclProduces 16 d [.bool true, .u64 42] (.u64 999)
   | none => false
-
-private def checkCompressScalarShadowing : Lean.CoreM Bool := do
-  let initSt : BridgeState := {
-    varTypes := ({} : Std.HashMap VarId LNIRType).insert 0 .i1 |>.insert 1 .i64
-    nextVarId := 10 }
-  let (candBody, _) ← (compressScalarCode shadowedIteDecl.body).run initSt
-  let candDecl := { shadowedIteDecl with body := candBody }
-  return evalDeclProduces 16 candDecl [.bool false, .u64 42] (.u64 42) &&
-    evalDeclProduces 16 candDecl [.bool true, .u64 42] (.u64 999)
-
-#eval do
-  unless (← checkCompressScalarShadowing) do
-    Lean.throwError "compressScalarCode outer-scope shadowing regression failed!"
 
 /-! Test 7 (P2 slice 1): join-point chains, the `lit10` / `keyAt` shape. Each join point compares its
     argument and jumps to the next one on two branches, so inlining every jump doubles the lowered

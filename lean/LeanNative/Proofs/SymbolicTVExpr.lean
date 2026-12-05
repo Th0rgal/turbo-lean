@@ -155,6 +155,8 @@ def subexprDefinitely64 (w64 : Bool) (a : UInt64) (e : SymExpr) : Bool :=
 
 def atomDefinitelyBool : SymExpr → Bool
   | .constBool _ | .binOp .eq _ _ | .binOp .lt _ _ | .binOp .le _ _ => true
+  -- `not` of a definitely-boolean operand denotes a boolean (`evalUnaryOp .not (.bool b)`).
+  | .unaryOp .not a => atomDefinitelyBool a
   | .ite c t (.constBool false) => atomDefinitelyBool c && atomDefinitelyBool t
   | _ => false
 

@@ -243,8 +243,22 @@ theorem atomDefinitelyBool_denotesBool (e : SymExpr) (h : atomDefinitelyBool e =
     | ctorLen _ _ _ | sarrayLen _ | mulDiv256 _ _ _ _ | binOp _ _ _ | unaryOp _ _
     | ite _ _ _ | tuple _ | bufElem _ _ _ | unit =>
       cases (by simp [atomDefinitelyBool] at h : False)
+  | .unaryOp op a =>
+    cases op <;> simp only [atomDefinitelyBool] at h <;> try exact absurd h (by decide)
+    -- Only `.not` admits the gate, with `h : atomDefinitelyBool a = true`.
+    have iha := atomDefinitelyBool_denotesBool a h
+    intro ω v hv
+    simp only [denoteSymExpr] at hv
+    cases hda : denoteSymExpr ω a with
+    | error _ => rw [hda] at hv; cases hv
+    | ok va =>
+      rw [hda] at hv
+      obtain ⟨ba, rfl⟩ := iha ω va hda
+      simp only [evalUnaryOp] at hv
+      cases hv
+      exact ⟨!ba, rfl⟩
   | .constU64 _ | .constU256 _ | .symVar _ | .allocTag _ | .rcSym _ _ | .ctorTag _ _
-  | .ctorLen _ _ _ | .sarrayLen _ | .mulDiv256 _ _ _ _ | .unaryOp _ _ | .tuple _
+  | .ctorLen _ _ _ | .sarrayLen _ | .mulDiv256 _ _ _ _ | .tuple _
   | .bufElem _ _ _ | .unit =>
     cases (by simp [atomDefinitelyBool] at h : False)
 termination_by sizeOf e

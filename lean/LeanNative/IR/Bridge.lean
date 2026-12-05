@@ -1,43 +1,32 @@
 import LeanNative.IR.BridgeHelpers
 
-set_option autoImplicit true
-
 namespace LeanNative.IR
 
 open Lean
 open Lean.Compiler.LCNF
 
-def canonicalScalarBinOpTypedTable : List (Lean.Name × LNIRType × BinOp) :=
-  RealLCNFBridge.canonicalScalarBinOpTypedTable
+/-!
+L1 (`roadmap/HORIZONS.md` rung L1): this file used to hold a second, unproved lowering —
+the `partial def lowerPureCode` / `lowerPureAlts` family with its `BridgeM` call, branch and
+let-value helpers, the generic `ingestLCNFDeclGenericWithState` ingest it ran under, and
+caller-less `BridgeM` re-export wrappers. They are deleted: the one `LCNF → LNIR` lowering
+callee is `RealLCNFBridge.lowerRealLCNFDecl` (`lowerRealLCNFDecl_sound`,
+`lowerRealLCNFDecl_driver_sound`), reached through `ingestImpureDeclViaReal`. An explicitly
+requested declaration with compiled code but no local impure LCNF form makes the whole
+module ingest throw, naming the declaration (L1); constants with no
+compiled code are skipped.
+-/
 
-def canonicalScalarBinOpTable : List (Lean.Name × BinOp) :=
-  RealLCNFBridge.canonicalScalarBinOpTable
-
-def lookupCanonicalTypedBinOp? (fnName : Lean.Name) : Option (LNIRType × BinOp) :=
-  RealLCNFBridge.lookupCanonicalTypedBinOp? fnName
-
-def lookupCanonicalBinOp? (fnName : Lean.Name) : Option BinOp :=
-  RealLCNFBridge.lookupCanonicalBinOp? fnName
-
-def canonicalUIntCastMask? (fnName : Lean.Name) (argTys : List LNIRType) (retTy : LNIRType)
-    (arch : TargetArch := .x86_64) : Option UInt64 :=
-  RealLCNFBridge.canonicalUIntCastMask? fnName argTys retTy arch
-
-def tryLowerIntrinsicCall (env : Lean.Environment) (fnName : Lean.Name) (argVars : List VarId)
-    (retTy : LNIRType) (argTys : List LNIRType := []) (isLocal : Bool := false)
-    (arch : TargetArch := .x86_64) : Option LNIRExpr :=
-  (RealLCNFBridge.lowerSliceIntrinsicPure? fnName argVars retTy argTys isLocal arch).orElse fun _ =>
-    match argVars with
-    | [_, _] =>
-      (tryLowerGfSimdIntrinsic env fnName argVars retTy argTys).orElse fun _ =>
-        RealLCNFBridge.lowerCanonicalIntrinsicPure? fnName argVars retTy argTys isLocal arch
-    | _ => RealLCNFBridge.lowerCanonicalIntrinsicPure? fnName argVars retTy argTys isLocal arch
-
+/-- Ingest one real `Lean.Compiler.LCNF.Decl .impure` through the single proved lowering path. -/
 def ingestLCNFImpureDecl (decl : Lean.Compiler.LCNF.Decl .impure)
-    (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false)
-    (allowClosures : Bool := false) : Lean.CoreM LNIRDecl :=
+    (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64)
+    (allowRcAdt : Bool := false) (allowClosures : Bool := false) : Lean.CoreM LNIRDecl :=
   ingestImpureDeclViaReal decl localDeclNames arch allowRcAdt allowClosures
 
+/-- Ingest the named declarations that have a local impure LCNF form. A requested name with
+    compiled code but no such form makes the whole call throw, naming the declaration
+    (imported names get their own message); a name that resolves to no constant at all
+    throws "Unknown constant"; constants with no compiled code are skipped. -/
 def ingestModuleDecls (declNames : Array Lean.Name) (moduleName : String := "LeanNative.Ingested")
     (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false) :
     Lean.CoreM LNIRModule := do
@@ -49,14 +38,14 @@ def ingestModuleDecls (declNames : Array Lean.Name) (moduleName : String := "Lea
   validateIngestedModule mod'
   return mod'
 
+/-- Ingest every local declaration with an impure LCNF form in the current environment.
+    L1: the sweep no longer collects non-impure environment
+    constants — they only fed the deleted mono lowering arm. -/
 def ingestAllLocalDecls (moduleName : String := "LeanNative.Ingested")
     (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false) :
     Lean.CoreM LNIRModule := do
   let impureNames ← Lean.Compiler.LCNF.getLocalImpureDecls
   let env ← getEnv
-  let filteredImpure := impureNames.filter (fun n => !isCompilerGeneratedAuxDecl env n)
-  let extraNames := env.constants.map₂.foldl (fun acc name _ =>
-    if impureNames.contains name || isCompilerGeneratedAuxDecl env name then acc else acc.push name) #[]
-  ingestModuleDecls (filteredImpure ++ extraNames) moduleName arch allowRcAdt allowClosures
+  ingestModuleDecls (impureNames.filter (fun n => !isCompilerGeneratedAuxDecl env n)) moduleName arch allowRcAdt allowClosures
 
 end LeanNative.IR

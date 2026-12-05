@@ -69,7 +69,6 @@ C1_CORPUS_TESTS = (
     "ScalarFrontend.test_stage1b_narrow_abi_usize_bool_enums_joinpoints_and_divmod_zero",
     "ScalarFrontend.test_c1_bitwise_rotations_clmul_swar_and_diamond_merges",
     "ScalarFrontend.test_c1_multi_enum_state_machine_and_crc_polynomial_fold",
-    "ScalarFrontend.test_c1x_scalar_corpus_to_250",
 )
 
 C3_HOLDOUT_REGIMES: tuple[tuple[str, str, str], ...] = (

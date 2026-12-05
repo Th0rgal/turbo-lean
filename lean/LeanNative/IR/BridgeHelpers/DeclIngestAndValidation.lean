@@ -46,9 +46,10 @@ private partial def collectDirectCallees : LNIRCode → List String
   | .ret _ | .unreachable => []
 
 /-- Module gate before inlining: every direct callee is a module declaration and symbols are
-    unique, the driver side of `H1.ModuleCallees`. Call cycles are accepted: self- and mutually
-    recursive modules lower through `lowerRealLCNFModule` and are proved at every call depth by
-    `H1.recRefinement` (W2-L3). -/
+    unique, the driver side of `LeanNative.Proofs.ModuleCallees`. Call cycles are accepted: self- and mutually
+    recursive modules lower through `lowerRealLCNFModule`, and the coverage accounting keeps
+    declarations whose runs take a local call `lowered_unproved` until a non-empty audited
+    call-table witness lands (`scripts/lcnf_coverage.py`, pass 2). -/
 def validateIngestedModule (mod : LNIRModule) : Lean.CoreM Unit := do
   let knownNames := mod.decls.map (·.name)
   if knownNames.eraseDups.length != knownNames.length then
@@ -135,7 +136,8 @@ def expandCompilerAuxDecls (declNames : Array Lean.Name) : Lean.CoreM (Array Lea
   for name in declNames do
     let red := Lean.Name.str name "_redArg"
     if !out.contains red then
-      if (← Lean.Compiler.LCNF.getLocalImpureDecl? red).isSome || (← Lean.Compiler.LCNF.getMonoDecl? red).isSome then
+      -- L1: mono-only `_redArg` forms fed the deleted mono arm.
+      if (← Lean.Compiler.LCNF.getLocalImpureDecl? red).isSome then
         out := out.push red
   return out
 
@@ -151,8 +153,33 @@ def ingestModuleDeclsWith (ingestImpure : Lean.Compiler.LCNF.Decl .impure → Ar
       let d ← ingestImpure impureDecl declNames arch
       decls := decls ++ [d]
       rawPairs := rawPairs ++ [(name, d.name)]
-    else if (← Lean.Compiler.LCNF.getMonoDecl? name).isSome then
-      Lean.throwError s!"[lean-native] `{name}` has no local impure LCNF: only `Decl .impure` lowers (via the proved `lowerRealLCNFDecl`)"
+    else
+      -- L1: an explicitly
+      -- requested declaration whose constant kind carries compiled code (a computable
+      -- def or opaque) fails closed by name instead of being dropped silently. The kind
+      -- check replaces the earlier base/mono LCNF lookups: those also see IMPORTED
+      -- entries, which mislabeled imported names as "no impure LCNF form", and they add
+      -- nothing the kind check misses (projections are `defnInfo` too). The whole module
+      -- ingest throws; there is no per-declaration fallback here.
+      let info? := env.find? name
+      -- A name that resolves to no constant at all (a CLI typo) is the most direct
+      -- "explicit request dropped silently" shape: before this check it fell through the
+      -- compiled-code kind test and the ingest returned an empty module with no error
+      -- (measured; `Tests/RealLCNFBridgeTests.lean` pins the throw).
+      if info?.isNone then
+        Lean.throwError s!"[lean-native] Unknown constant `{name}`: the ingest request names no constant in the environment"
+      let hasCode := match info? with
+        | some (.defnInfo _) | some (.opaqueInfo _) => !Lean.isNoncomputable env name
+        | _ => false
+      if hasCode then
+        if (env.getModuleIdxFor? name).isSome then
+          Lean.throwError s!"[lean-native] Unsupported declaration `{name}`: imported declarations are outside the Stage 1B ingest (it lowers the current module's impure LCNF forms only)"
+        else
+          Lean.throwError s!"[lean-native] Unsupported declaration `{name}`: no impure LCNF form"
+    -- constants whose kind carries no compiled code (theorems, axioms, inductives and
+    -- constructors, noncomputable defs) are skipped silently; a local `opaque` never
+    -- reaches this arm — Lean compiles it (its `Inhabited` default), so it has an impure
+    -- LCNF form and lowers above
   let rawMod : LNIRModule := { moduleName := moduleName, decls := decls }
   validateIngestedModule rawMod
   filterNonInternalHelperDecls env rawPairs arch (normalizeAndInlineLocalDefs rawMod)
