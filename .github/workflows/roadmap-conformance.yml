@@ -90,8 +90,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential clang libclang-rt-dev llvm gcc cmake ninja-build llvm-18 llvm-18-dev llvm-18-tools libz3-dev re2c zlib1g-dev libzstd-dev
 
-      - name: Cache Alive2 translation-validation binary (alive-tv)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # I1: Read-only cache restore on pull_request; cache saves happen only on push to main.
+      - name: Restore Alive2 translation-validation binary (alive-tv)
+        id: restore-alive2
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/alive2-tv
           key: ${{ runner.os }}-${{ runner.arch }}-alive2-llvm18-2547695358b01758a01f4bdab2ced70178189074-v3
@@ -103,8 +105,16 @@ jobs:
           python3 -c "import sys; sys.path.insert(0, 'scripts'); from pathlib import Path; import run_alive2_tv as m; p = m.ensure_alive_tv(Path.home()/'.cache/alive2-tv'); print('alive-tv ready at', p)"
           echo "$HOME/.cache/alive2-tv/bin" >> "$GITHUB_PATH"
 
-      - name: Cache Stage 3 GPU/TPU tool wheels (ptxas 12.9.86 & OpenXLA StableHLO 1.12.1)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Save Alive2 translation-validation binary cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-alive2.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/alive2-tv
+          key: ${{ runner.os }}-${{ runner.arch }}-alive2-llvm18-2547695358b01758a01f4bdab2ced70178189074-v3
+
+      - name: Restore Stage 3 GPU/TPU tool wheels (ptxas 12.9.86 & OpenXLA StableHLO 1.12.1)
+        id: restore-gpu-tpu-tools
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/gpu-tpu-tools
           key: ${{ runner.os }}-${{ runner.arch }}-gpu-tpu-tools-ptxas12986-stablehlo1121-v1
@@ -114,8 +124,16 @@ jobs:
           python3 scripts/run_gpu_tpu_diff.py --ensure-tools --tools-cache-dir "$HOME/.cache/gpu-tpu-tools" --self-test
           echo "GPU_TPU_TOOLS_CACHE=$HOME/.cache/gpu-tpu-tools" >> "$GITHUB_ENV"
 
-      - name: Cache Lean toolchain, Cargo registry, and build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Save Stage 3 GPU/TPU tool wheels cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-gpu-tpu-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/gpu-tpu-tools
+          key: ${{ runner.os }}-${{ runner.arch }}-gpu-tpu-tools-ptxas12986-stablehlo1121-v1
+
+      - name: Restore Lean toolchain, Cargo registry, and build artifacts (read-only on PR)
+        id: restore-roadmap-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
@@ -126,6 +144,7 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -160,6 +179,18 @@ jobs:
       - name: Run full scalar/tuple/Stage-1D frontend & SymbolicTV conformance suite
         run: python3 -m unittest -v scripts/test_scalar_frontend.py
 
+      - name: Save Lean toolchain, Cargo registry, and build artifacts (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-roadmap-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+          key: ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+
   lean-mlir-bridge:
     needs: impact
     if: >-
@@ -182,8 +213,9 @@ jobs:
           python3 scripts/check_lean_mlir_bridge_sync.py --self-test
           python3 scripts/check_lean_mlir_bridge_sync.py --json
 
-      - name: Cache Lean nightly toolchain & lean-mlir/Mathlib build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore Lean nightly toolchain & lean-mlir/Mathlib build artifacts (read-only on PR)
+        id: restore-mlir-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
@@ -212,6 +244,15 @@ jobs:
           lake build LeanMLIRBridge
           python3 ../../scripts/check_lean_mlir_bridge_sync.py --json
 
+      - name: Save Lean nightly toolchain & lean-mlir/Mathlib build artifacts (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-mlir-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            verification/lean-mlir-bridge/.lake
+          key: ${{ runner.os }}-${{ runner.arch }}-lean-mlir-bridge-${{ hashFiles('verification/lean-mlir-bridge/lean-toolchain', 'verification/lean-mlir-bridge/lakefile.toml', 'verification/lean-mlir-bridge/lake-manifest.json', 'verification/lean-mlir-bridge/**/*.lean') }}
+
   lnsym-bridge:
     needs: impact
     if: >-
@@ -234,8 +275,9 @@ jobs:
           python3 scripts/check_lnsym_bridge_sync.py --self-test
           python3 scripts/check_lnsym_bridge_sync.py --json
 
-      - name: Cache Lean v4.35.0 toolchain & leanprover/LNSym build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore Lean v4.35.0 toolchain & leanprover/LNSym build artifacts (read-only on PR)
+        id: restore-lnsym-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
@@ -263,6 +305,15 @@ jobs:
           lake build LNSymBridge
           python3 ../../scripts/check_lnsym_bridge_sync.py --json
 
+      - name: Save Lean v4.35.0 toolchain & leanprover/LNSym build artifacts (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-lnsym-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            verification/lnsym-bridge/.lake
+          key: ${{ runner.os }}-${{ runner.arch }}-lnsym-bridge-${{ hashFiles('verification/lnsym-bridge/lean-toolchain', 'verification/lnsym-bridge/lakefile.toml', 'verification/lnsym-bridge/lake-manifest.json', 'verification/lnsym-bridge/**/*.lean') }}
+
   con-leche-bridge:
     needs: impact
     if: >-
@@ -289,8 +340,9 @@ jobs:
           python3 scripts/check_con_leche_bridge_sync.py --self-test
           python3 scripts/check_con_leche_bridge_sync.py --json
 
-      - name: Cache Lean v4.35.0 toolchain & leanprover/con-leche build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore Lean v4.35.0 toolchain & leanprover/con-leche build artifacts (read-only on PR)
+        id: restore-con-leche-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
@@ -325,8 +377,9 @@ jobs:
         run: |
           python3 scripts/run_conformance_suite.py --tier C3 --json
 
-      - name: Cache LeanNative build for the H3.4 native differential
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore LeanNative build for the H3.4 native differential (read-only on PR)
+        id: restore-h34-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: lean/.lake/build
           key: ${{ runner.os }}-h34-lean-native-${{ needs.impact.outputs.impact_digest }}
@@ -342,6 +395,22 @@ jobs:
           python3 scripts/h3_con_leche_native_diff.py --json \
             --con-leche-src verification/con-leche-bridge/.lake/packages/con-leche \
             --lean-native lean/.lake/build/bin/lean-native
+
+      - name: Save con-leche bridge cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-con-leche-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            verification/con-leche-bridge/.lake
+          key: ${{ runner.os }}-${{ runner.arch }}-con-leche-bridge-${{ hashFiles('verification/con-leche-bridge/lean-toolchain', 'verification/con-leche-bridge/lakefile.toml', 'verification/con-leche-bridge/lake-manifest.json', 'verification/con-leche-bridge/**/*.lean') }}
+
+      - name: Save H3.4 LeanNative build cache (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-h34-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: lean/.lake/build
+          key: ${{ runner.os }}-h34-lean-native-${{ needs.impact.outputs.impact_digest }}
 
   sail-riscv-bridge:
     needs: impact
@@ -368,8 +437,9 @@ jobs:
           python3 scripts/check_sail_riscv_bridge_sync.py --self-test
           python3 scripts/check_sail_riscv_bridge_sync.py --json
 
-      - name: Cache Lean v4.29.0 toolchain & opencompl/sail-riscv-lean build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Restore Lean v4.29.0 toolchain & opencompl/sail-riscv-lean build artifacts (read-only on PR)
+        id: restore-sail-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
@@ -397,5 +467,11 @@ jobs:
           lake build SailRiscvBridge
           python3 ../../scripts/check_sail_riscv_bridge_sync.py --json
 
-
-
+      - name: Save Lean v4.29.0 toolchain & opencompl/sail-riscv-lean build artifacts (main push only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-sail-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            verification/sail-riscv-bridge/.lake
+          key: ${{ runner.os }}-${{ runner.arch }}-sail-riscv-bridge-${{ hashFiles('verification/sail-riscv-bridge/lean-toolchain', 'verification/sail-riscv-bridge/lakefile.toml', 'verification/sail-riscv-bridge/lake-manifest.json', 'verification/sail-riscv-bridge/**/*.lean') }}

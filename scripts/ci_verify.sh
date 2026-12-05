@@ -139,10 +139,92 @@ if [ "$SKIP_LAKE_BUILD" != "1" ]; then
   ./lean/.lake/build/bin/turbo-lean-native self-test
 fi
 
-echo "[3a-c8/3] Auditing C8, C5 & C4 proof modules under strict-proofs policy..."
-for pf in lean/LeanNative/Proofs/HeapObjMtAbiProofs.lean lean/LeanNative/Proofs/KernelFusionProofs.lean lean/LeanNative/Proofs/ClosureADTProofs.lean lean/LeanNative/Proofs/SliceViewProofs.lean lean/LeanNative/Proofs/SliceBridgeStandaloneProofs.lean lean/LeanNative/Proofs/RealLCNFBridge/*.lean lean/LeanNative/Proofs/H3/MixHashBridge.lean lean/LeanNative/Proofs/H3/StrBridge.lean lean/LeanNative/Proofs/H3/LibClosure.lean lean/LeanNative/Proofs/H3/PtrEqBridge.lean lean/LeanNative/Proofs/H3/ByteArrayBridge.lean lean/LeanNative/Proofs/H3/SignedGate.lean lean/LeanNative/Proofs/H3/BoxedStruct.lean lean/LeanNative/Proofs/H3/ClosureSig.lean lean/LeanNative/Proofs/H3/PapClosed.lean lean/LeanNative/Proofs/H3/IntSoundness.lean lean/LeanNative/Proofs/H3/IntBridge.lean lean/LeanNative/Proofs/H3/ReprNameBridge.lean lean/LeanNative/Proofs/H3/ConvBaEmptyBridge.lean lean/LeanNative/Proofs/H3/PanicBridge.lean lean/LeanNative/Proofs/H3/ExprDataBridge.lean lean/LeanNative/Proofs/H3/BaSigBridge.lean lean/LeanNative/Proofs/H3/PropSigBridge.lean lean/LeanNative/Proofs/H3/PapLibBridge.lean lean/LeanNative/Proofs/H3/PanicDefaultsBridge.lean lean/LeanNative/Proofs/H3/DecObjBaSetTagBridge.lean lean/LeanNative/Proofs/H3/BaStrBridge.lean lean/LeanNative/Proofs/H3/SigC12Bridge.lean lean/LeanNative/Proofs/H3/StrExtBridge.lean lean/LeanNative/Proofs/H3/HostedAllocBridge.lean lean/LeanNative/Proofs/H3/HostedIoFsBridge.lean lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean lean/LeanNative/Proofs/SymbolicTVUnarySoundness.lean lean/LeanNative/Proofs/SymbolicTVBinOpSoundness.lean lean/LeanNative/Proofs/SymbolicTVSoundness.lean lean/LeanNative/Proofs/SymbolicTVCodeHelpers.lean lean/LeanNative/Proofs/SymbolicTVCodeSoundness.lean lean/LeanNative/Proofs/SymbolicTVRefinesCtxSoundness.lean lean/LeanNative/Proofs/SymbolicTVRefinesDeadSoundness.lean lean/LeanNative/Proofs/SymbolicTVRefinesSoundness.lean lean/LeanNative/Proofs/SuperoptHelpersSoundness.lean lean/LeanNative/Proofs/SuperoptSoundness.lean; do
-  "$TURBO_BIN" --json audit-spec "$pf" --policy strict-proofs | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok'] and d['vacuous_specs']==0 and d['trivial_specs']==0 and d['tight_specs']==d['total_specs_audited'] and len(d.get('droppable_hypotheses',[]))==0 and len(d.get('horizontal_packing_warnings',[]))==0, d; print(f'{d[\"file\"]}: {d[\"tight_specs\"]}/{d[\"total_specs_audited\"]} strict-proofs ok')"
+echo "[3a-c8/3] Auditing C8, C5 & C4 proof modules under strict-proofs policy (parallel)..."
+AUDIT_PROOF_FILES=(
+  lean/LeanNative/Proofs/HeapObjMtAbiProofs.lean
+  lean/LeanNative/Proofs/KernelFusionProofs.lean
+  lean/LeanNative/Proofs/ClosureADTProofs.lean
+  lean/LeanNative/Proofs/SliceViewProofs.lean
+  lean/LeanNative/Proofs/SliceBridgeStandaloneProofs.lean
+  lean/LeanNative/Proofs/RealLCNFBridge/*.lean
+  lean/LeanNative/Proofs/H3/MixHashBridge.lean
+  lean/LeanNative/Proofs/H3/StrBridge.lean
+  lean/LeanNative/Proofs/H3/LibClosure.lean
+  lean/LeanNative/Proofs/H3/PtrEqBridge.lean
+  lean/LeanNative/Proofs/H3/ByteArrayBridge.lean
+  lean/LeanNative/Proofs/H3/SignedGate.lean
+  lean/LeanNative/Proofs/H3/BoxedStruct.lean
+  lean/LeanNative/Proofs/H3/ClosureSig.lean
+  lean/LeanNative/Proofs/H3/PapClosed.lean
+  lean/LeanNative/Proofs/H3/IntSoundness.lean
+  lean/LeanNative/Proofs/H3/IntBridge.lean
+  lean/LeanNative/Proofs/H3/ReprNameBridge.lean
+  lean/LeanNative/Proofs/H3/ConvBaEmptyBridge.lean
+  lean/LeanNative/Proofs/H3/PanicBridge.lean
+  lean/LeanNative/Proofs/H3/ExprDataBridge.lean
+  lean/LeanNative/Proofs/H3/BaSigBridge.lean
+  lean/LeanNative/Proofs/H3/PropSigBridge.lean
+  lean/LeanNative/Proofs/H3/PapLibBridge.lean
+  lean/LeanNative/Proofs/H3/PanicDefaultsBridge.lean
+  lean/LeanNative/Proofs/H3/DecObjBaSetTagBridge.lean
+  lean/LeanNative/Proofs/H3/BaStrBridge.lean
+  lean/LeanNative/Proofs/H3/SigC12Bridge.lean
+  lean/LeanNative/Proofs/H3/StrExtBridge.lean
+  lean/LeanNative/Proofs/H3/HostedAllocBridge.lean
+  lean/LeanNative/Proofs/H3/HostedIoFsBridge.lean
+  lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean
+  lean/LeanNative/Proofs/SymbolicTVUnarySoundness.lean
+  lean/LeanNative/Proofs/SymbolicTVBinOpSoundness.lean
+  lean/LeanNative/Proofs/SymbolicTVSoundness.lean
+  lean/LeanNative/Proofs/SymbolicTVCodeHelpers.lean
+  lean/LeanNative/Proofs/SymbolicTVCodeSoundness.lean
+  lean/LeanNative/Proofs/SymbolicTVRefinesCtxSoundness.lean
+  lean/LeanNative/Proofs/SymbolicTVRefinesDeadSoundness.lean
+  lean/LeanNative/Proofs/SymbolicTVRefinesSoundness.lean
+  lean/LeanNative/Proofs/SuperoptHelpersSoundness.lean
+  lean/LeanNative/Proofs/SuperoptSoundness.lean
+)
+EXPECTED_AUDIT_COUNT="${#AUDIT_PROOF_FILES[@]}"
+if [ "$EXPECTED_AUDIT_COUNT" -eq 0 ]; then
+  echo "[FAIL] [3a-c8/3] No proof files matched for strict-proofs audit" >&2
+  exit 1
+fi
+for pf in "${AUDIT_PROOF_FILES[@]}"; do
+  if [ ! -f "$pf" ]; then
+    echo "[FAIL] [3a-c8/3] Proof file missing (or unexpanded glob): $pf" >&2
+    exit 1
+  fi
 done
+AUDIT_PASS_DIR="$TMP_WORK/audit_c8_pass"
+mkdir -p "$AUDIT_PASS_DIR"
+AUDIT_JOBS="${CI_AUDIT_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+export TURBO_BIN AUDIT_PASS_DIR
+printf '%s\0' "${AUDIT_PROOF_FILES[@]}" | xargs -0 -P "$AUDIT_JOBS" -n 1 bash -euo pipefail -c '
+  pf="$1"
+  json_out="$("$TURBO_BIN" --json audit-spec "$pf" --policy strict-proofs)"
+  printf "%s" "$json_out" | python3 -c "import json, sys
+d = json.load(sys.stdin)
+assert (
+    d[\"ok\"]
+    and d[\"vacuous_specs\"] == 0
+    and d[\"trivial_specs\"] == 0
+    and d[\"tight_specs\"] == d[\"total_specs_audited\"]
+    and len(d.get(\"droppable_hypotheses\", [])) == 0
+    and len(d.get(\"horizontal_packing_warnings\", [])) == 0
+), d
+f = d[\"file\"]
+t = d[\"tight_specs\"]
+n = d[\"total_specs_audited\"]
+print(f\"{f}: {t}/{n} strict-proofs ok\")"
+  marker="${AUDIT_PASS_DIR}/$(printf "%s" "$pf" | tr "/" "_")"
+  : > "$marker"
+' _
+ACTUAL_AUDIT_PASS_COUNT="$(find "$AUDIT_PASS_DIR" -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+if [ "$ACTUAL_AUDIT_PASS_COUNT" -ne "$EXPECTED_AUDIT_COUNT" ]; then
+  echo "[FAIL] [3a-c8/3] strict-proofs PASS count mismatch: ${ACTUAL_AUDIT_PASS_COUNT} != ${EXPECTED_AUDIT_COUNT}" >&2
+  exit 1
+fi
+echo "[3a-c8/3] PASS: ${ACTUAL_AUDIT_PASS_COUNT}/${EXPECTED_AUDIT_COUNT} proof modules verified under strict-proofs (${AUDIT_JOBS} workers)"
 
 echo "[3a/3] Running C7 Hybrid C-ABI C11 positive & negative cross-width clang conformance suite..."
 (cd lean && lake env lean --stdin) <<'LEAN'
