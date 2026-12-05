@@ -26,6 +26,11 @@ Full export, loop/alias/RC, host-wrapper and target qualification remains open:
   8. `fuzz_lcnf_conformance.run_fuzzer` executes all 3 engines (stock `lean -c`, frontend-lowered
      `lean-native emit-lnir` + `eval-lnir --batch-json`, and `compile-llvm` + `clang`) across ALL seeds
      without requiring custom `PATH`, fails closed when any engine is missing, and catches mutations.
+  9. `armv7a` is a hosted 32-bit Arm Linux hard-float CPU target (the `arm64` Linux member's 32-bit
+     sibling, distinct from the freestanding `thumbv6m`/`thumbv8m.main` members): the
+     `armv7-unknown-linux-gnueabihf` triple, the pinned-clang-derived dataLayout, the armv7-a/NEON/VFP3
+     target-features, and ELF32 `ET_REL` `EM_ARM` object verification, with the object leg gated on the
+     resolved clang actually compiling the emitted armv7a IR.
 """
 
 from __future__ import annotations
@@ -203,6 +208,74 @@ class TestP0TrustBoundary(unittest.TestCase):
         )
         self.assertIn(f'target triple = "{CPU_ARCH_TRIPLES[HOST_ARCH]}"', host_ir)
         self.assertIn(f'target triple = "{CPU_ARCH_TRIPLES[CROSS_ARCH]}"', cross_ir)
+
+    def test_04c_armv7a_linux_elf_target_emission_and_object_format(self) -> None:
+        # armv7a is a hosted 32-bit Arm Linux hard-float CPU target (the `arm64`
+        # Linux member's 32-bit sibling shape, distinct from the freestanding
+        # thumbv6m/thumbv8m.main members): cross-emit from any host and pin
+        # triple, dataLayout, and features.
+        arm_ir = subprocess.check_output(
+            [str(CORE_BIN), "compile-llvm", "canonical", "--arch", "armv7a"], text=True
+        )
+        self.assertIn('target triple = "armv7-unknown-linux-gnueabihf"', arm_ir)
+        self.assertIn(
+            'target datalayout = "e-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64"', arm_ir
+        )
+        self.assertIn(
+            '"target-features"="+armv7-a,+d32,+dsp,+fp64,+neon,+vfp2,+vfp2sp,+vfp3,+vfp3d16,+vfp3d16sp,+vfp3sp"',
+            arm_ir,
+        )
+        host_ir = subprocess.check_output(
+            [str(CORE_BIN), "compile-llvm", "canonical", "--arch", HOST_ARCH], text=True
+        )
+        self.assertNotEqual(arm_ir, host_ir)
+        # Object-format leg (ELF32 ET_REL EM_ARM via compile-static-lib): runs
+        # when the resolved clang can compile the emitted armv7a IR (that takes
+        # the 32-bit Arm backend plus LLVM-18-era attribute syntax; the pinned
+        # Lean toolchain clang ships no 32-bit Arm backend). Skips loudly otherwise.
+        clang_bin = find_clang()
+        with tempfile.TemporaryDirectory(prefix="p0_armv7a_") as tmp:
+            tmpdir = Path(tmp)
+            probe_ll = tmpdir / "probe.ll"
+            probe_ll.write_text(arm_ir)
+            probe = subprocess.run(
+                [
+                    clang_bin,
+                    "--target=armv7-unknown-linux-gnueabihf",
+                    "-march=armv7-a",
+                    "-mfloat-abi=hard",
+                    "-c",
+                    str(probe_ll),
+                    "-o",
+                    str(tmpdir / "probe.o"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if probe.returncode != 0:
+                first_err = (probe.stderr.strip().splitlines() or ["<no stderr>"])[0]
+                self.skipTest(
+                    f"clang at {clang_bin} cannot compile emitted armv7a IR: {first_err}"
+                )
+            out_a = tmpdir / "libarmv7a.a"
+            out = subprocess.check_output(
+                [
+                    str(CORE_BIN),
+                    "compile-static-lib",
+                    "canonical",
+                    "--arch",
+                    "armv7a",
+                    "--clang-bin",
+                    clang_bin,
+                    "-o",
+                    str(out_a),
+                ],
+                text=True,
+            )
+            self.assertIn("ELF32 ET_REL EM_ARM", out)
+            self.assertTrue(out_a.exists())
+            self.assertEqual(out_a.read_bytes()[:8], b"!<arch>\n")
 
     def test_05_wasm32_scalar_default_and_explicit_simd128(self) -> None:
         wasm_scalar = subprocess.check_output(

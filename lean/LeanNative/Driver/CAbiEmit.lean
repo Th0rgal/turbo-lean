@@ -35,7 +35,7 @@ def maxAddr (w : ArchWidth) : Nat := w.addrLimit - 1
 
 /-- `TargetArch` selects the C99 pointer width used by slice typedefs and static asserts. -/
 def ofTargetArch : TargetArch → ArchWidth
-  | .wasm32 | .thumbv6m | .thumbv8mMain | .riscv32imac => .bits32
+  | .armv7a | .wasm32 | .thumbv6m | .thumbv8mMain | .riscv32imac => .bits32
   | _ => .bits64
 
 end ArchWidth
@@ -773,6 +773,7 @@ private def checkMachOLoadCmds (b : ByteArray) (limit : Nat) : Nat → Nat → O
     These checks are not a complete object/linker or runtime validation.
     - `.x86_64` -> ELF64 (`\x7fELF\x02\x01`, `>= 64` bytes), `e_type == 1` (`ET_REL`), `e_machine == 0x3E` (`EM_X86_64`)
     - `.arm64` / `.androidArm64` -> ELF64 (`\x7fELF\x02\x01`, `>= 64` bytes), `e_type == 1` (`ET_REL`), `e_machine == 0xB7` (`EM_AARCH64`)
+    - `.armv7a` -> ELF32 (`\x7fELF\x01\x01`, `>= 52` bytes), `e_type == 1` (`ET_REL`), `e_machine == 0x28` (`EM_ARM`)
     - `.macosArm64` -> Mach-O 64-bit (`0xFEEDFACF`, `>= 32` bytes), `cputype == 0x0100000C` (`CPU_TYPE_ARM64`),
       `filetype == 1` (`MH_OBJECT`), `LC_BUILD_VERSION` (`cmd == 0x32`) with `platform == 1` (`PLATFORM_MACOS`)
     - `.iosArm64` -> Mach-O 64-bit (`0xFEEDFACF`, `>= 32` bytes), `cputype == 0x0100000C`, `filetype == 1` (`MH_OBJECT`),
@@ -803,6 +804,15 @@ def verifyObjectBytesForTarget (arch : TargetArch) (b : ByteArray) : Bool × Str
       else if etype != 1 then (false, s!"expected ELF relocatable object e_type=1 (ET_REL), got {etype}")
       else if mach != 0xB7 then (false, s!"expected ELF e_machine=0xB7 (EM_AARCH64), got {mach}")
       else (true, "ELF64 ET_REL EM_AARCH64; OS/ABI not verified")
+    | .armv7a =>
+      let isElf32 := b.size >= 52 && b.get! 0 == 0x7F && b.get! 1 == 0x45 &&
+        b.get! 2 == 0x4C && b.get! 3 == 0x46 && b.get! 4 == 1 && b.get! 5 == 1
+      let etype := readU16LE b 16
+      let mach := readU16LE b 18
+      if !isElf32 then (false, "expected ELF32 little-endian header (>= 52 bytes)")
+      else if etype != 1 then (false, s!"expected ELF relocatable object e_type=1 (ET_REL), got {etype}")
+      else if mach != 0x28 then (false, s!"expected ELF e_machine=0x28 (EM_ARM), got {mach}")
+      else (true, "ELF32 ET_REL EM_ARM; OS/ABI not verified")
     | .macosArm64 | .iosArm64 | .iosSimArm64 =>
       let magic := readU32LE b 0
       let cputype := readU32LE b 4
@@ -849,6 +859,28 @@ def verifyObjectBytesForTarget (arch : TargetArch) (b : ByteArray) : Bool × Str
       else if mach != 0xF3 then (false, s!"expected ELF e_machine=0xF3 (EM_RISCV), got {mach}")
       else (true, "ELF32 ET_REL EM_RISCV")
     | _ => (false, s!"unsupported binary object verification target: {arch.triple}")
+
+/-- Synthetic 52-byte ELF32 `ET_REL` header (little-endian `e_machine` at byte 18)
+    for object-format pins. `.armv7a`'s positive/negative pins ride these bytes
+    because the pinned Lean-toolchain clang ships no 32-bit Arm backend; the
+    real-object leg lives in `scripts/test_p0_trust_boundary.py` behind a probe
+    of the resolved clang, and the same synthetic bytes are cross-checked against
+    the existing `.thumbv6m`/`.riscv32imac` ELF32 arms below so the header layout
+    is pinned by arms that predate `.armv7a`. -/
+private def syntheticElf32RelHeader (machine : UInt16) : ByteArray :=
+  ByteArray.mk <|
+    #[0x7F, 0x45, 0x4C, 0x46, 1, 1, 1, 0,
+      0, 0, 0, 0, 0, 0, 0, 0,
+      1, 0, machine.toUInt8, (machine >>> 8).toUInt8] ++
+    (List.replicate 32 (0 : UInt8)).toArray
+
+#guard (verifyObjectBytesForTarget .armv7a (syntheticElf32RelHeader 0x28)).fst
+#guard !(verifyObjectBytesForTarget .armv7a (syntheticElf32RelHeader 0xF3)).fst
+#guard !(verifyObjectBytesForTarget .armv7a (syntheticElf32RelHeader 0x3E)).fst
+#guard (verifyObjectBytesForTarget .thumbv6m (syntheticElf32RelHeader 0x28)).fst
+#guard (verifyObjectBytesForTarget .riscv32imac (syntheticElf32RelHeader 0xF3)).fst
+#guard !(verifyObjectBytesForTarget .riscv32imac (syntheticElf32RelHeader 0x28)).fst
+#guard (ArchWidth.ofTargetArch .armv7a).ptrBytes == 4
 
 /-- Require exactly one complete non-index member equal to the compiled object.
     Parse the whole archive: substrings, trailing junk and extra objects fail. -/
