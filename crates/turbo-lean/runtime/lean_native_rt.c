@@ -52,6 +52,9 @@ LEAN_EXPORT lean_obj_res lean_native_rt_uint32_to_nat(uint32_t a0);
 LEAN_EXPORT lean_obj_res lean_native_rt_mk_empty_byte_array(b_lean_obj_arg a0);
 LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_empty(void);
 LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_borrowed(b_lean_obj_arg a0, lean_obj_arg a1);
+LEAN_EXPORT uint64_t lean_native_rt_expr_mk_data(uint64_t a0, lean_obj_arg a1, uint32_t a2, uint8_t a3, uint8_t a4, uint8_t a5, uint8_t a6);
+LEAN_EXPORT uint64_t lean_native_rt_level_mk_data(uint64_t a0, lean_obj_arg a1, uint8_t a2, uint8_t a3);
+LEAN_EXPORT uint64_t lean_native_rt_expr_mk_app_data(uint64_t a0, uint64_t a1);
 
 LEAN_EXPORT lean_obj_res lean_native_rt_box(size_t a0) { return lean_box(a0); }
 LEAN_EXPORT size_t lean_native_rt_unbox(b_lean_obj_arg a0) { return lean_unbox(a0); }
@@ -98,6 +101,9 @@ LEAN_EXPORT lean_obj_res lean_native_rt_uint32_to_nat(uint32_t a0) { return lean
 LEAN_EXPORT lean_obj_res lean_native_rt_mk_empty_byte_array(b_lean_obj_arg a0) { return lean_mk_empty_byte_array(a0); }
 LEAN_EXPORT lean_obj_res lean_native_rt_byte_array_empty(void) { return lean_mk_empty_byte_array(lean_box(0)); }
 LEAN_EXPORT lean_obj_res lean_native_rt_panic_fn_borrowed(b_lean_obj_arg a0, lean_obj_arg a1) { return lean_panic_fn_borrowed(a0, a1); }
+LEAN_EXPORT uint64_t lean_native_rt_expr_mk_data(uint64_t a0, lean_obj_arg a1, uint32_t a2, uint8_t a3, uint8_t a4, uint8_t a5, uint8_t a6) { if (!lean_is_scalar(a1) || lean_unbox(a1) >= ((size_t)1 << 20) || (a3 | a4 | a5 | a6) > 1) lean_internal_panic("lean_native_rt_expr_mk_data: argument out of range"); return (a0 & 0xffffffffULL) | ((uint64_t)(a2 < 255 ? a2 : 255) << 32) | ((uint64_t)a3 << 40) | ((uint64_t)a4 << 41) | ((uint64_t)a5 << 42) | ((uint64_t)a6 << 43) | ((uint64_t)lean_unbox(a1) << 44); }
+LEAN_EXPORT uint64_t lean_native_rt_level_mk_data(uint64_t a0, lean_obj_arg a1, uint8_t a2, uint8_t a3) { if (!lean_is_scalar(a1) || lean_unbox(a1) >= ((size_t)1 << 24) || (a2 | a3) > 1) lean_internal_panic("lean_native_rt_level_mk_data: argument out of range"); return (a0 & 0xffffffffULL) | ((uint64_t)a2 << 32) | ((uint64_t)a3 << 33) | ((uint64_t)lean_unbox(a1) << 40); }
+LEAN_EXPORT uint64_t lean_native_rt_expr_mk_app_data(uint64_t a0, uint64_t a1) { uint64_t df = (a0 >> 32) & 0xff, da = (a1 >> 32) & 0xff; uint64_t d = df < da ? da : df; if (d > 254) d = 254; uint64_t rf = a0 >> 44, ra = a1 >> 44; return (lean_uint64_mix_hash(a0, a1) & 0xffffffffULL) | ((d + 1) << 32) | ((a0 | a1) & 0x00000f0000000000ULL) | ((rf < ra ? ra : rf) << 44); }
 
 #ifdef __cplusplus
 }

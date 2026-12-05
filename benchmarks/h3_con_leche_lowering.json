@@ -23,28 +23,28 @@
       "proved_arr": 270,
       "proved_closure": 1664,
       "proved_str": 41,
-      "proved_lib": 278,
-      "lowered_unproved": 34809,
-      "rejected": 921,
+      "proved_lib": 283,
+      "lowered_unproved": 34844,
+      "rejected": 881,
       "mutual_cycle": 96,
       "timeout": 0
     },
-    "lowered": 40561,
+    "lowered": 40601,
     "rejected_buckets": {
       "string": 0,
       "signed_int": 0,
       "big_nat": 0,
       "closure_pap": 220,
       "erased_arg": 122,
-      "non_scalar_object": 503,
-      "external_call": 12,
+      "non_scalar_object": 464,
+      "external_call": 11,
       "reset_reuse": 0,
       "other": 64
     },
     "top_reasons": [
       {
         "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 304
+        "declarations": 265
       },
       {
         "reason": "[lean-native] Unsupported partial application (`_`) of an unknown target",
@@ -72,7 +72,7 @@
       },
       {
         "reason": "[lean-native] Unsupported external or non-scalar call `_` in Stage 1B",
-        "declarations": 12
+        "declarations": 11
       },
       {
         "reason": "[lean-native] Unsupported scalar field mutation: constructor of the heap object is not statically known (C1.2)",
@@ -113,28 +113,28 @@
       "proved_arr": 270,
       "proved_closure": 1664,
       "proved_str": 41,
-      "proved_lib": 278,
-      "lowered_unproved": 7822,
-      "rejected": 921,
+      "proved_lib": 283,
+      "lowered_unproved": 7857,
+      "rejected": 881,
       "mutual_cycle": 96,
       "timeout": 0
     },
-    "lowered": 13398,
+    "lowered": 13438,
     "rejected_buckets": {
       "string": 0,
       "signed_int": 0,
       "big_nat": 0,
       "closure_pap": 220,
       "erased_arg": 122,
-      "non_scalar_object": 503,
-      "external_call": 12,
+      "non_scalar_object": 464,
+      "external_call": 11,
       "reset_reuse": 0,
       "other": 64
     },
     "top_reasons": [
       {
         "reason": "[lean-native] Unsupported non-scalar argument of type `_`",
-        "declarations": 304
+        "declarations": 265
       },
       {
         "reason": "[lean-native] Unsupported partial application (`_`) of an unknown target",
@@ -162,7 +162,7 @@
       },
       {
         "reason": "[lean-native] Unsupported external or non-scalar call `_` in Stage 1B",
-        "declarations": 12
+        "declarations": 11
       },
       {
         "reason": "[lean-native] Unsupported scalar field mutation: constructor of the heap object is not statically known (C1.2)",
@@ -199,14 +199,14 @@
     "census_computational": 1875,
     "named_computational": 1845,
     "attributed": 1826,
-    "fully_lowered": 1404,
+    "fully_lowered": 1408,
     "fully_proved": 111,
     "fully_proved_with_nat": 147,
     "fully_proved_with_nat_arr": 179,
     "fully_proved_with_nat_arr_closure": 213,
     "fully_proved_with_runtime_shims": 218,
     "fully_proved_with_lib": 236,
-    "partly_lowered": 315,
+    "partly_lowered": 311,
     "unattributed_lcnf_declarations": 31517
   },
   "per_module": {
@@ -1404,9 +1404,9 @@
       "proved_arr": 13,
       "proved_closure": 0,
       "proved_str": 2,
-      "proved_lib": 8,
-      "lowered_unproved": 238,
-      "rejected": 111,
+      "proved_lib": 13,
+      "lowered_unproved": 273,
+      "rejected": 71,
       "mutual_cycle": 0,
       "timeout": 0
     },
@@ -34331,12 +34331,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_11",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_12",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.PinEntry.value._closed_13",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_14",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34351,12 +34361,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_17",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_18",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.PinEntry.value._closed_19",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_20",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34371,6 +34396,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_23",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_24",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -34381,12 +34411,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_26",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_27",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.PinEntry.value._closed_28",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_29",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34406,6 +34446,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_32",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_33",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -34416,12 +34461,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_35",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_36",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.PinEntry.value._closed_37",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_38",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34446,12 +34501,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_42",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_43",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.PinEntry.value._closed_44",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_45",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34466,12 +34531,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_48",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_5",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.PinEntry.value._closed_6",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.PinEntry.value._closed_7",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.PinEntry.value._closed_8",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34761,12 +34841,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.exprT",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.PinGen.exprT._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.exprT._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.exprT._closed_2",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -34991,12 +35081,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.levelListE._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.levelT",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.PinGen.levelT._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.levelT._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.levelT._closed_2",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -35021,6 +35126,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_4",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
@@ -35029,6 +35139,11 @@
       "name": "ConLeche.PinGen.loadPinsFromTexts._lam_0._closed_6",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.nameT",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
     },
     {
       "name": "ConLeche.PinGen.nameT._closed_0",
@@ -35042,6 +35157,11 @@
     },
     {
       "name": "ConLeche.PinGen.nameT._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.nameT._closed_3",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -35211,12 +35331,22 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.quoteName._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.quoteName._closed_3",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.quoteName._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.quoteName._closed_5",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -35231,12 +35361,27 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.quoteName._closed_8",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.refExpr",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "ConLeche.PinGen.refExpr._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
     },
     {
       "name": "ConLeche.PinGen.refExpr._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.refExpr._closed_2",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -35326,7 +35471,17 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "ConLeche.PinGen.spliceDump._closed_7",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.spliceDump._closed_8",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.spliceDump._closed_9",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -35341,7 +35496,22 @@
       "status": "proved"
     },
     {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_2",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "ConLeche.PinGen.spliceOpDump._closed_6",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "ConLeche.PinGen.spliceOpDump._closed_7",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },
@@ -203256,6 +203426,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.ConLeche.PinGen.spliceOpDump.spec_3._closed_1",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.levelListE.spec_0.spec_0._closed_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
@@ -203274,6 +203449,11 @@
       "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.levelListE.spec_0.spec_0._closed_3",
       "module": "ConLeche.PinGen.Dump",
       "status": "proved"
+    },
+    {
+      "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.PinGen.levelListE.spec_0.spec_0._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
     },
     {
       "name": "_private.Init.Data.Array.Basic.0.Array.foldrMUnsafe.fold._at_.List.foldrTR._at_.ConLeche.strLitToConstructor.spec_0.spec_0",
@@ -203586,6 +203766,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.«_aux_ConLeche_PinGen_Dump___elabRules_ConLeche_PinGen_command#load_natop_pins_,,_1».spec_2._closed_4",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Array.Basic.0.Array.mapMUnsafe.map._at_.ConLeche.PinGen.«_aux_ConLeche_PinGen_Dump___elabRules_ConLeche_PinGen_command#load_natop_pins_,,_1».spec_2._closed_5",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
@@ -203821,6 +204006,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.assemble.spec_0._redArg._closed_0",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "proved_lib"
+    },
+    {
       "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.assemble.spec_0._redArg._closed_1",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
@@ -203926,6 +204116,11 @@
       "status": "lowered_unproved"
     },
     {
+      "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.loadPinsFromTexts.spec_2._redArg",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
       "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.spliceOpDump.spec_0",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
@@ -203967,6 +204162,11 @@
     },
     {
       "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.spliceOpDump.spec_2._redArg._closed_6",
+      "module": "ConLeche.PinGen.Dump",
+      "status": "lowered_unproved"
+    },
+    {
+      "name": "_private.Init.Data.Range.Basic.0.Std.Legacy.Range.forIn'.loop._at_.ConLeche.PinGen.spliceOpDump.spec_2._redArg._closed_7",
       "module": "ConLeche.PinGen.Dump",
       "status": "lowered_unproved"
     },

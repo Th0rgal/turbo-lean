@@ -25,6 +25,10 @@
 10. H3.2-PANIC: `panic_fn_borrowed` (messages off via `lean_set_panic_messages(false)`) returns
    its borrowed default with one more reference (object) or unchanged (`lean_box(3)`), and consumes
    the owned message.
+11. H3.2-EXPRDATA: the derived `lean_native_rt_{expr_mk_data,level_mk_data,expr_mk_app_data}` (no
+   `lean.h` prototype; built from `lean_unbox` / `lean_uint64_mix_hash`) agree with the exported
+   `libleanshared` symbols they replace (`exported`, checked with `nm -D`) on a fixed pseudo-random
+   differential (in-range arguments, depth edges `0/254/255`).
 
 `--self-test` plants a signature mismatch and a missing helper and requires both to fail.
 """
@@ -63,6 +67,14 @@ PROBE_C = r"""
 #include <string.h>
 void lean_initialize_runtime_module(void);
 lean_obj_res lean_system_platform_nbits(lean_obj_arg);
+uint64_t lean_expr_mk_data(uint64_t, lean_obj_arg, uint32_t, uint8_t, uint8_t, uint8_t, uint8_t);
+uint64_t lean_level_mk_data(uint64_t, lean_obj_arg, uint8_t, uint8_t);
+uint64_t lean_expr_mk_app_data(uint64_t, uint64_t);
+static uint64_t probe_rnd_s = 88172645463325252ULL;
+static uint64_t probe_rnd(void) {
+  probe_rnd_s ^= probe_rnd_s << 13; probe_rnd_s ^= probe_rnd_s >> 7; probe_rnd_s ^= probe_rnd_s << 17;
+  return probe_rnd_s;
+}
 %(protos)s
 int main(void) {
   lean_initialize_runtime_module();
@@ -135,6 +147,28 @@ int main(void) {
   if (!lean_is_exclusive(pd)) return 29;
   lean_dec(pd);
   if (lean_native_rt_panic_fn_borrowed(lean_box(3), lean_mk_string("probe")) != lean_box(3)) return 30;
+  for (int i = 0; i < 200000; i++) {
+    uint64_t h = probe_rnd(), fl = probe_rnd();
+    size_t l = probe_rnd() %% ((size_t)1 << 20), dp = probe_rnd() %% ((size_t)1 << 24);
+    uint32_t d = (i %% 3 == 0) ? (uint32_t)(probe_rnd() %% 300) : (uint32_t)probe_rnd();
+    uint8_t a = fl & 1, b = (fl >> 1) & 1, c2 = (fl >> 2) & 1, e = (fl >> 3) & 1;
+    if (i == 0) { l = ((size_t)1 << 20) - 1; dp = ((size_t)1 << 24) - 1; }
+    if (lean_native_rt_expr_mk_data(h, lean_box(l), d, a, b, c2, e) !=
+        lean_expr_mk_data(h, lean_box(l), d, a, b, c2, e)) return 31;
+    if (lean_native_rt_level_mk_data(h, lean_box(dp), a, b) != lean_level_mk_data(h, lean_box(dp), a, b))
+      return 32;
+    uint64_t f = probe_rnd(), x = probe_rnd();
+    if (i %% 2 == 0) {
+      f = lean_expr_mk_data(f, lean_box(probe_rnd() %% ((size_t)1 << 20)), (uint32_t)(probe_rnd() %% 256), a, b, c2, e);
+      x = lean_expr_mk_data(x, lean_box(probe_rnd() %% ((size_t)1 << 20)), (uint32_t)(probe_rnd() %% 256), e, c2, b, a);
+    }
+    if (lean_native_rt_expr_mk_app_data(f, x) != lean_expr_mk_app_data(f, x)) return 33;
+  }
+  uint64_t edges[3] = {0, 254, 255};
+  for (int i = 0; i < 3; i++)
+    for (int j = 0; j < 3; j++)
+      if (lean_native_rt_expr_mk_app_data(edges[i] << 32, edges[j] << 32) !=
+          lean_expr_mk_app_data(edges[i] << 32, edges[j] << 32)) return 34;
   puts("ABI_PROBE_OK");
   return 0;
 }
@@ -260,6 +294,15 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         if missing:
             fail(f"shim symbols not defined: {missing}")
         done.append(f"nm {len(defined)} T symbols")
+        exported = [e["exported"] for e in derived if "exported" in e]
+        if exported:
+            dyn = subprocess.run(["nm", "-D", "--defined-only", str(lib / "libleanshared.so")], check=True,
+                                 capture_output=True, text=True).stdout
+            dyn_t = {ln.split()[-1] for ln in dyn.splitlines() if " T " in ln}
+            gone = [s for s in exported if s not in dyn_t]
+            if gone:
+                fail(f"derived shims replace symbols libleanshared does not export: {gone}")
+            done.append(f"nm -D {len(exported)} exported")
         protos = "\n".join(ln for ln in shim.splitlines()
                            if ln.startswith("LEAN_EXPORT") and ln.endswith(");"))
         probe = Path(td, "probe.c")

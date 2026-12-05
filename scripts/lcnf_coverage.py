@@ -128,6 +128,9 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # inadmissible slot was a proof (`ByteArray.Iterator.curr'`/`next'`, `it.hasNext = true`) now lower
 # (1357 -> 1355 rejected). They are not covered by `lowerRealLCNFDecl_sound` and count as
 # `lowered_unproved` (282 -> 284, ceiling 282 -> 284); c1, c2 and the proved floors are unchanged.
+# H3.2-EXPRDATA (Slice 29): `Lean.Expr.mkData` / `Level.mkData` / `Expr.mkAppData` lower to derived
+# runtime shims. No `std_init_data`, c1 or c2 declaration calls them, so every count and the ceiling
+# are unchanged (1355 rejected, 284 lowered_unproved); only the bridge source digest moves.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
@@ -222,9 +225,9 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
     "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "c0ec07d320bc90c659cbe0da81cb57204ea3043d6869ba6176f8869201995dd0",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "620c467cc88626bea2cac0175bbef2ccc4ccc6a2d56032e0046981b13eddef5c",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "90f8c245fef2af4a2467cf3b1fef30ef1abcc39562a48e5a7c65130c8b0a62e3",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "d9a34275e901432f46f1f841605bad521245dad815c609fd4961a5f968ec1bc2",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "751a454a53832299fba86b4f43efdcc29a8ebf607642676ff8ca1b3b48406b98",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "6947652d3c11fa1b54c8f4790faff6c56cb2b68f9c7c4da0f6df70a1ae69dfc1",

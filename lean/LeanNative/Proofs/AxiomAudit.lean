@@ -26,6 +26,7 @@ import LeanNative.Proofs.H3.PapClosed
 import LeanNative.Proofs.H3.ReprNameBridge
 import LeanNative.Proofs.H3.ConvBaEmptyBridge
 import LeanNative.Proofs.H3.PanicBridge
+import LeanNative.Proofs.H3.ExprDataBridge
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.StrBridge
@@ -1498,6 +1499,46 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_default_rejected
   , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_msg_rejected
   , ``LeanNative.Proofs.H3.PanicBridge.panicFn_arity_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataSym_find_shim
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ExprDataBridge.funcsRel_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.lowerRealLCNFDecl_sound_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.rtPanicBridgeFuncTable_exprdata_none
+  , ``LeanNative.Proofs.H3.ExprDataBridge.funcsRel_rt_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.lowerRealLCNFDecl_sound_rt_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.rtExprDataBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ExprDataBridge.lowerRealLCNFDecl_sound_lib_rt_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataLCNF_closed
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataLCNF_shims
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataSig
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataCallArity_exact
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_admit_exact
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_spec
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_spec
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkAppData_spec
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_pure
+  , ``LeanNative.Proofs.H3.ExprDataBridge.edFlag_le_one
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_bit_hi
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_mask_bit
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_m32
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_m255
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_m1
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_mflags
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_toNat_le_one
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_fields
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_fields
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_app_mid
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkAppData_depth
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_range_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_flag_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_range_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_arity_rejected
   , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_not_allowBoxed
   , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_embedded
   , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_ret
@@ -1559,7 +1600,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_type_former
   ]
 
-#guard auditedTheoremNames.length == 1597
+#guard auditedTheoremNames.length == 1637
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
