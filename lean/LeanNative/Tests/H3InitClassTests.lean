@@ -154,7 +154,7 @@ def factOf (ext : Bool) (sym : Option String) (impl : Option Name) (lcnf : Bool)
       (``Array.foldl, .leanBody), (``Array.push, .tableEntry), (``Array.size, .tableEntry),
       (``Array.mapM, .unsupported), (``Lean.Name.hash, .unsupported),
       (``String.append, .tableEntry), (``String.length, .tableEntry), (``Bool.and, .unsupported),
-      (``Prod.fst, .unsupported), (``ByteArray.push, .unsupported)] do
+      (``Prod.fst, .unsupported), (``ByteArray.push, .tableEntry), (``ByteArray.get!, .unsupported)] do
     expectClass c cls
 
 /-! ## Kernel-checked classifier facts -/

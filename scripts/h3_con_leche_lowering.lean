@@ -134,7 +134,8 @@ partial def callsStrRuntime (c : Code .impure) : Bool :=
       (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
       (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
       (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome ||
-      (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
+      (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome
   match c with
   | .let d k =>
     (match d.value with

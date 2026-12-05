@@ -7,6 +7,7 @@ import LeanNative.Runtime.ReprNameLowering
 import LeanNative.Runtime.ConvBaEmptyLowering
 import LeanNative.Runtime.PanicLowering
 import LeanNative.Runtime.ExprDataLowering
+import LeanNative.Runtime.BaStrLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -302,6 +303,64 @@ def normalizeEmbeddedSliceGetBang (u2n : Std.HashMap Lean.FVarId Lean.FVarId)
   let eligible := gbUses.foldl (fun acc f => if otherUses.contains f then acc else acc.insert f) ({} : Lean.FVarIdSet)
   return (normalizeEmbeddedSliceGetBangAux eligible u2n natFVars code).run' 0
 
+private def mkFreshSliceIsEmptyFVarId : StateM Nat Lean.FVarId := do
+  let idx ← get
+  set (idx + 1)
+  return ⟨Lean.Name.num `_ln_slice_isempty idx⟩
+
+/-- H3.2-BA-STR-PTR (Slice 33): when a `.sarray .i8` slice parameter is in scope (freestanding
+    embedded targets or Stage 1B zero-copy slice functions), rewrite `ByteArray.isEmpty arr` on
+    a slice `FVarId` into `let _len := ByteArray.usize arr; let _z := (0 : usize); USize.decEq _len _z`
+    so it lowers to a zero-copy `.sarrayLen` comparison against `0` without calling a boxed runtime shim. -/
+partial def normalizeSliceByteArrayIsEmptyAux (sliceFVars : Lean.FVarIdSet) :
+    Lean.Compiler.LCNF.Code .impure → StateM Nat (Lean.Compiler.LCNF.Code .impure)
+  | .let decl k => do
+    let k' ← normalizeSliceByteArrayIsEmptyAux sliceFVars k
+    match decl.value with
+    | .fap fn #[.fvar arrFVar] himp =>
+      if fn == ``ByteArray.isEmpty && decl.type == ImpureType.uint8 && sliceFVars.contains arrFVar then
+        let lenFVar ← mkFreshSliceIsEmptyFVarId
+        let zeroFVar ← mkFreshSliceIsEmptyFVarId
+        let lenDecl : Lean.Compiler.LCNF.LetDecl .impure := {
+          fvarId := lenFVar, binderName := `_len, type := ImpureType.usize,
+          value := .fap ``ByteArray.usize #[.fvar arrFVar] himp
+        }
+        let zeroDecl : Lean.Compiler.LCNF.LetDecl .impure := {
+          fvarId := zeroFVar, binderName := `_z, type := ImpureType.usize,
+          value := .lit (.usize 0)
+        }
+        let cmpDecl : Lean.Compiler.LCNF.LetDecl .impure := {
+          decl with value := .fap ``USize.decEq #[.fvar lenFVar, .fvar zeroFVar] himp
+        }
+        return .let lenDecl (.let zeroDecl (.let cmpDecl k'))
+      else
+        return .let decl k'
+    | _ => return .let decl k'
+  | .jp decl k => do
+    let val' ← normalizeSliceByteArrayIsEmptyAux sliceFVars decl.value
+    let k' ← normalizeSliceByteArrayIsEmptyAux sliceFVars k
+    return .jp (Lean.Compiler.LCNF.FunDecl.mk decl.fvarId decl.binderName decl.params decl.type val') k'
+  | .cases c => do
+    let alts' : Array (Lean.Compiler.LCNF.Alt .impure) ← c.alts.mapM fun alt => do
+      match alt with
+      | .ctorAlt info code h => return Alt.ctorAlt info (← normalizeSliceByteArrayIsEmptyAux sliceFVars code) h
+      | .default code => return Alt.default (← normalizeSliceByteArrayIsEmptyAux sliceFVars code)
+      | .alt _ _ _ h => nomatch h
+    return .cases (c.updateAlts alts')
+  | .inc x n c p k h => return .inc x n c p (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .dec x n c p o k h => return .dec x n c p o (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .del x k h => return .del x (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .oset x i y k h => return .oset x i y (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .uset x i y k h => return .uset x i y (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .sset x i o y t k h => return .sset x i o y t (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .setTag x i k h => return .setTag x i (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | .fun d k h => return .fun d (← normalizeSliceByteArrayIsEmptyAux sliceFVars k) h
+  | code => return code
+
+def normalizeSliceByteArrayIsEmpty (sliceFVars : Lean.FVarIdSet)
+    (c : Lean.Compiler.LCNF.Code .impure) : Lean.Compiler.LCNF.Code .impure :=
+  if sliceFVars.isEmpty then c else (normalizeSliceByteArrayIsEmptyAux sliceFVars c).run' 0
+
 /-- H3.2-PANIC: does `code` `unbox` `x`? In impure IR a scalar `α` reaches `panicCore` boxed and its
     `tobj` result is `unbox`ed, so this is the fail-closed scalar-`α` detector. -/
 partial def codeUnboxes (x : Lean.FVarId) : Lean.Compiler.LCNF.Code .impure → Bool
@@ -445,6 +504,20 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.strCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: result `{reprStr retTy}` " ++
             s!"is not `{reprStr (LeanNative.Runtime.strCalleeRetTy r)}`")
+      -- H3.2-BA-STR-PTR (Slice 33): exact runtime arity, trailing erased proof presence when
+      -- required (`String.ofByteArray`, `String.decodeChar`/`Pos.Raw.get'`, `String.Pos.next`/`Pos.Raw.next'`),
+      -- and exact LNIR return type (`.taggedPtr` for `Pos.next`, never unboxed `.i64`).
+      if let some r := LeanNative.Runtime.baStrSymOfLCNFName? fn then
+        let lastArgIsErased := match args.back? with
+          | some a => !RealLCNFBridge.isRuntimeArg a
+          | none => false
+        if !LeanNative.Runtime.baStrCallArgsOk fn args.size nRt lastArgIsErased then
+          throwError (s!"[lean-native] Unsupported `ByteArray`/`String` runtime call `{fn}`: " ++
+            s!"{args.size} total ({nRt} runtime) arguments, C arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if retTy != LeanNative.Runtime.baStrCalleeRetTy r then
+          throwError (s!"[lean-native] Unsupported `ByteArray`/`String` runtime call `{fn}`: " ++
+            s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.baStrCalleeRetTy r)}`")
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type
@@ -753,6 +826,21 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
       if !sliceInScope && !localCallees.any (fun (n, _) => n == fn) then
         localCallees := localCallees ++ [(fn, sym)]
         erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-BA-STR-PTR (Slice 33): hosted `ByteArray`/`String` shims gated on exact impure signature
+  -- `(isErased, borrow)` shape, expected `InitReason`, non-freestanding target, and `!sliceInScope`
+  -- for every `ByteArray`-involving entry. Only the three proof-bearing ops enter `erasedDropCallees`.
+  for fn in calleeSeeds do
+    if let some r := LeanNative.Runtime.baStrSymOfLCNFName? fn then
+      let targetOk := !st.arch.isFreestandingEmbedded &&
+        (!LeanNative.Runtime.baStrNeedsBoxedBa r || !sliceInScope)
+      if targetOk && !localCallees.any (fun (n, _) => n == fn) then
+        let paramInfo? ← (do
+          let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+          pure (some (sig.params.toList.map fun p => (p.type.isErased, p.borrow))))
+        if let some sym := LeanNative.Runtime.baStrCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
+          localCallees := localCallees ++ [(fn, sym)]
+          if LeanNative.Runtime.baStrHasTrailingErasedProof r then
+            erasedDropCallees := erasedDropCallees ++ [fn]
   let mut papTargets : List (Lean.Name × Nat × Nat) := []
   if st.allowClosures then
     for r in LeanNative.Runtime.ClosureRtSym.all do
@@ -1311,9 +1399,14 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       -- H3.2-P1: fuse admitted `ptrAddrUnsafe`/`USize.decEq` triples (trusted pre-pass).
       -- H3.2-PANIC-DEFAULTS: fuse `panicCore` calls on a `cidx = 0` nullary default (trusted pre-pass).
       let rawC := PanicNullaryFusion.fusePanicNullaryCode {} (PtrEqFusion.fusePtrEqCode rawC0)
+      let baSliceFVars : Lean.FVarIdSet := paramTypeMap.foldl (fun acc (fv, ty) =>
+        if ty == .sarray .i8 then acc.insert fv else acc) {}
+      let rawC1 := if !arch.isWasm && !baSliceFVars.isEmpty then
+        normalizeSliceByteArrayIsEmpty baSliceFVars rawC
+      else rawC
       let c ← if arch.isFreestandingEmbedded then
-        normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC
-      else pure rawC
+        normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC1
+      else pure rawC1
       let decl : Lean.Compiler.LCNF.Decl .impure := { decl with params := normParams, value := .code c }
       if let some intrExpr := tryLowerGfSimdIntrinsic env decl.name paramIds retTy paramTypesList then
         let retVar ← freshBridgeVar retTy

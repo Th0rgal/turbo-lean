@@ -2134,6 +2134,61 @@ Measured on pinned `con-leche` (onto Slice 31 `80f3133c`):
   floor ratcheted 134 → 136) and `lowered_unproved` 285 → 298 (+13, ceiling 285 → 298); c1 and c2
   are unchanged.
 
+**Slice 33 (`H3.2-BA-STR-PTR`, 0 protected files).** Admits nine hosted `ByteArray` and `String`
+runtime shims in sibling family `Runtime/BaStrRuntime.lean` / `Runtime/BaStrLowering.lean` (keeping
+`BaSym`/`StrSym` and all six protected files unchanged; every heap return is a `ByteArray` `tag = 248`
+or `String` `tag = 249` strictly above `LeanMaxCtorTag = 243`, released safely via `@lean_dec_ref_cold`):
+
+1. **Five direct exported `libleanshared` forwarders** (all verified `T` in `nm -D libleanshared.so`):
+   - `ByteArray.push` → `lean_byte_array_push(lean_obj_arg, uint8_t) → lean_obj_res` (`lean.h:1310`,
+     borrows `[false, false]`).
+   - `String.toUTF8` → `lean_string_to_utf8(b_lean_obj_arg) → lean_obj_res` (borrows `[true]`; strips
+     the trailing NUL terminator, verified live on `""` and multibyte UTF-8).
+   - `ByteArray.copySlice` → `lean_byte_array_copy_slice(b_lean_obj_arg, lean_obj_arg ×4, uint8_t) → lean_obj_res`
+     (exact borrows `[true, false, false, false, false, false]`; unblocks `lean_body` `ByteArray.extract`).
+   - `ByteArray.validateUTF8` → `lean_string_validate_utf8(b_lean_obj_arg) → uint8_t` (borrows `[true]`;
+     unblocks `lean_body` `String.validateUTF8`).
+   - `String.ofByteArray` → `lean_string_from_utf8_unchecked(lean_obj_arg) → lean_obj_res` (drops
+     trailing erased proof `isValidUTF8 : lcErased` via `erasedDropCallees`; unblocks `String.fromUTF8!`).
+2. **Three thin C shims for `static inline` `lean.h` helpers** (checked mechanically by `sig_disagreements`):
+   - `ByteArray.set!` → `lean_native_rt_byte_array_set` calling `lean_byte_array_set` (`lean.h:1319`;
+     borrows `[false, true, false]`, OOB returns `a` unchanged).
+   - `String.decodeChar` / `String.Pos.Raw.get'` → `lean_native_rt_string_utf8_get_fast` calling
+     `lean_string_utf8_get_fast` (`lean.h:1463`; borrows `[true, true]` + required trailing erased
+     proof dropped via `erasedDropCallees`, returns `UInt32`).
+   - `String.Pos.next` / `String.Pos.Raw.next'` → `lean_native_rt_string_utf8_next_fast` calling
+     `lean_string_utf8_next_fast` (`lean.h:1481`; borrows `[true, true]` + required trailing erased
+     proof dropped via `erasedDropCallees`, returns `.taggedPtr` boxed `Nat`, never unboxed `i64`).
+3. **Target-split `ByteArray.isEmpty`**:
+   - Freestanding embedded targets and Stage 1B `.sarray .i8` slice functions rewrite `ByteArray.isEmpty`
+     via `normalizeSliceByteArrayIsEmpty` to zero-copy `ByteArray.usize` + `USize.decEq _ 0` (no heap,
+     no runtime call).
+   - Hosted Stage 1D (`!sliceInScope && !arch.isFreestandingEmbedded`) calls derived shim
+     `lean_native_rt_byte_array_is_empty(b_lean_obj_arg)` (`lean_sarray_size(a0) == 0 ? 1 : 0`,
+     comparing raw `size_t` to `0`, never a boxed `Nat` to raw `0`). All `ByteArray`-involving shims
+     enforce the `!sliceInScope && !arch.isFreestandingEmbedded` guard.
+
+`ptrAddrUnsafe` stays excluded by standing H3 policy; `String.toList` and `Array.get!Internal`
+remain deferred. `Proofs/H3/BaStrBridge.lean` proves 27 registered theorems (27/27 strict-proofs;
+`AxiomAudit`: 1,719 → 1,746; `CertChecker`; `ci_verify.sh`). `Tests/H3BaStrTests.lean` covers
+end-to-end lowering of all 9 items + `ByteArray.extract`/`String.fromUTF8!` + target-split
+`ByteArray.isEmpty` + killed mutants. `scripts/h3_runtime_sig_check.py` checks 46 `entries`,
+8 `derived`, and 4 `exported_forwarders` (58 `T` symbols, 8 `nm -D` exported symbols) with live C
+ABI probes across all 9 shims and `@lean_native_dec_obj` teardown.
+
+Measured on pinned `con-leche` (onto Slice 32 v2 `d0ca421f`):
+
+- `rejected`: 556 → 509 (-47; 0 rows lost, 0 regressions, `names_sha256` unchanged).
+- Newly lowered breakdown: `proved_str` 41 → 48 (+7), `proved_lib` 457 → 458 (+1),
+  `lowered_unproved` 34,969 → 35,008 (+39; 7,982 → 8,021 without pin tables). `proved` (3,343),
+  `proved_nat` (156), `proved_arr` (274), `proved_closure` (1,686), `mutual_cycle` (96) and
+  `timeout` (0) are unchanged.
+- source `fully_lowered`: 1,485 → 1,517 / 1,875 (+32), `fully_proved_with_runtime_shims`:
+  219 → 223 (+4), `fully_proved_with_lib`: 241 → 246 (+5), `partly_lowered`: 257 → 241 (-16).
+- Rejected buckets: `non_scalar_object` 286 → 240 (-46), `external_call` 10 → 9 (-1); others unchanged.
+- `std_init_data`: 2 declarations now lower (`rejected` 1,339 → 1,337) and move to
+  `lowered_unproved` (298 → 300, ceiling 298 → 300); c1, c2 and proved floors are unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
