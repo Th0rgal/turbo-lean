@@ -679,8 +679,17 @@ int main(void) {
     int rc = check_ctor_alloc_and_teardown(tag, nobjs, ssz, iter & 1, 1);
     if (rc != 0) return 50 + rc;
 
-    /* Lean-allocated List Char (lean_string_data), IO.Result.ok, IO.Error, ByteArray.mk/data -> dec_obj. */
-    lean_object *chars = lean_string_data(lean_mk_string("ab\xc3\xa9"));
+    /* Lean-allocated 3-node List Char (['a', 'b', 0xe9]; lean_string_data removed in v4.36.0),
+       IO.Result.ok, IO.Error, ByteArray.mk/data -> dec_obj. */
+    lean_object *c2 = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(c2, 0, lean_box_uint32(0xe9u));
+    lean_ctor_set(c2, 1, lean_box(0));
+    lean_object *c1 = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(c1, 0, lean_box_uint32('b'));
+    lean_ctor_set(c1, 1, c2);
+    lean_object *chars = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(chars, 0, lean_box_uint32('a'));
+    lean_ctor_set(chars, 1, c1);
     probe_llvm_dec_obj(chars, 1);
 
     lean_object *ok_res = lean_io_result_mk_ok(lean_mk_string("ok"));
