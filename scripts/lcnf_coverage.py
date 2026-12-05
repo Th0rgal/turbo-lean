@@ -123,13 +123,18 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # `@&bs` reaches only `ByteArray.size`/`get!` and the borrowed `ByteArray.toList.loop` slot) now
 # lowers (1358 -> 1357 rejected). It is not covered by `lowerRealLCNFDecl_sound` and counts as
 # `lowered_unproved` (281 -> 282, ceiling 281 -> 282); c1, c2 and the proved floors are unchanged.
+# H3.2-PROP-SIG (Slice 28): a proposition parameter of a Stage 1D signature (`allowBoxed`) is erased
+# (`some false`), including a dependent one, so two `std_init_data` declarations whose only
+# inadmissible slot was a proof (`ByteArray.Iterator.curr'`/`next'`, `it.hasNext = true`) now lower
+# (1357 -> 1355 rejected). They are not covered by `lowerRealLCNFDecl_sound` and count as
+# `lowered_unproved` (282 -> 284, ceiling 282 -> 284); c1, c2 and the proved floors are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1773),
-            "max_lowered_unproved": 282,
+            "max_lowered_unproved": 284,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
         "c2": {
@@ -222,7 +227,7 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "d9a34275e901432f46f1f841605bad521245dad815c609fd4961a5f968ec1bc2",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
     "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
-    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "bf7d7f7683de9773e2f0db182eea22f6ee93242bec119f02f698b888b234cb3a",
+    "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "6947652d3c11fa1b54c8f4790faff6c56cb2b68f9c7c4da0f6df70a1ae69dfc1",
 }
 
 LCNF_CONSTRUCTOR_MATRIX_SPEC: tuple[dict[str, str], ...] = (

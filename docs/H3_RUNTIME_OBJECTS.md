@@ -1610,7 +1610,7 @@ type). It is therefore served by a derived shim, `lean_mk_empty_byte_array(lean_
 with the `leanBody` reason and a parameterless signature; the test pins the `Init` body. Admission
 (`convBaEmptyCalleeAdmit?`) otherwise requires `runtimeTable sym` and the exact borrow vector
 (`[false]`, `[false]`, `[true]`); `UInt16.toNat` and every other neighbour stay fail-closed. The model
-boxes the zero-extended value (`encodeNat`: big on ILP32 for `uint32 ≥ 2^30`), rejects an out-of-range
+boxes the zero-extended value (`encodeNat`: big on ILP32 for `uint32 ≥ 2^31`), rejects an out-of-range
 word, and allocates a fresh exclusive empty buffer (`.sarrayId`) for a scalar capacity; a non-scalar
 capacity, where `lean.h` panics, fails closed. The ABI probe checks `0`, `255`, `2^32-1`, size 0 and
 the derived shim.
@@ -1784,6 +1784,87 @@ Measured on pinned `con-leche` (onto Slice 26 `e15e7e76`):
 - `std_init_data`: `rejected` 1,358 → 1,357 and `lowered_unproved` 281 → 282 (ceiling 281 → 282).
   The one row is `ByteArray.toList`, whose `@&bs` reaches only `ByteArray.size`/`get!` and the
   borrowed `toList.loop` slot.
+
+**Slice 28 (`H3.2-PROP-SIG`, dependent proposition parameters in Stage 1D signatures).** Lean
+erases a proof: a parameter whose type is a proposition has impure type `◾` and lowers to `.unit`
+(`lowerImpureType` → `exprCodomainIsProp`). The kernel-signature classifier `stage1DSigSlotClass`,
+however, rejected such a slot when it was not a supported runtime type, and always rejected a slot
+with loose bound variables unless it was a boxed object or a known closure. A dependent hypothesis
+such as `(hcut : ¬ (x ≤ y))` or `(h : (a == b) = true)` therefore made a Stage 1D declaration
+inadmissible (`Unsupported non-scalar parameter …`).
+
+`IR/BridgeHelpers/TypesAndSigs.lean` adds
+
+```lean
+def stage1DPropParamSlot (env : Lean.Environment) (dom : Lean.Expr) (allowBoxed isRet : Bool) : Bool :=
+  allowBoxed && !isRet && exprCodomainIsProp (some env) dom
+```
+
+and checks it first in `stage1DSigSlotClass`, before `dom.hasLooseBVars`, returning `some false`: the
+slot is admissible but does not by itself make the declaration Stage 1D. Design constraints:
+
+- Only with `allowBoxed`. The `allowBoxed = false` classifier, and so `declQualifiesForStage1DHeap`
+  (which never passes it), is unchanged bit for bit.
+- Only for a parameter (`isRet`). A function returning a proof stays as before.
+- `exprCodomainIsProp` is used as is, without stripping an outer `forallE`, so the classifier agrees
+  with `lowerImpureType` and `isClosureTypeExpr`. `Decidable p` (`Prop → Type`), `Bool`, `Sort _`,
+  `Subtype`, `Fin` and slots headed by a bound variable are not propositions and are not erased. A
+  `[Decidable p]` instance binder is still skipped by `stage1DSignatureClass.go` and stays a runtime
+  `u8`; an explicit `Decidable p` parameter stays rejected.
+
+`Proofs/H3/PropSigBridge.lean` (17 audited theorems, 17/17 `strict-proofs`, `AxiomAudit` 1,580 →
+1,597, `CertChecker`, `ci_verify.sh`) proves:
+
+- admission: with `allowBoxed` a proposition parameter is `some false` with or without loose bound
+  variables (`slot_prop_admit`, `slot_class_loose_prop`), and whenever the branch fires the slot is
+  `some false`, never `some true` (`slot_prop_never_heap`);
+- the exact deviation: the classifier is the Slice 27 one with this branch first
+  (`slot_class_eq_s27_or_prop`, `slot_class_eq_s27_of_not_prop`);
+- non-interference: `allowBoxed = false` and a return slot are the Slice 27 classifier
+  (`slot_class_boxed_off_s27`, `slot_class_ret_s27`), the `allowBoxed = false` signature class and
+  `declQualifiesForStage1DHeap` are the Slice 21 ones (`signature_class_boxed_off_s21`,
+  `declQualifies_eq_s21`), an `@[export]` declaration is never Stage 1D (`exported_unchanged`);
+- no runtime value is erased: `Sort _` (`propSlot_sort`), a bound-variable head
+  (`propSlot_bvar_head`) and a constant whose type ends in `Type u` (`propSlot_type_former`,
+  `returnsProp_succ`).
+
+`ClosureSig`'s `slot_class_eq_s21` (and `slot_class_closures_off`, `loose_slot_closures_off`), and
+`BaSigBridge`'s `slot_class_ba_only_deviation` and `slot_class_loose_unchanged`, now carry the
+hypothesis that the slot is not this branch; `signature_class_eq_s21` is stated for
+`allowBoxed = false` (the only case its callers need). `slot_admits_loose_known` requires a
+non-proposition slot.
+
+`Tests/H3PropSigTests.lean` kills five mutants, each confirmed by building the bridge with the
+mutation and rerunning the file:
+
+- M1, `some true`: `propCut`'s dependent slot and the classifier table expect `some false`.
+- M2, dropping `!isRet`: a proposition return fires the branch.
+- M3, erasing `Decidable`/`Bool`: the table of runtime slots (`Decidable p`, `Bool`, `Sort 0`,
+  `Sort (u+1)`, `Subtype`, `Fin`, `Nat`, bound variables) and `decExplicit`.
+- M4, removing the check, and M5, placing it after `dom.hasLooseBVars`: the dependent binders of
+  `propCut` (`hcut : ¬ (x ≤ y)`), `propBeq` (`h : (a == b) = true`) and `decInst` are rejected.
+
+End to end, `propCut` and `propBeq` ingest as Stage 1D with parameters
+`[taggedPtr, taggedPtr, unit, taggedPtr]`, and `decInst` keeps its `[Decidable (x < y)]` instance as
+`i8`. `propExp` (`@[export]`) stays rejected.
+
+Measured on pinned `con-leche` (onto Slice 27 `0cddbf94`):
+
+- `rejected`: 934 → 921 (-13); 11 rows moved to `lowered_unproved` (34,798 → 34,809; 7,811 → 7,822
+  without pin tables) and 2 to `proved_closure` (1,662 → 1,664). `timeout` is 0, with 0 rows lost and
+  0 non-rejected rows moved.
+- The 13 rows are the `ConLeche.Expr.*XP` family (`abstract1XP`, `abstractRangeXP`,
+  `allLevelParamsDefinedXP`, `instLevelParamsXP`, `instantiate1LiftXP`, `instantiate1XP`,
+  `instantiateListXP`, `instantiateRevXP`, `leavesSubXP`, `wscopedBXP`),
+  `ConLeche.Driver.OwnerParse.roundsLoop`, `ConLeche.withExclusiveUnsafe` and an
+  `instantiate1LiftXP.match_5.splitter`.
+- source `fully_lowered`: 1,403 → 1,404 / 1,875 (+1), `partly_lowered`: 309 → 315,
+  `fully_proved_with_lib`: 235 → 236, `fully_proved_with_nat_arr_closure`: 212 → 213,
+  `fully_proved_with_runtime_shims`: 217 → 218.
+- Rejected buckets: `non_scalar_object` 516 → 503; the others are unchanged.
+- `std_init_data`: `rejected` 1,357 → 1,355 and `lowered_unproved` 282 → 284 (ceiling 282 → 284).
+  The two rows are `ByteArray.Iterator.curr'` and `ByteArray.Iterator.next'`, whose only
+  inadmissible slot was the dependent proof `it.hasNext = true`.
 
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
