@@ -10,8 +10,8 @@ use std::str::FromStr;
 pub const KERNEL_ENGINE_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE";
 pub const KERNEL_ENGINE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE_FROM_CONFIG";
 pub const CON_LECHE_BIN_ENV: &str = "TURBO_CON_LECHE_BIN";
-pub const PINNED_CON_LECHE_REV: &str = "501589f5680d9599dee1bcef30a420bc8924c490";
-pub const PINNED_CON_LECHE_TOOLCHAIN: &str = "leanprover/lean4:v4.35.0";
+pub const PINNED_CON_LECHE_REV: &str = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0";
+pub const PINNED_CON_LECHE_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 pub const BRIDGE_CON_LECHE_BIN_REL: &str =
     "verification/con-leche-bridge/.lake/packages/con-leche/.lake/build/bin/con-leche";
 pub const DEFAULT_MAX_CON_LECHE_JOBS: usize = 8;
