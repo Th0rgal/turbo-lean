@@ -3,6 +3,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "build_support/leansys_pin.rs"]
+mod leansys_pin;
+
 const TURBO_EXPORTS: &[&str] = &[
     "turbo_spec_is_closed_section_needed",
     "turbo_spec_precompute_min_needed_idx",
@@ -260,12 +263,12 @@ fn main() {
         }
     }
     let lake_manifest_path = lean_dir.join("lake-manifest.json");
-    if lake_manifest_path.is_file() {
-        let manifest_text = fs::read_to_string(&lake_manifest_path).unwrap_or_default();
-        assert!(
-            manifest_text.contains("lean-sys"),
-            "lean/lake-manifest.json missing `lean-sys` package pin"
-        );
+    // Pin-drift gate: the lakefile's `@ "<rev>"`, the manifest's resolved
+    // `"rev"`, and (when readable) the checked-out package `HEAD` must all
+    // name one revision; a mismatch fails the build naming every revision
+    // and the hand-fix.
+    if let Err(err) = leansys_pin::enforce_lean_sys_pin(&lean_dir) {
+        panic!("{err}");
     }
     let lean_sys_olean = lean_sys_lib.join("LeanSys.olean");
     let lean_sys_gate_olean = lean_sys_lib.join("LeanSys/Gate.olean");
