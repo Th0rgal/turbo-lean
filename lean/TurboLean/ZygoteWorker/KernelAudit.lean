@@ -1147,7 +1147,7 @@ def isDerivedCtorIdxCore (env : Environment) (c implName : Name) : Bool :=
           cDef.levelParams == indInfo.levelParams &&
           ctorIdxTypeMatches indInfo.name indInfo cDef.type &&
           ctorIdxValueMatches env indInfo.name indInfo cDef.value &&
-          implDef.safety == .unsafe &&
+          (ConstantInfo.defnInfo implDef).isUnsafe &&
           implDef.levelParams == indInfo.levelParams &&
           implDef.type == cDef.type &&
           ctorIdxImplValueMatches indInfo.name indInfo implDef.value
