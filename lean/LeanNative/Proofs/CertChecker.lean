@@ -415,6 +415,13 @@ def verifiedTheoremRegistry : List String :=
     "strExt_retTy_exact", "strExt_readOnly_pure", "strExt_byteArrayGet_oob_zero",
     "strExt_arrayGet_bad_default_rejected", "strExt_ctorFieldTypeAt_rejects_loose",
     "strExt_arrayReadArgIndex_arrayGet", "strExt_arity_rejected"]
+  let hostedAllocBridge := [
+    "hostedAlloc_extern_decls_exact", "allocRaw_checks_both_and_aborts_mismatch",
+    "freeObj_64_checks_both_and_aborts_mismatch", "freeObj_ilp32_uses_free_only",
+    "allocCtor_64_prio1_checks_free_object", "allocCtor_64_fallback_align8_zero_tail_and_cs_sz",
+    "allocCtor_ilp32_uses_malloc32", "rcAdtLLVMLeafExpr_allocCtor_iff",
+    "rcAdtLLVMLeafExpr_rejects_tag_244", "rcAdtLLVMLeafExpr_rejects_scalars_1024",
+    "rcAdtLLVMLeafExpr_accepts_max_boundary", "freestanding_no_hosted_alloc_decls"]
   let boxedStruct := [
     "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
     "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
@@ -517,6 +524,7 @@ def verifiedTheoremRegistry : List String :=
   (baStrBridge.map ("LeanNative.Proofs.H3.BaStrBridge." ++ ·)) ++
   (sigC12Bridge.map ("LeanNative.Proofs.H3.SigC12Bridge." ++ ·)) ++
   (strExtBridge.map ("LeanNative.Proofs.H3.StrExtBridge." ++ ·)) ++
+  (hostedAllocBridge.map ("LeanNative.Proofs.H3.HostedAllocBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))
 
 /-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/

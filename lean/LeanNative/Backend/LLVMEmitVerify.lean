@@ -412,7 +412,8 @@ def runEmitCall (st : ExecState) (dst? : Option RegName) (_cc : CallingConv)
                 let copied := m0.readBytesAt inPtr.toNat copyLen
                 let mCopy := m0.writeBytesAt base copied
                 let m1 := mCopy.storeInt (BitVec.ofNat 64 base) .i32 1#32
-                let m2 := m1.storeInt (BitVec.ofNat 64 (base + 8)) .i64 (BitVec.ofNat 64 len)
+                let m1cs := m1.storeInt (BitVec.ofNat 64 (base + 4)) .i16 0#16
+                let m2 := m1cs.storeInt (BitVec.ofNat 64 (base + 8)) .i64 (BitVec.ofNat 64 len)
                 let m3 := m2.storeInt (BitVec.ofNat 64 (base + 16)) .i64 (BitVec.ofNat 64 len)
                 let rcSigned : Int := if rcBv.toNat < 2 ^ 31 then Int.ofNat rcBv.toNat else Int.ofNat rcBv.toNat - 2 ^ 32
                 let mem' :=
@@ -424,7 +425,7 @@ def runEmitCall (st : ExecState) (dst? : Option RegName) (_cc : CallingConv)
                 | none => .inr st'
         | _, _ => .inl (.ub "ensure_exclusive invalid sarray header")
     | _ => .inl (.ub "ensure_exclusive bad args")
-  else if callee == "malloc" then
+  else if callee == "malloc" || callee == "lean_native_alloc_raw" then
     match argVals with
     | [.bits .i64 byteLen] =>
       match st.mem.allocAligned byteLen.toNat 8 true with
