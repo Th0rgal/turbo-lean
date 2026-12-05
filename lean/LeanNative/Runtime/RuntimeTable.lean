@@ -115,7 +115,7 @@ def sym (r : RtSym) : String := "lean_" ++ r.stem
 /-- Shim symbol: `lean_<x>` ↦ `lean_native_rt_<x>` (R5). -/
 def shim (r : RtSym) : String := "lean_native_rt_" ++ r.stem
 
-/-- `lean.h` prototype of the entry (pinned `v4.35.0`, checked by R4). -/
+/-- `lean.h` prototype of the entry (pinned `v4.36.0`, checked by R4). -/
 def sig : RtSym → AbiSig
   | .box => ⟨[.scalar .usize], .owned⟩
   | .unbox => ⟨[.borrowed], .scalar .usize⟩

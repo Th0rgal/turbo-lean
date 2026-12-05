@@ -5,17 +5,17 @@ import LeanNative.Proofs.RealLCNFBridge.ArrA2Step
 /-!
 # H3.2-A2: the remaining `Array` runtime shims in the real LCNF bridge
 
-Seven `ArrSym` entries extend `arrLCNFTable` (pinned `v4.35.0` `lean.h` / `object.cpp`):
+Seven `ArrSym` entries extend `arrLCNFTable` (pinned `v4.36.0` `lean.h` / `object.cpp`):
 
 | LCNF name | entry | `lean.h` | arguments |
 |---|---|---|---|
-| `Array.mkEmpty`, `Array.emptyWithCapacity` | `mkEmptyCap` | `lean_mk_empty_array_with_capacity` (1066) | borrowed tagged `Nat` |
-| `Array.usize` | `usize` | `lean_array_size` (1012) | borrowed array → raw `size_t` |
-| `Array.uget` | `uget` | `lean_array_uget` (1071) | borrowed array, raw `size_t` |
-| `Array.ugetBorrowed` | `ugetBorrowed` | `lean_array_uget_borrowed` (1076) | borrowed array, raw `size_t` → borrowed |
-| `Array.uset` | `uset` | `lean_array_uset` (1141) | owned array, raw `size_t`, owned value |
-| `Array.replicate` | `mkArray` | `lean_mk_array` (1199, `object.cpp`) | owned `n`, owned `v` |
-| `Array.pop` | `pop` | `lean_array_pop` (1164) | owned array |
+| `Array.mkEmpty`, `Array.emptyWithCapacity` | `mkEmptyCap` | `lean_mk_empty_array_with_capacity` (1083) | borrowed tagged `Nat` |
+| `Array.usize` | `usize` | `lean_array_size` (1029) | borrowed array → raw `size_t` |
+| `Array.uget` | `uget` | `lean_array_uget` (1088) | borrowed array, raw `size_t` |
+| `Array.ugetBorrowed` | `ugetBorrowed` | `lean_array_uget_borrowed` (1093) | borrowed array, raw `size_t` → borrowed |
+| `Array.uset` | `uset` | `lean_array_uset` (1158) | owned array, raw `size_t`, owned value |
+| `Array.replicate` | `mkArray` | `lean_mk_array` (1216, `object.cpp`) | owned `n`, owned `v` |
+| `Array.pop` | `pop` | `lean_array_pop` (1181) | owned array |
 
 **Reference semantics.** Each `rt_*` theorem states the entry's body on the heap model: the
 capacity of `mkEmptyCap` is the unboxed tagged `Nat` (a non-scalar capacity panics); `usize` is the

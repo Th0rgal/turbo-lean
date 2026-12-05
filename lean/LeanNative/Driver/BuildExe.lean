@@ -31,7 +31,7 @@ def resolveStandaloneLinkMode (isDarwin forceStandalone forceDynamic hasStaticLe
   else
     .ok (!isDarwin && !forceDynamic && hasStaticLeanRt && hasStaticInit)
 
-/-- Resolve the Lean 4.35 sysroot path reliably even when `lean` is not on `PATH`.
+/-- Resolve the Lean 4.36 sysroot path reliably even when `lean` is not on `PATH`.
     When running inside the `lean` binary itself (e.g. an `#eval` during a sandboxed module build
     with a cleared environment), the sysroot is the parent of the running executable's `bin/`. -/
 def resolveLeanSysroot : IO System.FilePath := do
@@ -50,16 +50,16 @@ def resolveLeanSysroot : IO System.FilePath := do
   catch _ =>
     let home := (← IO.getEnv "HOME").getD ""
     let candidates := [
-      s!"{home}/.elan/toolchains/leanprover--lean4---v4.35.0",
-      "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0",
-      "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0",
-      "/var/lib/orb-node/work/caches/elan/toolchains/leanprover--lean4---v4.35.0"
+      s!"{home}/.elan/toolchains/leanprover--lean4---v4.36.0",
+      "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0",
+      "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0",
+      "/var/lib/orb-node/work/caches/elan/toolchains/leanprover--lean4---v4.36.0"
     ]
     for c in candidates do
       let p := System.FilePath.mk c
       if ← p.pathExists then
         return p
-    return System.FilePath.mk "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0"
+    return System.FilePath.mk "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0"
 
 /-- When `filePath` (e.g., `SnarkFast/Kernels.lean`) is an umbrella module that re-exports
     domain submodules in `<filePath_without_.lean>/<Sub>.lean` (`Field`, `Ntt`, `Hashes`, `Pcs`),

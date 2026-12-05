@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix="turbo-ci-provenance-") as tmp:
     root = Path(tmp)
     project = root / "project"
     project.mkdir()
-    (project / "lean-toolchain").write_text("leanprover/lean4:v4.35.0\n")
+    (project / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
     (project / "lakefile.toml").write_text(
         'name = "demo"\ndefaultTargets = ["Demo"]\n[[lean_lib]]\nname = "Demo"\n'
     )

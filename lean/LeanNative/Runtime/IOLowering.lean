@@ -11,11 +11,11 @@ Defines:
    `markEndInit`, and `ite` (`docs/H3_RUNTIME_OBJECTS.md` §3.6).
 2. Deterministic world-token-erasing lowering (`lowerIOActionInto`, `lowerIOAction`) to
    `LeanNative.IR.LNIRCode`, reusing `evalExprRt` / `evalCodeRt` from `NatLowering.lean`:
-   - `IO.RealWorld` is completely erased from every runtime call (exact `lean.h` v4.35.0 ABI
+   - `IO.RealWorld` is completely erased from every runtime call (exact `lean.h` v4.36.0 ABI
      conformance, `externCallsIOAbiConformant`);
-   - Scalar payloads stored in `IO.Result` field 0 are properly boxed per Lean v4.35.0 C ABI:
+   - Scalar payloads stored in `IO.Result` field 0 are properly boxed per Lean v4.36.0 C ABI:
      `pureU64 n` emits `lean_box_uint64(n)`, `pureBool b` emits `lean_box(b)`, `pureU32 c`
-     emits `lean_box(c)` (`lean_box_uint32` on 64-bit targets, `lean.h:3095-3105`), and `ite`
+     emits `lean_box(c)` (`lean_box_uint32` on 64-bit targets, `lean.h:3150-3160`), and `ite`
      unboxes via `lean_unbox` (so `pure ()` ≠ `pure (1 : UInt64)` at runtime);
    - `EST.Out.ok` / `EST.Out.error` lower to 1-field `lean_io_result_mk_ok` (`tag = 0`) /
      `lean_io_result_mk_error` (`tag = 1`);
@@ -34,7 +34,7 @@ Defines:
    arity mismatch, dropped `tryCatch` error payload, non-short-circuiting `bind`, and borrowed
    `bind` extraction UAF) for kernel-checked refutation in `LeanNative.Proofs.H3.IOSoundness`.
 5. **H3.3-IO2 process exit** (`IOMainExit`, `evalIOMain`, `lowerIOMain`), matching the C `main`
-   Lean v4.35.0 emits (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`): `main : IO UInt32` returning
+   Lean v4.36.0 emits (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`): `main : IO UInt32` returning
    `EST.Out.ok c` exits with `c`; `main : IO Unit` returning `EST.Out.ok ()` exits `0`; any `main`
    returning `EST.Out.error` (`throw (IO.userError s)`, including an error that escapes
    `try … catch`) exits `1` and writes `lean_io_result_show_error`'s
@@ -516,7 +516,7 @@ def mutantLowerSwapBindOrder (bound : VarId) (act : IOAction) : LNIRCode :=
   mutantLowerIOActionIntoSwapBind bound (bound + 1) id act (.ret bound)
 
 /-- Mutant 3 (un-erased world token arity mismatch): passes an extra `lean_io_mk_world()`
-    argument to `lean_get_stdout` (1 operand instead of the v4.35.0 0-operand C ABI),
+    argument to `lean_get_stdout` (1 operand instead of the v4.36.0 0-operand C ABI),
     violating both `externCallsIOAbiConformant` and runtime soundness. -/
 def mutantLowerIOActionIntoUnerasedWorld (resVar tmp : VarId) (ren : IOVarRename) :
     IOAction → LNIRCode → LNIRCode
@@ -617,7 +617,7 @@ def mutantLowerBindBorrowedUAF (bound : VarId) (act : IOAction) : LNIRCode :=
 
 /-! ## H3.3-IO2: `main` process exit (exit code + `lean_io_result_show_error` on stderr)
 
-Lean v4.35.0 compiles `main` to a C `main` (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`) that
+Lean v4.36.0 compiles `main` to a C `main` (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`) that
 finishes with
 
 ```c

@@ -4,7 +4,7 @@ import LeanNative.Runtime.NatRuntime
 # H3.2-INT arbitrary-precision `Int` entries (`docs/H3_RUNTIME_OBJECTS.md` §6.3)
 
 Six `Int` operations, each a forwarder of one static inline `lean.h` helper of the pinned
-`v4.35.0` toolchain:
+`v4.36.0` toolchain:
 
 | Lean name    | `lean.h` helper    | prototype                                        |
 |--------------|--------------------|--------------------------------------------------|
@@ -174,7 +174,7 @@ def sym (r : IntSym) : String := "lean_" ++ r.stem
 
 def shim (r : IntSym) : String := "lean_native_rt_" ++ r.stem
 
-/-- `lean.h` prototype (pinned `v4.35.0`): `ofNat` consumes its argument, the others borrow. -/
+/-- `lean.h` prototype (pinned `v4.36.0`): `ofNat` consumes its argument, the others borrow. -/
 def sig : IntSym → AbiSig
   | .natToInt => ⟨[.owned], .owned⟩
   | .add | .sub => ⟨[.borrowed, .borrowed], .owned⟩

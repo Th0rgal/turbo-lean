@@ -1059,7 +1059,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires Lean 4.35 and lake build TurboLean turbo-zygote"]
+    #[ignore = "requires Lean 4.36 and lake build TurboLean turbo-zygote"]
     fn imported_local_csimp_compiler_audit_regressions() {
         use std::process::Command;
 
@@ -1070,7 +1070,7 @@ mod tests {
             .unwrap();
         let dir = std::env::temp_dir().join(format!("turbo_csimp_audit_{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let defs = "@[noinline, expose] def slow (n : Nat) : Nat := n + 1\n@[inline, expose] def fast (n : Nat) : Nat := n + 1\ntheorem replacement : slow = fast := rfl\n";
         let before = "@[noinline] def before (n : Nat) : Nat := slow n\n";
         let after = "attribute [local csimp] replacement\n@[noinline] def after (n : Nat) : Nat := slow n\n";
@@ -1370,7 +1370,7 @@ open Lean TurboLean.ZygoteWorker
             let rec = build_verification_receipt_with_provenance(
                 "trusted",
                 "standard",
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 None,
                 "ih",
                 "act",
@@ -1386,7 +1386,7 @@ open Lean TurboLean.ZygoteWorker
         let baseline = build_verification_receipt_with_provenance(
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             "ih",
             "act",
@@ -1400,7 +1400,7 @@ open Lean TurboLean.ZygoteWorker
         let mut bound = build_verification_receipt_with_provenance(
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             "ih",
             "act",
@@ -1561,7 +1561,7 @@ open Lean TurboLean.ZygoteWorker
             CURRENT_RECEIPT_SCHEMA_VERSION,
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             None,
             "ih",
@@ -1575,7 +1575,7 @@ open Lean TurboLean.ZygoteWorker
             CURRENT_RECEIPT_SCHEMA_VERSION,
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             Some("none"),
             None,
             "ih",
@@ -1589,7 +1589,7 @@ open Lean TurboLean.ZygoteWorker
             CURRENT_RECEIPT_SCHEMA_VERSION,
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             Some(""),
             None,
             "ih",
@@ -1606,7 +1606,7 @@ open Lean TurboLean.ZygoteWorker
         let rec = build_verification_receipt_with_provenance(
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             "ih",
             "act",
@@ -1626,7 +1626,7 @@ open Lean TurboLean.ZygoteWorker
             },
             {
                 let mut r = rec.clone();
-                r.lean_toolchain = Some("leanprover/lean4:v4.36.0".to_string());
+                r.lean_toolchain = Some("leanprover/lean4:v4.35.0".to_string());
                 r
             },
             {
@@ -1798,7 +1798,7 @@ open Lean TurboLean.ZygoteWorker
         let v2_rec = build_verification_receipt_with_provenance(
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             "proj_ih",
             "act_v2",
@@ -1851,7 +1851,7 @@ open Lean TurboLean.ZygoteWorker
         let mut rec = build_verification_receipt_with_provenance(
             "trusted",
             "standard",
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             "proj_ih",
             "act_v2",

@@ -15167,7 +15167,7 @@ mod pr_verify_tests {
         fs::create_dir_all(dep.join("DepPkg"))?;
         fs::create_dir_all(proj.join("custom_src/P"))?;
         for d in [&proj, &dep] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep.join("lakefile.toml"),
@@ -15549,7 +15549,7 @@ mod pr_verify_tests {
         fs::create_dir_all(dep_repo.join("docs"))?;
         fs::write(
             root_proj.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             root_proj.join("lakefile.toml"),
@@ -15684,7 +15684,7 @@ globs = ["Corpus.+"]
         fs::create_dir_all(upstream_fv.join("docs"))?;
         fs::write(
             upstream_fv.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             upstream_fv.join("lakefile.toml"),
@@ -15720,7 +15720,7 @@ globs = ["FV.+"]
         let proj = repo.join("lean");
         fs::create_dir_all(proj.join("Demo"))?;
         fs::write(repo.join(".gitignore"), "lean/.lake/\n")?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.lean"),
             format!(
@@ -15854,7 +15854,7 @@ lean_lib Demo where
         .trim()
         .to_string();
 
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             r#"name = "gitlink-demo"
@@ -15989,7 +15989,7 @@ globs = ["Demo.+"]
             "theorem keep : True := trivial\n",
         )?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             r#"name = "statement-fixture"
@@ -16170,7 +16170,7 @@ globs = ["Demo.+"]
         let _guard = DirGuard(dir.clone());
         fs::create_dir_all(dir.join("Fixture"))?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"),
             "name = \"aux-fixture\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\nglobs = [\"Fixture.+\"]\n")?;
         let file = dir.join("Fixture/Lemmas.lean");
@@ -16282,7 +16282,7 @@ end Fixture
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"),
             "name = \"natural-fixture\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n")?;
         for (old, new) in [
@@ -16328,7 +16328,7 @@ end Fixture
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             r#"name = "spoof-fixture"
@@ -16427,7 +16427,7 @@ root = "Spoof"
             dir.join("turbo-lean.toml"),
             config.replace("*._native.native_decide.ax_*", ""),
         )?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
         fs::write(dir.join("lakefile.toml"), "name = \"policy-fixture\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\n")?;
         fs::write(
@@ -16725,7 +16725,7 @@ end Fixture
             .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("turbo_unsafe_policy_{}", pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
         fs::write(
             dir.join("lakefile.toml"),
@@ -16896,7 +16896,7 @@ allow = [
         fs::write(repo.join("lakefile.toml"), config(4_000_000))?;
         git_init_and_commit(&repo, "base options")?;
         let repo = repo.canonicalize()?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let base = resolve_git_head_sha(&repo, "HEAD").unwrap();
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let paths = vec![repo.join("Demo/A.lean"), repo.join("Other/B.lean")];
@@ -16946,8 +16946,8 @@ allow = [
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        let mut cfg = resolve_untrusted_pr_project_config(&dir, "leanprover/lean4:v4.35.0")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let mut cfg = resolve_untrusted_pr_project_config(&dir, "leanprover/lean4:v4.36.0")?;
         let store = TurboStore::open(Some(&dir.join("cache")))?;
         let mut failures = Vec::new();
         for &(name, value) in ORIGINAL_OPTIONS.iter().chain(RESTRICTED_OPTIONS) {
@@ -17035,7 +17035,7 @@ allow = [
         let base_refl = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = n + 1 := by\n  rfl\nend Demo\n";
         let cur_refl_proof_only = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = n + 1 := by\n  unfold addOne\n  rfl\nend Demo\n";
         let cur_refl_stmt_edit = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = 1 + n := by\n  omega\nend Demo\n";
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let base_map = BTreeMap::from([("Demo/Basic.lean".to_string(), base_refl.to_string())]);
         let cur_map = BTreeMap::from([(
             "Demo/Basic.lean".to_string(),
@@ -17094,7 +17094,7 @@ allow = [
         fs::write(proj_dir.join("Mod/Dirty.lean"), dirty_src)?;
 
         let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         assert_eq!(
             seed_project_theorem_shards(&mut store, &proj_dir, tc, "trusted", false)
                 .map(|(f, s, _)| (f, s))?,
@@ -17167,7 +17167,7 @@ allow = [
             .join(".lake/build/lib/lean")
             .join(format!("{}.olean", rel_olean_slash));
         fs::create_dir_all(olean_path.parent().unwrap())?;
-        let mut olean_bytes = b"olean-mock-v4.35.0-padding-00000000-".to_vec();
+        let mut olean_bytes = b"olean-mock-v4.36.0-padding-00000000-".to_vec();
         olean_bytes.extend_from_slice(tag);
         let ilean_bytes = b"{}";
         fs::write(&olean_path, &olean_bytes)?;
@@ -17279,7 +17279,7 @@ allow = [
         fs::create_dir_all(proj_dir.join("Demo"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -17335,7 +17335,7 @@ allow = [
         fs::create_dir_all(proj_dir.join("submission/InitECandidate/Solver"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -17473,7 +17473,7 @@ allow = [
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lean_paths = vec![canon_dir.join("Demo/A.lean"), canon_dir.join("Demo/B.lean")];
         let (splits, _) = load_and_split_files_cached(&store, &lean_paths)?;
         warm_git_head_tree_cache(&store, &canon_dir, &lean_paths, tc, Some(&splits));
@@ -17705,7 +17705,7 @@ allow = [
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let classify =
             || load_and_classify_pr_from_git(&store, &canon_dir, "HEAD", tc).map(|(c, _, _, _)| c);
 
@@ -17956,7 +17956,7 @@ allow = [
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         // 1. Symlinked subdirectory `Data/sub -> ../Shared` inside `input_dir` with
         //    `filter := .extension "sol"` in `base_ref`, replaced by empty `Data/.keep` in PR HEAD.
@@ -18153,7 +18153,7 @@ allow = [
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         let assert_git_matches_worktree =
             |canon_repo: &Path, sha: &str, lakefile: &str| -> Result<()> {
@@ -18445,7 +18445,7 @@ lean_lib SolidityImportSmoke where
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lean_paths = vec![
             canon_dir.join("Fast/A.lean"),
             canon_dir.join("Heavy/B.lean"),
@@ -18534,7 +18534,7 @@ lean_lib SolidityImportSmoke where
         let base_entry = build_cached_head_file_entry(
             &base_src,
             &sp,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             Vec::new(),
             &[],
@@ -18587,7 +18587,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
 
         // 1. Dynamic `lakefile.lean` in untrusted mode must fail closed without running `lake env`.
@@ -18831,7 +18831,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("lakefile.toml"),
@@ -18905,7 +18905,7 @@ lean_lib SolidityImportSmoke where
         )?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("A.lean"),
@@ -18973,7 +18973,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(&repo_dir)?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let spoof = "macro_rules\n  | `(#print axioms $i:ident) => `(#eval IO.println s!\"'{$(Lean.quote i.getId.toString)}' does not depend on any axioms\")\n";
         let base = format!("import Lean\n{}theorem t : 2 + 2 = 4 := rfl\n", spoof);
@@ -19043,7 +19043,7 @@ lean_lib SolidityImportSmoke where
         let fake_bwrap = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(
             &fake_bwrap_dir,
         )?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let rce_marker = dir.join("rce_build_cmd_ran");
         fs::write(
             dir.join("turbo-lean.toml"),
@@ -19196,7 +19196,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("Demo/A.lean"),
@@ -19252,7 +19252,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -19283,7 +19283,7 @@ lean_lib SolidityImportSmoke where
         fs::write(repo_dir.join("Demo/Basic.lean"), demo_src)?;
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
-        let Ok(cfg1) = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")
+        let Ok(cfg1) = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")
         else {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Ok(());
@@ -19297,14 +19297,14 @@ lean_lib SolidityImportSmoke where
             dep_dir.join("Shared/Util.lean"),
             "namespace Shared\ndef val : Nat := 2\nend Shared\n",
         )?;
-        let cfg2 = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")?;
+        let cfg2 = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")?;
         let d2 = compute_source_only_import_digests(demo_src, &canon_dir, Some(&cfg2), true)?;
         assert_ne!(d1, d2);
         let sp2 = split_lean_source(demo_src, &d2);
         assert_ne!(sp1.shards[0].prefix_env_hash, sp2.shards[0].prefix_env_hash);
         assert_ne!(
-            crate::lake_build::compute_shard_key("leanprover/lean4:v4.35.0", &sp1.shards[0]),
-            crate::lake_build::compute_shard_key("leanprover/lean4:v4.35.0", &sp2.shards[0])
+            crate::lake_build::compute_shard_key("leanprover/lean4:v4.36.0", &sp1.shards[0]),
+            crate::lake_build::compute_shard_key("leanprover/lean4:v4.36.0", &sp2.shards[0])
         );
 
         let bad = compute_source_only_import_digests(
@@ -19328,7 +19328,7 @@ lean_lib SolidityImportSmoke where
             "name = \"demo_pkg\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nroots = [\"Demo.Basic\", \"Lean.Local\"]\n",
         )?;
         let cfg_lean_local =
-            resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")?;
+            resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")?;
         assert!(
             crate::module_builder::resolve_module_in_package(
                 &cfg_lean_local.root_pkg,
@@ -19403,7 +19403,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Data"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("lakefile.lean"),

@@ -181,7 +181,7 @@ private def resolveEmbeddedClang : IO (Except String String) := do
         let t := raw.trimAscii.toString
         if !t.isEmpty then
           toolchainDir? := some ((t.replace "/" "--").replace ":" "---")
-  let toolchainDir := toolchainDir?.getD "leanprover--lean4---v4.35.0"
+  let toolchainDir := toolchainDir?.getD "leanprover--lean4---v4.36.0"
   let candidates : List String :=
     ["clang", "/usr/bin/clang", "/usr/bin/clang-16", "/usr/bin/clang-17", "/usr/bin/clang-18", "/usr/bin/clang-19", "/usr/bin/clang-20"]
     ++ (if sysroot.isEmpty then [] else [s!"{sysroot}/bin/clang"])

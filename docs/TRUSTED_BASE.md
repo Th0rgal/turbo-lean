@@ -11,8 +11,8 @@
 
 ## 1. Lean's kernel — trusted, upstream
 
-- The toolchain is pinned by `lean/lean-toolchain` (`cat lean/lean-toolchain` → `leanprover/lean4:v4.35.0`).
-  The kernel that finally accepts proofs is the upstream Lean 4 v4.35.0 kernel shipped by that toolchain.
+- The toolchain is pinned by `lean/lean-toolchain` (`cat lean/lean-toolchain` → `leanprover/lean4:v4.36.0`).
+  The kernel that finally accepts proofs is the upstream Lean 4 v4.36.0 kernel shipped by that toolchain.
 - `turbo-lean` wraps kernel *selection*, not the kernel itself: `crates/turbo-lean/src/kernel.rs`
   (`parse_selection`, `resolve_kernel_engine_in_workspace` at `kernel.rs:281`), with the routing rule
   defined and proved in Lean: `routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`.
@@ -81,7 +81,7 @@
 ## 7. The Lean runtime — trusted, upstream
 
 - The runtime that compiled/emitted code links against is the one shipped with the toolchain pinned in
-  `lean/lean-toolchain` (`leanprover/lean4:v4.35.0`).
+  `lean/lean-toolchain` (`leanprover/lean4:v4.36.0`).
 - **H3.1–H3.3 runtime table & fail-closed classifier (`#539`, `#556`, `#558`, `#561`, `#564`, `#565`, `#567`, `#568`)**:
   external `Init` and runtime helpers are explicitly enumerated in `leanRuntimeTable` and classified
   fail-closed by `initClassOf` (`lean/LeanNative/Runtime/InitCalls.lean`, refusing any `@[extern]` or
@@ -106,7 +106,7 @@
   side is trusted and checked by `h3_runtime_sig_check.py`, not proved.
 - **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`
   `.olean`s (244,764 decls, `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor;
-  the upstream Lean v4.35.0 kernel in §1 remains the primary trusted kernel.
+  the upstream Lean v4.36.0 kernel in §1 remains the primary trusted kernel.
 - **H3.5 certified accelerator pass runner (`#571`) — zero TCB added**: untrusted `AccelProposer`
   search is gated per site by the proved `RewriteCert` checker `checkClaim`
   (`runAccelCode_sound` and `runAccelCode_rejected_id` in `lean/LeanNative/Proofs/H3/AccelCertSoundness.lean`,
@@ -124,9 +124,9 @@
 4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model — `ConLeche.lean`
    says so in-file (module docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4
    `.olean`"), as does the root `README.md:42`. Leaf `G1b` adds a real-`.olean` layer in the same
-   file (section "Real Lean 4 v4.35.0 `.olean` Header & Root-Bounds Validator"):
-   `parseRealOleanHeader` checks the 96-byte v4.35.0 header (magic `"olean"`, version `2`/`3`,
-   NUL-padded `"4.35.0"`, githash `eb6cafb7…`, little-endian `base_addr` and root pointer) and that
+   file (section "Real Lean 4 v4.36.0 `.olean` Header & Root-Bounds Validator"):
+   `parseRealOleanHeader` checks the 96-byte v4.36.0 header (magic `"olean"`, version `2`/`3`,
+   NUL-padded `"4.36.0"`, githash `611c117b…`, little-endian `base_addr` and root pointer) and that
    the root lands 8-aligned inside the object region; `parseRealOleanHeader_iff`,
    `olen_shard_not_real_olean`, `real_olean_bridge_sound` and `real_olean_checkDecl_sound` are
    kernel-checked with `0 sorryAx` and only `propext`, `Quot.sound`, `Classical.choice`.
@@ -135,7 +135,7 @@
    reader's output as the `decoded` argument of `parseRealOlean`; the theorems say those
    declarations are CIC-valid in the `ConLeche` model once the header passes, not that the reader
    decodes the region faithfully, nor that the `ConLeche` model is Lean's kernel. The header layout
-   was checked against all 2,546 `.olean` files of the v4.35.0 toolchain, not proved from Lean's C
+   was checked against all 2,591 `.olean` files of the v4.36.0 toolchain, not proved from Lean's C
    sources. The kernel-backed witness of leaf `A2`
    (`audit-spec --kernel`) reads real `.olean` files through Lean's own kernel replay, but it
    trusts Lake's trace and `.hash` sidecars to bind the `.olean` to its source: an attacker who

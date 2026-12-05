@@ -9,7 +9,7 @@ behaviour of the compiled program; whatever it calls `tableEntry` is an `@[exter
 symbol is a table key (R2).
 
 The §3.4 mutant classifies an `@[implemented_by]` constant as `leanBody`. It is killed
-here by a proof on the fact of a real `v4.35.0` constant, `Array.foldlM` (`@[implemented_by
+here by a proof on the fact of a real `v4.36.0` constant, `Array.foldlM` (`@[implemented_by
 Array.foldlMUnsafe]`, checked against the environment by `Tests/H3InitClassTests.lean`), and by
 the differential vector in that test file where the Lean body and the `implemented_by` body
 disagree.
@@ -35,7 +35,7 @@ def initClassifyMutantImplLeanBody (inTable : String → Bool) (f : InitCallFact
   | some _ => if f.inEnv then .leanBody else initClassify inTable f
   | none => initClassify inTable f
 
-/-- `Array.foldlM` as `readInitCallFact` reads it at `v4.35.0` (pinned against the environment by
+/-- `Array.foldlM` as `readInitCallFact` reads it at `v4.36.0` (pinned against the environment by
     the `#eval expectFact` pin for `Array.foldlM` and the `arrayFoldlMFact` drift check in
     `LeanNative/Tests/H3InitClassTests.lean`). -/
 def arrayFoldlMFact : InitCallFact :=

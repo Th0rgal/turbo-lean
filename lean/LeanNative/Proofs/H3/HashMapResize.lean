@@ -160,26 +160,26 @@ theorem fill_then (arch : TargetArch) (rt : RuntimeTable) (fuel : Nat) (funcs : 
 
 /-! ### Exact `Std` bridge for `Raw₀.expand`
 
-`Raw₀.expand.go` and its equations are `private` in `Std` (Lean v4.35.0,
+`Raw₀.expand.go` and its equations are `private` in `Std` (Lean v4.36.0,
 `Std/Data/DHashMap/Internal/Defs.lean`); the public `Raw₀.expand.eq_1` already mentions it and the
 only public `expand` lemma (`toListModel_expand`) is up to permutation. The two `local` macros
 below are the **only** references to it: they name the kernel constant
 `_private.Std.Data.DHashMap.Internal.Defs.0.Std.DHashMap.Internal.Raw₀.expand.go` (and its
-`eq_def`), so they are **pinned to the v4.35.0 toolchain** (`lean-toolchain`); a Std change of the
+`eq_def`), so they are **pinned to the v4.36.0 toolchain** (`lean-toolchain`); a Std change of the
 private-name mangling fails `go_initial` / `go_step` at compile time, never silently. No axiom or
 unchecked code is involved; the adapter theorems are `private` and every public statement uses only
 public `Std` names (`Raw₀.expand`, `Raw₀.reinsertAux`, `AssocList.foldl`). -/
 
 open Lean in
-/-- Pinned (v4.35.0) kernel name of `Std`'s private `Raw₀.expand.go`, extended by `sfx`. -/
+/-- Pinned (v4.36.0) kernel name of `Std`'s private `Raw₀.expand.go`, extended by `sfx`. -/
 private def stdGoName (sfx : List String) : Name :=
   (["Std", "DHashMap", "Internal", "Raw₀", "expand", "go"] ++ sfx).foldl Name.mkStr
     (Name.mkNum `_private.Std.Data.DHashMap.Internal.Defs 0)
 
-/-- `Std`'s private `Raw₀.expand.go` (pinned to v4.35.0). -/
+/-- `Std`'s private `Raw₀.expand.go` (pinned to v4.36.0). -/
 local macro "stdExpandGo%" : term => return Lean.mkIdent (stdGoName [])
 
-/-- The `eq_def` equation of `Std`'s private `Raw₀.expand.go` (pinned to v4.35.0). -/
+/-- The `eq_def` equation of `Std`'s private `Raw₀.expand.go` (pinned to v4.36.0). -/
 local macro "stdExpandGoEq%" : term => return Lean.mkIdent (stdGoName ["eq_def"])
 
 /-- A `Std` bucket array with at least one bucket. -/

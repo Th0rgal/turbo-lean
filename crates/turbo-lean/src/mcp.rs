@@ -5269,7 +5269,7 @@ mod tests {
         fs::create_dir_all(&repo_dir).unwrap();
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -5373,7 +5373,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
             root.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -6664,7 +6664,7 @@ theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
         let split = crate::splitter::split_lean_source_fast_no_cone(&src, &[]);
         for sh in &split.shards {
             let shard_key = crate::lake_build::compute_shard_key_with_args(
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 sh,
                 &[],
                 None,

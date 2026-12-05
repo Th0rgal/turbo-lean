@@ -261,7 +261,7 @@ pub struct ProjectConfig {
     pub canonical_config_digest: String,
     pub is_untrusted: bool,
 }
-/// A single parsed import directive with Lake v4.35 module-system visibility flags.
+/// A single parsed import directive with Lake v4.36 module-system visibility flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedImport {
     pub module: String,
@@ -269,7 +269,7 @@ pub struct ParsedImport {
     pub is_meta: bool,
     pub import_all: bool,
 }
-/// Parsed header metadata from a `.lean` module file, aligned with Lean v4.35 `Lean.ParseImports`.
+/// Parsed header metadata from a `.lean` module file, aligned with Lean v4.36 `Lean.ParseImports`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeaderInfo {
     pub is_module: bool,
@@ -835,7 +835,7 @@ pub(super) fn parse_module_ident_at(
     Ok((parts.join("."), next_pos))
 }
 
-/// Exact Lean v4.35 `Lean.ParseImports` (`ParseImportsFast.lean` + `Lean.Parser.Module`) header parser:
+/// Exact Lean v4.36 `Lean.ParseImports` (`ParseImportsFast.lean` + `Lean.Parser.Module`) header parser:
 /// handles `module`, `prelude` (and implicit `Init` + `meta Init` when `prelude` is omitted),
 /// per-import visibility modifiers (`public`, `meta`, `all`), duplicate imports with distinct flags,
 /// strict termination at the first non-header token (including `;`, doc comments `/--`/`/-!`, attributes, etc.),
@@ -1612,7 +1612,7 @@ pub(super) fn resolve_toolchain_compiler_with_roots(
         for root in &elan_roots {
             let v435 = root
                 .join("toolchains")
-                .join("leanprover--lean4---v4.35.0")
+                .join("leanprover--lean4---v4.36.0")
                 .join("bin/lean");
             if v435.is_file() {
                 candidate_bins.push(v435);
@@ -2907,7 +2907,7 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
 /// path or `..` would point builds (and their writes) outside it.
 ///
 /// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
-/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.35.0
+/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.36.0
 /// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
 /// artifacts under the expanding package. A dependency checked out below the package directory
 /// (`.lake/packages/<dep>`) needs no `..` and passes this check.
@@ -2935,7 +2935,7 @@ pub(super) enum LakeScope {
     Lib,
     Exe,
 }
-/// How a Lake 4.35 field that turbo-lean does not read itself affects the build.
+/// How a Lake 4.36 field that turbo-lean does not read itself affects the build.
 pub(super) enum LakeField {
     /// Metadata, server, linker and native-library settings: no effect on a module's
     /// `.olean`/`.ilean`/`.c` or on the trace turbo-lean writes for it.
@@ -9540,7 +9540,7 @@ pub(super) fn build_module_dag_inner(
         let build_ir_dir = build_base.join(&target_pkg.ir_dir);
         // A library target compiles the modules its globs expand under that library's own
         // settings, even when another library globs the same module, and the first request of a
-        // module keeps it (Lake 5.0.0 on Lean 4.35.0). Only a module request or an import goes
+        // module keeps it (Lake 5.0.0 on Lean 4.36.0). Only a module request or an import goes
         // to the last library that can build the module (`findModule?`, which
         // `resolve_module_in_package` mirrors), so these settings are not routed through that
         // resolution here.

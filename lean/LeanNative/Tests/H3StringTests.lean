@@ -6,7 +6,7 @@ import LeanNative.Proofs.H3.StringSoundness
 Kernel-checked facts (`decide` / `rfl`) on table closure, signatures, NUL-terminated payload
 decoding, the `m_size`/`m_length` layout of empty and 1–4-byte UTF-8 strings and the reference
 semantics, plus `#guard` golden checks on layouts and emitted C (the static-literal layout is the
-one `lean -c` produces for `"héllo!"` on `v4.35.0`).
+one `lean -c` produces for `"héllo!"` on `v4.36.0`).
 -/
 
 namespace LeanNative.Tests.H3StringTests

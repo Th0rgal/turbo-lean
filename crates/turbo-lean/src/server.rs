@@ -472,7 +472,7 @@ mod tests {
         crate::zygote::set_inbound_policy(policy);
         for domain in ["trusted", "untrusted"] {
             let (_, env, _) = super::HttpShardReceiptContext::resolve_base(
-                &store, "leanprover/lean4:v4.35.0", "", "import Init\n", None, &[], "", domain)?;
+                &store, "leanprover/lean4:v4.36.0", "", "import Init\n", None, &[], "", domain)?;
             for key in crate::zygote::REQUEST_POLICY_KEYS.into_iter().skip(1) {
                 assert_eq!(env.get(key).map(String::as_str), Some(if domain == "trusted" { "Policy.explicit" } else { "" }));
             }
@@ -727,7 +727,7 @@ pub fn serve_cas_http_with_auth(
                     .unwrap_or_default();
                 let (env_vars, lean_bin) = match resolve_server_lean_env_and_bin(
                     &bg_store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     &lp,
                 ) {
                     Ok(resolved) => resolved,
@@ -749,7 +749,7 @@ pub fn serve_cas_http_with_auth(
                             if let Ok(st1) = TurboStore::open(root_ref) {
                                 let _ = crate::zygote::eval_with_zygote_pool(
                                     &st1,
-                                    "leanprover/lean4:v4.35.0",
+                                    "leanprover/lean4:v4.36.0",
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
@@ -762,7 +762,7 @@ pub fn serve_cas_http_with_auth(
                             if let Ok(st2) = TurboStore::open(root_ref) {
                                 let _ = crate::zygote::eval_with_zygote_pool(
                                     &st2,
-                                    "leanprover/lean4:v4.35.0",
+                                    "leanprover/lean4:v4.36.0",
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
@@ -1400,7 +1400,7 @@ pub fn serve_cas_http_with_auth(
                         req.code.as_str()
                     };
                     let tc = if req.toolchain.is_empty() || req.toolchain == "unknown" {
-                        "leanprover/lean4:v4.35.0"
+                        "leanprover/lean4:v4.36.0"
                     } else {
                         req.toolchain.as_str()
                     };
@@ -2245,7 +2245,7 @@ fn execute_check_shard_payload_deferred_with_domain(
     }
 
     let toolchain = if req.toolchain.is_empty() || req.toolchain == "unknown" {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         req.toolchain.as_str()
     };
@@ -2539,7 +2539,7 @@ fn execute_check_shards_batch_payload_deferred(
         req.trust_domain.as_str()
     };
     let toolchain = if req.toolchain.is_empty() || req.toolchain == "unknown" {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         req.toolchain.as_str()
     };
@@ -3095,7 +3095,7 @@ fn execute_fastcheck_payload_deferred(
                 )?;
 
                 let (env_vars, lean_bin) =
-                    resolve_server_lean_env_and_bin(store, "leanprover/lean4:v4.35.0", "")?;
+                    resolve_server_lean_env_and_bin(store, "leanprover/lean4:v4.36.0", "")?;
 
                 let mut out1_ok = false;
                 if let Some(ref fast_src) = cgen_fast_src {
@@ -3468,12 +3468,12 @@ mod bind_auth_tests {
             planted.push((key.to_string(), "uses_bad".to_string(), stale.to_vec(), 1));
             planted.push((v1_key(key), "uses_bad".to_string(), stale.to_vec(), 1));
         }
-        store.batch_publish_theorem_shards("leanprover/lean4:v4.35.0", "trusted", &planted)?;
+        store.batch_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &planted)?;
         let single = CheckShardHttpRequest {
             decl: "uses_bad".into(),
             shard_key: "forge-single".into(),
             shard_source: source.into(),
-            toolchain: "leanprover/lean4:v4.35.0".into(),
+            toolchain: "leanprover/lean4:v4.36.0".into(),
             ..Default::default()
         };
         match execute_check_shard_payload(&mut store, &single) {
@@ -3487,7 +3487,7 @@ mod bind_auth_tests {
                 ..Default::default()
             }],
             coalesced_shard_source: source.into(),
-            toolchain: "leanprover/lean4:v4.35.0".into(),
+            toolchain: "leanprover/lean4:v4.36.0".into(),
             ..Default::default()
         };
         let (reply, publication, hits) =
@@ -4422,7 +4422,7 @@ mod bind_auth_tests {
         };
         let unattested = context_bound_receipt(serde_json::json!({"decl": "Foo.thm"}), &ctx)?;
         store.batch_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &[("shard-k1".to_string(), "Foo.thm".to_string(), unattested, 1)],
         )?;
@@ -4442,7 +4442,7 @@ mod bind_auth_tests {
             &ctx,
         )?;
         store.batch_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &[("shard-k2".to_string(), "Foo.thm".to_string(), attested, 1)],
         )?;

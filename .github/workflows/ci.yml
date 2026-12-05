@@ -275,7 +275,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
 
-      # Lean v4.35.0 publishes linux_aarch64 release artifacts, so elan resolves
+      # Lean v4.36.0 publishes linux_aarch64 release artifacts, so elan resolves
       # the pinned toolchain natively on this runner.
       - name: Setup Lean 4 toolchain
         run: |

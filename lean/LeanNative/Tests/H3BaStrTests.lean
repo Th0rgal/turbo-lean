@@ -163,20 +163,26 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 #eval show CoreM Unit from do
   let env ← getEnv
   -- Verify real Init impure signatures & InitReason for all 11 admitted LCNF constants.
+  -- v4.36.0 basis: core implements `String.toUTF8` in Lean (no `@[extern]`), so that row reads
+  -- `.leanBody` and `baStrCalleeAdmit?` keeps it fail-closed; the other 10 rows hold as shipped.
   for (n, r) in baStrLCNFTable do
-    expect (initReasonOf env n == baStrReason r) s!"{n}: expected reason {reprStr (baStrReason r)}"
     let some sig ← getImpureSignature? n | throwError "missing impure signature for {n}"
     let paramInfo := sig.params.toList.map fun p => (p.type.isErased, p.borrow)
-    expect (baStrCalleeAdmit? n (initReasonOf env n) (some paramInfo) == some r.shim)
-      s!"{n}: real Init signature not admitted ({reprStr paramInfo})"
+    if n == ``String.toUTF8 then
+      expect (initReasonOf env n == .leanBody) s!"{n}: expected reason leanBody (v4.36.0 basis)"
+      expect (baStrCalleeAdmit? n (initReasonOf env n) (some paramInfo) == none)
+        s!"{n}: must stay fail-closed on the v4.36.0 basis"
+    else
+      expect (initReasonOf env n == baStrReason r) s!"{n}: expected reason {reprStr (baStrReason r)}"
+      expect (baStrCalleeAdmit? n (initReasonOf env n) (some paramInfo) == some r.shim)
+        s!"{n}: real Init signature not admitted ({reprStr paramInfo})"
   -- 1. ByteArray.push
   let .ok (dPush, csPush) ← ingestWith .x86_64 ``tPush | throwError "tPush failed"
   expect (calls dPush.body == ["lean_native_rt_byte_array_push"] && csPush.isEmpty &&
     callArgs "lean_native_rt_byte_array_push" dPush.body == [2]) "tPush lowering"
-  -- 2. String.toUTF8
-  let .ok (dUtf8, csUtf8) ← ingestWith .x86_64 ``tToUtf8 | throwError "tToUtf8 failed"
-  expect (calls dUtf8.body == ["lean_native_rt_string_to_utf8"] && csUtf8.isEmpty &&
-    callArgs "lean_native_rt_string_to_utf8" dUtf8.body == [1]) "tToUtf8 lowering"
+  -- 2. String.toUTF8 (v4.36.0 basis: `leanBody` in core, not in the admitted reason; fails closed)
+  let .error _ ← ingestWith .x86_64 ``tToUtf8
+    | throwError "tToUtf8 must fail closed on the v4.36.0 basis"
   -- 3. ByteArray.copySlice (exact 6 runtime args)
   let .ok (dCs, csCs) ← ingestWith .x86_64 ``tCopySlice | throwError "tCopySlice failed"
   expect (calls dCs.body == ["lean_native_rt_byte_array_copy_slice"] && csCs.isEmpty &&
