@@ -2189,6 +2189,69 @@ Measured on pinned `con-leche` (onto Slice 32 v2 `d0ca421f`):
 - `std_init_data`: 2 declarations now lower (`rejected` 1,339 → 1,337) and move to
   `lowered_unproved` (298 → 300, ceiling 298 → 300); c1, c2 and proved floors are unchanged.
 
+**Slice 34 (`H3.2-SIG-C12`, 0 protected files).** Closes signature classification gaps under
+`dom.hasLooseBVars` and adds layout-aware single-constructor `knownFVarCtors` propagation across
+`TypesAndSigs.lean`, `HeapAndConstructors.lean`, and `RealBridgeCtxAndSlices.lean` (zero diff on
+all six protected files):
+
+1. **Signature classification under loose bound variables (`TypesAndSigs.lean`)**:
+   - Runtime builtin `Array` returns `false` directly in `isHiddenClosureTypeExprAux` (admitting
+     polymorphic `Array #k` as a boxed slot while `FloatArray` stays fail-closed).
+   - Fuel-bounded 1-relevant-field unwrapping under binders (`singleRelevantCtorFieldUnderBinder?`):
+     uses generic-constructor erasedness (`isDefinitelyErasedGenericField`, dropping only
+     `Sort`/type-former, `Prop`-valued constant, and `Prop`-parameter fields — never dropping a
+     field typed by a polymorphic `β : Sort u` parameter even if instantiated with `True`, and
+     never dropping `Unit`), rejects earlier-field dependencies (`exprMentionsBVarInRange`), and
+     rejects bare `.bvar _` both after unwrapping and after `defnInfo` unfolding (keeping `Subtype`
+     and `Id` fail-closed while unwrapping `Jobs #0` and catching `BEq #0` as a closure).
+   - Fully applied `Decidable p` lowers to `.i1` in `lowerImpureType` (matching `Bool`; impure `let`
+     types stay `.i8`/`uint8`; `exprCodomainIsProp` untouched), and `stage1DLooseScalarSlot` admits
+     `Decidable p` and bare runtime scalars (`isStage1DBareScalarSlotExpr`, excluding `.unit` and
+     `.tuple _`, admitting indexed nullary enums like `Sel #k`) as `some false` under `allowBoxed`.
+     `allowBoxed = false`, `declQualifiesForStage1DHeap`, and `@[export]` stay unchanged bit-for-bit.
+2. **Single-constructor `knownFVarCtors` propagation (`HeapAndConstructors.lean` +
+   `RealBridgeCtxAndSlices.lean`)**:
+   - `singleCtorBoxedAdmit` / `singleCtorBoxedCtorM` admits only safe, single-constructor,
+     non-builtin, non-trivial (`hasTrivialStructure?` and `hasTrivialImpureStructure?` both `none`)
+     inductives whose `getRcCtorLayoutSpecM` has at least one real heap slot (object, usize, or
+     scalar — never seeding zero-field unit-like `lean_box(0)` or multi-ctor inductives).
+   - **Rule A**: seeds parameters from `singleCtorBoxedCtorM` only when mono param `FVarId`s align
+     with impure param `FVarId`s, recording `monoTypes`.
+   - **Rule B (`propagateSingleCtorCodeM`)**: propagates `monoTypes` and single-ctor seeds across
+     `.fvar y #[]`, layout-indexed `.oproj i x` (`layoutOprojFieldIndex?` finds the exact field
+     position `j` of `.object i _` in `getCtorLayout ctorName`, never raw index `i`), and strictly
+     saturated `.fap` calls (admitted `Array` reads/mutators and concrete mono return types); erases
+     variables touched by `setTag` and never lets branch-local `cases` scrutinee ctors escape.
+   - **Rule C (`collectFVarCtors code seed`)**: passes seeded params/lets into `collectJmpArgCtors`
+     so unanimous-`jmp` join-point parameters inherit seeded ctors (with one refinement pass for
+     `.oproj` inside resolved join points), and feeds all discovered ctors into `buildRealBridgeCtxM`.
+
+`Proofs/H3/SigC12Bridge.lean` proves 24 registered theorems (24/24 strict-proofs; `AxiomAudit`:
+1,746 → 1,770; `CertChecker`; `ci_verify.sh`). `Tests/H3SigC12Tests.lean` verifies end-to-end
+lowering and kills mutants (`FloatArray`, `Subtype`/`Id` bare `.bvar`, `BEq α`, `WrapSortParam`
+with `Sort u` instantiated to `True`, multi-ctor `Option`/`List`, zero-field `ZeroUnit`, shifted
+`.oproj` with preceding scalar fields, unsaturated `.fap`, `@[export]` with `Decidable`, and
+Rule C join-point propagation).
+
+Measured on pinned `con-leche` (onto Slice 33 `d9cf7855`):
+
+- `rejected`: 509 → 380 (-129; 0 rows lost, 0 regressions, `names_sha256` unchanged).
+- Newly lowered breakdown: `proved` 3,343 → 3,351 (+8), `proved_nat` 156 → 162 (+6),
+  `proved_arr` 274 → 279 (+5), `proved_closure` 1,686 → 1,695 (+9), `proved_str` 48 → 52 (+4),
+  `proved_lib` 458 → 460 (+2), `lowered_unproved` 35,008 → 35,103 (+95; 8,021 → 8,116 without
+  pin tables). `mutual_cycle` (96) and `timeout` (0) are unchanged.
+- source `fully_lowered`: 1,517 → 1,589 / 1,875 (+72), `fully_proved`: 111 → 112 (+1),
+  `fully_proved_with_nat`: 147 → 148 (+1), `fully_proved_with_nat_arr`: 180 → 185 (+5),
+  `fully_proved_with_nat_arr_closure`: 214 → 219 (+5), `fully_proved_with_runtime_shims`:
+  223 → 229 (+6), `fully_proved_with_lib`: 246 → 252 (+6), `partly_lowered`: 241 → 178 (-63).
+- Rejected buckets: `closure_pap` 54 → 46 (-8), `erased_arg` 149 → 138 (-11),
+  `non_scalar_object` 240 → 139 (-101), `other` 57 → 48 (-9), `external_call` 9 → 9 (0).
+  `Unsupported non-scalar parameter` dropped 66 → 0; `Unsupported parameter (function/closure)`
+  dropped 4 → 0; C1.2 scalar projection dropped 42 → 21; C1.2 scalar mutation dropped 11 → 2.
+- `std_init_data`: 84 declarations now lower (`rejected` 1,337 → 1,253): `proved` 136 → 144 (+8,
+  floor ratcheted 136 → 144) and `lowered_unproved` 300 → 376 (+76, ceiling 300 → 376); c1 and c2
+  are unchanged.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt

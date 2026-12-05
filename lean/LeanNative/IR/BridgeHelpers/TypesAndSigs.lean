@@ -312,7 +312,7 @@ partial def lowerImpureType (e : Lean.Expr) (env? : Option Lean.Environment := n
       else if declName == ``USize then .usize
       else if declName == ``Float32 then .f32
       else if declName == ``Float then .f64
-      else if declName == ``Bool then .i1
+      else if declName == ``Bool || e.isAppOfArity ``Decidable 1 then .i1
       else if declName == ``Unit || declName == ``PUnit || declName == ``lcErased || declName == ``lcVoid then .unit
       else if declName == ``ByteArray then .sarray .i8
       else if declName == ``FloatArray then .sarray .f64
@@ -376,6 +376,19 @@ def isStage1DHeapFieldExpr (env : Lean.Environment) (arch : TargetArch) (e : Lea
     let ty := lowerImpureType e (some env)
     if tyContainsUSize ty && !archSupportsUSize arch then false
     else isSupportedStage1BScalarOrTuple ty arch
+
+/-- H3.2-SIG-C12 (Slice 34): bare runtime scalar slot only (`isSupportedStage1BScalarType` excluding
+    `.unit` and `.tuple _`), safe under binders because a bare scalar representation does not
+    depend on outer type parameters and never admits erased/dependent `Prop` return slots. -/
+def isStage1DBareScalarSlotExpr (env : Lean.Environment) (arch : TargetArch) (e : Lean.Expr) : Bool :=
+  if isClosureOrRuntimeNatExpr e || isSignedScalarTypeExpr e then false
+  else
+    let ty := lowerImpureType e (some env)
+    match ty with
+    | .unit => false
+    | _ =>
+      if tyContainsUSize ty && !archSupportsUSize arch then false
+      else isSupportedStage1BScalarType ty arch
 
 /-- H3.1-C1: a constructor field that has no runtime slot: a type former, a proposition or a type
     lowering to `unit`. -/
@@ -634,13 +647,94 @@ def isMultiFieldBoxedStruct (env : Lean.Environment) (ival : Lean.InductiveVal)
   isNonPropTypeFormer ival.type &&
   countRelevantCtorFields env cval ≥ 2
 
+/-- H3.2-SIG-C12 (Slice 34): true when `ty`'s codomain is `Prop` (`Sort 0`). Note a polymorphic
+    `Sort u` parameter (`u = .param _`) has `u.isZero = false`, so it is NOT treated as `Prop`. -/
+def isPropTypeFormer (ty : Lean.Expr) : Bool :=
+  match ty.consumeMData.headBeta.getForallBody with
+  | .sort u => u.isZero
+  | _ => false
+
+/-- H3.2-SIG-C12 (Slice 34): peel `k` parameter binders from a generic constructor type, recording
+    for each parameter whether its type is a `Prop` type former (innermost parameter at index 0). -/
+def collectParamIsPropFormer : Nat → List Bool → Lean.Expr → Option (List Bool × Lean.Expr)
+  | 0, acc, rest => some (acc, rest)
+  | k + 1, acc, .forallE _ dom body _ => collectParamIsPropFormer k (isPropTypeFormer dom :: acc) body
+  | _, _, _ => none
+
+/-- H3.2-SIG-C12 (Slice 34): whether an expression mentions any loose bound variable in `[lo, hi)`. -/
+def exprMentionsBVarInRange (lo hi : Nat) : Lean.Expr → Bool
+  | .bvar i => lo ≤ i && i < hi
+  | .app f a => exprMentionsBVarInRange lo hi f || exprMentionsBVarInRange lo hi a
+  | .lam _ d b _ | .forallE _ d b _ =>
+    exprMentionsBVarInRange lo hi d || exprMentionsBVarInRange (lo + 1) (hi + 1) b
+  | .letE _ t v b _ =>
+    exprMentionsBVarInRange lo hi t || exprMentionsBVarInRange lo hi v ||
+      exprMentionsBVarInRange (lo + 1) (hi + 1) b
+  | .mdata _ e | .proj _ _ e => exprMentionsBVarInRange lo hi e
+  | _ => false
+
+/-- H3.2-SIG-C12 (Slice 34): generic-constructor erasedness check (Opus Condition 1).
+    Only drops fields that Lean's compiler definitely erases in the generic constructor:
+    - `Sort _` / type formers,
+    - `Prop`-valued constants (`exprCodomainIsProp`),
+    - applications of a parameter binder whose own type is a `Prop` type former (`p : Prop`,
+      `P : α → Prop`).
+    NEVER drops a field typed by a `Sort u` parameter (`β : Sort u`) even if instantiated with a
+    `Prop`, and NEVER drops `Unit`/`PUnit` (which Lean does not erase from structures). -/
+def isDefinitelyErasedGenericField (env : Lean.Environment) (paramIsProp : List Bool)
+    (fieldIdx : Nat) (dom : Lean.Expr) : Bool :=
+  let dom := dom.consumeMData.headBeta
+  let (extra, cod) := stripForallCount 0 dom
+  let cod := cod.consumeMData.headBeta
+  if cod.isSort || exprCodomainIsProp (some env) cod then true
+  else match cod.getAppFn with
+    | .bvar idx =>
+      if idx >= extra + fieldIdx then
+        paramIsProp[idx - (extra + fieldIdx)]?.getD false
+      else false
+    | _ => false
+
+/-- H3.2-SIG-C12 (Slice 34): for a safe, non-recursive, index-free, single-constructor,
+    non-builtin `Type`-valued structure applied to `args`, check in the *generic* constructor
+    whether exactly one non-erased field remains (`isDefinitelyErasedGenericField`). If so (and
+    that field does not depend on any earlier field), return its instantiated type. -/
+def singleRelevantCtorFieldUnderBinder? (env : Lean.Environment) (us : List Lean.Level)
+    (args : List Lean.Expr) (ival : Lean.InductiveVal) (cval : Lean.ConstructorVal) : Option Lean.Expr :=
+  if ival.isUnsafe || ival.isRec || ival.numIndices != 0 || ival.ctors.length != 1 ||
+      Lean.Compiler.LCNF.isRuntimeBuiltinType ival.name || !isNonPropTypeFormer ival.type ||
+      args.length != ival.numParams || us.length != cval.levelParams.length then
+    none
+  else
+    match collectParamIsPropFormer cval.numParams [] cval.type with
+    | none => none
+    | some (paramIsProp, genFieldsTy) =>
+      let instFieldsTy :=
+        instantiateInductExprParams args cval.numParams (cval.type.instantiateLevelParams cval.levelParams us)
+      let rec go (fieldIdx : Nat) (found? : Option Lean.Expr) :
+          Nat → Lean.Expr → Lean.Expr → Option Lean.Expr
+        | 0, _, _ => found?
+        | k + 1, .forallE _ genDom genBody _, .forallE _ instDom instBody _ =>
+          let nextInstBody := instBody.instantiate1 (Lean.mkConst ``lcErased)
+          if isDefinitelyErasedGenericField env paramIsProp fieldIdx genDom then
+            go (fieldIdx + 1) found? k genBody nextInstBody
+          else if found?.isSome || exprMentionsBVarInRange 0 fieldIdx genDom then
+            none
+          else
+            go (fieldIdx + 1) (some instDom.consumeMData.headBeta) k genBody nextInstBody
+        | _, _, _ => none
+      go 0 none cval.numFields genFieldsTy instFieldsTy
+
 /-- H3.2-S1: the type is a closure at runtime behind a name: a definition unfolding (within fuel) to a
     function type (`IO α`, `Lean.Macro`, `DecidableEq α`), or a non-recursive single-constructor
     wrapper whose only relevant field is one (`BEq α`, unboxed by Lean to the field), or an
     application of a bound type former (`m α`). Out of fuel or unreadable counts as a closure.
     H3.2-S1b: a non-recursive, index-free, single-constructor structure with ≥ 2 relevant fields
     applied to loose bound variables (`CheckerOps #1`, `Pages #1`, `IdTable #1`) is never unboxed
-    by Lean and is always a boxed constructor (`.objPtr`), so it is not a hidden closure. -/
+    by Lean and is always a boxed constructor (`.objPtr`), so it is not a hidden closure.
+    H3.2-SIG-C12 (Slice 34): runtime builtin `Array` is never a hidden closure (`Array #k` is
+    always a boxed `lean_array_object`); and a single-relevant-field wrapper under binders
+    (`singleRelevantCtorFieldUnderBinder?`, e.g. `Jobs #0`) unwraps and recurses within `fuel`,
+    rejecting a bare `.bvar _` (`Subtype`, `Id` stay fail-closed; `BEq α` recurses to closure). -/
 def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → Bool
   | 0, _ => true
   | fuel + 1, e =>
@@ -648,11 +742,14 @@ def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → 
     if isClosureTypeExpr e then true
     else match e.getAppFn with
       | .const declName us =>
-        match env.find? declName with
+        if declName == ``Array then false
+        else match env.find? declName with
         | some (.defnInfo dval) =>
           if dval.levelParams.length != us.length then true
-          else isHiddenClosureTypeExprAux env fuel
-            ((dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs)
+          else
+            let unfolded := (dval.value.instantiateLevelParams dval.levelParams us).beta e.getAppArgs
+            if unfolded.consumeMData.isBVar then true
+            else isHiddenClosureTypeExprAux env fuel unfolded
         | some (.inductInfo ival) =>
           if ival.ctors.length == 0 then true
           else if ival.ctors.length != 1 then false
@@ -664,8 +761,14 @@ def isHiddenClosureTypeExprAux (env : Lean.Environment) : Nat → Lean.Expr → 
               | some [dom] => isHiddenClosureTypeExprAux env fuel dom
               | some _ => false
               | none =>
-                !(e.hasLooseBVars && e.getAppNumArgs == ival.numParams &&
-                  isMultiFieldBoxedStruct env ival cval)
+                if e.hasLooseBVars && e.getAppNumArgs == ival.numParams then
+                  if isMultiFieldBoxedStruct env ival cval then false
+                  else match singleRelevantCtorFieldUnderBinder? env us e.getAppArgs.toList ival cval with
+                    | some dom' =>
+                      if dom'.consumeMData.isBVar then true
+                      else isHiddenClosureTypeExprAux env fuel dom'
+                    | none => true
+                else true
             | _ => true
         | _ => false
       -- `m α` with `m` a bound type former (a monad): a closure for most instances.
@@ -771,6 +874,15 @@ def stage1DByteArrayParamSlot (arch : TargetArch) (dom : Lean.Expr) (allowBoxed 
 def stage1DPropParamSlot (env : Lean.Environment) (dom : Lean.Expr) (allowBoxed isRet : Bool) : Bool :=
   allowBoxed && !isRet && exprCodomainIsProp (some env) dom
 
+/-- H3.2-SIG-C12 (Slice 34): a bare scalar slot under binders (loose bound variables), such as
+    fully applied `Decidable p` or an indexed nullary enum (`Sel α`), admitted as `some false`
+    under `allowBoxed`. Strictly excludes `.tuple` types (which may depend on outer parameters)
+    and never fires when `allowBoxed = false`. -/
+def stage1DLooseScalarSlot (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
+    (allowBoxed : Bool) : Bool :=
+  allowBoxed &&
+    (dom.consumeMData.isAppOfArity ``Decidable 1 || isStage1DBareScalarSlotExpr env arch dom)
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
@@ -781,16 +893,22 @@ def stage1DPropParamSlot (env : Lean.Environment) (dom : Lean.Expr) (allowBoxed 
     positively a closure (`isKnownClosureSigSlotExpr`: `α → β`, `BEq α`, `m α`, `IO α`) is a heap
     slot too, including under binders. With `allowClosures = false` nothing changes.
     H3.2-PROP-SIG (Slice 28): a proposition parameter (`stage1DPropParamSlot`) is erased
-    (`some false`), checked first so that a dependent one (with loose bound variables) is too. -/
+    (`some false`), checked first so that a dependent one (with loose bound variables) is too.
+    H3.2-SIG-C12 (Slice 34): under `dom.hasLooseBVars`, `stage1DLooseScalarSlot` admits bare
+    scalar slots (`Decidable p`, indexed nullary enums) as `some false` under `allowBoxed`;
+    `allowBoxed = false` and `declQualifiesForStage1DHeap` stay unchanged bit-for-bit. -/
 def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
     (allowClosures : Bool := false) (allowBoxed : Bool := false) (isRet : Bool := false) : Option Bool :=
   if stage1DPropParamSlot env dom allowBoxed isRet then some false
   else if dom.hasLooseBVars then
     if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
-    then some true else none
+    then some true
+    else if stage1DLooseScalarSlot env arch dom allowBoxed then some false
+    else none
   else if allowClosures && isClosureTypeExpr dom then some true
   else if isSupportedStage1DHeapAdtExpr env arch dom then some true
-  else if isStage1DHeapFieldExpr env arch dom || isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
+  else if ((!dom.consumeMData.isAppOfArity ``Decidable 1 || allowBoxed) && isStage1DHeapFieldExpr env arch dom) ||
+          isRuntimeNatTypeExpr dom || isRuntimeIntTypeExpr dom then some false
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
   then some true
@@ -898,6 +1016,8 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
       else
         let dTy := lowerImpureType dom (some env)
         if isExported then
+          if dom.consumeMData.isAppOfArity ``Decidable 1 then
+            Lean.throwError s!"[lean-native] Unsupported non-scalar exported parameter `{pName}` of `{declName}` type `{dom}` (Decidable)"
           validateSupportedTypeM s!"exported parameter `{pName}` of `{declName}`" dom dTy arch false arch.isFreestandingEmbedded false
           if dTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple parameter `{pName}` in `{declName}`"
@@ -908,6 +1028,8 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
       if !retExpr.hasLooseBVars then
         let rTy := lowerImpureType retExpr (some env)
         if isExported then
+          if retExpr.consumeMData.isAppOfArity ``Decidable 1 then
+            Lean.throwError s!"[lean-native] Unsupported non-scalar exported return type of `{declName}` type `{retExpr}` (Decidable)"
           validateSupportedTypeM s!"exported return type of `{declName}`" retExpr rTy arch false false false
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
