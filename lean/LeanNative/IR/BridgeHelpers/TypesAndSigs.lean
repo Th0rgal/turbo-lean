@@ -754,6 +754,14 @@ def isKnownClosureSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool 
   closureSigClassAux env 8 dom == .knownClosure && !isSignedScalarTypeExpr dom &&
     [LNIRType.objPtr, .taggedPtr].contains (lowerImpureType dom (some env))
 
+/-- H3.2-BA-SIG (Slice 27): a kernel-signature `ByteArray` parameter slot that a Stage 1D
+    declaration keeps as the boxed `lean_object *` it receives (`some false`: it does not by itself
+    make the declaration Stage 1D). Only with `allowBoxed`, only for a parameter (a `ByteArray`
+    return is owned and stays rejected, `isRet`), and never on a freestanding embedded target, which
+    keeps its `.sarray .i8` slice. Ownership is gated at ingestion (`checkBaBorrowOnlyM`). -/
+def stage1DByteArrayParamSlot (arch : TargetArch) (dom : Lean.Expr) (allowBoxed isRet : Bool) : Bool :=
+  allowBoxed && !isRet && !arch.isFreestandingEmbedded && dom.consumeMData.isConstOf ``ByteArray
+
 /-- H3.1 Slice 5: how a Stage 1D signature slot is classified. `none`: not admissible (closure,
     signed integer, slice, …); `some true`: a heap object that makes the declaration Stage 1D (a
     heap ADT or an opaque boxed object such as `String`); `some false`: admissible without
@@ -764,7 +772,7 @@ def isKnownClosureSigSlotExpr (env : Lean.Environment) (dom : Lean.Expr) : Bool 
     positively a closure (`isKnownClosureSigSlotExpr`: `α → β`, `BEq α`, `m α`, `IO α`) is a heap
     slot too, including under binders. With `allowClosures = false` nothing changes. -/
 def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean.Expr)
-    (allowClosures : Bool := false) (allowBoxed : Bool := false) : Option Bool :=
+    (allowClosures : Bool := false) (allowBoxed : Bool := false) (isRet : Bool := false) : Option Bool :=
   if dom.hasLooseBVars then
     if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
     then some true else none
@@ -774,6 +782,7 @@ def stage1DSigSlotClass (env : Lean.Environment) (arch : TargetArch) (dom : Lean
   else if isStage1DOpaqueObjFieldExpr env dom then some true
   else if allowBoxed && (isBoxedSigSlotExpr env dom || (allowClosures && isKnownClosureSigSlotExpr env dom))
   then some true
+  else if stage1DByteArrayParamSlot arch dom allowBoxed isRet then some false
   else none
 
 /-- H3.2-C2: `e`, under `depth` binders, is an application of a motive: its head is a bound
@@ -813,7 +822,7 @@ def stage1DSignatureClass (env : Lean.Environment) (arch : TargetArch) (type : L
         | none => none
     | retExpr =>
       if allowClosures && isMotiveApp motives depth retExpr then some hasHeap
-      else (stage1DSigSlotClass env arch retExpr allowClosures allowBoxed).map (hasHeap || ·)
+      else (stage1DSigSlotClass env arch retExpr allowClosures allowBoxed (isRet := true)).map (hasHeap || ·)
   go false [] 0 type
 
 def declQualifiesForStage1DHeap (env : Lean.Environment) (declName : Lean.Name) (arch : TargetArch)
@@ -890,7 +899,7 @@ def checkEnvConstSignatureM (env : Lean.Environment) (declName : Lean.Name) (arc
           validateSupportedTypeM s!"exported return type of `{declName}`" retExpr rTy arch false false false
           if rTy matches (.tuple _) then
             Lean.throwError s!"[lean-native] Unsupported exported tuple return type in `{declName}`"
-        else if !(isStage1D && stage1DSigSlotClass env arch retExpr allowClosure allowBoxed == some true) then
+        else if !(isStage1D && stage1DSigSlotClass env arch retExpr allowClosure allowBoxed (isRet := true) == some true) then
           validateSupportedTypeM s!"return type of `{declName}`" retExpr rTy arch false false true true allowClosure true
   go 0 cinfo.type
 

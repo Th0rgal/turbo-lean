@@ -1461,7 +1461,11 @@ private def strNatPair : Expr := mkApp2 (mkConst ``Prod [0, 0]) (mkConst ``Strin
   let some db ← getLocalImpureDecl? ``s5BaFirst | Lean.throwError "no s5BaFirst"
   if ← declQualifiesForStage1DHeapM db .x86_64 then Lean.throwError "s5BaFirst must stay Stage 1B"
 
-#guard recoverParamType true .objPtr (some (.sarray .i8)) == .sarray .i8
+-- H3.2-BA-SIG (Slice 27): a Stage 1D `ByteArray` stays the boxed `lean_object *` it receives
+-- (hosted targets); outside Stage 1D and on freestanding embedded targets it recovers `.sarray .i8`.
+#guard recoverParamType true .objPtr (some (.sarray .i8)) == .objPtr
+#guard recoverParamType false .objPtr (some (.sarray .i8)) == .sarray .i8
+#guard recoverParamType true .objPtr (some (.sarray .i8)) true == .sarray .i8
 #guard recoverParamType true .objPtr (some (.sarray .f64)) == .sarray .f64
 #guard recoverParamType false .objPtr (some (.tuple [.i64, .i64])) == .tuple [.i64, .i64]
 #guard recoverParamType true .objPtr (some (.tuple [.i64, .i64])) == .objPtr
@@ -1482,11 +1486,12 @@ private def prodGuardHolds (boxed : Environment → Expr → Bool) : Lean.CoreM 
   unless ← prodGuardHolds stage1DRecordBoxed do Lean.throwError "prod guard"
   if ← prodGuardHolds (fun _ _ => true) then Lean.throwError "prod-guard mutant survived"
 
-/-- `.sarray` preservation: a slice parameter keeps its type even in a Stage 1D declaration. -/
+/-- `.sarray` preservation: a `FloatArray` slice parameter keeps its type even in a Stage 1D
+    declaration, and a `ByteArray` one does outside Stage 1D (H3.2-BA-SIG, Slice 27: a Stage 1D
+    `ByteArray` on a hosted target is the boxed object). -/
 private def sarrayKept (recover : Bool → LNIRType → Option LNIRType → LNIRType) : Bool :=
-  [true, false].all fun s1d =>
-    recover s1d .objPtr (some (.sarray .i8)) == .sarray .i8 &&
-    recover s1d .objPtr (some (.sarray .f64)) == .sarray .f64
+  [true, false].all (fun s1d => recover s1d .objPtr (some (.sarray .f64)) == .sarray .f64) &&
+    recover false .objPtr (some (.sarray .i8)) == .sarray .i8
 
 #guard sarrayKept recoverParamType
 #guard !sarrayKept fun s1d raw env? => if s1d then raw else recoverParamType s1d raw env?
