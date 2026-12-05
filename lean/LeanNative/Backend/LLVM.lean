@@ -2428,6 +2428,12 @@ def emitMetadataFooter (target : TargetArch) (isaOverride? : Option IsaLevel := 
       ""
     else if target == .riscv32imac then
       "\"target-features\"=\"+m,+a,+c\""
+    else if target == .armv7a then
+      -- The pinned toolchain clang's own positive `target-features` set for
+      -- `--target=armv7-unknown-linux-gnueabihf -march=armv7-a -mfloat-abi=hard`
+      -- on an empty TU, minus the TLS thread-pointer convention feature (renamed
+      -- across LLVM majors; irrelevant to emitted kernels, which have no TLS).
+      "\"target-features\"=\"+armv7-a,+d32,+dsp,+fp64,+neon,+vfp2,+vfp2sp,+vfp3,+vfp3d16,+vfp3d16sp,+vfp3sp\""
     else if target == .x86_64 || target == .hybridCpuGpu then
       "\"target-cpu\"=\"x86-64-v2\""
     else if !target.isAArch64 then

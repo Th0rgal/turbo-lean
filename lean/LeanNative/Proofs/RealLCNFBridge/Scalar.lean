@@ -108,7 +108,7 @@ private theorem sMask_lt_64 (arch : TargetArch) (ty : LNIRType) (sMask : UInt64)
     · simp only [hus, Bool.false_eq_true, ↓reduceIte] at hm; exact nomatch hm
     · simp only [hus, ↓reduceIte] at hm; injection hm with h; subst h
       cases arch with
-      | wasm32 | thumbv6m | thumbv8mMain | riscv32imac => exact u64_and_lt x 31 5 (by decide) (by decide)
+      | armv7a | wasm32 | thumbv6m | thumbv8mMain | riscv32imac => exact u64_and_lt x 31 5 (by decide) (by decide)
       | _ => exact False.elim (by cases h63)
   | _ => exact nomatch hm
 

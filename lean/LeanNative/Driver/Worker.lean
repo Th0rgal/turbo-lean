@@ -49,6 +49,7 @@ def toOptimizationCert (c : PassStepCert) : OptimizationCert where
 def parseTargetArch? : String → Option TargetArch
   | "x86_64" | "amd64" | "x86_64-unknown-linux-gnu" => some .x86_64
   | "arm64" | "aarch64" | "aarch64-unknown-linux-gnu" => some .arm64
+  | "armv7a" | "armv7-a" | "armv7-unknown-linux-gnueabihf" => some .armv7a
   | "macos" | "macos-arm64" | "darwin-arm64" | "arm64-apple-macosx" | "arm64-apple-darwin"
   | "air-m2" | "m2" | "m3" | "m4" => some .macosArm64
   | "ios" | "ios-arm64" | "arm64-apple-ios" | "iphone13mini" | "apple-a15" => some .iosArm64
@@ -65,7 +66,7 @@ def parseTargetArch? : String → Option TargetArch
 def parseTargetArchIO (raw : String) : IO TargetArch := do
   match parseTargetArch? raw with
   | some t => return t
-  | none => throw <| IO.userError s!"[lean-native] Unsupported target architecture '{raw}' (expected x86_64, arm64, macos-arm64, ios-arm64, ios-sim-arm64, android-arm64, wasm32, thumbv6m, thumbv8m.main, riscv32imac, nvptx64, or hybrid)"
+  | none => throw <| IO.userError s!"[lean-native] Unsupported target architecture '{raw}' (expected x86_64, arm64, armv7a, macos-arm64, ios-arm64, ios-sim-arm64, android-arm64, wasm32, thumbv6m, thumbv8m.main, riscv32imac, nvptx64, or hybrid)"
 
 def parseTargetArch (raw : String) : TargetArch :=
   (parseTargetArch? raw).getD .x86_64
