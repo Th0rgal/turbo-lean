@@ -2136,13 +2136,10 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
             let isStrict := (csimpReplacementPair? env cinfo).isSome
             if !cinfo.isTheorem || !isStrict || !(← csimpAllowed declName) then
               csimpCandidates := csimpCandidates.push (declName, lhs, rhs)
-          -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
-          -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`), whose
-          -- `_impl` half is unsafe by construction; admit exactly that derived `_impl` and nothing else.
-          let isDerivedCtorIdxImpl := match declName with
-            | .str c "_impl" => (Lean.isCtorIdxCore? env c).isSome
-            | _ => false
-          if cinfo.isUnsafe && auditHelper declName && !isDerivedCtorIdxImpl &&
+          -- Lean v4.36 derived-`ctorIdx` exemption, held once in `KernelAudit`: the unsafe
+          -- `_impl` half is admitted only with its pair direction (`implemented_by` on the
+          -- parent pointing back at it); see `isDerivedCtorIdxImplDecl`.
+          if cinfo.isUnsafe && auditHelper declName && !isDerivedCtorIdxImplDecl env declName &&
              !isWhitelistedInitExecUnsafe env modIdx cinfo &&
              !((safeUnsafeCallWrapperParent? env modIdx cinfo).any (fun pc => unsafeAllowed pc.name)) &&
              !unsafeAllowed declName then
@@ -2157,13 +2154,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
           if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
              !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry) then
             violations := violations ++ [s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"]
-          -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
-          -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`); admit
-          -- exactly that pair and nothing else.
-          let isDerivedCtorIdx := (Lean.isCtorIdxCore? env declName).isSome &&
-            Lean.Compiler.getImplementedBy? env declName == some (Lean.Name.mkStr declName "_impl")
-          if (Lean.isExtern env declName || (Lean.Compiler.getImplementedBy? env declName).isSome) &&
-             !isDerivedCtorIdx &&
+          -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+          -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
+          -- `ctorIdx` still violates.
+          if (Lean.isExtern env declName ||
+              (Lean.Compiler.getImplementedBy? env declName).any
+                (fun tgt => !isDerivedCtorIdxImplPair env declName tgt)) &&
              !isWhitelistedInitExecBridge env modIdx declName &&
              !((safeUnsafeCallWrapperBridgeParent? env modIdx declName).any (fun pc => unsafeAllowed pc.name)) &&
              !isPinnedFfiOpaque env ffiAllow modIdx cinfo &&
@@ -2211,13 +2207,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                       importedScopedCands := importedScopedCands.push (entry.thmName, entry.fromDeclName, entry.toDeclName)
         violations := violations ++ (← auditModuleLocalCSimp modIdx rawStr csimpCandidates importedScopedCands)
         for extraName in mdata.extraConstNames do
-          -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
-          -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`); admit
-          -- exactly that pair and nothing else.
-          let isDerivedCtorIdx := (Lean.isCtorIdxCore? env extraName).isSome &&
-            Lean.Compiler.getImplementedBy? env extraName == some (Lean.Name.mkStr extraName "_impl")
-          if (Lean.isExtern env extraName || (Lean.Compiler.getImplementedBy? env extraName).isSome) &&
-             !isDerivedCtorIdx &&
+          -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+          -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived
+          -- `ctorIdx` still violates.
+          if (Lean.isExtern env extraName ||
+              (Lean.Compiler.getImplementedBy? env extraName).any
+                (fun tgt => !isDerivedCtorIdxImplPair env extraName tgt)) &&
              !isWhitelistedInitExecBridge env modIdx extraName &&
              !((safeUnsafeCallWrapperBridgeParent? env modIdx extraName).any (fun pc => unsafeAllowed pc.name)) &&
              !((env.find? extraName).any (isPinnedFfiOpaque env ffiAllow modIdx)) &&

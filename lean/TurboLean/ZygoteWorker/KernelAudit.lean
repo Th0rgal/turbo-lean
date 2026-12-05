@@ -1018,6 +1018,24 @@ def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
     return none
   return some (out.qsort (· < ·)).toList
 
+/-- The `implemented_by` half of the pair Lean v4.36 auto-derives for an inductive's
+    `ctorIdx` (`Lean.Meta.Constructions.CtorIdx`): `c` is a recognized `ctorIdx`
+    (`Lean.isCtorIdxCore?`) and `tgt` is exactly `c._impl`. The audits apply this exemption
+    to the `implemented_by` conjunct of the bridge check only; an `@[extern]` on a derived
+    `ctorIdx` still violates. -/
+def isDerivedCtorIdxImplPair (env : Environment) (c tgt : Name) : Bool :=
+  (Lean.isCtorIdxCore? env c).isSome && tgt == Lean.Name.mkStr c "_impl"
+
+/-- The unsafe `_impl` half of the same derived pair: `n = c._impl` for a recognized
+    `ctorIdx` `c` (`Lean.isCtorIdxCore?`) whose `implemented_by` points back at exactly `n`
+    (the pair direction). A free-standing `c._impl` that `c` never names is not admitted. -/
+def isDerivedCtorIdxImplDecl (env : Environment) (n : Name) : Bool :=
+  match n with
+  | .str c "_impl" =>
+    (Lean.isCtorIdxCore? env c).isSome &&
+    Lean.Compiler.getImplementedBy? env c == some n
+  | _ => false
+
 /-- In-kernel soundness gate auditing all newly added declarations in `afterEnv.constants.map₂`
     (relative to `beforeEnv.constants.map₂`) for unapproved axioms, compiler-trusted evaluation,
     extern/implemented_by bypasses, nested inductives (sea-monster risk), and prior-environment tampering. -/
@@ -1046,13 +1064,9 @@ def auditNewKernelDecls
   let hydratedEnvRef ← IO.mkRef (none : Option Environment)
   let cliqueCacheRef ← IO.mkRef ({} : Std.HashMap (Option ModuleIdx × Name) Bool)
   for (name, cinfo) in orderedNewDecls do
-    -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
-    -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`), whose
-    -- `_impl` half is unsafe by construction; admit exactly that derived `_impl` and nothing else.
-    let isDerivedCtorIdxImpl := match name with
-      | .str c "_impl" => (Lean.isCtorIdxCore? afterEnv c).isSome
-      | _ => false
-    if cinfo.isUnsafe && !isDerivedCtorIdxImpl then
+    -- Lean v4.36 derived-`ctorIdx` exemption, held once above: the unsafe `_impl` half is
+    -- admitted only with its pair direction (see `isDerivedCtorIdxImplDecl`).
+    if cinfo.isUnsafe && !isDerivedCtorIdxImplDecl afterEnv name then
       violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{name}` is forbidden"]
     if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? name).isSome) &&
        !(← isCompilerPartialRecDefn afterEnv hydratedEnvRef cliqueCacheRef patterns beforeMap none cinfo #[] stubExempt allowSorry) then
@@ -1062,13 +1076,11 @@ def auditNewKernelDecls
       | _ => false
     if isNestedInd then
       violations := violations ++ [s!"[TurboLean.KernelGate] nested inductive type `{name}` (sea-monster risk) is forbidden in theorem shards"]
-    -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
-    -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`); admit
-    -- exactly that pair and nothing else.
-    let isDerivedCtorIdx := (Lean.isCtorIdxCore? afterEnv name).isSome &&
-      Lean.Compiler.getImplementedBy? afterEnv name == some (Lean.Name.mkStr name "_impl")
-    if (Lean.isExtern afterEnv name || (Lean.Compiler.getImplementedBy? afterEnv name).isSome) &&
-       !isDerivedCtorIdx then
+    -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair`), applied to the
+    -- `implemented_by` conjunct only: an `@[extern]` on a derived `ctorIdx` still violates.
+    if Lean.isExtern afterEnv name ||
+       (Lean.Compiler.getImplementedBy? afterEnv name).any
+         (fun tgt => !isDerivedCtorIdxImplPair afterEnv name tgt) then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
     let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
     if csimpSt.thmNames.contains name || csimpSt.map.contains name then
