@@ -429,3 +429,124 @@ jobs:
           path: emitter-mutation-artifact/
           if-no-files-found: warn
           retention-days: 30
+
+  # Native linux-arm64 script battery. `build-test-arm64` proves `lake build`,
+  # both self-test binaries, and the cargo suite natively on aarch64; this job
+  # closes the remaining CI gap by running the Python script battery there too:
+  # the emitter-mutant unit tests, the Stage 2A lli differential, the GPU/TPU
+  # harness self-tests, the P0 trust-boundary and scalar-frontend suites, the
+  # tiered conformance suite with its ASan/UBSan sanitizer legs and the C4
+  # LCNF fuzz leg, and the Stage 5 HeapObj/ABI sanitizer gate. The scripts'
+  # host-arch layer (scripts/host_arch.py and its consumers) landed in #584;
+  # until now its arm64 branches ran in CI only under patched
+  # `platform.machine` on x86 runners, never on a real aarch64 machine.
+  script-battery-arm64:
+    needs: [impact, build-test-arm64]
+    if: needs.impact.outputs.run_lean_build == 'true'
+    name: Native arm64 script battery (ubuntu-24.04-arm)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    env:
+      # This job provisions llvm-18, so missing-engine states are failures
+      # here; the impact-gate jobs run the self-tests on runners with no LLVM
+      # install and stay non-strict (same rationale as roadmap-conformance).
+      TURBO_LLI_DIFF_STRICT_TOOLS: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # clang + compiler-rt for the sanitizer legs (ASan/UBSan/TSan all ship
+      # for aarch64-linux), llvm-18 for the lli/opt interpreter pair that
+      # run_llvm_lli_diff.py qualifies.
+      - name: Provision clang, sanitizer runtimes, and llvm-18 (lli/opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential clang libclang-rt-dev llvm-18
+
+      # The pure-Python self-test layer first (no Lean build required): the
+      # x86 impact jobs already run these on every PR; running them natively
+      # on aarch64 exercises the real arm64 branches (the aarch64 entries of
+      # HOST_CPU_TARGETS, the AArch64 UB-probe classification, HostArchSkip)
+      # instead of only their patched-`platform.machine` simulations.
+      - name: Script self-tests (native arm64)
+        run: |
+          python3 scripts/emitter_mutants.py --unit-tests
+          python3 scripts/run_llvm_lli_diff.py --self-test
+          python3 scripts/run_gpu_tpu_diff.py --self-test
+
+      - name: Cache Lean toolchain, Cargo registry, and build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            lean/.lake/build
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
+
+      - name: Setup Lean 4 toolchain
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+          BACKOFFS=(2 4 8 16 20)
+          READY=0
+          for ATTEMPT in 1 2 3 4 5 6; do
+            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
+              && [ -x "$HOME/.elan/bin/elan" ] \
+              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
+              READY=1
+              break
+            fi
+            rm -rf "$HOME/.elan/tmp"
+            if [ "$ATTEMPT" -lt 6 ]; then
+              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
+              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
+              sleep "$DELAY"
+            fi
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "elan setup failed after 6 attempts for $TOOLCHAIN" >&2
+            exit 1
+          fi
+          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
+          (cd lean && "$HOME/.elan/bin/lean" --version)
+
+      # Warm from build-test-arm64's cache (same key). `lean-native` is the
+      # full frontend binary the scalar/P0/conformance engine probes require
+      # on top of `lean-native-core`.
+      - name: Build LeanNative binaries on arm64
+        run: |
+          (cd lean && lake build lean-native lean-native-core)
+
+      # Every invocation below is the existing x86 shape, unchanged:
+      # roadmap-conformance runs the scalar-frontend suite, the contract
+      # fragments run the conformance suite (C1,C2,C4 + ASan/UBSan, 32 seeds
+      # is the contract's own default), the P0 trust-boundary suite, the
+      # HeapObj/ABI sanitizer gate (TSan required in CI), and the full Stage
+      # 2A lli differential. The CUDA/PTX and StableHLO legs inside the
+      # conformance suite skip on arm64 with named reasons: their pinned
+      # artifacts are x86_64-only (the StableHLO dev-wheels release publishes
+      # no aarch64 assets today).
+      - name: Run the script battery natively on arm64
+        run: |
+          python3 -m unittest -v scripts/test_p0_trust_boundary.py
+          python3 -m unittest -v scripts/test_scalar_frontend.py
+          python3 scripts/run_conformance_suite.py --tier C1,C2,C4 --c2-packages-dir auto --fuzz-seeds 32 --asan --ubsan
+          python3 scripts/run_heapobj_abi_sanitizers.py --self-test
+          python3 scripts/run_heapobj_abi_sanitizers.py --core-bin ./lean/.lake/build/bin/lean-native-core --require-tsan
+          python3 scripts/run_llvm_lli_diff.py --core-bin ./lean/.lake/build/bin/lean-native-core
+
+      # On arm64 this must exit 0 through the named HostArchSkip path (the
+      # pinned ptxas / StableHLO / cpython-standalone artifacts are
+      # x86_64-only), never a traceback: the skip behavior is itself part of
+      # the contract this job proves natively.
+      - name: GPU/TPU harness named skip on arm64 (pinned artifacts are x86_64-only)
+        run: python3 scripts/run_gpu_tpu_diff.py --ensure-tools --tools-cache-dir "$HOME/.cache/gpu-tpu-tools" --core-bin ./lean/.lake/build/bin/lean-native-core
