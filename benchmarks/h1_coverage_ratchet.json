@@ -2,19 +2,19 @@
   "audited_theorem_floor": 904,
   "corpora": {
     "batteries": {
-      "lowered_unproved": 283,
-      "lowered_unproved_share": 0.1601,
+      "lowered_unproved": 284,
+      "lowered_unproved_share": 0.1606,
       "proved": 134,
       "proved_share": 0.0758,
       "ratchet": {
-        "max_lowered_unproved": 283,
+        "max_lowered_unproved": 284,
         "proved_share_floor": {
           "proved": 134,
           "total_declarations": 1768
         }
       },
-      "rejected": 1351,
-      "rejected_share": 0.7641,
+      "rejected": 1350,
+      "rejected_share": 0.7636,
       "source": "std_init_and_c2.std_init_data",
       "total_declarations": 1768
     },
@@ -53,19 +53,19 @@
       "total_declarations": 32
     },
     "external_batteries": {
-      "lowered_unproved": 2656,
-      "lowered_unproved_share": 0.27,
+      "lowered_unproved": 2658,
+      "lowered_unproved_share": 0.2702,
       "proved": 2019,
       "proved_share": 0.2052,
       "ratchet": {
-        "max_lowered_unproved": 2656,
+        "max_lowered_unproved": 2658,
         "proved_share_floor": {
           "proved": 2019,
           "total_declarations": 9838
         }
       },
-      "rejected": 5163,
-      "rejected_share": 0.5248,
+      "rejected": 5161,
+      "rejected_share": 0.5246,
       "source": "external_batteries",
       "total_declarations": 9838
     }
@@ -74,14 +74,14 @@
     "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
     "distinct_rejection_blockers": 33,
     "module_count": 187,
-    "rejected": 5163,
+    "rejected": 5161,
     "repository": "https://github.com/leanprover-community/batteries.git",
     "status": "measured",
     "top_rejection_blockers": [
       {
         "blocker": "Unsupported non-scalar argument of type `_`",
         "count": 2048,
-        "share_of_rejected": 0.3967
+        "share_of_rejected": 0.3968
       },
       {
         "blocker": "Unsupported partial application (`_`) in Stage 1B",
@@ -91,22 +91,22 @@
       {
         "blocker": "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)",
         "count": 486,
-        "share_of_rejected": 0.0941
+        "share_of_rejected": 0.0942
       },
       {
         "blocker": "unsupported erased runtime argument in pure core",
-        "count": 330,
-        "share_of_rejected": 0.0639
+        "count": 334,
+        "share_of_rejected": 0.0647
       },
       {
         "blocker": "Unsupported external or non-scalar call `_` in Stage 1B",
-        "count": 255,
-        "share_of_rejected": 0.0494
+        "count": 257,
+        "share_of_rejected": 0.0498
       },
       {
         "blocker": "unsupported higher-order fvar call",
         "count": 232,
-        "share_of_rejected": 0.0449
+        "share_of_rejected": 0.045
       },
       {
         "blocker": "Unsupported parameter `_` of `_` type `_` (function/closure type)",

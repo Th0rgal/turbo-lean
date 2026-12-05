@@ -11,6 +11,7 @@ import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
 import LeanNative.IR.BridgeHelpers.PtrEqFusion
+import LeanNative.IR.BridgeHelpers.PanicNullaryFusion
 
 set_option autoImplicit true
 
@@ -313,13 +314,27 @@ partial def codeUnboxes (x : Lean.FVarId) : Lean.Compiler.LCNF.Code .impure → 
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => codeUnboxes x k
   | .jmp _ _ | .return _ | .unreach _ => false
 
+/-- H3.2-PANIC-DEFAULTS: values admitted as a panic default when their binder has LCNF type exactly
+    `obj`: a constructor with fields, a full application, or a `String` literal. -/
+def panicObjDefaultOk : Lean.Compiler.LCNF.LetValue .impure → Bool
+  | .ctor info args _ => !args.isEmpty && (info.size > 0 || info.usize > 0 || info.ssize > 0)
+  | .fap _ _ _ => true
+  | .lit (.str _) => true
+  | _ => false
+
 /-- H3.2-PANIC default gate: is the `panicCore` default (its first runtime argument) a guaranteed
     `tobj`? `lean_panic_fn_borrowed` `lean_inc`s it, so it must be a real heap object or a tagged
     scalar. `RealLCNFBridge` lowers a nullary constructor to an untagged `constU64 cidx` and `box` of
     a scalar to the identity, and a parameter, projection, join-point parameter or call result may
     carry either, so only a positive allow-list is admitted: an argument bound (directly or through
     `.fvar` aliases) by a `Nat` literal (a tagged word or a fresh `LeanMPZ`) or a `String` literal (a
-    fresh string object) of heap type. `ok` is the set of such binders in scope. -/
+    fresh string object) of heap type. `ok` is the set of such binders in scope.
+
+    H3.2-PANIC-DEFAULTS (Slice 31): a binder of LCNF type exactly `obj` (never a tagged scalar, unlike
+    `tobj`) is also admitted when its value is a constructor with fields (a fresh heap object), a
+    full application `.fap` (a heap result of an `obj` callee) or a `String` literal. `box`, `unbox`,
+    erased values, nullary constructors (an untagged word in the bridge), other literals, parameters
+    and projections stay rejected. The `cidx = 0` nullary case is served by `PanicNullaryFusion`. -/
 partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code .impure → BridgeM Unit
   | .let decl k => do
     if let .fap fn args _ := decl.value then
@@ -334,10 +349,11 @@ partial def checkPanicDefaultsM (ok : Lean.FVarIdSet) : Lean.Compiler.LCNF.Code 
     let heapTy ← do
       let t ← lowerBridgeType decl.type
       pure (t == .taggedPtr || t == .objPtr)
-    let isTobj := heapTy && match decl.value with
+    let isObjTy := decl.type.consumeMData == Lean.Compiler.LCNF.ImpureType.object
+    let isTobj := heapTy && (match decl.value with
       | .lit (.nat _) | .lit (.str _) => true
       | .fvar y args => args.isEmpty && ok.contains y
-      | _ => false
+      | _ => false) || isObjTy && panicObjDefaultOk decl.value
     checkPanicDefaultsM (if isTobj then ok.insert decl.fvarId else ok) k
   | .jp decl k => do
     checkPanicDefaultsM ok decl.value
@@ -410,6 +426,17 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
             "is not a heap value (`tobj`/`obj`)")
         if codeUnboxes decl.fvarId k then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
+      -- H3.2-PANIC-DEFAULTS: the fused nullary-default call has the same gates (exactly two runtime
+      -- arguments, a heap result, no scalar `α`).
+      if (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome then
+        if nRt != 2 || args.size != 2 then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {args.size} arguments, arity 2")
+        let retTy ← lowerBridgeType decl.type
+        if !LeanNative.Runtime.panicRetTyOk retTy then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            "is not a heap value (`tobj`/`obj`)")
+        if codeUnboxes decl.fvarId k then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: scalar `α` (the result is unboxed)")
       if let some r := LeanNative.Runtime.strSymOfLCNFName? fn then
         if !LeanNative.Runtime.strCallArityOk fn args.size then
           throwError (s!"[lean-native] Unsupported `String` runtime call `{fn}`: {args.size} arguments, " ++
@@ -434,6 +461,127 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
     checkImpureLetTypesM k
   | .fun _ _ _ | .jmp _ _ | .return _ | .unreach _ => pure ()
+
+/-- H3.2-PAP-LIB (Slice 30): closed canonical list of positive-arity, zero-erased runtime-shim
+    `pap` target bases across the 7 admitted forwarder shim families (`Nat`, zero-erased `NatConv`,
+    `Int`, `mixHash`, `String`, `ConvBaEmpty` excluding zero-arity `ByteArray.empty`, `ReprName`
+    excluding `Unit`-param `System.Platform.getNumBits`, `ExprData`).
+    Excludes all `erasedDropCallees` families (`Array.*`, `ByteArray.*`, `panicCore`),
+    `UInt64.ofNatLT`/`USize.ofNatLT`/`USize.ofNat32`, `ptrEq`, `externNotInTable`, and `IO.*`. -/
+def papZeroErasedShimTable : List Lean.Name :=
+  (LeanNative.Runtime.natLCNFTable.map Prod.fst) ++
+  (LeanNative.Runtime.NatConv.all.map LeanNative.Runtime.NatConv.lcnfName) ++
+  (LeanNative.Runtime.intLCNFTable.map Prod.fst) ++
+  [``mixHash] ++
+  (LeanNative.Runtime.strLCNFTable.map Prod.fst) ++
+  ((LeanNative.Runtime.convBaEmptyLCNFTable.map Prod.fst).filter (· != ``ByteArray.empty)) ++
+  ((LeanNative.Runtime.reprNameLCNFTable.map Prod.fst).filter (· != ``System.Platform.getNumBits)) ++
+  (LeanNative.Runtime.exprDataLCNFTable.map Prod.fst)
+
+/-- H3.2-PAP-LIB (Slice 30): pure zero-erased runtime-shim admission for `pap` targets.
+    Admits ONLY bases in `papZeroErasedShimTable` whose environment reason and borrow flags
+    satisfy the corresponding shim family admission gate. -/
+def papZeroErasedShimAdmit? (base : Lean.Name) (reason : LeanNative.Runtime.InitReason)
+    (borrows? : Option (List Bool)) : Option String :=
+  if !papZeroErasedShimTable.contains base then none
+  else
+    let natShim? : Option String :=
+      match LeanNative.Runtime.natRtSymOfLCNFName? base with
+      | some r => some r.shim
+      | none => (LeanNative.Runtime.NatConv.all.find? (fun c => c.lcnfName == base)).map (·.toSym.shim)
+    natShim?
+      |>.orElse (fun _ => LeanNative.Runtime.intRuntimeCalleeShim? base)
+      |>.orElse (fun _ => LeanNative.Runtime.mixHashCalleeShim? base)
+      |>.orElse (fun _ => LeanNative.Runtime.strCalleeAdmit? base reason borrows?)
+      |>.orElse (fun _ => LeanNative.Runtime.convBaEmptyCalleeAdmit? base reason borrows?)
+      |>.orElse (fun _ => LeanNative.Runtime.reprNameCalleeAdmit? base reason borrows?)
+      |>.orElse (fun _ => LeanNative.Runtime.exprDataCalleeAdmit? base reason borrows?)
+
+/-- H3.2-PAP-LIB (Slice 30): every parameter of a zero-erased runtime-shim `pap` target must be
+    non-`.unit` (exact C arity match, zero erased parameters) and wrapper-admissible, with positive
+    arity `≤ 65535`. -/
+def papShimParamTysOk (paramTys : List LNIRType) : Bool :=
+  !paramTys.isEmpty && paramTys.length ≤ 65535 &&
+    paramTys.all fun ty => match ty with
+      | .unit => false
+      | _ => RealLCNFBridge.boxedWrapperTyOk ty
+
+/-- H3.2-PAP-LIB (Slice 30): true when `e` is `ByteArray` (unfolding `abbrev`/definitions up to
+    `fuel` steps; fails closed with `true` on fuel exhaustion or universe arity mismatch). -/
+def isByteArrayParamExpr (env : Lean.Environment) : Nat → Lean.Expr → Bool
+  | 0, _ => true
+  | fuel + 1, e0 =>
+    let e := e0.consumeMData.headBeta
+    match e.getAppFn with
+    | .const n us =>
+      if n == ``ByteArray then true
+      else match env.find? n with
+        | some (.defnInfo dv) =>
+          if dv.levelParams.length == us.length then
+            isByteArrayParamExpr env fuel ((dv.value.instantiateLevelParams dv.levelParams us).beta e.getAppArgs)
+          else true
+        | _ => false
+    | _ => false
+
+/-- H3.2-PAP-LIB (Slice 30): collect all leading `forallE` parameter domains of a kernel type. -/
+def forallParamDomains : Lean.Expr → List Lean.Expr
+  | .mdata _ e => forallParamDomains e
+  | .forallE _ dom body _ => dom :: forallParamDomains body
+  | _ => []
+
+/-- H3.2-PAP-LIB (Slice 30): fail-closed `ByteArray`-parameter gate for `BoxedWrapper` targets
+    (prevents `wrapBorrowDec` from emitting `@lean_native_dec_obj` on a `LeanScalarArray`
+    `m_tag = 248`). Requires at least one of `monoParams?` or `kernelDoms?`, exact arity agreement
+    when `monoParams?` is present, and no parameter type unfolding to `ByteArray`. -/
+def papTargetNoBaParam (env : Lean.Environment) (impArity : Nat)
+    (monoParams? : Option (List Lean.Expr)) (kernelDoms? : Option (List Lean.Expr)) : Bool :=
+  match monoParams?, kernelDoms? with
+  | none, none => false
+  | some mps, none =>
+    mps.length == impArity && !mps.any (isByteArrayParamExpr env 8)
+  | none, some kds =>
+    !kds.any (isByteArrayParamExpr env 8)
+  | some mps, some kds =>
+    mps.length == impArity && !mps.any (isByteArrayParamExpr env 8) &&
+      !kds.any (isByteArrayParamExpr env 8)
+
+/-- H3.2-PAP-LIB (Slice 30): `CoreM` wrapper for `papTargetNoBaParam`. -/
+def papTargetNoBaParamM (base : Lean.Name) (impArity : Nat) : Lean.CoreM Bool := do
+  let env ← getEnv
+  let monoParams? := (← Lean.Compiler.LCNF.getMonoDecl? base).map (·.params.toList.map (·.type))
+  let kernelDoms? := (env.find? base).map (fun ci => forallParamDomains ci.type)
+  return papTargetNoBaParam env impArity monoParams? kernelDoms?
+
+/-- H3.2-PAP-LIB (Slice 30): verify a zero-erased runtime-shim `pap` target and return its shim
+    symbol (`none` = fail-closed). Enforces `papZeroErasedShimAdmit?`, `papShimParamTysOk`,
+    `papTargetNoBaParamM`, and `mkBoxedWrapperDecl?`. -/
+def papTargetShimSymM (base : Lean.Name) : Lean.CoreM (Option String) := do
+  let env ← getEnv
+  if !papZeroErasedShimTable.contains base then return none
+  let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | return none
+  let paramTys := sig.params.toList.map fun p => lowerImpureType p.type (some env)
+  let retTy := lowerImpureType sig.type (some env)
+  if !papShimParamTysOk paramTys || !RealLCNFBridge.boxedWrapperTyOk retTy then return none
+  let borrows := sig.params.toList.map (·.borrow)
+  let some sym := papZeroErasedShimAdmit? base (LeanNative.Runtime.initReasonOf env base) (some borrows)
+    | return none
+  if !(← papTargetNoBaParamM base sig.params.size) then return none
+  let ps := sig.params.toList.map fun p =>
+    ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
+  if (RealLCNFBridge.mkBoxedWrapperDecl? 0 sym ps retTy).isNone then return none
+  return some sym
+
+/-- H3.2-PAP-LIB (Slice 30): verify a copied `leanBody` library `pap` target can cross
+    `BoxedWrapper` (must be `leanBody`, pass `papTargetNoBaParamM`, and pass `mkBoxedWrapperDecl?`). -/
+def papTargetLibWrapperOkM (base : Lean.Name) : Lean.CoreM Bool := do
+  let env ← getEnv
+  if !LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) then return false
+  let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | return false
+  if !(← papTargetNoBaParamM base sig.params.size) then return false
+  let ps := sig.params.toList.map fun p =>
+    ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
+  let retTy := lowerImpureType sig.type (some env)
+  return (RealLCNFBridge.mkBoxedWrapperDecl? 0 (LeanNative.Runtime.libSymbol base) ps retTy).isSome
 
 /-- Build a pure `RealBridgeCtx` from `Lean.Environment` and `BridgeState` for `RealLCNFBridge`. -/
 def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : List Lean.Name)
@@ -581,6 +729,17 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         if !localCallees.any (fun (n, _) => n == fn) then
           localCallees := localCallees ++ [(fn, sym)]
           erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-PANIC-DEFAULTS: the fused nullary-default `panicCore` (`PanicNullaryFusion`) calls its
+  -- derived shim on its two runtime arguments, under the same `panicCore` admission facts.
+  for fn in calleeSeeds do
+    if let some sym := LeanNative.Runtime.panicNullaryCalleeShim? fn then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? ``panicCore | pure none
+        pure (some ((sig.params.toList.filter (!·.type.isErased)).map (·.borrow))))
+      let admitted := LeanNative.Runtime.panicCalleeAdmit? ``panicCore
+        (LeanNative.Runtime.initReasonOf env ``panicCore) borrows?
+      if admitted.isSome && !localCallees.any (fun (n, _) => n == fn) then
+        localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-BA: admitted `ByteArray` reads call their forwarders on the runtime arguments (a boxed
   -- `lean_object *`). I2: no shim is registered when a `.sarray` slice type is in scope, so the
   -- zero-copy `.sarrayLen`/`.sarrayGet` intrinsic (non-local callees only) keeps precedence and no
@@ -603,14 +762,30 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         if !localCallees.any (fun (n, _) => n == key) then
           localCallees := localCallees ++ [(key, r.shim)]
     let localList := st.localDeclNames.toList
+    let localBase := Nat.max st.papLocalBase localList.length
+    let libList := (st.papLibNames?.getD st.libDeclNames).toList
+    let shimList := papZeroErasedShimTable
     for fn in calleeSeeds do
-      if let some base := RealLCNFBridge.papTargetBase? localList fn then
-        if !papTargets.any (fun (n, _, _) => n == fn) then
-          let arity? ← (do
-            let some sig ← Lean.Compiler.LCNF.getImpureSignature? base | pure none
-            pure (some sig.params.size))
-          if let some e := RealLCNFBridge.papTargetEntry? localList (fun n => if n == base then arity? else none) fn then
-            papTargets := papTargets ++ [e]
+      if !papTargets.any (fun (n, _, _) => n == fn) then
+        if let some (tier, base, funId) :=
+            RealLCNFBridge.papTargetFunIdAt? localBase localList libList shimList fn then
+          if let some sig ← Lean.Compiler.LCNF.getImpureSignature? base then
+            let ps := sig.params.toList.map fun p =>
+              ({ ty := lowerImpureType p.type (some env), borrow := p.borrow } : RealLCNFBridge.WParam)
+            let retTy := lowerImpureType sig.type (some env)
+            let targetOk ← match tier with
+              | .localDecl => papTargetNoBaParamM base sig.params.size
+              | .libCopy =>
+                if st.libDeclNames.contains base &&
+                   LeanNative.Runtime.libCalleeAdmit (LeanNative.Runtime.initReasonOf env base) &&
+                   (RealLCNFBridge.mkBoxedWrapperDecl? funId (LeanNative.Runtime.libSymbol base) ps retTy).isSome then
+                  papTargetNoBaParamM base sig.params.size
+                else pure false
+              | .rtShim => pure (← papTargetShimSymM base).isSome
+            if targetOk then
+              if let some e := RealLCNFBridge.papTargetEntryWithExtAt? localBase localList libList shimList
+                  (fun n => if n == base then some sig.params.size else none) fn then
+                papTargets := papTargets ++ [e]
   return {
     arch := st.arch
     allowStage1DHeap := st.allowStage1DHeap
@@ -1058,7 +1233,9 @@ def libCopyMetadata (m : LCNFDeclMetadata) : LCNFDeclMetadata :=
 def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
     (localDeclNames : Array Lean.Name := #[]) (arch : TargetArch := .x86_64)
     (allowRcAdt : Bool := false) (allowClosures : Bool := false)
-    (libDeclNames : Array Lean.Name := #[]) (libCopy : Bool := false) : Lean.CoreM LNIRDecl := do
+    (libDeclNames : Array Lean.Name := #[]) (libCopy : Bool := false)
+    (papLocalBase : Nat := localDeclNames.size)
+    (papLibNames? : Option (Array Lean.Name) := none) : Lean.CoreM LNIRDecl := do
   let env ← getEnv
   if ← declUsesSignedScalarLocally decl then
     Lean.throwError s!"[lean-native] Unsupported signed integer type (`Int*` / `ISize`) in `{decl.name}`"
@@ -1083,6 +1260,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
   let initSt : BridgeState := {
     mangledSymbol := metaInfo.mangledSymbol, isSimpleGround := metaInfo.isSimpleGround,
     selfDeclName := decl.name, localDeclNames := if libCopy then #[] else localDeclNames,
+    papLocalBase := if libCopy then papLocalBase else localDeclNames.size,
+    papLibNames? := papLibNames?,
     libDeclNames := libDeclNames, arch := arch,
     allowStage1DHeap := isStage1DHeap, allowClosures := closuresOn }
   let action : BridgeM LNIRDecl := do
@@ -1129,7 +1308,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       Lean.throwError s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
     | .code rawC0 =>
       -- H3.2-P1: fuse admitted `ptrAddrUnsafe`/`USize.decEq` triples (trusted pre-pass).
-      let rawC := PtrEqFusion.fusePtrEqCode rawC0
+      -- H3.2-PANIC-DEFAULTS: fuse `panicCore` calls on a `cidx = 0` nullary default (trusted pre-pass).
+      let rawC := PanicNullaryFusion.fusePanicNullaryCode {} (PtrEqFusion.fusePtrEqCode rawC0)
       let c ← if arch.isFreestandingEmbedded then
         normalizeEmbeddedSliceGetBang {} embeddedExportSliceFVars rawC
       else pure rawC

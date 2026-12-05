@@ -9,17 +9,17 @@
       "total_declarations": 3686
     },
     "external_batteries": {
-      "lowered_unproved": 2656,
+      "lowered_unproved": 2658,
       "proved": 2019,
-      "rejected": 5163,
+      "rejected": 5161,
       "rejected_not_lowered": 205,
       "rejected_not_lowered_reason": "mutual_cycle",
       "total_declarations": 9838
     },
     "std_init_and_c2": {
-      "lowered_unproved": 302,
+      "lowered_unproved": 303,
       "proved": 147,
-      "rejected": 1351,
+      "rejected": 1350,
       "rejected_not_lowered": 0,
       "rejected_not_lowered_reason": "mutual_cycle",
       "subcorpora": {
@@ -32,9 +32,9 @@
           "total_declarations": 32
         },
         "std_init_data": {
-          "lowered_unproved": 283,
+          "lowered_unproved": 284,
           "proved": 134,
-          "rejected": 1351,
+          "rejected": 1350,
           "rejected_not_lowered": 0,
           "rejected_not_lowered_reason": "mutual_cycle",
           "total_declarations": 1768
@@ -45,7 +45,7 @@
   },
   "external_batteries": {
     "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
-    "measured_source_commit": "11925f4e083d9595117e4dc4f723b4da292960dc",
+    "measured_source_commit": "88d599c08d43cade2a9ae6d827579ff54cf7b140",
     "module_count": 187,
     "rejection_blockers": {
       "Non-borrowed slice parameter `_` in `_` requires borrow (@&)": 7,
@@ -53,7 +53,7 @@
       "Unsupported `_` declaration `_` in Stage 1B": 17,
       "Unsupported cases scrutinee type `_`": 204,
       "Unsupported constructor `_`": 52,
-      "Unsupported external or non-scalar call `_` in Stage 1B": 255,
+      "Unsupported external or non-scalar call `_` in Stage 1B": 257,
       "Unsupported join-point expansion in `_`: inlining every jump yields 135974 LCNF nodes (budget 100000)": 1,
       "Unsupported join-point expansion in `_`: inlining every jump yields 164209 LCNF nodes (budget 100000)": 1,
       "Unsupported join-point expansion in `_`: inlining every jump yields 196306 LCNF nodes (budget 100000)": 1,
@@ -72,19 +72,19 @@
       "Unsupported partial application (`_`) in Stage 1B": 828,
       "Unsupported payload-carrying constructor `_` in Stage 1B": 25,
       "Unsupported runtime call `_`: scalar `_` (the result is unboxed)": 1,
-      "Unsupported runtime call `_`: the default is not a guaranteed `_` (only a `_` or `_` literal is admitted)": 19,
+      "Unsupported runtime call `_`: the default is not a guaranteed `_` (only a `_` or `_` literal is admitted)": 11,
       "Unsupported scalar projection on `_` in Stage 1B": 4,
       "Unsupported scalar projection: constructor of the heap object is not statically known (C1.2)": 30,
       "Unsupported signed integer type (`_` / `_`) in `_`": 17,
       "internal bridge error: unintercepted isShared": 20,
       "mutual_cycle": 205,
       "setTag 2 out of range for `_`": 1,
-      "unsupported erased runtime argument in pure core": 330,
+      "unsupported erased runtime argument in pure core": 334,
       "unsupported higher-order fvar call": 232
     },
     "repository": "https://github.com/leanprover-community/batteries.git"
   },
-  "measured_source_commit": "11925f4e083d9595117e4dc4f723b4da292960dc",
+  "measured_source_commit": "88d599c08d43cade2a9ae6d827579ff54cf7b140",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
   "toolchain": "leanprover/lean4:v4.36.0"

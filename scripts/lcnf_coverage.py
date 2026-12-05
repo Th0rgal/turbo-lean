@@ -131,6 +131,17 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # H3.2-EXPRDATA (Slice 29): `Lean.Expr.mkData` / `Level.mkData` / `Expr.mkAppData` lower to derived
 # runtime shims. No `std_init_data`, c1 or c2 declaration calls them, so every count and the ceiling
 # are unchanged (1355 rejected, 284 lowered_unproved); only the bridge source digest moves.
+# H3.2-PAP-LIB (Slice 30): `pap` admits copied `leanBody` library targets and zero-erased admitted
+# runtime-shim targets (disjoint 3-tier `funId`s, `ByteArray` parameter exclusion across
+# `BoxedWrapper`, fail-closed library closure). `std_init_data`, c1 and c2 are unchanged (1355
+# rejected, 284 lowered_unproved, ceiling 284); only the bridge source digest moves.
+# H3.2-PANIC-DEFAULTS (Slice 31): a `panicCore` default bound at LCNF type `obj` by a full application
+# (or a constructor with fields, or a `String` literal) is admitted on the borrowed forwarder, and a
+# `cidx = 0` nullary-constructor default is fused to `lean_native_rt_panic_fn_nullary`. One
+# `std_init_data` declaration (`panic._at_.Array.eraseIdx!.spec_0._redArg`, default
+# `Array.instInhabited._redArg`) now lowers (1355 -> 1354 rejected). It calls a runtime shim, so it
+# counts as `lowered_unproved` (284 -> 285, ceiling 284 -> 285); c1, c2 and the proved floors are
+# unchanged.
 # Lean v4.36.0 migration: the measured corpora themselves move with the toolchain, so every floor
 # is re-based to the new live counts (the one legitimate wholesale re-base; later commits ratchet
 # from here). `batteries` (`Init`/`Std` subcorpus of the new toolchain): 134/1773 -> 134/1768
@@ -161,13 +172,22 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # main's Slice 28-29 shims move 3 callers out of `rejected` (5166 -> 5163) into `lowered_unproved`
 # (2653 -> 2656, total constant), so that ceiling moves to the merged live count; `c1`, `c2`, the
 # proved floors and the matrix are unchanged.
+# Merge with main at Slice 31: main's `batteries` ceiling move (284 -> 285, the Slice-31
+# nullary-default panic declaration) is an increment on the pre-migration 1773-declaration basis,
+# while this branch holds 283 on the 1768-declaration v4.36.0 basis; cross-basis values cannot be
+# composed arithmetically, so the `batteries` pair and ceiling are set to the live counts on the
+# merged tree: proved 134/1768 (unchanged), lowered_unproved 283 -> 284 (the panic-default
+# declaration lowers on this basis too; rejected 1351 -> 1350, total constant). On the external
+# corpus main's Slice 30-31 shims move 2 callers out of `rejected` (5163 -> 5161) into
+# `lowered_unproved` (2656 -> 2658, total constant), so that ceiling moves to the merged live
+# count; `c1`, `c2`, the proved floors and the matrix are unchanged.
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
             "proved_share_floor": (134, 1768),
-            "max_lowered_unproved": 283,
+            "max_lowered_unproved": 284,
         },
         "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1089, 3686), "max_lowered_unproved": 2580},
         "c2": {
@@ -178,7 +198,7 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         "external_batteries": {
             "source": ("external_batteries", None),
             "proved_share_floor": (2019, 9838),
-            "max_lowered_unproved": 2656,
+            "max_lowered_unproved": 2658,
         },
     },
 }
@@ -237,7 +257,7 @@ _BATTERIES_CACHE: dict[str, dict[str, Any]] = {}
 
 TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/IR/Bridge.lean": "48c2250e5a0a5bd0fa760e7c04ac86d103872f87a68a40d6d0eaa2d8640a8eb9",
-    "lean/LeanNative/IR/BoxedWrapper.lean": "bf275a2857d086ab6a9e7a8fa889436b1351022b8858bab85784467ebce03a8b",
+    "lean/LeanNative/IR/BoxedWrapper.lean": "09bdb5b179c730730aa2e3c6fe7805d629b2fd13a0659f5ec78e8fece270a24e",
     "lean/LeanNative/IR/RealLCNFBridge.lean": "56ff4d2d66fa1171de9dfb6caf45c5969b8127b7968b01cb535f50728b681308",
     "lean/LeanNative/IR/RealLCNFSemantics.lean": "242f1b79fd8bffc7c6146a31689f37e0850eac3509a7b1fa8b752bbdeef8c053",
     "lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean": "70d7c888c4383e00837d78af065cb2c067c002973ac1a2d442ad891be10e211b",
@@ -253,13 +273,14 @@ TRACKED_BRIDGE_FILES: dict[str, str] = {
     "lean/LeanNative/Proofs/RealLCNFBridge/StepMono.lean": "4114247c4e75ecf08f87e720b2fdef2456cb56a1c5183037f90dfde45c3c2862",
     "lean/LeanNative/Proofs/RealLCNFBridge/UnaryCast.lean": "54d7db4cadfd202c0a823ba490a5f77d8de8801769bbc8b510b4e3387a1276c6",
     "lean/LeanNative/IR/BridgeHelpers.lean": "ce4c56e754e3aa245defbf1092e034f188894a7b9342804a0a7537e6e48e61b7",
-    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "c0ec07d320bc90c659cbe0da81cb57204ea3043d6869ba6176f8869201995dd0",
+    "lean/LeanNative/IR/BridgeHelpers/DeclIngestAndValidation.lean": "99cc2df423000a78ec17397cea1286449e10c30436e13da00f6d0ddc7570edb4",
     "lean/LeanNative/IR/BridgeHelpers/HeapAndConstructors.lean": "a84d151736dfdabf17ca52f6c234d0849e3cdedd78ae2a112489817e75f2a818",
-    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "90f8c245fef2af4a2467cf3b1fef30ef1abcc39562a48e5a7c65130c8b0a62e3",
+    "lean/LeanNative/IR/BridgeHelpers/LibClosureIngest.lean": "36eb44eaa56e36d07e9637de4eeb86314328de587cbc9181f200c5176e73d829",
+    "lean/LeanNative/IR/BridgeHelpers/PanicNullaryFusion.lean": "06a8b335b1008a265ba7bdb6a12f57096b1743497f3a0667b4e0b14e02307f9c",
     "lean/LeanNative/IR/BridgeHelpers/PtrEqFusion.lean": "60650ccc938199da5050b5688f3b3ea068b823fc33b6018d214ba808ed377095",
-    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "751a454a53832299fba86b4f43efdcc29a8ebf607642676ff8ca1b3b48406b98",
+    "lean/LeanNative/IR/BridgeHelpers/RealBridgeCtxAndSlices.lean": "24c2501970525829707cc332f23a2464314d30a81ef4364b2c71bf1f8f279a44",
     "lean/LeanNative/IR/BridgeHelpers/ScalarDagAndJoinPoints.lean": "c126f21a899a002e6b090ccab6dfaf286d0cb704187f8eef618683f9b6077169",
-    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "077ee5ab42c6b77cf60e83c48f74cff32015b42c762efe28eb4b06cbcbce31bc",
+    "lean/LeanNative/IR/BridgeHelpers/StateAndIntrinsics.lean": "c419d0389c915cae10a426d3a1d0ba4c0454c5e568f2f50fe98e8411e5516c70",
     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean": "6947652d3c11fa1b54c8f4790faff6c56cb2b68f9c7c4da0f6df70a1ae69dfc1",
 }
 

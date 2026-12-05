@@ -15,9 +15,10 @@ declaration compiled in this file):
 - M3 name gate: `panic`, `panicWithPos`, `panicWithPosWithDecl`, `outOfBounds` are not shims.
 - M4 scalar `α`: a `panicCore` returning `UInt8`/`UInt64`/`Bool` stays rejected, including when the
   boxed result is stored in a constructor instead of unboxed (`pOptU8`, `pOptBool`).
-- M6 default gate: a default that is not a guaranteed `tobj` (nullary constructor `Option.none` /
-  `List.nil` / `Unit.unit`, lowered to an untagged `0`; a parameter; a closed constant) is rejected:
-  only a `Nat` / `String` literal default is admitted.
+- M6 default gate: a default that is not a guaranteed `tobj` (a parameter; a boxed scalar stored in
+  a constructor) is rejected. Slice 31 (H3.2-PANIC-DEFAULTS): a `cidx = 0` nullary constructor
+  (`Option.none` / `List.nil` / `Unit.unit`) is fused to `lean_native_rt_panic_fn_nullary` and an
+  `obj` closed constant (`pStr._closed_0`) is admitted (`H3PanicDefaultsTests`).
 - M5 `@[export]`: an exported `Nat` parameter is still "Unsupported exported parameter"; an exported
   scalar caller is unchanged.
 -/
@@ -157,12 +158,19 @@ private def heap : Nat × Nat × HeapState :=
     match ← ingestE n with
     | .ok _ => throwError s!"{n} must stay rejected"
     | .error m => expect ((m.splitOn "scalar `α`").length > 1) s!"{n}: {m}"
-  -- M4/M6: boxed scalar defaults stored in a constructor, nullary-constructor defaults, a parameter
-  -- default and a closed-constant default (`pStr._closed_0`) are rejected by the default gate.
-  for n in [``pOptU8, ``pOptBool, ``pOptNat, ``pListNat, ``pUnit, ``pParam, ``pStr] do
+  -- M4/M6: boxed scalar defaults stored in a constructor and a parameter default are rejected by
+  -- the default gate.
+  for n in [``pOptU8, ``pOptBool, ``pParam] do
     match ← ingestE n with
     | .ok _ => throwError s!"{n} must stay rejected"
     | .error m => expect ((m.splitOn "not a guaranteed `tobj`").length > 1) s!"{n}: {m}"
+  -- Slice 31: `cidx = 0` nullary-constructor defaults call the derived nullary shim (never the
+  -- `lean_inc`ing forwarder), on exactly two runtime arguments.
+  for n in [``pOptNat, ``pListNat, ``pUnit] do
+    let some (d, _) ← ingest n | throwError s!"{n} rejected"
+    expect ((calls d.body).contains "lean_native_rt_panic_fn_nullary") s!"{n} calls the nullary shim"
+    expect (!(calls d.body).contains "lean_native_rt_panic_fn_borrowed") s!"{n} avoids the forwarder"
+    expect (callArgs "lean_native_rt_panic_fn_nullary" d.body == [2]) s!"{n} passes 2 runtime arguments"
   -- M5: `@[export]` unchanged.
   match ← ingestE ``expNat with
   | .ok _ => throwError "expNat must stay rejected"
