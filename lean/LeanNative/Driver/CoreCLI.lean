@@ -717,6 +717,9 @@ def runCoreSelfTest (tag : String) : IO UInt32 := do
     TargetArch.macosArm64.isAArch64 && TargetArch.macosArm64.isMacOS && !TargetArch.macosArm64.isIOS &&
     parseTargetArch? "macos-arm64" == some .macosArm64 && parseTargetArch? "ios-arm64" == some .iosArm64 &&
     parseTargetArch? "bogus-unknown-arch" == none &&
+    defaultRequestTarget == TargetArch.hostName &&
+    parseTargetArch? defaultRequestTarget == some TargetArch.host &&
+    (parseSuperoptTarget? defaultRequestTarget).isSome &&
     ((emitLLVMOptimized optMod .wasm32).splitOn "+simd128").length == 1 &&
     ((emitLLVMOptimized optMod .wasm32 none true).splitOn "+simd128").length > 1 &&
     optMod.decls.all (fun d =>
