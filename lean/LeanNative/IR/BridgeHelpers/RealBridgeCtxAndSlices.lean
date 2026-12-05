@@ -6,6 +6,7 @@ import LeanNative.Runtime.IntLowering
 import LeanNative.Runtime.ReprNameLowering
 import LeanNative.Runtime.ConvBaEmptyLowering
 import LeanNative.Runtime.PanicLowering
+import LeanNative.Runtime.ExprDataLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -388,6 +389,15 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
         if retTy != LeanNative.Runtime.convBaEmptyCalleeRetTy r then
           throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
             s!"is not `{reprStr (LeanNative.Runtime.convBaEmptyCalleeRetTy r)}`")
+      -- H3.2-EXPRDATA: exact C arity (no erased argument) and an unboxed `UInt64` result.
+      if let some r := LeanNative.Runtime.exprDataSymOfLCNFName? fn then
+        if !LeanNative.Runtime.exprDataCallArityOk fn args.size then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: {args.size} arguments, " ++
+            s!"C arity {r.sig.args.length}")
+        let retTy ← lowerBridgeType decl.type
+        if retTy != LeanNative.Runtime.exprDataCalleeRetTy r then
+          throwError (s!"[lean-native] Unsupported runtime call `{fn}`: result `{reprStr retTy}` " ++
+            s!"is not `{reprStr (LeanNative.Runtime.exprDataCalleeRetTy r)}`")
       -- H3.2-PANIC: `panicCore` passes exactly the two `lean.h` runtime arguments (after the erased
       -- `α` drop), and only a heap result (`tobj`/`obj`) is admitted: a scalar `α` stays rejected.
       if let some r := LeanNative.Runtime.panicSymOfLCNFName? fn then
@@ -525,6 +535,16 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
         let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
         pure (some (sig.params.toList.map (·.borrow))))
       if let some sym := LeanNative.Runtime.convBaEmptyCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
+        if !localCallees.any (fun (n, _) => n == fn) then
+          localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-EXPRDATA: `Lean.Expr.mkData`, `Lean.Level.mkData` and `Lean.Expr.mkAppData` call their
+  -- derived shims under the same three admission facts (all arguments owned or unboxed).
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.exprDataSymOfLCNFName? fn).isSome then
+      let borrows? ← (do
+        let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+        pure (some (sig.params.toList.map (·.borrow))))
+      if let some sym := LeanNative.Runtime.exprDataCalleeAdmit? fn (LeanNative.Runtime.initReasonOf env fn) borrows? then
         if !localCallees.any (fun (n, _) => n == fn) then
           localCallees := localCallees ++ [(fn, sym)]
   -- H3.2-X 10b: `mixHash` calls its exact non-extern forwarder on its two `UInt64` arguments.

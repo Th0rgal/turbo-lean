@@ -44,7 +44,8 @@ def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.strSymOfLCNFName? fn).isSome || (LeanNative.Runtime.mixHashCalleeShim? fn).isSome ||
   (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome || (LeanNative.Runtime.reprNameRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.convBaEmptyRuntimeCalleeShim? fn).isSome ||
-  (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome
+  (LeanNative.Runtime.panicRuntimeCalleeShim? fn).isSome ||
+  (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome
 
 /-- `fn` is a library copy candidate: not a module declaration, not a shim, and `leanBody`. -/
 def libCopyCandidate (env : Environment) (localSet : Array Name) (fn : Name) : Bool :=

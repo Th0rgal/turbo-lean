@@ -312,6 +312,18 @@ def verifiedTheoremRegistry : List String :=
     "panic_admit_exact", "panicRetTy_scalar_rejected", "panicFn_obj_spec", "panicFn_scalar_spec",
     "panicFn_returns_default", "panicFn_inc_default", "panicFn_bad_default_rejected",
     "panicFn_bad_msg_rejected", "panicFn_arity_rejected"]
+  let exprDataBridge := [
+    "exprDataSym_shim_not_builtin", "exprDataSym_find_shim", "exprDataBridgeFuncTable_sym",
+    "exprDataBridgeFuncTable_shim", "funcsRel_exprdata", "lowerRealLCNFDecl_sound_exprdata",
+    "rtPanicBridgeFuncTable_exprdata_none", "funcsRel_rt_exprdata", "lowerRealLCNFDecl_sound_rt_exprdata",
+    "rtExprDataBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_exprdata", "exprDataLCNF_closed",
+    "exprDataLCNF_shims", "exprDataSig", "exprDataCallArity_exact", "exprData_ownership_mutant_rejected",
+    "exprData_symbol_mutant_rejected", "exprData_admit_exact", "exprMkData_spec", "levelMkData_spec",
+    "exprMkAppData_spec", "exprData_pure", "edFlag_le_one", "ed_bit_hi", "ed_mask_bit", "ed_m32", "ed_m255",
+    "ed_m1", "ed_mflags", "ed_toNat_le_one", "exprMkData_fields", "levelMkData_fields", "ed_app_mid",
+    "exprMkAppData_depth", "exprMkData_range_rejected", "exprMkData_nonscalar_rejected",
+    "exprMkData_flag_rejected", "levelMkData_range_rejected", "levelMkData_nonscalar_rejected",
+    "exprData_arity_rejected"]
   let baSigBridge := [
     "baSlot_not_allowBoxed", "baSlot_embedded", "baSlot_ret", "baSlot_embedded_targets",
     "baSlot_floatArray", "baSlot_hosted_param", "sigSlotClass_ba_branch_gated",
@@ -423,6 +435,7 @@ def verifiedTheoremRegistry : List String :=
   (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
   (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
   (panicBridge.map ("LeanNative.Proofs.H3.PanicBridge." ++ ·)) ++
+  (exprDataBridge.map ("LeanNative.Proofs.H3.ExprDataBridge." ++ ·)) ++
   (baSigBridge.map ("LeanNative.Proofs.H3.BaSigBridge." ++ ·)) ++
   (propSigBridge.map ("LeanNative.Proofs.H3.PropSigBridge." ++ ·)) ++
   (sharedDefault.map ("LeanNative.Proofs." ++ ·))

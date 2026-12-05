@@ -1866,6 +1866,80 @@ Measured on pinned `con-leche` (onto Slice 27 `0cddbf94`):
   The two rows are `ByteArray.Iterator.curr'` and `ByteArray.Iterator.next'`, whose only
   inadmissible slot was the dependent proof `it.hasNext = true`.
 
+**Slice 29 (`H3.2-EXPRDATA`, `Expr.mkData` / `Level.mkData` / `Expr.mkAppData`).** The cached
+`Expr.Data` / `Level.Data` words are built by three `@[extern]` functions with no `lean.h` prototype
+(`lean_expr_mk_data`, `lean_level_mk_data`, `lean_expr_mk_app_data`, defined in the toolchain's
+`expr.cpp`/`level.cpp`). Every con-leche declaration that constructs an `Expr` or `Level` value
+through the smart constructors (the `ConLeche.PinGen` table builders and their `_closed_*` constants)
+was rejected on the call (`Unsupported non-scalar argument …`, `Unsupported external … call`).
+
+`Runtime/ExprDataRuntime.lean` adds a closed `ExprDataSym` table of three derived entries:
+
+| Lean | symbol | C signature | domain (else `lean_internal_panic`) |
+| --- | --- | --- | --- |
+| `Lean.Expr.mkData` | `lean_expr_mk_data` | `(u64, owned Nat, u32, u8 ×4) → u64` | tagged `looseBVarRange < 2^20`, flags `≤ 1` |
+| `Lean.Level.mkData` | `lean_level_mk_data` | `(u64, owned Nat, u8, u8) → u64` | tagged `depth < 2^24`, flags `≤ 1` |
+| `Lean.Expr.mkAppData` | `lean_expr_mk_app_data` | `(u64, u64) → u64` | total |
+
+The derived bodies (`lean_native_rt_*`, regenerated into `crates/turbo-lean/runtime/lean_native_rt.c`)
+implement the pinned bit layout: hash in bits 0–31, approximate depth clamped to 255 in bits 32–39
+(`mkAppData` clamps `max + 1` at `254 + 1`), the four `has*` flags in bits 40–43 (or-ed by
+`mkAppData`), `looseBVarRange` from bit 44; for a level, the two flags at 32/33 and the depth from
+bit 40. `rtExprMkData`/`rtLevelMkData` fail closed on a non-scalar `Nat`, an out-of-range value, a
+`d ≥ 2^32` depth word or a flag word above 1; the C body calls `lean_internal_panic` on the same
+inputs (T10). `Runtime/ExprDataLowering.lean` maps the three LCNF names to their shims; the hooks are
+`InitCalls`, `LibClosureIngest.libServedByShim` and the `RealBridgeCtxAndSlices` admission loop, which
+admits a call only with impure borrow flags `[false×n]`, the exact C arity and an `.i64` return.
+`Lean.Expr.data` is **not** an entry: `lean.h:3426` declares `lean_expr_data(lean_obj_arg)` (owned)
+while the Lean declaration borrows its `@& Expr`, so the ownership disagrees and the call stays
+rejected.
+
+`Proofs/H3/ExprDataBridge.lean` (40 audited theorems, 40/40 `strict-proofs`, `AxiomAudit` 1,597 →
+1,637, `CertChecker`, `ci_verify.sh`) proves:
+
+- table and bridge: the shims are not builtins and resolve to their entry (`exprDataSym_find_shim`,
+  `exprDataBridgeFuncTable_sym`/`_shim`), `funcsRel_exprdata`, `funcsRel_rt_exprdata` and the
+  soundness corollaries `lowerRealLCNFDecl_sound_exprdata`, `lowerRealLCNFDecl_sound_rt_exprdata`
+  and `lowerRealLCNFDecl_sound_lib_rt_exprdata`, with the tables disjoint from the panic and library
+  tables;
+- admission: the LCNF table is closed (`exprDataLCNF_closed`, `exprDataLCNF_shims`), the signature
+  and call arity are exact (`exprDataSig`, `exprDataCallArity_exact`, `exprData_admit_exact`), and an
+  ownership or symbol mutant is rejected;
+- semantics: each entry computes its word (`exprMkData_spec`, `levelMkData_spec`,
+  `exprMkAppData_spec`) and never changes the heap (`exprData_pure`); the packed fields read back
+  bit for bit (`exprMkData_fields`, `levelMkData_fields`) and `mkAppData` clamps the depth
+  (`exprMkAppData_depth`);
+- fail-closed: an out-of-range or non-scalar `Nat`, a flag word above 1 and a wrong arity are errors
+  (`exprMkData_range_rejected`, `…_nonscalar_rejected`, `…_flag_rejected`,
+  `levelMkData_range_rejected`, `levelMkData_nonscalar_rejected`, `exprData_arity_rejected`).
+
+`h3_runtime_sig_check.py` compiles the derived bodies with `cc -Werror`/`c++ -Werror` and checks them
+against the live `lean_expr_mk_data`/`lean_level_mk_data`/`lean_expr_mk_app_data` exported by the
+pinned `libleanshared` (`nm -D`, 3 symbols) on a 200,000-input seeded differential (random flags,
+depth words in and beyond 255, `mkAppData` on real data words; first input `2^20 - 1` / `2^24 - 1`)
+plus the `mkAppData` depth edges `0/254/255`: 42 entries, 6 derived, 0 disagreements.
+
+`Tests/H3ExprDataTests.lean` kills five mutants: M1 ownership (a borrowed `Nat` or a
+non-`runtime_table` reason), M2 name gate (`Expr.data`, `Expr.mkDataForBinder`; `eDat` stays
+rejected), M3 arity (±1 argument), M4 layout (field read-back, the 255 and `254 + 1` clamps,
+`looseBVarRange` max and or-ed flags, checked by `#guard` against the real `Lean.Expr.mkData`,
+`Level.mkData` and `Expr.mkAppData`), and M5 domain (`2^20`, `2^24`, a big `Nat`, a flag word 2).
+End to end, `eMk`, `lMk` and `aMk` ingest with one shim call of the exact C arity returning `.i64`.
+
+Measured on pinned `con-leche` (onto Slice 28 `936567d2`):
+
+- `rejected`: 921 → 881 (-40); 35 rows moved to `lowered_unproved` (34,809 → 34,844; 7,822 → 7,857
+  without pin tables) and 5 to `proved_lib` (278 → 283). `timeout` is 0, with 0 rows lost and 0
+  non-rejected rows moved.
+- The 40 rows are all `ConLeche.PinGen`: 16 `PinEntry.value._closed_*` constants, the
+  `exprT`/`levelT`/`nameT`/`quoteName`/`refExpr`/`levelListE`/`spliceDump`/`spliceOpDump`
+  closed terms, and their specialised `foldrMUnsafe`/`mapMUnsafe`/`Range.forIn'` loops; the
+  `proved_lib` rows are `exprT`, `levelT`, `nameT`, `refExpr` and one `assemble` loop constant.
+- source `fully_lowered`: 1,404 → 1,408 / 1,875 (+4), `partly_lowered`: 315 → 311.
+- Rejected buckets: `non_scalar_object` 503 → 464, `external_call` 12 → 11; the others are unchanged.
+- `std_init_data`: unchanged (`rejected` 1,355, `lowered_unproved` 284, ceiling 284); no
+  `std_init_data`, c1 or c2 declaration calls these constructors.
+
 **Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
 closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
 the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
@@ -1908,5 +1982,13 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   `LEAN_ABORT_ON_PANIC` (`abort()`), the exit-on-panic mode (`lean_set_exit_on_panic`, `exit(1)`) and the
   `LEAN_BACKTRACE` backtrace. A theorem about a lowered caller therefore holds only for a run that
   returns from the panic. The ownership round trip is probed by `h3_runtime_sig_check.py`.
+- **T10 `Expr`/`Level` data words (H3.2-EXPRDATA).** The derived `lean_native_rt_expr_mk_data`,
+  `lean_native_rt_level_mk_data` and `lean_native_rt_expr_mk_app_data` compute the pinned
+  `lean_expr_mk_data`/`lean_level_mk_data`/`lean_expr_mk_app_data` layout on the model's domain, with
+  `lean_uint64_mix_hash` as the hash oracle (T5). Outside the domain the model returns an error, while
+  the real functions call `lean_internal_panic` (`INTERNAL PANIC: too many bound variables`,
+  `INTERNAL PANIC: universe level depth is too big`), which prints and exits; the derived shims panic
+  on the same inputs. A theorem about a lowered caller therefore covers only in-range runs. Probed by
+  `h3_runtime_sig_check.py` (200,000-input differential against the exported symbols).
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.
