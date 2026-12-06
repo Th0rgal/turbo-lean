@@ -172,6 +172,14 @@ AUDIT_PROOF_FILES=(
   lean/LeanNative/Proofs/H3/StrExtBridge.lean
   lean/LeanNative/Proofs/H3/HostedAllocBridge.lean
   lean/LeanNative/Proofs/H3/HostedIoFsBridge.lean
+  lean/LeanNative/Proofs/H3/BoxAtEscapeBridge.lean
+  lean/LeanNative/Proofs/H3/WaveBContainersBridge.lean
+  lean/LeanNative/Proofs/H3/MtRcChunk16Bridge.lean
+  lean/LeanNative/Proofs/H3/MtStTasksBridge.lean
+  lean/LeanNative/Proofs/H3/MutualSccBridge.lean
+  lean/LeanNative/Proofs/H3/JpOutlineBridge.lean
+  lean/LeanNative/Proofs/H3/ClosureMfunLiteralsBridge.lean
+  lean/LeanNative/Proofs/H3/HybridFallbackBridge.lean
   lean/LeanNative/Proofs/H3/CodeRewriteCertSoundness.lean
   lean/LeanNative/Proofs/H3/HeapRcEquiv.lean
   lean/LeanNative/Proofs/H3/RcPairCancelSoundness.lean

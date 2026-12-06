@@ -47,8 +47,8 @@ theorem evalExpr_call_table {env : VarEnv} {st : HeapState} {sym : String} {args
     (hb : sym ∉ builtinCallNames) (hg : funcs sym = some g) (hv : evalVarList env args = .ok vals) :
     evalExpr env st (.call sym args ty false) funcs = g vals st := by
   simp only [builtinCallNames, List.mem_cons, List.not_mem_nil, not_or] at hb
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, -⟩ := hb
-  simp [evalExpr, hv, hg, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10]
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, -⟩ := hb
+  simp [evalExpr, hv, hg, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11]
 
 theorem bindJpParams_funcs (ctx : RealBridgeCtx) (tys : Lean.FVarId → Option LNIRType) :
     ∀ (env env' : LEnv) ps as_ vs, bindJpParams ctx tys env ps as_ vs = .ok env' → env'.funcs = env.funcs

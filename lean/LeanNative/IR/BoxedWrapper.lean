@@ -121,6 +121,16 @@ def mkBoxedWrapperDecl (funId : Nat) (fSym : String) (ps : List WParam) (retTy :
   body := boxedWrapperBody fSym ps retTy dropUnitArgs
   assurance := .tested
 
+/-- H3.4 (Slice 41, C2): maximum closure arity whose boxed entry point takes direct `lean_object*`
+    parameters (`lean_apply_1..16` / `lean_apply_n`). Boxed wrappers with `arity > 16` use stock
+    `libleanshared`'s single `lean_object**` argument-array signature (`lean_apply_m`). -/
+def boxedWrapperMaxDirectArity : Nat := 16
+
+/-- True iff a `closureBoxedSym` wrapper of `arity` uses the `lean_object**` (`ptr %arg_arr`)
+    argument-array ABI matching stock `libleanshared`'s `lean_apply_m` (C2). -/
+def boxedWrapperUsesArgArray (arity : Nat) : Bool :=
+  arity > boxedWrapperMaxDirectArity
+
 /-- Fail-closed wrapper construction: `none` on an arity outside `1..65535`, an unsupported type,
     or (when `dropUnitArgs = true`) a `.unit` parameter with `decAfter = true`. -/
 def mkBoxedWrapperDecl? (funId : Nat) (fSym : String) (ps : List WParam) (retTy : LNIRType)

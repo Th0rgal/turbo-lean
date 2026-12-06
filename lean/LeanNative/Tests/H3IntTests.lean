@@ -47,7 +47,10 @@ private def intNames : List Name := intLCNFTable.map Prod.fst
 private def intCtx : RealBridgeCtx :=
   { arch := .x86_64
     allowStage1DHeap := true
-    localCallees := intNames.filterMap fun n => (intRuntimeCalleeShim? n).map (n, ·) }
+    localCallees := intNames.filterMap fun n => (intRuntimeCalleeShim? n).map (n, ·)
+    calleeParamAbi := intNames.filterMap fun n =>
+      (intSymOfLCNFName? n).map fun r =>
+        (n, r.sig.args.map fun m => (match m with | .scalar _ => false | _ => true, m == .borrowed)) }
 
 private def checkIntParity (ctx : RealBridgeCtx) (decl : Decl .impure) (args : List Val)
     (st0 : HeapState) (ok : Val → HeapState → Bool) : Bool :=

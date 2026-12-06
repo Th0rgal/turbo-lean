@@ -46,7 +46,10 @@ private def baCtx : RealBridgeCtx :=
   { arch := .x86_64
     allowStage1DHeap := true
     localCallees := baNames.filterMap fun n => (baRuntimeCalleeShim? n).map (n, ·)
-    erasedDropCallees := baNames }
+    erasedDropCallees := baNames
+    calleeParamAbi := baNames.filterMap fun n =>
+      (baSymOfLCNFName? n).map fun r =>
+        (n, r.sig.args.map fun m => (match m with | .scalar _ => false | _ => true, m == .borrowed)) }
 
 private def baCtxNoDrop : RealBridgeCtx := { baCtx with erasedDropCallees := [] }
 
@@ -95,7 +98,7 @@ private def srcErrors (ctx : RealBridgeCtx) (decl : Decl .impure) (args : List V
 #guard (byteArrayRuntimeTable .x86_64 "lean_byte_array_fget").isSome
 #guard (byteArrayRuntimeTable .x86_64 "lean_byte_array_get").isNone
 #guard inInitRuntimeTable "lean_byte_array_size" && inInitRuntimeTable "lean_sarray_size"
-#guard (BaSym.ofSym? "lean_byte_array_get").isNone && !inInitRuntimeTable "lean_byte_array_data"
+#guard (BaSym.ofSym? "lean_byte_array_get").isNone && (BaSym.ofSym? "lean_byte_array_data").isNone
 
 -- Concrete heaps: buffer 1 holds bytes, buffer 2 holds one `FloatArray` word (`1.0`).
 private def tw (n : Nat) : Val := .u64 (tagSmallWord n)

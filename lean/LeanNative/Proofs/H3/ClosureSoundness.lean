@@ -3779,7 +3779,7 @@ theorem lowerClosureCode_sound {fuel : Nat} {bound : VarId}
                   intro hmem
                   have hsome := decodeClosureBoxedSym?_encode funId
                   simp only [builtinCallNames, List.mem_cons, List.not_mem_nil, or_false] at hmem
-                  rcases hmem with h | h | h | h | h | h | h | h | h | h <;>
+                  rcases hmem with h | h | h | h | h | h | h | h | h | h | h <;>
                     (rw [h] at hsome; cases hsome)
                 have hnotB : ∀ nm ∈ builtinCallNames, (closureBoxedSym funId == nm) = false :=
                   fun nm hnm => beq_false_of_ne (fun heq => hnotBuiltin (heq ▸ hnm))
@@ -3796,8 +3796,9 @@ theorem lowerClosureCode_sound {fuel : Nat} {bound : VarId}
                   have h7 := hnotB "lean_native_ctor_set_tag" (by decide)
                   have h8 := hnotB "lean_native_del_obj" (by decide)
                   have h9 := hnotB "lean_native_ctor_tag" (by decide)
+                  have h10 := hnotB "lean_native_dec_box" (by decide)
                   simp only [evalExprRt, evalExpr, hrargsEv, Bool.false_eq_true, ↓reduceIte,
-                             h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, Bool.false_or,
+                             h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, Bool.false_or,
                              closureDirectFuncs_sym, hrf, Option.map_some, hcallR]
                 have hrefCall := envRefinesClosureSrc_bind_user (x := dst)
                   (envRefinesClosureSrc_mono hextCall href) hrv

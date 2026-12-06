@@ -4,7 +4,7 @@
 `roadmap/HORIZONS.md` says no `con-leche` declaration would lower today, but it
 infers this from the README, because the sources are pinned and not vendored.
 This script measures it. It reads the exact `con-leche` commit pinned by
-`verification/con-leche-bridge/` (`501589f5...`, toolchain `v4.35.0`), counts
+`verification/con-leche-bridge/` (`525bff7f...`, toolchain `v4.36.0`), counts
 the declarations in the Lean sources, and classifies every computational
 declaration against the H3 blocker categories:
 
@@ -67,8 +67,8 @@ OUTPUT_PATH = ROOT_DIR / "benchmarks" / "h3_con_leche_census.json"
 SCHEMA_VERSION = 1
 CENSUS_METHOD = "source-lexical-v1"
 PINNED_CON_LECHE_URL = "https://github.com/leanprover/con-leche.git"
-PINNED_CON_LECHE_REV = "501589f5680d9599dee1bcef30a420bc8924c490"
-PINNED_TOOLCHAIN = "leanprover/lean4:v4.35.0"
+PINNED_CON_LECHE_REV = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
+PINNED_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 EXE_ROOT_MODULE = "Main"
 
 CATEGORIES = (
@@ -658,6 +658,7 @@ def census_scope(root: Path, files: dict[str, Path]) -> dict:
     combo = Counter()
     per_module_rows = []
     qual_names = []
+    comp_owner_names: set[str] = set()
     ffi_decls = []
     derived = 0
     for mod in modules:
@@ -684,6 +685,8 @@ def census_scope(root: Path, files: dict[str, Path]) -> dict:
                 continue
             computational += 1
             mod_comp += 1
+            if d["qual"]:
+                comp_owner_names.add(d["qual"])
             if EXTERN_ATTR_RE.search(d["attrs"]):
                 ffi_decls.append(f"{mod}:{d['qual'] or '<anonymous>'}")
             hits = classify(dict(d, module=mod), ctx)
@@ -715,7 +718,9 @@ def census_scope(root: Path, files: dict[str, Path]) -> dict:
             "total": total,
             "by_kind": {k: by_kind[k] for k in DECL_KINDS},
             "named": len(qual_names),
+            "named_computational": len(comp_owner_names),
             "anonymous_instances": anonymous_instances,
+            "owner_names_sha256": hashlib.sha256("\n".join(sorted(comp_owner_names)).encode()).hexdigest(),
             "qualified_names_sha256": hashlib.sha256("\n".join(sorted(qual_names)).encode()).hexdigest(),
             "function_like": sum(by_kind[k] for k in FUNCTION_KINDS),
             "proofs": sum(by_kind[k] for k in PROOF_KINDS),
@@ -872,6 +877,10 @@ def validate(data: dict, raw: str | None = None) -> list[str]:
         _req(d["function_like"] == d["computational"] + d["noncomputable"] + d["sort_valued"],
              f"{p}: function_like != computational+noncomputable+sort_valued", errors)
         _req(d["named"] + d["anonymous_instances"] == d["total"], f"{p}: named+anonymous != total", errors)
+        _req(_is_int(d.get("named_computational")) and d["named_computational"] <= d["computational"],
+             f"{p}: named_computational > computational", errors)
+        _req(isinstance(d.get("owner_names_sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", d["owner_names_sha256"] or "") is not None,
+             f"{p}.owner_names_sha256 malformed", errors)
         comp = d["computational"]
         b = s.get("blockers", {})
         _req(list(b) == list(CATEGORIES) or set(b) == set(CATEGORIES), f"{p}.blockers keys", errors)

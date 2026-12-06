@@ -9,6 +9,7 @@ import LeanNative.Transform.LoopVectorizeOpt
 import LeanNative.Transform.Plugins
 import LeanNative.Backend.LLVM
 import LeanNative.Backend.FastCheck
+import LeanNative.Driver.BuildExeHelpers
 
 set_option autoImplicit true
 
@@ -167,13 +168,17 @@ def buildNativeExecutable (filePath : String) (outBin : String) (optLevel : Stri
   let clangIncDir := (sysroot / "include" / "clang").toString
   let libDir := (sysroot / "lib" / "lean").toString
 
-  let relRuntime : System.FilePath := "runtime/lean_native_runtime.c"
-  let absRuntime : System.FilePath := "/var/lib/spark-admin/jobs/3730b838-a03b-49e3-bbd2-eb51c132a4e7/lean-native/runtime/lean_native_runtime.c"
-  let runtimePath ← if (← relRuntime.pathExists) then pure relRuntime.toString else pure absRuntime.toString
-  let runtimeDir := ((System.FilePath.mk runtimePath).parent.getD (System.FilePath.mk "runtime")).toString
+  let envRuntime? ← IO.getEnv "LEAN_NATIVE_RUNTIME_C"
+  let rtCandidates ← (runtimeShimCandidatePaths envRuntime?).mapM fun p => do
+    pure (p, ← (System.FilePath.mk p).pathExists)
+  let runtimePath ← match resolveRuntimeShimPath rtCandidates with
+    | .ok p => pure p
+    | .error msg => throw <| IO.userError msg
+  let runtimeDir := ((System.FilePath.mk runtimePath).parent.getD (System.FilePath.mk "crates/turbo-lean/runtime")).toString
   let cOptScript : System.FilePath := ((System.FilePath.mk runtimeDir).parent.getD (System.FilePath.mk ".")) / "scripts" / "ln_c_opt.py"
   let cOptPath := if (← cOptScript.pathExists) then cOptScript.toString else "scripts/ln_c_opt.py"
-  discard <| IO.Process.output { cmd := "python3", args := #[cOptPath, cPath, cPath] }
+  if (← (System.FilePath.mk cOptPath).pathExists) then
+    discard <| IO.Process.output { cmd := "python3", args := #[cOptPath, cPath, cPath] }
 
   let sysClang : System.FilePath := "/usr/bin/clang"
   let tcClang : System.FilePath := sysroot / "bin" / "clang"
@@ -206,28 +211,71 @@ def buildNativeExecutable (filePath : String) (outBin : String) (optLevel : Stri
 
   let optBin : System.FilePath := "/usr/lib/llvm-18/bin/opt"
   let hasOptBin ← optBin.pathExists
-  let runOptPass (inLl outLl : String) (fallback : IO String) : IO Unit := do
+  let runOptPass (inLl outLl : String) : IO Unit := do
+    let mut optExit? : Option UInt32 := none
+    let mut optErr : String := ""
     if hasOptBin then
       try
         let out ← IO.Process.output {
           cmd  := optBin.toString
           args := #["-S", "-passes=default<O3>,loop-vectorize,slp-vectorizer", "-vectorize-loops", "-vectorize-slp", inLl, "-o", outLl]
         }
-        if out.exitCode == 0 then return ()
-      catch _ => pure ()
+        optExit? := some out.exitCode
+        optErr := out.stderr
+      catch e =>
+        optErr := e.toString
+    if hasOptBin && optExit? == some 0 then
+      return ()
+    let mut clangExit? : Option UInt32 := none
+    let mut clangErr : String := optErr
     try
       let clangIrOut ← IO.Process.output {
         cmd  := clangCmd
         args := #["-x", "ir", optLevel, "-S", "-emit-llvm", "-Wno-override-module", inLl, "-o", outLl]
       }
-      if clangIrOut.exitCode != 0 then IO.FS.writeFile outLl (← fallback)
-    catch _ =>
-      IO.FS.writeFile outLl (← fallback)
-  runOptPass rawLlPath optLlPath (IO.FS.readFile rawLlPath)
-  runOptPass lnirLlPath lnirOptLlPath (pure lnirLlText)
+      clangExit? := some clangIrOut.exitCode
+      if clangIrOut.exitCode != 0 then
+        clangErr := if optErr.isEmpty then clangIrOut.stderr else s!"{optErr}\n{clangIrOut.stderr}"
+    catch e =>
+      clangErr := if optErr.isEmpty then e.toString else s!"{optErr}\n{e.toString}"
+    match checkOptPassOutcome hasOptBin optExit? clangExit? clangErr with
+    | .ok _ => return ()
+    | .error msg => throw <| IO.userError msg
+  runOptPass rawLlPath optLlPath
+  runOptPass lnirLlPath lnirOptLlPath
 
   let isDarwin := isDarwinHost
-  let linkInputs := if isDarwin then #[optLlPath, runtimePath] else #[optLlPath, lnirOptLlPath, runtimePath, "-Wl,--allow-multiple-definition"]
+  -- H3.4 (Slice 42, C8): clean ELF linking via `objcopy --weaken-symbols` (no duplicate-definition override flag)!
+  -- Compile stock & LNIR `.ll` to `.o`, extract strong `T` symbols defined by LNIR `.o`,
+  -- weaken those symbols in stock `.o` via `objcopy --weaken-symbols`, then link cleanly.
+  let linkInputs : Array String ← do
+    if isDarwin then
+      pure #[optLlPath, runtimePath]
+    else
+      let stockObjPath := s!"{outBin}.stock.o"
+      let lnirObjPath := s!"{outBin}.lnir.o"
+      let symsPath := s!"{outBin}.lnir.syms"
+      let c1 ← IO.Process.output { cmd := clangCmd, args := #["-c", optLevel, "-Wno-override-module", optLlPath, "-o", stockObjPath] }
+      if c1.exitCode != 0 then
+        throw <| IO.userError s!"clang -c stock IR failed:\n{c1.stderr}"
+      let c2 ← IO.Process.output { cmd := clangCmd, args := #["-c", optLevel, "-Wno-override-module", lnirOptLlPath, "-o", lnirObjPath] }
+      if c2.exitCode != 0 then
+        throw <| IO.userError s!"clang -c LNIR IR failed:\n{c2.stderr}"
+      let nmOut ← IO.Process.output { cmd := "nm", args := #["--defined-only", lnirObjPath] }
+      if nmOut.exitCode != 0 then
+        throw <| IO.userError s!"nm on LNIR object failed:\n{nmOut.stderr}"
+      let mut lnirSyms : Array String := #[]
+      for line in nmOut.stdout.splitOn "\n" do
+        let parts := (line.splitOn " ").filter (!·.isEmpty)
+        match parts with
+        | [_, "T", sym] => lnirSyms := lnirSyms.push sym
+        | _ => pure ()
+      if !lnirSyms.isEmpty then
+        IO.FS.writeFile symsPath (String.intercalate "\n" lnirSyms.toList ++ "\n")
+        let oc ← IO.Process.output { cmd := "objcopy", args := #[s!"--weaken-symbols={symsPath}", stockObjPath] }
+        if oc.exitCode != 0 then
+          throw <| IO.userError s!"objcopy --weaken-symbols failed:\n{oc.stderr}"
+      pure #[stockObjPath, lnirObjPath, runtimePath]
   let sysLibDir := (sysroot / "lib").toString
   let hasStaticLeanRt ← ((sysroot / "lib" / "lean" / "libleanrt.a").pathExists)
   let hasStaticInit ← ((sysroot / "lib" / "lean" / "libInit.a").pathExists)

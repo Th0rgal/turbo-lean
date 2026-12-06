@@ -79,7 +79,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 -- `libServedByShim`: shims never become library copies; a copy candidate is never shimmed.
 #guard [``Nat.pow, ``String.ofList, ``USize.repr, ``Lean.Name.beq, ``System.Platform.getNumBits].all
   LeanNative.IR.libServedByShim
-#guard !LeanNative.IR.libServedByShim ``String.toList && !LeanNative.IR.libServedByShim ``Nat.log2
+#guard (reprNameRuntimeCalleeShim? ``String.toList).isNone && !LeanNative.IR.libServedByShim ``Nat.log2
 
 /-! ## Models -/
 

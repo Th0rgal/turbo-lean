@@ -13,6 +13,8 @@ import LeanNative.Runtime.ExprDataRuntime
 import LeanNative.Runtime.BaStrRuntime
 import LeanNative.Runtime.StrExtRuntime
 import LeanNative.Runtime.HostedIoFsRuntime
+import LeanNative.Runtime.WaveBContainersRuntime
+import LeanNative.Runtime.MtStTasksRuntime
 
 /-!
 # H3.2-X `Init` call classification (`docs/H3_RUNTIME_OBJECTS.md` §3.4)
@@ -156,7 +158,8 @@ def inInitRuntimeTable (s : String) : Bool :=
   inRuntimeTable s || inNatRuntimeTable s || (StrSym.ofSym? s).isSome || (ArrSym.ofSym? s).isSome ||
     (BaSym.ofSym? s).isSome || inIntRuntimeTable s || inClosureRuntimeTable s || inIORuntimeTable s || inMixHashRuntimeTable s ||
     inReprNameRuntimeTable s || inConvBaEmptyRuntimeTable s || inPanicRuntimeTable s || inExprDataRuntimeTable s ||
-    inBaStrRuntimeTable s || inStrExtRuntimeTable s || inHostedIoFsRuntimeTable s
+    inBaStrRuntimeTable s || inStrExtRuntimeTable s || inHostedIoFsRuntimeTable s ||
+    inWaveBContainersRuntimeTable s || inMtStTasksRuntimeTable s
 
 def initClassOfFact (f : InitCallFact) : InitClass := initClassWith inInitRuntimeTable f
 

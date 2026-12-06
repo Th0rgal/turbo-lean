@@ -10,6 +10,8 @@ import LeanNative.Runtime.ExprDataLowering
 import LeanNative.Runtime.BaStrLowering
 import LeanNative.Runtime.StrExtLowering
 import LeanNative.Runtime.HostedIoFsLowering
+import LeanNative.Runtime.WaveBContainersLowering
+import LeanNative.Runtime.MtStTasksLowering
 import LeanNative.Runtime.StrCallee
 import LeanNative.Runtime.LibClosure
 import LeanNative.IR.BoxedWrapper
@@ -568,6 +570,40 @@ partial def checkImpureLetTypesM (code : Lean.Compiler.LCNF.Code .impure) : Brid
           if retTy != LeanNative.Runtime.hostedIoFsCalleeRetTy r then
             throwError (s!"[lean-native] Unsupported hosted IO/FS runtime call `{fn}`: " ++
               s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.hostedIoFsCalleeRetTy r)}`")
+      -- H3.2-WAVE-B-CONTAINERS (Slice 39, Conditions 1, 3, 4, 5): 4 ST-pure hosted container shims:
+      -- exact arity (0 erased args) and exact LNIR return type.
+      if let some r := LeanNative.Runtime.waveBSymOfLCNFName? fn then
+        let st ← get
+        if !st.arch.isFreestandingEmbedded && st.allowStage1DHeap then
+          if !LeanNative.Runtime.waveBCallArgsOk fn args.size nRt then
+            throwError (s!"[lean-native] Unsupported Wave B container runtime call `{fn}`: " ++
+              s!"{args.size} total ({nRt} runtime) arguments, C arity {r.sig.args.length}")
+          let retTy ← lowerBridgeType decl.type
+          if retTy != LeanNative.Runtime.waveBCalleeRetTy r then
+            throwError (s!"[lean-native] Unsupported Wave B container runtime call `{fn}`: " ++
+              s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.waveBCalleeRetTy r)}`")
+      -- H3.2-MT-ST-TASKS (Slice 40B, Conditions C1, C3, C8, T6): 8 hosted 64-bit ST.Ref & IO.Promise
+      -- shims (BaseIO.asTask & IO.wait fail closed per C3): exact total/runtime arity, erased/lcVoid
+      -- positions, and exact LNIR return type.
+      if let some r := LeanNative.Runtime.mtStTasksSymOfLCNFName? fn then
+        let st ← get
+        if !st.arch.isFreestandingEmbedded && !st.arch.isILP32 && st.allowStage1DHeap then
+          let firstErased := match args[0]? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          let secondErased := match args[1]? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          let lastErased := match args.back? with
+            | some a => !RealLCNFBridge.isRuntimeArg a
+            | none => false
+          if !LeanNative.Runtime.mtStTasksCallArgsOk fn args.size nRt firstErased secondErased lastErased then
+            throwError (s!"[lean-native] Unsupported hosted MT ST/Promise runtime call `{fn}`: " ++
+              s!"{args.size} total ({nRt} runtime) arguments, C arity {r.sig.args.length}")
+          let retTy ← lowerBridgeType decl.type
+          if retTy != LeanNative.Runtime.mtStTasksCalleeRetTy r then
+            throwError (s!"[lean-native] Unsupported hosted MT ST/Promise runtime call `{fn}`: " ++
+              s!"result `{reprStr retTy}` is not `{reprStr (LeanNative.Runtime.mtStTasksCalleeRetTy r)}`")
     checkImpureLetTypesM k
   | .jp decl k =>
     let jpTy ← lowerBridgeType decl.type
@@ -946,6 +982,34 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
             (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
           localCallees := localCallees ++ [(fn, sym)]
           erasedDropCallees := erasedDropCallees ++ [fn]
+  -- H3.2-WAVE-B-CONTAINERS (Slice 39, Conditions 1, 3, 4, 5): 4 ST-pure hosted container shims,
+  -- gated on `!arch.isFreestandingEmbedded`, `allowStage1DHeap` (Slice 38 boxed representation),
+  -- `!sliceInScope` for ByteArray ops, exact `InitReason`, and exact impure `(isErased, borrow, isVoid)`.
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.waveBSymOfLCNFName? fn).isSome then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        let paramInfo? ← (do
+          let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+          pure (some (sig.params.toList.map fun p =>
+            (p.type.isErased, p.borrow, p.type.consumeMData == .const ``lcVoid []))))
+        if let some sym := LeanNative.Runtime.waveBCalleeAdmitOnArch? st.arch st.allowStage1DHeap sliceInScope fn
+            (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
+          localCallees := localCallees ++ [(fn, sym)]
+  -- H3.2-MT-ST-TASKS (Slice 40B, C1, C3, C8): 8 hosted 64-bit ST.Ref & IO.Promise shims,
+  -- gated on `!arch.isFreestandingEmbedded && !arch.isILP32 && allowStage1DHeap`, exact `InitReason`,
+  -- and exact impure `(isErased, borrow, isVoid)` signature (with `erasedDropCallees` dropping
+  -- leading `lcErased` and trailing `lcVoid` args).
+  for fn in calleeSeeds do
+    if (LeanNative.Runtime.mtStTasksSymOfLCNFName? fn).isSome then
+      if !localCallees.any (fun (n, _) => n == fn) then
+        let paramInfo? ← (do
+          let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn | pure none
+          pure (some (sig.params.toList.map fun p =>
+            (p.type.isErased, p.borrow, p.type.consumeMData == .const ``lcVoid []))))
+        if let some sym := LeanNative.Runtime.mtStTasksCalleeAdmitOnArch? st.arch st.allowStage1DHeap fn
+            (LeanNative.Runtime.initReasonOf env fn) paramInfo? then
+          localCallees := localCallees ++ [(fn, sym)]
+          erasedDropCallees := erasedDropCallees ++ [fn]
   let mut papTargets : List (Lean.Name × Nat × Nat) := []
   if st.allowClosures then
     for r in LeanNative.Runtime.ClosureRtSym.all do
@@ -986,6 +1050,26 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
               if let some e := RealLCNFBridge.papTargetEntryWithHostedAt? localBase localList libList shimList hostedShimList
                   (fun n => if n == base then some sig.params.size else none) fn then
                 papTargets := papTargets ++ [e]
+  -- H3.2 Batch 2B (Slice 38, C2 + C4): per-callee `(isPtrAbi, isBorrowed)` parameter ABI table
+  -- aligned with `localCallArgs ctx fnName args` so pointer-ABI escape sites box `rawImm` values
+  -- and borrowed (`@&`) heap-width boxes receive a post-call `decRef`.
+  let mut calleeParamAbi : List (Lean.Name × List (Bool × Bool)) := []
+  for (fn, _) in localCallees do
+    if !calleeParamAbi.any (fun (n, _) => n == fn) then
+      if fn == LeanNative.Runtime.ptrEqCallee then
+        calleeParamAbi := calleeParamAbi ++ [(fn, [(true, true), (true, true)])]
+      else if fn == LeanNative.Runtime.panicNullaryCallee then
+        calleeParamAbi := calleeParamAbi ++ [(fn, [(true, true), (true, false)])]
+      else if let some sig ← Lean.Compiler.LCNF.getImpureSignature? fn then
+        let ps :=
+          if erasedDropCallees.contains fn then
+            sig.params.toList.filter fun p =>
+              !p.type.isErased && p.type.consumeMData != .const ``lcVoid []
+          else
+            sig.params.toList
+        let abi := ps.map fun p =>
+          (RealLCNFBridge.isPtrSlotType (lowerImpureType p.type (some env)), p.borrow)
+        calleeParamAbi := calleeParamAbi ++ [(fn, abi)]
   return {
     arch := st.arch
     allowStage1DHeap := st.allowStage1DHeap
@@ -1001,6 +1085,7 @@ def buildRealBridgeCtxM (typeExprs : List Lean.Expr) (ctorSeeds calleeSeeds : Li
     gfSimdIntrinsics := gfSimdIntrinsics
     knownFVarCtors := knownFVarCtors
     erasedDropCallees := erasedDropCallees
+    calleeParamAbi := calleeParamAbi
   }
 
 partial def pureCodeAstFuel : Lean.Compiler.LCNF.Code .pure → Nat
@@ -1203,37 +1288,327 @@ def auxDeclStage1DSigClassM (declName : Lean.Name) (arch : TargetArch)
 def stage1DExportForeignAllowed (ignoreExport hasExport hasForeign : Bool) : Bool :=
   !((!ignoreExport && hasExport) || hasForeign)
 
-/-- H3.1 Slice 5: whether `decl` lowers as Stage 1D (`allowRcAdt` and not exported assumed by the
-    caller). A kernel declaration qualifies by its signature (`declQualifiesForStage1DHeap`), or by
-    an admissible heap-free signature together with a heap ADT operation in its body; a
-    compiler-synthesised one by its mono-phase and impure-phase signature (`auxDeclStage1DSigClassM`)
-    the same way. H3.2-S1: with `allowBoxed`, a kernel signature slot of boxed-pointer type
-    (`isBoxedSigSlotExpr`) is a heap slot, as a mono-phase `object`/`tobject` slot already is for a
-    synthesised one. -/
+/-- Slice 39 (Condition 6): Stage 1B zero-copy `ByteArray` slice intrinsics. -/
+def isSliceBaIntrinsicName (fn : Lean.Name) : Bool :=
+  fn == ``ByteArray.usize || fn == ``ByteArray.uget || fn == ``ByteArray.uset
+
+/-- Slice 39 (Condition 6): hosted boxed-`ByteArray` runtime shims that have NO Stage 1B zero-copy
+    `.sarray .i8` slice lowering (explicitly excludes `ByteArray.usize`/`uget`/`uset` slice
+    intrinsics and `ByteArray.isEmpty`, which `normalizeSliceByteArrayIsEmpty` lowers on slices). -/
+def isHostedBoxedBaShimName (fn : Lean.Name) : Bool :=
+  !isSliceBaIntrinsicName fn &&
+  ((LeanNative.Runtime.baRuntimeCalleeShim? fn).isSome ||
+   (match LeanNative.Runtime.baStrSymOfLCNFName? fn with
+    | some r => LeanNative.Runtime.baStrNeedsBoxedBa r && r != .byteArrayIsEmpty
+    | none => false) ||
+   (match LeanNative.Runtime.strExtSymOfLCNFName? fn with
+    | some r => LeanNative.Runtime.strExtNeedsBoxedBa r
+    | none => false) ||
+   (match LeanNative.Runtime.waveBSymOfLCNFName? fn with
+    | some r => LeanNative.Runtime.waveBNeedsBoxedBa r
+    | none => false) ||
+   (LeanNative.Runtime.convBaEmptySymOfLCNFName? fn == some .byteArrayEmpty))
+
+/-- Slice 39 (Condition 6): whether an impure code block directly calls a hosted boxed-`ByteArray`
+    runtime shim (`isHostedBoxedBaShimName`). -/
+partial def codeHasHostedBaShimCall : Lean.Compiler.LCNF.Code .impure → Bool
+  | .let d k =>
+    (match d.value with | .fap fn _ _ => isHostedBoxedBaShimName fn | _ => false) ||
+      codeHasHostedBaShimCall k
+  | .jp d k | .fun d k _ => codeHasHostedBaShimCall d.value || codeHasHostedBaShimCall k
+  | .cases cs => cs.alts.any fun alt => codeHasHostedBaShimCall alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    codeHasHostedBaShimCall k
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- Slice 39 (Condition 6): whether an impure code block calls a Stage 1B zero-copy `ByteArray`
+    slice intrinsic (`usize`/`uget`/`uset`). -/
+partial def codeHasSliceBaIntrinsic : Lean.Compiler.LCNF.Code .impure → Bool
+  | .let d k =>
+    (match d.value with | .fap fn _ _ => isSliceBaIntrinsicName fn | _ => false) ||
+      codeHasSliceBaIntrinsic k
+  | .jp d k | .fun d k _ => codeHasSliceBaIntrinsic d.value || codeHasSliceBaIntrinsic k
+  | .cases cs => cs.alts.any fun alt => codeHasSliceBaIntrinsic alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    codeHasSliceBaIntrinsic k
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- Slice 39 (Condition 6): pure gate deciding whether `hasHostedBaShimCall` triggers Stage 1D heap
+    classification for a declaration: hosted only (`!isFreestanding`), non-exported (`!isExported`),
+    non-foreign (`!hasForeign`), `allowBoxed = true`, and no Stage 1B slice intrinsic in the body. -/
+def stage1DHostedBaTrigger (allowBoxed isFreestanding isExported hasForeign
+    hasSliceIntrinsic hasHostedBaCall : Bool) : Bool :=
+  allowBoxed && !isFreestanding && !isExported && !hasForeign &&
+    !hasSliceIntrinsic && hasHostedBaCall
+
+/-- Slice 39 (Condition 6): call-site vs callee `ByteArray` argument compatibility:
+    - A slice caller (`callerIsSlice = true`, `.sarray .i8`) MUST ONLY call a slice callee
+      (`calleeIsSlice = true`); calling a hosted heap callee (`calleeIsSlice = false`) from a
+      slice caller is ALWAYS rejected (never implicitly converted).
+    - A hosted heap caller (`callerIsSlice = false`, `.objPtr`) may call a hosted heap callee
+      (`calleeIsSlice = false`), or a borrowed (`calleeParamBorrow = true`) zero-copy `.sarray .i8`
+      slice leaf (`calleeIsSlice = true`), since on hosted targets both share the `lean_sarray_object *`
+      (`ptr` / `Val.sarrayId`) representation and the slice leaf only reads the borrowed buffer. -/
+def baCallSiteClassMatch (callerIsSlice calleeIsSlice calleeParamBorrow : Bool) : Bool :=
+  if callerIsSlice then calleeIsSlice
+  else !calleeIsSlice || calleeParamBorrow
+
+private partial def collectImpureFapNames (acc : List Lean.Name) :
+    Lean.Compiler.LCNF.Code .impure → List Lean.Name
+  | .let d k =>
+    let acc' := match d.value with
+      | .fap fn _ _ => if acc.contains fn then acc else acc ++ [fn]
+      | _ => acc
+    collectImpureFapNames acc' k
+  | .jp d k | .fun d k _ => collectImpureFapNames (collectImpureFapNames acc d.value) k
+  | .cases cs => cs.alts.foldl (fun a alt => collectImpureFapNames a alt.getCode) acc
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    collectImpureFapNames acc k
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
+private partial def collectMonoCalleeNames (acc : List Lean.Name) :
+    Lean.Compiler.LCNF.Code .pure → List Lean.Name
+  | .let d k =>
+    let acc' := match d.value with
+      | .const fn _ _ => if acc.contains fn then acc else acc ++ [fn]
+      | _ => acc
+    collectMonoCalleeNames acc' k
+  | .jp d k | .fun d k => collectMonoCalleeNames (collectMonoCalleeNames acc d.value) k
+  | .cases cs => cs.alts.foldl (fun a alt => collectMonoCalleeNames a alt.getCode) acc
+  | .jmp _ _ | .return _ | .unreach _ => acc
+
+private partial def monoCodeHasHeapAdtOp (env : Lean.Environment) :
+    Lean.Compiler.LCNF.Code .pure → Bool
+  | .let d k =>
+    let isHeap := match d.value with
+      | .const fn _ _ =>
+        match env.find? fn with
+        | some (.ctorInfo cv) => cv.numFields > 0
+        | _ => false
+      | .proj _ _ _ => true
+      | .fvar _ args => !args.isEmpty
+      | _ => false
+    isHeap || monoCodeHasHeapAdtOp env k
+  | .jp d k | .fun d k => monoCodeHasHeapAdtOp env d.value || monoCodeHasHeapAdtOp env k
+  | .cases cs => cs.alts.any fun alt => monoCodeHasHeapAdtOp env alt.getCode
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- Slice 39 (Condition 6): inspect a `leanBody` callee by name (using `impureExt` when present,
+    else `monoExt`) to compute its exact Stage 1D heap classification consistently with
+    `declQualifiesForStage1DHeapM`. Uses a shared `NameSet` accumulator so transitive callee
+    inspection is linear in the reachable `ByteArray` subgraph. -/
+private def declQualifiesForStage1DHeapByNameAuxM (declName : Lean.Name) (arch : TargetArch)
+    (allowClosures : Bool) (allowBoxed : Bool) (ignoreExport : Bool) (fuel : Nat) :
+    StateT Lean.NameSet Lean.CoreM Bool := do
+  let env ← getEnv
+    let hasExport := (Lean.getExportNameFor? env declName).isSome
+    let hasForeign := LeanNative.Runtime.hasForeignImpl env declName
+    if !stage1DExportForeignAllowed ignoreExport hasExport hasForeign then
+      return false
+    let sigCls ← match env.find? declName with
+      | some cinfo => pure (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed)
+      | none => auxDeclStage1DSigClassM declName arch allowClosures
+    match sigCls with
+    | none => return false
+    | some true => return true
+    | some false =>
+      let some md ← Lean.Compiler.LCNF.getMonoDecl? declName | return false
+      let some impSig ← Lean.Compiler.LCNF.getImpureSignature? declName | return false
+      let hasOwnedBaParam :=
+        allowBoxed && !arch.isFreestandingEmbedded && md.params.size == impSig.params.size &&
+          (impSig.params.toList.zip (md.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray))).any
+            fun (p, isBa) => isBa && !p.borrow
+      if hasOwnedBaParam then return true
+      let impDecl? := (Lean.Compiler.LCNF.impureExt.getState env).find? declName
+      let (bodyHeap, hasSliceIntr, directHostedBa, callees) : Bool × Bool × Bool × List Lean.Name :=
+        match impDecl? with
+        | some id =>
+          match id.value with
+          | .code c => (codeHasHeapAdtOp env c, codeHasSliceBaIntrinsic c,
+                        codeHasHostedBaShimCall c, collectImpureFapNames [] c)
+          | .extern _ => (false, false, false, [])
+        | none =>
+          match md.value with
+          | .code mc =>
+            let cs := collectMonoCalleeNames [] mc
+            (monoCodeHasHeapAdtOp env mc, cs.any isSliceBaIntrinsicName,
+             cs.any isHostedBoxedBaShimName, cs)
+          | .extern _ => (false, false, false, [])
+      if bodyHeap then return true
+      if stage1DHostedBaTrigger allowBoxed arch.isFreestandingEmbedded hasExport hasForeign
+          hasSliceIntr directHostedBa then
+        return true
+      match fuel with
+      | 0 => return false
+      | fuel' + 1 =>
+        if !stage1DHostedBaTrigger allowBoxed arch.isFreestandingEmbedded hasExport
+            hasForeign hasSliceIntr true then
+          return false
+        modify (·.insert declName)
+        for fn in callees do
+          let seen ← get
+          if fn != declName && fn != ``ByteArray.isEmpty && !isSliceBaIntrinsicName fn &&
+              !seen.contains fn && LeanNative.Runtime.initClassOf env fn == .leanBody then
+            modify (·.insert fn)
+            if let some cmd ← Lean.Compiler.LCNF.getMonoDecl? fn then
+              if cmd.params.any (fun p => p.type.consumeMData.isConstOf ``ByteArray) then
+                if ← declQualifiesForStage1DHeapByNameAuxM fn arch allowClosures allowBoxed false
+                    fuel' then
+                  return true
+        return false
+termination_by fuel
+
+def declQualifiesForStage1DHeapByNameM (declName : Lean.Name) (arch : TargetArch)
+    (allowClosures : Bool := false) (allowBoxed : Bool := false)
+    (ignoreExport : Bool := false) (fuel : Nat := 4) :
+    Lean.CoreM Bool :=
+  (declQualifiesForStage1DHeapByNameAuxM declName arch allowClosures allowBoxed ignoreExport fuel).run'
+    ({} : Lean.NameSet)
+
+/-- H3.1 Slice 5 / Slice 39 (Condition 6): whether `decl` lowers as Stage 1D (`allowRcAdt` and not
+    exported assumed by the caller). A kernel declaration qualifies by its signature
+    (`declQualifiesForStage1DHeap`), or by an admissible heap-free signature together with a heap
+    ADT op, owned `ByteArray` param, or (non-exported hosted only) `hasHostedBaShimCall`. -/
 def declQualifiesForStage1DHeapM (decl : Lean.Compiler.LCNF.Decl .impure) (arch : TargetArch)
     (allowClosures : Bool := false) (allowBoxed : Bool := false)
     (ignoreExport : Bool := false) : Lean.CoreM Bool := do
   let env ← getEnv
-  if !stage1DExportForeignAllowed ignoreExport
-      (Lean.getExportNameFor? env decl.name).isSome
-      (LeanNative.Runtime.hasForeignImpl env decl.name) then
+  let hasExport := (Lean.getExportNameFor? env decl.name).isSome
+  let hasForeign := LeanNative.Runtime.hasForeignImpl env decl.name
+  if !stage1DExportForeignAllowed ignoreExport hasExport hasForeign then
     return false
-  let bodyHeap := match decl.value with
-    | .code c => codeHasHeapAdtOp env c
-    | .extern _ => false
-  let hasOwnedBaParam ← if allowBoxed && !arch.isFreestandingEmbedded then
-    match ← Lean.Compiler.LCNF.getMonoDecl? decl.name with
-    | some md =>
-      if md.params.size == decl.params.size then
-        pure ((decl.params.toList.zip (md.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray))).any
-          fun (p, isBa) => isBa && !p.borrow)
-      else pure false
-    | none => pure false
-  else pure false
-  let heapTrigger := bodyHeap || hasOwnedBaParam
-  match env.find? decl.name with
-  | some cinfo => return stage1DQualifies (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed) heapTrigger
-  | none => return stage1DQualifies (← auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)) heapTrigger
+  let sigCls ← match env.find? decl.name with
+    | some cinfo => pure (stage1DSignatureClass env arch cinfo.type allowClosures allowBoxed)
+    | none => auxDeclStage1DSigClassM decl.name arch allowClosures (some decl)
+  match sigCls with
+  | none => return false
+  | some true => return true
+  | some false =>
+    let bodyHeap := match decl.value with
+      | .code c => codeHasHeapAdtOp env c
+      | .extern _ => false
+    if bodyHeap then return true
+    let hasOwnedBaParam ← if allowBoxed && !arch.isFreestandingEmbedded then
+      match ← Lean.Compiler.LCNF.getMonoDecl? decl.name with
+      | some md =>
+        if md.params.size == decl.params.size then
+          pure ((decl.params.toList.zip (md.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray))).any
+            fun (p, isBa) => isBa && !p.borrow)
+        else pure false
+      | none => pure false
+    else pure false
+    if hasOwnedBaParam then return true
+    match decl.value with
+    | .extern _ => return false
+    | .code c =>
+      let hasSliceIntr := codeHasSliceBaIntrinsic c
+      let direct := codeHasHostedBaShimCall c
+      if stage1DHostedBaTrigger allowBoxed arch.isFreestandingEmbedded hasExport hasForeign
+          hasSliceIntr direct then
+        return true
+      if !stage1DHostedBaTrigger allowBoxed arch.isFreestandingEmbedded hasExport hasForeign
+          hasSliceIntr true then
+        return false
+      let mut seen : Lean.NameSet := ({} : Lean.NameSet).insert decl.name
+      for fn in collectImpureFapNames [] c do
+        if fn != decl.name && fn != ``ByteArray.isEmpty && !isSliceBaIntrinsicName fn &&
+            !seen.contains fn && LeanNative.Runtime.initClassOf env fn == .leanBody then
+          seen := seen.insert fn
+          if let some cmd ← Lean.Compiler.LCNF.getMonoDecl? fn then
+            if cmd.params.any (fun p => p.type.consumeMData.isConstOf ``ByteArray) then
+              let (ok, seen') ← (declQualifiesForStage1DHeapByNameAuxM fn arch allowClosures allowBoxed false 4).run seen
+              seen := seen'
+              if ok then return true
+      return false
+
+/-- Slice 39 (Condition 6): enforce that every local/library `leanBody` call passing or returning a
+    `ByteArray` agrees on zero-copy `.sarray .i8` slice vs hosted `.objPtr` heap classification
+    between caller and callee (fail closed on any slice ↔ heap mismatch; never implicitly convert). -/
+private partial def checkLocalCalleeBaClassificationAuxM (env : Lean.Environment)
+    (selfName : Lean.Name) (arch : TargetArch) (allowRcAdt allowClosures callerIsStage1D : Bool)
+    (localCallees : List (Lean.Name × String)) (libDeclNames : Array Lean.Name)
+    (paramTypeMap : List (Lean.FVarId × LNIRType)) :
+    Lean.Compiler.LCNF.Code .impure → StateT (Lean.NameMap (List (Bool × Bool) × Bool × Bool)) Lean.CoreM Unit
+  | .let d k => do
+    if let .fap fn args _ := d.value then
+      if fn != selfName && localCallees.any (fun (n, _) => n == fn) &&
+          LeanNative.Runtime.initClassOf env fn == .leanBody then
+        let info? ← match (← get).find? fn with
+          | some cached => pure (some cached)
+          | none =>
+            match ← Lean.Compiler.LCNF.getMonoDecl? fn with
+            | none => pure none
+            | some cmd =>
+              let impBorrows ← match ← Lean.Compiler.LCNF.getImpureSignature? fn with
+                | some impSig =>
+                  if impSig.params.size == cmd.params.size then
+                    pure (impSig.params.toList.map (·.borrow))
+                  else pure (cmd.params.toList.map (fun _ => false))
+                | none => pure (cmd.params.toList.map (fun _ => false))
+              let baMask := (cmd.params.toList.map (·.type.consumeMData.isConstOf ``ByteArray)).zip impBorrows
+              let retIsBa := match peelForallN cmd.params.size cmd.type with
+                | some r => r.consumeMData.isConstOf ``ByteArray
+                | none => false
+              let calleeBaIsSlice ← if baMask.any Prod.fst || retIsBa then
+                let isLib := libDeclNames.contains fn
+                let calleeIsExported := !isLib && (Lean.getExportNameFor? env fn).isSome
+                let calleeIsStage1D ← if allowRcAdt && !calleeIsExported then
+                    declQualifiesForStage1DHeapByNameM fn arch (allowClosures && allowRcAdt)
+                      (allowBoxed := true) (ignoreExport := isLib)
+                  else pure false
+                pure (!calleeIsStage1D || arch.isFreestandingEmbedded)
+              else pure false
+              let entry := (baMask, retIsBa, calleeBaIsSlice)
+              modify (·.insert fn entry)
+              pure (some entry)
+        if let some (baMask, retIsBa, calleeBaIsSlice) := info? then
+          if baMask.any Prod.fst || retIsBa then
+            let callerDefaultIsSlice := !callerIsStage1D || arch.isFreestandingEmbedded
+            for ((isBa, paramBorrow), arg) in baMask.zip args.toList do
+              if isBa then
+                let callerArgIsSlice := match arg with
+                  | .fvar x =>
+                    match paramTypeMap.find? (fun (fv, _) => fv == x) with
+                    | some (_, ty) => ty == .sarray .i8
+                    | none => callerDefaultIsSlice
+                  | _ => callerDefaultIsSlice
+                if !baCallSiteClassMatch callerArgIsSlice calleeBaIsSlice paramBorrow then
+                  Lean.throwError (s!"[lean-native] ByteArray representation mismatch calling `{fn}` from `{selfName}`: " ++
+                    s!"caller is {if callerArgIsSlice then "slice (.sarray .i8)" else "heap (.objPtr)"}, " ++
+                    s!"callee `{fn}` is {if calleeBaIsSlice then "slice (.sarray .i8)" else "heap (.objPtr)"}")
+            if retIsBa && callerDefaultIsSlice != calleeBaIsSlice then
+              Lean.throwError (s!"[lean-native] ByteArray return representation mismatch calling `{fn}` from `{selfName}`: " ++
+                s!"caller is {if callerDefaultIsSlice then "slice (.sarray .i8)" else "heap (.objPtr)"}, " ++
+                s!"callee `{fn}` is {if calleeBaIsSlice then "slice (.sarray .i8)" else "heap (.objPtr)"}")
+    checkLocalCalleeBaClassificationAuxM env selfName arch allowRcAdt allowClosures callerIsStage1D
+      localCallees libDeclNames paramTypeMap k
+  | .jp d k | .fun d k _ => do
+    checkLocalCalleeBaClassificationAuxM env selfName arch allowRcAdt allowClosures callerIsStage1D
+      localCallees libDeclNames paramTypeMap d.value
+    checkLocalCalleeBaClassificationAuxM env selfName arch allowRcAdt allowClosures callerIsStage1D
+      localCallees libDeclNames paramTypeMap k
+  | .cases cs => do
+    for alt in cs.alts do
+      checkLocalCalleeBaClassificationAuxM env selfName arch allowRcAdt allowClosures callerIsStage1D
+        localCallees libDeclNames paramTypeMap alt.getCode
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    checkLocalCalleeBaClassificationAuxM env selfName arch allowRcAdt allowClosures callerIsStage1D
+      localCallees libDeclNames paramTypeMap k
+  | .jmp _ _ | .return _ | .unreach _ => pure ()
+
+def checkLocalCalleeBaClassificationM (env : Lean.Environment)
+    (selfName : Lean.Name) (arch : TargetArch) (allowRcAdt allowClosures callerIsStage1D : Bool)
+    (localCallees : List (Lean.Name × String)) (libDeclNames : Array Lean.Name)
+    (paramTypeMap : List (Lean.FVarId × LNIRType))
+    (code : Lean.Compiler.LCNF.Code .impure) : Lean.CoreM Unit :=
+  if localCallees.isEmpty then pure ()
+  else
+    (checkLocalCalleeBaClassificationAuxM env selfName arch allowRcAdt allowClosures callerIsStage1D
+      localCallees libDeclNames paramTypeMap code).run' {}
 
 /-- H3.1 Slice 5: the lowered type of a parameter whose impure type lowers to `rawTy`, given its
     kernel-signature type `envTy?`. A `FloatArray` slice always recovers its `.sarray` type; a scalar
@@ -1714,6 +2089,8 @@ def ingestImpureDeclViaReal (decl : Lean.Compiler.LCNF.Decl .impure)
       let (ctors, callees) := collectCodeCtorAndCalleeNames [] [] c
       let ctx ← buildRealBridgeCtxM typeExprs (ctors ++ knownCtors.toList.map Prod.snd)
         callees paramTypeMap knownCtors.toList
+      checkLocalCalleeBaClassificationM env decl.name arch allowRcAdt allowClosures isStage1DHeap
+        ctx.localCallees libDeclNames paramTypeMap c
       let fuel := codeAstFuel c + decl.params.size + 64
       -- One lowering: `lowerRealLCNFDeclWithState_fst` makes `d` exactly `lowerRealLCNFDecl`'s result.
       match RealLCNFBridge.lowerRealLCNFDeclWithState fuel ctx decl metaInfo.mangledSymbol with

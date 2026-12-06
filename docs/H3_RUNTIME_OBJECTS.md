@@ -2455,12 +2455,132 @@ Measured on pinned `con-leche` (onto Slice 36 `bd11c8b8`):
 - Rejected buckets: `closure_pap` 26 → 13 (-13), `erased_arg` 125 → 114 (-11), `non_scalar_object`
   85 → 58 (-27), `external_call` 6 (0), `other` 48 (0).
 
-**Native build.** `lean-native build-exe Main.lean --allow-rc-adt-llvm` (con-leche checkout) fails
-closed on the first rejection (``Unsupported non-scalar argument of type `LeanNative.IR.LNIRType.taggedPtr` ``,
-the body-level argument check in `lowerRealArg`, identical at `bf950102`; before Slice 14 the receipt
-recorded ``Unsupported constructor `Std.DHashMap.Internal.AssocList.nil` ``, and before the string-literal
-slice `unsupported string literal`); no native `con-leche` exists, so no
-native-vs-stock differential was run. The honest status is `blocked`, with the buckets above.
+**Slice 38 (Protected-File Batch 2B: Box-at-Escape Nullary-Ctor Boxing & Real `.box`/`.unbox`).**
+Fixes the C ABI mismatch where nullary constructors (`List.nil`, `Option.none`, `Ordering.eq`, ...)
+and `.box x` scalars previously escaped into pointer-ABI slots as raw untagged `0`/`cidx`/`u64`
+integers instead of Lean tagged immediates (`lean_box(cidx)`) or rc=1 heap boxes (`lean_box_uint64`
+/ `lean_box_float` / `lean_box_float32`), while touching **only 3 of the 6 protected files**
+(`IR/RealLCNFBridge.lean`, `Proofs/RealLCNFBridgeProofs.lean`, `Backend/LLVM.lean`; `IR/RealLCNFSemantics.lean`,
+`Semantics/Value.lean`, `Runtime/NatRuntime.lean`, and `PanicNullaryFusion.lean` stay byte-identical
+with 0 diff):
+
+1. **Raw binders + `rawImm` provenance (C1)**:
+   Nullary ctors (`constU64 cidx`), `.erased`, `.box x`, and join-point parameter bindings retain
+   their raw `.i64`/scalar binder types so `BridgeStateInv.fvar_ty` holds unchanged against
+   `RealLCNFSemantics.lean`. `RealBridgeState.rawImm : List (VarId × LNIRType)` tracks unboxed
+   immediate/scalar provenance (propagated across `.fvar` aliases and `jp` jumps, cleared on
+   non-alias bindings and `cases` scope restoration).
+2. **Escape-only `.boxScalar` insertion (C2, C3, C4)**:
+   - `.boxScalar v bty` is inserted **only** at pointer-ABI escape sites when `v ∈ rawImm`:
+     `allocCtor` object fields, `oset` object values, `ptr`-ABI `.fap` arguments (driven by
+     `ctx.calleeParamAbi`), `retIsHeapPtr` `.return`, and closure `pap`/apply arguments (including
+     `.erased` via `.boxScalar z .i8`). `tagSmallWord` `Nat` literals and external `.fap` results
+     are never added to `rawImm` and never double-boxed.
+   - Width/target rules (C3): nullary ctors (bounded by `cidx < 2^62` on 64-bit, `< 2^30` on ILP32)
+     and `.erased` use tagged `.i8`; heap-width boxes (`.i64`, `.usize`, `.f64`, `.f32`) are
+     hosted 64-bit only; ILP32 rejects heap-width boxes and `.i32` `.box` in both the bridge and
+     LLVM gate.
+   - Ownership & borrowed cleanup (C4): each escape allocates a fresh rc=1 box owned by its
+     consumer; borrowed (`@&`) `ptr`-ABI parameters on heap-width boxes emit `.decRef b 1`
+     immediately after the call (`wrapBorrowedBoxDecs`).
+3. **Slot-gated `.unboxScalar` & narrowed LLVM gate (C5, C6, C7)**:
+   - `.unbox v` emits `.unboxScalar v rawDeclTy` **only** when `isPtrSlotType (st.getVarType v)`
+     (`slotLLVMType == "ptr"`); raw scalar `.box` binders lower `.unbox` to an identity copy.
+   - `Backend/LLVM.lean` adds a NULL guard (`icmp eq ptr %o, null → ret i64 0`) to
+     `@lean_native_ctor_tag` (C6; `lowerTagBranchPure` untouched) and narrows `rcAdtLLVMLeafExpr?`
+     for `.boxScalar`/`.unboxScalar` (`rcAdtBoxClassOk`, matching `boxScalarClassOk`), while
+     keeping direct `lean_native_box_u64`/`lean_native_unbox_u64` calls rejected (C7).
+4. **`PtrEqFusion` heap-width `.box` exclusion (C8, C10)**:
+   `PtrEqFusion.lean` collects direct, `.fvar`-aliased, and `jp`-param-aliased heap-width `.box`
+   binders (`UInt64`, `USize`, `Float`, `Float32`) and refuses to fuse `ptrAddrUnsafe` equality
+   on them (preventing false inequality across distinct temporary boxes); `PanicNullaryFusion.lean`
+   and `checkPanicDefaultsM` stay untouched (C10).
+5. **Proofs, tests, and live C ABI verification (C9, C11, C12)**:
+   - `Proofs/RealLCNFBridge/{StateInv,JpTag,LocalCall,CtorScalarCall,StepMono,StepCases,ClosureStep,CallTable}.lean`
+     and `Proofs/RealLCNFBridgeProofs.lean` prove `wrapEscapeBox_sound`, `wrapBorrowedBoxDecs_sound`,
+     and `lowerLocalCall_sound` unconditionally (via builtin `lean_native_dec_box`, which leaves
+     `Eval`'s abstract heap unchanged just like `.boxScalar` while lowering to
+     `call void @lean_native_dec_obj(ptr %b, i64 1)` in LLVM IR), keeping `lowerRealLCNFDecl_sound_with`,
+     `lowerRealLCNFDecl_sound_rt`, and all H1/H3 `*CalleesWF` / `ModuleCallees` theorems completely
+     unchanged and non-vacuous on real borrowed contexts.
+   - `Proofs/H3/BoxAtEscapeBridge.lean` proves 24 registered theorems (26/26 `strict-proofs`, 0
+     packing warnings; `AxiomAudit`: 1,835 → 1,859; `CertChecker`; `ci_verify.sh`), including
+     `lowerRealLCNFDecl_sound_rt_ptrEq_nonvacuous_borrowed` instantiating
+     `lowerRealLCNFDecl_sound_rt_ptrEq` on a concrete borrowed `Nat.add` + `ptrEqCallee` context.
+   - `Tests/H3BoxAtEscapeTests.lean` covers all 6 C12 mutants + the C6 NULL-guard mutant.
+   - `scripts/h3_runtime_sig_check.py` compiles real `RealLCNFBridge` → `LLVM.emitLLVMOptimized`
+     IR and executes live C ABI round-trip probes against stock `libleanshared.so` (`List.cons x []`,
+     `Option.some Ordering.eq` `cidx=1`, `Option.none`, `UInt8`, `UInt64`, `Float32` incl. `-0.0f`
+     through stock `Array`, 10k borrowed `@&` heap-width box iterations, `@lean_native_ctor_tag(NULL) == 0`)
+     plus a live SIGSEGV mutant proving an unguarded `@lean_native_ctor_tag` crashes on `NULL`.
+   - Measured on pinned `con-leche`: 0 regressions (`rejected`: 239, `source.fully_lowered`: 1,632/1,875,
+     `timeout`: 0).
+
+**Slice 39 (`H3.2-WAVE-B-CONTAINERS`, 0 protected files).** Adds strictly 4 `ST`-pure hosted
+container shims in sibling family `Runtime/WaveBContainersRuntime.lean` /
+`Runtime/WaveBContainersLowering.lean` (keeping all 6 protected files bit-for-bit untouched;
+`ST.Prim.*`, `Task.*`, `BaseIO.asTask`, `IO.Promise.*`, `IO.wait`, `ByteArray.decEq`,
+`String.data`, `ptrAddrUnsafe`, and `Runtime.markPersistent` stay excluded) plus the Condition 6
+`hasHostedBaShimCall` companion in `IR/BridgeHelpers/RealBridgeCtxAndSlices.lean`:
+
+1. **Four `ST`-pure hosted shims (Conditions 1–5)**:
+   - `String.toList` → `lean_native_rt_string_data` forwarding exported `lean_string_data(lean_obj_arg) → lean_obj_res` (`[false]`, `.taggedPtr` return; `""` returns `lean_box(0) = 1`, non-empty strings return boxed-`Char` `List.cons` chains torn down cleanly via `@lean_native_dec_obj` under Slice 38).
+   - `ByteArray.mk` → `lean_native_rt_byte_array_mk` forwarding exported `lean_byte_array_mk(lean_obj_arg) → lean_obj_res` (`[false]`, `.objPtr` return, `!sliceInScope`).
+   - `ByteArray.data` → `lean_native_rt_byte_array_data` forwarding exported `lean_byte_array_data(lean_obj_arg) → lean_obj_res` (`[false]`, `.objPtr` return, `!sliceInScope`).
+   - `ByteArray.beq` → `lean_native_rt_sarray_dec_eq` (derived shim wrapping `static inline lean_sarray_dec_eq(b_lean_obj_arg, b_lean_obj_arg) → uint8_t`, `[true, true]`, `.i8` return, `!sliceInScope`).
+   - Entire family is gated on hosted 64-bit targets (`!arch.isFreestandingEmbedded`) and Stage 1D heap mode (`allowStage1DHeap = true`, guaranteeing Slice 38 box-at-escape is active for `List Char` and `Array UInt8` elements).
+2. **`hasHostedBaShimCall` companion & call-site compatibility (Condition 6, 0 protected files)**:
+   - In `RealBridgeCtxAndSlices.lean`, `stage1DHostedBaTrigger` promotes a non-exported, non-foreign hosted declaration whose body calls a hosted boxed-`ByteArray` shim (`isHostedBoxedBaShimName` — explicitly excluding `ByteArray.usize`/`uget`/`uset` and `ByteArray.isEmpty`) and contains no Stage 1B slice intrinsic (`!codeHasSliceBaIntrinsic`) to Stage 1D heap (`.objPtr`), with linear `NameSet`-memoized transitive lookup for `leanBody` `ByteArray`-taking callees (e.g., `marked → marksAt → rdU8`).
+   - `checkLocalCalleeBaClassificationM` enforces `baCallSiteClassMatch` at every local/library `leanBody` call site: every `slice caller → heap callee` and `heap caller → non-borrowed slice` call is rejected fail-closed (never implicitly converted), while hosted `heap caller → borrowed pure-slice leaf` reads (`scanBool → matchLit`, `scanLineFwd → skipWs`) remain sound via the shared `lean_sarray_object *` (`ptr` / `Val.sarrayId`) representation, and every pure `usize`/`uget` slice row keeps its exact `.sarray .i8` classification and `proved` tier.
+3. **Proofs, tests, live C ABI probes, and measurements (Condition 7)**:
+   - `Proofs/H3/WaveBContainersBridge.lean` proves 25 registered theorems (25/25 `strict-proofs`, 0 packing warnings; `AxiomAudit`: 1,859 → 1,884; `CertChecker`; `ci_verify.sh`).
+   - `Tests/H3WaveBContainersTests.lean` verifies end-to-end lowering of all 4 shims (`""` & UTF-8 `"αβ🚀"`, `ByteArray.mk`/`data` round-trip, `ByteArray.beq`), `hasHostedBaShimCall`, pure slice retention, and killed mutants (freestanding arches, Stage 1B, exported decl, slice→heap cross-calls, borrow flips, and excluded `ByteArray.decEq`/`String.data`/`ST.Prim.*`/`Task`/`Promise`/`ptrAddrUnsafe`/`Runtime.markPersistent`).
+   - `scripts/h3_runtime_sig_check.py --self-test` checks 62 `entries`, 10 `derived`, and 25 `exported_forwarders` (97 `T` symbols, 32 `nm -D` exported) with live C ABI probes for `lean_native_rt_sarray_dec_eq` (equal/unequal/diff-len/empty + RC untouched), `lean_native_rt_string_data` (`"" == (lean_object*)1` + `"αβ🚀"` UTF-8 teardown via `@lean_native_dec_obj`), and `lean_native_rt_byte_array_mk`/`data` round-trip + input RC consumption.
+   - Measured on pinned `con-leche` (onto Slice 38 v2 `487ee739`):
+     - `rejected`: 239 → 220 (-19; 0 rows lost, 0 regressions, `names_sha256` unchanged; `non_scalar_object`: 58 → 39).
+     - All 7 target rows moved: `Olean.marksAt`, `Olean.rdU8`, `Olean.rdU32`, `Olean.rdU64`, `Olean.limbsFold`, `Frontend.byteN` (`rejected → proved_arr`), and `Olean.hdrAdv` (`rejected → lowered_unproved`), plus 12 additional Wave B rows (`Display.idShaped`, `OwnerParse.gather._redArg`, `Driver.flagValue`, `CTab.full._redArg`, `Olean.Part.ofBytes`, `Olean.parseConstName`, `Olean.parseModName`, `Frontend.bytes`, `Frontend.lit`, `Frontend.naiveStr`, `Frontend.zeroBytes`, `ConLeche.strLitToConstructor`). Every pure `usize`/`uget` slice row (`byteAt`, `hasEscape`, `keyEnd`, `matchLit`, `newlineFrom`, `readNat64`, `skipDigits`, `skipWs`, `strClose`) kept its exact `.sarray .i8` classification and `proved` tier.
+     - `source.fully_lowered`: 1,632 → 1,651 / 1,875 (+19); `fully_proved_with_nat_arr`: 187 → 192 (+5); `fully_proved_with_runtime_shims`: 232 → 240 (+8); `fully_proved_with_lib`: 258 → 267 (+9); `partly_lowered`: 142 → 134 (-8); `mutual_cycle` (96) and `timeout` (0) unchanged.
+     - `std_init_data`: 4 additional declarations now lower (`rejected`: 1,252 → 1,248; `lowered_unproved`: 377 → 381, ceiling 377 → 381; c1, c2, and proved floors unchanged).
+   - **Phase 2 Slice 40A (Protected Batch 2C — MT Refcount `m_rc < 0` + Dead-Default `sharedDefaultCtor?` + `chunkArgs16` `>16-arg` HO `fvar`)**:
+     - Authorized protected-file scope: `Backend/LLVM.lean`, `IR/RealLCNFBridge.lean`, `IR/RealLCNFSemantics.lean` (0 diff on `Proofs/RealLCNFBridgeProofs.lean`, `Runtime/NatRuntime.lean`, and `Semantics/Value.lean`).
+     - **Part 1 (`Backend/LLVM.lean`)**: updates all three hosted 64-bit (`!isFreestandingEmbedded && !isILP32`) refcount emission sites (`incFnLines`, `decFnLines`, `decObjFnLines`, and `-O3` inline `emitRefCountOp` across both `.singleThreaded` and `.atomic` `rcMode`s) to match pinned `v4.35.0` `lean.h`: pre-loop `c == 0` guard, `LEAN_RC_STICKY` (`-1879048192`) + `atomicrmw sub ... monotonic` + `extern_weak @lean_inc_ref_huge_n` (`> 65536`) on inc, `LEAN_RC_STICKY_DROP` (`-1610612736`) + `atomicrmw add ... 1 acq_rel` + `store i32 1` + `@lean_dec_ref_cold` on the `-1 → 0` transition on dec/dec_obj, while preserving all Slice 32 `DecObjBaSetTagBridge` lines and keeping freestanding/ILP32 unchanged. Live 4-thread MT stress probe in `scripts/h3_runtime_sig_check.py` (500k+ concurrent ops against `libleanshared.so`).
+     - **Part 2 (`IR/RealLCNFBridge.lean`)**: narrows `RealBridgeCtx.sharedDefaultCtor?` to refine `known? = some k` strictly when `excl.contains k` (dead default or nested `cases` after an outer shared-default representative), clearing all 6 `[2,0]` `non_scalar_object` rejections (`39 → 33`) with 0 semantics or proof churn.
+     - **Part 3 (`IR/RealLCNFBridge.lean`, `IR/RealLCNFSemantics.lean`, `Proofs/RealLCNFBridge/ClosureStep.lean`, `StateInv.lean`)**: adds `chunkArgs16` / `lowerClosureApplyChunksPure` / `evalClosureApplyChunks` to chain `lean_apply_16` intermediates ending in `lean_apply_k` (`1 ≤ k ≤ 16`, never `lean_apply_0`), clearing all 10 `>16-arg` `closure_pap` rejections (`13 → 3`) with full simulation proof (`lowerClosureApply_sound`).
+     - Proofs & tests: `Proofs/H3/MtRcChunk16Bridge.lean` (23/23 tight under `audit-spec --policy strict-proofs`, `AxiomAudit`: 1,907 theorems, `0 sorryAx`) and `Tests/H3MtRcChunk16Tests.lean`.
+     - `con-leche` lowering delta (`0` regressions): `rejected`: 220 → 204 (-16); `proved_closure`: 1,695 → 1,705 (+10); `lowered_unproved`: 35,196 → 35,202 (+6); `source.fully_lowered`: 1,651 → 1,654 / 1,875 (+3); `partly_lowered`: 134 → 132 (-2); `mutual_cycle` (96) and `timeout` (0) unchanged.
+   - **Phase 2 Slice 40B (`H3.2-MT-ST-TASKS`, 0 protected files)**:
+     - **Opus 5.5 C3 finding**: `lowerPapPure` currently emits a numeric `funId : i64` rather than a C function pointer (`&closureBoxedSym`) in `m_fun`, and `Backend/LLVM.lean` stays fail-closed on closure shims; therefore `BaseIO.asTask` and `IO.wait` fail closed cleanly in Slice 40B, and strictly **8** hosted 64-bit `ST.Ref` & `IO.Promise` shims are admitted: `ST.Prim.mkRef` (`lean_st_mk_ref`), `ST.Prim.Ref.get` (`lean_st_ref_get`), `ST.Prim.Ref.put` (`lean_st_ref_put`), `ST.Prim.Ref.take` (`lean_st_ref_take`), `ST.Prim.Ref.swap` (`lean_st_ref_swap`), `IO.Promise.new` (`lean_io_promise_new`), `IO.Promise.resolve` (`lean_io_promise_resolve`), and `IO.Promise.result?` (`lean_io_promise_result_opt`, C8 verified: 1 leading `lcErased`, 1 borrowed runtime arg, NO trailing `lcVoid`).
+     - Sibling modules: `Runtime/MtStTasksRuntime.lean` / `Runtime/MtStTasksLowering.lean` wired into `InitCalls.lean`, `RealBridgeCtxAndSlices.lean`, `LibClosureIngest.lean`, `scripts/h3_runtime_table.lean`, and `crates/turbo-lean/runtime/lean_native_rt.c` (keeping all 6 protected files 0-diff and `WaveBContainersLowering.lean:150-154` untouched).
+     - Gates (C1/T6): `!arch.isFreestandingEmbedded && !arch.isILP32 && allowStage1DHeap`; exact `(isErased, borrow, isVoid)` signature + call-site `(totalArgs, runtimeArgs, erasedPositions)`; `.taggedPtr` for all 5 `ST.Prim.*`, `IO.Promise.new`, `IO.Promise.resolve`, and `.objPtr` for `IO.Promise.result?`; standing exclusions (`ptrAddrUnsafe`, `Runtime.markPersistent`, `ST.Prim.Ref.ptrEq`, `Task.*`, `BaseIO.{asTask,mapTask,bindTask}`, `IO.wait`, `IO.getNumHeartbeats`) fail closed.
+     - Proofs & tests: `Proofs/H3/MtStTasksBridge.lean` (23/23 tight, 0 warnings under `audit-spec --policy strict-proofs`, including concrete C2 non-vacuity WF & `ST.Prim.Ref.put` simulation witnesses; `AxiomAudit`: 1,930 theorems, `0 sorryAx`), `Tests/H3MtStTasksTests.lean`, and live multi-thread C ABI probe in `scripts/h3_runtime_sig_check.py` (4-thread `ST.Ref` swap/get/put stress + resolved & dropped `IO.Promise` with Slice 40A's `@lean_native_dec_obj`).
+     - `con-leche` lowering delta (`0` regressions): `rejected`: 204 → 179 (-25); `proved`: 3,355 → 3,357 (+2); `proved_arr`: 286 → 290 (+4); `proved_str`: 73 → 75 (+2); `proved_lib`: 495 → 498 (+3); `lowered_unproved`: 35,202 → 35,216 (+14); `source.fully_lowered`: 1,654 → 1,670 / 1,875 (+16); `fully_proved_with_nat_arr`: 192 → 194 (+2); `fully_proved_with_nat_arr_closure`: 226 → 228 (+2); `fully_proved_with_runtime_shims`: 240 → 244 (+4); `fully_proved_with_lib`: 267 → 273 (+6); `partly_lowered`: 132 → 124 (-8); `mutual_cycle` (96) and `timeout` (0) unchanged.
+   - **Phase 2 Slice 40C-1 (`H3.4-MUTUAL-SCC`, 0 protected files)**:
+     - Adds non-protected `IR/BridgeHelpers/MutualScc.lean` (`sccMemberAdmissible`, `sccAtomicPrecheck`, `sccAtomicFinalize`, `mutualSccOutcomeStatus`, `buildSccMemberCallees`, `ingestMutualSccAtomicM`, `collectMutualSccEntries`) and wires SCC-atomic mutual lowering into `scripts/h3_con_leche_lowering.lean` (keeping all 6 protected files and all 14 `TRACKED_BRIDGE_FILES` 0-diff).
+     - **Pre-flight & atomic rollback (C1 & C4)**: before lowering any member of a mutual SCC, every member must pass the `leanBody` gate (`initReason = .leanBody`, `.code` body, neither canonical pure intrinsic nor `gfSimd`). All SCC siblings are pre-declared in `localDeclNames` (exact borrow ABI in `calleeParamAbi`), and results commit atomically via `sccAtomicFinalize` — if ANY single member fails pre-flight or lowering (or times out), the entire SCC fails closed as `rejected` with 0 partial emissions and 0 dangling sibling references.
+     - **Honest bucket accounting & scope deferral (C2)**: every atomically lowered mutual SCC lands strictly in `lowered_unproved` (never `proved`, since cross-sibling edges keep `calleeMap` non-empty). `scripts/lcnf_coverage.py`'s existing 213 `rejected_not_lowered` (`mutual_cycle`) entries across its separate `batteries`/`c1`/`external_batteries` corpora are intentionally deferred (out of scope for Slice 40C-1) so `lcnf_coverage.py --check` stays unchanged and honest.
+     - Proofs & tests (C3): `Proofs/H3/MutualSccBridge.lean` (25/25 tight, 0 warnings under `audit-spec --policy strict-proofs`, registered in `AxiomAudit.lean` (`1,953` theorems, `0 sorryAx`), `CertChecker.lean`, and `scripts/ci_verify.sh`) and `Tests/H3MutualSccTests.lean` (real 2-node scalar, 2-node heap/ADT, and 3-node mutual SCC lowering with 0 dangling symbols, plus killed C1/C4 single-member-failure and non-`leanBody` pre-flight mutants).
+     - `con-leche` lowering delta (`0` regressions across all modules; all 46 SCCs — 43 size-2, 2 size-3, 1 size-4 — lowered atomically): `mutual_cycle`: 96 → 0 (-96); `non_rejected_blockers`: 96 → 0 (-96); `lowered_unproved`: 35,216 → 35,312 (+96; excluding pin tables 8,229 → 8,325); `source.fully_lowered`: 1,670 → 1,720 / 1,875 (+50); `partly_lowered`: 124 → 77 (-47); `rejected` (179), `timeout` (0), and all `proved*` buckets unchanged.
+   - **Phase 2 Slice 40C-2 (`H3.4-JP-OUTLINE`, 0 protected files — Pre-Bridge LCNF JP Outlining Option A)**:
+     - Adds non-protected `IR/BridgeHelpers/JpOutline.lean` wired into `IR/BridgeHelpers/LibClosureIngest.lean` (`ingestImpureDeclWithLibM`) and `scripts/h3_con_leche_lowering.lean` (keeping all 6 protected files and all 14 `TRACKED_BRIDGE_FILES` 0-diff).
+     - **Trigger guard & C1–C5**: runs strictly when `jpExpandedSizePure [] c > jpExpansionBudget` (`100000`), leaving every below-budget declaration bit-for-bit untouched. Enforces C2 pre-flight SCC/reachability cycle detection (killing direct self-loops AND mutual JP cycles), rejects `.fun`/`.jp` interaction, and rejects jumps to un-outlined outer join points; outlines top-down into deterministic private helpers `D.__jp_<idx>` (C5) with params `fvs ++ runtimeParams` (dropping erased/void params, materializing `.erased` at `obj`/`tobj` slots, rejecting non-object erased args), rewriting `.jmp` strictly to tail `let _r := .fap D.__jp_<idx> ...; return _r` (C4). Registers helpers in `ctx.localCallees`, `ctx.erasedDropCallees`, and `ctx.calleeParamAbi` (C1), inherits exact Stage 1D/hosted/closure flags and helper-parameter `knownFVarCtors` from the unique lexical `.jp` site (C3), returns helpers via `(LNIRDecl × List LNIRDecl)`, and classifies outlined decls strictly as `lowered_unproved`.
+     - Proofs & tests (C6): `Proofs/H3/JpOutlineBridge.lean` (23/23 tight, 0 warnings under `audit-spec --policy strict-proofs`, registered in `AxiomAudit.lean` (`1,974` theorems, `0 sorryAx`), `CertChecker.lean`, and `scripts/ci_verify.sh` — proving below-budget bit-for-bit identity, C2 cycle/scope-escape/erased-arg rejection, C1/C5 registration & naming, concrete `jpChainDecl` budget reduction & `evalDeclProduces` parity, and universal `∀ x : UInt64` evaluation parity on `jpChainDecl 2`) and `Tests/H3JpOutlineTests.lean` (`jpChainDecl 40` with `6,597,069,766,688` expanded nodes outlined to 40 linear helpers + live `clang -O3` native execution parity on 6/6 inputs + killed mutants).
+     - `con-leche` lowering delta (`0` regressions across all modules; **45/45 JP-budget rejections cleared → 0**): `other` bucket `49 → 4` (-45 JP-budget); `rejected`: `179 → 147` (-32 net: 32 lowered to `lowered_unproved`, 11 unmasked as pre-existing `erased_arg` [`86 → 97`], 2 unmasked as pre-existing HO-closure `sproj` `non_scalar_object` [`34 → 36`]); `lowered_unproved`: `35,312 → 35,344` (+32; excluding pin tables `8,325 → 8,357`); `source.fully_lowered`: `1,720 → 1,742 / 1,875` (+22, `92.9%`); `partly_lowered`: `77 → 63` (-14); `mutual_cycle` (0), `timeout` (0), and all `proved*` buckets unchanged.
+
+    - **Phase 2 Slice 42 (`H3.4-HYBRID-FALLBACK-AND-RECEIPT`, 0 protected files — `con-leche-native -O3` Built & 159-Module `--jobs=8` Differential Parity Verified)**:
+      - Adds non-protected `Driver/HybridFallback.lean`, updates `Driver/BuildExe.lean` (replacing `-Wl,--allow-multiple-definition` with `objcopy --weaken-symbols` clean ELF linking), and adds multi-module hybrid builder `scripts/h3_con_leche_native_build.lean` + `scripts/h3_con_leche_native_build.py` (keeping all 6 protected files — `LLVM.lean`, `RealLCNFBridge.lean`, `RealLCNFSemantics.lean`, `RealLCNFBridgeProofs.lean`, `NatRuntime.lean`, `Semantics/Value.lean` — 0-diff).
+      - **C6 & C7 (Exact `v4.35.0` Mangling, ABI Guards & Disjoint Classification)**: lowers across all 124 `con-leche` modules using exact `lp_con_x2dleche_<mangled>` / `_lean_main` C symbols (0 C-vs-LLVM ABI signature mismatches across all 11,194 stock C signatures), excluding ctor scalar-slot layouts (`codeHasCtorScalarLayout`), raw untagged scalar-to-pointer coercions (`declHasScalarToPtrCoercion`), `>4096`-node LNIR bodies (`lnirCodeSizeCapped`), nullary/closed/init symbols (`initialize_*`, `runtime_initialize_*`, `meta_initialize_*`, `_init_*`, `*_closed_*`), `unsafe`, and policy exclusions into a strictly disjoint 3-way partition (`590 native_proved + 589 native_lowered + 43,876 stock_linked = 45,055` total declarations; `1,179` LNIR native symbols + `291` private helpers = `1,470` defined LNIR `T` text symbols; `0` native init/closed symbols).
+      - **C8 (Clean Linking & `nm` Symbol-Resolution Receipt)**: compiles LNIR `.ll` + `crates/turbo-lean/runtime/lean_native_rt.c` at `clang 23.1.0 -O3`, weakens only the 1,179 overridden stock `T` symbols via `objcopy --weaken-symbols`, and links `/tmp/s42-build/con-leche-native` (`26,133,088` bytes, `sha256: ffc5826cee57d4adbe59f5b19ef5a1108a1f35bf92fd2784122c81eaf204163d`) cleanly with **0 `-Wl,--allow-multiple-definition`** (`nm` verifies `1,179/1,179` claimed native symbols in both LNIR `.o` and final binary, `0` native `initialize_*`/`_init_*`/`*_closed_*`).
+      - **C10 & C11 (159-Module `--jobs=8` Differential Parity & Strengthened Receipt)**: both `con-leche-native` (`96.558s` wall, `5.7s` parse, `90.7s` check, `2.486 GiB` peak RSS) and `con-leche-stock` (`95.589s` wall, `5.8s` parse, `89.6s` check, `2.583 GiB` peak RSS) exit `0` and accept **`253,133` declarations** across all **159** `LeanNative/Proofs/**` `.olean` modules (`0` mismatches, `0.99×` wall parity, `~100 MiB` lower peak RSS), and kill the truncated-`.olean` mutant identically (`exit 3`). Strengthened `scripts/h3_con_leche_lowering.py` (`check_receipt` + 28/28 `SelfTest`s killing stock-only, `--allow-multiple-definition`, native-init, parity-mismatch, and disjoint-sum mutants) and flipped `benchmarks/h3_con_leche_native_receipt.json` to `status: "built"`.
+      - Proofs & tests: `Proofs/H3/HybridFallbackBridge.lean` (`23/23` tight, `0` warnings under `audit-spec --policy strict-proofs`, registered in `AxiomAudit.lean` (`2,025` theorems, `0 sorryAx`), `CertChecker.lean`, and `scripts/ci_verify.sh`) and `Tests/H3HybridFallbackTests.lean`.
+
+**Native build.** `scripts/h3_con_leche_native_build.py` builds the hybrid `-O3` native `con-leche-native`
+binary across all 124 `con-leche` modules (`1,179` LNIR native symbols: `590 native_proved`,
+`589 native_lowered`, `43,876 stock_linked` across `45,055` total declarations, `0`
+`-Wl,--allow-multiple-definition`, `0` native `initialize_*`/`_init_*`/`*_closed_*`, `nm`-verified).
+Across all 159 `LeanNative/Proofs/**` `.olean` modules (`--olean --verified --jobs=8`),
+`con-leche-native` and `con-leche-stock` agree with `0` mismatches (`253,133` declarations accepted,
+`96.558s` vs `95.589s` wall, `2.486 GiB` vs `2.583 GiB` peak RSS) and kill the truncated-`.olean`
+mutant identically (`exit 3`). Status: `built` (`benchmarks/h3_con_leche_native_receipt.json`).
 
 **Second kernel.** The stock `con-leche --verified` binary at the pin accepts all 117
 `LeanNative/Proofs/**` `.olean`s (244,764 declarations, 45.5 s, 2.24 GiB). `leanchecker` on the same
@@ -2510,6 +2630,42 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   `INTERNAL PANIC: universe level depth is too big`), which prints and exits; the derived shims panic
   on the same inputs. A theorem about a lowered caller therefore covers only in-range runs. Probed by
   `h3_runtime_sig_check.py` (200,000-input differential against the exported symbols).
+- **T11 Closure `m_fun` function pointers, arity `> 16` wrapper ABI, literals, `RuntimeTable` gate & hermetic `-O3` (H3.4-CLOSURE-MFUN-LITERALS-O3, Slice 41).**
+  - **C1**: `LLVM.lean` resolves `lean_native_rt_alloc_closure` statically to real C function pointers
+    `ptr @lean_closure_fn_<funId>___boxed` (never raw numeric `funId` / `inttoptr`) and fails closed
+    (`closure_mfun_not_fnptr`) if the wrapper declaration is missing or `funId` is non-constant;
+    world-argument arity is preserved in `mkBoxedWrapperDecl` (`dropUnitArgs = true`).
+  - **C2**: `closureBoxedSym` wrappers with `arity > 16` emit stock `libleanshared`'s single
+    `lean_object**` (`ptr noundef %arg_arr`) parameter signature matching `lean_apply_m`, reject
+    non-object parameter/return types fail-closed (`closure_wrapper_gt16_nonptr`), and omit
+    direct-parameter `lean_native_abi_*` thunks.
+  - **C3**: `escapeBoxCallArgsPure` and `resolveCalleeParamAbiPure` fail closed on missing (Stage-1D
+    or `rawImm`) and wrong-length `calleeParamAbi` metadata (closing Slice 38 N1/N2).
+  - **C4**: `LLVM.lean` lowers `allocCtor 249` string literals to private UTF-8 globals +
+    `@lean_mk_string_unchecked` and `allocCtor 250` big-Nat literals to `@lean_big_usize_to_nat` /
+    `@lean_cstr_to_nat` (never `@lean_alloc_ctor(249/250, ...)`), rejecting non-constant or non-hosted
+    tag-249/250 ctors fail-closed, and emits `.taggedPtr` uniformly as `ptr` with exact typed local-call
+    arguments.
+  - **C5**: `Backend/RuntimeAbiTable.lean` & `LLVM.lean` admit `lean_native_rt_*` shims strictly by
+    the verified closed `RuntimeTable` symbol, hosted 64-bit target, arity, and return-slot compatibility.
+  - **C9**: `Driver/BuildExe.lean` & `Driver/BuildExeHelpers.lean` resolve
+    `crates/turbo-lean/runtime/lean_native_rt.c` hermetically (zero hardcoded job paths) and fail
+    closed when `-O3` optimization fails (no silent unoptimized fallback).
+  - Proved in `Proofs/H3/ClosureMfunLiteralsBridge.lean` (`audit-spec --policy strict-proofs`), tested in
+    `Tests/H3ClosureMfunLiteralsTests.lean`, and probed live at `clang -O3` against `libleanshared.so`
+    across 4 threads (`lean_apply_1`, `lean_apply_n`, `lean_apply_m` arity 18, 4-thread
+    `lean_io_as_task` + `lean_io_wait`, UTF-8 string, 1-limb & 2-limb big-Nat, `taggedPtr`) in
+    `scripts/h3_runtime_sig_check.py`.
+- **T12 Hybrid native/stock clean linking (`H3.4-HYBRID-FALLBACK-AND-RECEIPT`, Slice 42).**
+  - Hosted-only hybrid linking (`Driver/HybridFallback.lean`, `Driver/BuildExe.lean`,
+    `scripts/h3_con_leche_native_build.{lean,py}`) replaces eligible non-nullary stock Lean C
+    symbols (`lp_con_x2dleche_*`) with LNIR `-O3` `.o` definitions by weakening overridden stock
+    `T` symbols via `objcopy --weaken-symbols` (zero `-Wl,--allow-multiple-definition`).
+  - `stock_linked` declarations (including all `initialize_*`/`_init_*`/`*_closed_*` and policy
+    exclusions) remain hosted-only stock Lean C objects and are never counted as lowered or proved.
+  - C6–C8 classification, ABI/coercion filters, clean-link planning, and `nm` receipt invariants
+    are proved in `Proofs/H3/HybridFallbackBridge.lean` (`23/23` tight) and verified live via the
+    159-module `--jobs=8` differential parity receipt (`benchmarks/h3_con_leche_native_receipt.json`).
 - **T13 Certified Code-Level `CodeRewriteCert` (`H3.5-P1a`, Phase 3 Slice 1).**
   - Introduces steps-only code-level rewrite certificates (`Transform/CodeRewriteCert.lean`,
     `CodeRewriteCert := List (CodePath × Nat)` — never carrying a target program) with fail-closed

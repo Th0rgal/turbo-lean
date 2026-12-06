@@ -273,15 +273,16 @@ theorem lowerScalarSlotCtor_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridg
       if args.size != spec.objSlots then
         throw s!"[lean-native] Ctor `{info.name}` expected {spec.objSlots} object args, got {args.size}"
       let (objVars, st1) ← lowerRealArgList ctx st true args.toList
-      let objTys := objVars.map st1.getVarType
+      let (objVars', boxBinds, st1b) ← escapeBoxListPure ctx st1 objVars
+      let objTys := objVars'.map st1b.getVarType
       if !(objTys.all fun t => isSupportedStage1BScalarOrTuple t ctx.arch || isHeapPtrType t) then
         throw s!"[lean-native] Unsupported object field type in `{info.name}`"
-      let (zeros, stZ) := allocZeroScalarSlotsPure st1 spec.scalarSlots
+      let (zeros, stZ) := allocZeroScalarSlotsPure st1b spec.scalarSlots
       let (dst, st2) := stZ.allocFreshFVar fvarId .objPtr
       let st2' := st2.setActiveCtor dst info.name
       let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
-      return (wrapZeroScalarSlotsPure zeros
-        (.letBind dst .objPtr (.allocCtor spec.cidx objVars (zeros.map Prod.fst)) kCode), st3) :
+      return (wrapEscapeBoxPure boxBinds (wrapZeroScalarSlotsPure zeros
+        (.letBind dst .objPtr (.allocCtor spec.cidx objVars' (zeros.map Prod.fst)) kCode)), st3) :
         Except String (LNIRCode × RealBridgeState)) = .ok (code, st'))
     (h_eval : evalStep (fuel + 1) ctx lenv hst
       (.inl (.let { fvarId := fvarId, binderName := .anonymous, type := declTy,
@@ -306,79 +307,86 @@ theorem lowerScalarSlotCtor_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridg
         have hltVars := lowerRealArgList_lt ctx true args.toList st st1 lenv venv objVars hinv hargL
         subst st1
         rw [hevalArgs] at h_eval; dsimp only at h_eval
-        cases htyOk : (!(objVars.map st.getVarType).all
-            (fun t => isSupportedStage1BScalarOrTuple t ctx.arch || isHeapPtrType t)) <;>
-          simp only [htyOk, ↓reduceIte, Bool.false_eq_true] at h_lower
-        · rcases allocZeroScalarSlotsPure_rel spec.scalarSlots st lenv venv fuel hst hinv with
-            ⟨venvZ, hinvZ, hagreeZ, hvlZeros, hwrapZ⟩
-          let zeros := (allocZeroScalarSlotsPure st spec.scalarSlots).1
-          let stZ := (allocZeroScalarSlotsPure st spec.scalarSlots).2
-          let dst := (stZ.allocFreshFVar fvarId .objPtr).1
-          let st2 := (stZ.allocFreshFVar fvarId .objPtr).2
-          let st2' := st2.setActiveCtor dst info.name
-          have hdstEq : dst = stZ.nextVarId := rfl
-          have hluDst : st2.lookupFVar? fvarId = some dst := by
-            dsimp only [st2, dst]; rw [lookupFVar_allocFresh, beq_self_eq_true]; rfl
-          have hobjZ : evalVarList venvZ objVars = .ok vs :=
-            (evalVarList_venv_agree objVars venv venvZ st.nextVarId hltVars hagreeZ).trans hvarList
-          cases hk : lowerImpureStepPure fuel ctx st2' (.inl k) with
-          | error _ => rw [hk] at h_lower; exact nomatch h_lower
-          | ok pk =>
-            rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
-            rw [hwrapZ]
-            let zvals := spec.scalarSlots.map fun _ => Val.u64 0
-            cases hempty : (vs.isEmpty && zvals.isEmpty)
-            · dsimp only [zvals] at hempty
-              rw [hempty] at h_eval; simp only [Bool.false_eq_true, ↓reduceIte] at h_eval
-              cases hwf : (!vs.all Val.wfField)
-              · rw [hwf] at h_eval; simp only [Bool.false_eq_true, ↓reduceIte] at h_eval
-                let allocRes := hst.allocHeapCtor spec.cidx vs zvals
+        cases heb : escapeBoxListPure ctx st objVars with
+        | error _ => rw [heb] at h_lower; exact nomatch h_lower
+        | ok peb =>
+          rw [heb] at h_lower; rcases peb with ⟨objVars', boxBinds, st1b⟩; dsimp only at h_lower
+          rcases wrapEscapeBox_sound ctx fuel hst tf objVars st st1b lenv venv objVars' boxBinds vs
+              hinv hltVars hvarList heb with
+            ⟨venv1b, hinv1b, -, hlt1b, hvarList1b, hwrapBox⟩
+          cases htyOk : (!(objVars'.map st1b.getVarType).all
+              (fun t => isSupportedStage1BScalarOrTuple t ctx.arch || isHeapPtrType t)) <;>
+            simp only [htyOk, ↓reduceIte, Bool.false_eq_true] at h_lower
+          · rcases allocZeroScalarSlotsPure_rel spec.scalarSlots st1b lenv venv1b fuel hst hinv1b with
+              ⟨venvZ, hinvZ, hagreeZ, hvlZeros, hwrapZ⟩
+            let zeros := (allocZeroScalarSlotsPure st1b spec.scalarSlots).1
+            let stZ := (allocZeroScalarSlotsPure st1b spec.scalarSlots).2
+            let dst := (stZ.allocFreshFVar fvarId .objPtr).1
+            let st2 := (stZ.allocFreshFVar fvarId .objPtr).2
+            let st2' := st2.setActiveCtor dst info.name
+            have hdstEq : dst = stZ.nextVarId := rfl
+            have hluDst : st2.lookupFVar? fvarId = some dst := by
+              dsimp only [st2, dst]; rw [lookupFVar_allocFresh, beq_self_eq_true]; rfl
+            have hobjZ : evalVarList venvZ objVars' = .ok vs :=
+              (evalVarList_venv_agree objVars' venv1b venvZ st1b.nextVarId hlt1b hagreeZ).trans hvarList1b
+            cases hk : lowerImpureStepPure fuel ctx st2' (.inl k) with
+            | error _ => rw [hk] at h_lower; exact nomatch h_lower
+            | ok pk =>
+              rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+              rw [hwrapBox, hwrapZ]
+              let zvals := spec.scalarSlots.map fun _ => Val.u64 0
+              cases hempty : (vs.isEmpty && zvals.isEmpty)
+              · dsimp only [zvals] at hempty
+                rw [hempty] at h_eval; simp only [Bool.false_eq_true, ↓reduceIte] at h_eval
+                cases hwf : (!vs.all Val.wfField)
+                · rw [hwf] at h_eval; simp only [Bool.false_eq_true, ↓reduceIte] at h_eval
+                  let allocRes := hst.allocHeapCtor spec.cidx vs zvals
+                  have hallocEval : evalExpr venvZ hst
+                      (.allocCtor spec.cidx objVars' (zeros.map Prod.fst)) =
+                      .ok (.objPtr allocRes.1, allocRes.2) := by
+                    dsimp only [evalExpr]; rw [hobjZ, hvlZeros]
+                    change (if (vs.isEmpty && zvals.isEmpty) then _ else _) = _
+                    rw [hempty, hwf]; rfl
+                  have hinv2 : BridgeStateInv st2
+                      (lenv.bind fvarId (.objPtr allocRes.1) none (some .objPtr))
+                      (venvZ.bind dst (.objPtr allocRes.1)) :=
+                    bridgeInv_bind_fresh stZ lenv venvZ fvarId .objPtr (.objPtr allocRes.1) hinvZ
+                  have hinv2' : BridgeStateInv st2'
+                      (lenv.bind fvarId (.objPtr allocRes.1) (some info.name) (some .objPtr))
+                      (venvZ.bind dst (.objPtr allocRes.1)) := by
+                    rw [← lenv_bind_withCtor]
+                    exact bridgeInv_setActiveCtor st2 _ _ dst info.name fvarId hinv2 hluDst
+                  have hEvalK : evalStep fuel ctx
+                      (lenv.bind fvarId (.objPtr allocRes.1) (some info.name) (some .objPtr))
+                      allocRes.2 (.inl k) = .ok (v, hst') := h_eval
+                  have hkEval := evalCode_fuel_mono_step fuel pk.1 _ allocRes.2 v hst'
+                    (ih st2' pk.2 _ _ allocRes.2 hst' v (.inl k) pk.1 hinv2' hk hEvalK hrel)
+                  dsimp only [evalCode]; rw [evalExpr_ok_funcs tf hallocEval]; exact hkEval
+                · rw [hwf] at h_eval; simp only [↓reduceIte] at h_eval; exact nomatch h_eval
+              · dsimp only [zvals] at hempty
+                rw [hempty] at h_eval; simp only [↓reduceIte] at h_eval
+                let tupVal : Val := .tuple [.u64 spec.cidx.toUInt64]
                 have hallocEval : evalExpr venvZ hst
-                    (.allocCtor spec.cidx objVars (zeros.map Prod.fst)) =
-                    .ok (.objPtr allocRes.1, allocRes.2) := by
+                    (.allocCtor spec.cidx objVars' (zeros.map Prod.fst)) = .ok (tupVal, hst) := by
                   dsimp only [evalExpr]; rw [hobjZ, hvlZeros]
                   change (if (vs.isEmpty && zvals.isEmpty) then _ else _) = _
-                  rw [hempty, hwf]; rfl
+                  rw [hempty]; rfl
                 have hinv2 : BridgeStateInv st2
-                    (lenv.bind fvarId (.objPtr allocRes.1) none (some .objPtr))
-                    (venvZ.bind dst (.objPtr allocRes.1)) :=
-                  bridgeInv_bind_fresh stZ lenv venvZ fvarId .objPtr (.objPtr allocRes.1) hinvZ
+                    (lenv.bind fvarId tupVal none (some .objPtr))
+                    (venvZ.bind dst tupVal) :=
+                  bridgeInv_bind_fresh stZ lenv venvZ fvarId .objPtr tupVal hinvZ
                 have hinv2' : BridgeStateInv st2'
-                    (lenv.bind fvarId (.objPtr allocRes.1) (some info.name) (some .objPtr))
-                    (venvZ.bind dst (.objPtr allocRes.1)) := by
+                    (lenv.bind fvarId tupVal (some info.name) (some .objPtr))
+                    (venvZ.bind dst tupVal) := by
                   rw [← lenv_bind_withCtor]
                   exact bridgeInv_setActiveCtor st2 _ _ dst info.name fvarId hinv2 hluDst
                 have hEvalK : evalStep fuel ctx
-                    (lenv.bind fvarId (.objPtr allocRes.1) (some info.name) (some .objPtr))
-                    allocRes.2 (.inl k) = .ok (v, hst') := h_eval
-                have hkEval := evalCode_fuel_mono_step fuel pk.1 _ allocRes.2 v hst'
-                  (ih st2' pk.2 _ _ allocRes.2 hst' v (.inl k) pk.1 hinv2' hk hEvalK hrel)
+                    (lenv.bind fvarId tupVal (some info.name) (some .objPtr))
+                    hst (.inl k) = .ok (v, hst') := h_eval
+                have hkEval := evalCode_fuel_mono_step fuel pk.1 _ hst v hst'
+                  (ih st2' pk.2 _ _ hst hst' v (.inl k) pk.1 hinv2' hk hEvalK hrel)
                 dsimp only [evalCode]; rw [evalExpr_ok_funcs tf hallocEval]; exact hkEval
-              · rw [hwf] at h_eval; simp only [↓reduceIte] at h_eval; exact nomatch h_eval
-            · dsimp only [zvals] at hempty
-              rw [hempty] at h_eval; simp only [↓reduceIte] at h_eval
-              let tupVal : Val := .tuple [.u64 spec.cidx.toUInt64]
-              have hallocEval : evalExpr venvZ hst
-                  (.allocCtor spec.cidx objVars (zeros.map Prod.fst)) = .ok (tupVal, hst) := by
-                dsimp only [evalExpr]; rw [hobjZ, hvlZeros]
-                change (if (vs.isEmpty && zvals.isEmpty) then _ else _) = _
-                rw [hempty]; rfl
-              have hinv2 : BridgeStateInv st2
-                  (lenv.bind fvarId tupVal none (some .objPtr))
-                  (venvZ.bind dst tupVal) :=
-                bridgeInv_bind_fresh stZ lenv venvZ fvarId .objPtr tupVal hinvZ
-              have hinv2' : BridgeStateInv st2'
-                  (lenv.bind fvarId tupVal (some info.name) (some .objPtr))
-                  (venvZ.bind dst tupVal) := by
-                rw [← lenv_bind_withCtor]
-                exact bridgeInv_setActiveCtor st2 _ _ dst info.name fvarId hinv2 hluDst
-              have hEvalK : evalStep fuel ctx
-                  (lenv.bind fvarId tupVal (some info.name) (some .objPtr))
-                  hst (.inl k) = .ok (v, hst') := h_eval
-              have hkEval := evalCode_fuel_mono_step fuel pk.1 _ hst v hst'
-                (ih st2' pk.2 _ _ hst hst' v (.inl k) pk.1 hinv2' hk hEvalK hrel)
-              dsimp only [evalCode]; rw [evalExpr_ok_funcs tf hallocEval]; exact hkEval
-        · exact nomatch h_lower
+          · exact nomatch h_lower
     · exact nomatch h_lower
 
 theorem lowerSetTag_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
@@ -498,6 +506,17 @@ theorem lowerSetTag_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (i
       | _ => exact nomatch h_eval
     · exact nomatch h_lower
 
+private theorem lowerLitValuePure_not_allocCtor (l : Lean.Compiler.LCNF.LitValue) (ty : LNIRType)
+    (arch : TargetArch) (allowTag : Bool) (cidx : Nat) (os ss : List VarId) :
+    lowerLitValuePure l ty arch allowTag ≠ .ok (.allocCtor cidx os ss) := by
+  intro h
+  unfold lowerLitValuePure at h
+  dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe] at h
+  split at h
+  · exact nomatch h
+  · cases l <;> dsimp only at h <;>
+      repeat (first | contradiction | (split at h) | (injection h with h0; contradiction))
+
 private theorem lowerLetNonScalarCtor_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
     (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
     (decl : Lean.Compiler.LCNF.LetDecl .impure) (k : Lean.Compiler.LCNF.Code .impure) (code : LNIRCode)
@@ -507,20 +526,53 @@ private theorem lowerLetNonScalarCtor_sound {tf : FuncTable} (fuel : Nat) (ctx :
     (h_lower : (do
       let rawDeclTy := lowerGroundImpureTypeWith ctx decl.type
       let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
-      let isBox := match decl.value with | .box _ _ _ => true | _ => false
-      let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
-      let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
-      let st2' := match decl.value with
-        | .ctor info _ _ => if lnirTypeEq ty .objPtr then st2.setActiveCtor dst info.name else st2
-        | _ => st2
       match rhs with
-      | .isExclusive _ =>
-        let (exclVar, st3) := st2'.freshVar .i1
-        let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
-        return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
-      | _ =>
+      | .allocCtor cidx argVars scVars =>
+        let (argVars', boxBinds, st1b) ← escapeBoxListPure ctx st1 argVars
+        let (dst, st2) := st1b.allocFreshFVar decl.fvarId .objPtr
+        let st2' := match decl.value with
+          | .ctor info _ _ => st2.setActiveCtor dst info.name
+          | _ => st2
         let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
-        return (.letBind dst ty rhs kCode, st3) : Except String (LNIRCode × RealBridgeState)) = .ok (code, st'))
+        return (wrapEscapeBoxPure boxBinds
+          (.letBind dst .objPtr (.allocCtor cidx argVars' scVars) kCode), st3)
+      | _ =>
+        let isBox := match decl.value with | .box _ _ _ => true | _ => false
+        let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
+        let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+        let st2' := match decl.value with
+          | .ctor info args _ =>
+            if args.isEmpty && isBoxableNullaryCtor info.name && ctx.allowStage1DHeap && isHeapPtrType rawDeclTy then
+              st2.setRawImm dst .i8
+            else if lnirTypeEq ty .objPtr then
+              st2.setActiveCtor dst info.name
+            else st2
+          | .fvar f _ =>
+            match st.lookupFVar? f >>= st.getRawImm? with
+            | some bty => st2.setRawImm dst bty
+            | none => st2
+          | _ =>
+            if ctx.allowStage1DHeap then
+              match decl.value with
+              | .erased => st2.setRawImm dst .i8
+              | .box _ x _ =>
+                match st.lookupFVar? x with
+                | some srcVid =>
+                  let svt := st.getVarType srcVid
+                  if (isUnboxedScalarOrTuple svt || lnirTypeEq svt .f32) && boxScalarClassOk ctx.arch svt then
+                    st2.setRawImm dst svt
+                  else st2
+                | none => st2
+              | _ => st2
+            else st2
+        match rhs with
+        | .isExclusive _ =>
+          let (exclVar, st3) := st2'.freshVar .i1
+          let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
+          return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
+        | _ =>
+          let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
+          return (.letBind dst ty rhs kCode, st3) : Except String (LNIRCode × RealBridgeState)) = .ok (code, st'))
     (h_eval : evalStep (fuel + 1) ctx lenv hst (.inl (.let decl k)) = .ok (v, hst'))
     (hrel : FuncsRel ctx lenv.funcs tf) :
     evalCode (fuel + 1) venv hst code tf = .ok (v, hst') := by
@@ -560,73 +612,399 @@ private theorem lowerLetNonScalarCtor_sound {tf : FuncTable} (fuel : Nat) (ctx :
                | _ => none)
               (some t)) htyEq'
         rw [hEqEnv]; exact h_eval
-      let st2 := (st.allocFreshFVar decl.fvarId ty).2
-      let dst := (st.allocFreshFVar decl.fvarId ty).1
-      have hinv2 : BridgeStateInv st2 (lenv.bind decl.fvarId val none (some ty)) (venv.bind dst val) :=
-        bridgeInv_bind_fresh st lenv venv decl.fvarId ty val hinv
-      let st2' := match decl.value with
-        | .ctor info _ _ => if lnirTypeEq ty .objPtr then st2.setActiveCtor dst info.name else st2
-        | _ => st2
-      let storedCtor := match decl.value with
-        | .ctor _ _ _ => if lnirTypeEq ty .objPtr then ctor? else none
-        | _ => none
-      have hinv2' : BridgeStateInv st2' (lenv.bind decl.fvarId val storedCtor (some ty)) (venv.bind dst val) := by
-        dsimp only [st2', storedCtor]
-        cases hdv : decl.value with
-        | ctor info args hh =>
-          dsimp only
-          cases hobj : lnirTypeEq ty .objPtr
-          · simp only [Bool.false_eq_true, ↓reduceIte]; exact hinv2
-          · simp only [↓reduceIte]
-            have hct : ctor? = some info.name := by
-              apply hctorEq info args hh hdv
-              dsimp only [ty] at hobj; rw [hdv] at hobj; exact hobj
-            rw [hct, ← lenv_bind_withCtor]
-            have hluDst : st2.lookupFVar? decl.fvarId = some dst := by
-              dsimp only [st2, dst]; rw [lookupFVar_allocFresh, beq_self_eq_true]; rfl
-            exact bridgeInv_setActiveCtor st2 (lenv.bind decl.fvarId val none (some ty))
-              (venv.bind dst val) dst info.name decl.fvarId hinv2 hluDst
-        | _ => exact hinv2
-      have hst2Next : st2'.nextVarId = st.nextVarId + 1 := by
-        dsimp only [st2']; cases decl.value <;> try rfl
-        cases lnirTypeEq ty .objPtr <;> rfl
-      clear hl htyEq hctorEq
-      cases rhs with
-      | isExclusive objVar =>
-        dsimp only at h_lower hrhsEval
-        rcases hrhsEval with ⟨b, hexclEval, rfl⟩
+      split at h_lower
+      · rename_i cidx argVars scVars
+        have hnotBox : (match decl.value with | .box _ _ _ => true | _ => false) = false := by
+          cases hdv : decl.value <;> try rfl
+          rw [hdv] at hl; unfold lowerImpureLetValuePure at hl
+          dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl
+          cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl
+          · exact nomatch hl
+          · dsimp only at hl
+            split at hl <;>
+              (split at hl <;>
+                first | exact nomatch hl | (injection hl with hp; cases (Prod.mk.inj hp).1))
+        have htyObj : ty = .objPtr := by
+          dsimp only [ty]; rw [hnotBox]; rfl
+        have hAllocSpec : (∀ u ∈ argVars, u < st.nextVarId) ∧ scVars = [] := by
+          have hl' : lowerImpureLetValuePure ctx st decl.value rawDeclTy = .ok (.allocCtor cidx argVars scVars, st) := hl
+          have hCtorAux : ∀ (info : Lean.Compiler.LCNF.CtorInfo) (args : Array (Lean.Compiler.LCNF.Arg .impure)),
+              lowerRealCtor ctx st info.name info.cidx args.toList rawDeclTy = .ok (.allocCtor cidx argVars scVars, st) →
+              (∀ u ∈ argVars, u < st.nextVarId) ∧ scVars = [] := by
+            intro info args hc
+            unfold lowerRealCtor at hc
+            dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe] at hc
+            cases hemp : args.toList.isEmpty <;> simp only [hemp, ↓reduceIte, Bool.false_eq_true] at hc
+            · cases hall : ctx.allowStage1DHeap <;> simp only [hall, ↓reduceIte, Bool.false_eq_true] at hc
+              · split at hc
+                · split at hc
+                  · exact nomatch hc
+                  · split at hc
+                    · exact nomatch hc
+                    · injection hc with hp; cases (Prod.mk.inj hp).1
+                · exact nomatch hc
+              · cases hlay : ctx.findLayout? info.name <;> rw [hlay] at hc <;> dsimp only at hc
+                · split at hc
+                  · split at hc
+                    · exact nomatch hc
+                    · split at hc
+                      · exact nomatch hc
+                      · injection hc with hp; cases (Prod.mk.inj hp).1
+                  · exact nomatch hc
+                · split at hc
+                  · exact nomatch hc
+                  · cases hargL : lowerRealArgList ctx st true
+                        (args.toList.drop (if args.toList.length > _ then args.toList.length - _ else 0)) with
+                    | error _ => rw [hargL] at hc; exact nomatch hc
+                    | ok pa =>
+                      rw [hargL] at hc; dsimp only at hc
+                      split at hc
+                      · injection hc with hp
+                        have hEq := LNIRExpr.allocCtor.inj (Prod.mk.inj hp).1
+                        exact ⟨by rw [← hEq.2.1]; exact lowerRealArgList_lt ctx true _ st pa.2 lenv venv pa.1 hinv hargL,
+                               hEq.2.2.symm⟩
+                      · split at hc
+                        · split at hc
+                          · exact nomatch hc
+                          · split at hc
+                            · exact nomatch hc
+                            · injection hc with hp; cases (Prod.mk.inj hp).1
+                        · exact nomatch hc
+            · repeat (first | contradiction | (split at hc) | (injection hc with hp; exact nomatch (Prod.mk.inj hp).1))
+          cases hdv : decl.value with
+          | ctor info args hh =>
+            rw [hdv] at hl'; exact hCtorAux info args hl'
+          | reuse slot info upd args hh =>
+            rw [hdv] at hl'; dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind] at hl'
+            cases hlu : st.lookupBoundFVar slot <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'; split at hl'
+              · exact hCtorAux info args hl'
+              · exact nomatch hl'
+          | lit l =>
+            rw [hdv] at hl'; dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure] at hl'
+            cases hl0 : lowerLitValuePure l rawDeclTy ctx.arch true <;> rw [hl0] at hl'
+            · exact nomatch hl'
+            · injection hl' with hp
+              exact absurd (hl0.trans (congrArg Except.ok (Prod.mk.inj hp).1))
+                (lowerLitValuePure_not_allocCtor l rawDeclTy ctx.arch true cidx argVars scVars)
+          | erased => rw [hdv] at hl'; injection hl' with hp; cases (Prod.mk.inj hp).1
+          | fvar _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            split at hl'
+            · exact nomatch hl'
+            · cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+              · exact nomatch hl'
+              · injection hl' with hp; cases (Prod.mk.inj hp).1
+          | oproj _ _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'; split at hl' <;> try exact nomatch hl'
+              all_goals (injection hl' with hp; cases (Prod.mk.inj hp).1)
+          | uproj _ _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'; split at hl'
+              · injection hl' with hp; cases (Prod.mk.inj hp).1
+              · split at hl'
+                · exact nomatch hl'
+                · cases h1 : st.resolveHeapCtor? ctx _ _ <;> rw [h1] at hl'
+                  · exact nomatch hl'
+                  · dsimp only at hl'; cases h2 : ctx.findLayout? _ <;> rw [h2] at hl'
+                    · exact nomatch hl'
+                    · dsimp only at hl'; cases h3 : RcCtorLayoutSpec.usizeSlot? _ _ <;> rw [h3] at hl'
+                      · exact nomatch hl'
+                      · injection hl' with hp; cases (Prod.mk.inj hp).1
+          | sproj _ _ _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'; split at hl'
+              · injection hl' with hp; cases (Prod.mk.inj hp).1
+              · split at hl'
+                · exact nomatch hl'
+                · cases h1 : st.resolveHeapCtor? ctx _ _ <;> rw [h1] at hl'
+                  · exact nomatch hl'
+                  · dsimp only at hl'; cases h2 : ctx.findLayout? _ <;> rw [h2] at hl'
+                    · exact nomatch hl'
+                    · dsimp only at hl'; cases h3 : RcCtorLayoutSpec.scalarSlot? _ _ _ <;> rw [h3] at hl'
+                      · exact nomatch hl'
+                      · dsimp only at hl'; split at hl'
+                        · exact nomatch hl'
+                        · injection hl' with hp; cases (Prod.mk.inj hp).1
+          | fap fn args _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hsl : lowerSliceCallPure? st fn args.toList rawDeclTy (ctx.findLocalCallee? fn).isSome ctx.arch
+            · rw [hsl] at hl'; dsimp only at hl'
+              cases ha : lowerRealArgList ctx st false args.toList <;> rw [ha] at hl'
+              · exact nomatch hl'
+              · dsimp only at hl'
+                cases hi : lowerCanonicalIntrinsicPure? fn _ rawDeclTy _ _ ctx.arch ctx.gfSimdIntrinsics <;> rw [hi] at hl'
+                · exact nomatch hl'
+                · injection hl' with hp
+                  exfalso
+                  have hci := lowerCanonicalIntrinsicPure_sound ctx st lenv venv hst hst1 fn args
+                    _ _ _ rawDeclTy _ val ctor? hinv ha hi (by rw [hdv] at hev; exact hev)
+                  rcases hci with ⟨_, _, _, _, se, hse, _⟩
+                  rw [(Prod.mk.inj hp).1] at hse; exact nomatch hse
+            · rw [hsl] at hl'; injection hl' with hp
+              exfalso
+              have hslS := lowerSliceCallPure_sound ctx st lenv venv hst hst1 fn args
+                _ rawDeclTy _ val ctor? hinv hsl (by rw [hdv] at hev; exact hev)
+              rcases hslS with ⟨_, _, _, hdisj⟩
+              rcases hdisj with ⟨_, he⟩ | ⟨_, _, _, he⟩ <;> (rw [(Prod.mk.inj hp).1] at he; exact nomatch he)
+          | pap _ _ _ => rw [hdv] at hl'; exact nomatch hl'
+          | box _ _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'
+              split at hl' <;>
+                (split at hl' <;>
+                  first | exact nomatch hl' | (injection hl' with hp; cases (Prod.mk.inj hp).1))
+          | unbox _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'
+              split at hl' <;>
+                (split at hl' <;>
+                  first | exact nomatch hl' | (injection hl' with hp; cases (Prod.mk.inj hp).1))
+          | isShared _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'; split at hl'
+              · injection hl' with hp; cases (Prod.mk.inj hp).1
+              · split at hl'
+                · injection hl' with hp; cases (Prod.mk.inj hp).1
+                · exact nomatch hl'
+          | reset _ _ _ =>
+            rw [hdv] at hl'
+            dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+              MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl'
+            cases hlu : st.lookupBoundFVar _ <;> rw [hlu] at hl'
+            · exact nomatch hl'
+            · dsimp only at hl'; split at hl'
+              · injection hl' with hp; cases (Prod.mk.inj hp).1
+              · exact nomatch hl'
+          | proj _ _ _ h | const _ _ _ h => cases h
+        rcases hAllocSpec with ⟨hargLt, hscNil⟩
+        subst hscNil
+        dsimp only [evalExpr] at hrhsEval
+        cases hvl : evalVarList venv argVars with
+        | error _ => rw [hvl] at hrhsEval; exact nomatch hrhsEval
+        | ok objs =>
+          rw [hvl] at hrhsEval
+          cases heb : escapeBoxListPure ctx st argVars with
+          | error _ => rw [heb] at h_lower; exact nomatch h_lower
+          | ok peb =>
+            rw [heb] at h_lower; rcases peb with ⟨argVars', boxBinds, st1b⟩; dsimp only at h_lower
+            rcases wrapEscapeBox_sound ctx fuel hst tf argVars st st1b lenv venv argVars' boxBinds objs
+                hinv hargLt hvl heb with
+              ⟨venv1b, hinv1b, -, -, hvl1b, hwrapBox⟩
+            let dst := (st1b.allocFreshFVar decl.fvarId .objPtr).1
+            let st2 := (st1b.allocFreshFVar decl.fvarId .objPtr).2
+            let st2' := match decl.value with
+              | .ctor info _ _ => st2.setActiveCtor dst info.name
+              | _ => st2
+            let storedCtor := match decl.value with
+              | .ctor _ _ _ => if lnirTypeEq ty .objPtr then ctor? else none
+              | _ => none
+            have hinv2 : BridgeStateInv st2 (lenv.bind decl.fvarId val none (some .objPtr)) (venv1b.bind dst val) :=
+              bridgeInv_bind_fresh st1b lenv venv1b decl.fvarId .objPtr val hinv1b
+            have hinv2' : BridgeStateInv st2' (lenv.bind decl.fvarId val storedCtor (some ty)) (venv1b.bind dst val) := by
+              dsimp only [st2', storedCtor]; rw [htyObj]
+              cases hdv : decl.value with
+              | ctor info args hh =>
+                dsimp only
+                have hct : ctor? = some info.name := by
+                  apply hctorEq info args hh hdv
+                  rfl
+                rw [hct]; simp only [lnirTypeEq, lnirTypeEqFuel, ↓reduceIte]
+                rw [← lenv_bind_withCtor]
+                have hluDst : st2.lookupFVar? decl.fvarId = some dst := by
+                  dsimp only [st2, dst]; rw [lookupFVar_allocFresh, beq_self_eq_true]; rfl
+                exact bridgeInv_setActiveCtor st2 (lenv.bind decl.fvarId val none (some .objPtr))
+                  (venv1b.bind dst val) dst info.name decl.fvarId hinv2 hluDst
+              | _ => exact hinv2
+            cases hk : lowerImpureStepPure fuel ctx st2' (.inl k) with
+            | error _ => rw [hk] at h_lower; exact nomatch h_lower
+            | ok pk =>
+              rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+              have hkEval := evalCode_fuel_mono_step fuel pk.1 (venv1b.bind dst val) hst1 v hst'
+                (ih st2' pk.2 _ (venv1b.bind dst val) hst1 hst' v (.inl k) pk.1 hinv2' hk hEvalK hrel)
+              have halloc1b : evalExpr venv1b hst (.allocCtor cidx argVars' []) = .ok (val, hst1) := by
+                dsimp only [evalExpr]; rw [hvl1b]; exact hrhsEval
+              rw [hwrapBox]; dsimp only [evalCode]
+              rw [evalExpr_ok_funcs tf halloc1b]; exact hkEval
+      · rename_i hnotAllocCtor
+        let st2 := (st.allocFreshFVar decl.fvarId ty).2
+        let dst := (st.allocFreshFVar decl.fvarId ty).1
+        have hinv2 : BridgeStateInv st2 (lenv.bind decl.fvarId val none (some ty)) (venv.bind dst val) :=
+          bridgeInv_bind_fresh st lenv venv decl.fvarId ty val hinv
+        let st2' := match decl.value with
+          | .ctor info args _ =>
+            if args.isEmpty && isBoxableNullaryCtor info.name && ctx.allowStage1DHeap && isHeapPtrType rawDeclTy then
+              st2.setRawImm dst .i8
+            else if lnirTypeEq ty .objPtr then
+              st2.setActiveCtor dst info.name
+            else st2
+          | .fvar f _ =>
+            match st.lookupFVar? f >>= st.getRawImm? with
+            | some bty => st2.setRawImm dst bty
+            | none => st2
+          | _ =>
+            if ctx.allowStage1DHeap then
+              match decl.value with
+              | .erased => st2.setRawImm dst .i8
+              | .box _ x _ =>
+                match st.lookupFVar? x with
+                | some srcVid =>
+                  let svt := st.getVarType srcVid
+                  if (isUnboxedScalarOrTuple svt || lnirTypeEq svt .f32) && boxScalarClassOk ctx.arch svt then
+                    st2.setRawImm dst svt
+                  else st2
+                | none => st2
+              | _ => st2
+            else st2
+        let storedCtor := match decl.value with
+          | .ctor _ _ _ => if lnirTypeEq ty .objPtr then ctor? else none
+          | _ => none
+        have hinv2' : BridgeStateInv st2' (lenv.bind decl.fvarId val storedCtor (some ty)) (venv.bind dst val) := by
+          dsimp only [st2', storedCtor]
+          cases hdv : decl.value with
+          | ctor info args hh =>
+            dsimp only
+            cases hnull : (args.isEmpty && isBoxableNullaryCtor info.name && ctx.allowStage1DHeap && isHeapPtrType rawDeclTy)
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              cases hobj : lnirTypeEq ty .objPtr
+              · simp only [Bool.false_eq_true, ↓reduceIte]; exact hinv2
+              · simp only [↓reduceIte]
+                have hct : ctor? = some info.name := by
+                  apply hctorEq info args hh hdv
+                  dsimp only [ty] at hobj; rw [hdv] at hobj; exact hobj
+                rw [hct, ← lenv_bind_withCtor]
+                have hluDst : st2.lookupFVar? decl.fvarId = some dst := by
+                  dsimp only [st2, dst]; rw [lookupFVar_allocFresh, beq_self_eq_true]; rfl
+                exact bridgeInv_setActiveCtor st2 (lenv.bind decl.fvarId val none (some ty))
+                  (venv.bind dst val) dst info.name decl.fvarId hinv2 hluDst
+            · simp only [↓reduceIte]
+              have hargsEmp : args.isEmpty = true := by
+                have h1 := (Bool.and_eq_true_iff.mp hnull).1
+                have h2 := (Bool.and_eq_true_iff.mp h1).1
+                exact (Bool.and_eq_true_iff.mp h2).1
+              have hnotObj : lnirTypeEq ty .objPtr = false := by
+                dsimp only [ty]; rw [hdv] at htyEq ⊢
+                rw [htyEq]; dsimp only
+                have hcNone : ctor? = none := by
+                  rw [hdv] at hev hl
+                  dsimp only [lowerImpureLetValuePure] at hl
+                  dsimp only [evalLetValue] at hev
+                  rw [hnoScCtor info args hh hdv] at hev; simp only [Bool.false_eq_true, ↓reduceIte] at hev
+                  have hempL : args.toList.isEmpty = true := by
+                    cases args with | mk l => dsimp [Array.isEmpty, Array.size] at hargsEmp; cases l <;> simp_all
+                  exact (lowerRealCtor_sound ctx st lenv venv info.name info.cidx args.toList
+                    rawDeclTy rhs st val hst hst1 ctor? hinv hl hev).2.2.1 hempL |>.2
+                rw [hcNone, Option.isSome, hargsEmp]; simp only [Bool.false_eq_true, ↓reduceIte]
+                cases hraw : isUnboxedScalarOrTuple rawDeclTy
+                · simp [lnirTypeEq, lnirTypeEqFuel]
+                · have hhp := (Bool.and_eq_true_iff.mp hnull).2
+                  rw [unboxed_not_heap rawDeclTy hraw] at hhp; exact nomatch hhp
+              rw [hnotObj]; simp only [Bool.false_eq_true, ↓reduceIte]
+              exact bridgeInv_setRawImm st2 _ _ dst .i8 hinv2
+          | fvar f _ =>
+            dsimp only
+            cases (st.lookupFVar? f >>= st.getRawImm?)
+            · exact hinv2
+            · exact bridgeInv_setRawImm st2 _ _ dst _ hinv2
+          | erased =>
+            dsimp only; split
+            · exact bridgeInv_setRawImm st2 _ _ dst .i8 hinv2
+            · exact hinv2
+          | box _ x _ =>
+            dsimp only; split
+            · cases st.lookupFVar? x
+              · exact hinv2
+              · dsimp only; split
+                · exact bridgeInv_setRawImm st2 _ _ dst _ hinv2
+                · exact hinv2
+            · exact hinv2
+          | _ =>
+            dsimp only; split <;> exact hinv2
+        have hst2Next : st2'.nextVarId = st.nextVarId + 1 := by
+          dsimp only [st2']
+          cases decl.value with
+          | ctor _ _ _ =>
+            dsimp only
+            split <;> first | rfl | (split <;> rfl)
+          | fvar f _ => dsimp only; cases (st.lookupFVar? f >>= st.getRawImm?) <;> rfl
+          | erased => dsimp only; split <;> rfl
+          | box _ x _ =>
+            dsimp only; split
+            · cases st.lookupFVar? x
+              · rfl
+              · dsimp only; split <;> rfl
+            · rfl
+          | _ => dsimp only; split <;> rfl
+        clear hl htyEq hctorEq
         split at h_lower
-        · exact nomatch h_lower
-        · rename_i pk hk
-          injection h_lower with hp; rcases Prod.mk.inj hp with ⟨hcodeEq, _⟩
-          have hkClean : lowerImpureStepPure fuel ctx (st2'.freshVar .i1).2 (.inl k) = .ok pk := hk
-          have hexclId : (st2'.freshVar .i1).1 = st2'.nextVarId := (freshVar_spec st2' .i1).1
-          have hne : st2'.nextVarId ≠ dst := by
-            change st2'.nextVarId ≠ st.nextVarId
-            rw [hst2Next]; exact Nat.ne_of_gt (Nat.lt_succ_self _)
-          have hinv3 : BridgeStateInv (st2'.freshVar .i1).2
-              (lenv.bind decl.fvarId (.bool (!b)) storedCtor (some ty))
-              ((venv.bind (st2'.freshVar .i1).1 (.bool b)).bind dst (.bool (!b))) := by
-            rw [hexclId, varEnv_bind_comm venv st2'.nextVarId dst (.bool b) (.bool (!b)) hne, ← hexclId]
-            exact bridgeInv_freshVar st2' _ (venv.bind dst (.bool (!b))) .i1 (.bool b) hinv2'
-          have hkEval := evalCode_fuel_mono_step fuel pk.1 _ hst1 v hst'
-            (ih (st2'.freshVar .i1).2 pk.2 _ _ hst1 hst' v (.inl k) pk.1 hinv3 hkClean hEvalK hrel)
-          rw [← hcodeEq]
-          dsimp only [evalCode]; rw [evalExpr_ok_funcs tf hexclEval]
-          dsimp only [evalCode, evalExpr, evalScalarExpr]
-          rw [VarEnv.bind_self]; dsimp only [evalUnaryOp]
-          exact hkEval
-      | _ =>
-        dsimp only at h_lower hrhsEval
-        split at h_lower
-        · exact nomatch h_lower
-        · rename_i pk hk
-          injection h_lower with hp; rcases Prod.mk.inj hp with ⟨hcodeEq, _⟩
-          have hkClean : lowerImpureStepPure fuel ctx st2' (.inl k) = .ok pk := hk
-          have hkEval := evalCode_fuel_mono_step fuel pk.1 (venv.bind dst val) hst1 v hst'
-            (ih st2' pk.2 _ (venv.bind dst val) hst1 hst' v (.inl k) pk.1 hinv2' hkClean hEvalK hrel)
-          rw [← hcodeEq]; dsimp only [evalCode]
-          rw [evalExpr_ok_funcs tf hrhsEval]; exact hkEval
+        · rename_i objVar
+          dsimp only at h_lower hrhsEval
+          rcases hrhsEval with ⟨b, hexclEval, rfl⟩
+          split at h_lower
+          · exact nomatch h_lower
+          · rename_i pk hk
+            injection h_lower with hp; rcases Prod.mk.inj hp with ⟨hcodeEq, _⟩
+            have hkClean : lowerImpureStepPure fuel ctx (st2'.freshVar .i1).2 (.inl k) = .ok pk := hk
+            have hexclId : (st2'.freshVar .i1).1 = st2'.nextVarId := (freshVar_spec st2' .i1).1
+            have hne : st2'.nextVarId ≠ dst := by
+              change st2'.nextVarId ≠ st.nextVarId
+              rw [hst2Next]; exact Nat.ne_of_gt (Nat.lt_succ_self _)
+            have hinv3 : BridgeStateInv (st2'.freshVar .i1).2
+                (lenv.bind decl.fvarId (.bool (!b)) storedCtor (some ty))
+                ((venv.bind (st2'.freshVar .i1).1 (.bool b)).bind dst (.bool (!b))) := by
+              rw [hexclId, varEnv_bind_comm venv st2'.nextVarId dst (.bool b) (.bool (!b)) hne, ← hexclId]
+              exact bridgeInv_freshVar st2' _ (venv.bind dst (.bool (!b))) .i1 (.bool b) hinv2'
+            have hkEval := evalCode_fuel_mono_step fuel pk.1 _ hst1 v hst'
+              (ih (st2'.freshVar .i1).2 pk.2 _ _ hst1 hst' v (.inl k) pk.1 hinv3 hkClean hEvalK hrel)
+            rw [← hcodeEq]
+            dsimp only [evalCode]; rw [evalExpr_ok_funcs tf hexclEval]
+            dsimp only [evalCode, evalExpr, evalScalarExpr]
+            rw [VarEnv.bind_self]; dsimp only [evalUnaryOp]
+            exact hkEval
+        · rename_i hnotExcl
+          have hrhsEval' : evalExpr venv hst rhs = .ok (val, hst1) := by
+            cases hr : rhs <;> rw [hr] at hrhsEval hnotExcl
+            case isExclusive u => exact absurd rfl (hnotExcl u)
+            all_goals exact hrhsEval
+          split at h_lower
+          · exact nomatch h_lower
+          · rename_i pk hk
+            injection h_lower with hp; rcases Prod.mk.inj hp with ⟨hcodeEq, _⟩
+            have hkClean : lowerImpureStepPure fuel ctx st2' (.inl k) = .ok pk := hk
+            have hkEval := evalCode_fuel_mono_step fuel pk.1 (venv.bind dst val) hst1 v hst'
+              (ih st2' pk.2 _ (venv.bind dst val) hst1 hst' v (.inl k) pk.1 hinv2' hkClean hEvalK hrel)
+            rw [← hcodeEq]; dsimp only [evalCode]
+            rw [evalExpr_ok_funcs tf hrhsEval']; exact hkEval
 
 theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
     (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
@@ -650,9 +1028,24 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
       cases hbig : isBigNatLit ctx.arch (lowerGroundImpureTypeWith ctx declTy) n
       · dsimp only at h_lower
         simp only [hbig, Bool.false_eq_true, ↓reduceIte] at h_lower
-        exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
-          ⟨fvarId, binderName, declTy, _⟩ k code hinv
-          (fun _ _ _ h => by cases h) h_lower h_eval hrel
+        apply lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
+          ⟨fvarId, binderName, declTy, .lit (.nat n)⟩ k code hinv
+          (fun _ _ _ h => by cases h) _ h_eval hrel
+        dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower ⊢
+        cases hl : lowerImpureLetValuePure ctx st (.lit (.nat n)) (lowerGroundImpureTypeWith ctx declTy)
+        · rw [hl] at h_lower; exact nomatch h_lower
+        · rename_i pl; rw [hl] at h_lower; dsimp only at h_lower ⊢
+          rcases pl with ⟨rhs, st1⟩
+          have hnotAlloc : ∀ t os ss, rhs ≠ .allocCtor t os ss := by
+            intro t os ss he; subst he; unfold lowerImpureLetValuePure at hl
+            dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at hl
+            cases hl0 : lowerLitValuePure (.nat n) (lowerGroundImpureTypeWith ctx declTy) ctx.arch true <;> rw [hl0] at hl
+            · exact nomatch hl
+            · injection hl with hp
+              exact lowerLitValuePure_not_allocCtor _ _ _ _ t os ss (hl0.trans (congrArg Except.ok (Prod.mk.inj hp).1))
+          cases hrhs : rhs
+          all_goals (try exact False.elim (hnotAlloc _ _ _ hrhs))
+          all_goals (rw [hrhs] at h_lower; simp only [ite_self]; exact h_lower)
       · exact lowerLetBigNatLit_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy n k code
           hinv hbig h_lower0 h_eval hrel
     all_goals
@@ -716,8 +1109,7 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
         cases hev : evalLetValue ctx lenv hst (.fap fnName args himp) (lowerGroundImpureTypeWith ctx declTy)
         · rw [hev] at h_eval0; exact nomatch h_eval0
         · rename_i pev
-          have hnotEx : ∀ u, pl.1 ≠ .isExclusive u := by
-            intro u hex
+          have hnotExAlloc : (∀ u, pl.1 ≠ .isExclusive u) ∧ (∀ t os ss, pl.1 ≠ .allocCtor t os ss) := by
             have hl0 := hl
             dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind] at hl0
             cases hsl : lowerSliceCallPure? st fnName args.toList (lowerGroundImpureTypeWith ctx declTy)
@@ -734,26 +1126,46 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
                   rcases lowerCanonicalIntrinsicPure_sound ctx st lenv venv hst pev.2.1 fnName args himp
                       pa.1 pa.2 (lowerGroundImpureTypeWith ctx declTy) e0 pev.1 pev.2.2 hinv ha hi hev with
                     ⟨_, _, _, _, se, hse, _⟩
-                  rw [he0, hex] at hse; exact nomatch hse
+                  exact ⟨(fun u hex => by rw [he0, hex] at hse; exact nomatch hse),
+                         (fun t os ss hae => by rw [he0, hae] at hse; exact nomatch hse)⟩
             · rename_i eSlice; rw [hsl] at hl0
               injection hl0 with hp; rcases Prod.mk.inj hp with ⟨heS, _⟩
               rcases lowerSliceCallPure_sound ctx st lenv venv hst pev.2.1 fnName args himp
                   (lowerGroundImpureTypeWith ctx declTy) eSlice pev.1 pev.2.2 hinv hsl hev with
                 ⟨_, _, _, hdisj⟩
               rcases hdisj with ⟨_, hlen⟩ | ⟨_, _, _, hget⟩
-              · rw [heS, hex] at hlen; exact nomatch hlen
-              · rw [heS, hex] at hget; exact nomatch hget
-          rcases pl with ⟨rhs, st1⟩; dsimp only at h_lower hnotEx ⊢
+              · exact ⟨(fun u hex => by rw [heS, hex] at hlen; exact nomatch hlen),
+                       (fun t os ss hae => by rw [heS, hae] at hlen; exact nomatch hlen)⟩
+              · exact ⟨(fun u hex => by rw [heS, hex] at hget; exact nomatch hget),
+                       (fun t os ss hae => by rw [heS, hae] at hget; exact nomatch hget)⟩
+          rcases pl with ⟨rhs, st1⟩; dsimp only at h_lower hnotExAlloc ⊢
           cases hrhs : rhs
-          all_goals (try exact False.elim (hnotEx _ hrhs))
-          all_goals (rw [hrhs] at h_lower; exact h_lower)
+          all_goals (try exact False.elim (hnotExAlloc.1 _ hrhs))
+          all_goals (try exact False.elim (hnotExAlloc.2 _ _ _ hrhs))
+          all_goals (rw [hrhs] at h_lower; simp only [ite_self]; exact h_lower)
   | fvar f args =>
     subst hlv; dsimp only at h_lower
     cases hc : (ctx.allowClosures && !args.isEmpty)
     · rw [hc] at h_lower; simp only [Bool.false_eq_true, ↓reduceIte] at h_lower
-      exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
-        ⟨fvarId, binderName, declTy, _⟩ k code hinv
-        (fun _ _ _ h => by cases h) h_lower h_eval hrel
+      apply lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
+        ⟨fvarId, binderName, declTy, .fvar f args⟩ k code hinv
+        (fun _ _ _ h => by cases h) _ h_eval hrel
+      dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower ⊢
+      cases hl : lowerImpureLetValuePure ctx st (.fvar f args) (lowerGroundImpureTypeWith ctx declTy)
+      · rw [hl] at h_lower; exact nomatch h_lower
+      · rename_i pl; rw [hl] at h_lower; dsimp only at h_lower ⊢
+        rcases pl with ⟨rhs, st1⟩
+        have hnotAlloc : ∀ t os ss, rhs ≠ .allocCtor t os ss := by
+          intro t os ss he; subst he; unfold lowerImpureLetValuePure at hl
+          dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe] at hl
+          split at hl
+          · exact nomatch hl
+          · cases hlu : st.lookupBoundFVar f <;> rw [hlu] at hl
+            · exact nomatch hl
+            · injection hl with hp; cases (Prod.mk.inj hp).1
+        cases hrhs : rhs
+        all_goals (try exact False.elim (hnotAlloc _ _ _ hrhs))
+        all_goals (rw [hrhs] at h_lower; exact h_lower)
     · rw [hc] at h_lower; simp only [↓reduceIte] at h_lower
       have hne : args.isEmpty = false := by
         cases he : args.isEmpty
@@ -765,9 +1177,9 @@ theorem lowerLetStep_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (
     subst hlv; dsimp only at h_lower
     cases hc : ctx.allowClosures
     · rw [hc] at h_lower; simp only [Bool.false_eq_true, ↓reduceIte] at h_lower
-      exact lowerLetNonScalarCtor_sound fuel ctx ih st st' lenv venv hst hst' v
-        ⟨fvarId, binderName, declTy, _⟩ k code hinv
-        (fun _ _ _ h => by cases h) h_lower h_eval hrel
+      dsimp only [Bind.bind, Except.bind] at h_lower
+      dsimp only [lowerImpureLetValuePure] at h_lower
+      exact nomatch h_lower
     · rw [hc] at h_lower; simp only [↓reduceIte] at h_lower
       exact lowerPap_sound fuel ctx ih st st' lenv venv hst hst' v fvarId binderName declTy fn args himp k
         code hinv h_lower h_eval hrel

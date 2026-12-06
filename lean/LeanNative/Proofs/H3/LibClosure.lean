@@ -43,7 +43,7 @@ theorem libSymbol_ne_lean (n : Name) (s : String) : libSymbol n ≠ "lean_" ++ s
 theorem libSymbol_not_builtin (n : Name) : libSymbol n ∉ builtinCallNames := by
   intro h
   simp only [builtinCallNames, List.mem_cons, List.not_mem_nil, or_false] at h
-  rcases h with h | h | h | h | h | h | h | h | h | h <;>
+  rcases h with h | h | h | h | h | h | h | h | h | h | h <;>
     exact absurd (congrArg (fun s => s.toList.head?) h) (by rw [libSymbol_head]; decide)
 
 /-- Mutant M6: linking the copy under the stock symbol `l_<c>` is not what `libSymbol` produces. -/

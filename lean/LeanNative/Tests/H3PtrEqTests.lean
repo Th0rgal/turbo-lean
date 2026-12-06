@@ -149,7 +149,8 @@ private partial def fusedCalls : Code .impure → Nat
 /-! ## Source/LNIR parity on the fused declaration (M2–M4) -/
 
 private def ptrCtx : RealBridgeCtx :=
-  { arch := .x86_64, allowStage1DHeap := true, localCallees := [(ptrEqCallee, ptrEqShim)] }
+  { arch := .x86_64, allowStage1DHeap := true, localCallees := [(ptrEqCallee, ptrEqShim)],
+    calleeParamAbi := [(ptrEqCallee, [(true, true), (true, true)])] }
 
 private def peqDecl : Decl .impure :=
   fusePtrEqDecl

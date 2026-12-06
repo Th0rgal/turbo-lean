@@ -41,8 +41,8 @@ theorem evalExpr_call1 {env : VarEnv} {st : HeapState} {funcs : FuncTable} {f : 
     (hnb : f ∉ builtinCallNames) (hf : funcs f = some F) :
     evalExpr env st (.call f [x] ty) funcs = F [a] st := by
   simp only [builtinCallNames, List.mem_cons, not_or] at hnb
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, -⟩ := hnb
-  simp [evalExpr, evalVarList, hx, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hf]
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, -⟩ := hnb
+  simp [evalExpr, evalVarList, hx, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, hf]
 
 /-- **`hm_ac_len` computes `AssocList.length`** (borrowed walk, heap unchanged). -/
 theorem acLen_run {β : Type} (ev : β → Val) (st : HeapState) (fuel : Nat) :

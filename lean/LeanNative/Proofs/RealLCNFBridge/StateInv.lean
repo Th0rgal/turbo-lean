@@ -302,15 +302,32 @@ theorem lowerImpureLetValuePure_st_eq (ctx : RealBridgeCtx) (st st1 : RealBridge
                 cases hteq : (!lnirTypeEq retTy slp.2) <;> rw [hteq] at h
                 · exact (Prod.mk.inj (Except.ok.inj h)).2.symm
                 · exact nomatch h
-  | box _ x _ | unbox x _ =>
-    unfold lowerImpureLetValuePure at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+  | box _ x _ =>
+    unfold lowerImpureLetValuePure at h
+    dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe] at h
     cases hs : st.lookupBoundFVar x <;> rw [hs] at h
     · exact nomatch h
     · rename_i vid; dsimp only at h
-      cases hok : (isUnboxedScalarOrTuple (st.getVarType vid) || isHeapPtrType (st.getVarType vid)) <;>
-        simp only [hok, ↓reduceIte, Bool.false_eq_true] at h
-      · exact nomatch h
-      · injection h with hp; exact (Prod.mk.inj hp).2.symm
+      split at h
+      · split at h
+        · injection h with hp; exact (Prod.mk.inj hp).2.symm
+        · exact nomatch h
+      · split at h
+        · injection h with hp; exact (Prod.mk.inj hp).2.symm
+        · exact nomatch h
+  | unbox x _ =>
+    unfold lowerImpureLetValuePure at h
+    dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe] at h
+    cases hs : st.lookupBoundFVar x <;> rw [hs] at h
+    · exact nomatch h
+    · rename_i vid; dsimp only at h
+      split at h
+      · split at h
+        · injection h with hp; exact (Prod.mk.inj hp).2.symm
+        · exact nomatch h
+      · split at h
+        · injection h with hp; exact (Prod.mk.inj hp).2.symm
+        · exact nomatch h
   | isShared x _ =>
     unfold lowerImpureLetValuePure at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
     cases hs : st.lookupBoundFVar x <;> rw [hs] at h
@@ -630,15 +647,22 @@ theorem lowerCallArgsWithErasedPure_mono (ctx : RealBridgeCtx) :
     | erased | type _ _ =>
       dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
       rcases freshVar_spec st .unit with ⟨_, hfvNext, hfvTy, _, _, _⟩
-      cases hr : lowerCallArgsWithErasedPure ctx (st.freshVar .unit).2 rest with
+      let st1' := if ctx.allowStage1DHeap then (st.freshVar .unit).2.setRawImm (st.freshVar .unit).1 .i8 else (st.freshVar .unit).2
+      have hst1'Next : st1'.nextVarId = (st.freshVar .unit).2.nextVarId := by
+        dsimp only [st1']; split <;> rfl
+      have hst1'Ty : ∀ u, st1'.getVarType u = (st.freshVar .unit).2.getVarType u := by
+        intro u
+        dsimp only [st1']
+        split <;> rfl
+      cases hr : lowerCallArgsWithErasedPure ctx st1' rest with
       | error _ => rw [hr] at h; exact nomatch h
       | ok pr =>
         rw [hr] at h; dsimp only at h; injection h with hp
         rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
-        rcases lowerCallArgsWithErasedPure_mono ctx rest (st.freshVar .unit).2 pr.2.2 pr.1 pr.2.1 hr with ⟨hnR, htR⟩
-        have hbase : st.nextVarId ≤ (st.freshVar .unit).2.nextVarId := by rw [hfvNext]; exact Nat.le_succ _
+        rcases lowerCallArgsWithErasedPure_mono ctx rest st1' pr.2.2 pr.1 pr.2.1 hr with ⟨hnR, htR⟩
+        have hbase : st.nextVarId ≤ st1'.nextVarId := by rw [hst1'Next, hfvNext]; exact Nat.le_succ _
         refine ⟨Nat.le_trans hbase hnR, fun u hu => ?_⟩
-        rw [htR u (Nat.lt_of_lt_of_le hu hbase), hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl
+        rw [htR u (Nat.lt_of_lt_of_le hu hbase), hst1'Ty u, hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl
     | fvar x =>
       dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
       cases ha : lowerRealArg ctx st (.fvar x) true with
@@ -728,16 +752,20 @@ theorem applyJpParamMapPure_mono (base : VarId) :
   | (fvarId, freshVid, pTy, argVid) :: rest, st, hbase, hmem => by
     dsimp only [applyJpParamMapPure]
     have hfvGe : base ≤ freshVid := (hmem (fvarId, freshVid, pTy, argVid) (.head _))
+    let rawImm' := match argVid.bind st.getRawImm? with
+      | some bty => (freshVid, bty) :: st.rawImm.filter (fun (v, _) => v != freshVid)
+      | none => st.rawImm.filter (fun (v, _) => v != freshVid)
     let st1 : RealBridgeState := { (st.setVarType freshVid pTy) with
       fvarMap := (fvarId, freshVid) :: st.fvarMap.filter (fun (f, _) => f != fvarId)
       activeCtor := st.activeCtor.filter (fun (v, _) => v != freshVid)
-      excluded := st.excluded.filter (fun (v, _) => v != freshVid) }
+      excluded := st.excluded.filter (fun (v, _) => v != freshVid)
+      rawImm := rawImm' }
     have hst1Next : st1.nextVarId = st.nextVarId := rfl
     rcases applyJpParamMapPure_mono base rest st1 (by rw [hst1Next]; exact hbase) (fun b hb => hmem b (.tail _ hb)) with ⟨hn, ht⟩
     refine ⟨hn.trans hst1Next, fun u hu => ?_⟩
-    rw [ht u hu]
-    change (st.setVarType freshVid pTy).getVarType u = st.getVarType u
-    rw [getVarType_setVarType, nat_beq_false (Nat.ne_of_lt (Nat.lt_of_lt_of_le hu hfvGe))]; rfl
+    exact (ht u hu).trans (by
+      change (st.setVarType freshVid pTy).getVarType u = st.getVarType u
+      rw [getVarType_setVarType, nat_beq_false (Nat.ne_of_lt (Nat.lt_of_lt_of_le hu hfvGe))]; rfl)
 
 
 /-- H3.2-C1a: `st1` extends `st` (more variables, earlier types unchanged). -/
@@ -757,9 +785,115 @@ theorem StMono.allocFresh (st : RealBridgeState) (x : Lean.FVarId) (ty : LNIRTyp
   refine ⟨by unfold RealBridgeState.allocFreshFVar; exact Nat.le_succ _, fun u hu => ?_⟩
   rw [getVarType_allocFresh, nat_beq_false (Nat.ne_of_lt hu)]; rfl
 
+/-- H3.2 Batch 2B (Slice 38, C9): `setRawImm` preserves `BridgeStateInv` unchanged. -/
+theorem bridgeInv_setRawImm (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+    (vid : VarId) (bty : LNIRType) (hinv : BridgeStateInv st lenv venv) :
+    BridgeStateInv (st.setRawImm vid bty) lenv venv :=
+  bridgeInv_ext st (st.setRawImm vid bty) lenv venv hinv (Nat.le_refl _) (fun _ _ => rfl) rfl (fun _ _ => rfl) rfl
+
+/-- H3.2 Batch 2B (Slice 38, C9): `clearRawImm` preserves `BridgeStateInv` unchanged. -/
+theorem bridgeInv_clearRawImm (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+    (vid : VarId) (hinv : BridgeStateInv st lenv venv) :
+    BridgeStateInv (st.clearRawImm vid) lenv venv :=
+  bridgeInv_ext st (st.clearRawImm vid) lenv venv hinv (Nat.le_refl _) (fun _ _ => rfl) rfl (fun _ _ => rfl) rfl
+
+/-- H3.2 Batch 2B (Slice 38, C9): `retIsHeapPtr` flag update preserves `BridgeStateInv` unchanged. -/
+theorem bridgeInv_retIsHeapPtr (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (b : Bool)
+    (hinv : BridgeStateInv st lenv venv) :
+    BridgeStateInv { st with retIsHeapPtr := b } lenv venv :=
+  bridgeInv_ext st { st with retIsHeapPtr := b } lenv venv hinv (Nat.le_refl _) (fun _ _ => rfl) rfl (fun _ _ => rfl) rfl
+
+theorem escapeBoxOnePure_mono (ctx : RealBridgeCtx) (st st1 : RealBridgeState)
+    (v v' : VarId) (b? : Option (VarId × VarId × LNIRType))
+    (h : escapeBoxOnePure ctx st v = .ok (v', b?, st1)) : StMono st st1 := by
+  unfold escapeBoxOnePure at h
+  cases hri : st.getRawImm? v with
+  | none =>
+    rw [hri] at h
+    injection h with hp
+    rcases Prod.mk.inj hp with ⟨_, hp2⟩
+    rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+    exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
+  | some bty =>
+    rw [hri] at h; dsimp only at h
+    cases hcls : boxScalarClassOk ctx.arch bty <;> simp only [hcls, ↓reduceIte, Bool.false_eq_true] at h
+    · exact nomatch h
+    · injection h with hp; rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+      exact StMono.freshVar st .objPtr
+
+theorem escapeBoxListPure_mono (ctx : RealBridgeCtx) :
+    ∀ (vs : List VarId) (st st1 : RealBridgeState) (vs' : List VarId) (bs : List (VarId × VarId × LNIRType)),
+      escapeBoxListPure ctx st vs = .ok (vs', bs, st1) → StMono st st1
+  | [], st, st1, _, _, h => by
+    injection h with hp; rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+    exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
+  | v :: rest, st, st1, _, _, h => by
+    unfold escapeBoxListPure at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+    cases h1 : escapeBoxOnePure ctx st v with
+    | error _ => rw [h1] at h; exact nomatch h
+    | ok p1 =>
+      rw [h1] at h; rcases p1 with ⟨v', b?, stM⟩; dsimp only at h
+      cases h2 : escapeBoxListPure ctx stM rest with
+      | error _ => rw [h2] at h; exact nomatch h
+      | ok p2 =>
+        rw [h2] at h; dsimp only at h; injection h with hp
+        rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+        exact (escapeBoxOnePure_mono ctx st stM v v' b? h1).trans
+          (escapeBoxListPure_mono ctx rest stM p2.2.2 p2.1 p2.2.1 h2)
+
+theorem escapeBoxCallArgsPure_mono (ctx : RealBridgeCtx) :
+    ∀ (vs : List VarId) (abi : List (Bool × Bool)) (st st1 : RealBridgeState)
+      (vs' : List VarId) (bs : List (VarId × VarId × LNIRType)) (decs : List (VarId × VarId)),
+      escapeBoxCallArgsPure ctx st vs abi = .ok (vs', bs, decs, st1) → StMono st st1
+  | [], [], st, st1, _, _, _, h => by
+    injection h with hp; rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, hp3⟩
+    rcases Prod.mk.inj hp3 with ⟨_, rfl⟩; exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
+  | [], _ :: _, _, _, _, _, _, h => nomatch h
+  | _ :: _, [], _, _, _, _, _, h => nomatch h
+  | v :: rest, (isPtr, isBor) :: abiRest, st, st1, _, _, _, h => by
+    unfold escapeBoxCallArgsPure at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+    cases isPtr with
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte] at h
+      cases hr : escapeBoxCallArgsPure ctx st rest abiRest with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok pr =>
+        rw [hr] at h; dsimp only at h; injection h with hp
+        rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, hp3⟩
+        rcases Prod.mk.inj hp3 with ⟨_, rfl⟩
+        exact escapeBoxCallArgsPure_mono ctx rest abiRest st pr.2.2.2 pr.1 pr.2.1 pr.2.2.1 hr
+    | true =>
+      simp only [↓reduceIte] at h
+      cases h1 : escapeBoxOnePure ctx st v with
+      | error _ => rw [h1] at h; exact nomatch h
+      | ok p1 =>
+        rw [h1] at h; rcases p1 with ⟨v', b?, stM⟩; dsimp only at h
+        have hmd : StMono stM (allocBorrowedBoxDec isBor stM b?).2 := by
+          unfold allocBorrowedBoxDec
+          cases b? with
+          | none => exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
+          | some t =>
+            rcases t with ⟨b, _, bty⟩
+            cases hcond : (isBor && isHeapBoxScalarTy bty) with
+            | false =>
+              simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+              exact ⟨Nat.le_refl _, fun _ _ => rfl⟩
+            | true =>
+              simp only [hcond, ↓reduceIte]
+              rcases freshVar_spec stM .unit with ⟨_, hN, hT, -⟩
+              exact ⟨by rw [hN]; exact Nat.le_succ _, fun u hu => by rw [hT u, nat_beq_false (Nat.ne_of_lt hu)]; rfl⟩
+        cases hr : escapeBoxCallArgsPure ctx (allocBorrowedBoxDec isBor stM b?).2 rest abiRest with
+        | error _ => rw [hr] at h; exact nomatch h
+        | ok pr =>
+          rw [hr] at h; dsimp only at h; injection h with hp
+          rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, hp3⟩
+          rcases Prod.mk.inj hp3 with ⟨_, rfl⟩
+          exact ((escapeBoxOnePure_mono ctx st stM v v' b? h1).trans hmd).trans
+            (escapeBoxCallArgsPure_mono ctx rest abiRest (allocBorrowedBoxDec isBor stM b?).2 pr.2.2.2 pr.1 pr.2.1 pr.2.2.1 hr)
+
 theorem lowerClosureArgsPure_mono (ctx : RealBridgeCtx) :
     ∀ (args : List (Lean.Compiler.LCNF.Arg .impure)) (st st1 : RealBridgeState)
-      (vs : List VarId) (bs : List (VarId × VarId)),
+      (vs : List VarId) (bs : List (Option VarId × VarId × VarId × LNIRType)),
       lowerClosureArgsPure ctx st args = .ok (vs, bs, st1) → StMono st st1
   | [], st, st1, _, _, h => by
     injection h with hp; rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
@@ -784,12 +918,17 @@ theorem lowerClosureArgsPure_mono (ctx : RealBridgeCtx) :
         rw [ha] at h; rcases pa with ⟨v0, stA⟩
         have hstA := lowerRealArg_st_eq ctx st stA (.fvar x) true v0 ha; subst stA
         dsimp only at h
-        cases hr : lowerClosureArgsPure ctx st rest with
-        | error _ => rw [hr] at h; exact nomatch h
-        | ok pr =>
-          rw [hr] at h; dsimp only at h; injection h with hp
-          rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
-          exact lowerClosureArgsPure_mono ctx rest st pr.2.2 pr.1 pr.2.1 hr
+        cases hb : escapeBoxOnePure ctx st v0 with
+        | error _ => rw [hb] at h; exact nomatch h
+        | ok pb =>
+          rw [hb] at h; rcases pb with ⟨v', b?, stM⟩; dsimp only at h
+          cases hr : lowerClosureArgsPure ctx stM rest with
+          | error _ => rw [hr] at h; exact nomatch h
+          | ok pr =>
+            rw [hr] at h; dsimp only at h; injection h with hp
+            rcases Prod.mk.inj hp with ⟨_, hp2⟩; rcases Prod.mk.inj hp2 with ⟨_, rfl⟩
+            exact (escapeBoxOnePure_mono ctx st stM v0 v' b? hb).trans
+              (lowerClosureArgsPure_mono ctx rest stM pr.2.2 pr.1 pr.2.1 hr)
 
 theorem papSetSlotsPure_mono : ∀ (vs : List VarId) (st : RealBridgeState) (i : Nat),
     StMono st (papSetSlotsPure st i vs).2
@@ -797,6 +936,40 @@ theorem papSetSlotsPure_mono : ∀ (vs : List VarId) (st : RealBridgeState) (i :
   | _ :: rest, st, i => by
     unfold papSetSlotsPure
     exact ((StMono.freshVar _ _).trans (StMono.freshVar _ _)).trans (papSetSlotsPure_mono rest _ _)
+
+theorem lowerClosureApplyChunksPure_mono (ctx : RealBridgeCtx) (fvarId : Lean.FVarId) (ty : LNIRType) :
+    ∀ (chunks : List (List VarId)) (st st1 : RealBridgeState) (curFn : VarId)
+      (wrap : LNIRCode → LNIRCode),
+      lowerClosureApplyChunksPure ctx st curFn fvarId ty chunks = .ok (wrap, st1) →
+      st.nextVarId < st1.nextVarId ∧ StMono st st1
+  | [], _, _, _, _, h => by
+    simp [lowerClosureApplyChunksPure, MonadExcept.throw, MonadExceptOf.throw, throwThe, throw] at h
+  | [lastChunk], st, st1, curFn, wrap, h => by
+    unfold lowerClosureApplyChunksPure at h
+    dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe,
+      throw] at h
+    cases hs : ctx.findLocalCallee? (closureApplyCallee lastChunk.length) with
+    | none => rw [hs] at h; exact nomatch h
+    | some sym =>
+      rw [hs] at h; dsimp only at h
+      injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
+      exact ⟨by unfold RealBridgeState.allocFreshFVar; exact Nat.lt_succ_self _, StMono.allocFresh _ _ _⟩
+  | chunk :: c2 :: rest, st, st1, curFn, wrap, h => by
+    unfold lowerClosureApplyChunksPure at h
+    dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe,
+      throw] at h
+    cases hs : ctx.findLocalCallee? (closureApplyCallee chunk.length) with
+    | none => rw [hs] at h; exact nomatch h
+    | some sym =>
+      rw [hs] at h; dsimp only at h
+      cases hr : lowerClosureApplyChunksPure ctx (st.freshVar .objPtr).2 (st.freshVar .objPtr).1 fvarId ty (c2 :: rest) with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok pr =>
+        rw [hr] at h; dsimp only at h
+        injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
+        have hm := lowerClosureApplyChunksPure_mono ctx fvarId ty (c2 :: rest) _ pr.2 _ pr.1 hr
+        have hf := StMono.freshVar st .objPtr
+        exact ⟨Nat.lt_of_le_of_lt hf.1 hm.1, hf.trans hm.2⟩
 
 theorem lowerClosureApplyPure_mono (ctx : RealBridgeCtx) (st st1 : RealBridgeState) (f : Lean.FVarId)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) (x : Lean.FVarId) (ty : LNIRType)
@@ -806,12 +979,30 @@ theorem lowerClosureApplyPure_mono (ctx : RealBridgeCtx) (st st1 : RealBridgeSta
   unfold lowerClosureApplyPure at h
   dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe,
     throw] at h
-  repeat' (first | contradiction | split at h)
-  rename_i pa ha
-  injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
-  have hm := lowerClosureArgsPure_mono ctx args st pa.2.2 pa.1 pa.2.1 ha
-  refine ⟨Nat.lt_of_le_of_lt hm.1 ?_, hm.trans (StMono.allocFresh _ _ _)⟩
-  unfold RealBridgeState.allocFreshFVar; exact Nat.lt_succ_self _
+  cases hemp : args.isEmpty <;> simp only [hemp, ↓reduceIte, Bool.false_eq_true] at h
+  · cases hty : isHeapPtrType ty <;> simp only [hty, Bool.not_false, Bool.not_true, ↓reduceIte,
+      Bool.false_eq_true] at h
+    · exact nomatch h
+    cases hb : st.lookupBoundFVar f with
+    | error _ => rw [hb] at h; exact nomatch h
+    | ok fv =>
+      rw [hb] at h; dsimp only at h
+      cases hfty : isHeapPtrType (st.getVarType fv) <;> simp only [hfty, Bool.not_false, Bool.not_true,
+        ↓reduceIte, Bool.false_eq_true] at h
+      · exact nomatch h
+      cases ha : lowerClosureArgsPure ctx st args with
+      | error _ => rw [ha] at h; exact nomatch h
+      | ok pa =>
+        rw [ha] at h; dsimp only at h
+        cases hc : lowerClosureApplyChunksPure ctx pa.2.2 fv x ty (chunkArgs16 pa.1) with
+        | error _ => rw [hc] at h; exact nomatch h
+        | ok pc =>
+          rw [hc] at h; dsimp only at h
+          injection h with hp; rcases Prod.mk.inj hp with ⟨_, rfl⟩
+          have hm1 := lowerClosureArgsPure_mono ctx args st pa.2.2 pa.1 pa.2.1 ha
+          have hm2 := lowerClosureApplyChunksPure_mono ctx x ty (chunkArgs16 pa.1) pa.2.2 pc.2 fv pc.1 hc
+          exact ⟨Nat.lt_of_le_of_lt hm1.1 hm2.1, hm1.trans hm2.2⟩
+  · exact nomatch h
 
 theorem lowerPapPure_mono (ctx : RealBridgeCtx) (st st1 : RealBridgeState) (fn : Lean.Name)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) (x : Lean.FVarId) (ty : LNIRType)

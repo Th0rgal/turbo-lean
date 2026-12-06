@@ -447,37 +447,60 @@ theorem lowerImpureLetValuePure_sound (ctx : RealBridgeCtx) (st : RealBridgeStat
     dsimp only [lowerImpureLetValuePure] at h_lower; exact nomatch h_lower
   | proj _ _ _ h | const _ _ _ h => cases h
   | box _ x _ =>
-    dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
+    dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+      MonadExcept.throw, MonadExceptOf.throw, throwThe] at h_lower
     dsimp only [evalLetValue] at h_eval
     cases hb : st.lookupBoundFVar x with
     | error _ => rw [hb] at h_lower; exact nomatch h_lower
     | ok vid =>
       rw [hb] at h_lower; dsimp only at h_lower
-      cases hok : (isUnboxedScalarOrTuple (st.getVarType vid) || isHeapPtrType (st.getVarType vid))
-      · rw [hok] at h_lower; exact nomatch h_lower
-      · rw [hok] at h_lower; simp only [↓reduceIte] at h_lower
-        injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
-        rcases lookupBoundFVar_inv st lenv venv x vid hinv hb with ⟨_, _, ⟨val, hvalL, hvalV⟩, htyL, _⟩
-        rw [hvalL] at h_eval; injection h_eval with hp2
-        rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
-        exact ⟨rfl, evalExpr_scalar venv hst (.var vid) val (evalScalar_var venv vid val hvalV),
-          by simp [inferImpureRhsTypePure, htyL], fun _ _ _ hc => nomatch hc⟩
+      rcases lookupBoundFVar_inv st lenv venv x vid hinv hb with ⟨_, _, ⟨val, hvalL, hvalV⟩, htyL, _⟩
+      rw [hvalL] at h_eval; injection h_eval with hp2
+      rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
+      cases h1 : (isUnboxedScalarOrTuple (st.getVarType vid) || lnirTypeEq (st.getVarType vid) .f32)
+      · rw [h1] at h_lower; simp only [Bool.false_eq_true, ↓reduceIte] at h_lower
+        cases h2 : isHeapPtrType (st.getVarType vid)
+        · rw [h2] at h_lower; exact nomatch h_lower
+        · rw [h2] at h_lower; simp only [↓reduceIte] at h_lower
+          injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+          exact ⟨rfl, evalExpr_scalar venv hst (.var vid) val (evalScalar_var venv vid val hvalV),
+            by simp [inferImpureRhsTypePure, htyL], fun _ _ _ hc => nomatch hc⟩
+      · rw [h1] at h_lower; simp only [↓reduceIte] at h_lower
+        cases hcls : boxScalarClassOk ctx.arch (st.getVarType vid)
+        · rw [hcls] at h_lower; exact nomatch h_lower
+        · rw [hcls] at h_lower; simp only [↓reduceIte] at h_lower
+          injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+          exact ⟨rfl, evalExpr_scalar venv hst (.var vid) val (evalScalar_var venv vid val hvalV),
+            by simp [inferImpureRhsTypePure, htyL], fun _ _ _ hc => nomatch hc⟩
   | unbox x _ =>
-    dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
+    dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure,
+      MonadExcept.throw, MonadExceptOf.throw, throwThe] at h_lower
     dsimp only [evalLetValue] at h_eval
     cases hb : st.lookupBoundFVar x with
     | error _ => rw [hb] at h_lower; exact nomatch h_lower
     | ok vid =>
       rw [hb] at h_lower; dsimp only at h_lower
-      cases hok : (isUnboxedScalarOrTuple (st.getVarType vid) || isHeapPtrType (st.getVarType vid))
-      · rw [hok] at h_lower; exact nomatch h_lower
-      · rw [hok] at h_lower; simp only [↓reduceIte] at h_lower
-        injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
-        rcases lookupBoundFVar_inv st lenv venv x vid hinv hb with ⟨_, _, ⟨val, hvalL, hvalV⟩, htyL, _⟩
-        rw [hvalL] at h_eval; injection h_eval with hp2
-        rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
-        exact ⟨rfl, evalExpr_scalar venv hst (.var vid) val (evalScalar_var venv vid val hvalV),
-          by simp [inferImpureRhsTypePure, htyL], fun _ _ _ hc => nomatch hc⟩
+      rcases lookupBoundFVar_inv st lenv venv x vid hinv hb with ⟨_, _, ⟨val, hvalL, hvalV⟩, htyL, _⟩
+      rw [hvalL] at h_eval; injection h_eval with hp2
+      rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩; rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
+      cases hp : isPtrSlotType (st.getVarType vid)
+      · rw [hp] at h_lower; simp only [Bool.false_eq_true, ↓reduceIte] at h_lower
+        cases h1 : (isUnboxedScalarOrTuple (st.getVarType vid) || lnirTypeEq (st.getVarType vid) .f32)
+        · rw [h1] at h_lower; exact nomatch h_lower
+        · rw [h1] at h_lower; simp only [↓reduceIte] at h_lower
+          injection h_lower with hpeq; rcases Prod.mk.inj hpeq with ⟨rfl, rfl⟩
+          exact ⟨rfl, evalExpr_scalar venv hst (.var vid) val (evalScalar_var venv vid val hvalV),
+            by simp [inferImpureRhsTypePure, htyL], fun _ _ _ hc => nomatch hc⟩
+      · rw [hp] at h_lower; simp only [↓reduceIte] at h_lower
+        cases hcls : boxScalarClassOk ctx.arch rawTy
+        · rw [hcls] at h_lower; exact nomatch h_lower
+        · rw [hcls] at h_lower; simp only [↓reduceIte] at h_lower
+          injection h_lower with hpeq; rcases Prod.mk.inj hpeq with ⟨rfl, rfl⟩
+          have hnotUnb : isUnboxedScalarOrTuple (st.getVarType vid) = false := by
+            cases hvt : st.getVarType vid <;> rw [hvt] at hp <;> first | rfl | cases hp
+          refine ⟨rfl, ?_, ?_, fun _ _ _ hc => nomatch hc⟩
+          · dsimp only [evalExpr]; rw [hvalV]
+          · simp [inferImpureRhsTypePure, htyL, hnotUnb]
   | reset _ x _ =>
     dsimp only [lowerImpureLetValuePure, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
     dsimp only [evalLetValue] at h_eval
