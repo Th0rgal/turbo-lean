@@ -242,7 +242,9 @@ theorem lowerLocalCall_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx)
                         rcases hd with ⟨f0, v0⟩; dsimp only [List.filter]
                         cases hf0 : (f0 != fvarId)
                         · have heq : f0 = fvarId := by revert hf0; simp [bne]
-                          subst heq; dsimp only [List.find?]; rw [hne]; exact ihtl
+                          subst heq
+                          dsimp only [List.find?]
+                          rw [hne]; exact ihtl
                         · dsimp only [List.find?]
                           cases (f0 == x) with
                           | false => exact ihtl

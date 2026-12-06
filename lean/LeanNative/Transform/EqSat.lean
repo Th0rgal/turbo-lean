@@ -228,6 +228,14 @@ partial def inlineLocalHelperCallsM (helpers : List LNIRDecl)
     let ty' := match tupleAliases.lookup cv with | some (.tuple fs) => fs[idx]?.getD ty | _ => ty
     let unboxed' := if ty'.isUnboxedScalar then dst :: unboxedVars else unboxedVars
     return .letBind dst ty' val' (← inlineLocalHelperCallsM helpers tupleAliases unboxed' k)
+  | .letBind dst ty (.unboxScalar bv bty) k => do
+    if unboxedVars.contains bv && (tupleAliases.lookup bv).isNone then
+      let ty' := if ty == .objPtr || ty == .taggedPtr then bty else ty
+      let unboxed' := if ty'.isUnboxedScalar || ty' matches (.tuple _) then dst :: unboxedVars else unboxedVars
+      return .letBind dst ty' (.scalar (.var bv)) (← inlineLocalHelperCallsM helpers tupleAliases unboxed' k)
+    else
+      let unboxed' := if ty.isUnboxedScalar then dst :: unboxedVars else unboxedVars
+      return .letBind dst ty (.unboxScalar bv bty) (← inlineLocalHelperCallsM helpers tupleAliases unboxed' k)
   | .incRef ov c k => do
     if (tupleAliases.lookup ov).isSome || unboxedVars.contains ov then
       inlineLocalHelperCallsM helpers tupleAliases unboxedVars k
