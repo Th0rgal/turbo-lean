@@ -37,7 +37,7 @@ which are explicit **expected failures** (**XFAIL**). The 5b PR (#300) flips 19 
 
 ### Model vs. runtime
 
-The model's `rc` and exclusivity are abstractions of the Lean 4.35.0 runtime (`lean.h`), not copies of it:
+The model's `rc` and exclusivity are abstractions of the Lean 4.36.0 runtime (`lean.h`), not copies of it:
 
 * **`rc == 0`.** In the model, `rc o == 0` means freed (or never allocated), and every access is `useAfterFree`.
   In the runtime, `m_rc == 0` is a **live persistent** object (compacted region / `lean_mark_persistent`), and
@@ -64,7 +64,7 @@ The model's `rc` and exclusivity are abstractions of the Lean 4.35.0 runtime (`l
    * `ctorGetScalar o i ty` reads `scalarFields[i]`. If `i ≥ |scalarFields|` the result is `.error (.outOfBounds …)`.
      Index `i` never counts object slots.
    * Reading through a freed object (`rc o == 0`) is `.error (.useAfterFree o)`.
-2. Mapping to the Lean runtime (`lean.h`, `getCtorLayout`, v4.35.0). A ctor with `n` object slots,
+2. Mapping to the Lean runtime (`lean.h`, `getCtorLayout`, v4.36.0). A ctor with `n` object slots,
    `u` `usize` slots and scalar area `ssize` is laid out as `[n × lean_object*][u × size_t][scalars]`.
    Each non-`usize` scalar field `i` sits at byte offset `off_i` relative to the end of the `usize` area
    (Lean assigns wider scalars lower offsets).
@@ -83,7 +83,7 @@ The model's `rc` and exclusivity are abstractions of the Lean 4.35.0 runtime (`l
 
 1. Representation. The abstract value and its physical representation are separate. The semantics
    (`boxScalar`, `unboxScalar`, `lean_native_box_u64`) treats boxing as the identity on the abstract scalar.
-   The emitter must pick the physical box from the **type**, exactly as Lean 4.35.0 does
+   The emitter must pick the physical box from the **type**, exactly as Lean 4.36.0 does
    (`ImpureType.Lean.Expr.boxOpName` in `LCNF/EmitC.lean`; `lean.h`):
 
    | Lean type | LNIR type | box op | physical representation (64-bit) |

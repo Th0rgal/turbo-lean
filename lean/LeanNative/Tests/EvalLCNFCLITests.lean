@@ -213,19 +213,26 @@ end EvalLCNFReviewWitness
 -- 6b. Environment-level B1 check: inspect every constant compiled from `EvalLCNFCLI` directly so
 --     no `@[implemented_by ...]` / `attribute [implemented_by ...]` spelling can bypass the gate.
 --     Only the compiler-synthesized `unsafe_impl_*` auxiliary created for `unsafe Lean.enableInitializersExecution`
---     inside `withElaboratedSnippet` is permitted to carry an internal `implemented_by` entry.
+--     inside `withElaboratedSnippet`, and the Lean v4.36 derived `<Ind>.ctorIdx` pair
+--     (`@[implemented_by <Ind>.ctorIdx._impl]`, `Lean.Meta.Constructions.CtorIdx`), are
+--     permitted to carry an internal `implemented_by` entry.
 #eval show Lean.CoreM Unit from do
   let env ← Lean.getEnv
   let some modIdx := env.getModuleIdx? `LeanNative.Driver.EvalLCNFCLI
     | throwError "B1: LeanNative.Driver.EvalLCNFCLI not found in environment"
   let modData := env.header.moduleData[modIdx.toNat]!
   for c in modData.constNames do
-    if (Lean.Compiler.getImplementedBy? env c).isSome then
+    if let some tgt := Lean.Compiler.getImplementedBy? env c then
       let isInitAux :=
         match c with
         | .str p s => p == ``withElaboratedSnippet && s.startsWith "unsafe_impl_"
         | _ => false
-      if !isInitAux then
+      -- Lean v4.36 auto-derives `<Ind>.ctorIdx` with the compiler-synthesized pair
+      -- `@[implemented_by <Ind>.ctorIdx._impl]` (`Lean.Meta.Constructions.CtorIdx`); admit
+      -- exactly that pair and nothing else.
+      let isDerivedCtorIdx :=
+        (Lean.isCtorIdxCore? env c).isSome && tgt == Lean.Name.mkStr c "_impl"
+      if !isInitAux && !isDerivedCtorIdx then
         throwError "B1: driver declaration `{c}` declares `@[implemented_by]`; the hygiene gate refuses it"
 
 -- Comment-stripping unit guards for the B1 source scan: comments are ignored while real attributes

@@ -9,7 +9,7 @@ import LeanNative.Proofs.RealLCNFBridge.ClosureStep
   `lean_alloc_closure(funId, k, 0)` with no `lean_closure_set`; the declaration theorems of
   H3.2-C1a (`lowerRealLCNFDecl_sound_closure`, `…_nat_arr_closure`) cover it unchanged, since
   `lowerPap_sound` never relied on `0 < n`. A saturated `pap` (`n = k`) and a zero-arity target are
-  still rejected by the lowering and by `allocClosureRaw` (`lean.h:957`).
+  still rejected by the lowering and by `allocClosureRaw` (`lean.h:974`).
 * `pap F._boxed` for a local `F` allocates the closure of `F`'s own `funId` and arity, whose code
   pointer is the LNIR wrapper `closureBoxedSym funId` (`Proofs/RealLCNFBridge/BoxedWrapper.lean`).
   An external `._boxed` target stays fail-closed.

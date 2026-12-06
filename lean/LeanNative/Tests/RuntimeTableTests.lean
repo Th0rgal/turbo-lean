@@ -35,7 +35,7 @@ theorem near_miss_absent :
 
 theorem every_entry_member : RtSym.all.all (inRuntimeTable ·.sym) = true := by decide
 
-/-! ## ABI signatures (`lean.h`, v4.35.0) -/
+/-! ## ABI signatures (`lean.h`, v4.36.0) -/
 
 theorem ctorSet_sig : RtSym.ctorSet.sig = ⟨[.borrowed, .scalar .uint, .owned], .void⟩ := rfl
 

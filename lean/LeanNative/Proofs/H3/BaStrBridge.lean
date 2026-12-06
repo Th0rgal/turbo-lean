@@ -231,7 +231,7 @@ theorem baStr_ownership_mutant_rejected :
     baStrCalleeAdmit? ``ByteArray.push (.runtimeTable "lean_byte_array_push")
       (some [(false, true), (false, false)]) = none ∧
       baStrCalleeAdmit? ``String.toUTF8 (.runtimeTable "lean_string_to_utf8")
-        (some [(false, false)]) = none ∧
+        (some [(false, true)]) = none ∧
       baStrCalleeAdmit? ``ByteArray.validateUTF8 (.runtimeTable "lean_string_validate_utf8")
         (some [(false, false)]) = none ∧
       baStrCalleeAdmit? ``ByteArray.set! (.runtimeTable "lean_byte_array_set")
@@ -246,7 +246,7 @@ theorem baStr_symbol_mutant_rejected :
     baStrCalleeAdmit? ``ByteArray.push (.externNotInTable "lean_byte_array_push")
       (some [(false, false), (false, false)]) = none ∧
       baStrCalleeAdmit? ``String.toUTF8 (.runtimeTable "lean_string_validate_utf8")
-        (some [(false, true)]) = none ∧
+        (some [(false, false)]) = none ∧
       baStrCalleeAdmit? ``ByteArray.isEmpty (.runtimeTable "lean_byte_array_is_empty")
         (some [(false, true)]) = none ∧
       baStrCalleeAdmit? ``String.ofByteArray .leanBody
@@ -276,7 +276,7 @@ theorem baStr_admit_exact :
     baStrCalleeAdmit? ``ByteArray.push (.runtimeTable "lean_byte_array_push")
       (some [(false, false), (false, false)]) = some "lean_native_rt_byte_array_push" ∧
       baStrCalleeAdmit? ``String.toUTF8 (.runtimeTable "lean_string_to_utf8")
-        (some [(false, true)]) = some "lean_native_rt_string_to_utf8" ∧
+        (some [(false, false)]) = some "lean_native_rt_string_to_utf8" ∧
       baStrCalleeAdmit? ``ByteArray.copySlice (.runtimeTable "lean_byte_array_copy_slice")
         (some [(false, true), (false, false), (false, false), (false, false), (false, false), (false, false)]) =
         some "lean_native_rt_byte_array_copy_slice" ∧

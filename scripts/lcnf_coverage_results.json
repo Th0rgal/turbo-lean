@@ -1,25 +1,25 @@
 {
   "corpora": {
     "c1_corpus": {
-      "lowered_unproved": 2583,
-      "proved": 1099,
+      "lowered_unproved": 2580,
+      "proved": 1089,
       "rejected": 17,
       "rejected_not_lowered": 2,
       "rejected_not_lowered_reason": "mutual_cycle",
-      "total_declarations": 3699
+      "total_declarations": 3686
     },
     "external_batteries": {
-      "lowered_unproved": 1060,
-      "proved": 59,
-      "rejected": 9539,
-      "rejected_not_lowered": 211,
+      "lowered_unproved": 2779,
+      "proved": 2045,
+      "rejected": 5014,
+      "rejected_not_lowered": 205,
       "rejected_not_lowered_reason": "mutual_cycle",
-      "total_declarations": 10658
+      "total_declarations": 9838
     },
     "std_init_and_c2": {
-      "lowered_unproved": 396,
+      "lowered_unproved": 395,
       "proved": 157,
-      "rejected": 1252,
+      "rejected": 1248,
       "rejected_not_lowered": 0,
       "rejected_not_lowered_reason": "mutual_cycle",
       "subcorpora": {
@@ -32,48 +32,58 @@
           "total_declarations": 32
         },
         "std_init_data": {
-          "lowered_unproved": 377,
+          "lowered_unproved": 376,
           "proved": 144,
-          "rejected": 1252,
+          "rejected": 1248,
           "rejected_not_lowered": 0,
           "rejected_not_lowered_reason": "mutual_cycle",
-          "total_declarations": 1773
+          "total_declarations": 1768
         }
       },
-      "total_declarations": 1805
+      "total_declarations": 1800
     }
   },
   "external_batteries": {
-    "commit_sha": "66e469188fe07963e5cf666c7d4433f45b8131c5",
-    "measured_source_commit": "85e5fd679ba9b5a52cf338a02ef5168c6b064bf5",
-    "module_count": 195,
+    "commit_sha": "b4b25a3886a16daacaf6615c2eea7170a6e8f458",
+    "measured_source_commit": "4a2fcc036c9a1b2ee58ee066cbf4a3634a07ff2a",
+    "module_count": 187,
     "rejection_blockers": {
-      "Non-borrowed slice parameter `_` in `_` requires borrow (@&)": 9,
-      "Unknown constructor `_`": 16,
-      "Unsupported cases scrutinee type `_`": 312,
-      "Unsupported constructor `_`": 367,
-      "Unsupported external or non-scalar call `_` in Stage 1B": 128,
-      "Unsupported heap field mutation in Stage 1B": 23,
-      "Unsupported non-scalar argument of type `_`": 1568,
-      "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)": 721,
-      "Unsupported non-scalar return type of `_` type `_` (lowered as `_`)": 251,
-      "Unsupported parameter `_` of `_` type `_` (runtime Nat, tagged object, or function/closure type)": 492,
-      "Unsupported partial application (`_`) in Stage 1B": 915,
-      "Unsupported payload-carrying constructor `_` in Stage 1B": 776,
-      "Unsupported return type of `_` type `_` (runtime Nat, tagged object, or function/closure type)": 5,
-      "Unsupported scalar projection on `_` in Stage 1B": 24,
-      "Unsupported signed integer type (`_` / `_`) in `_`": 326,
-      "internal bridge error: unintercepted isShared": 94,
-      "mutual_cycle": 211,
-      "unsupported erased runtime argument in pure core": 628,
-      "unsupported higher-order fvar call": 254,
-      "unsupported self-tail recursion in _: no qualified loop lowering": 574,
-      "unsupported string literal": 1845
+      "Non-borrowed slice parameter `_` in `_` requires borrow (@&)": 7,
+      "Unknown constructor `_`": 4,
+      "Unsupported `_` declaration `_` in Stage 1B": 17,
+      "Unsupported cases scrutinee type `_`": 204,
+      "Unsupported constructor `_`": 39,
+      "Unsupported external or non-scalar call `_` in Stage 1B": 258,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 135974 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 164209 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 196306 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 236501575 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 287667 LCNF nodes (budget 100000)": 2,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 429472 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 457796 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 549977793 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 6869514 LCNF nodes (budget 100000)": 1,
+      "Unsupported join-point expansion in `_`: inlining every jump yields 979035 LCNF nodes (budget 100000)": 1,
+      "Unsupported non-scalar argument of type `_`": 2087,
+      "Unsupported non-scalar parameter `_` of `_` type `_` (lowered as `_`)": 313,
+      "Unsupported non-scalar return type of `_` type `_` (lowered as `_`)": 146,
+      "Unsupported parameter `_` of `_` type `_` (function/closure type)": 220,
+      "Unsupported partial application (`_`) in Stage 1B": 850,
+      "Unsupported payload-carrying constructor `_` in Stage 1B": 25,
+      "Unsupported runtime call `_`: scalar `_` (the result is unboxed)": 1,
+      "Unsupported runtime call `_`: the default is not a guaranteed `_` (only a `_` or `_` literal is admitted)": 11,
+      "Unsupported scalar projection on `_` in Stage 1B": 4,
+      "Unsupported scalar projection: constructor of the heap object is not statically known (C1.2)": 4,
+      "Unsupported signed integer type (`_` / `_`) in `_`": 17,
+      "internal bridge error: unintercepted isShared": 20,
+      "mutual_cycle": 205,
+      "unsupported erased runtime argument in pure core": 336,
+      "unsupported higher-order fvar call": 235
     },
     "repository": "https://github.com/leanprover-community/batteries.git"
   },
-  "measured_source_commit": "0e0488332d697e6f32828e759b6207318d903e85",
+  "measured_source_commit": "2af06ff9697d8eeff86efdedb8dfbe3bc553cdc9",
   "measured_source_commit_note": "`measured_source_commit` is the commit of the tree the measurement was taken from (recorded when `--write-results` ran, i.e. the parent of the commit that updates this file).",
   "schemaVersion": "turbo-lean-lcnf-coverage-results-v1",
-  "toolchain": "leanprover/lean4:v4.35.0"
+  "toolchain": "leanprover/lean4:v4.36.0"
 }

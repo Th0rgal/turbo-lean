@@ -517,8 +517,8 @@ def find_lean_binary() -> str | None:
     # `clang_probe.toolchain_bin_candidates`), not a hardcoded version literal,
     # so a toolchain bump cannot silently strand this picker on the old pin.
     for cand in [
-        shutil.which("lean"),
         *clang_probe.toolchain_bin_candidates("lean"),
+        shutil.which("lean"),
     ]:
         if cand and Path(cand).is_file() and os.access(cand, os.X_OK):
             try:
@@ -530,6 +530,30 @@ def find_lean_binary() -> str | None:
             except (OSError, subprocess.SubprocessError):
                 continue
     return None
+
+
+def lean_toolchain_env(lean_bin: str | None = None) -> dict[str, str]:
+    """Environment pinning `ELAN_TOOLCHAIN` and `LEAN_SYSROOT` to `lean/lean-toolchain`."""
+    env = dict(os.environ)
+    tc = clang_probe.pinned_toolchain_channel()
+    if tc:
+        env["ELAN_TOOLCHAIN"] = tc
+    lb = lean_bin or find_lean_binary()
+    if lb:
+        try:
+            prefix = subprocess.run(
+                [lb, "--print-prefix"],
+                cwd=ROOT / "lean",
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            if prefix:
+                env["LEAN_SYSROOT"] = prefix
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return env
 
 
 def find_clang_binary() -> str | None:
@@ -934,8 +958,10 @@ def run_three_way_batch(
 
         # 2. Engine 2: Frontend Lowering (`lean-native emit-lnir --wire`) + `eval-lnir --batch-json` + `validate-tv`
         wire_path = tmpdir / "batch.lnir"
+        lean_env = lean_toolchain_env(lean_bin)
         subprocess.run(
             [full_bin, "emit-lnir", "--wire", str(lean_file), "-o", str(wire_path)],
+            env=lean_env,
             check=True,
             capture_output=True,
             text=True,
@@ -1208,8 +1234,10 @@ def run_alias_batch(
             stock_obs[0]["ret"] = u64(stock_obs[0]["ret"] ^ 1)
 
         wire_path = tmpdir / "alias_batch.lnir"
+        lean_env = lean_toolchain_env(lean_bin)
         subprocess.run(
             [full_bin, "emit-lnir", "--wire", "--allow-rc-adt", str(lean_file), "-o", str(wire_path)],
+            env=lean_env,
             check=True, capture_output=True, text=True,
         )
         tv_out = subprocess.run(

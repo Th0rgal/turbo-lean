@@ -80,7 +80,7 @@ def s37LocalExport (x : Option Nat) : Option Nat := x
   some (IO.FS.Handle.read h)
 
 /-- Excluded Batch 2B & standing H3 negative fixtures (MUST stay rejected). -/
-@[noinline] def s37ExclStringToList (s : String) : List Char := s.toList
+@[noinline] def s37ExclNatLog2 (n : Nat) : Nat := Nat.log2 n
 @[noinline] def s37ExclBaMk (a : Array UInt8) : ByteArray := ByteArray.mk a
 @[noinline] def s37ExclBaData (b : ByteArray) : Array UInt8 := b.data
 @[noinline] def s37ExclStRef (n : Nat) : BaseIO Nat := do
@@ -236,7 +236,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
       | .error _ => pure ()
 
   -- 5. C1/C5 excluded Batch 2B & standing H3 symbols stay fail-closed.
-  for n in [``s37ExclStringToList, ``s37ExclBaMk, ``s37ExclBaData,
+  for n in [``s37ExclNatLog2, ``s37ExclBaMk, ``s37ExclBaData,
             ``s37ExclStRef, ``s37ExclAsTask,
             ``s37ExclPromise, ``s37ExclWait] do
     match ← ingestE n with

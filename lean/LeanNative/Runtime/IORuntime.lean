@@ -6,8 +6,8 @@ import LeanNative.Runtime.ClosureRuntime
 
 Formal model of Lean 4's `IO` / `EST` (`EStateM IO.Error IO.RealWorld`) runtime objects,
 linear `RealWorld` token erasure, boxed scalar payloads, `IO.FS.Stream` closure structures,
-and `IO.FS.Handle` primitives (`include/lean/lean.h`, v4.35.0, lines 112, 349–350, 3117–3125,
-3168–3199, 3225; `Init/System/ST.lean:68–95`; `Init/System/IOError.lean:24–150`;
+and `IO.FS.Handle` primitives (`include/lean/lean.h`, v4.36.0, lines 124, 362–363, 3172–3180,
+3223–3254, 3280; `Init/System/ST.lean:68–95`; `Init/System/IOError.lean:24–150`;
 `Init/System/IO.lean:701–869`; `docs/H3_RUNTIME_OBJECTS.md` §2.4 CC2, §3.6) directly over
 `LeanNative.Semantics.Val` and `LeanNative.Semantics.HeapState`:
 
@@ -44,7 +44,7 @@ and `IO.FS.Handle` primitives (`include/lean/lean.h`, v4.35.0, lines 112, 349–
   - `IOWorld` (`stdout`, `stderr`, `stdin`, ordered `trace`, `initialized`) lives in reserved
     `HeapState.buffers[ioWorldBufId]` (`0`), completely disjoint from `heapObjs` (`id ≥ 1`).
 * **Closed `IORtSym` enumeration (21 entries)**:
-  - Exact `lean.h` v4.35.0 & `libleanshared` ABI signatures, composed with `closureRuntimeTable`
+  - Exact `lean.h` v4.36.0 & `libleanshared` ABI signatures, composed with `closureRuntimeTable`
     (`lean_apply_1..16`) and `leanRuntimeTable` in `ioRuntimeTableFull`.
 
 All proofs live in `LeanNative.Proofs.H3.IOSoundness` so `audit-spec --policy strict-proofs`
@@ -56,7 +56,7 @@ namespace LeanNative.Runtime
 open LeanNative.IR
 open LeanNative.Semantics
 
-/-! ## `lean.h` (`v4.35.0`) IO ABI constants -/
+/-! ## `lean.h` (`v4.36.0`) IO ABI constants -/
 
 /-- `EST.Out.ok` / `EStateM.Result.ok` constructor tag (`lean.h:3175, 3191`). -/
 def ioResultOkTag : Nat := 0
@@ -867,7 +867,7 @@ def sym (r : IORtSym) : String := "lean_" ++ r.stem
 /-- Linkable shim forwarder symbol: `lean_<stem>` ↦ `lean_native_rt_<stem>`. -/
 def shim (r : IORtSym) : String := "lean_native_rt_" ++ r.stem
 
-/-- Exact `lean.h` (`v4.35.0`) / `Init/System/IO.lean` ABI signature of each IO entry. -/
+/-- Exact `lean.h` (`v4.36.0`) / `Init/System/IO.lean` ABI signature of each IO entry. -/
 def sig : IORtSym → AbiSig
   | .box                 => ⟨[.scalar .usize], .owned⟩
   | .unbox               => ⟨[.borrowed], .scalar .usize⟩

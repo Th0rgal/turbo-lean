@@ -7,18 +7,20 @@ cd "$ROOT_DIR"
 
 TOOLCHAIN="$(tr -d '[:space:]' < "$ROOT_DIR/lean/lean-toolchain")"
 TOOLCHAIN_DIR="leanprover--lean4---${TOOLCHAIN#leanprover/lean4:}"
+# Prepend in reverse priority order so the pinned toolchain bin wins over the elan shim.
 for cand in \
-  "$ROOT_DIR/target/release" \
-  "$ROOT_DIR/target/debug" \
-  "${ELAN_HOME:-$HOME/.elan}/toolchains/$TOOLCHAIN_DIR/bin" \
-  "${ELAN_HOME:-$HOME/.elan}/bin" \
+  "$HOME/.local/bin" \
   "${CARGO_HOME:-$HOME/.cargo}/bin" \
-  "$HOME/.local/bin"; do
+  "${ELAN_HOME:-$HOME/.elan}/bin" \
+  "${ELAN_HOME:-$HOME/.elan}/toolchains/$TOOLCHAIN_DIR/bin" \
+  "$ROOT_DIR/target/debug" \
+  "$ROOT_DIR/target/release"; do
   if [ -d "$cand" ]; then
     PATH="$cand:$PATH"
   fi
 done
 export PATH
+export ELAN_TOOLCHAIN="$TOOLCHAIN"
 
 if [ -n "${TURBO_AUDITOR_BIN+x}" ]; then
   TURBO_BIN="$TURBO_AUDITOR_BIN"

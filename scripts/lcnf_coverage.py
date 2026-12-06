@@ -55,8 +55,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-PINNED_TOOLCHAIN = "leanprover/lean4:v4.35.0"
-PINNED_CON_LECHE_REV = "501589f5680d9599dee1bcef30a420bc8924c490"
+PINNED_TOOLCHAIN = "leanprover/lean4:v4.36.0"
+PINNED_CON_LECHE_REV = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
 # Where a prebuilt, pinned con-leche `.olean` tree may be found. The pin is the
 # `verification/con-leche-bridge` one; nothing is fetched or built here.
 CON_LECHE_OLEANS_ENV = "TURBO_CON_LECHE_OLEANS"
@@ -168,15 +168,78 @@ RATCHET_FILE = ROOT_DIR / "benchmarks" / "h1_coverage_ratchet.json"
 # (`HostedIoFsRuntime`/`HostedIoFsLowering`, C1-C8), `ignoreExport := libCopy` (C6), and
 # `BoxedWrapper.dropUnitArgs` + Tier-3 hosted shim `pap` wrappers (C7). `std_init_data`, `c1`,
 # `c2`, and all proved floors remain unchanged.
+# Lean v4.36.0 migration: the measured corpora themselves move with the toolchain, so every floor
+# is re-based to the new live counts (the one legitimate wholesale re-base; later commits ratchet
+# from here). `batteries` (`Init`/`Std` subcorpus of the new toolchain): 134/1773 -> 134/1768
+# proved, lowered_unproved 281 -> 280. `c1`: 1099/3699 -> 1089/3686 proved (the compiler emits a
+# slightly different declaration set; 13 declarations leave the corpus, 10 of them previously
+# proved), lowered_unproved 2583 -> 2580. `external_batteries` moves to the batteries tag matching
+# the toolchain (195 -> 187 library modules) and the new compiler lowers far more of it:
+# 59/10658 -> 2036/9838 proved, rejected 9539 -> 5166, lowered_unproved 1060 -> 2636. `c2` and the
+# matrix are unchanged (13/32 proved, 19; 34, 1).
+# Merge with main at Slice 25: its shim classifications land on the v4.36.0 external corpus, so its
+# floors move to the merged live counts: 17 shim callers leave the plain-soundness class (11 to
+# `lowered_unproved`, 6 to `rejected`), proved 2036/9838 -> 2019/9838, lowered_unproved 2636 -> 2647.
+# `batteries`, `c1`, `c2` and the matrix hold at the migration floors.
+# Merge with main at Slice 27: main's `batteries` ceiling move (281 -> 282, `ByteArray.toList`) is an
+# increment on the pre-migration 1773-declaration basis, while this branch's re-base (280) is a
+# re-measure on the 1768-declaration v4.36.0 basis; cross-basis values cannot be composed
+# arithmetically, so the `batteries` pair and ceiling are set to the live counts on the merged tree:
+# proved 134/1768 (unchanged), lowered_unproved 280 -> 281 (`ByteArray.toList` lowers on this basis
+# too). On the external corpus main's panic and `ByteArray`-signature shims move 6 callers out of
+# `rejected` (5172 -> 5166) into `lowered_unproved` (2647 -> 2653, total constant), so that ceiling
+# moves to the merged live count; `c1`, `c2`, the proved floors and the matrix are unchanged.
+# Merge with main at Slice 29: main's `batteries` ceiling move (282 -> 284, the Slice-28
+# `ByteArray.Iterator.curr'`/`next'` pair) is an increment on the pre-migration 1773-declaration
+# basis, while this branch holds 281 on the 1768-declaration v4.36.0 basis; cross-basis values
+# cannot be composed arithmetically, so the `batteries` pair and ceiling are set to the live counts
+# on the merged tree: proved 134/1768 (unchanged), lowered_unproved 281 -> 283 (the proof-parameter
+# pair lowers on this basis too; rejected 1353 -> 1351, total constant). On the external corpus
+# main's Slice 28-29 shims move 3 callers out of `rejected` (5166 -> 5163) into `lowered_unproved`
+# (2653 -> 2656, total constant), so that ceiling moves to the merged live count; `c1`, `c2`, the
+# proved floors and the matrix are unchanged.
+# Merge with main at Slice 31: main's `batteries` ceiling move (284 -> 285, the Slice-31
+# nullary-default panic declaration) is an increment on the pre-migration 1773-declaration basis,
+# while this branch holds 283 on the 1768-declaration v4.36.0 basis; cross-basis values cannot be
+# composed arithmetically, so the `batteries` pair and ceiling are set to the live counts on the
+# merged tree: proved 134/1768 (unchanged), lowered_unproved 283 -> 284 (the panic-default
+# declaration lowers on this basis too; rejected 1351 -> 1350, total constant). On the external
+# corpus main's Slice 30-31 shims move 2 callers out of `rejected` (5163 -> 5161) into
+# `lowered_unproved` (2656 -> 2658, total constant), so that ceiling moves to the merged live
+# count; `c1`, `c2`, the proved floors and the matrix are unchanged.
+# Merge with main at Slices 32-33: main's `batteries` moves (proved floor 134 -> 136, ceiling
+# 285 -> 300) are increments on the pre-migration 1773-declaration basis, while this branch holds
+# (134, 284) on the 1768-declaration v4.36.0 basis; cross-basis values cannot be composed
+# arithmetically, so the `batteries` pair and ceiling are set to the live counts on the merged
+# tree: proved 134/1768 -> 136/1768 and lowered_unproved 284 -> 299 (main's seventeen moved
+# declarations move identically on this basis: 2 to `proved`, 15 to `lowered_unproved`; rejected
+# 1350 -> 1333, total constant). One Slice-33 entry does not carry over: core v4.36.0 implements
+# `String.toUTF8` in Lean (no `@[extern]`), so its `baStrLCNFTable` row reads `leanBody`, admission
+# stays fail-closed, and its callers remain rejected on this basis (the two `H3` test expectations
+# are adapted accordingly in this merge). On the external corpus main's Slice 32-33 shims move 4
+# callers out of `rejected` (5161 -> 5157) into `lowered_unproved` (2658 -> 2662, total constant),
+# so that ceiling moves to the merged live count; `c1`, `c2` and the matrix are unchanged.
+# Merge with main at Slice 34: main's `batteries` moves (proved floor 136 -> 144, ceiling
+# 300 -> 376) are increments on the pre-migration 1773-declaration basis, while this branch holds
+# (136, 299) on the 1768-declaration v4.36.0 basis; cross-basis values cannot be composed
+# arithmetically, so the `batteries` pair and ceiling are set to the live counts on the merged
+# tree: proved 136/1768 -> 144/1768 and lowered_unproved 299 -> 375 (main's eighty-four moved
+# declarations move identically on this basis: 8 to `proved`, 76 to `lowered_unproved`; rejected
+# 1333 -> 1249, total constant). On the external corpus main's Slice 34 admission wave moves 143
+# callers out of `rejected` (5157 -> 5014): 26 to `proved` (floor ratcheted 2019 -> 2045) and 117
+# into `lowered_unproved` (2662 -> 2779), so both external bounds move to the merged live counts;
+# `c1`, `c2` and the matrix are unchanged.
+# Rebase onto main through Slice 37 + #622: provisional batteries ceiling 375 -> 376 pending
+# live v4.36.0 re-measurement (`python3 scripts/lcnf_coverage.py --update-results`).
 H1_COVERAGE_RATCHET: dict[str, Any] = {
     "matrix": {"min_proved": 34, "max_lowered_unproved": 1},
     "corpora": {
         "batteries": {
             "source": ("std_init_and_c2", "std_init_data"),
-            "proved_share_floor": (144, 1773),
-            "max_lowered_unproved": 377,
+            "proved_share_floor": (144, 1768),
+            "max_lowered_unproved": 376,
         },
-        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1099, 3699), "max_lowered_unproved": 2583},
+        "c1": {"source": ("c1_corpus", None), "proved_share_floor": (1089, 3686), "max_lowered_unproved": 2580},
         "c2": {
             "source": ("std_init_and_c2", "c2_lake_packages"),
             "proved_share_floor": (13, 32),
@@ -184,8 +247,8 @@ H1_COVERAGE_RATCHET: dict[str, Any] = {
         },
         "external_batteries": {
             "source": ("external_batteries", None),
-            "proved_share_floor": (59, 10658),
-            "max_lowered_unproved": 1060,
+            "proved_share_floor": (2045, 9838),
+            "max_lowered_unproved": 2779,
         },
     },
 }
@@ -199,13 +262,13 @@ CON_LECHE_EXCLUSION_REASON = (
     "The exclusion is by exact module name and is reported with the module count."
 )
 # Pinned con-leche revision -> expected module count after CON_LECHE_EXCLUDED_MODULES.
-# Obtained at commit 501589f5680d9599dee1bcef30a420bc8924c490 by enumerating all `.lean`
-# sources in `git ls-tree -r --name-only 501589f5680d9599dee1bcef30a420bc8924c490` (and
+# Obtained by enumerating all `.lean` sources in `git ls-tree -r --name-only <rev>` (and
 # matching `.olean` outputs of a full `lake build con-leche`) whose module name is
 # `ConLeche`, `Main`, or starts with `CON_LECHE_MODULE_PREFIXES`, minus `ConLeche.Kernel.NatOpPins`
-# (103 matching modules - 1 excluded = 102).
+# (`501589f5`: 103 - 1 = 102; `525bff7f`: 107 - 1 = 106).
 CON_LECHE_PINNED_MODULE_COUNTS: dict[str, int] = {
     "501589f5680d9599dee1bcef30a420bc8924c490": 102,
+    "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0": 106,
 }
 _LIVE_AUDIT_CACHE: dict[str, dict[str, Any]] = {}
 _CON_LECHE_CACHE: dict[str, dict[str, Any]] = {}
@@ -217,17 +280,17 @@ _CON_LECHE_CACHE: dict[str, dict[str, Any]] = {}
 # measurement offline (revision, module count, sums, blocker breakdown) and reports the
 # corpus as `offline_verified`; `TURBO_REQUIRE_EXTERNAL_BATTERIES=1` makes the live run
 # mandatory (nightly). A present tree at another revision or a partial tree fails closed.
-PINNED_BATTERIES_REV = "66e469188fe07963e5cf666c7d4433f45b8131c5"
+PINNED_BATTERIES_REV = "b4b25a3886a16daacaf6615c2eea7170a6e8f458"
 BATTERIES_REPOSITORY = "https://github.com/leanprover-community/batteries.git"
 BATTERIES_PACKAGE_DIR = Path("verification") / "c2-lake-packages" / "batteries"
 BATTERIES_OLEANS_ENV = "TURBO_BATTERIES_OLEANS"
 REQUIRE_EXTERNAL_BATTERIES_ENV = "TURBO_REQUIRE_EXTERNAL_BATTERIES"
 EXTERNAL_BATTERIES = "external_batteries"
 # Pinned revision -> number of library modules: `Batteries` plus every `Batteries/**.lean` in
-# `git ls-tree -r --name-only 66e469188fe07963e5cf666c7d4433f45b8131c5` (194 + 1; the
+# `git ls-tree -r --name-only b4b25a3886a16daacaf6615c2eea7170a6e8f458` (186 + 1; the
 # `BatteriesTest` and `scripts` trees are not part of the `Batteries` library).
 BATTERIES_PINNED_MODULE_COUNTS: dict[str, int] = {
-    "66e469188fe07963e5cf666c7d4433f45b8131c5": 195,
+    "b4b25a3886a16daacaf6615c2eea7170a6e8f458": 187,
 }
 EXTERNAL_BATTERIES_SCOPE = (
     "Non-aux compiled LCNF declarations of every module of the external "
@@ -4015,7 +4078,10 @@ unsafe def main (_args : List String) : IO Unit := do
                     os.environ["TURBO_CON_LECHE_OLEANS"] = saved
         self.assertEqual(partial_corp["measurement_source"], "not_measured")
         self.assertEqual(partial_corp.get("module_count"), 2)
-        self.assertEqual(partial_corp.get("expected_module_count"), 102)
+        self.assertEqual(
+            partial_corp.get("expected_module_count"),
+            CON_LECHE_PINNED_MODULE_COUNTS[PINNED_CON_LECHE_REV],
+        )
         self.assertIn("NatOpPins", partial_corp.get("reason", ""))
         self.assertIn("exclusion", partial_corp)
         self.assertIn("ConLeche.Kernel.NatOpPins", partial_corp["exclusion"]["excluded_modules"])

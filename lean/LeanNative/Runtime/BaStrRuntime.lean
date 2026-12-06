@@ -10,7 +10,7 @@ and released safely through `@lean_dec_ref_cold`):
 | Lean name(s)                             | C symbol                           | Kind     | C signature (pinned `v4.35.0`) |
 |------------------------------------------|------------------------------------|----------|--------------------------------|
 | `ByteArray.push`                         | `lean_byte_array_push`             | `lean.h` | `lean_obj_res (lean_obj_arg, uint8_t)` |
-| `String.toUTF8`                          | `lean_string_to_utf8`              | exported | `lean_obj_res (b_lean_obj_arg)` |
+| `String.toUTF8`                          | `lean_string_to_utf8`              | exported | `lean_obj_res (lean_obj_arg)` (v4.36.0) |
 | `ByteArray.copySlice`                    | `lean_byte_array_copy_slice`       | exported | `lean_obj_res (b_lean_obj_arg, lean_obj_arg ×4, uint8_t)` |
 | `ByteArray.validateUTF8`                 | `lean_string_validate_utf8`        | exported | `uint8_t (b_lean_obj_arg)` |
 | `String.ofByteArray`                     | `lean_string_from_utf8_unchecked`  | exported | `lean_obj_res (lean_obj_arg)` (drops trailing erased proof) |
@@ -92,8 +92,9 @@ def rtByteArrayPush : FnSem := fun args st =>
     | _, none => .error (.typeError "lean_byte_array_push: byte argument exceeds uint8_t")
   | _ => .error (.typeError "lean_byte_array_push expects 2 arguments")
 
-/-- `lean_string_to_utf8` (exported `libleanshared`): borrowed `String` -> fresh `ByteArray`
-    containing the UTF-8 bytes without the trailing NUL terminator. -/
+/-- `lean_string_to_utf8` (exported `libleanshared`): owned `String` (v4.36.0 `object.cpp:2109`
+    takes `obj_arg` and calls `lean_dec(s)`) -> fresh `ByteArray` containing the UTF-8 bytes
+    without the trailing NUL terminator. -/
 def rtStringToUtf8 : FnSem := fun args st =>
   match args with
   | [s] =>
@@ -247,10 +248,10 @@ def kind : BaStrSym → BaStrKind
   | .stringToUtf8 | .byteArrayCopySlice | .stringValidateUtf8 | .stringFromUtf8Unchecked => .exportedForwarder
   | .byteArrayIsEmpty => .derivedHeader
 
-/-- C prototype (pinned `v4.35.0`). -/
+/-- C prototype (pinned `v4.36.0`: `lean_string_to_utf8` takes owned `lean_obj_arg`). -/
 def sig : BaStrSym → AbiSig
   | .byteArrayPush => ⟨[.owned, .scalar .u8], .owned⟩
-  | .stringToUtf8 => ⟨[.borrowed], .owned⟩
+  | .stringToUtf8 => ⟨[.owned], .owned⟩
   | .byteArrayCopySlice => ⟨[.borrowed, .owned, .owned, .owned, .owned, .scalar .u8], .owned⟩
   | .stringValidateUtf8 => ⟨[.borrowed], .scalar .u8⟩
   | .stringFromUtf8Unchecked => ⟨[.owned], .owned⟩

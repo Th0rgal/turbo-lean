@@ -6,7 +6,7 @@ import LeanNative.Proofs.H3.ClosureSoundness
 /-!
 # H3.3 Step 2: `IO` / `EStateM` World-Token Erasure & Runtime Lowering Soundness (`IOSoundness.lean`)
 
-Mechanized soundness proofs for Lean 4's `IO` / `EStateM` runtime lowering (`lean.h` v4.35.0,
+Mechanized soundness proofs for Lean 4's `IO` / `EStateM` runtime lowering (`lean.h` v4.36.0,
 `Init/System/IO.lean:701,742-754,862-869`, `docs/H3_RUNTIME_OBJECTS.md` §2.4 CC2, §3.6):
 1. **Boxed scalar payloads & closed `IORtSym` (21 entries) ABI table**:
    - `EST.Out.ok` (`tag = 0`) vs `EST.Out.error` (`tag = 1`) vs `IO.Error.userError` (`tag = 18`)
@@ -17,7 +17,7 @@ Mechanized soundness proofs for Lean 4's `IO` / `EStateM` runtime lowering (`lea
      `RtSym` stubs (`box`, `unbox`, `boxUInt64`, `unboxUInt64`, `ioMkWorld`, `ioResultMkOk`),
      preservation of all other `RtSym` entries, and 100% disjointness from `NatRtSym`, `StrSym`,
      and `ClosureRtSym`;
-   - exact `lean.h` v4.35.0 operand-count conformance for every `IORtSym.sem` and every call
+   - exact `lean.h` v4.36.0 operand-count conformance for every `IORtSym.sem` and every call
      emitted by `lowerIOAction`.
 2. **Linear `RealWorld` token erasure & `___boxed` wrapper (CC2)**:
    - `eraseWorldParams` erases `IO.RealWorld` from native signatures;
@@ -300,7 +300,7 @@ theorem ioRtSym_no_unique_args (r : IORtSym) : .unique ∉ r.sig.args := by
   cases r <;> decide
 
 /-- Runtime operand-count ABI conformance: every `IORtSym` semantics only succeeds when
-    the runtime argument list length equals its declared `lean.h` v4.35.0 `AbiSig.args.length`. -/
+    the runtime argument list length equals its declared `lean.h` v4.36.0 `AbiSig.args.length`. -/
 theorem ioRtSym_sem_ok_args_length (r : IORtSym) {args : List Val} {st st' : HeapState} {v : Val}
     (hok : r.sem args st = .ok (v, st')) :
     args.length = r.sig.args.length := by
@@ -395,7 +395,6 @@ private theorem ioDecodeStrWords_encode (s : String) :
     | mk arr => simp
   rw [hba]
   simp [String.fromUTF8?, s.isValidUTF8]
-  rfl
 
 private theorem ioDecodeEventWords_encode (ev : IOEvent) :
     ioDecodeEventWords (ioEncodeEventWords ev) = some ev := by
@@ -712,7 +711,6 @@ theorem decodeIOStrLitSym?_encode (s : String) :
     | mk arr => simp
   rw [hba]
   simp [String.fromUTF8?, s.isValidUTF8]
-  rfl
 
 private theorem ioRuntimeTable_strLitSym_none (s : String) :
     ioRuntimeTable (ioStrLitSym s) = none := by
@@ -2789,7 +2787,7 @@ theorem lowerIOActionInto_externCallsIOAbiConformant (resVar tmp : VarId) (ren :
   | ite _ t e iht ihe =>
     exact ⟨Or.inl ⟨.unbox, rfl, rfl⟩, iht _ _ _ _ hk, ihe _ _ _ _ hk⟩
 
-/-- Every extern call emitted by `lowerIOAction` conforms to its exact `lean.h` v4.35.0 ABI
+/-- Every extern call emitted by `lowerIOAction` conforms to its exact `lean.h` v4.36.0 ABI
     operand count (guaranteeing complete `IO.RealWorld` erasure). -/
 theorem lowerIOAction_externCallsIOAbiConformant (bound : VarId) (act : IOAction) :
     externCallsIOAbiConformant (lowerIOAction bound act) :=

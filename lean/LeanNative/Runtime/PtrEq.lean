@@ -4,7 +4,7 @@ import LeanNative.Runtime.RuntimeTable
 # H3.2-P1 (Slice 13b): fused pointer equality on `ptrAddrUnsafe`
 
 `ptrAddrUnsafe : @& α → USize` is `@[extern "lean_ptr_addr"]`; its `lean.h` body (pinned
-`v4.35.0`, `lean.h:3236`) is
+`v4.36.0`, `lean.h:3291`) is
 
 ```
 static inline size_t lean_ptr_addr(b_lean_obj_arg a) { return (size_t)a; }

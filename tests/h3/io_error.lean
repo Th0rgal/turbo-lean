@@ -5,7 +5,7 @@ import LeanNative.Proofs.H3.IOSoundness
 # H3.3-IO2 corpus (`tests/h3/io_error.lean`)
 
 Fourteen `main` bodies covering `EST.Out.error`, `throw (IO.userError s)`, `try … catch`,
-and the process exit of the C `main` Lean v4.35.0 emits (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`):
+and the process exit of the C `main` Lean v4.36.0 emits (`Lean/Compiler/LCNF/EmitC.lean:1136-1150`):
 `EST.Out.ok ()` from `main : IO Unit` exits `0`; `EST.Out.ok c` from `main : IO UInt32` exits `c`;
 `EST.Out.error` exits `1` after `lean_io_result_show_error` appends exactly one line,
 `"uncaught exception: " ++ s`, to stderr.

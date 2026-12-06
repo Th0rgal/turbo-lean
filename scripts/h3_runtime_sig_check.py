@@ -300,10 +300,13 @@ int main(void) {
     lean_native_dec_obj(dst1, 1);
     lean_native_dec_obj(dst0, 1);
     lean_native_dec_obj(ba0_big, 1);
-    /* 4. String.toUTF8 ("" and multibyte UTF-8 NUL stripping) + validateUTF8 + ofByteArray */
+    /* 4. String.toUTF8 ("" and multibyte UTF-8 NUL stripping; v4.36.0 lean_string_to_utf8
+       takes owned `obj_arg` and calls `lean_dec(s)`) + validateUTF8 + ofByteArray */
     lean_object *s_empty = lean_mk_string("");
+    lean_inc(s_empty);
     lean_object *ba_empty = lean_native_rt_string_to_utf8(s_empty);
-    if (lean_sarray_size(ba_empty) != 0 || lean_native_rt_byte_array_is_empty(ba_empty) != 1) return 52;
+    if (!lean_is_exclusive(s_empty) || lean_sarray_size(ba_empty) != 0 ||
+        lean_native_rt_byte_array_is_empty(ba_empty) != 1) return 52;
     if (lean_native_rt_string_validate_utf8(ba_empty) != 1) return 53;
     lean_object *s_empty_rt = lean_native_rt_string_from_utf8_unchecked(ba_empty);
     if (strcmp(lean_string_cstr(s_empty_rt), "") != 0 || lean_string_size(s_empty_rt) != 1 ||
@@ -313,6 +316,7 @@ int main(void) {
     /* Multibyte UTF-8: "h\xc3\xa9llo \xf0\x9f\x9a\x80" = 11 UTF-8 bytes, 7 Unicode scalars */
     const char *mb = "h\xc3\xa9llo \xf0\x9f\x9a\x80";
     lean_object *s_mb = lean_mk_string(mb);
+    lean_inc(s_mb);
     lean_object *ba_mb = lean_native_rt_string_to_utf8(s_mb);
     if (!lean_is_exclusive(s_mb)) return 55;
     if (lean_sarray_size(ba_mb) != 11) return 56;
@@ -675,8 +679,17 @@ int main(void) {
     int rc = check_ctor_alloc_and_teardown(tag, nobjs, ssz, iter & 1, 1);
     if (rc != 0) return 50 + rc;
 
-    /* Lean-allocated List Char (lean_string_data), IO.Result.ok, IO.Error, ByteArray.mk/data -> dec_obj. */
-    lean_object *chars = lean_string_data(lean_mk_string("ab\xc3\xa9"));
+    /* Lean-allocated 3-node List Char (['a', 'b', 0xe9]; lean_string_data removed in v4.36.0),
+       IO.Result.ok, IO.Error, ByteArray.mk/data -> dec_obj. */
+    lean_object *c2 = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(c2, 0, lean_box_uint32(0xe9u));
+    lean_ctor_set(c2, 1, lean_box(0));
+    lean_object *c1 = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(c1, 0, lean_box_uint32('b'));
+    lean_ctor_set(c1, 1, c2);
+    lean_object *chars = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(chars, 0, lean_box_uint32('a'));
+    lean_ctor_set(chars, 1, c1);
     probe_llvm_dec_obj(chars, 1);
 
     lean_object *ok_res = lean_io_result_mk_ok(lean_mk_string("ok"));

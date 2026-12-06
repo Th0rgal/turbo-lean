@@ -251,7 +251,7 @@ const LEAN4_HINT_RULES: &[HintRule] = &[
     (
         "decide_vs_norm_num",
         |e, s| {
-            // Lean v4.35.0 `Lean/Elab/Tactic/Decide.lean` messages.
+            // Lean v4.36.0 `Lean/Elab/Tactic/Decide.lean` messages.
             ((e.contains("failed to reduce") && e.contains("to `true` or `false`"))
                 || (e.contains("proved that the proposition") && e.contains("is false"))
                 || e.contains("maximum recursion depth"))

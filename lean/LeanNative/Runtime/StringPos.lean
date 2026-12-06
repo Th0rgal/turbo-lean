@@ -4,9 +4,9 @@ import LeanNative.Runtime.String
 /-!
 # H3.2-S2 `String.Pos.Raw` runtime entries (`docs/H3_RUNTIME_OBJECTS.md` §3.2)
 
-The UTF-8 position entries of the pinned runtime (`v4.35.0`): `lean_string_utf8_get`
-(`lean.h:1461`), `lean_string_utf8_next` (`lean.h:1479`) and `lean_string_utf8_extract`
-(`lean.h:1494`).
+The UTF-8 position entries of the pinned runtime (`v4.36.0`): `lean_string_utf8_get`
+(`lean.h:1516`), `lean_string_utf8_next` (`lean.h:1534`) and `lean_string_utf8_extract`
+(`lean.h:1549`).
 
 **Representation.** A `String` value is a borrowed `.objPtr` of a byte-buffer object, decoded
 with the H3.2-S1 layout (`readStr`); a `String.Pos.Raw` is a scalar word, a byte offset into

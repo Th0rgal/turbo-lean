@@ -5,7 +5,7 @@ import LeanNative.Runtime.CShim
 # H3.2-N1 `Nat` runtime representation, tagged/GMP invariants, and `RuntimeTable` entries
 
 Formal model of Lean 4's tagged-scalar / `LeanMPZ` representation of arbitrary-precision `Nat`
-values (`include/lean/lean.h`, v4.35.0, lines 108, 348–350, 1615–1776; `docs/H3_RUNTIME_OBJECTS.md`
+values (`include/lean/lean.h`, v4.36.0, lines 120, 361–363, 1670–1831; `docs/H3_RUNTIME_OBJECTS.md`
 §3.1) directly over `LeanNative.Semantics.Val` and `LeanNative.Semantics.HeapState`:
 
 * **Small `Nat`** (`n ≤ maxSmallNat arch`, where `maxSmallNat` is `2^63 - 1` on LP64 and
@@ -30,7 +30,7 @@ namespace LeanNative.Runtime
 open LeanNative.IR
 open LeanNative.Semantics
 
-/-! ## Architecture thresholds & `lean.h` constants (`v4.35.0`) -/
+/-! ## Architecture thresholds & `lean.h` constants (`v4.36.0`) -/
 
 /-- `LeanMaxCtorTag` (`lean.h:101`): maximum ordinary constructor tag (`0..243`). -/
 def leanMaxCtorTag : Nat := 243
@@ -455,7 +455,7 @@ def sym (r : NatRtSym) : String := "lean_" ++ r.stem
 /-- Linkable shim forwarder symbol: `lean_nat_<x>` ↦ `lean_native_rt_nat_<x>`. -/
 def shim (r : NatRtSym) : String := "lean_native_rt_" ++ r.stem
 
-/-- `lean.h` (v4.35.0) ABI signature of each `lean_nat_*` entry.
+/-- `lean.h` (v4.36.0) ABI signature of each `lean_nat_*` entry.
     Every argument is `b_lean_obj_arg` (`.borrowed`). -/
 def sig : NatRtSym → AbiSig
   | .succ => ⟨[.borrowed], .owned⟩

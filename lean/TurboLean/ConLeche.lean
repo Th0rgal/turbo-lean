@@ -6,7 +6,7 @@
   WHNF & definitional equality (`whnf`, `isDefEq`), inductive typing judgment (`HasType`),
   bidirectional typechecker (`inferType`, `verifyDecl`, `checkDecl`), binary `"OLEN"` v1
   (`0x4F4C454E`) declaration shard model parser/encoder (`parseOleanShard`, `encodeOleanShard`),
-  and a validator for the 96-byte header and root pointer of real Lean 4 v4.35.0 `.olean` files
+  and a validator for the 96-byte header and root pointer of real Lean 4 v4.36.0 `.olean` files
   (`parseRealOleanHeader`, `parseRealOlean`, `checkRealOleanDecl`).
 
   Explicit Model Limitation & H1/H3 Scope (`roadmap/HORIZONS.md` G1b):
@@ -751,19 +751,19 @@ def mutant3CircularSelfRefDecl : ConLeche.Decl :=
 #guard (parseOleanShard (encodeOleanShard { decls := [mutant3CircularSelfRefDecl], headerMagic := 0x4F4C454E })).isOk == false
 
 
-/-! ## Real Lean 4 v4.35.0 `.olean` Header & Root-Bounds Validator (`roadmap/HORIZONS.md` G1b)
+/-! ## Real Lean 4 v4.36.0 `.olean` Header & Root-Bounds Validator (`roadmap/HORIZONS.md` G1b)
 
 Unlike the `"OLEN"` v1 model codec above, this section reads the header of *real* Lean 4
-v4.35.0 `.olean` compacted-region files. The 96-byte layout below was checked against all
-2,546 `.olean` files shipped with the `leanprover/lean4:v4.35.0` toolchain:
+v4.36.0 `.olean` compacted-region files. The 96-byte layout below was checked against all
+2,591 `.olean` files shipped with the `leanprover/lean4:v4.36.0` toolchain:
 
 | bytes   | field                                                         |
 |---------|---------------------------------------------------------------|
 | `0–4`   | magic `"olean"` (`0x6F 0x6C 0x65 0x61 0x6E`)                   |
 | `5`     | format version (`2` by default, `3` with `allowClosures`)     |
 | `6`     | flags byte (recorded, not interpreted)                        |
-| `7–39`  | Lean version `"4.35.0"`, NUL-padded to 33 bytes               |
-| `40–79` | toolchain githash `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`  |
+| `7–39`  | Lean version `"4.36.0"`, NUL-padded to 33 bytes               |
+| `40–79` | toolchain githash `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`  |
 | `80–87` | `base_addr`, little-endian `u64`                              |
 | `88–95` | root object pointer, little-endian `u64`                      |
 | `96–`   | compacted object region                                       |
@@ -795,13 +795,13 @@ def realOleanMagic : List UInt8 := [0x6F, 0x6C, 0x65, 0x61, 0x6E]
 /-- Size of the fixed real `.olean` header; objects start at this offset. -/
 def realOleanHeaderSize : Nat := 96
 
-/-- Pinned Lean version field: `"4.35.0"` NUL-padded to 33 bytes (bytes `7–39`). -/
+/-- Pinned Lean version field: `"4.36.0"` NUL-padded to 33 bytes (bytes `7–39`). -/
 def realOleanLeanVersion : List UInt8 :=
-  asciiBytes "4.35.0" ++ List.replicate 27 0
+  asciiBytes "4.36.0" ++ List.replicate 27 0
 
 /-- Pinned toolchain githash field (bytes `40–79`). -/
 def realOleanGithash : List UInt8 :=
-  asciiBytes "eb6cafb7290e8bd5f2937522d8d804f58f02bafc"
+  asciiBytes "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"
 
 /-- Decoded fields of a real `.olean` header. -/
 structure RealOleanHeader where
@@ -811,7 +811,7 @@ structure RealOleanHeader where
   rootPtr  : Nat
   deriving Repr, DecidableEq, Inhabited
 
-/-- Declarative specification of a valid real v4.35.0 `.olean` header `h` for `bytes`. -/
+/-- Declarative specification of a valid real v4.36.0 `.olean` header `h` for `bytes`. -/
 def RealOleanHeaderSpec (bytes : ByteArray) (h : RealOleanHeader) : Prop :=
   realOleanHeaderSize ≤ bytes.size ∧
   bytesSlice bytes 0 5 = realOleanMagic ∧
@@ -836,7 +836,7 @@ def realOleanHeaderOk (bytes : ByteArray) (h : RealOleanHeader) : Bool :=
   decide (h.rootPtr + 8 ≤ h.baseAddr + bytes.size) &&
   (h.rootPtr - h.baseAddr) % 8 == 0
 
-/-- Parse the 96-byte header of a real Lean 4 v4.35.0 `.olean` file. -/
+/-- Parse the 96-byte header of a real Lean 4 v4.36.0 `.olean` file. -/
 def parseRealOleanHeader (bytes : ByteArray) : Option RealOleanHeader :=
   let h : RealOleanHeader :=
     { version := bytes.get! 5
@@ -855,7 +855,7 @@ structure RealOleanModule where
 def parseRealOlean (bytes : ByteArray) (decoded : List ConLeche.Decl) :
     Except String RealOleanModule :=
   match parseRealOleanHeader bytes with
-  | none => .error "parseRealOlean: invalid v4.35.0 .olean header or root pointer"
+  | none => .error "parseRealOlean: invalid v4.36.0 .olean header or root pointer"
   | some hdr =>
     let env : ConLeche.Env := { decls := decoded }
     if verifyDeclsPrefix [] decoded && decoded.all (verifyDecl env) then
@@ -971,7 +971,7 @@ def mkRealOleanBytes (magic : List UInt8) (version : UInt8) (leanVer githash : L
   let header := magic ++ [version, 1] ++ leanVer ++ githash ++ u64LEBytes base ++ u64LEBytes root
   ByteArray.mk (header ++ List.replicate objLen 0).toArray
 
-/-- `base_addr` taken from the v4.35.0 `Init/Prelude.olean` header. -/
+/-- `base_addr` taken from the v4.36.0 `Init/Prelude.olean` header. -/
 def sampleRealOleanBase : Nat := 0x31FC9D500000
 
 /-- Valid baseline: version `2`, root at the first object (`base_addr + 96`). -/
@@ -1002,9 +1002,9 @@ def realOleanVariant (magic : List UInt8 := realOleanMagic) (version : UInt8 := 
 #guard (parseRealOleanHeader (realOleanVariant (version := 1))).isNone
 -- Mutant R3: different Lean version or toolchain githash.
 #guard (parseRealOleanHeader
-  (realOleanVariant (leanVer := asciiBytes "4.34.1" ++ List.replicate 27 0))).isNone
+  (realOleanVariant (leanVer := asciiBytes "4.35.0" ++ List.replicate 27 0))).isNone
 #guard (parseRealOleanHeader
-  (realOleanVariant (githash := asciiBytes "0b6cafb7290e8bd5f2937522d8d804f58f02bafc"))).isNone
+  (realOleanVariant (githash := asciiBytes "011c117bfaf7b7ae1cfcf246ce6fba31e8f509e9"))).isNone
 -- Mutant R4: header truncated below 96 bytes.
 #guard (parseRealOleanHeader (validRealOleanBytes.extract 0 95)).isNone
 -- Mutant R5: root pointer inside the header, past the region end, or misaligned.

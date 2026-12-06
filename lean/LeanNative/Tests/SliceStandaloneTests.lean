@@ -396,7 +396,7 @@ def rawStoreOnSarrayObjectDecl : LNIRDecl where
 #guard (LeanNative.Proofs.validateTranslationDecl rawStoreOnSarrayObjectDecl rawStoreOnSarrayObjectDecl 4).passed == false
 #guard LeanNative.Proofs.runSymbolicValidatedDecl id rawStoreOnSarrayObjectDecl == none
 
--- 6. Real Lean 4.35 LCNF source-ingestion regression (`ingestModuleDecls` on real `ByteArray`/`FloatArray` functions)
+-- 6. Real Lean 4.36 LCNF source-ingestion regression (`ingestModuleDecls` on real `ByteArray`/`FloatArray` functions)
 theorem usize_lt_imp_size_lt {n : Nat} {i : USize} (h : i < n.toUSize) : i.toNat < n := by
   rw [USize.lt_iff_toNat_lt] at h
   exact Nat.lt_of_lt_of_le h (Nat.mod_le n USize.size)

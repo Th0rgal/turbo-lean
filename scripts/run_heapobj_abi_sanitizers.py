@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage 5 `HeapObj` & C-ABI Sanitizer Stress & Positive Trap Suite (`libleanrt.a` + `CAbiEmit`).
 
-Executes two complementary verification layers against the stock Lean 4 `v4.35.0` C/C++ runtime
+Executes two complementary verification layers against the stock Lean 4 `v4.36.0` C/C++ runtime
 (`include/lean/lean.h`, `libleanrt.a`, `libInit.a`) and `LeanNative.Driver.CoreCLI`'s emitted C-ABI headers:
 
   1. **Unwrapped `libleanrt.a` ASan + LSan + UBSan Lifecycle, `HeapObj` Layout & Positive Trap Suite**:
@@ -75,10 +75,10 @@ def find_lean_prefix(override_lean: str | None = None) -> Path | None:
         override_lean,
         os.environ.get("LEAN_BIN"),
         shutil.which("lean"),
-        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.35.0/bin/lean"),
-        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
-        "/opt/orb/elan/toolchains/leanprover--lean4---v4.35.0/bin/lean",
+        str(Path.home() / ".elan/toolchains/leanprover--lean4---v4.36.0/bin/lean"),
+        "/var/lib/sandboxed-node/caches/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
+        "/var/lib/sandboxed-node/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
+        "/opt/orb/elan/toolchains/leanprover--lean4---v4.36.0/bin/lean",
     ]
     seen: set[str] = set()
     for raw in candidates:
@@ -94,7 +94,7 @@ def find_lean_prefix(override_lean: str | None = None) -> Path | None:
                 # Avoid running `~/.elan/bin/lean` proxy shims that resolve to `.elan` root without `lean.h` / `libleanrt.a`
                 env = dict(os.environ)
                 ver = subprocess.run([str(p), "--version"], env=env, check=True, capture_output=True, text=True).stdout
-                if "4.35.0" not in ver:
+                if "4.36.0" not in ver:
                     continue
                 pref = Path(
                     subprocess.run([str(p), "--print-prefix"], env=env, check=True, capture_output=True, text=True).stdout.strip()
@@ -105,7 +105,7 @@ def find_lean_prefix(override_lean: str | None = None) -> Path | None:
             env = dict(os.environ)
             env["LEAN_SYSROOT"] = str(cand_pref)
             ver = subprocess.run([str(p), "--version"], env=env, check=True, capture_output=True, text=True).stdout
-            if "4.35.0" in ver:
+            if "4.36.0" in ver:
                 return cand_pref
         except (OSError, subprocess.SubprocessError):
             continue
@@ -163,6 +163,12 @@ def lean_runtime_link_flags(lean_prefix: Path) -> list[str]:
     inc = str(lean_prefix / "include")
     lib_lean = str(lean_prefix / "lib" / "lean")
     lib_root = str(lean_prefix / "lib")
+    cadical_flags = (
+        ["-lcadical"]
+        if (lean_prefix / "lib" / "libcadical.a").is_file()
+        or (lean_prefix / "lib" / "lean" / "libcadical.a").is_file()
+        else []
+    )
     return [
         "-fdata-sections",
         "-ffunction-sections",
@@ -176,6 +182,7 @@ def lean_runtime_link_flags(lean_prefix: Path) -> list[str]:
         "-lleanrt",
         "-lleancpp",
         "-Wl,--end-group",
+        *cadical_flags,
         "-Wl,-Bstatic",
         "-lc++",
         "-lc++abi",
@@ -893,7 +900,7 @@ def run_sanitizer_suite(
 class HeapObjSanitizerSelfTests(unittest.TestCase):
     def test_toolchain_and_link_flags_discovery(self) -> None:
         pref = find_lean_prefix()
-        self.assertIsNotNone(pref, "Expected Lean v4.35.0 prefix with include/lean/lean.h and libleanrt.a")
+        self.assertIsNotNone(pref, "Expected Lean v4.36.0 prefix with include/lean/lean.h and libleanrt.a")
         assert pref is not None
         flags = lean_runtime_link_flags(pref)
         self.assertIn("-lleanrt", flags)

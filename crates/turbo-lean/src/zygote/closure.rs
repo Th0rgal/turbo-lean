@@ -1267,6 +1267,17 @@ pub(super) fn stat_snapshot_ancestors(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn snapshot_ancestors_still_match(
+    before: &[SnapshotAncestorSig],
+    after: &[SnapshotAncestorSig],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after.iter()).all(|(b, a)| {
+            b.0 == a.0 && b.1 == a.1 && b.2 == a.2 && b.5 == a.5 && (!b.5 || b.3 == a.3)
+        })
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn open_pinned_snapshot_dir(
     dir: &Path,
     expected_root_sig: &OleanFileStatSig,
@@ -1509,7 +1520,10 @@ pub(super) fn materialize_closure(
         let (dir_fd, dir_dev_ino) = {
             let (_, root_sig) = verified_dirs.last().ok_or(SnapshotError::Changed)?;
             let (fd, dev_ino) = open_pinned_snapshot_dir(&dir, root_sig)?;
-            if stat_snapshot_ancestors(&dir, canon_cache_base)? != ancestors {
+            if !snapshot_ancestors_still_match(
+                &ancestors,
+                &stat_snapshot_ancestors(&dir, canon_cache_base)?,
+            ) {
                 return Err(SnapshotError::Changed);
             }
             (fd, dev_ino)
@@ -2235,7 +2249,7 @@ mod snapshot_tests {
             let dir = base.join(name);
             fs::create_dir_all(dir.join(".lake/build/lib/lean")).unwrap();
             fs::create_dir_all(dir.join("Data")).unwrap();
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
             fs::write(dir.join("lakefile.lean"), lakefile).unwrap();
             fs::write(dir.join("Data/a.sol"), sol).unwrap();
         }
@@ -2541,5 +2555,32 @@ mod snapshot_tests {
             "evicted snapshot's lock file must be unlinked before LOCK_EX release"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_ancestors_still_match_honors_check_ctime_flag() {
+        let base = vec![
+            (PathBuf::from("/tmp/cache/closure-realm/closure-snapshots"), 1, 10, 1000, true, false),
+            (PathBuf::from("/tmp/cache/closure-realm"), 1, 20, 2000, true, true),
+            (PathBuf::from("/tmp"), 1, 30, 3000, false, false),
+        ];
+        // Sibling snapshot publish in `closure-snapshots` or temp churn in `/tmp` advances their
+        // `ctime_ns` (and may toggle `has_subsec`) while keeping `(path, dev, ino)` intact.
+        let mut benign = base.clone();
+        benign[0].3 = 1500;
+        benign[2].3 = 3500;
+        benign[2].4 = true;
+        assert!(snapshot_ancestors_still_match(&base, &benign));
+
+        // Any `ctime_ns` advance on a `check_ctime == true` realm ancestor must still fail.
+        let mut realm_mutated = base.clone();
+        realm_mutated[1].3 = 2500;
+        assert!(!snapshot_ancestors_still_match(&base, &realm_mutated));
+
+        // Any inode swap on even a `check_ctime == false` ancestor must still fail.
+        let mut ino_swapped = base.clone();
+        ino_swapped[0].2 = 11;
+        assert!(!snapshot_ancestors_still_match(&base, &ino_swapped));
     }
 }

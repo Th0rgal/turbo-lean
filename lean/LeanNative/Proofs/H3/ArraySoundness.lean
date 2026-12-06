@@ -99,7 +99,7 @@ theorem withArrays_base (arch : TargetArch) (b : RtSym) :
   (withArrays_other arch _ fun r => arrSym_disjoint_base r b).trans (leanRuntimeTable_sym b)
 
 /-- ABI shape: only mutating/consuming array entries take owned arguments; every other entry
-borrows its object arguments; every entry's C prototype in pinned `v4.35.0` `lean.h` returns
+borrows its object arguments; every entry's C prototype in pinned `v4.36.0` `lean.h` returns
 `lean_obj_res` / `lean_object *` (`.owned` in `AbiSig`) except `lean_array_size` (`size_t`),
 `lean_array_uget_borrowed` (`b_lean_obj_res`), and `lean_is_exclusive_obj` (`uint8_t`). -/
 theorem arrSym_sig_modes (r : ArrSym) :

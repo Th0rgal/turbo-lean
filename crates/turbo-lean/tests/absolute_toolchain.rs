@@ -112,7 +112,7 @@ fn project_toolchain_names_cannot_substitute_verifiers_or_prewarm_helpers() {
                 .as_nanos()
         )));
     fs::create_dir_all(&f.0).unwrap();
-    fs::write(f.0.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(f.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     let mut config = "name = \"shim_fixture\"\ndefaultTargets = [\"Demo\", \"lean\", \"lake\", \"leanc\"]\n[[lean_lib]]\nname = \"Demo\"\n".to_string();
     for tool in ["lean", "lake", "leanc"] {
         config.push_str(&format!(
@@ -488,7 +488,7 @@ fn conditional_worktree_filters_cannot_run_during_pr_verification() {
         SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
     )));
     fs::create_dir_all(&f.0).unwrap();
-    fs::write(f.0.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(f.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(f.0.join(".gitignore"), ".lake/\ncache/\ncache-staging/\n").unwrap();
     fs::write(f.0.join(".gitattributes"), "*.lean filter=attack\n").unwrap();
     fs::write(f.0.join("Demo.lean"), "theorem pinned : 1 + 1 = 2 := rfl\n").unwrap();
@@ -656,7 +656,7 @@ fn missing_promised_base_blob_fails_closed_without_running_repository_helpers() 
             .output()
             .unwrap()
     };
-    fs::write(f.0.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(f.0.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(f.0.join(".gitignore"), ".lake/\ncache/\ncache-staging/\n").unwrap();
     fs::write(f.0.join("Demo.lean"), "theorem pinned : 1 + 1 = 2 := rfl\n").unwrap();
     for args in [
@@ -776,7 +776,7 @@ fn submodule_only_filters_never_run_during_pr_verification() {
         )
         .unwrap();
         for dir in [&f.0, &proj] {
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
             fs::write(dir.join("Demo.lean"), "theorem pinned : 1 + 1 = 2 := rfl\n").unwrap();
         }
         ok(&f.0, &["add", "."]);
