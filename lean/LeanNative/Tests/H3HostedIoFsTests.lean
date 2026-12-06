@@ -235,12 +235,18 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
       | .ok _ => throwError "C4 mutant FAILED: embedded {repr arch} admitted pap {n}!"
       | .error _ => pure ()
 
-  -- 5. C1/C5 excluded Batch 2B & standing H3 symbols stay fail-closed.
-  for n in [``s37ExclNatLog2, ``s37ExclBaMk, ``s37ExclBaData,
-            ``s37ExclStRef, ``s37ExclAsTask,
-            ``s37ExclPromise, ``s37ExclWait] do
+  -- 5. Excluded MT/ST/standing H3 symbols stay fail-closed (`ByteArray.mk`, `ByteArray.data`
+  --    graduated to Slice 39 `WaveBContainersLowering`, and `ST.Prim.*` / `IO.Promise.*` graduated
+  --    to Slice 40B `MtStTasksLowering`, all staying excluded from `hostedIoFsRuntimeCalleeShim?`
+  --    and rejected on freestanding embedded targets).
+  for n in [``s37ExclNatLog2, ``s37ExclAsTask, ``s37ExclWait] do
     match ← ingestE n with
     | .ok _ => throwError "Excluded symbol fixture {n} unexpectedly admitted!"
+    | .error _ => pure ()
+  for n in [``s37ExclBaMk, ``s37ExclBaData,
+            ``s37ExclStRef, ``s37ExclPromise] do
+    match ← ingestE n #[] .thumbv8mMain with
+    | .ok _ => throwError "Embedded graduated fixture {n} unexpectedly admitted!"
     | .error _ => pure ()
 
   IO.println "H3HostedIoFsTests: all Slice 37 checks and mutants passed"

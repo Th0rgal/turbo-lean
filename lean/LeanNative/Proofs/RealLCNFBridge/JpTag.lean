@@ -30,6 +30,7 @@ private theorem getActiveCtor_clear (st : RealBridgeState) (vid w : VarId) :
 
 private theorem bridgeInv_applyJpOne (st_m : RealBridgeState) (lenv_m : LEnv) (venv_m : VarEnv)
     (fvarId : Lean.FVarId) (freshVid : VarId) (pTy : LNIRType) (v : Val)
+    (rawImm' : List (VarId × LNIRType))
     (hinv_m : BridgeStateInv st_m lenv_m venv_m)
     (hfreshLt : freshVid < st_m.nextVarId)
     (hfreshGt : ∀ y vid, st_m.lookupFVar? y = some vid → vid < freshVid) :
@@ -37,14 +38,16 @@ private theorem bridgeInv_applyJpOne (st_m : RealBridgeState) (lenv_m : LEnv) (v
       { (st_m.setVarType freshVid pTy) with
         fvarMap := (fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != fvarId)
         activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
-        excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
+        excluded := st_m.excluded.filter (fun (w, _) => w != freshVid)
+        rawImm := rawImm' }
       (lenv_m.bind fvarId v none (some pTy))
       (venv_m.bind freshVid v) := by
   let st_next : RealBridgeState :=
     { (st_m.setVarType freshVid pTy) with
       fvarMap := (fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != fvarId)
       activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
-      excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
+      excluded := st_m.excluded.filter (fun (w, _) => w != freshVid)
+      rawImm := rawImm' }
   have hluEq : ∀ y, st_next.lookupFVar? y = if y == fvarId then some freshVid else st_m.lookupFVar? y :=
     fun y => lookupFVar_cons st_m.fvarMap fvarId y freshVid
   have htyEq : ∀ w, st_next.getVarType w = if w == freshVid then pTy else st_m.getVarType w :=
@@ -227,15 +230,19 @@ theorem bindJpCallArgsPure_rel (ctx : RealBridgeCtx) (tf : FuncTable) (venv0 : V
         exact Nat.lt_of_lt_of_le (by rw [hfvNext]; exact Nat.lt_succ_self _) hnextR
       have hfreshGtStm : ∀ y vid, st_m.lookupFVar? y = some vid → vid < freshVid := by
         intro y vid hy; rw [hfreshEq]; exact Nat.lt_of_lt_of_le (hstmLt y vid hy) hcurLe
+      let rawImm' := match argVid?.bind st_m.getRawImm? with
+        | some bty => (freshVid, bty) :: st_m.rawImm.filter (fun (w, _) => w != freshVid)
+        | none => st_m.rawImm.filter (fun (w, _) => w != freshVid)
       let st_m1 : RealBridgeState :=
         { (st_m.setVarType freshVid pTy) with
           fvarMap := (p.fvarId, freshVid) :: st_m.fvarMap.filter (fun (f, _) => f != p.fvarId)
           activeCtor := st_m.activeCtor.filter (fun (w, _) => w != freshVid)
-          excluded := st_m.excluded.filter (fun (w, _) => w != freshVid) }
+          excluded := st_m.excluded.filter (fun (w, _) => w != freshVid)
+          rawImm := rawImm' }
       let lenv_m1 := lenv_m.bind p.fvarId v none (some pTy)
       let venv_m1 := venv_m.bind freshVid v
       have hinv_m1 : BridgeStateInv st_m1 lenv_m1 venv_m1 :=
-        bridgeInv_applyJpOne st_m lenv_m venv_m p.fvarId freshVid pTy v hinv_m hfreshLtStm hfreshGtStm
+        bridgeInv_applyJpOne st_m lenv_m venv_m p.fvarId freshVid pTy v rawImm' hinv_m hfreshLtStm hfreshGtStm
       have hstm1Lt : ∀ y vid, st_m1.lookupFVar? y = some vid → vid < st2.nextVarId := by
         intro y vid hy
         have hlu1 := lookupFVar_cons st_m.fvarMap p.fvarId y freshVid
@@ -283,6 +290,370 @@ theorem bridgeInv_freshVar (st : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
       (fun u hu => venv_bind_fresh venv st.nextVarId u hu val))
     (by rw [hfvNext]; exact Nat.le_succ _)
     (fun u hu => by rw [hfvTy u, nat_beq_false (Nat.ne_of_lt hu)]; rfl) rfl (fun u _ => hfvCtor u) rfl
+
+/-- H3.2 Batch 2B (Slice 38, C9): bind the fresh `.unit` result variables of
+    `wrapBorrowedBoxDecsPure` in `VarEnv`. -/
+def bindDecTmps (venv : VarEnv) : List (VarId × VarId) → VarEnv
+  | [] => venv
+  | (tmp, _) :: rest => bindDecTmps (venv.bind tmp .unit) rest
+
+theorem bindDecTmps_other (venv : VarEnv) :
+    ∀ (decs : List (VarId × VarId)) (u : VarId),
+      (∀ d ∈ decs, d.1 ≠ u) → bindDecTmps venv decs u = venv u
+  | [], _, _ => rfl
+  | (tmp, b) :: rest, u, hall => by
+    dsimp only [bindDecTmps]
+    rw [bindDecTmps_other (venv.bind tmp .unit) rest u (fun d hd => hall d (.tail _ hd))]
+    have hne : u ≠ tmp := (hall (tmp, b) (.head _)).symm
+    simp only [VarEnv.bind, beq_iff_eq, hne, ↓reduceIte]
+
+/-- H3.2 Batch 2B (Slice 38, C9): `wrapBorrowedBoxDecsPure` evaluates every `lean_native_dec_box`
+    without modifying `HeapState`, binding only the fresh `.unit` temporaries. -/
+theorem wrapBorrowedBoxDecs_sound {tf : FuncTable} (fuel : Nat) (hst : HeapState) :
+    ∀ (decs : List (VarId × VarId)) (venv : VarEnv) (body : LNIRCode),
+      (∀ d ∈ decs, (venv d.2).isSome = true) →
+      (∀ d ∈ decs, ∀ d' ∈ decs, d.1 ≠ d'.2) →
+      evalCode (fuel + 1) venv hst (wrapBorrowedBoxDecsPure decs body) tf =
+        evalCode (fuel + 1) (bindDecTmps venv decs) hst body tf
+  | [], _, _, _, _ => rfl
+  | (tmp, b) :: rest, venv, body, hbound, hdisj => by
+    have hbSome := hbound (tmp, b) (.head _)
+    cases hbv : venv b with
+    | none => rw [hbv] at hbSome; exact nomatch hbSome
+    | some val =>
+      dsimp only [wrapBorrowedBoxDecsPure, bindDecTmps, evalCode]
+      have hev : evalExpr venv hst (.call "lean_native_dec_box" [b] .unit false) tf = .ok (.unit, hst) := by
+        simp [evalExpr, evalVarList, hbv]
+      rw [hev]
+      exact wrapBorrowedBoxDecs_sound fuel hst rest (venv.bind tmp .unit) body
+        (fun d hd => by
+          have hne : d.2 ≠ tmp := (hdisj (tmp, b) (.head _) d (.tail _ hd)).symm
+          simp only [VarEnv.bind, beq_iff_eq, hne, ↓reduceIte]
+          exact hbound d (.tail _ hd))
+        (fun d hd d' hd' => hdisj d (.tail _ hd) d' (.tail _ hd'))
+
+/-- H3.2 Batch 2B (Slice 38, C9): single-variable escape-boxing preserves `BridgeStateInv`,
+    existing bindings `< st.nextVarId`, and evaluates `v'` to the exact value of `v` after
+    `wrapEscapeBoxPure` runs. -/
+theorem escapeBoxOnePure_rel (ctx : RealBridgeCtx) (st st1 : RealBridgeState) (lenv : LEnv)
+    (venv : VarEnv) (fuel : Nat) (hst : HeapState) (tf : FuncTable)
+    (v v' : VarId) (b? : Option (VarId × VarId × LNIRType)) (val : Val)
+    (hinv : BridgeStateInv st lenv venv) (hvLt : v < st.nextVarId) (hvVal : venv v = some val)
+    (h : escapeBoxOnePure ctx st v = .ok (v', b?, st1)) :
+    ∃ venv1,
+      BridgeStateInv st1 lenv venv1 ∧
+      (∀ u, u < st.nextVarId → venv1 u = venv u) ∧
+      v' < st1.nextVarId ∧
+      venv1 v' = some val ∧
+      (∀ b src bty, b? = some (b, src, bty) → b = v' ∧ src = v ∧ st.getRawImm? v = some bty) ∧
+      ∀ body,
+        evalCode (fuel + 1) venv hst
+          (wrapEscapeBoxPure (match b? with | some b => [b] | none => []) body) tf =
+        evalCode (fuel + 1) venv1 hst body tf := by
+  unfold escapeBoxOnePure at h
+  cases hri : st.getRawImm? v with
+  | none =>
+    rw [hri] at h; injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩
+    rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
+    exact ⟨venv, hinv, fun _ _ => rfl, hvLt, hvVal, (fun _ _ _ hc => nomatch hc), fun _ => rfl⟩
+  | some bty =>
+    rw [hri] at h; dsimp only at h
+    cases hcls : boxScalarClassOk ctx.arch bty <;> simp only [hcls, ↓reduceIte, Bool.false_eq_true] at h
+    · exact nomatch h
+    · injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩
+      rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
+      rcases freshVar_spec st .objPtr with ⟨hb1, hbNext, -⟩
+      refine ⟨venv.bind (st.freshVar .objPtr).1 val,
+        bridgeInv_freshVar st lenv venv .objPtr val hinv,
+        fun u hu => by rw [hb1]; exact venv_bind_fresh venv _ u hu val,
+        by rw [hb1, hbNext]; exact Nat.lt_succ_self _,
+        VarEnv.bind_self _ _ _,
+        fun b src bty' hc => by
+          injection hc with h1; rcases Prod.mk.inj h1 with ⟨rfl, h2⟩; rcases Prod.mk.inj h2 with ⟨rfl, rfl⟩
+          exact ⟨rfl, rfl, rfl⟩,
+        fun body => ?_⟩
+      dsimp only [wrapEscapeBoxPure, evalCode, evalExpr]
+      rw [hvVal]
+
+/-- H3.2 Batch 2B (Slice 38, C9): `wrapEscapeBox_sound` for `escapeBoxListPure` — escape-boxing
+    a list of pointer-ABI variables preserves `BridgeStateInv`, agrees on all variables `< st.nextVarId`,
+    evaluates `vs'` to the exact same `Val` list as `vs`, and `wrapEscapeBoxPure` evaluates cleanly. -/
+theorem wrapEscapeBox_sound (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable) :
+    ∀ (vs : List VarId) (st st1 : RealBridgeState) (lenv : LEnv) (venv : VarEnv)
+      (vs' : List VarId) (bs : List (VarId × VarId × LNIRType)) (vals : List Val),
+      BridgeStateInv st lenv venv →
+      (∀ u ∈ vs, u < st.nextVarId) →
+      evalVarList venv vs = .ok vals →
+      escapeBoxListPure ctx st vs = .ok (vs', bs, st1) →
+      ∃ venv1,
+        BridgeStateInv st1 lenv venv1 ∧
+        (∀ u, u < st.nextVarId → venv1 u = venv u) ∧
+        (∀ u ∈ vs', u < st1.nextVarId) ∧
+        evalVarList venv1 vs' = .ok vals ∧
+        ∀ body, evalCode (fuel + 1) venv hst (wrapEscapeBoxPure bs body) tf = evalCode (fuel + 1) venv1 hst body tf
+  | [], st, st1, _, venv, _, _, vals, hinv, _, hvl, h => by
+    injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩; rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
+    injection hvl with hveq; subst hveq
+    exact ⟨venv, hinv, fun _ _ => rfl, (fun _ hm => nomatch hm), rfl, fun _ => rfl⟩
+  | v :: rest, st, st1, lenv, venv, _, _, vals, hinv, hlt, hvl, h => by
+    unfold escapeBoxListPure at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+    dsimp only [evalVarList] at hvl
+    cases hv : venv v with
+    | none => rw [hv] at hvl; exact nomatch hvl
+    | some val0 =>
+      rw [hv] at hvl
+      cases hvr : evalVarList venv rest with
+      | error _ => rw [hvr] at hvl; exact nomatch hvl
+      | ok valRest =>
+        rw [hvr] at hvl; injection hvl with hveq; subst hveq
+        cases h1 : escapeBoxOnePure ctx st v with
+        | error _ => rw [h1] at h; exact nomatch h
+        | ok p1 =>
+          rw [h1] at h; rcases p1 with ⟨v', b?, stM⟩; dsimp only at h
+          cases h2 : escapeBoxListPure ctx stM rest with
+          | error _ => rw [h2] at h; exact nomatch h
+          | ok p2 =>
+            rw [h2] at h; rcases p2 with ⟨vsR, bsR, st2⟩; dsimp only at h
+            injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩; rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
+            have hm1 := escapeBoxOnePure_mono ctx st stM v v' b? h1
+            have hm2 := escapeBoxListPure_mono ctx rest stM st2 vsR bsR h2
+            rcases escapeBoxOnePure_rel ctx st stM lenv venv fuel hst tf v v' b? val0 hinv
+              (hlt v (.head _)) hv h1 with ⟨venvM, hinvM, hagreeM, hv'Lt, hv'Val, _, hwrap1⟩
+            have hltRestM : ∀ u ∈ rest, u < stM.nextVarId :=
+              fun u hu => Nat.lt_of_lt_of_le (hlt u (.tail _ hu)) hm1.1
+            have hvrM : evalVarList venvM rest = .ok valRest := by
+              have hagreeEq : ∀ (ls : List VarId), (∀ u ∈ ls, u < st.nextVarId) →
+                  evalVarList venvM ls = evalVarList venv ls := by
+                intro ls; induction ls with
+                | nil => intro _; rfl
+                | cons a l ih =>
+                  intro hl; dsimp only [evalVarList]
+                  rw [hagreeM a (hl a (.head _))]
+                  cases venv a with
+                  | none => rfl
+                  | some _ => rw [ih (fun u hu => hl u (.tail _ hu))]
+              rw [hagreeEq rest (fun u hu => hlt u (.tail _ hu))]; exact hvr
+            rcases wrapEscapeBox_sound ctx fuel hst tf rest stM st2 lenv venvM vsR bsR valRest
+                hinvM hltRestM hvrM h2 with ⟨venv2, hinv2, hagree2, hlt2, hvl2, hwrap2⟩
+            refine ⟨venv2, hinv2,
+              fun u hu => (hagree2 u (Nat.lt_of_lt_of_le hu hm1.1)).trans (hagreeM u hu),
+              fun u hu => ?_,
+              ?_,
+              fun body => ?_⟩
+            · rcases List.mem_cons.mp hu with rfl | hu
+              · exact Nat.lt_of_lt_of_le hv'Lt hm2.1
+              · exact hlt2 u hu
+            · dsimp only [evalVarList]; rw [hagree2 v' hv'Lt, hv'Val, hvl2]
+            · cases b? with
+              | none => exact (hwrap1 (wrapEscapeBoxPure bsR body)).trans (hwrap2 body)
+              | some b => exact (hwrap1 (wrapEscapeBoxPure bsR body)).trans (hwrap2 body)
+
+/-- H3.2 Batch 2B (Slice 38, C9): general `escapeBoxCallArgsPure` soundness — tracks every
+    borrowed heap-width escape box release `(tmp, b) ∈ decs` with `st.nextVarId ≤ b < tmp < st1.nextVarId`,
+    disjoint `tmp`s from all `b'`s, `venv1 b` bound, and `st1.fvarMap = st.fvarMap`. -/
+theorem escapeBoxCallArgsPure_rel (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable) :
+    ∀ (vs : List VarId) (abi : List (Bool × Bool)) (st st1 : RealBridgeState) (lenv : LEnv)
+      (venv : VarEnv) (vs' : List VarId) (bs : List (VarId × VarId × LNIRType))
+      (decs : List (VarId × VarId)) (vals : List Val),
+      BridgeStateInv st lenv venv →
+      (∀ u ∈ vs, u < st.nextVarId) →
+      evalVarList venv vs = .ok vals →
+      escapeBoxCallArgsPure ctx st vs abi = .ok (vs', bs, decs, st1) →
+      ∃ venv1,
+        BridgeStateInv st1 lenv venv1 ∧
+        st1.fvarMap = st.fvarMap ∧
+        (∀ u, u < st.nextVarId → venv1 u = venv u) ∧
+        (∀ u ∈ vs', u < st1.nextVarId) ∧
+        evalVarList venv1 vs' = .ok vals ∧
+        (∀ d ∈ decs, st.nextVarId ≤ d.2 ∧ d.2 < d.1 ∧ d.1 < st1.nextVarId ∧ (venv1 d.2).isSome = true) ∧
+        (∀ d ∈ decs, ∀ d' ∈ decs, d.1 ≠ d'.2) ∧
+        ∀ body, evalCode (fuel + 1) venv hst (wrapEscapeBoxPure bs body) tf = evalCode (fuel + 1) venv1 hst body tf
+  | [], [], st, st1, _, venv, _, _, _, vals, hinv, _, hvl, h => by
+    injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩; rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩
+    rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
+    injection hvl with hveq; subst hveq
+    exact ⟨venv, hinv, rfl, fun _ _ => rfl, (fun _ hm => nomatch hm), rfl,
+      (fun _ hm => nomatch hm), (fun _ hm => nomatch hm), fun _ => rfl⟩
+  | [], _ :: _, _, _, _, _, _, _, _, _, _, _, _, h => nomatch h
+  | _ :: _, [], _, _, _, _, _, _, _, _, _, _, _, h => nomatch h
+  | v :: rest, (isPtr, isBor) :: abiRest, st, st1, lenv, venv, _, _, _, vals, hinv, hlt, hvl, h => by
+    unfold escapeBoxCallArgsPure at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
+    dsimp only [evalVarList] at hvl
+    cases hv : venv v with
+    | none => rw [hv] at hvl; exact nomatch hvl
+    | some val0 =>
+      rw [hv] at hvl
+      cases hvr : evalVarList venv rest with
+      | error _ => rw [hvr] at hvl; exact nomatch hvl
+      | ok valRest =>
+        rw [hvr] at hvl; injection hvl with hveq; subst hveq
+        cases isPtr with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hr : escapeBoxCallArgsPure ctx st rest abiRest with
+          | error _ => rw [hr] at h; exact nomatch h
+          | ok pr =>
+            rw [hr] at h; rcases pr with ⟨vsR, bsR, decsR, st2⟩; dsimp only at h
+            injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩; rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩
+            rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
+            have hmR := escapeBoxCallArgsPure_mono ctx rest abiRest st st2 vsR bsR decsR hr
+            rcases escapeBoxCallArgsPure_rel ctx fuel hst tf rest abiRest st st2 lenv venv
+                vsR bsR decsR valRest hinv (fun u hu => hlt u (.tail _ hu)) hvr hr with
+              ⟨venv2, hinv2, hfm2, hagree2, hlt2, hvl2, hdecs2, hdisj2, hwrap2⟩
+            refine ⟨venv2, hinv2, hfm2, hagree2, fun u hu => ?_, ?_, hdecs2, hdisj2, hwrap2⟩
+            · rcases List.mem_cons.mp hu with rfl | hu
+              · exact Nat.lt_of_lt_of_le (hlt u (.head _)) hmR.1
+              · exact hlt2 u hu
+            · dsimp only [evalVarList]; rw [hagree2 v (hlt v (.head _)), hv, hvl2]
+        | true =>
+          simp only [↓reduceIte] at h
+          cases h1 : escapeBoxOnePure ctx st v with
+          | error _ => rw [h1] at h; exact nomatch h
+          | ok p1 =>
+            rw [h1] at h; rcases p1 with ⟨v', b?, stM⟩; dsimp only at h
+            have hfmM : stM.fvarMap = st.fvarMap := by
+              unfold escapeBoxOnePure at h1
+              cases hri : st.getRawImm? v with
+              | none =>
+                rw [hri] at h1; injection h1 with hp1; rcases Prod.mk.inj hp1 with ⟨_, hp12⟩
+                rcases Prod.mk.inj hp12 with ⟨_, hstEq⟩; rw [← hstEq]
+              | some bty =>
+                rw [hri] at h1; dsimp only at h1
+                cases hcls : boxScalarClassOk ctx.arch bty <;> simp only [hcls, ↓reduceIte, Bool.false_eq_true] at h1
+                · exact nomatch h1
+                · injection h1 with hp1; rcases Prod.mk.inj hp1 with ⟨_, hp12⟩
+                  rcases Prod.mk.inj hp12 with ⟨_, hstEq⟩; rw [← hstEq]; rfl
+            have hbGe : ∀ b0 src0 bty0, b? = some (b0, src0, bty0) → st.nextVarId ≤ b0 := by
+              intro b0 src0 bty0 hbEq
+              unfold escapeBoxOnePure at h1
+              cases hri : st.getRawImm? v with
+              | none =>
+                rw [hri] at h1; injection h1 with hp1; rcases Prod.mk.inj hp1 with ⟨_, hp12⟩
+                rcases Prod.mk.inj hp12 with ⟨hbN, _⟩; rw [hbEq] at hbN; exact nomatch hbN
+              | some bty =>
+                rw [hri] at h1; dsimp only at h1
+                cases hcls : boxScalarClassOk ctx.arch bty <;> simp only [hcls, ↓reduceIte, Bool.false_eq_true] at h1
+                · exact nomatch h1
+                · injection h1 with hp1; rcases Prod.mk.inj hp1 with ⟨_, hp12⟩
+                  rcases Prod.mk.inj hp12 with ⟨hbS, _⟩; rw [hbEq] at hbS
+                  injection hbS with hbT; rcases Prod.mk.inj hbT with ⟨rfl, _⟩
+                  exact Nat.le_refl _
+            cases hr : escapeBoxCallArgsPure ctx (allocBorrowedBoxDec isBor stM b?).2 rest abiRest with
+            | error _ => rw [hr] at h; exact nomatch h
+            | ok pr =>
+              rw [hr] at h; rcases pr with ⟨vsR, bsR, decsR, st2⟩; dsimp only at h
+              injection h with hp; rcases Prod.mk.inj hp with ⟨rfl, hp2⟩; rcases Prod.mk.inj hp2 with ⟨rfl, hp3⟩
+              rcases Prod.mk.inj hp3 with ⟨rfl, rfl⟩
+              have hm1 := escapeBoxOnePure_mono ctx st stM v v' b? h1
+              have hmd : StMono stM (allocBorrowedBoxDec isBor stM b?).2 ∧
+                  (allocBorrowedBoxDec isBor stM b?).2.fvarMap = stM.fvarMap ∧
+                  (∀ tmp b, (allocBorrowedBoxDec isBor stM b?).1 = some (tmp, b) →
+                    st.nextVarId ≤ b ∧ b < tmp ∧ tmp = stM.nextVarId ∧
+                    (allocBorrowedBoxDec isBor stM b?).2.nextVarId = stM.nextVarId + 1 ∧ b = v') := by
+                unfold allocBorrowedBoxDec
+                cases hb? : b? with
+                | none =>
+                  exact ⟨⟨Nat.le_refl _, fun _ _ => rfl⟩, rfl, fun _ _ h0 => nomatch h0⟩
+                | some t =>
+                  rcases t with ⟨b0, src0, bty0⟩
+                  cases hcond : (isBor && isHeapBoxScalarTy bty0) with
+                  | false =>
+                    simp only [hcond, Bool.false_eq_true, ↓reduceIte]
+                    exact ⟨⟨Nat.le_refl _, fun _ _ => rfl⟩, trivial, fun _ _ h0 => by cases h0⟩
+                  | true =>
+                    simp only [hcond, ↓reduceIte]
+                    rcases freshVar_spec stM .unit with ⟨h1v, hN, hT, _, _, _⟩
+                    rcases escapeBoxOnePure_rel ctx st stM lenv venv fuel hst tf v v' (some (b0, src0, bty0)) val0 hinv
+                        (hlt v (.head _)) hv (hb? ▸ h1) with ⟨_, _, _, hv'Lt, _, hbSpec, _⟩
+                    rcases hbSpec b0 src0 bty0 rfl with ⟨rfl, _, _⟩
+                    refine ⟨⟨by rw [hN]; exact Nat.le_succ _,
+                      fun u hu => by rw [hT u, nat_beq_false (Nat.ne_of_lt hu)]; rfl⟩, rfl, ?_⟩
+                    intro tmp b h0; injection h0 with hp0; rcases Prod.mk.inj hp0 with ⟨rfl, rfl⟩
+                    exact ⟨hbGe b0 src0 bty0 hb?, by rw [h1v]; exact hv'Lt, h1v, hN, rfl⟩
+              have hm2 := escapeBoxCallArgsPure_mono ctx rest abiRest (allocBorrowedBoxDec isBor stM b?).2 st2 vsR bsR decsR hr
+              rcases escapeBoxOnePure_rel ctx st stM lenv venv fuel hst tf v v' b? val0 hinv
+                  (hlt v (.head _)) hv h1 with ⟨venvM, hinvM, hagreeM, hv'Lt, hv'Val, _, hwrap1⟩
+              have hinvD : BridgeStateInv (allocBorrowedBoxDec isBor stM b?).2 lenv venvM := by
+                unfold allocBorrowedBoxDec
+                cases hb? : b? with
+                | none => exact hinvM
+                | some t =>
+                  rcases t with ⟨b0, src0, bty0⟩
+                  cases hcond : (isBor && isHeapBoxScalarTy bty0) with
+                  | false => simp only [hcond, Bool.false_eq_true, ↓reduceIte]; exact hinvM
+                  | true =>
+                    simp only [hcond, ↓reduceIte]
+                    rcases freshVar_spec stM .unit with ⟨_, hN, hT, _, hCt, _⟩
+                    exact bridgeInv_ext stM (stM.freshVar .unit).2 lenv venvM hinvM
+                      (by rw [hN]; exact Nat.le_succ _)
+                      (fun u hu => by rw [hT u, nat_beq_false (Nat.ne_of_lt hu)]; rfl) rfl (fun u _ => hCt u) rfl
+              have hltRestD : ∀ u ∈ rest, u < (allocBorrowedBoxDec isBor stM b?).2.nextVarId :=
+                fun u hu => Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le (hlt u (.tail _ hu)) hm1.1) hmd.1.1
+              have hvrM : evalVarList venvM rest = .ok valRest := by
+                have hagreeEq : ∀ (ls : List VarId), (∀ u ∈ ls, u < st.nextVarId) →
+                    evalVarList venvM ls = evalVarList venv ls := by
+                  intro ls; induction ls with
+                  | nil => intro _; rfl
+                  | cons a l ih =>
+                    intro hl; dsimp only [evalVarList]
+                    rw [hagreeM a (hl a (.head _))]
+                    cases venv a with
+                    | none => rfl
+                    | some _ => rw [ih (fun u hu => hl u (.tail _ hu))]
+                rw [hagreeEq rest (fun u hu => hlt u (.tail _ hu))]; exact hvr
+              rcases escapeBoxCallArgsPure_rel ctx fuel hst tf rest abiRest (allocBorrowedBoxDec isBor stM b?).2 st2 lenv venvM
+                  vsR bsR decsR valRest hinvD hltRestD hvrM hr with
+                ⟨venv2, hinv2, hfm2, hagree2, hlt2, hvl2, hdecs2, hdisj2, hwrap2⟩
+              have hliftRest : ∀ d, d ∈ decsR →
+                  st.nextVarId ≤ d.2 ∧ d.2 < d.1 ∧ d.1 < st2.nextVarId ∧ (venv2 d.2).isSome = true := by
+                intro d hd
+                rcases hdecs2 d hd with ⟨hbGeD, hbLtT, htLt2, hbv⟩
+                exact ⟨Nat.le_trans (Nat.le_trans hm1.1 hmd.1.1) hbGeD, hbLtT, htLt2, hbv⟩
+              have hv'LtD : v' < (allocBorrowedBoxDec isBor stM b?).2.nextVarId := Nat.lt_of_lt_of_le hv'Lt hmd.1.1
+              refine ⟨venv2, hinv2, (hfm2.trans hmd.2.1).trans hfmM,
+                fun u hu => (hagree2 u (Nat.lt_of_lt_of_le (Nat.lt_of_lt_of_le hu hm1.1) hmd.1.1)).trans (hagreeM u hu),
+                fun u hu => ?_, ?_, ?_, ?_, fun body => ?_⟩
+              · rcases List.mem_cons.mp hu with rfl | hu
+                · exact Nat.lt_of_lt_of_le hv'LtD hm2.1
+                · exact hlt2 u hu
+              · dsimp only [evalVarList]; rw [hagree2 v' hv'LtD, hv'Val, hvl2]
+              · intro d hd
+                cases hdp : (allocBorrowedBoxDec isBor stM b?).1 with
+                | none =>
+                  have hd' : d ∈ decsR := by simpa [hdp] using hd
+                  exact hliftRest d hd'
+                | some dp =>
+                  rcases dp with ⟨tmp0, b0⟩
+                  have hd' : d = (tmp0, b0) ∨ d ∈ decsR := by
+                    simpa [hdp] using hd
+                  rcases hd' with rfl | hdR
+                  · rcases hmd.2.2 tmp0 b0 hdp with ⟨hbGe0, hbLtT0, htmpEq, hdNext, rfl⟩
+                    refine ⟨hbGe0, hbLtT0, ?_, ?_⟩
+                    · exact Nat.lt_of_lt_of_le (by rw [htmpEq, hdNext]; exact Nat.lt_succ_self _) hm2.1
+                    · rw [hagree2 b0 hv'LtD, hv'Val]; rfl
+                  · exact hliftRest d hdR
+              · intro d hd d' hd'
+                cases hdp : (allocBorrowedBoxDec isBor stM b?).1 with
+                | none =>
+                  exact hdisj2 d (by simpa [hdp] using hd) d' (by simpa [hdp] using hd')
+                | some dp =>
+                  rcases dp with ⟨tmp0, b0⟩
+                  rcases hmd.2.2 tmp0 b0 hdp with ⟨_, hbLtT0, htmpEq, hdNext, _⟩
+                  have hdM : d = (tmp0, b0) ∨ d ∈ decsR := by simpa [hdp] using hd
+                  have hd'M : d' = (tmp0, b0) ∨ d' ∈ decsR := by simpa [hdp] using hd'
+                  rcases hdM with rfl | hdR <;> rcases hd'M with rfl | hd'R
+                  · exact Nat.ne_of_gt hbLtT0
+                  · have hge := (hdecs2 d' hd'R).1
+                    exact Nat.ne_of_lt (Nat.lt_of_lt_of_le (by rw [htmpEq, hdNext]; exact Nat.lt_succ_self _) hge)
+                  · have hge := (hdecs2 d hdR).1
+                    have hlt := (hdecs2 d hdR).2.1
+                    have hbLtD : b0 < (allocBorrowedBoxDec isBor stM b?).2.nextVarId :=
+                      Nat.lt_trans hbLtT0 (by rw [htmpEq, hdNext]; exact Nat.lt_succ_self _)
+                    exact Nat.ne_of_gt (Nat.lt_trans (Nat.lt_of_lt_of_le hbLtD hge) hlt)
+                  · exact hdisj2 d hdR d' hd'R
+              · cases b? with
+                | none => exact (hwrap1 (wrapEscapeBoxPure bsR body)).trans (hwrap2 body)
+                | some b => exact (hwrap1 (wrapEscapeBoxPure bsR body)).trans (hwrap2 body)
 
 theorem varEnv_bind_comm (venv : VarEnv) (a b : VarId) (va vb : Val) (hne : a ≠ b) :
     (venv.bind a va).bind b vb = (venv.bind b vb).bind a va := by

@@ -2282,8 +2282,22 @@ theorem evalExpr_rcRel_congr {exactBuf : Bool} {h1 h2 h1' : HeapState}
                             | _ => simp at heval
                           | cons _ _ => simp at heval
                         | nil => simp at heval
-                      · simp only [hf9, Bool.false_eq_true, ↓reduceIte] at heval
-                        simp at heval
+                      · simp only [hf9, Bool.false_eq_true, ↓reduceIte] at heval ⊢
+                        by_cases hf10 : (fn == "lean_native_dec_box") = true
+                        · simp only [hf10, ↓reduceIte] at heval ⊢
+                          cases argVals with
+                          | cons _ r1 =>
+                            cases r1 with
+                            | nil =>
+                              injection heval with hp
+                              injection hp with hvw hst
+                              subst hvw
+                              subst hst
+                              exact ⟨h2, rfl, h⟩
+                            | cons _ _ => simp at heval
+                          | nil => simp at heval
+                        · simp only [hf10, Bool.false_eq_true, ↓reduceIte] at heval
+                          simp at heval
 
 private theorem readParInput_buffers_eq (env : VarEnv) {h1 h2 : HeapState}
     (hb : h1.buffers = h2.buffers) (inputs : List VarId) (argIdx elemIdx : Nat) :

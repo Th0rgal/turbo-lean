@@ -33,10 +33,21 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
         dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
         cases hv : st.lookupBoundFVar x <;> rw [hv] at h_lower
         · exact nomatch h_lower
-        · rename_i vid; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
-          rcases lookupBoundFVar_inv st lenv venv x vid hinv hv with ⟨_, _, ⟨val, hvalL, hvalV⟩, _, _⟩
+        · rename_i vid; dsimp only at h_lower
+          rcases lookupBoundFVar_inv st lenv venv x vid hinv hv with ⟨_, hvidLt, ⟨val, hvalL, hvalV⟩, _, _⟩
           rw [hvalL] at h_eval; injection h_eval with hpv; rcases Prod.mk.inj hpv with ⟨rfl, rfl⟩
-          dsimp only [evalCode]; rw [hvalV]
+          cases hret : (ctx.retIsHeapPtr || st.retIsHeapPtr) <;>
+            simp only [hret, ↓reduceIte, Bool.false_eq_true] at h_lower
+          · injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+            dsimp only [evalCode]; rw [hvalV]
+          · cases heb : escapeBoxOnePure ctx st vid with
+            | error _ => rw [heb] at h_lower; exact nomatch h_lower
+            | ok peb =>
+              rw [heb] at h_lower; rcases peb with ⟨v', b?, st1⟩
+              injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+              rcases escapeBoxOnePure_rel ctx st st1 lenv venv fuel hst tf vid v' b? val hinv hvidLt hvalV heb with
+                ⟨venv1, -, -, -, hv'Val, -, hwrap⟩
+              exact (hwrap (.ret v')).trans (by dsimp only [evalCode]; rw [hv'Val])
       | unreach _ => dsimp only [evalStep] at h_eval; exact nomatch h_eval
       | «fun» _ _ _ => dsimp only [evalStep] at h_eval; exact nomatch h_eval
       | inc x n _ _ k _ =>
@@ -60,7 +71,8 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
               · injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
                 exact lowerRefOpPure_sound (fuel + 1) true vid (st.getVarType vid) n pk.1 _ lenv venv hst hst1 hst'
                   x val v htyL hvalL hvalV hrop hrc
-                  (evalCode_fuel_mono_step fuel pk.1 venv hst1 v hst' (ih st pk.2 lenv venv hst1 hst' v (.inl k) pk.1 hinv hk h_eval hrel))
+                  (evalCode_fuel_mono_step fuel pk.1 venv hst1 v hst'
+                    (ih st pk.2 lenv venv hst1 hst' v (.inl k) pk.1 hinv hk h_eval hrel))
       | dec x n _ _ _ k _ =>
         dsimp only [lowerImpureStepPure] at h_lower
         dsimp only [evalStep] at h_eval
@@ -82,7 +94,8 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
               · injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
                 exact lowerRefOpPure_sound (fuel + 1) false vid (st.getVarType vid) n pk.1 _ lenv venv hst hst1 hst'
                   x val v htyL hvalL hvalV hrop hrc
-                  (evalCode_fuel_mono_step fuel pk.1 venv hst1 v hst' (ih st pk.2 lenv venv hst1 hst' v (.inl k) pk.1 hinv hk h_eval hrel))
+                  (evalCode_fuel_mono_step fuel pk.1 venv hst1 v hst'
+                    (ih st pk.2 lenv venv hst1 hst' v (.inl k) pk.1 hinv hk h_eval hrel))
       | del x k _ =>
         dsimp only [lowerImpureStepPure] at h_lower
         dsimp only [evalStep] at h_eval
@@ -124,7 +137,8 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
                 rcases hrcEq with ⟨hst1, hrc, h_eval1⟩
                 exact lowerRefOpPure_sound (fuel + 1) false objVid (st.getVarType objVid) 1 pk.1 _ lenv venv hst hst1 hst'
                   x val v htyL hvalL hvalV hrop hrc
-                  (evalCode_fuel_mono_step fuel pk.1 venv hst1 v hst' (ih st pk.2 lenv venv hst1 hst' v (.inl k) pk.1 hinv hk h_eval1 hrel))
+                  (evalCode_fuel_mono_step fuel pk.1 venv hst1 v hst'
+                    (ih st pk.2 lenv venv hst1 hst' v (.inl k) pk.1 hinv hk h_eval1 hrel))
           · cases val with
             | objPtr objId =>
               dsimp only at h_eval
@@ -175,29 +189,39 @@ private theorem lowerImpureStepPure_sound_aux (fuel : Nat) (ctx : RealBridgeCtx)
                 ⟨yx, yVal, rfl, hluY, hevalY, hyValV, _, hstY⟩
               subst stY; dsimp only at h_lower
               have hvalLt : valVid < st.nextVarId := hinv.fvar_lt yx valVid hluY
-              cases val with
-              | objPtr objId =>
-                dsimp only at h_eval; rw [hevalY] at h_eval; dsimp only at h_eval
-                cases hwf : writeField hst objId (idx.toUInt64).toNat yVal true with
-                | error _ => rw [hwf] at h_eval; exact nomatch h_eval
-                | ok hst1 =>
-                  rw [hwf] at h_eval
-                  let st3 := (st.freshVar .i64).2
-                  let st4 := (st3.freshVar .unit).2
-                  cases hk : lowerImpureStepPure fuel ctx st4 (.inl k) with
-                  | error _ => rw [hk] at h_lower; exact nomatch h_lower
-                  | ok pk =>
-                    rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
-                    let venv1 := venv.bind (st.freshVar .i64).1 (.u64 idx.toUInt64)
-                    let venv2 := venv1.bind (st3.freshVar .unit).1 .unit
-                    have hinv4 : BridgeStateInv st4 lenv venv2 :=
-                      bridgeInv_freshVar st3 lenv venv1 .unit .unit
-                        (bridgeInv_freshVar st lenv venv .i64 (.u64 idx.toUInt64) hinv)
-                    have hkEval := evalCode_fuel_mono_step fuel pk.1 venv2 hst1 v hst'
-                      (ih st4 pk.2 lenv venv2 hst1 hst' v (.inl k) pk.1 hinv4 hk h_eval hrel)
-                    exact evalCtorWriteStep_sound fuel st venv hst hst1 hst' v objVid valVid objId
-                      idx yVal true pk.1 hobjLt hvalLt hvalV hyValV hwf hkEval
-              | _ => rw [hevalY] at h_eval; exact nomatch h_eval
+              cases heb : escapeBoxOnePure ctx st valVid with
+              | error _ => rw [heb] at h_lower; exact nomatch h_lower
+              | ok peb =>
+                rw [heb] at h_lower; rcases peb with ⟨valVid', b?, st2b⟩; dsimp only at h_lower
+                have hmono2b := escapeBoxOnePure_mono ctx st st2b valVid valVid' b? heb
+                rcases escapeBoxOnePure_rel ctx st st2b lenv venv fuel hst tf valVid valVid' b? yVal hinv hvalLt hyValV heb with
+                  ⟨venv2b, hinv2b, hagree2b, hval'Lt, hyVal'V, -, hwrap2b⟩
+                have hobjLt2b : objVid < st2b.nextVarId := Nat.lt_of_lt_of_le hobjLt hmono2b.1
+                have hobjVal2b : venv2b objVid = some val := (hagree2b objVid hobjLt).trans hvalV
+                cases val with
+                | objPtr objId =>
+                  dsimp only at h_eval; rw [hevalY] at h_eval; dsimp only at h_eval
+                  cases hwf : writeField hst objId (idx.toUInt64).toNat yVal true with
+                  | error _ => rw [hwf] at h_eval; exact nomatch h_eval
+                  | ok hst1 =>
+                    rw [hwf] at h_eval
+                    let st3 := (st2b.freshVar .i64).2
+                    let st4 := (st3.freshVar .unit).2
+                    cases hk : lowerImpureStepPure fuel ctx st4 (.inl k) with
+                    | error _ => rw [hk] at h_lower; exact nomatch h_lower
+                    | ok pk =>
+                      rw [hk] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
+                      let venv1 := venv2b.bind (st2b.freshVar .i64).1 (.u64 idx.toUInt64)
+                      let venv2 := venv1.bind (st3.freshVar .unit).1 .unit
+                      have hinv4 : BridgeStateInv st4 lenv venv2 :=
+                        bridgeInv_freshVar st3 lenv venv1 .unit .unit
+                          (bridgeInv_freshVar st2b lenv venv2b .i64 (.u64 idx.toUInt64) hinv2b)
+                      have hkEval := evalCode_fuel_mono_step fuel pk.1 venv2 hst1 v hst'
+                        (ih st4 pk.2 lenv venv2 hst1 hst' v (.inl k) pk.1 hinv4 hk h_eval hrel)
+                      exact (hwrap2b _).trans
+                        (evalCtorWriteStep_sound fuel st2b venv2b hst hst1 hst' v objVid valVid' objId
+                          idx yVal true pk.1 hobjLt2b hval'Lt hobjVal2b hyVal'V hwf hkEval)
+                | _ => rw [hevalY] at h_eval; exact nomatch h_eval
       | uset x i y k _ =>
         dsimp only [lowerImpureStepPure] at h_lower
         dsimp only [evalStep] at h_eval
@@ -496,15 +520,18 @@ theorem lowerRealLCNFDecl_sound_with (fuel : Nat) (ctx : RealBridgeCtx)
     | error _ => rw [hbp] at h_eval; exact nomatch h_eval
     | ok lenv =>
       rw [hbp] at h_eval
-      cases hlc : lowerRealLCNFCode fuel ctx (internRealParams ctx {} decl.params.toList).2 c with
+      let stP := { (internRealParams ctx {} decl.params.toList).2 with
+        retIsHeapPtr := ctx.allowStage1DHeap && isHeapPtrType (lowerGroundImpureTypeWith ctx decl.type) }
+      cases hlc : lowerRealLCNFCode fuel ctx stP c with
       | error _ => rw [hlc] at h_lower; exact nomatch h_lower
       | ok plc =>
         rw [hlc] at h_lower; injection h_lower with hd
         subst d
-        exact lowerRealLCNFCode_sound fuel ctx tf (internRealParams ctx {} decl.params.toList).2 lenv _
-          hst hst' v c plc.1 plc.2
-          (internRealParams_sound ctx decl.params.toList args {} _ lenv VarEnv.empty (bridgeInv_ofFuncs sf) hbp)
-          hlc h_eval (by rw [bindParams_funcs ctx true _ _ _ _ hbp]; exact hrel)
+        have hinv0 := internRealParams_sound ctx decl.params.toList args {} _ lenv VarEnv.empty (bridgeInv_ofFuncs sf) hbp
+        have hinvP : BridgeStateInv stP lenv _ := bridgeInv_retIsHeapPtr _ lenv _ _ hinv0
+        exact lowerRealLCNFCode_sound fuel ctx tf stP lenv _
+          hst hst' v c plc.1 plc.2 hinvP hlc h_eval
+          (by rw [bindParams_funcs ctx true _ _ _ _ hbp]; exact hrel)
 
 theorem lowerRealLCNFDecl_sound (fuel : Nat) (ctx : RealBridgeCtx)
     (decl : Lean.Compiler.LCNF.Decl .impure) (args : List Val) (hst hst' : HeapState) (v : Val)
@@ -513,7 +540,8 @@ theorem lowerRealLCNFDecl_sound (fuel : Nat) (ctx : RealBridgeCtx)
     (h_eval : evalRealLCNFDecl fuel ctx decl args hst = .ok (v, hst')) :
     evalCode fuel ((d.params.zip args).foldl (fun acc (p, val) => acc.bind p.id val) VarEnv.empty) hst d.body =
       .ok (v, hst') :=
-  lowerRealLCNFDecl_sound_with fuel ctx decl args hst hst' v d mangled _ _ (funcsRel_empty ctx _) h_lower h_eval
+  lowerRealLCNFDecl_sound_with fuel ctx decl args hst hst' v d mangled _ _
+    (funcsRel_empty ctx _) h_lower h_eval
 
 /-- H3.1: the declaration theorem quantified over every pair of related call tables. Once a
     declaration lowers, each successful source run under a call table `sf` is reproduced by the

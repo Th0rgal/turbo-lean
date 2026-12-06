@@ -37,7 +37,7 @@ def tPush (b : ByteArray) (x : UInt8) : ByteArray := b.push x
 def tToUtf8 (s : String) : ByteArray := s.toUTF8
 def tCopySlice (a b : ByteArray) : ByteArray := ByteArray.copySlice a 0 b 0 2 true
 def tValUtf8Hosted (b : ByteArray) : Option Bool := some b.validateUTF8
-def tValUtf8Slice (b : ByteArray) : Bool := b.validateUTF8
+def tValUtf8Slice (b : ByteArray) : Bool := if b.usize > 0 then b.validateUTF8 else false
 def tOfBa (b : ByteArray) (h : b.IsValidUTF8) : String := String.ofByteArray b h
 def tSetBang (b : ByteArray) (i : Nat) (x : UInt8) : ByteArray := b.set! i x
 def tRawGet (s : String) (p : String.Pos.Raw) (h : ¬ p.atEnd s) : Char := p.get' s h
@@ -111,9 +111,10 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
 #guard [``ByteArray.push, ``String.toUTF8, ``ByteArray.copySlice, ``ByteArray.validateUTF8,
     ``String.ofByteArray, ``ByteArray.set!, ``String.decodeChar, ``String.Pos.Raw.get',
     ``String.Pos.next, ``String.Pos.Raw.next', ``ByteArray.isEmpty].all LeanNative.IR.libServedByShim
--- M3: excluded names stay out of `baStrRuntimeCalleeShim?` (`ptrAddrUnsafe` and `String.toList`
--- also stay out of `libServedByShim`; `Array.get!Internal` is served by Slice 35 `StrExtLowering`).
-#guard ![``ptrAddrUnsafe, ``String.toList].any LeanNative.IR.libServedByShim
+-- M3: excluded names stay out of `baStrRuntimeCalleeShim?` (`ptrAddrUnsafe` stays out of
+-- `libServedByShim`; `Array.get!Internal` is served by Slice 35 `StrExtLowering` and
+-- `String.toList` is served by Slice 39 `WaveBContainersLowering`).
+#guard ![``ptrAddrUnsafe].any LeanNative.IR.libServedByShim
 #guard ![``ptrAddrUnsafe, ``String.toList, ``Array.get!Internal].any fun n =>
   (baStrRuntimeCalleeShim? n).isSome
 
@@ -238,7 +239,7 @@ private def expect (b : Bool) (msg : String) : CoreM Unit :=
   expect ((calls dFrom.body).contains "lean_native_rt_string_validate_utf8" &&
     (calls dFrom.body).contains "lean_native_rt_string_from_utf8_unchecked")
     "tFromUtf8 calls validate_utf8 + string_from_utf8_unchecked"
-  -- M3: unmodeled Nat.log2 stays rejected (on v4.36.0 + Slices 35-37, String.toList now lowers)
+  -- M3: unmodeled Nat.log2 stays rejected (on v4.36.0 + Slice 39, String.toList lowers on hosted 64-bit)
   let .error _ ← ingestWith .x86_64 ``tLog2 | throwError "M3: tLog2 must stay rejected"
   IO.println "H3BaStrTests: all Slice 33 checks and mutants passed"
 

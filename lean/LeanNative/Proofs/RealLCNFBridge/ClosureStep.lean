@@ -19,17 +19,17 @@ open LeanNative.IR.RealLCNFSemantics
 open LeanNative.Semantics
 
 /-- Soundness of `lowerClosureArgsPure` on `args`: the argument variables evaluate to the source
-    arguments once the `lean_box(0)` bindings of the erased arguments have run. -/
+    arguments once the `.boxScalar` bindings of erased and `rawImm` arguments have run. -/
 def ClosureArgsSound (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) : Prop :=
   ∀ (st st1 : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (vids : List VarId)
-    (bs : List (VarId × VarId)) (vs : List Val),
+    (bs : List (Option VarId × VarId × VarId × LNIRType)) (vs : List Val),
     BridgeStateInv st lenv venv →
     lowerClosureArgsPure ctx st args = .ok (vids, bs, st1) →
     evalJpArgs lenv.vals args = .ok vs →
     ∃ venvZ, BridgeStateInv st1 lenv venvZ ∧ (∀ u, u < st.nextVarId → venvZ u = venv u) ∧
       evalVarList venvZ vids = .ok vs ∧ (∀ u ∈ vids, u < st1.nextVarId) ∧
-      ∀ body, evalCode fuel venv hst (wrapBoxedErasedPure bs body) tf = evalCode fuel venvZ hst body tf
+      ∀ body, evalCode (fuel + 1) venv hst (wrapBoxedErasedPure bs body) tf = evalCode (fuel + 1) venvZ hst body tf
 
 theorem closureArgsSound_nil (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable) :
     ClosureArgsSound ctx fuel hst tf [] := by
@@ -38,7 +38,7 @@ theorem closureArgsSound_nil (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState
   rcases Prod.mk.inj hp with ⟨rfl, hp2⟩; rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩; subst hv
   exact ⟨venv, hinv, fun _ _ => rfl, rfl, fun _ h => absurd h List.not_mem_nil, fun _ => rfl⟩
 
-/-- An erased argument: `z := 0; b := lean_native_box_u64 z`, so `b` holds `0`, as `evalJpArg` gives. -/
+/-- An erased argument: `z := 0; b := .boxScalar z .i8`, so `b` holds `0`, as `evalJpArg` gives. -/
 theorem closureArgsSound_erased (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable)
     (rest : List (Lean.Compiler.LCNF.Arg .impure)) (ih : ClosureArgsSound ctx fuel hst tf rest) :
     ClosureArgsSound ctx fuel hst tf (.erased :: rest) := by
@@ -76,11 +76,11 @@ theorem closureArgsSound_erased (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapSt
         rcases List.mem_cons.mp hu with rfl | hu
         · exact Nat.lt_of_lt_of_le hbLt hmB.1
         · exact hlt u hu
-      · dsimp only [wrapBoxedErasedPure, evalCode, evalExpr, evalScalarExpr]
-        simp only [evalVarList, VarEnv.bind_self, ↓reduceIte, Bool.false_eq_true]
+      · dsimp only [wrapBoxedErasedPure, wrapEscapeBoxPure, evalCode, evalExpr, evalScalarExpr]
+        rw [VarEnv.bind_self]
         exact hwrap body
 
-/-- A variable argument: `lowerRealArg` returns its SSA variable and leaves the state unchanged. -/
+/-- A variable argument: `lowerRealArg` followed by `escapeBoxOnePure`. -/
 theorem closureArgsSound_fvar (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable)
     (x : Lean.FVarId) (rest : List (Lean.Compiler.LCNF.Arg .impure))
     (ih : ClosureArgsSound ctx fuel hst tf rest) :
@@ -95,24 +95,41 @@ theorem closureArgsSound_fvar (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapStat
       ⟨x0, val, hx0, hlu, hevA, hvV, _, hstEq⟩
     cases hx0
     rw [hstEq] at hl
-    cases hr : lowerClosureArgsPure ctx st rest with
-    | error _ => rw [hr] at hl; exact nomatch hl
-    | ok pr =>
-      rw [hr] at hl; injection hl with hp; cases hp
-      have hj : evalJpArg lenv.vals (.fvar x) = .ok val := hevA
-      dsimp only [evalJpArgs] at he; rw [hj] at he
-      cases hrest : evalJpArgs lenv.vals rest with
-      | error _ => rw [hrest] at he; exact nomatch he
-      | ok vsr =>
-        rw [hrest] at he; injection he with hv; subst hv
-        rcases ih st pr.2.2 lenv venv pr.1 pr.2.1 vsr hinv hr hrest with ⟨venvZ, hinvZ, hagree, hvl, hlt, hwrap⟩
-        have hm := lowerClosureArgsPure_mono ctx rest st pr.2.2 pr.1 pr.2.1 hr
-        refine ⟨venvZ, hinvZ, hagree, ?_, ?_, hwrap⟩
-        · dsimp only [evalVarList]; rw [hagree _ (hinv.fvar_lt x pa.1 hlu), hvV, hvl]
-        · intro u hu
-          rcases List.mem_cons.mp hu with rfl | hu
-          · exact Nat.lt_of_lt_of_le (hinv.fvar_lt x _ hlu) hm.1
-          · exact hlt u hu
+    cases heb : escapeBoxOnePure ctx st pa.1 with
+    | error _ => rw [heb] at hl; exact nomatch hl
+    | ok peb =>
+      rw [heb] at hl; rcases peb with ⟨v', b?, stM⟩; dsimp only at hl
+      cases hr : lowerClosureArgsPure ctx stM rest with
+      | error _ => rw [hr] at hl; exact nomatch hl
+      | ok pr =>
+        rw [hr] at hl; injection hl with hp; cases hp
+        have hj : evalJpArg lenv.vals (.fvar x) = .ok val := hevA
+        dsimp only [evalJpArgs] at he; rw [hj] at he
+        cases hrest : evalJpArgs lenv.vals rest with
+        | error _ => rw [hrest] at he; exact nomatch he
+        | ok vsr =>
+          rw [hrest] at he; injection he with hv; subst hv
+          have hm1 := escapeBoxOnePure_mono ctx st stM pa.1 v' b? heb
+          have hm2 := lowerClosureArgsPure_mono ctx rest stM pr.2.2 pr.1 pr.2.1 hr
+          rcases escapeBoxOnePure_rel ctx st stM lenv venv fuel hst tf pa.1 v' b? val hinv
+              (hinv.fvar_lt x pa.1 hlu) hvV heb with
+            ⟨venvM, hinvM, hagreeM, hv'Lt, hv'Val, _, hwrap1⟩
+          rcases ih stM pr.2.2 lenv venvM pr.1 pr.2.1 vsr hinvM hr hrest with
+            ⟨venvZ, hinvZ, hagree, hvl, hlt, hwrap⟩
+          refine ⟨venvZ, hinvZ,
+            fun u hu => (hagree u (Nat.lt_of_lt_of_le hu hm1.1)).trans (hagreeM u hu),
+            ?_, ?_, fun body => ?_⟩
+          · dsimp only [evalVarList]; rw [hagree v' hv'Lt, hv'Val, hvl]
+          · intro u hu
+            rcases List.mem_cons.mp hu with rfl | hu
+            · exact Nat.lt_of_lt_of_le hv'Lt hm2.1
+            · exact hlt u hu
+          · cases b? with
+            | none => exact (hwrap1 (wrapBoxedErasedPure pr.2.1 body)).trans (hwrap body)
+            | some bTriple =>
+              rcases bTriple with ⟨b, src, bty⟩
+              dsimp only [wrapBoxedErasedPure]
+              exact (hwrap1 (wrapBoxedErasedPure pr.2.1 body)).trans (hwrap body)
 
 theorem closureArgsSound (ctx : RealBridgeCtx) (fuel : Nat) (hst : HeapState) (tf : FuncTable) :
     ∀ args, ClosureArgsSound ctx fuel hst tf args
@@ -125,19 +142,16 @@ theorem lowerClosureApplyPure_inv (ctx : RealBridgeCtx) (st st2 : RealBridgeStat
     (args : List (Lean.Compiler.LCNF.Arg .impure)) (x : Lean.FVarId) (ty : LNIRType)
     (wrap : LNIRCode → LNIRCode)
     (h : lowerClosureApplyPure ctx st f args x ty = .ok (wrap, st2)) :
-    ∃ sym fv argVars binds st1, ctx.findLocalCallee? (closureApplyCallee args.length) = some sym ∧
+    ∃ fv argVars binds st1 wrapChain, args.isEmpty = false ∧
       isHeapPtrType ty = true ∧ st.lookupBoundFVar f = .ok fv ∧ isHeapPtrType (st.getVarType fv) = true ∧
-      lowerClosureArgsPure ctx st args = .ok (argVars, binds, st1) ∧ st2 = (st1.allocFreshFVar x ty).2 ∧
-      wrap = fun kCode => wrapBoxedErasedPure binds
-        (.letBind (st1.allocFreshFVar x ty).1 ty (.call sym (fv :: argVars) ty false) kCode) := by
+      lowerClosureArgsPure ctx st args = .ok (argVars, binds, st1) ∧
+      lowerClosureApplyChunksPure ctx st1 fv x ty (chunkArgs16 argVars) = .ok (wrapChain, st2) ∧
+      wrap = fun kCode => wrapBoxedErasedPure binds (wrapChain kCode) := by
   unfold lowerClosureApplyPure at h
   dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw, throwThe,
     throw] at h
-  cases hs : ctx.findLocalCallee? (closureApplyCallee args.length) with
-  | none => rw [hs] at h; exact nomatch h
-  | some sym =>
-    rw [hs] at h; dsimp only at h
-    cases hty : isHeapPtrType ty <;> simp only [hty, Bool.not_false, Bool.not_true, ↓reduceIte,
+  cases hemp : args.isEmpty <;> simp only [hemp, ↓reduceIte, Bool.false_eq_true] at h
+  · cases hty : isHeapPtrType ty <;> simp only [hty, Bool.not_false, Bool.not_true, ↓reduceIte,
       Bool.false_eq_true] at h
     · exact nomatch h
     cases hb : st.lookupBoundFVar f with
@@ -150,11 +164,15 @@ theorem lowerClosureApplyPure_inv (ctx : RealBridgeCtx) (st st2 : RealBridgeStat
       cases ha : lowerClosureArgsPure ctx st args with
       | error _ => rw [ha] at h; exact nomatch h
       | ok pa =>
-        rw [ha] at h
-        dsimp only at h
-        injection h with hp
-        rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
-        exact ⟨sym, fv, pa.1, pa.2.1, pa.2.2, rfl, rfl, rfl, hfty, rfl, rfl, rfl⟩
+        rw [ha] at h; dsimp only at h
+        cases hc : lowerClosureApplyChunksPure ctx pa.2.2 fv x ty (chunkArgs16 pa.1) with
+        | error _ => rw [hc] at h; exact nomatch h
+        | ok pc =>
+          rw [hc] at h; dsimp only at h
+          injection h with hp
+          rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+          exact ⟨fv, pa.1, pa.2.1, pa.2.2, pc.1, rfl, rfl, rfl, hfty, rfl, hc, rfl⟩
+  · exact nomatch h
 
 theorem lowerPapPure_inv (ctx : RealBridgeCtx) (st st7 : RealBridgeState) (fn : Lean.Name)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) (x : Lean.FVarId) (ty : LNIRType)
@@ -208,16 +226,15 @@ theorem lowerPapPure_inv (ctx : RealBridgeCtx) (st st7 : RealBridgeState) (fn : 
           rcases Prod.mk.inj hq with ⟨rfl, rfl⟩
           exact ⟨funId, arity, allocSym, setSym, pa.1, pa.2.1, pa.2.2, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- Source side of a closure application. -/
+/-- Source side of a closure application (supports staged `chunkArgs16` for `> 16` arguments). -/
 theorem evalClosureApply_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (hst hst' : HeapState) (v : Val)
     (fvarId : Lean.FVarId) (binderName : Lean.Name) (declTy : Lean.Expr) (f : Lean.FVarId)
     (args : Array (Lean.Compiler.LCNF.Arg .impure)) (k : Lean.Compiler.LCNF.Code .impure)
     (hne : args.isEmpty = false)
     (h_eval : evalStep (fuel + 1) ctx lenv hst
       (.inl (.let ⟨fvarId, binderName, declTy, .fvar f args⟩ k)) = .ok (v, hst')) :
-    ∃ sym g vs r hst1, ctx.findLocalCallee? (closureApplyCallee args.toList.length) = some sym ∧
-      lenv.funcs (closureApplyCallee args.toList.length) = some g ∧
-      evalJpArgs lenv.vals (.fvar f :: args.toList) = .ok vs ∧ g vs hst = .ok (r, hst1) ∧
+    ∃ fval vsa r hst1, evalJpArgs lenv.vals (.fvar f :: args.toList) = .ok (fval :: vsa) ∧
+      evalClosureApplyChunks ctx lenv.funcs fval (chunkArgs16 vsa) hst = .ok (r, hst1) ∧
       evalStep fuel ctx (lenv.bind fvarId r none (some
         (if isUnboxedScalarOrTuple (lowerGroundImpureTypeWith ctx declTy) then lowerGroundImpureTypeWith ctx declTy
          else if isUnboxedScalarOrTuple ((lenv.tys f).getD .objPtr) then (lenv.tys f).getD .objPtr
@@ -227,23 +244,233 @@ theorem evalClosureApply_inv (fuel : Nat) (ctx : RealBridgeCtx) (lenv : LEnv) (h
   cases hcl : ctx.allowClosures <;> simp only [hcl, Bool.not_false, Bool.not_true, ↓reduceIte,
     Bool.false_eq_true] at h_eval
   · exact nomatch h_eval
-  cases hs : ctx.findLocalCallee? (closureApplyCallee args.toList.length) with
-  | none => rw [hs] at h_eval; exact nomatch h_eval
-  | some sym =>
-    rw [hs] at h_eval
-    cases hg : lenv.funcs (closureApplyCallee args.toList.length) with
-    | none => rw [hg] at h_eval; exact nomatch h_eval
-    | some g =>
-      rw [hg] at h_eval; dsimp only at h_eval
-      cases hj : evalJpArgs lenv.vals (.fvar f :: args.toList) with
-      | error _ => rw [hj] at h_eval; exact nomatch h_eval
-      | ok vs =>
-        rw [hj] at h_eval; dsimp only at h_eval
-        cases hc : g vs hst with
-        | error _ => rw [hc] at h_eval; exact nomatch h_eval
-        | ok p =>
-          rw [hc] at h_eval; dsimp only [Except.map] at h_eval
-          exact ⟨sym, g, vs, p.1, p.2, rfl, rfl, rfl, hc, h_eval⟩
+  cases hj : evalJpArgs lenv.vals (.fvar f :: args.toList) with
+  | error _ => rw [hj] at h_eval; exact nomatch h_eval
+  | ok vs =>
+    rw [hj] at h_eval
+    cases vs with
+    | nil => exact nomatch h_eval
+    | cons fval vsa =>
+      dsimp only at h_eval
+      cases hc : evalClosureApplyChunks ctx lenv.funcs fval (chunkArgs16 vsa) hst with
+      | error _ => rw [hc] at h_eval; exact nomatch h_eval
+      | ok p =>
+        rw [hc] at h_eval; dsimp only [Except.map] at h_eval
+        exact ⟨fval, vsa, p.1, p.2, rfl, hc, h_eval⟩
+
+private theorem evalVarList_len {venv : VarEnv} :
+    ∀ {vs : List VarId} {vals : List Val}, evalVarList venv vs = .ok vals → vs.length = vals.length
+  | [], _, h => by injection h with he; subst he; rfl
+  | _ :: rest, vals, h => by
+    dsimp only [evalVarList] at h
+    cases hv : venv _ with
+    | none => rw [hv] at h; exact nomatch h
+    | some _ =>
+      rw [hv] at h
+      cases hr : evalVarList venv rest with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok rv =>
+        rw [hr] at h; injection h with he; subst he
+        exact congrArg Nat.succ (evalVarList_len hr)
+
+private theorem evalVarList_take {venv : VarEnv} :
+    ∀ (n : Nat) {vs : List VarId} {vals : List Val},
+      evalVarList venv vs = .ok vals → evalVarList venv (vs.take n) = .ok (vals.take n)
+  | 0, _, _, _ => rfl
+  | _ + 1, [], _, h => by injection h with he; subst he; rfl
+  | n + 1, v :: rest, vals, h => by
+    dsimp only [evalVarList] at h
+    cases hv : venv v with
+    | none => rw [hv] at h; exact nomatch h
+    | some val =>
+      rw [hv] at h
+      cases hr : evalVarList venv rest with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok rv =>
+        rw [hr] at h; injection h with he; subst he
+        dsimp only [List.take, evalVarList]
+        rw [hv, evalVarList_take n hr]
+
+private theorem evalVarList_drop {venv : VarEnv} :
+    ∀ (n : Nat) {vs : List VarId} {vals : List Val},
+      evalVarList venv vs = .ok vals → evalVarList venv (vs.drop n) = .ok (vals.drop n)
+  | 0, _, _, h => h
+  | _ + 1, [], _, h => by injection h with he; subst he; rfl
+  | n + 1, v :: rest, vals, h => by
+    dsimp only [evalVarList] at h
+    cases hv : venv v with
+    | none => rw [hv] at h; exact nomatch h
+    | some val =>
+      rw [hv] at h
+      cases hr : evalVarList venv rest with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok rv =>
+        rw [hr] at h; injection h with he; subst he
+        exact evalVarList_drop n hr
+
+private theorem evalVarList_agree {venv venv' : VarEnv} {n : Nat}
+    (hagree : ∀ u, u < n → venv' u = venv u) :
+    ∀ {vs : List VarId} {vals : List Val},
+      (∀ u ∈ vs, u < n) → evalVarList venv vs = .ok vals → evalVarList venv' vs = .ok vals
+  | [], _, _, h => h
+  | v :: rest, vals, hlt, h => by
+    dsimp only [evalVarList] at h ⊢
+    rw [hagree v (hlt v List.mem_cons_self)]
+    cases hv : venv v with
+    | none => rw [hv] at h; exact nomatch h
+    | some val =>
+      rw [hv] at h
+      cases hr : evalVarList venv rest with
+      | error _ => rw [hr] at h; exact nomatch h
+      | ok rv =>
+        rw [hr] at h
+        rw [evalVarList_agree hagree (fun u hu => hlt u (List.mem_cons_of_mem _ hu)) hr]
+        exact h
+
+private def ChunksRel (venv : VarEnv) (bound : Nat) : List (List VarId) → List (List Val) → Prop
+  | [], [] => True
+  | cv :: cs, vv :: vs =>
+    (evalVarList venv cv = .ok vv ∧ cv.length = vv.length ∧ ∀ u ∈ cv, u < bound) ∧
+    ChunksRel venv bound cs vs
+  | _, _ => False
+
+private theorem chunksRel_agree {venv venv' : VarEnv} {b b' : Nat}
+    (hagree : ∀ u, u < b → venv' u = venv u) (hle : b ≤ b') :
+    ∀ {cs vs}, ChunksRel venv b cs vs → ChunksRel venv' b' cs vs
+  | [], [], _ => trivial
+  | _ :: _, _ :: _, ⟨⟨hcv, hclen, hclt⟩, hrest⟩ =>
+    ⟨⟨evalVarList_agree hagree hclt hcv, hclen, fun u hu => Nat.lt_of_lt_of_le (hclt u hu) hle⟩,
+     chunksRel_agree hagree hle hrest⟩
+
+private theorem evalVarList_chunkArgs16 {venv : VarEnv} {bound : Nat} :
+    ∀ (vs : List VarId) (vals : List Val),
+      evalVarList venv vs = .ok vals →
+      (∀ u ∈ vs, u < bound) →
+      ChunksRel venv bound (chunkArgs16 vs) (chunkArgs16 vals)
+  | [], vals, h, _ => by
+    injection h with he; subst he; simp [chunkArgs16, ChunksRel]
+  | v :: rest, vals, h, hlt => by
+    have hlen : (v :: rest).length = vals.length := evalVarList_len h
+    cases vals with
+    | nil => simp at hlen
+    | cons a restV =>
+      rw [chunkArgs16.eq_def, chunkArgs16.eq_def]
+      dsimp only
+      by_cases hle : (v :: rest).length ≤ 16
+      · have hleV : (a :: restV).length ≤ 16 := hlen ▸ hle
+        simp only [hle, hleV, ↓reduceDIte, ChunksRel]
+        exact ⟨⟨h, hlen, hlt⟩, trivial⟩
+      · have hleV : ¬ (a :: restV).length ≤ 16 := hlen ▸ hle
+        simp only [hle, hleV, ↓reduceDIte, ChunksRel]
+        have hdropLt : ((v :: rest).drop 16).length < (v :: rest).length := by
+          simp only [List.length_drop]; omega
+        have htake := evalVarList_take 16 h
+        have hdrop := evalVarList_drop 16 h
+        refine ⟨⟨htake, evalVarList_len htake, fun u hu => hlt u (List.mem_of_mem_take hu)⟩, ?_⟩
+        exact evalVarList_chunkArgs16 ((v :: rest).drop 16) ((a :: restV).drop 16) hdrop
+          (fun u hu => hlt u (List.mem_of_mem_drop hu))
+termination_by vs => vs.length
+
+private theorem lowerClosureApplyChunks_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx)
+    (fvarId : Lean.FVarId) (ty : LNIRType) :
+    ∀ (chunks : List (List VarId)) (vchunks : List (List Val))
+      (st st2 : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst1 : HeapState)
+      (curFn : VarId) (curVal r : Val) (wrap : LNIRCode → LNIRCode),
+      BridgeStateInv st lenv venv →
+      FuncsRel ctx lenv.funcs tf →
+      venv curFn = some curVal →
+      ChunksRel venv st.nextVarId chunks vchunks →
+      lowerClosureApplyChunksPure ctx st curFn fvarId ty chunks = .ok (wrap, st2) →
+      evalClosureApplyChunks ctx lenv.funcs curVal vchunks hst = .ok (r, hst1) →
+      ∃ venv2, BridgeStateInv st2 (lenv.bind fvarId r none (some ty)) venv2 ∧
+        ∀ body, evalCode (fuel + 1) venv hst (wrap body) tf = evalCode (fuel + 1) venv2 hst1 body tf
+  | [], _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hl, _ => by
+    simp [lowerClosureApplyChunksPure, MonadExcept.throw, MonadExceptOf.throw, throwThe, throw] at hl
+  | [lastChunk], vchunks, st, st2, lenv, venv, hst, hst1, curFn, curVal, r, wrap,
+      hinv, hrel, hcur, hfor, hl, he => by
+    cases vchunks with
+    | nil => cases hfor
+    | cons lastVals vtl =>
+      cases vtl with
+      | cons _ _ => exact False.elim hfor.2
+      | nil =>
+        rcases hfor.1 with ⟨hvl, hlenEq, _⟩
+        unfold lowerClosureApplyChunksPure at hl
+        dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw,
+          throwThe, throw] at hl
+        cases hs : ctx.findLocalCallee? (closureApplyCallee lastChunk.length) with
+        | none => rw [hs] at hl; exact nomatch hl
+        | some sym =>
+          rw [hs] at hl; dsimp only at hl
+          injection hl with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+          unfold evalClosureApplyChunks at he
+          rw [← hlenEq, hs] at he
+          cases hg : lenv.funcs (closureApplyCallee lastChunk.length) with
+          | none => rw [hg] at he; exact nomatch he
+          | some g0 =>
+            rw [hg] at he
+            rcases hrel _ sym g0 hs hg with ⟨hbn, g, hgt, hfg⟩
+            have hvlF : evalVarList venv (curFn :: lastChunk) = .ok (curVal :: lastVals) := by
+              dsimp only [evalVarList]; rw [hcur, hvl]
+            refine ⟨venv.bind (st.allocFreshFVar fvarId ty).1 r,
+              bridgeInv_bind_fresh st lenv venv fvarId ty r hinv, fun body => ?_⟩
+            dsimp only [evalCode]
+            rw [evalExpr_call_table hbn hgt hvlF, hfg _ hst (r, hst1) he]
+  | chunk :: c2 :: rest, vchunks, st, st2, lenv, venv, hst, hst1, curFn, curVal, r, wrap,
+      hinv, hrel, hcur, hfor, hl, he => by
+    cases vchunks with
+    | nil => cases hfor
+    | cons vchunk vtl =>
+      cases vtl with
+      | nil => exact False.elim hfor.2
+      | cons v2 vrest =>
+        rcases hfor with ⟨⟨hvl, hlenEq, _⟩, hforTl⟩
+        unfold lowerClosureApplyChunksPure at hl
+        dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure, MonadExcept.throw, MonadExceptOf.throw,
+          throwThe, throw] at hl
+        cases hs : ctx.findLocalCallee? (closureApplyCallee chunk.length) with
+        | none => rw [hs] at hl; exact nomatch hl
+        | some sym =>
+          rw [hs] at hl; dsimp only at hl
+          let mid := (st.freshVar .objPtr).1
+          let st1 := (st.freshVar .objPtr).2
+          cases hrestL : lowerClosureApplyChunksPure ctx st1 mid fvarId ty (c2 :: rest) with
+          | error _ => rw [hrestL] at hl; exact nomatch hl
+          | ok pr =>
+            rw [hrestL] at hl; dsimp only at hl
+            injection hl with hp; rcases Prod.mk.inj hp with ⟨rfl, rfl⟩
+            unfold evalClosureApplyChunks at he
+            rw [← hlenEq, hs] at he
+            cases hg : lenv.funcs (closureApplyCallee chunk.length) with
+            | none => rw [hg] at he; exact nomatch he
+            | some g0 =>
+              rw [hg] at he; dsimp only at he
+              cases hstep : g0 (curVal :: vchunk) hst with
+              | error _ => rw [hstep] at he; exact nomatch he
+              | ok pm =>
+                rw [hstep] at he
+                rcases hrel _ sym g0 hs hg with ⟨hbn, g, hgt, hfg⟩
+                rcases freshVar_spec st .objPtr with ⟨hmidEq, hnextEq, -⟩
+                have hinv1 := bridgeInv_freshVar st lenv venv .objPtr pm.1 hinv
+                have hagree1 : ∀ u, u < st.nextVarId → (venv.bind mid pm.1) u = venv u := by
+                  intro u hu
+                  change (venv.bind (st.freshVar .objPtr).1 pm.1) u = venv u
+                  rw [hmidEq]
+                  exact venv_bind_fresh _ _ u hu _
+                have hle1 : st.nextVarId ≤ st1.nextVarId := by
+                  change st.nextVarId ≤ (st.freshVar .objPtr).2.nextVarId
+                  rw [hnextEq]; exact Nat.le_succ _
+                have hforRest : ChunksRel (venv.bind mid pm.1) st1.nextVarId (c2 :: rest) (v2 :: vrest) :=
+                  chunksRel_agree hagree1 hle1 hforTl
+                rcases lowerClosureApplyChunks_sound fuel ctx fvarId ty (c2 :: rest) (v2 :: vrest)
+                    st1 pr.2 lenv (venv.bind mid pm.1) pm.2 hst1 mid pm.1 r pr.1
+                    hinv1 hrel (VarEnv.bind_self _ _ _) hforRest hrestL he with ⟨venv2, hinv2, hwrapRest⟩
+                have hvlF : evalVarList venv (curFn :: chunk) = .ok (curVal :: vchunk) := by
+                  dsimp only [evalVarList]; rw [hcur, hvl]
+                refine ⟨venv2, hinv2, fun body => ?_⟩
+                dsimp only [evalCode]
+                rw [evalExpr_call_table hbn hgt hvlF, hfg _ hst pm hstep]
+                exact hwrapRest body
 
 /-- The `.fvar` closure-application arm of `lowerImpureStepPure`. -/
 def lowerClosureApplyStep (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState) (fvarId : Lean.FVarId)
@@ -253,7 +480,8 @@ def lowerClosureApplyStep (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeSta
   let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
   return (wrap kCode, st3)
 
-/-- A `let` bound to a closure application: `lean_apply_n` runs the LNIR shim, which refines the source one. -/
+/-- A `let` bound to a closure application: `lean_apply_n` (or staged `chunkArgs16` `lean_apply_16`
+    chaining for `> 16` arguments) runs the LNIR shims, refining the source semantics. -/
 theorem lowerClosureApply_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih : StepSimIH fuel ctx tf)
     (st st' : RealBridgeState) (lenv : LEnv) (venv : VarEnv) (hst hst' : HeapState) (v : Val)
     (fvarId : Lean.FVarId) (binderName : Lean.Name) (declTy : Lean.Expr) (f : Lean.FVarId)
@@ -266,25 +494,23 @@ theorem lowerClosureApply_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeC
     evalCode (fuel + 1) venv hst code tf = .ok (v, hst') := by
   let ty := lowerGroundImpureTypeWith ctx declTy
   rcases evalClosureApply_inv fuel ctx lenv hst hst' v fvarId binderName declTy f args k hne h_eval
-    with ⟨sym0, g0, vs, r, hst1, hs0, hg0, hj, hc, hk⟩
+    with ⟨fval, vsa, r, hst1, hj, hc, hk⟩
   dsimp only [lowerClosureApplyStep, Bind.bind, Except.bind, Pure.pure, Except.pure] at h_lower
   cases hw : lowerClosureApplyPure ctx st f args.toList fvarId ty with
   | error _ => rw [hw] at h_lower; exact nomatch h_lower
   | ok pw =>
     rw [hw] at h_lower; dsimp only at h_lower
     rcases lowerClosureApplyPure_inv ctx st pw.2 f args.toList fvarId ty pw.1 hw with
-      ⟨sym, fv, argVars, binds, st1, hs, hty, hb, hfty, ha, hst2, hwrap⟩
-    rw [hs] at hs0; injection hs0 with hsym
-    rcases hrel _ sym g0 hs hg0 with ⟨hbn, g, hgt, hfg⟩
-    rcases lookupBoundFVar_inv st lenv venv f fv hinv hb with ⟨_, hfvLt, ⟨fval, hfL, hfV⟩, hftyL, _⟩
+      ⟨fv, argVars, binds, st1, wrapChain, _, hty, hb, hfty, ha, hchunks, hwrap⟩
+    rcases lookupBoundFVar_inv st lenv venv f fv hinv hb with ⟨_, hfvLt, ⟨fval0, hfL, hfV⟩, hftyL, _⟩
     dsimp only [evalJpArgs, evalJpArg] at hj
     rw [hfL] at hj
     cases hja : evalJpArgs lenv.vals args.toList with
     | error _ => rw [hja] at hj; exact nomatch hj
-    | ok vsa =>
-      rw [hja] at hj; injection hj with hvs; subst hvs
-      rcases closureArgsSound ctx (fuel + 1) hst tf args.toList st st1 lenv venv argVars binds vsa hinv ha hja with
-        ⟨venvZ, hinvZ, hagree, hvl, -, hwrapE⟩
+    | ok vsa0 =>
+      rw [hja] at hj; injection hj with hvs; rcases List.cons.inj hvs with ⟨rfl, rfl⟩
+      rcases closureArgsSound ctx fuel hst tf args.toList st st1 lenv venv argVars binds vsa0 hinv ha hja with
+        ⟨venvZ, hinvZ, hagree, hvl, hltArgs, hwrapE⟩
       have hstored : (if isUnboxedScalarOrTuple ty then ty
           else if isUnboxedScalarOrTuple ((lenv.tys f).getD .objPtr) then (lenv.tys f).getD .objPtr else ty) = ty := by
         have h1 : isUnboxedScalarOrTuple ty = false := by
@@ -302,17 +528,15 @@ theorem lowerClosureApply_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeC
       | error _ => rw [hkl] at h_lower; exact nomatch h_lower
       | ok pk =>
         rw [hkl] at h_lower; injection h_lower with hp; rcases Prod.mk.inj hp with ⟨rfl, _⟩
-        have hinv2 := bridgeInv_bind_fresh st1 lenv venvZ fvarId ty r hinvZ
-        rw [← hst2] at hinv2
-        have hkEval := evalCode_fuel_mono_step fuel pk.1 _ hst1 v hst'
-          (ih _ pk.2 _ _ hst1 hst' v (.inl k) pk.1 hinv2 hkl hk hrel)
-        have hm := lowerClosureArgsPure_mono ctx args.toList st st1 argVars binds ha
-        have hvlF : evalVarList venvZ (fv :: argVars) = .ok (fval :: vsa) := by
-          dsimp only [evalVarList]; rw [hagree fv hfvLt, hfV, hvl]
+        have hfvZ : venvZ fv = some fval0 := by rw [hagree fv hfvLt, hfV]
+        have hforChunks := evalVarList_chunkArgs16 argVars vsa0 hvl hltArgs
+        rcases lowerClosureApplyChunks_sound fuel ctx fvarId ty (chunkArgs16 argVars) (chunkArgs16 vsa0)
+            st1 pw.2 lenv venvZ hst hst1 fv fval0 r wrapChain hinvZ hrel hfvZ hforChunks hchunks hc with
+          ⟨venv2, hinv2, hwrapChunks⟩
+        have hkEval := evalCode_fuel_mono_step fuel pk.1 venv2 hst1 v hst'
+          (ih _ pk.2 _ venv2 hst1 hst' v (.inl k) pk.1 hinv2 hkl hk hrel)
         rw [hwrap]; dsimp only
-        rw [hwrapE]
-        dsimp only [evalCode]
-        rw [evalExpr_call_table hbn hgt hvlF, hfg _ hst (r, hst1) hc]
+        rw [hwrapE, hwrapChunks]
         exact hkEval
 
 /-- Source side of a partial application. -/
@@ -503,7 +727,7 @@ theorem lowerPap_sound {tf : FuncTable} (fuel : Nat) (ctx : RealBridgeCtx) (ih :
     rw [hss] at hss0; injection hss0 with hq2; subst hq2
     rcases hrel _ allocSym fa hsa hfa with ⟨hbnA, ga, hgaT, hfgA⟩
     rcases hrel _ setSym fs hss hfs with ⟨hbnS, gs, hgsT, hfgS⟩
-    rcases closureArgsSound ctx (fuel + 1) hst tf args.toList st st1 lenv venv argVars binds vs hinv ha hj with
+    rcases closureArgsSound ctx fuel hst tf args.toList st st1 lenv venv argVars binds vs hinv ha hj with
       ⟨venvZ, hinvZ, -, hvl, hlt, hwrapE⟩
     let st2 := (st1.freshVar .i64).2
     let st3 := (st2.freshVar .i64).2

@@ -222,7 +222,8 @@ abbrev FuncTable := String → Option FnSem
 def builtinCallNames : List String :=
   ["lean_native_box_u64", "lean_native_unbox_u64", "lean_native_ensure_exclusive",
    "lean_native_sarray_len", "lean_mark_mt", "lean_native_ctor_set", "lean_native_ctor_set_scalar",
-   "lean_native_ctor_set_tag", "lean_native_del_obj", "lean_native_ctor_tag"]
+   "lean_native_ctor_set_tag", "lean_native_del_obj", "lean_native_ctor_tag",
+   "lean_native_dec_box"]
 
 /-- Total evaluator for right-hand side LNIR expressions (`LNIRExpr`). A non-extern `.call` to a
     name that is not a runtime intrinsic runs the callee recorded in `funcs` (empty by default). -/
@@ -447,6 +448,13 @@ def evalExpr (env : VarEnv) (st : HeapState) (e : LNIRExpr) (funcs : FuncTable :
         | [.bool b] => .ok (.u64 (if b then 1 else 0), st)
         | [.tuple (.u64 tag :: _)] => .ok (.u64 tag, st)
         | _ => .error (.typeError "lean_native_ctor_tag expects heap object or unboxed tag")
+      else if fnName == "lean_native_dec_box" then
+        -- H3.2 Batch 2B (Slice 38, C4): release a fresh temporary `.boxScalar` allocation after a
+        -- borrowed (`@&`) call. Since `.boxScalar` does not allocate a `HeapObj` in `Eval`'s
+        -- abstract heap, releasing that temporary box leaves `st` unchanged.
+        match vals with
+        | [_] => .ok (.unit, st)
+        | _ => .error (.typeError "lean_native_dec_box expects 1 argument")
       else
         match funcs fnName with
         | some f => f vals st

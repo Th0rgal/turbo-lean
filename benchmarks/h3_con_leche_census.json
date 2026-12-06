@@ -12,8 +12,8 @@
   "con_leche": {
     "exe_root_module": "Main",
     "pin_source": "verification/con-leche-bridge/lakefile.toml",
-    "rev": "501589f5680d9599dee1bcef30a420bc8924c490",
-    "toolchain": "leanprover/lean4:v4.35.0",
+    "rev": "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0",
+    "toolchain": "leanprover/lean4:v4.36.0",
     "url": "https://github.com/leanprover/con-leche.git"
   },
   "horizon_step": "H3.4 step 1",
@@ -30,49 +30,49 @@
   "scopes": {
     "exe_closure": {
       "blocker_free_computational": 21,
-      "blocker_free_share": 0.0112,
+      "blocker_free_share": 0.0097,
       "blockers": {
         "array_hashmap": {
-          "declarations": 1005,
-          "share_of_computational": 0.536,
+          "declarations": 1140,
+          "share_of_computational": 0.5268,
           "subcategories": {
-            "array": 208,
+            "array": 228,
             "byte_array": 185,
-            "hash_map": 41,
+            "hash_map": 24,
             "hash_set": 7,
-            "via_type": 821
+            "via_type": 963
           }
         },
         "big_nat": {
-          "declarations": 1753,
-          "share_of_computational": 0.9349,
+          "declarations": 2035,
+          "share_of_computational": 0.9404,
           "subcategories": {
-            "nat_type_or_op": 855,
-            "via_type": 1647
+            "nat_type_or_op": 1040,
+            "via_type": 1918
           }
         },
         "closure_pap": {
-          "declarations": 718,
-          "share_of_computational": 0.3829,
+          "declarations": 775,
+          "share_of_computational": 0.3581,
           "subcategories": {
-            "higher_order_binder": 193,
-            "lambda": 383,
-            "via_type": 326
+            "higher_order_binder": 232,
+            "lambda": 462,
+            "via_type": 286
           }
         },
         "external_init_call": {
-          "declarations": 251,
-          "share_of_computational": 0.1339,
+          "declarations": 267,
+          "share_of_computational": 0.1234,
           "subcategories": {
-            "qualified:Array": 18,
-            "qualified:Bool": 10,
-            "qualified:ByteArray": 7,
+            "primitive:withPtrEq": 8,
+            "qualified:Array": 20,
+            "qualified:Bool": 17,
             "qualified:IO": 42,
             "qualified:Lean": 18,
-            "qualified:List": 44,
-            "qualified:Nat": 34,
-            "qualified:Prod": 10,
-            "qualified:Std": 53,
+            "qualified:List": 53,
+            "qualified:Nat": 38,
+            "qualified:Prod": 12,
+            "qualified:Std": 36,
             "qualified:String": 11,
             "qualified:System": 19,
             "qualified:USize": 32
@@ -80,7 +80,7 @@
         },
         "io": {
           "declarations": 86,
-          "share_of_computational": 0.0459,
+          "share_of_computational": 0.0397,
           "subcategories": {
             "Elab.Command": 1,
             "Elab.TermElabM": 3,
@@ -95,75 +95,84 @@
           }
         },
         "recursive_inductive": {
-          "declarations": 1481,
-          "share_of_computational": 0.7899,
+          "declarations": 1745,
+          "share_of_computational": 0.8064,
           "subcategories": {
-            "core_list": 227,
-            "local": 969,
-            "via_type": 1363
+            "core_list": 234,
+            "local": 1223,
+            "via_type": 1627
           }
         },
         "reset_reuse": {
-          "declarations": 201,
-          "share_of_computational": 0.1072,
+          "declarations": 243,
+          "share_of_computational": 0.1123,
           "subcategories": {
             "manual_exclusive": 2,
-            "match_and_rebuild": 199
+            "match_and_rebuild": 241
           }
         },
         "string": {
-          "declarations": 1529,
-          "share_of_computational": 0.8155,
+          "declarations": 1807,
+          "share_of_computational": 0.835,
           "subcategories": {
-            "char": 8,
-            "string": 115,
-            "string_literal": 373,
-            "via_type": 1472
+            "char": 9,
+            "string": 119,
+            "string_literal": 425,
+            "via_type": 1748
           }
         }
       },
       "categories_per_declaration": {
         "0": 21,
-        "1": 92,
-        "2": 187,
-        "3": 520,
-        "4": 488,
-        "5": 401,
-        "6": 123,
-        "7": 41,
+        "1": 103,
+        "2": 194,
+        "3": 578,
+        "4": 670,
+        "5": 433,
+        "6": 129,
+        "7": 34,
         "8": 2
       },
       "declarations": {
-        "anonymous_instances": 31,
+        "anonymous_instances": 44,
         "by_kind": {
-          "abbrev": 27,
+          "abbrev": 72,
           "axiom": 0,
           "class": 1,
           "class_inductive": 0,
-          "def": 1927,
-          "inductive": 58,
-          "instance": 32,
-          "opaque": 0,
+          "def": 2165,
+          "inductive": 61,
+          "instance": 45,
+          "opaque": 1,
           "partial_def": 10,
           "structure": 131,
-          "theorem": 1504,
+          "theorem": 2508,
           "unsafe_def": 1
         },
-        "computational": 1875,
-        "derived_instances": 119,
-        "function_like": 1997,
-        "named": 3660,
+        "computational": 2164,
+        "derived_instances": 114,
+        "function_like": 2294,
+        "named": 4951,
+        "named_computational": 2121,
         "noncomputable": 8,
-        "proofs": 1504,
-        "qualified_names_sha256": "78f21e2cff8e6145abac062bdb8baa328e9131810e7ac1ed9de6e17f0380ffe3",
-        "sort_valued": 114,
-        "total": 3691,
-        "types": 190
+        "owner_names_sha256": "d9857c20d8921929a9176728413f10e8f71573e39a30e1ddfdbbf9d17088cf13",
+        "proofs": 2508,
+        "qualified_names_sha256": "ef618316bf0d29bd2ef564f7884a279b07a250cbbcc021f501018ce4a85c4d13",
+        "sort_valued": 122,
+        "total": 4995,
+        "types": 193
       },
       "ffi_declarations": [
-        "ConLeche/Kernel/Exclusive:ConLeche.withExclusive"
+        "ConLeche/Kernel/Exclusive:ConLeche.withExclusive",
+        "ConLeche/Kernel/NatHash:ConLeche.natBigHash"
       ],
       "largest_modules": [
+        {
+          "blocker_free": 0,
+          "computational": 129,
+          "declarations": 162,
+          "module": "ConLeche/Cached/ExprOpsC"
+        },
         {
           "blocker_free": 0,
           "computational": 0,
@@ -172,15 +181,15 @@
         },
         {
           "blocker_free": 0,
-          "computational": 59,
-          "declarations": 136,
-          "module": "ConLeche/Kernel/ExprOps"
-        },
-        {
-          "blocker_free": 0,
           "computational": 0,
           "declarations": 135,
           "module": "ConLeche/Verify/Cached/ViewCongr"
+        },
+        {
+          "blocker_free": 0,
+          "computational": 3,
+          "declarations": 125,
+          "module": "ConLeche/Verify/PairM"
         },
         {
           "blocker_free": 0,
@@ -195,40 +204,34 @@
           "module": "ConLeche/Verify/Frontend/Rounds"
         },
         {
-          "blocker_free": 0,
-          "computational": 7,
-          "declarations": 103,
-          "module": "ConLeche/Verify/Frontend/RoundsWork"
-        },
-        {
           "blocker_free": 7,
-          "computational": 42,
-          "declarations": 97,
+          "computational": 62,
+          "declarations": 120,
           "module": "ConLeche/Kernel/Expr"
         },
         {
           "blocker_free": 0,
-          "computational": 89,
-          "declarations": 95,
-          "module": "ConLeche/Kernel/CoreDefs"
+          "computational": 4,
+          "declarations": 120,
+          "module": "ConLeche/Verify/Deep"
         },
         {
           "blocker_free": 0,
-          "computational": 70,
-          "declarations": 91,
-          "module": "ConLeche/Cached/ExprOpsC"
+          "computational": 1,
+          "declarations": 113,
+          "module": "ConLeche/Verify/BridgeDecl"
         },
         {
-          "blocker_free": 4,
-          "computational": 87,
-          "declarations": 90,
-          "module": "ConLeche/Frontend/Scan/Fast"
+          "blocker_free": 0,
+          "computational": 106,
+          "declarations": 108,
+          "module": "ConLeche/Cached/CoreC"
         }
       ],
-      "modules": 124,
-      "source_lines": 56202,
-      "source_manifest_sha256": "f0aee98398283e661873a58b7cc06e1ad5f4985bb71987c90968895eab132727",
-      "string_literals": 1418,
+      "modules": 165,
+      "source_lines": 77724,
+      "source_manifest_sha256": "960e5fde00fa5954216c61ee4468e7d560ef7fb35a4ca852055b06bfc0b8b8b7",
+      "string_literals": 1597,
       "top_blockers": [
         "big_nat",
         "string",
@@ -240,73 +243,73 @@
         "io"
       ],
       "types": {
-        "prop_valued": 19,
+        "prop_valued": 20,
         "recursive": 3,
         "recursive_names": [
           "ConLeche.Expr",
           "ConLeche.Level",
           "ConLeche.Name"
         ],
-        "total": 190,
-        "with_container_field": 57,
-        "with_function_field": 23,
+        "total": 193,
+        "with_container_field": 56,
+        "with_function_field": 21,
         "with_nat_field": 95,
         "with_string_field": 19
       }
     },
     "repo": {
-      "blocker_free_computational": 184,
-      "blocker_free_share": 0.0454,
+      "blocker_free_computational": 188,
+      "blocker_free_share": 0.0436,
       "blockers": {
         "array_hashmap": {
-          "declarations": 1250,
-          "share_of_computational": 0.3081,
+          "declarations": 1358,
+          "share_of_computational": 0.3149,
           "subcategories": {
-            "array": 242,
+            "array": 265,
             "byte_array": 199,
-            "hash_map": 47,
-            "hash_set": 8,
-            "via_type": 1041
+            "hash_map": 30,
+            "hash_set": 9,
+            "via_type": 1156
           }
         },
         "big_nat": {
-          "declarations": 3546,
-          "share_of_computational": 0.874,
+          "declarations": 3790,
+          "share_of_computational": 0.8787,
           "subcategories": {
-            "nat_type_or_op": 2217,
-            "via_type": 2588
+            "nat_type_or_op": 2367,
+            "via_type": 2817
           }
         },
         "closure_pap": {
-          "declarations": 1283,
-          "share_of_computational": 0.3162,
+          "declarations": 1310,
+          "share_of_computational": 0.3037,
           "subcategories": {
-            "higher_order_binder": 436,
-            "lambda": 683,
-            "via_type": 504
+            "higher_order_binder": 468,
+            "lambda": 755,
+            "via_type": 441
           }
         },
         "external_init_call": {
-          "declarations": 317,
-          "share_of_computational": 0.0781,
+          "declarations": 312,
+          "share_of_computational": 0.0723,
           "subcategories": {
-            "local_ffi_attr": 5,
-            "primitive:withPtrEq": 3,
-            "qualified:Array": 20,
+            "local_ffi_attr": 6,
+            "primitive:withPtrEq": 8,
+            "qualified:Array": 22,
             "qualified:ByteArray": 9,
             "qualified:Except": 4,
             "qualified:IO": 67,
             "qualified:Id": 9,
             "qualified:Lean": 84,
-            "qualified:Prod": 18,
-            "qualified:Std": 60,
+            "qualified:Prod": 19,
+            "qualified:Std": 44,
             "qualified:System": 38,
             "qualified:USize": 32
           }
         },
         "io": {
           "declarations": 168,
-          "share_of_computational": 0.0414,
+          "share_of_computational": 0.039,
           "subcategories": {
             "CommandElabM": 19,
             "CoreM": 30,
@@ -323,73 +326,76 @@
           }
         },
         "recursive_inductive": {
-          "declarations": 2554,
-          "share_of_computational": 0.6295,
+          "declarations": 2775,
+          "share_of_computational": 0.6434,
           "subcategories": {
-            "core_list": 404,
-            "local": 1754,
-            "via_type": 2294
+            "core_list": 409,
+            "local": 1966,
+            "via_type": 2515
           }
         },
         "reset_reuse": {
-          "declarations": 321,
-          "share_of_computational": 0.0791,
+          "declarations": 359,
+          "share_of_computational": 0.0832,
           "subcategories": {
             "manual_exclusive": 2,
-            "match_and_rebuild": 319
+            "match_and_rebuild": 357
           }
         },
         "string": {
-          "declarations": 2238,
-          "share_of_computational": 0.5516,
+          "declarations": 2472,
+          "share_of_computational": 0.5732,
           "subcategories": {
             "char": 18,
-            "string": 202,
-            "string_literal": 597,
-            "via_type": 2085
+            "string": 207,
+            "string_literal": 648,
+            "via_type": 2314
           }
         }
       },
       "categories_per_declaration": {
-        "0": 184,
-        "1": 1016,
-        "2": 458,
-        "3": 845,
-        "4": 822,
-        "5": 520,
-        "6": 164,
-        "7": 46,
+        "0": 188,
+        "1": 1032,
+        "2": 469,
+        "3": 901,
+        "4": 984,
+        "5": 543,
+        "6": 154,
+        "7": 40,
         "8": 2
       },
       "declarations": {
-        "anonymous_instances": 50,
+        "anonymous_instances": 55,
         "by_kind": {
-          "abbrev": 99,
+          "abbrev": 110,
           "axiom": 9,
           "class": 7,
           "class_inductive": 0,
-          "def": 4954,
-          "inductive": 590,
-          "instance": 51,
-          "opaque": 11,
+          "def": 5188,
+          "inductive": 626,
+          "instance": 56,
+          "opaque": 15,
           "partial_def": 38,
-          "structure": 297,
-          "theorem": 9960,
+          "structure": 327,
+          "theorem": 10333,
           "unsafe_def": 5
         },
-        "computational": 4057,
-        "derived_instances": 157,
-        "function_like": 5158,
-        "named": 15971,
-        "noncomputable": 455,
-        "proofs": 9969,
-        "qualified_names_sha256": "72920163b766b2982ec02b0bed64e1c565c0911628140236e9b2e2287f8600f7",
-        "sort_valued": 646,
-        "total": 16021,
-        "types": 894
+        "computational": 4313,
+        "derived_instances": 152,
+        "function_like": 5412,
+        "named": 16659,
+        "named_computational": 3912,
+        "noncomputable": 460,
+        "owner_names_sha256": "dd9d072677743d499d42d12121638b983ab16f227eec0e1953a5bc0e84130086",
+        "proofs": 10342,
+        "qualified_names_sha256": "d4a7f4969465d0b74b51635299513fd85cb04462a422984c9a1c7b1a18670502",
+        "sort_valued": 639,
+        "total": 16714,
+        "types": 960
       },
       "ffi_declarations": [
         "ConLeche/Kernel/Exclusive:ConLeche.withExclusive",
+        "ConLeche/Kernel/NatHash:ConLeche.natBigHash",
         "tests/olean/src/UpBoomOleanSol:badNatVal",
         "tests/trust-surface/lexer:TrustSurfaceFixture.externalised",
         "tests/trust-surface/lexer:TrustSurfaceFixture.gapThenRealEscape",
@@ -401,6 +407,12 @@
           "computational": 603,
           "declarations": 604,
           "module": "tests/e2e/src/delta_chain"
+        },
+        {
+          "blocker_free": 0,
+          "computational": 129,
+          "declarations": 162,
+          "module": "ConLeche/Cached/ExprOpsC"
         },
         {
           "blocker_free": 0,
@@ -416,15 +428,15 @@
         },
         {
           "blocker_free": 0,
-          "computational": 59,
-          "declarations": 136,
-          "module": "ConLeche/Kernel/ExprOps"
-        },
-        {
-          "blocker_free": 0,
           "computational": 0,
           "declarations": 135,
           "module": "ConLeche/Verify/Cached/ViewCongr"
+        },
+        {
+          "blocker_free": 0,
+          "computational": 3,
+          "declarations": 125,
+          "module": "ConLeche/Verify/PairM"
         },
         {
           "blocker_free": 0,
@@ -439,41 +451,35 @@
           "module": "ConLeche/Verify/Frontend/Rounds"
         },
         {
-          "blocker_free": 0,
-          "computational": 1,
-          "declarations": 112,
-          "module": "ConLeche/Verify/BridgeDecl"
-        },
-        {
-          "blocker_free": 0,
-          "computational": 3,
-          "declarations": 111,
-          "module": "whitepaper/Fragment/IndSem"
+          "blocker_free": 7,
+          "computational": 62,
+          "declarations": 120,
+          "module": "ConLeche/Kernel/Expr"
         },
         {
           "blocker_free": 0,
           "computational": 4,
-          "declarations": 107,
+          "declarations": 120,
           "module": "ConLeche/Verify/Deep"
         }
       ],
-      "modules": 1081,
-      "source_lines": 301799,
-      "source_manifest_sha256": "d1197837537f61c67a91035f713ae97c4692b2e80d2669db690a0e47a47b03bf",
-      "string_literals": 2984,
+      "modules": 1145,
+      "source_lines": 308209,
+      "source_manifest_sha256": "49b8542e4e0b7760086c6d9c224e3face0cad9d2d5e75d0e485ab47cbe865556",
+      "string_literals": 3250,
       "top_blockers": [
         "big_nat",
         "recursive_inductive",
         "string",
-        "closure_pap",
         "array_hashmap",
+        "closure_pap",
         "reset_reuse",
         "external_init_call",
         "io"
       ],
       "types": {
-        "prop_valued": 223,
-        "recursive": 315,
+        "prop_valued": 229,
+        "recursive": 358,
         "recursive_names": [
           "A",
           "A",
@@ -484,6 +490,7 @@
           "BM",
           "BT",
           "Bad",
+          "BoolWrap",
           "Box",
           "BvarField",
           "C",
@@ -584,12 +591,17 @@
           "Dep",
           "E",
           "ET",
+          "EtaAdmissionBox",
           "Ev",
           "Ex",
+          "Foo",
           "Fragment.BT",
           "Fragment.Expr",
           "Fragment.Level",
           "GT",
+          "H",
+          "H",
+          "H2",
           "IX",
           "IdxSort.MA",
           "IdxSort.MB",
@@ -693,6 +705,7 @@
           "PSet'",
           "PTree",
           "PiField",
+          "PiField",
           "R",
           "R",
           "R",
@@ -741,6 +754,40 @@
           "T",
           "T",
           "T",
+          "T0",
+          "T0",
+          "T1",
+          "T1",
+          "T10",
+          "T11",
+          "T12",
+          "T13",
+          "T14",
+          "T15",
+          "T16",
+          "T17",
+          "T18",
+          "T19",
+          "T2",
+          "T2",
+          "T20",
+          "T21",
+          "T22",
+          "T23",
+          "T3",
+          "T3",
+          "T4",
+          "T4",
+          "T5",
+          "T5",
+          "T6",
+          "T6",
+          "T7",
+          "T7",
+          "T8",
+          "T8",
+          "T9",
+          "T9",
           "TB",
           "TC",
           "TD",
@@ -780,9 +827,11 @@
           "ViaRefl",
           "W",
           "W",
+          "W",
           "W'",
           "W'",
           "W1",
+          "WD",
           "WR",
           "WT",
           "Wrap",
@@ -791,11 +840,11 @@
           "XW",
           "ZA"
         ],
-        "total": 894,
-        "with_container_field": 62,
-        "with_function_field": 449,
-        "with_nat_field": 310,
-        "with_string_field": 26
+        "total": 960,
+        "with_container_field": 71,
+        "with_function_field": 481,
+        "with_nat_field": 319,
+        "with_string_field": 28
       }
     }
   }

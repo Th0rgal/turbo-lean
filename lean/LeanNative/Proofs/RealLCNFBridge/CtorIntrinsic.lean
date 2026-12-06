@@ -36,7 +36,7 @@ private theorem lowerRealCtor_nullary (ctx : RealBridgeCtx) (st : RealBridgeStat
         | some c =>
           rw [hnull] at h_lower; dsimp only at h_lower
           cases hok : (lnirTypeEq retTy .i8 || lnirTypeEq retTy .i16 || lnirTypeEq retTy .i1 ||
-              (ctx.allowStage1DHeap && isHeapPtrType retTy))
+              (ctx.allowStage1DHeap && isHeapPtrType retTy && decide (cidx < maxNullaryCidxBound ctx.arch)))
           · rw [hok] at h_lower; exact nomatch h_lower
           · simp only [hok, ↓reduceIte] at h_lower
             cases h_i1 : lnirTypeEq retTy .i1 <;> simp [h_i1] at h_lower h_eval <;>

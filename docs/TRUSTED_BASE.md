@@ -140,9 +140,13 @@
   `ValRepresentsInt` (small `Int` as `lean_box((unsigned)i)`, big `Int` as a signed `LeanMPZ` cell) are
   proved in `Proofs/H3/IntSoundness.lean`; the bridge refinement in `Proofs/H3/IntBridge.lean`. The C
   side is trusted and checked by `h3_runtime_sig_check.py`, not proved.
-- **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`
-  `.olean`s (244,764 decls, `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor;
-  the upstream Lean v4.36.0 kernel in §1 remains the primary trusted kernel.
+- **H3.4 second-kernel audit (`#575`) & hybrid `con-leche-native -O3` (Slice 42)**: stock
+  `con-leche --verified` re-checked all 117 `Proofs/` `.olean`s (244,764 decls) and the Slice 42
+  hybrid `-O3` `con-leche-native` binary (`1,179` LNIR native symbols, `0`
+  `--allow-multiple-definition`, `nm`-verified) achieved `0`-mismatch `--jobs=8` differential
+  parity with stock `con-leche` over all 159 `Proofs/**` `.olean`s (`253,133` decls,
+  `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor; the upstream Lean
+  v4.36.0 kernel in §1 remains the primary trusted kernel.
 - **H3.5 certified accelerator pass runner (`#571`) — zero TCB added**: untrusted `AccelProposer`
   search is gated per site by the proved `RewriteCert` checker `checkClaim`
   (`runAccelCode_sound` and `runAccelCode_rejected_id` in `lean/LeanNative/Proofs/H3/AccelCertSoundness.lean`,

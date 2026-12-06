@@ -86,8 +86,8 @@ theorem evalExpr_selfCall {env : VarEnv} {st : HeapState} {funcs : FuncTable} {f
     (hy : env y = some b) (hnb : f ∉ builtinCallNames) (hf : funcs f = some F) :
     evalExpr env st (.call f [x, y] ty) funcs = F [a, b] st := by
   simp only [builtinCallNames, List.mem_cons, not_or] at hnb
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, -⟩ := hnb
-  simp [evalExpr, evalVarList, hx, hy, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hf]
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, -⟩ := hnb
+  simp [evalExpr, evalVarList, hx, hy, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, hf]
 
 /-- Peel one level of call depth off a walk on `cons k b t`. -/
 theorem depth_pred {β : Type} {k : UInt64} {b : β} {t : AssocList UInt64 (fun _ => β)} {d : Nat}

@@ -1,4 +1,5 @@
 import Lean.Compiler.LCNF.Basic
+import Lean.Compiler.LCNF.ToImpureType
 import LeanNative.Runtime.PtrEq
 
 /-!
@@ -65,9 +66,85 @@ def fuseTriple? (d1 d2 d3 : LetDecl .impure) (k : Code .impure) : Option (LetDec
     else none
   | _, _, _ => none
 
+/-- H3.2 Batch 2B (Slice 38, C8): kernel-reducible check whether a `.box ty _` type expression
+    is a heap-width scalar (`UInt64`, `USize`, `Float`, `Float32`) whose escape allocates a fresh
+    heap box (so `ptrAddrUnsafe` equality would compare distinct temporary box pointers). -/
+def isHeapWidthBoxType (e : Lean.Expr) : Bool :=
+  match e.consumeMData.getAppFn with
+  | .const n _ =>
+    n == ``UInt64 || n == ``USize || n == ``Float || n == ``Float32 ||
+    n == `uint64 || n == `usize || n == `float || n == `float32
+  | _ => false
+
+/-- H3.2 Batch 2B (Slice 38, C8): `fuseTriple?` additionally rejecting operands that are (or
+    alias) a heap-width `.box` binder (`heapBoxVars`). -/
+def fuseTripleChecked? (heapBoxVars : List FVarId) (d1 d2 d3 : LetDecl .impure)
+    (k : Code .impure) : Option (LetDecl .impure) :=
+  match ptrAddrOf? d1.value, ptrAddrOf? d2.value with
+  | some a, some b =>
+    if heapBoxVars.contains a || heapBoxVars.contains b then none
+    else fuseTriple? d1 d2 d3 k
+  | _, _ => none
+
+private def addUniqueFVar (xs : List FVarId) (x : FVarId) : List FVarId :=
+  if xs.contains x then xs else x :: xs
+
+/-- Collect `(jpFVar, paramFVars)` declarations across `c` for join-point alias propagation. -/
+private partial def collectJpParams (acc : List (FVarId × List FVarId)) :
+    Code .impure → List (FVarId × List FVarId)
+  | .let _ k | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    collectJpParams acc k
+  | .jp d k =>
+    let acc1 := (d.fvarId, d.params.toList.map (·.fvarId)) :: acc
+    collectJpParams (collectJpParams acc1 d.value) k
+  | .fun d k _ => collectJpParams (collectJpParams acc d.value) k
+  | .cases cs => cs.alts.foldl (fun a alt => collectJpParams a alt.getCode) acc
+  | .jmp .. | .return _ | .unreach _ => acc
+
+/-- One pass collecting variables bound by a heap-width `.box`, `.fvar` aliases of them, and
+    join-point parameters receiving them via `.jmp`. -/
+private partial def collectHeapBoxVarsStep (jps : List (FVarId × List FVarId))
+    (acc : List FVarId) : Code .impure → List FVarId
+  | .let d k =>
+    let acc1 := match d.value with
+      | .box ty _ _ => if isHeapWidthBoxType ty then addUniqueFVar acc d.fvarId else acc
+      | .fvar y args => if args.isEmpty && acc.contains y then addUniqueFVar acc d.fvarId else acc
+      | _ => acc
+    collectHeapBoxVarsStep jps acc1 k
+  | .jp d k | .fun d k _ =>
+    let acc1 := collectHeapBoxVarsStep jps acc d.value
+    collectHeapBoxVarsStep jps acc1 k
+  | .cases cs => cs.alts.foldl (fun a alt => collectHeapBoxVarsStep jps a alt.getCode) acc
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ =>
+    collectHeapBoxVarsStep jps acc k
+  | .jmp j args =>
+    match jps.find? (fun (jf, _) => jf == j) with
+    | some (_, ps) =>
+      (ps.zip args.toList).foldl (fun a (pf, arg) =>
+        match arg with
+        | .fvar y => if a.contains y then addUniqueFVar a pf else a
+        | _ => a) acc
+    | none => acc
+  | .return _ | .unreach _ => acc
+
+/-- Fixed-point collection of all `FVarId`s in `c` that are (or alias through `.fvar`/`jmp`) a
+    heap-width `.box` binder (bounded fuel to terminate linearly on any code). -/
+def collectHeapBoxVars (c : Code .impure) : List FVarId :=
+  let jps := collectJpParams [] c
+  let rec go (fuel : Nat) (cur : List FVarId) : List FVarId :=
+    match fuel with
+    | 0 => cur
+    | fuel + 1 =>
+      let next := collectHeapBoxVarsStep jps cur c
+      if next.length == cur.length then next else go fuel next
+  go 16 []
+
 mutual
-/-- Fuse every admitted triple in `c` (innermost continuations first). -/
-partial def fusePtrEqCode (c : Code .impure) : Code .impure :=
+/-- Fuse every admitted triple in `c` (innermost continuations first), rejecting any operand in
+    `heapBoxVars` (C8). -/
+partial def fusePtrEqCodeWith (heapBoxVars : List FVarId) (c : Code .impure) : Code .impure :=
   match c with
   | .let d1 k1 =>
     match k1 with
@@ -75,29 +152,38 @@ partial def fusePtrEqCode (c : Code .impure) : Code .impure :=
       -- Only a triple-shaped prefix recurses past `d3`; every other let recurses once, so the
       -- pass is linear in the code size (no re-traversal of `k`).
       if (ptrAddrOf? d1.value).isSome && (ptrAddrOf? d2.value).isSome && (decEqOf? d3.value).isSome then
-        let k' := fusePtrEqCode k
-        match fuseTriple? d1 d2 d3 k' with
+        let k' := fusePtrEqCodeWith heapBoxVars k
+        match fuseTripleChecked? heapBoxVars d1 d2 d3 k' with
         | some d => .let d k'
         | none => .let d1 (.let d2 (.let d3 k'))
-      else .let d1 (fusePtrEqCode k1)
-    | _ => .let d1 (fusePtrEqCode k1)
-  | .jp d k => .jp (fusePtrEqFun d) (fusePtrEqCode k)
+      else .let d1 (fusePtrEqCodeWith heapBoxVars k1)
+    | _ => .let d1 (fusePtrEqCodeWith heapBoxVars k1)
+  | .jp d k => .jp (fusePtrEqFunWith heapBoxVars d) (fusePtrEqCodeWith heapBoxVars k)
   | .cases cs =>
-    .cases ⟨cs.typeName, cs.resultType, cs.discr, cs.alts.map fun alt => alt.updateCode (fusePtrEqCode alt.getCode)⟩
-  | .inc x n chk p k _ => .inc x n chk p (fusePtrEqCode k)
-  | .dec x n chk p o k _ => .dec x n chk p o (fusePtrEqCode k)
-  | .del x k _ => .del x (fusePtrEqCode k)
-  | .oset x i y k _ => .oset x i y (fusePtrEqCode k)
-  | .uset x i y k _ => .uset x i y (fusePtrEqCode k)
-  | .sset x i o y ty k _ => .sset x i o y ty (fusePtrEqCode k)
-  | .setTag x i k _ => .setTag x i (fusePtrEqCode k)
-  | .fun d k _ => .fun (fusePtrEqFun d) (fusePtrEqCode k)
+    .cases ⟨cs.typeName, cs.resultType, cs.discr, cs.alts.map fun alt => alt.updateCode (fusePtrEqCodeWith heapBoxVars alt.getCode)⟩
+  | .inc x n chk p k _ => .inc x n chk p (fusePtrEqCodeWith heapBoxVars k)
+  | .dec x n chk p o k _ => .dec x n chk p o (fusePtrEqCodeWith heapBoxVars k)
+  | .del x k _ => .del x (fusePtrEqCodeWith heapBoxVars k)
+  | .oset x i y k _ => .oset x i y (fusePtrEqCodeWith heapBoxVars k)
+  | .uset x i y k _ => .uset x i y (fusePtrEqCodeWith heapBoxVars k)
+  | .sset x i o y ty k _ => .sset x i o y ty (fusePtrEqCodeWith heapBoxVars k)
+  | .setTag x i k _ => .setTag x i (fusePtrEqCodeWith heapBoxVars k)
+  | .fun d k _ => .fun (fusePtrEqFunWith heapBoxVars d) (fusePtrEqCodeWith heapBoxVars k)
   | .jmp .. | .return _ | .unreach _ => c
 
-partial def fusePtrEqFun (d : FunDecl .impure) : FunDecl .impure :=
+partial def fusePtrEqFunWith (heapBoxVars : List FVarId) (d : FunDecl .impure) : FunDecl .impure :=
+  match d with
+  | .mk f n ps ty v => .mk f n ps ty (fusePtrEqCodeWith heapBoxVars v)
+end
+
+/-- Fuse every admitted triple in `c` (rejecting heap-width `.box` operands and their aliases). -/
+def fusePtrEqCode (c : Code .impure) : Code .impure :=
+  fusePtrEqCodeWith (collectHeapBoxVars c) c
+
+/-- Fuse a function body (rejecting heap-width `.box` operands and their aliases). -/
+def fusePtrEqFun (d : FunDecl .impure) : FunDecl .impure :=
   match d with
   | .mk f n ps ty v => .mk f n ps ty (fusePtrEqCode v)
-end
 
 /-- Fuse a declaration body (an `extern` declaration is unchanged). -/
 def fusePtrEqDecl (decl : Decl .impure) : Decl .impure :=

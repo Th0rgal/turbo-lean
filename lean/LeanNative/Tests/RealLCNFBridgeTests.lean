@@ -380,11 +380,13 @@ private def strMutantKilled (mutate : LNIRCode → LNIRCode) (decl : Decl .impur
 -- Sanity: the identity "mutant" is not killed.
 #guard !strMutantKilled id (strLitDecl "abc")
 
--- Known limit (docs/H3_RUNTIME_OBJECTS.md §6.1): the LLVM backend does not yet emit the string object
--- (tag 249 > the leaf gate's 244), so a lowered literal is refused there, fail-closed.
+-- H3.4 (Slice 41, C4): string literals remain rejected by the default C5 gate (`some "rc_adt"`),
+-- are admitted by the hosted 64-bit RC-ADT leaf via `@lean_mk_string_unchecked` (never `@lean_alloc_ctor(249, ...)`),
+-- and stay rejected fail-closed on non-hosted/ILP32 targets.
 #guard match lowerRealLCNFDecl 64 { arch := .x86_64 } (strLitDecl "ab") with
   | .ok d => LeanNative.Backend.LLVM.findUnsupportedLLVMCallInDecl [] d == some "rc_adt" &&
-             LeanNative.Backend.LLVM.findUnsupportedRcAdtLLVMInDecl [] d == some "allocCtor"
+             LeanNative.Backend.LLVM.findUnsupportedRcAdtLLVMInDecl [] d .x86_64 == none &&
+             LeanNative.Backend.LLVM.findUnsupportedRcAdtLLVMInDecl [] d .wasm32 == some "rc_adt_target"
   | .error _ => false
 
 -- H3.2-S1 CertChecker registry guards: StrLit theorems are registered under `LeanNative.Proofs.H3.StrLit.`,
@@ -496,7 +498,10 @@ private def arrCtx : RealBridgeCtx :=
     localCallees := [(``Array.size, "lean_native_rt_array_get_size"),
       (``Array.push, "lean_native_rt_array_push"),
       (``Array.getInternalBorrowed, "lean_native_rt_array_fget_borrowed")]
-    erasedDropCallees := [``Array.size, ``Array.push, ``Array.getInternalBorrowed] }
+    erasedDropCallees := [``Array.size, ``Array.push, ``Array.getInternalBorrowed]
+    calleeParamAbi := [(``Array.size, [(true, true)]),
+      (``Array.push, [(true, false), (true, false)]),
+      (``Array.getInternalBorrowed, [(true, true), (true, true)])] }
 
 /-- The same context without the erased-argument tag (mutant: the drop is removed). -/
 private def arrCtxNoDrop : RealBridgeCtx := { arrCtx with erasedDropCallees := [] }
@@ -622,7 +627,10 @@ private def a2Names : List Name :=
 private def a2Ctx : RealBridgeCtx :=
   { arch := .x86_64, allowStage1DHeap := true
     localCallees := a2Names.filterMap fun n => (LeanNative.Runtime.arrRuntimeCalleeShim? n).map (n, ·)
-    erasedDropCallees := a2Names }
+    erasedDropCallees := a2Names
+    calleeParamAbi := a2Names.filterMap fun n =>
+      (LeanNative.Runtime.arrSymOfLCNFName? n).map fun r =>
+        (n, r.sig.args.map fun m => (match m with | .scalar _ => false | _ => true, m == .borrowed)) }
 
 private def a2CtxNoDrop : RealBridgeCtx := { a2Ctx with erasedDropCallees := [] }
 
@@ -871,22 +879,23 @@ private def checkClosParity := checkClosParityWith id
 #guard checkClosParity closCtx papDecl [xv] HeapState.empty (.tuple [xv, .u64 0, xv])
 #guard checkClosParity closCtx apply2Decl [.objPtr closHeap.1, xv] closHeap.2 (.tuple [.u64 11, .u64 0, xv])
 
--- The lowered calls: `lean_box(0)` then `alloc_closure(fun, arity, n)`, one `closure_set` per
--- argument, and `apply_n` with the closure plus every argument, erased ones included.
+-- The lowered calls: `.boxScalar z .i8` (Slice 38 C2/C3 tagged immediate) then
+-- `alloc_closure(fun, arity, n)`, one `closure_set` per argument, and `apply_n` with the closure
+-- plus every argument, erased ones included.
 #guard match lowerRealLCNFDecl 64 closCtx papDecl with
-  | .ok d => callArities d.body == [("lean_native_box_u64", 1), ("lean_native_rt_alloc_closure", 3),
+  | .ok d => callArities d.body == [("lean_native_rt_alloc_closure", 3),
       ("lean_native_rt_closure_set", 3), ("lean_native_rt_closure_set", 3), ("lean_native_rt_apply_1", 2)]
   | .error _ => false
 #guard match lowerRealLCNFDecl 64 closCtx apply2Decl with
-  | .ok d => callArities d.body == [("lean_native_box_u64", 1), ("lean_native_rt_apply_2", 3)]
+  | .ok d => callArities d.body == [("lean_native_rt_apply_2", 3)]
   | .error _ => false
 
-/-- Mutant (drop erased): remove the `lean_box(0)` bindings and their variables from the calls,
+/-- Mutant (drop erased): remove the `.boxScalar z .i8` bindings and their variables from the calls,
     re-targeting `apply_n` to `apply_{n-1}` and `alloc_closure` keeps its count. -/
 private partial def dropErased (boxed : List VarId) : LNIRCode → LNIRCode
-  | .letBind z _ (.scalar (.constU64 0)) (.letBind b _ (.call "lean_native_box_u64" [z'] _ _) k) =>
+  | .letBind z _ (.scalar (.constU64 0)) (.letBind b _ (.boxScalar z' .i8) k) =>
     if z == z' then dropErased (b :: boxed) k else
-      .letBind z .i64 (.scalar (.constU64 0)) (dropErased boxed (.letBind b .objPtr (.call "lean_native_box_u64" [z'] .objPtr false) k))
+      .letBind z .i64 (.scalar (.constU64 0)) (dropErased boxed (.letBind b .objPtr (.boxScalar z' .i8) k))
   | .letBind dst ty (.call f as r e) k =>
     let as' := as.filter (fun a => !boxed.contains a)
     let f' := if f.startsWith "lean_native_rt_apply_" && as'.length < as.length then
@@ -950,12 +959,19 @@ private def papSatDecl : Decl .impure :=
     .return (fv 2)
 #guard (lowerRealLCNFDecl 64 closCtx papSatDecl).isOk == false
 
+-- Slice 40A (`chunkArgs16`): 17-arg closure application lowers to staged `apply_16` + `apply_1`
+-- (never `apply_0` or `apply_17`), and still fails closed when `apply_16` is absent from `localCallees`.
 private def apply17Decl : Decl .impure :=
   let obj := ImpureType.object
   mkDecl `test_apply17 #[mkParam 1 obj, mkParam 2 obj] obj <|
     .let (mkLet 3 obj (.fvar (fv 1) (Array.replicate 17 (.fvar (fv 2))))) <|
     .return (fv 3)
-#guard (lowerRealLCNFDecl 64 closCtx apply17Decl).isOk == false
+#guard match lowerRealLCNFDecl 64 closCtx apply17Decl with
+  | .ok d => callArities d.body == [("lean_native_rt_apply_16", 17), ("lean_native_rt_apply_1", 2)]
+  | .error _ => false
+private def closCtxNoApply16 : RealBridgeCtx :=
+  { closCtx with localCallees := closCtx.localCallees.filter (fun (n, _) => n != closureApplyCallee 16) }
+#guard (lowerRealLCNFDecl 64 closCtxNoApply16 apply17Decl).isOk == false
 
 -- The LLVM backend stays fail-closed on the closure shims.
 #guard match lowerRealLCNFDecl 64 closCtx papDecl with

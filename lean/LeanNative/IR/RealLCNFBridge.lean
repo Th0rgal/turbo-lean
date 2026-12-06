@@ -142,6 +142,45 @@ def isHeapPtrType : LNIRType → Bool
   | .objPtr | .taggedPtr => true
   | _ => false
 
+/-- H3.2 Batch 2B (Slice 38, C5): mirrors `LLVM.slotLLVMType ty == "ptr"`: pointer-ABI slot types. -/
+def isPtrSlotType : LNIRType → Bool
+  | .objPtr | .taggedPtr | .sarray _ | .rawPtr _ | .storageMap => true
+  | _ => false
+
+/-- H3.2 Batch 2B (Slice 38, C3): scalar types boxed as heap `lean_ctor_object` cells
+    (`UInt64`, `USize`, `Float`, `Float32`), matching `LLVM.heapBoxWidth?` and `BoxedWrapper.boxClsOf`. -/
+def isHeapBoxScalarTy : LNIRType → Bool
+  | .i64 | .usize | .f64 | .f32 => true
+  | _ => false
+
+/-- H3.2 Batch 2B (Slice 38, C3): narrow scalar types boxed inline as tagged pointers
+    (`(v << 1) | 1`). On ILP32 targets `.i32` does not fit in 31 bits and is excluded. -/
+def isTaggedBoxScalarTy (arch : TargetArch) : LNIRType → Bool
+  | .i1 | .i8 | .i16 => true
+  | .i32 => !arch.isILP32
+  | _ => false
+
+/-- H3.2 Batch 2B (Slice 38, C3): hosted 64-bit CPU targets that may allocate heap-width scalar
+    boxes (`i64`, `usize`, `f64`, `f32`). Excludes ILP32, freestanding embedded, and GPU targets. -/
+def supportsHeapBoxArch (arch : TargetArch) : Bool :=
+  !arch.isILP32 && !arch.isFreestandingEmbedded && arch != .nvptx64 && arch != .hybridCpuGpu
+
+/-- H3.2 Batch 2B (Slice 38, C3): true iff `bty` is a valid `.boxScalar` / `.unboxScalar` class
+    on `arch`. -/
+def boxScalarClassOk (arch : TargetArch) (bty : LNIRType) : Bool :=
+  isTaggedBoxScalarTy arch bty || (supportsHeapBoxArch arch && isHeapBoxScalarTy bty)
+
+/-- H3.2 Batch 2B (Slice 38, C3): exclusive upper bound on nullary constructor `cidx` boxed as a
+    tagged immediate (`< 2^62` on 64-bit, `< 2^30` on ILP32). -/
+def maxNullaryCidxBound (arch : TargetArch) : Nat :=
+  if arch.isILP32 then 2 ^ 30 else 2 ^ 62
+
+/-- H3.2 Batch 2B (Slice 38, C1): nullary constructors eligible for raw-immediate tracking when
+    typed as a heap pointer (excludes `Bool.false`/`Bool.true` and `Unit.unit`/`PUnit.unit`). -/
+def isBoxableNullaryCtor (ctorName : Lean.Name) : Bool :=
+  ctorName != ``Bool.false && ctorName != ``Bool.true &&
+  ctorName != ``Unit.unit && ctorName != ``PUnit.unit
+
 /-- Exact primitive names and types only: unsigned narrowing truncates low bits;
     widening masks by `min srcMask dstMask` to clamp any unmasked i64 representation.
     The search is a single fuel-bounded `def` (no `partial`, no mutual recursion) so the
@@ -522,6 +561,13 @@ structure RealBridgeCtx where
   allowClosures    : Bool := false
   /-- H3.2-C1a: `pap` targets `(fn, funId, arity)` with a known impure arity. -/
   papTargets       : List (Lean.Name × Nat × Nat) := []
+  /-- H3.2 Batch 2B (Slice 38, C2 + C4): per-callee parameter ABI `(isPtrAbi, isBorrowed)` aligned
+      with `localCallArgs ctx fnName args`. Drives box-at-escape on `ptr`-ABI arguments and
+      post-call `decRef` for borrowed (`@&`) heap-width boxes. -/
+  calleeParamAbi   : List (Lean.Name × List (Bool × Bool)) := []
+  /-- H3.2 Batch 2B (Slice 38, C2): true when the enclosing declaration returns a heap pointer
+      (`ptr` ABI), so a returning `rawImm` variable is boxed via `.boxScalar` at `.return`. -/
+  retIsHeapPtr     : Bool := false
   deriving Inhabited
 
 def RealBridgeCtx.findLayout? (ctx : RealBridgeCtx) (ctorName : Lean.Name) : Option RcCtorLayoutSpec :=
@@ -548,17 +594,22 @@ def RcCtorLayoutSpec.sameShape (a b : RcCtorLayoutSpec) : Bool :=
 def RealBridgeCtx.ctorSiblingsOf (ctx : RealBridgeCtx) (c : Lean.Name) : List Lean.Name :=
   (ctx.ctorSiblings.filter (fun (s, _, _) => s == c)).map fun (_, _, n) => n
 
-/-- H3.2-C12-SHARED: the constructor a catch-all `.default` branch may assume for a heap
-    scrutinee whose constructor is not otherwise known (`known? = none`) and that the earlier
-    `.ctorAlt` alternatives `excl` ruled out. It is the first remaining sibling, and only when every
-    remaining sibling has a C1.2 layout of the same shape, so every C1.2 slot it resolves is that
-    of the real constructor. Otherwise `none` (fail-closed). -/
+/-- H3.2-C12-SHARED & Batch 2C (Slice 40A): the constructor a catch-all `.default` branch may
+    assume for a heap scrutinee that the earlier `.ctorAlt` alternatives `excl` ruled out.
+    Applies when `known? = none` or when `known? = some k` and `excl.contains k` (a dead default
+    branch or nested `cases` whose earlier outer `sharedDefaultCtor?` representative `k` was ruled
+    out); when `known? = some k` and `k ∉ excl`, stays `none` so `k` is preserved. Returns the
+    first remaining sibling iff every remaining sibling has a C1.2 layout of the same shape;
+    otherwise `none` (fail-closed). -/
 def RealBridgeCtx.sharedDefaultCtor? (ctx : RealBridgeCtx) (known? : Option Lean.Name)
     (excl : List Lean.Name) : Option Lean.Name :=
-  match known?, excl with
-  | some _, _ => none
-  | none, [] => none
-  | none, first :: _ =>
+  let allowRefine := match known? with
+    | none => true
+    | some k => excl.contains k
+  if !allowRefine then none
+  else match excl with
+  | [] => none
+  | first :: _ =>
     match (ctx.ctorSiblingsOf first).filter (fun s => !excl.contains s) with
     | [] => none
     | r :: rs =>
@@ -601,6 +652,15 @@ def closureSetCallee : Lean.Name := `_lean_native.closure.set
 def RealBridgeCtx.findPapTarget? (ctx : RealBridgeCtx) (fn : Lean.Name) : Option (Nat × Nat) :=
   (ctx.papTargets.find? (fun (n, _, _) => n == fn)).map fun (_, i, a) => (i, a)
 
+/-- H3.2 Batch 2B (Slice 38, C2 + C4): lookup per-parameter `(isPtrAbi, isBorrowed)` ABI for `fn`. -/
+def RealBridgeCtx.findCalleeParamAbi? (ctx : RealBridgeCtx) (fn : Lean.Name) : Option (List (Bool × Bool)) :=
+  (ctx.calleeParamAbi.find? (fun (n, _) => n == fn)).map Prod.snd
+
+/-- H3.2 Batch 2B (Slice 38, C4): true iff `ctx.calleeParamAbi` contains any borrowed `ptr`-ABI
+    parameter (which emits post-call `.decRef b 1` when a heap-width `.box` escapes to it). -/
+def RealBridgeCtx.hasBorrowedPtrAbi (ctx : RealBridgeCtx) : Bool :=
+  ctx.calleeParamAbi.any fun (_, ps) => ps.any fun (isPtr, isBor) => isPtr && isBor
+
 def RealBridgeCtx.findGfSimd? (ctx : RealBridgeCtx) (fnName : Lean.Name) : Option BinOp :=
   (ctx.gfSimdIntrinsics.find? (fun (n, _) => n == fnName)).map Prod.snd
 
@@ -628,6 +688,11 @@ structure RealBridgeState where
   /-- H3.2-C12-SHARED: constructors ruled out for a heap scrutinee by the `.ctorAlt`s already
       failed on the current path. -/
   excluded   : List (VarId × List Lean.Name) := []
+  /-- H3.2 Batch 2B (Slice 38, C1): raw immediate / unboxed-`.box` variables that must be boxed
+      via `.boxScalar` ONLY at pointer-ABI escape sites (`vid ↦ boxClassTy`). -/
+  rawImm     : List (VarId × LNIRType) := []
+  /-- H3.2 Batch 2B (Slice 38, C2): true when the current declaration returns a heap pointer. -/
+  retIsHeapPtr : Bool := false
   deriving Inhabited
 
 namespace RealBridgeState
@@ -644,6 +709,18 @@ def getVarType (st : RealBridgeState) (vid : VarId) : LNIRType :=
 
 def getActiveCtor? (st : RealBridgeState) (vid : VarId) : Option Lean.Name :=
   (st.activeCtor.find? (fun (v, _) => v == vid)).map Prod.snd
+
+/-- H3.2 Batch 2B (Slice 38, C1): lookup box class of a raw immediate / unboxed-`.box` variable. -/
+def getRawImm? (st : RealBridgeState) (vid : VarId) : Option LNIRType :=
+  (st.rawImm.find? (fun (v, _) => v == vid)).map Prod.snd
+
+/-- H3.2 Batch 2B (Slice 38, C1): record `vid` as a raw immediate / unboxed-`.box` with class `bty`. -/
+def setRawImm (st : RealBridgeState) (vid : VarId) (bty : LNIRType) : RealBridgeState :=
+  { st with rawImm := (vid, bty) :: st.rawImm.filter (fun (v, _) => v != vid) }
+
+/-- H3.2 Batch 2B (Slice 38, C1): clear any `rawImm` entry on `vid`. -/
+def clearRawImm (st : RealBridgeState) (vid : VarId) : RealBridgeState :=
+  { st with rawImm := st.rawImm.filter (fun (v, _) => v != vid) }
 
 def setVarType (st : RealBridgeState) (vid : VarId) (ty : LNIRType) : RealBridgeState :=
   { st with varTypes := st.varTypes.insert vid ty }
@@ -700,6 +777,7 @@ def allocFreshFVar (st : RealBridgeState) (fvarId : Lean.FVarId) (ty : LNIRType)
     fvarMap := (fvarId, vid) :: st.fvarMap.filter (fun (f, _) => f != fvarId)
     activeCtor := st.activeCtor.filter (fun (v, _) => v != vid)
     excluded := st.excluded.filter (fun (v, _) => v != vid)
+    rawImm := st.rawImm.filter (fun (v, _) => v != vid)
     nextVarId := vid + 1 })
 
 def internFVar (st : RealBridgeState) (fvarId : Lean.FVarId) (ty : LNIRType := .objPtr)
@@ -728,7 +806,7 @@ def lowerRealArg (ctx : RealBridgeCtx) (st : RealBridgeState) (arg : Lean.Compil
     | some vid =>
       let vTy := st.getVarType vid
       if isSupportedStage1BScalarOrTuple vTy ctx.arch ||
-          (allowInternalObj && (isHeapPtrType vTy || isSupportedSliceType vTy || lnirTypeEq vTy .f64)) then
+          (allowInternalObj && (isHeapPtrType vTy || isSupportedSliceType vTy || lnirTypeEq vTy .f64 || lnirTypeEq vTy .f32)) then
         .ok (vid, st)
       else
         .error s!"[lean-native] Unsupported non-scalar argument of type `{reprStr vTy}`"
@@ -779,7 +857,7 @@ def lowerRealCtor (ctx : RealBridgeCtx) (st : RealBridgeState) (ctorName : Lean.
     else match ctx.findNullaryCtor? ctorName with
       | some _ =>
         if lnirTypeEq retTy .i8 || lnirTypeEq retTy .i16 || lnirTypeEq retTy .i1 ||
-            (ctx.allowStage1DHeap && isHeapPtrType retTy) then
+            (ctx.allowStage1DHeap && isHeapPtrType retTy && decide (cidx < maxNullaryCidxBound ctx.arch)) then
           .ok (.scalar (if lnirTypeEq retTy .i1 then .constBool (cidx != 0) else .constU64 cidx.toUInt64), st)
         else .error s!"[lean-native] Unsupported constructor `{ctorName}`"
       | none => .error s!"[lean-native] Unknown constructor `{ctorName}`"
@@ -882,10 +960,27 @@ def lowerImpureLetValuePure (ctx : RealBridgeCtx) (st : RealBridgeState)
       | none => throw s!"[lean-native] Unsupported external or non-scalar call `{fnName}` in Stage 1B"
   | .pap fnName _ _ =>
     throw s!"[lean-native] Unsupported partial application (`pap {fnName}`) in Stage 1B"
-  | .box _ fvarId _ | .unbox fvarId _ =>
+  | .box _ fvarId _ =>
     let v ← st.lookupBoundFVar fvarId
     let vt := st.getVarType v
-    if isUnboxedScalarOrTuple vt || isHeapPtrType vt then
+    if isUnboxedScalarOrTuple vt || lnirTypeEq vt .f32 then
+      if boxScalarClassOk ctx.arch vt then
+        return (.scalar (.var v), st)
+      else
+        throw s!"[lean-native] Unsupported scalar box width `{reprStr vt}` on target `{reprStr ctx.arch}`"
+    else if isHeapPtrType vt then
+      return (.scalar (.var v), st)
+    else
+      throw s!"[lean-native] Unsupported boxing/unboxing of `{reprStr vt}` in Stage 1B"
+  | .unbox fvarId _ =>
+    let v ← st.lookupBoundFVar fvarId
+    let vt := st.getVarType v
+    if isPtrSlotType vt then
+      if boxScalarClassOk ctx.arch retTy then
+        return (.unboxScalar v retTy, st)
+      else
+        throw s!"[lean-native] Unsupported scalar unbox width `{reprStr retTy}` on target `{reprStr ctx.arch}`"
+    else if isUnboxedScalarOrTuple vt || lnirTypeEq vt .f32 then
       return (.scalar (.var v), st)
     else
       throw s!"[lean-native] Unsupported boxing/unboxing of `{reprStr vt}` in Stage 1B"
@@ -1005,6 +1100,103 @@ def wrapConstWordsPure : List (VarId × UInt64) → LNIRCode → LNIRCode
   | [], body => body
   | (z, w) :: rest, body => .letBind z .i64 (.scalar (.constU64 w)) (wrapConstWordsPure rest body)
 
+/-- H3.2 Batch 2B (Slice 38, C2): escape-box a single SSA variable `v` for a pointer-ABI site.
+    If `v` is recorded in `st.rawImm` with box class `bty` (nullary ctor / `.erased` → `.i8`,
+    or `.box x` → scalar type of `x`), allocate a fresh `.objPtr` variable `b` and return
+    `(b, some (b, v, bty), st1)`. Otherwise leave `v` untouched — never key boxing on slot type! -/
+def escapeBoxOnePure (ctx : RealBridgeCtx) (st : RealBridgeState) (v : VarId) :
+    Except String (VarId × Option (VarId × VarId × LNIRType) × RealBridgeState) :=
+  match st.getRawImm? v with
+  | none => .ok (v, none, st)
+  | some bty =>
+    if boxScalarClassOk ctx.arch bty then
+      let (b, st1) := st.freshVar .objPtr
+      .ok (b, some (b, v, bty), st1)
+    else
+      .error s!"[lean-native] Unsupported escape box class `{reprStr bty}` on target `{reprStr ctx.arch}`"
+
+/-- H3.2 Batch 2B (Slice 38, C2): escape-box a list of SSA variables where every position has
+    pointer ABI (`allocCtor` object fields). -/
+def escapeBoxListPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
+    List VarId → Except String (List VarId × List (VarId × VarId × LNIRType) × RealBridgeState)
+  | [] => .ok ([], [], st)
+  | v :: rest => do
+    let (v', b?, st1) ← escapeBoxOnePure ctx st v
+    let (vs', bs, st2) ← escapeBoxListPure ctx st1 rest
+    return (v' :: vs', match b? with | some b => b :: bs | none => bs, st2)
+
+/-- H3.2 Batch 2B (Slice 38, C4): allocate the fresh `.unit` release binder `(decTmp, b)` when a
+    borrowed (`@&`) `ptr`-ABI argument escapes a heap-width boxed scalar. -/
+def allocBorrowedBoxDec (isBor : Bool) (st : RealBridgeState) :
+    Option (VarId × VarId × LNIRType) → Option (VarId × VarId) × RealBridgeState
+  | some (b, _, bty) =>
+    if isBor && isHeapBoxScalarTy bty then
+      let (tmp, st1) := st.freshVar .unit
+      (some (tmp, b), st1)
+    else (none, st)
+  | none => (none, st)
+
+/-- H3.2 Batch 2B (Slice 38, C2 + C4) & Batch 2D (Slice 41, C3): escape-box call arguments
+    according to per-parameter `(isPtrAbi, isBorrowed)` metadata.
+    * Strictly fail-closed on length mismatch (`vs.length ≠ abi.length`, closing Slice 38 N2).
+    * Only positions with `isPtrAbi = true` escape-box `rawImm` variables.
+    * Positions with `isPtrAbi = true && isBorrowed = true` and heap-width class
+      (`isHeapBoxScalarTy bty`) allocate a fresh `.unit` binder `decTmp` and record `(decTmp, b)`
+      in `borrowDecs` so `wrapBorrowedBoxDecsPure` emits `lean_native_dec_box [b]` right after the
+      call (C4; lowered by `LLVM.lean` to `call void @lean_native_dec_obj(ptr %b, i64 1)`). -/
+def escapeBoxCallArgsPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
+    List VarId → List (Bool × Bool) →
+    Except String (List VarId × List (VarId × VarId × LNIRType) × List (VarId × VarId) × RealBridgeState)
+  | [], [] => .ok ([], [], [], st)
+  | [], _ :: _ => .error "[lean-native] calleeParamAbi length mismatch (excess ABI entries)"
+  | _ :: _, [] => .error "[lean-native] calleeParamAbi length mismatch (missing ABI entries)"
+  | v :: rest, (isPtr, isBor) :: abiRest =>
+    if isPtr then do
+      let (v', b?, st1) ← escapeBoxOnePure ctx st v
+      let (dec?, st1d) := allocBorrowedBoxDec isBor st1 b?
+      let (vs', bs, decs, st2) ← escapeBoxCallArgsPure ctx st1d rest abiRest
+      let bs' := match b? with | some b => b :: bs | none => bs
+      let decs' := match dec? with | some d => d :: decs | none => decs
+      return (v' :: vs', bs', decs', st2)
+    else do
+      let (vs', bs, decs, st1) ← escapeBoxCallArgsPure ctx st rest abiRest
+      return (v :: vs', bs, decs, st1)
+
+/-- H3.2 Batch 2D (Slice 41, C3): resolve per-parameter `(isPtrAbi, isBorrowed)` metadata for a
+    local/runtime `.fap` call, eliminating the Slice 38 N1/N2 `.getD []` fail-open path.
+    * If `ctx.findCalleeParamAbi? fnName = some abi`: requires `abi.length == argVars.length`
+      (else fails closed).
+    * If `ctx.findCalleeParamAbi? fnName = none`: admits `[]` for 0-arg calls and all-scalar
+      `(false, false)` metadata ONLY for pure Stage-1B scalar calls (`!ctx.allowStage1DHeap` and
+      no `rawImm` arguments); fails closed on every Stage-1D heap call or `rawImm` argument. -/
+def resolveCalleeParamAbiPure (ctx : RealBridgeCtx) (st : RealBridgeState)
+    (fnName : Lean.Name) (argVars : List VarId) : Except String (List (Bool × Bool)) :=
+  match ctx.findCalleeParamAbi? fnName with
+  | some abi =>
+    if abi.length == argVars.length then .ok abi
+    else .error s!"[lean-native] calleeParamAbi length mismatch for `{fnName}`: expected {argVars.length}, got {abi.length}"
+  | none =>
+    if argVars.isEmpty then .ok []
+    else if !ctx.allowStage1DHeap && !argVars.any (fun v => (st.getRawImm? v).isSome) then
+      .ok (argVars.map fun _ => (false, false))
+    else
+      .error s!"[lean-native] missing calleeParamAbi for `{fnName}` ({argVars.length} args)"
+
+/-- H3.2 Batch 2B (Slice 38, C2): prepend `let b : objPtr := .boxScalar v bty` bindings. -/
+def wrapEscapeBoxPure : List (VarId × VarId × LNIRType) → LNIRCode → LNIRCode
+  | [], body => body
+  | (b, v, bty) :: rest, body =>
+    .letBind b .objPtr (.boxScalar v bty) (wrapEscapeBoxPure rest body)
+
+/-- H3.2 Batch 2B (Slice 38, C4): prepend `let tmp : unit := lean_native_dec_box [b]` right after
+    a call for each borrowed heap-width escape box `(tmp, b)` (lowers to
+    `call void @lean_native_dec_obj(ptr %b, i64 1)` in LLVM IR). -/
+def wrapBorrowedBoxDecsPure : List (VarId × VarId) → LNIRCode → LNIRCode
+  | [], body => body
+  | (tmp, b) :: rest, body =>
+    .letBind tmp .unit (.call "lean_native_dec_box" [b] .unit false)
+      (wrapBorrowedBoxDecsPure rest body)
+
 /-- Lower runtime/erased call arguments for local `.fap` helper calls. -/
 def lowerCallArgsWithErasedPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     List (Lean.Compiler.LCNF.Arg .impure) →
@@ -1014,18 +1206,21 @@ def lowerCallArgsWithErasedPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     match a with
     | .erased | .type .. => do
       let (zv, st1) := st.freshVar .unit
-      let (vs, zs, st2) ← lowerCallArgsWithErasedPure ctx st1 rest
+      let st1' := if ctx.allowStage1DHeap then st1.setRawImm zv .i8 else st1
+      let (vs, zs, st2) ← lowerCallArgsWithErasedPure ctx st1' rest
       return (zv :: vs, (zv, .unit) :: zs, st2)
     | _ => do
       let (v, st1) ← lowerRealArg ctx st a true
       let (vs, zs, st2) ← lowerCallArgsWithErasedPure ctx st1 rest
       return (v :: vs, zs, st2)
 
-/-- H3.2-C1a: lower closure-call arguments. An erased or type argument is `lean_box(0)` (as in
-    `EmitC`): a fresh `0` passed through `lean_native_box_u64`. -/
+/-- H3.2-C1a + Batch 2B (Slice 38, C2): lower closure-call / `pap` arguments.
+    * An erased or type argument is `lean_box(0)`: `z := 0; b := .boxScalar z .i8` (routed through
+      `wrapEscapeBoxPure`, zero direct `lean_native_box_u64` calls).
+    * A variable in `st.rawImm` is escape-boxed via `escapeBoxOnePure` (`b := .boxScalar v bty`). -/
 def lowerClosureArgsPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     List (Lean.Compiler.LCNF.Arg .impure) →
-    Except String (List VarId × List (VarId × VarId) × RealBridgeState)
+    Except String (List VarId × List (Option VarId × VarId × VarId × LNIRType) × RealBridgeState)
   | [] => .ok ([], [], st)
   | a :: rest =>
     match a with
@@ -1033,18 +1228,25 @@ def lowerClosureArgsPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
       let (z, st1) := st.freshVar .i64
       let (b, st2) := st1.freshVar .objPtr
       let (vs, bs, st3) ← lowerClosureArgsPure ctx st2 rest
-      return (b :: vs, (z, b) :: bs, st3)
+      return (b :: vs, (some z, b, z, .i8) :: bs, st3)
     | _ => do
       let (v, st1) ← lowerRealArg ctx st a true
-      let (vs, bs, st2) ← lowerClosureArgsPure ctx st1 rest
-      return (v :: vs, bs, st2)
+      let (v', boxBind?, st2) ← escapeBoxOnePure ctx st1 v
+      let (vs, bs, st3) ← lowerClosureArgsPure ctx st2 rest
+      let bs' := match boxBind? with
+        | some (b, src, bty) => (none, b, src, bty) :: bs
+        | none => bs
+      return (v' :: vs, bs', st3)
 
-/-- H3.2-C1a: the `lean_box(0)` bindings of `lowerClosureArgsPure`. -/
-def wrapBoxedErasedPure : List (VarId × VarId) → LNIRCode → LNIRCode
+/-- H3.2-C1a + Batch 2B (Slice 38, C2): the `.boxScalar` bindings of `lowerClosureArgsPure`,
+    routed through `wrapEscapeBoxPure`. -/
+def wrapBoxedErasedPure : List (Option VarId × VarId × VarId × LNIRType) → LNIRCode → LNIRCode
   | [], body => body
-  | (z, b) :: rest, body =>
+  | (some z, b, src, bty) :: rest, body =>
     .letBind z .i64 (.scalar (.constU64 0))
-      (.letBind b .objPtr (.call "lean_native_box_u64" [z] .objPtr false) (wrapBoxedErasedPure rest body))
+      (wrapEscapeBoxPure [(b, src, bty)] (wrapBoxedErasedPure rest body))
+  | (none, b, src, bty) :: rest, body =>
+    wrapEscapeBoxPure [(b, src, bty)] (wrapBoxedErasedPure rest body)
 
 /-- H3.2-C1a: fresh index and result variables of each `lean_closure_set` of a `pap`. -/
 def papSetSlotsPure (st : RealBridgeState) (idx : Nat) :
@@ -1064,19 +1266,56 @@ def wrapPapSetsPure (cl : VarId) (setSym : String) :
     .letBind ti .i64 (.scalar (.constU64 i.toUInt64))
       (.letBind tu .unit (.call setSym [cl, ti, a] .unit false) (wrapPapSetsPure cl setSym rest body))
 
-/-- H3.2-C1a: `let x := f args` for a closure `f` lowers to `lean_apply_n(f, args)` (`n = args.size`,
-    erased arguments boxed) through the shim the context records for `closureApplyCallee n`. -/
+/-- H3.2 Batch 2C (Slice 40A): partition an argument list into non-empty chunks of size `1..16`
+    (`LEAN_CLOSURE_MAX_ARGS = 16`). Empty input yields `[]`; lists of length `1..16` yield the
+    singleton `[xs]`; longer lists split off 16-element prefixes and finish with a final chunk of
+    length `1..16` (never `0`, never `lean_apply_0`). -/
+def chunkArgs16 {α : Type} : List α → List (List α)
+  | [] => []
+  | a :: rest =>
+    let xs := a :: rest
+    if h : xs.length ≤ 16 then [xs]
+    else
+      have : (xs.drop 16).length < xs.length := by
+        simp only [List.length_drop]
+        omega
+      xs.take 16 :: chunkArgs16 (xs.drop 16)
+termination_by xs => xs.length
+
+/-- H3.2 Batch 2C (Slice 40A): lower a non-empty list of argument chunks (each of length `1..16`)
+    into staged `lean_apply_16` calls on fresh `.objPtr` intermediates ending in a final
+    `lean_apply_k` (`1 ≤ k ≤ 16`) binding `fvarId : ty`. -/
+def lowerClosureApplyChunksPure (ctx : RealBridgeCtx) (st : RealBridgeState) (curFn : VarId)
+    (fvarId : Lean.FVarId) (ty : LNIRType) :
+    List (List VarId) → Except String ((LNIRCode → LNIRCode) × RealBridgeState)
+  | [] => throw "[lean-native] unsupported higher-order fvar call with 0 arguments"
+  | [lastChunk] => do
+    let some sym := ctx.findLocalCallee? (closureApplyCallee lastChunk.length)
+      | throw s!"[lean-native] unsupported higher-order fvar call with {lastChunk.length} arguments"
+    let (dst, st1) := st.allocFreshFVar fvarId ty
+    return (fun kCode => .letBind dst ty (.call sym (curFn :: lastChunk) ty false) kCode, st1)
+  | chunk :: rest => do
+    let some sym := ctx.findLocalCallee? (closureApplyCallee chunk.length)
+      | throw s!"[lean-native] unsupported higher-order fvar call with {chunk.length} arguments"
+    let (mid, st1) := st.freshVar .objPtr
+    let (wrapRest, st2) ← lowerClosureApplyChunksPure ctx st1 mid fvarId ty rest
+    return (fun kCode => .letBind mid .objPtr (.call sym (curFn :: chunk) .objPtr false) (wrapRest kCode), st2)
+
+/-- H3.2-C1a & Batch 2C (Slice 40A): `let x := f args` for a closure `f` lowers to
+    `lean_apply_n(f, args)` when `1 ≤ args.length ≤ 16`, or to a staged chain of `lean_apply_16`
+    intermediates ending in `lean_apply_k` (`1 ≤ k ≤ 16`) via `chunkArgs16` when `args.length > 16`
+    (erased arguments boxed, never `lean_apply_0`). -/
 def lowerClosureApplyPure (ctx : RealBridgeCtx) (st : RealBridgeState) (f : Lean.FVarId)
     (args : List (Lean.Compiler.LCNF.Arg .impure)) (fvarId : Lean.FVarId) (ty : LNIRType) :
     Except String ((LNIRCode → LNIRCode) × RealBridgeState) := do
-  let some sym := ctx.findLocalCallee? (closureApplyCallee args.length)
-    | throw s!"[lean-native] unsupported higher-order fvar call with {args.length} arguments"
+  if args.isEmpty then
+    throw "[lean-native] unsupported higher-order fvar call with 0 arguments"
   if !isHeapPtrType ty then throw "[lean-native] closure application with a non-object result"
   let fv ← st.lookupBoundFVar f
   if !isHeapPtrType (st.getVarType fv) then throw "[lean-native] closure application of a non-object"
   let (argVars, binds, st1) ← lowerClosureArgsPure ctx st args
-  let (dst, st2) := st1.allocFreshFVar fvarId ty
-  return (fun kCode => wrapBoxedErasedPure binds (.letBind dst ty (.call sym (fv :: argVars) ty false) kCode), st2)
+  let (wrapChain, st2) ← lowerClosureApplyChunksPure ctx st1 fv fvarId ty (chunkArgs16 argVars)
+  return (fun kCode => wrapBoxedErasedPure binds (wrapChain kCode), st2)
 
 /-- H3.2-C1a: `let x := pap fn args` lowers to `lean_alloc_closure(funId, arity, args.size)` and one
     `lean_closure_set` per argument (erased arguments boxed), for a known target of `ctx.papTargets`.
@@ -1128,15 +1367,21 @@ def bindJpCallArgsPure (ctx : RealBridgeCtx) (st : RealBridgeState) :
     return ((p.fvarId, freshVid, pTy, argVid?) :: rest, st3)
   | _, _ => .error "[lean-native] join point arity mismatch"
 
-/-- Apply `(paramFVar ↦ freshVid)` overrides in `RealBridgeState.fvarMap` (clearing stale `activeCtor` on `freshVid`). -/
+/-- Apply `(paramFVar ↦ freshVid)` overrides in `RealBridgeState.fvarMap` (clearing stale
+    `activeCtor`/`excluded` on `freshVid`, propagating `rawImm` from `argVid?` when present and
+    clearing `rawImm` on `freshVid` when the argument is not in `rawImm`, per C1). -/
 def applyJpParamMapPure (st : RealBridgeState) :
     List (Lean.FVarId × VarId × LNIRType × Option VarId) → RealBridgeState
   | [] => st
-  | (fvarId, freshVid, pTy, _) :: rest =>
+  | (fvarId, freshVid, pTy, argVid?) :: rest =>
+    let rawImm' := match argVid?.bind st.getRawImm? with
+      | some bty => (freshVid, bty) :: st.rawImm.filter (fun (v, _) => v != freshVid)
+      | none => st.rawImm.filter (fun (v, _) => v != freshVid)
     let st1 := { (st.setVarType freshVid pTy) with
       fvarMap := (fvarId, freshVid) :: st.fvarMap.filter (fun (f, _) => f != fvarId)
       activeCtor := st.activeCtor.filter (fun (v, _) => v != freshVid)
-      excluded := st.excluded.filter (fun (v, _) => v != freshVid) }
+      excluded := st.excluded.filter (fun (v, _) => v != freshVid)
+      rawImm := rawImm' }
     applyJpParamMapPure st1 rest
 
 /-- Prepend `let freshVid : pTy := argVid` (or `0` for `.erased`/`.type`) bindings before a lowered join-point body. -/
@@ -1169,9 +1414,10 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         let savedActive := st.activeCtor
         let savedJps := st.jpDecls
         let savedExcl := st.excluded
+        let savedRawImm := st.rawImm
         let stIn := match discr?.bind st.lookupFVar? with | some dv => st.setActiveCtor dv info.name | none => st
         match lowerImpureStepPure fuel ctx stIn (.inl code) with
-        | .ok (c, stOut) => .ok (c, { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl })
+        | .ok (c, stOut) => .ok (c, { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl, rawImm := savedRawImm })
         | .error e => .error e
       | [.default code] =>
         lowerImpureStepPure fuel ctx (st.defaultState ctx discr?) (.inl code)
@@ -1185,9 +1431,10 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
           let savedActive := st.activeCtor
           let savedJps := st.jpDecls
           let savedExcl := st.excluded
+          let savedRawImm := st.rawImm
           let stIn := match discr?.bind st.lookupFVar? with | some dv => st.setActiveCtor dv info.name | none => st
           let (yesCode, st1) ← lowerImpureStepPure fuel ctx stIn (.inl code)
-          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl }
+          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl, rawImm := savedRawImm }
           -- H3.2-C12-SHARED: on the "no" path the heap scrutinee is not built by `info.name`.
           let stNo := match discr?.bind st.lookupFVar? with
             | some dv => st1Restored.addExcluded dv info.name | none => st1Restored
@@ -1208,8 +1455,9 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
           let savedActive := st.activeCtor
           let savedJps := st.jpDecls
           let savedExcl := st.excluded
+          let savedRawImm := st.rawImm
           let (yesCode, st1) ← lowerImpureStepPure fuel ctx st (.inl code)
-          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl }
+          let st1Restored := { st1 with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl, rawImm := savedRawImm }
           let (noCode, st2) ← lowerImpureStepPure fuel ctx st1Restored (.inr (condVar, isBool, idx + 1, discr?, rest))
           if isBool || lnirTypeEq condTy .i1 then
             let (branched, _) := lowerTagBranchPure condVar condTy cidx isBool 0 yesCode noCode
@@ -1230,30 +1478,48 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
             if args.size != spec.objSlots then
               throw s!"[lean-native] Ctor `{info.name}` expected {spec.objSlots} object args, got {args.size}"
             let (objVars, st1) ← lowerRealArgList ctx st true args.toList
-            let objTys := objVars.map st1.getVarType
+            let (objVars', boxBinds, st1b) ← escapeBoxListPure ctx st1 objVars
+            let objTys := objVars'.map st1b.getVarType
             if !(objTys.all fun t => isSupportedStage1BScalarOrTuple t ctx.arch || isHeapPtrType t) then
               throw s!"[lean-native] Unsupported object field type in `{info.name}`"
-            let (zeros, stZ) := allocZeroScalarSlotsPure st1 spec.scalarSlots
+            let (zeros, stZ) := allocZeroScalarSlotsPure st1b spec.scalarSlots
             let (dst, st2) := stZ.allocFreshFVar decl.fvarId .objPtr
             let st2' := st2.setActiveCtor dst info.name
             let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
-            return (wrapZeroScalarSlotsPure zeros
-              (.letBind dst .objPtr (.allocCtor spec.cidx objVars (zeros.map Prod.fst)) kCode), st3)
+            return (wrapEscapeBoxPure boxBinds (wrapZeroScalarSlotsPure zeros
+              (.letBind dst .objPtr (.allocCtor spec.cidx objVars' (zeros.map Prod.fst)) kCode)), st3)
           else
             let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
-            let ty := inferImpureRhsTypePure st1 rhs rawDeclTy false
-            let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
-            let st2' := if lnirTypeEq ty .objPtr then st2.setActiveCtor dst info.name else st2
-            let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
-            return (.letBind dst ty rhs kCode, st3)
+            match rhs with
+            | .allocCtor cidx argVars scVars =>
+              let (argVars', boxBinds, st1b) ← escapeBoxListPure ctx st1 argVars
+              let (dst, st2) := st1b.allocFreshFVar decl.fvarId .objPtr
+              let st2' := st2.setActiveCtor dst info.name
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
+              return (wrapEscapeBoxPure boxBinds
+                (.letBind dst .objPtr (.allocCtor cidx argVars' scVars) kCode), st3)
+            | _ =>
+              let ty := inferImpureRhsTypePure st1 rhs rawDeclTy false
+              let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+              let st2' :=
+                if args.isEmpty && isBoxableNullaryCtor info.name && ctx.allowStage1DHeap && isHeapPtrType rawDeclTy then
+                  st2.setRawImm dst .i8
+                else if lnirTypeEq ty .objPtr then
+                  st2.setActiveCtor dst info.name
+                else st2
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
+              return (.letBind dst ty rhs kCode, st3)
         | .fap fnName args _ =>
           match ctx.findLocalCallee? fnName with
           | some sym =>
             let (argVars, zeroBinds, st1) ← lowerCallArgsWithErasedPure ctx st (localCallArgs ctx fnName args.toList)
-            let (dst, st2) := st1.allocFreshFVar decl.fvarId rawDeclTy
+            let abi ← resolveCalleeParamAbiPure ctx st1 fnName argVars
+            let (argVars', boxBinds, borrowDecs, st1b) ← escapeBoxCallArgsPure ctx st1 argVars abi
+            let (dst, st2) := st1b.allocFreshFVar decl.fvarId rawDeclTy
             let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
-            return (wrapZeroScalarSlotsPure zeroBinds
-              (.letBind dst rawDeclTy (.call sym argVars rawDeclTy false) kCode), st3)
+            return (wrapZeroScalarSlotsPure zeroBinds (wrapEscapeBoxPure boxBinds
+              (.letBind dst rawDeclTy (.call sym argVars' rawDeclTy false)
+                (wrapBorrowedBoxDecsPure borrowDecs kCode))), st3)
           | none =>
             let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
             let ty := inferImpureRhsTypePure st1 rhs rawDeclTy false
@@ -1304,13 +1570,16 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
             let isBox := match decl.value with | .box _ _ _ => true | _ => false
             let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
             let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+            let st2' := match st.lookupFVar? f >>= st.getRawImm? with
+              | some bty => st2.setRawImm dst bty
+              | none => st2
             match rhs with
             | .isExclusive _ =>
-              let (exclVar, st3) := st2.freshVar .i1
+              let (exclVar, st3) := st2'.freshVar .i1
               let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
               return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
             | _ =>
-              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
               return (.letBind dst ty rhs kCode, st3)
         | .pap fn args _ =>
           if ctx.allowClosures then
@@ -1332,17 +1601,39 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
               return (.letBind dst ty rhs kCode, st3)
         | _ =>
           let (rhs, st1) ← lowerImpureLetValuePure ctx st decl.value rawDeclTy
-          let isBox := match decl.value with | .box _ _ _ => true | _ => false
-          let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
-          let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
           match rhs with
-          | .isExclusive _ =>
-            let (exclVar, st3) := st2.freshVar .i1
-            let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
-            return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
-          | _ =>
+          | .allocCtor cidx argVars scVars =>
+            let (argVars', boxBinds, st1b) ← escapeBoxListPure ctx st1 argVars
+            let (dst, st2) := st1b.allocFreshFVar decl.fvarId .objPtr
             let (kCode, st3) ← lowerImpureStepPure fuel ctx st2 (.inl k)
-            return (.letBind dst ty rhs kCode, st3)
+            return (wrapEscapeBoxPure boxBinds
+              (.letBind dst .objPtr (.allocCtor cidx argVars' scVars) kCode), st3)
+          | _ =>
+            let isBox := match decl.value with | .box _ _ _ => true | _ => false
+            let ty := inferImpureRhsTypePure st1 rhs rawDeclTy isBox
+            let (dst, st2) := st1.allocFreshFVar decl.fvarId ty
+            let st2' :=
+              if ctx.allowStage1DHeap then
+                match decl.value with
+                | .erased => st2.setRawImm dst .i8
+                | .box _ x _ =>
+                  match st.lookupFVar? x with
+                  | some srcVid =>
+                    let svt := st.getVarType srcVid
+                    if (isUnboxedScalarOrTuple svt || lnirTypeEq svt .f32) && boxScalarClassOk ctx.arch svt then
+                      st2.setRawImm dst svt
+                    else st2
+                  | none => st2
+                | _ => st2
+              else st2
+            match rhs with
+            | .isExclusive _ =>
+              let (exclVar, st3) := st2'.freshVar .i1
+              let (kCode, st4) ← lowerImpureStepPure fuel ctx st3 (.inl k)
+              return (.letBind exclVar .i1 rhs (.letBind dst .i1 (.scalar (.unaryOp .not (.var exclVar))) kCode), st4)
+            | _ =>
+              let (kCode, st3) ← lowerImpureStepPure fuel ctx st2' (.inl k)
+              return (.letBind dst ty rhs kCode, st3)
       | .inc fvarId n _ _ k _ => do
         let v ← st.lookupBoundFVar fvarId
         let vt := st.getVarType v
@@ -1390,11 +1681,14 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         let objTy := st.getVarType objVid
         if ctx.allowStage1DHeap && isHeapPtrType objTy then
           let (valVid, st2) ← lowerRealArg ctx st y true
-          let (idxVid, st3) := st2.freshVar .i64
+          let (valVid', boxBind?, st2b) ← escapeBoxOnePure ctx st2 valVid
+          let (idxVid, st3) := st2b.freshVar .i64
           let (unitVid, st4) := st3.freshVar .unit
           let (kCode, st5) ← lowerImpureStepPure fuel ctx st4 (.inl k)
-          return (.letBind idxVid .i64 (.scalar (.constU64 idx.toUInt64))
-            (.letBind unitVid .unit (.call "lean_native_ctor_set" [objVid, idxVid, valVid] .unit false) kCode), st5)
+          let boxBinds := match boxBind? with | some b => [b] | none => []
+          return (wrapEscapeBoxPure boxBinds
+            (.letBind idxVid .i64 (.scalar (.constU64 idx.toUInt64))
+              (.letBind unitVid .unit (.call "lean_native_ctor_set" [objVid, idxVid, valVid'] .unit false) kCode)), st5)
         else if isUnboxedScalarOrTuple objTy then
           lowerImpureStepPure fuel ctx st (.inl k)
         else
@@ -1447,7 +1741,12 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
           lowerImpureStepPure fuel ctx st (.inr (condVar, casesOnBool ctx.allowStage1DHeap c || lnirTypeEq condTy .i1, 0, none, ordered))
       | .return fvarId => do
         let v ← st.lookupBoundFVar fvarId
-        return (.ret v, st)
+        if ctx.retIsHeapPtr || st.retIsHeapPtr then
+          let (v', boxBind?, st1) ← escapeBoxOnePure ctx st v
+          let boxBinds := match boxBind? with | some b => [b] | none => []
+          return (wrapEscapeBoxPure boxBinds (.ret v'), st1)
+        else
+          return (.ret v, st)
       | .unreach _ =>
         .ok (.unreachable, st)
       | .fun decl _ _ =>
@@ -1467,10 +1766,11 @@ def lowerImpureStepPure (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState
         let savedActive := st1.activeCtor
         let savedJps := st1.jpDecls
         let savedExcl := st1.excluded
+        let savedRawImm := st1.rawImm
         let stIn := applyJpParamMapPure st1 binds
         let (bodyCode, stOut) ← lowerImpureStepPure fuel ctx stIn (.inl jpBody)
         return (wrapJpCallBindsPure binds bodyCode,
-          { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl })
+          { stOut with fvarMap := savedFVars, activeCtor := savedActive, jpDecls := savedJps, excluded := savedExcl, rawImm := savedRawImm })
 
 /-- Lower a real `Lean.Compiler.LCNF.Code .impure` block in pure `RealBridgeState`. -/
 def lowerRealLCNFCode (fuel : Nat) (ctx : RealBridgeCtx) (st : RealBridgeState)
@@ -1507,8 +1807,9 @@ def lowerRealLCNFDecl (fuel : Nat) (ctx : RealBridgeCtx) (decl : Lean.Compiler.L
   | .extern _ =>
     throw s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
   | .code c =>
-    let (lnirParams, stParams) := internRealParams ctx {} decl.params.toList
+    let (lnirParams, stParams0) := internRealParams ctx {} decl.params.toList
     let retTy := lowerGroundImpureTypeWith ctx decl.type
+    let stParams := { stParams0 with retIsHeapPtr := ctx.allowStage1DHeap && isHeapPtrType retTy }
     let (body, _) ← lowerRealLCNFCode fuel ctx stParams c
     let effRetTy := match inferReturnedTypePure (fuel + 16) body with
       | some (.tuple fs) => .tuple fs
@@ -1530,8 +1831,9 @@ def lowerRealLCNFDeclWithState (fuel : Nat) (ctx : RealBridgeCtx) (decl : Lean.C
   | .extern _ =>
     throw s!"[lean-native] Unsupported `@[extern]` declaration `{decl.name}` in Stage 1B"
   | .code c =>
-    let (lnirParams, stParams) := internRealParams ctx {} decl.params.toList
+    let (lnirParams, stParams0) := internRealParams ctx {} decl.params.toList
     let retTy := lowerGroundImpureTypeWith ctx decl.type
+    let stParams := { stParams0 with retIsHeapPtr := ctx.allowStage1DHeap && isHeapPtrType retTy }
     let (body, stEnd) ← lowerRealLCNFCode fuel ctx stParams c
     let effRetTy := match inferReturnedTypePure (fuel + 16) body with
       | some (.tuple fs) => .tuple fs
@@ -1555,7 +1857,9 @@ theorem lowerRealLCNFDeclWithState_fst (fuel : Nat) (ctx : RealBridgeCtx)
   | extern _ => rfl
   | code c =>
     dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-    cases lowerRealLCNFCode fuel ctx (internRealParams ctx {} decl.params.toList).2 c <;> rfl
+    cases lowerRealLCNFCode fuel ctx
+      { (internRealParams ctx {} decl.params.toList).2 with
+        retIsHeapPtr := ctx.allowStage1DHeap && isHeapPtrType (lowerGroundImpureTypeWith ctx decl.type) } c <;> rfl
 
 /-- Lower a module of first-order declarations, each under its mangled symbol (W2-L2). A `.fap` to a
     `ctx.localCallees` entry lowers to an `LNIR` `.call` of that entry's symbol. -/

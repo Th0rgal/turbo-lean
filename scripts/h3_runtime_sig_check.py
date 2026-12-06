@@ -553,6 +553,84 @@ int main(void) {
     lean_obj_res (*exit_fn)(uint8_t) = lean_native_rt_io_exit;
     if (!exit_fn) return 121;
   }
+  /* Slice 39 (H3.2-WAVE-B-CONTAINERS): live C ABI probes for all 4 ST-pure container shims. */
+  {
+    /* Condition 2: ByteArray.beq (lean_native_rt_sarray_dec_eq) — equal, unequal, diff-len, empty, rc untouched */
+    lean_object *ba_e1 = lean_native_rt_byte_array_empty();
+    lean_object *ba_e2 = lean_native_rt_byte_array_empty();
+    lean_object *ba_a1 = lean_native_rt_byte_array_push(lean_native_rt_byte_array_push(lean_native_rt_byte_array_empty(), 0x12), 0x34);
+    lean_object *ba_a2 = lean_native_rt_byte_array_push(lean_native_rt_byte_array_push(lean_native_rt_byte_array_empty(), 0x12), 0x34);
+    lean_object *ba_b  = lean_native_rt_byte_array_push(lean_native_rt_byte_array_push(lean_native_rt_byte_array_empty(), 0x12), 0x99);
+    lean_object *ba_c  = lean_native_rt_byte_array_push(lean_native_rt_byte_array_empty(), 0x12);
+    lean_inc_ref(ba_a1);
+    lean_inc_ref(ba_a2);
+    lean_inc_ref(ba_b);
+    lean_inc_ref(ba_c);
+    int rc_a1 = ba_a1->m_rc, rc_a2 = ba_a2->m_rc, rc_b = ba_b->m_rc, rc_c = ba_c->m_rc;
+    if (lean_native_rt_sarray_dec_eq(ba_e1, ba_e2) != 1) return 130;
+    if (lean_native_rt_sarray_dec_eq(ba_e1, ba_c) != 0) return 131;
+    if (lean_native_rt_sarray_dec_eq(ba_a1, ba_a2) != 1) return 132;
+    if (lean_native_rt_sarray_dec_eq(ba_a1, ba_b) != 0) return 133;
+    if (lean_native_rt_sarray_dec_eq(ba_a1, ba_c) != 0) return 134;
+    if (ba_a1->m_rc != rc_a1 || ba_a2->m_rc != rc_a2 || ba_b->m_rc != rc_b || ba_c->m_rc != rc_c) return 135;
+    lean_native_dec_obj(ba_e1, 1);
+    lean_native_dec_obj(ba_e2, 1);
+    lean_dec_ref(ba_a1); lean_native_dec_obj(ba_a1, 1);
+    lean_dec_ref(ba_a2); lean_native_dec_obj(ba_a2, 1);
+    lean_dec_ref(ba_b);  lean_native_dec_obj(ba_b, 1);
+    lean_dec_ref(ba_c);  lean_native_dec_obj(ba_c, 1);
+
+    /* Condition 3: String.toList (lean_native_rt_string_data) — "" == (lean_object*)1 and UTF-8 List.cons teardown */
+    lean_object *s_empty = lean_mk_string("");
+    lean_object *l_empty = lean_native_rt_string_data(s_empty);
+    if (l_empty != (lean_object *)1 || !lean_is_scalar(l_empty)) return 136;
+    lean_object *s_utf8 = lean_mk_string("\xce\xb1\xce\xb2\xf0\x9f\x9a\x80"); /* "αβ🚀" */
+    lean_inc_ref(s_utf8);
+    int rc_s = s_utf8->m_rc;
+    lean_object *l_utf8 = lean_native_rt_string_data(s_utf8);
+    if (s_utf8->m_rc != rc_s - 1) return 137;
+    lean_native_dec_obj(s_utf8, 1);
+    const uint32_t expected_cps[3] = { 0x03B1u, 0x03B2u, 0x1F680u };
+    lean_object *cur = l_utf8;
+    for (int ci = 0; ci < 3; ci++) {
+      if (lean_is_scalar(cur) || lean_obj_tag(cur) != 1) return 138;
+      if (lean_unbox(lean_ctor_get(cur, 0)) != expected_cps[ci]) return 139;
+      cur = lean_ctor_get(cur, 1);
+    }
+    if (cur != (lean_object *)1) return 140;
+    lean_native_dec_obj(l_utf8, 1);
+
+    /* Condition 4: ByteArray.mk / ByteArray.data round-trip + input refcount consumption */
+    const uint8_t sample_bytes[5] = { 0x00, 0x2A, 0x7F, 0x80, 0xFF };
+    lean_object *arr_in = lean_mk_empty_array_with_capacity(lean_box(5));
+    for (int bi = 0; bi < 5; bi++) arr_in = lean_array_push(arr_in, lean_box(sample_bytes[bi]));
+    lean_inc_ref(arr_in);
+    int rc_arr = arr_in->m_rc;
+    lean_object *ba_rt = lean_native_rt_byte_array_mk(arr_in);
+    if (arr_in->m_rc != rc_arr - 1) return 141;
+    lean_native_dec_obj(arr_in, 1);
+    if (lean_is_scalar(ba_rt) || lean_sarray_size(ba_rt) != 5) return 142;
+    for (int bi = 0; bi < 5; bi++) {
+      if (lean_sarray_cptr(ba_rt)[bi] != sample_bytes[bi]) return 143;
+    }
+    lean_inc_ref(ba_rt);
+    int rc_ba = ba_rt->m_rc;
+    lean_object *arr_out = lean_native_rt_byte_array_data(ba_rt);
+    if (ba_rt->m_rc != rc_ba - 1) return 144;
+    lean_native_dec_obj(ba_rt, 1);
+    if (lean_is_scalar(arr_out) || lean_array_size(arr_out) != 5) return 145;
+    for (int bi = 0; bi < 5; bi++) {
+      lean_object *el = lean_array_get_core(arr_out, (size_t)bi);
+      if (!lean_is_scalar(el) || lean_unbox(el) != sample_bytes[bi]) return 146;
+    }
+    lean_native_dec_obj(arr_out, 1);
+    /* Empty Array UInt8 -> mk -> data round-trip */
+    lean_object *ba_z = lean_native_rt_byte_array_mk(lean_mk_empty_array());
+    if (lean_sarray_size(ba_z) != 0) return 147;
+    lean_object *arr_z = lean_native_rt_byte_array_data(ba_z);
+    if (lean_array_size(arr_z) != 0) return 148;
+    lean_native_dec_obj(arr_z, 1);
+  }
   puts("ABI_PROBE_OK");
   return 0;
 }
@@ -940,6 +1018,857 @@ def emit_dec_obj_llvm_ir(td: str) -> str:
     return out.stdout
 
 
+def emit_slice38_box_escape_llvm_ir(td: str) -> str:
+    """Slice 38 (Batch 2B, C11 + C6): lower real LCNF decls through RealLCNFBridge and emit
+    hosted 64-bit LLVM IR for live C ABI round-trip probing against stock libleanshared.so."""
+    env = {**os.environ, "SANDBOXED_ALLOW_RAW_LAKE": "1"}
+    snippet_file = Path(td, "emit_s38.lean")
+    snippet_file.write_text(
+        "import LeanNative.IR.RealLCNFBridge\n"
+        "import LeanNative.Backend.LLVM\n"
+        "open Lean Lean.Compiler.LCNF LeanNative.IR LeanNative.IR.RealLCNFBridge LeanNative.Backend.LLVM\n"
+        "def fv (n : Nat) : FVarId := { name := .num `s38 n }\n"
+        "def mkP (n : Nat) (ty : Expr) : Param .impure :=\n"
+        "  { fvarId := fv n, binderName := .num `p n, type := ty, borrow := false }\n"
+        "def mkL (n : Nat) (ty : Expr) (v : LetValue .impure) : LetDecl .impure :=\n"
+        "  { fvarId := fv n, binderName := .num `x n, type := ty, value := v }\n"
+        "def mkD (name : Name) (ps : Array (Param .impure)) (ty : Expr) (c : Code .impure) : Decl .impure :=\n"
+        "  { name, levelParams := [], type := ty, params := ps, value := .code c, inlineAttr? := none }\n"
+        "def layouts : List (Name × RcCtorLayoutSpec) :=\n"
+        "  [ (``List.cons, { ctorName := ``List.cons, cidx := 1, objSlots := 2 }),\n"
+        "    (``Option.some, { ctorName := ``Option.some, cidx := 1, objSlots := 1 }) ]\n"
+        "def nullaries : List (Name × Nat) :=\n"
+        "  [ (``List.nil, 0), (``Ordering.eq, 1), (``Option.none, 0) ]\n"
+        "def mkCtx (ps : List (FVarId × LNIRType)) (callees : List (Name × String) := [])\n"
+        "    (abi : List (Name × List (Bool × Bool)) := []) : RealBridgeCtx :=\n"
+        "  { paramTypeMap := ps, allowStage1DHeap := true, arch := .x86_64,\n"
+        "    ctorLayouts := layouts, nullaryCtors := nullaries,\n"
+        "    localCallees := callees, calleeParamAbi := abi }\n"
+        "def listNil : CtorInfo := { name := ``List.nil, cidx := 0, size := 0, usize := 0, ssize := 0 }\n"
+        "def listCons : CtorInfo := { name := ``List.cons, cidx := 1, size := 2, usize := 0, ssize := 0 }\n"
+        "def ordEq : CtorInfo := { name := ``Ordering.eq, cidx := 1, size := 0, usize := 0, ssize := 0 }\n"
+        "def optNone : CtorInfo := { name := ``Option.none, cidx := 0, size := 0, usize := 0, ssize := 0 }\n"
+        "def optSome : CtorInfo := { name := ``Option.some, cidx := 1, size := 1, usize := 0, ssize := 0 }\n"
+        "def lowerOrFail (ctx : RealBridgeCtx) (d : Decl .impure) (sym : String) : IO LNIRDecl :=\n"
+        "  match lowerRealLCNFDecl 32 ctx d sym with\n"
+        "  | .ok lnir => pure lnir\n"
+        "  | .error e => throw <| IO.userError s!\"lower {sym} failed: {e}\"\n"
+        "def main : IO Unit := do\n"
+        "  let obj := ImpureType.object\n"
+        "  let u8 := ImpureType.uint8\n"
+        "  let u64 := ImpureType.uint64\n"
+        "  let f32 := ImpureType.float32\n"
+        "  let dConsNil ← lowerOrFail (mkCtx [(fv 1, .objPtr)])\n"
+        "    (mkD `s38_live_cons_nil #[mkP 1 obj] obj\n"
+        "      (.let (mkL 2 obj (.ctor listNil #[]))\n"
+        "        (.let (mkL 3 obj (.ctor listCons #[.fvar (fv 1), .fvar (fv 2)])) (.return (fv 3)))))\n"
+        "    \"s38_live_cons_nil\"\n"
+        "  let dSomeOrdEq ← lowerOrFail (mkCtx [])\n"
+        "    (mkD `s38_live_some_ord_eq #[] obj\n"
+        "      (.let (mkL 1 obj (.ctor ordEq #[]))\n"
+        "        (.let (mkL 2 obj (.ctor optSome #[.fvar (fv 1)])) (.return (fv 2)))))\n"
+        "    \"s38_live_some_ord_eq\"\n"
+        "  let dRetNone ← lowerOrFail (mkCtx [])\n"
+        "    (mkD `s38_live_ret_none #[] obj\n"
+        "      (.let (mkL 1 obj (.ctor optNone #[])) (.return (fv 1))))\n"
+        "    \"s38_live_ret_none\"\n"
+        "  let dBoxU8 ← lowerOrFail (mkCtx [(fv 1, .i8)])\n"
+        "    (mkD `s38_live_box_u8 #[mkP 1 u8] obj\n"
+        "      (.let (mkL 2 obj (.box u8 (fv 1))) (.return (fv 2))))\n"
+        "    \"s38_live_box_u8\"\n"
+        "  let dUnboxU8 ← lowerOrFail (mkCtx [(fv 1, .objPtr)])\n"
+        "    (mkD `s38_live_unbox_u8 #[mkP 1 obj] u8\n"
+        "      (.let (mkL 2 u8 (.unbox (fv 1))) (.return (fv 2))))\n"
+        "    \"s38_live_unbox_u8\"\n"
+        "  let dBoxU64 ← lowerOrFail (mkCtx [(fv 1, .i64)])\n"
+        "    (mkD `s38_live_box_u64 #[mkP 1 u64] obj\n"
+        "      (.let (mkL 2 obj (.box u64 (fv 1))) (.return (fv 2))))\n"
+        "    \"s38_live_box_u64\"\n"
+        "  let dUnboxU64 ← lowerOrFail (mkCtx [(fv 1, .objPtr)])\n"
+        "    (mkD `s38_live_unbox_u64 #[mkP 1 obj] u64\n"
+        "      (.let (mkL 2 u64 (.unbox (fv 1))) (.return (fv 2))))\n"
+        "    \"s38_live_unbox_u64\"\n"
+        "  let dBoxF32 ← lowerOrFail (mkCtx [(fv 1, .f32)])\n"
+        "    (mkD `s38_live_box_f32 #[mkP 1 f32] obj\n"
+        "      (.let (mkL 2 obj (.box f32 (fv 1))) (.return (fv 2))))\n"
+        "    \"s38_live_box_f32\"\n"
+        "  let dUnboxF32 ← lowerOrFail (mkCtx [(fv 1, .objPtr)])\n"
+        "    (mkD `s38_live_unbox_f32 #[mkP 1 obj] f32\n"
+        "      (.let (mkL 2 f32 (.unbox (fv 1))) (.return (fv 2))))\n"
+        "    \"s38_live_unbox_f32\"\n"
+        "  let dBorCall ← lowerOrFail\n"
+        "    (mkCtx [(fv 1, .i64)] [(`s38_live_unbox_u64, \"s38_live_unbox_u64\")]\n"
+        "      [(`s38_live_unbox_u64, [(true, true)])])\n"
+        "    (mkD `s38_live_call_bor_u64 #[mkP 1 u64] u64\n"
+        "      (.let (mkL 2 obj (.box u64 (fv 1)))\n"
+        "        (.let (mkL 3 u64 (.fap `s38_live_unbox_u64 #[.fvar (fv 2)] rfl)) (.return (fv 3)))))\n"
+        "    \"s38_live_call_bor_u64\"\n"
+        "  let mod : LNIRModule := {\n"
+        "    moduleName := \"s38_live_probe\",\n"
+        "    decls := [dConsNil, dSomeOrdEq, dRetNone, dBoxU8, dUnboxU8,\n"
+        "              dBoxU64, dUnboxU64, dBoxF32, dUnboxF32, dBorCall]\n"
+        "  }\n"
+        "  if let some bad := findUnsupportedLLVMCallWith? true mod then\n"
+        "    throw <| IO.userError s!\"findUnsupportedLLVMCallWith? rejected {bad}\"\n"
+        "  IO.println (emitLLVMOptimized mod)\n"
+    )
+    out = subprocess.run(["lake", "env", "lean", "--run", str(snippet_file)], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
+BOX_AT_ESCAPE_PROBE_C = r'''
+#include <lean/lean.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern lean_obj_res s38_live_cons_nil(lean_obj_arg x);
+extern lean_obj_res s38_live_some_ord_eq(void);
+extern lean_obj_res s38_live_ret_none(void);
+extern lean_obj_res s38_live_box_u8(uint8_t v);
+extern uint8_t s38_live_unbox_u8(lean_obj_arg o);
+extern lean_obj_res s38_live_box_u64(uint64_t v);
+extern uint64_t s38_live_unbox_u64(lean_obj_arg o);
+extern lean_obj_res s38_live_box_f32(uint64_t v_bits);
+extern uint64_t s38_live_unbox_f32(lean_obj_arg o);
+extern uint64_t s38_live_call_bor_u64(uint64_t v);
+extern uint64_t lean_native_ctor_tag(void *o);
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "S38_FAIL: %s\n", msg); return 1; } } while (0)
+
+int main(void) {
+    /* 1. List.cons x [] round-trip with stock lean.h */
+    lean_obj_res c = s38_live_cons_nil(lean_box(42));
+    CHECK(!lean_is_scalar(c), "cons must be heap object");
+    CHECK(lean_obj_tag(c) == 1, "List.cons tag == 1");
+    CHECK(lean_ctor_get(c, 0) == lean_box(42), "List.cons head == lean_box(42)");
+    lean_object *tl = lean_ctor_get(c, 1);
+    CHECK(lean_is_scalar(tl), "List.nil tail must be scalar (tagged immediate)");
+    CHECK(tl == lean_box(0), "List.nil tail == lean_box(0) == (void*)1");
+    CHECK(lean_unbox(tl) == 0, "lean_unbox(List.nil) == 0");
+    CHECK(lean_obj_tag(tl) == 0, "lean_obj_tag(List.nil) == 0");
+    CHECK(lean_native_ctor_tag(tl) == 0, "lean_native_ctor_tag(List.nil) == 0");
+    lean_dec(c);
+
+    /* 2. Option.some Ordering.eq (cidx = 1 nullary ctor, NOT 0!) */
+    lean_obj_res some_eq = s38_live_some_ord_eq();
+    CHECK(!lean_is_scalar(some_eq), "Option.some must be heap object");
+    CHECK(lean_obj_tag(some_eq) == 1, "Option.some tag == 1");
+    lean_object *ord = lean_ctor_get(some_eq, 0);
+    CHECK(lean_is_scalar(ord), "Ordering.eq must be scalar");
+    CHECK(ord == lean_box(1), "Ordering.eq == lean_box(1) == (void*)3");
+    CHECK(lean_obj_tag(ord) == 1, "lean_obj_tag(Ordering.eq) == 1");
+    CHECK(lean_native_ctor_tag(ord) == 1, "lean_native_ctor_tag(Ordering.eq) == 1");
+    lean_dec(some_eq);
+
+    /* 3. Option.none direct heap-pointer return */
+    lean_obj_res none_v = s38_live_ret_none();
+    CHECK(lean_is_scalar(none_v), "Option.none must be scalar");
+    CHECK(none_v == lean_box(0), "Option.none == lean_box(0)");
+    CHECK(lean_obj_tag(none_v) == 0, "lean_obj_tag(Option.none) == 0");
+
+    /* 4. UInt8 .box/.unbox through stock Array (push + get + dec) */
+    lean_obj_res arr8 = lean_mk_empty_array();
+    lean_obj_res b8 = s38_live_box_u8(0xAB);
+    CHECK(lean_is_scalar(b8), "boxed UInt8 is scalar");
+    CHECK(lean_unbox(b8) == 0xAB, "stock lean_unbox(UInt8) == 0xAB");
+    arr8 = lean_array_push(arr8, b8);
+    lean_object *e8 = lean_array_get_core(arr8, 0);
+    CHECK(s38_live_unbox_u8(e8) == 0xAB, "s38_live_unbox_u8 round-trip");
+    lean_dec(arr8);
+
+    /* 5. UInt64 .box/.unbox through stock Array (push + get + dec) */
+    const uint64_t u64_val = 0xDEADBEEFCAFEBABEULL;
+    lean_obj_res arr64 = lean_mk_empty_array();
+    lean_obj_res b64 = s38_live_box_u64(u64_val);
+    CHECK(!lean_is_scalar(b64), "boxed UInt64 is heap object");
+    CHECK(b64->m_rc == 1, "boxed UInt64 m_rc == 1");
+    CHECK(lean_unbox_uint64(b64) == u64_val, "stock lean_unbox_uint64 exact");
+    arr64 = lean_array_push(arr64, b64);
+    lean_object *e64 = lean_array_get_core(arr64, 0);
+    CHECK(s38_live_unbox_u64(e64) == u64_val, "s38_live_unbox_u64 exact");
+    lean_dec(arr64);
+    /* Also verify s38_live_unbox_u64 on stock lean_box_uint64 */
+    lean_obj_res stock_b64 = lean_box_uint64(0x0123456789ABCDEFULL);
+    CHECK(s38_live_unbox_u64(stock_b64) == 0x0123456789ABCDEFULL, "unbox stock lean_box_uint64");
+    lean_dec(stock_b64);
+
+    /* 6. Float32 .box/.unbox (including -0.0f sign bit!) through stock Array */
+    const float f32_cases[3] = { -3.25f, 0x1.abcdefp-17f, -0.0f };
+    for (int i = 0; i < 3; i++) {
+        uint32_t in_bits = 0;
+        memcpy(&in_bits, &f32_cases[i], sizeof(uint32_t));
+        lean_obj_res arrf = lean_mk_empty_array();
+        lean_obj_res bf = s38_live_box_f32((uint64_t)in_bits);
+        CHECK(!lean_is_scalar(bf), "boxed Float32 is heap object");
+        CHECK(bf->m_rc == 1, "boxed Float32 m_rc == 1");
+        float stock_f = lean_unbox_float32(bf);
+        uint32_t stock_bits = 0;
+        memcpy(&stock_bits, &stock_f, sizeof(uint32_t));
+        CHECK(stock_bits == in_bits, "stock lean_unbox_float32 bit-exact");
+        arrf = lean_array_push(arrf, bf);
+        lean_object *ef = lean_array_get_core(arrf, 0);
+        uint64_t out_bits = s38_live_unbox_f32(ef);
+        CHECK(out_bits == (uint64_t)in_bits, "s38_live_unbox_f32 bit-exact");
+        lean_dec(arrf);
+        /* Also verify s38_live_unbox_f32 on stock lean_box_float32 */
+        lean_obj_res stock_bf = lean_box_float32(f32_cases[i]);
+        CHECK(s38_live_unbox_f32(stock_bf) == (uint64_t)in_bits, "unbox stock lean_box_float32 bit-exact");
+        lean_dec(stock_bf);
+    }
+
+    /* 7. C4 borrowed (@&) ptr-ABI heap-width box stress (10,000 iters, caller decRef frees box) */
+    for (uint64_t i = 0; i < 10000; i++) {
+        uint64_t v = 0x55AA000000000000ULL ^ (i * 2654435761ULL);
+        uint64_t got = s38_live_call_bor_u64(v);
+        CHECK(got == v, "borrowed ptr-ABI u64 round-trip");
+    }
+
+    /* 8. C6 NULL guard on @lean_native_ctor_tag */
+    CHECK(lean_native_ctor_tag(NULL) == 0, "lean_native_ctor_tag(NULL) == 0");
+
+    printf("S38_BOX_ESCAPE_OK\n");
+    return 0;
+}
+'''
+
+
+def emit_slice40a_mt_rc_llvm_ir(td: str) -> str:
+    """Slice 40A (Batch 2C): emit hosted 64-bit -O3 LLVM IR containing @lean_native_inc,
+    @lean_native_dec, @lean_native_dec_obj, AND -O3 inline emitRefCountOp decls (both
+    singleThreaded and atomic rcModes, plus count==0 no-op) for live 4-thread MT C ABI stress."""
+    env = {**os.environ, "SANDBOXED_ALLOW_RAW_LAKE": "1"}
+    snippet_file = Path(td, "emit_s40a.lean")
+    snippet_file.write_text(
+        "import LeanNative.Backend.LLVM\n"
+        "open LeanNative.IR LeanNative.Backend.LLVM\n"
+        "def main : IO Unit := do\n"
+        "  let dIncSt : LNIRDecl := {\n"
+        "    name := \"s40a_inline_inc_st\",\n"
+        "    params := [{ id := 0, name := \"o\", ty := .objPtr }],\n"
+        "    retTy := .objPtr, body := .incRef 0 1 (.ret 0), assurance := .tested\n"
+        "  }\n"
+        "  let dDecSarrSt : LNIRDecl := {\n"
+        "    name := \"s40a_inline_dec_sarray_st\",\n"
+        "    params := [{ id := 0, name := \"o\", ty := .sarray .i8 }],\n"
+        "    retTy := .sarray .i8, body := .decRef 0 1 (.ret 0), assurance := .tested\n"
+        "  }\n"
+        "  let dRcAtomic : LNIRDecl := {\n"
+        "    name := \"s40a_inline_rc_atomic\",\n"
+        "    params := [{ id := 0, name := \"o\", ty := .objPtr },\n"
+        "               { id := 1, name := \"a\", ty := .sarray .i64 },\n"
+        "               { id := 2, name := \"n\", ty := .i64 }],\n"
+        "    retTy := .objPtr,\n"
+        "    body := .incRef 0 1 (.decRef 0 1 (.parFor 1 2 [1] .i64 (.mapScaleAdd 1 0) (.ret 0))),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dZeroNoop : LNIRDecl := {\n"
+        "    name := \"s40a_inline_zero_noop\",\n"
+        "    params := [{ id := 0, name := \"o\", ty := .objPtr }],\n"
+        "    retTy := .objPtr, body := .incRef 0 0 (.decRef 0 0 (.ret 0)), assurance := .tested\n"
+        "  }\n"
+        "  IO.println (emitLLVMOptimized { moduleName := \"s40a_mt_probe\", decls := [dIncSt, dDecSarrSt, dRcAtomic, dZeroNoop] })\n"
+    )
+    out = subprocess.run(["lake", "env", "lean", "--run", str(snippet_file)], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
+MT_RC_STRESS_PROBE_C = r'''
+#include <lean/lean.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void lean_initialize_runtime_module(void);
+extern void lean_init_task_manager(void);
+extern void lean_mark_mt(lean_object *o);
+extern void lean_native_inc(void *o, uint64_t c);
+extern void lean_native_dec(void *o, uint64_t c);
+extern void lean_native_dec_obj(void *o, uint64_t c);
+extern void *s40a_inline_inc_st(void *o);
+extern void *s40a_inline_dec_sarray_st(void *o);
+extern void *s40a_inline_rc_atomic(void *o, void *a, uint64_t n);
+extern void *s40a_inline_zero_noop(void *o);
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "S40A_FAIL: %s\n", msg); return 1; } } while (0)
+
+typedef struct {
+    int tid;
+    lean_object *mt_obj;
+    lean_object *persistent_obj;
+    int iters;
+} worker_arg_t;
+
+static void *mt_worker(void *raw) {
+    worker_arg_t *arg = (worker_arg_t *)raw;
+    lean_object *o = arg->mt_obj;
+    lean_object *p = arg->persistent_obj;
+    for (int i = 0; i < arg->iters; i++) {
+        /* Out-of-line @lean_native_inc / @lean_native_dec */
+        lean_native_inc(o, 1);
+        lean_native_dec(o, 1);
+        /* Multi-count inc + @lean_native_dec_obj loop */
+        lean_native_inc(o, 3);
+        lean_native_dec_obj(o, 3);
+        /* -O3 inline emitRefCountOp (singleThreaded rcMode, rc <= 0 cold path) */
+        (void)s40a_inline_inc_st(o);
+        (void)s40a_inline_dec_sarray_st(o);
+        /* c == 0 no-op guards */
+        lean_native_inc(o, 0);
+        lean_native_dec(o, 0);
+        lean_native_dec_obj(o, 0);
+        (void)s40a_inline_zero_noop(o);
+        /* Persistent m_rc == 0 must stay 0 with zero mutation */
+        lean_native_inc(p, 1);
+        lean_native_dec(p, 1);
+        lean_native_dec_obj(p, 1);
+        (void)s40a_inline_inc_st(p);
+        (void)s40a_inline_dec_sarray_st(p);
+    }
+    /* Release the 1 owned reference handed to this thread */
+    if ((arg->tid & 1) == 0) {
+        lean_native_dec_obj(o, 1);
+    } else {
+        lean_native_dec(o, 1);
+    }
+    return NULL;
+}
+
+int main(void) {
+    lean_initialize_runtime_module();
+    lean_init_task_manager();
+
+    /* Build a real heap constructor with non-trivial heap children (String + boxed UInt64) and mark MT. */
+    lean_object *child_str = lean_mk_string("slice40a-mt-child");
+    lean_object *child_u64 = lean_box_uint64(0xCAFEBABE12345678ULL);
+    lean_object *obj = lean_alloc_ctor(1, 2, 0);
+    lean_ctor_set(obj, 0, child_str);
+    lean_ctor_set(obj, 1, child_u64);
+    lean_mark_mt(obj);
+    CHECK(obj->m_rc == -1, "lean_mark_mt sets m_rc == -1");
+    CHECK(child_str->m_rc == -1, "lean_mark_mt marks child_str MT");
+    CHECK(child_u64->m_rc == -1, "lean_mark_mt marks child_u64 MT");
+
+    /* 1. c == 0 no-op on MT object, NULL, and tagged immediate */
+    lean_native_inc(obj, 0);
+    lean_native_dec(obj, 0);
+    lean_native_dec_obj(obj, 0);
+    (void)s40a_inline_zero_noop(obj);
+    CHECK(obj->m_rc == -1, "c == 0 leaves MT m_rc == -1");
+    lean_native_inc(NULL, 0);
+    lean_native_dec(NULL, 0);
+    lean_native_dec_obj(NULL, 0);
+    lean_native_inc(lean_box(7), 1);
+    lean_native_dec(lean_box(7), 1);
+    lean_native_dec_obj(lean_box(7), 1);
+
+    /* 2. Sticky persistent (m_rc == 0) and sticky MT (LEAN_RC_STICKY / LEAN_RC_STICKY_DROP) */
+    lean_ctor_object persistent_obj;
+    memset(&persistent_obj, 0, sizeof(persistent_obj));
+    persistent_obj.m_header.m_rc = 0;
+    persistent_obj.m_header.m_tag = 0;
+    lean_ctor_object sticky_inc_obj;
+    memset(&sticky_inc_obj, 0, sizeof(sticky_inc_obj));
+    sticky_inc_obj.m_header.m_rc = -1879048192; /* LEAN_RC_STICKY = 0x90000000 */
+    sticky_inc_obj.m_header.m_tag = 0;
+    lean_ctor_object sticky_drop_obj;
+    memset(&sticky_drop_obj, 0, sizeof(sticky_drop_obj));
+    sticky_drop_obj.m_header.m_rc = -1610612736; /* LEAN_RC_STICKY_DROP = 0xA0000000 */
+    sticky_drop_obj.m_header.m_tag = 0;
+
+    lean_native_inc(&sticky_inc_obj, 1);
+    lean_native_inc(&sticky_inc_obj, 5);
+    lean_native_dec(&sticky_inc_obj, 1);
+    lean_native_dec_obj(&sticky_inc_obj, 2);
+    CHECK(sticky_inc_obj.m_header.m_rc == -1879048192, "LEAN_RC_STICKY stays stuck");
+
+    lean_native_dec(&sticky_drop_obj, 1);
+    lean_native_dec(&sticky_drop_obj, 3);
+    lean_native_dec_obj(&sticky_drop_obj, 2);
+    CHECK(sticky_drop_obj.m_header.m_rc == -1610612736, "LEAN_RC_STICKY_DROP never decrements/frees");
+
+    /* 3. 4-thread concurrent MT stress (25,000 iters/thread = 500,000+ MT RC ops) */
+    lean_native_inc(obj, 4);
+    CHECK(obj->m_rc == -5, "pre-inc by 4 yields m_rc == -5");
+
+    pthread_t tids[4];
+    worker_arg_t wargs[4];
+    for (int t = 0; t < 4; t++) {
+        wargs[t].tid = t;
+        wargs[t].mt_obj = obj;
+        wargs[t].persistent_obj = &persistent_obj.m_header;
+        wargs[t].iters = 25000;
+        CHECK(pthread_create(&tids[t], NULL, mt_worker, &wargs[t]) == 0, "pthread_create");
+    }
+    for (int t = 0; t < 4; t++) {
+        CHECK(pthread_join(tids[t], NULL) == 0, "pthread_join");
+    }
+    CHECK(obj->m_rc == -1, "exact final m_rc == -1 after 4-thread stress");
+    CHECK(persistent_obj.m_header.m_rc == 0, "persistent object m_rc == 0 after 4-thread stress");
+
+    /* 4. -O3 inline atomic rcMode (parFor decl) on MT object */
+    /* Allocate a minimal 1-element sarray for parFor (n = 0 -> empty copy, zero UB). */
+    lean_object *sarr_dummy = lean_alloc_sarray(8, 0, 0);
+    (void)s40a_inline_rc_atomic(obj, sarr_dummy, 0);
+    CHECK(obj->m_rc == -1, "atomic rcMode -O3 inline inc+dec preserves MT m_rc == -1");
+    lean_dec(sarr_dummy);
+
+    /* 5. Huge inc (> 65536) via @lean_inc_ref_huge_n on an MT object */
+    lean_object *huge_obj = lean_mk_string("slice40a-huge-mt");
+    lean_mark_mt(huge_obj);
+    CHECK(huge_obj->m_rc == -1, "huge_obj starts at m_rc == -1");
+    lean_native_inc(huge_obj, 70000);
+    CHECK(huge_obj->m_rc == -70001, "huge MT inc by 70000 yields m_rc == -70001");
+    lean_native_dec(huge_obj, 70000);
+    CHECK(huge_obj->m_rc == -1, "MT dec by 70000 returns m_rc == -1");
+    lean_native_dec_obj(huge_obj, 1);
+
+    /* 6. Final teardown (-1 -> 0 -> @lean_dec_ref_cold) on MT ctor and MT Strings */
+    lean_native_dec_obj(obj, 1);
+
+    lean_object *mt_s1 = lean_mk_string("slice40a-teardown-dec");
+    lean_mark_mt(mt_s1);
+    lean_native_inc(mt_s1, 2);
+    CHECK(mt_s1->m_rc == -3, "mt_s1 m_rc == -3");
+    lean_native_dec(mt_s1, 3); /* -3 -> -2 -> -1 -> 0 -> @lean_dec_ref_cold */
+
+    lean_object *mt_s2 = lean_mk_string("slice40a-teardown-dec-obj");
+    lean_mark_mt(mt_s2);
+    lean_native_inc(mt_s2, 2);
+    CHECK(mt_s2->m_rc == -3, "mt_s2 m_rc == -3");
+    lean_native_dec_obj(mt_s2, 3); /* -3 -> -2 -> -1 -> 0 -> @lean_dec_ref_cold */
+
+    printf("S40A_MT_RC_STRESS_OK\n");
+    return 0;
+}
+'''
+
+
+MT_ST_PROMISE_PROBE_C = r'''
+#include <lean/lean.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+extern void lean_initialize_runtime_module(void);
+extern void lean_init_task_manager(void);
+extern void lean_mark_mt(lean_object *o);
+extern void lean_native_dec_obj(void *o, uint64_t c);
+extern lean_obj_res lean_native_rt_st_mk_ref(lean_obj_arg a0);
+extern lean_obj_res lean_native_rt_st_ref_get(b_lean_obj_arg a0);
+extern lean_obj_res lean_native_rt_st_ref_put(b_lean_obj_arg a0, lean_obj_arg a1);
+extern lean_obj_res lean_native_rt_st_ref_take(b_lean_obj_arg a0);
+extern lean_obj_res lean_native_rt_st_ref_swap(b_lean_obj_arg a0, lean_obj_arg a1);
+extern lean_obj_res lean_native_rt_io_promise_new(void);
+extern lean_obj_res lean_native_rt_io_promise_resolve(lean_obj_arg a0, b_lean_obj_arg a1);
+extern lean_obj_res lean_native_rt_io_promise_result_opt(b_lean_obj_arg a0);
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "S40B_FAIL: %s\n", msg); return 1; } } while (0)
+
+typedef struct {
+    lean_object *promise;
+    uint64_t payload;
+} promise_worker_arg_t;
+
+static void *promise_resolver(void *raw) {
+    promise_worker_arg_t *arg = (promise_worker_arg_t *)raw;
+    lean_object *ctor = lean_alloc_ctor(2, 0, 8);
+    lean_ctor_set_uint64(ctor, 0, arg->payload);
+    lean_object *u = lean_native_rt_io_promise_resolve(ctor, arg->promise);
+    (void)u;
+    return NULL;
+}
+
+typedef struct {
+    int tid;
+    lean_object *ref;
+    int iters;
+} ref_worker_arg_t;
+
+static void *st_ref_worker(void *raw) {
+    ref_worker_arg_t *arg = (ref_worker_arg_t *)raw;
+    for (int i = 0; i < arg->iters; i++) {
+        lean_object *nv;
+        if ((i & 1) == 0) {
+            nv = lean_box((size_t)(arg->tid * 10000 + i));
+        } else {
+            nv = lean_alloc_ctor(1, 0, 8);
+            lean_ctor_set_uint64(nv, 0, (uint64_t)(arg->tid * 10000 + i));
+        }
+        lean_object *old = lean_native_rt_st_ref_swap(arg->ref, nv);
+        lean_native_dec_obj(old, 1);
+        lean_object *cur = lean_native_rt_st_ref_get(arg->ref);
+        lean_native_dec_obj(cur, 1);
+    }
+    return NULL;
+}
+
+int main(void) {
+    lean_initialize_runtime_module();
+    lean_init_task_manager();
+
+    /* 1. ST.Ref storing lean_box(0) (nullary ctor) + native heap ctor, exercising all 5 ST.Prim.* shims */
+    lean_object *r = lean_native_rt_st_mk_ref(lean_box(0));
+    CHECK(!lean_is_scalar(r), "st_mk_ref returns heap ref");
+    lean_object *g0 = lean_native_rt_st_ref_get(r);
+    CHECK(g0 == lean_box(0), "st_ref_get returns lean_box(0)");
+
+    lean_object *c1 = lean_alloc_ctor(3, 0, 8);
+    lean_ctor_set_uint64(c1, 0, 0x1122334455667788ULL);
+    lean_object *u1 = lean_native_rt_st_ref_put(r, c1);
+    CHECK(u1 == lean_box(0), "st_ref_put returns unit lean_box(0)");
+
+    lean_object *g1 = lean_native_rt_st_ref_get(r);
+    CHECK(!lean_is_scalar(g1) && lean_obj_tag(g1) == 3, "st_ref_get returns stored ctor");
+    CHECK(lean_ctor_get_uint64(g1, 0) == 0x1122334455667788ULL, "st_ref_get payload matches");
+    lean_native_dec_obj(g1, 1);
+
+    lean_object *c2 = lean_alloc_ctor(4, 0, 8);
+    lean_ctor_set_uint64(c2, 0, 0xAABBCCDDEEFF0011ULL);
+    lean_object *sw = lean_native_rt_st_ref_swap(r, c2);
+    CHECK(!lean_is_scalar(sw) && lean_obj_tag(sw) == 3, "st_ref_swap returns previous ctor");
+    CHECK(lean_ctor_get_uint64(sw, 0) == 0x1122334455667788ULL, "st_ref_swap payload matches");
+    lean_native_dec_obj(sw, 1);
+
+    lean_object *tk = lean_native_rt_st_ref_take(r);
+    CHECK(!lean_is_scalar(tk) && lean_obj_tag(tk) == 4, "st_ref_take returns ctor 4");
+    CHECK(lean_ctor_get_uint64(tk, 0) == 0xAABBCCDDEEFF0011ULL, "st_ref_take payload matches");
+    lean_native_dec_obj(tk, 1);
+
+    lean_object *u2 = lean_native_rt_st_ref_put(r, lean_box(0));
+    CHECK(u2 == lean_box(0), "st_ref_put restores lean_box(0)");
+
+    /* 2. 4-thread concurrent ST.Ref swap/get stress with MT-marked ref + Slice 40A @lean_native_dec_obj */
+    lean_mark_mt(r);
+    pthread_t rtids[4];
+    ref_worker_arg_t rwargs[4];
+    for (int t = 0; t < 4; t++) {
+        rwargs[t].tid = t;
+        rwargs[t].ref = r;
+        rwargs[t].iters = 1000;
+        CHECK(pthread_create(&rtids[t], NULL, st_ref_worker, &rwargs[t]) == 0, "st_ref pthread_create");
+    }
+    for (int t = 0; t < 4; t++) {
+        CHECK(pthread_join(rtids[t], NULL) == 0, "st_ref pthread_join");
+    }
+    lean_native_dec_obj(r, 1);
+
+    /* 3. Multi-thread IO.Promise.new / resolve / result? (resolved path) */
+    lean_object *p1 = lean_native_rt_io_promise_new();
+    CHECK(!lean_is_scalar(p1) && lean_obj_tag(p1) == 244, "io_promise_new returns LeanPromise (tag 244)");
+    lean_object *t1 = lean_native_rt_io_promise_result_opt(p1);
+    CHECK(!lean_is_scalar(t1), "io_promise_result_opt returns Task object");
+
+    pthread_t ptid;
+    promise_worker_arg_t parg = { .promise = p1, .payload = 0xDEADBEEF40B00001ULL };
+    CHECK(pthread_create(&ptid, NULL, promise_resolver, &parg) == 0, "promise pthread_create");
+    lean_object *opt1 = lean_task_get_own(t1);
+    CHECK(pthread_join(ptid, NULL) == 0, "promise pthread_join");
+    CHECK(!lean_is_scalar(opt1) && lean_obj_tag(opt1) == 1, "resolved promise yields Option.some");
+    lean_object *val1 = lean_ctor_get(opt1, 0);
+    CHECK(!lean_is_scalar(val1) && lean_obj_tag(val1) == 2, "resolved payload tag == 2");
+    CHECK(lean_ctor_get_uint64(val1, 0) == 0xDEADBEEF40B00001ULL, "resolved payload u64 exact");
+    lean_native_dec_obj(opt1, 1);
+    lean_native_dec_obj(p1, 1);
+
+    /* 4. Dropped unresolved IO.Promise yields Option.none via Slice 40A @lean_native_dec_obj */
+    lean_object *p2 = lean_native_rt_io_promise_new();
+    CHECK(!lean_is_scalar(p2) && lean_obj_tag(p2) == 244, "p2 is LeanPromise (tag 244)");
+    lean_object *t2 = lean_native_rt_io_promise_result_opt(p2);
+    lean_native_dec_obj(p2, 1); /* drops promise without resolving -> task completes with Option.none */
+    lean_object *opt2 = lean_task_get_own(t2);
+    CHECK(lean_is_scalar(opt2) && opt2 == lean_box(0), "dropped promise yields Option.none (lean_box(0))");
+
+    printf("S40B_MT_ST_PROMISE_OK\n");
+    return 0;
+}
+'''
+
+
+CTOR_TAG_MUTANT_C = r'''
+#include <stdint.h>
+#include <stdio.h>
+extern uint64_t lean_native_ctor_tag_mutant_nonull(void *o);
+int main(void) {
+    volatile uint64_t t = lean_native_ctor_tag_mutant_nonull(NULL);
+    printf("UNEXPECTED_SURVIVE %llu\n", (unsigned long long)t);
+    return 0;
+}
+'''
+
+
+def emit_slice41_closure_literals_llvm_ir(td: str) -> str:
+    """Emit Slice 41 (C1/C2/C4/C5) LLVM IR directly through `LeanNative.Backend.LLVM.emitLLVMOptimized`:
+    - C1: real C fn ptr `@lean_closure_fn_1___boxed` (arity 2) and `@lean_closure_fn_2___boxed` (BaseIO world-arg)
+    - C2: arity-18 (`> 16`) `@lean_closure_fn_3___boxed(ptr noundef %arg_arr)` (`lean_object**` ABI)
+    - C4: string literal (`@lean_mk_string_unchecked`), 1-limb & 2-limb big-Nat (`@lean_big_usize_to_nat`,
+          `@lean_cstr_to_nat`), and `taggedPtr` round-trip
+    - C5: `findUnsupportedLLVMCallWith? true` verified `== none` before emitting.
+    """
+    env = os.environ.copy()
+    env.setdefault("SANDBOXED_ALLOW_RAW_LAKE", "1")
+    snippet_file = Path(td, "emit_s41_probe.lean")
+    snippet_file.write_text(
+        "import LeanNative.Backend.LLVM\n"
+        "import LeanNative.IR.BoxedWrapper\n"
+        "open LeanNative.IR LeanNative.IR.RealLCNFBridge LeanNative.Backend.LLVM\n"
+        "def mkSum18Body : Nat → LNIRCode\n"
+        "  | 0 => .letBind 18 .i32 (.scalar (.var 0)) (mkSum18Body 1)\n"
+        "  | i =>\n"
+        "    if i < 18 then\n"
+        "      .letBind (18 + i) .i32 (.scalar (.binOp .add (.var (17 + i)) (.var i))) (mkSum18Body (i + 1))\n"
+        "    else .ret 35\n"
+        "def mkStrBytesCode (bytes : List UInt64) (idx : Nat) (acc : List VarId) : LNIRCode :=\n"
+        "  match bytes with\n"
+        "  | [] =>\n"
+        "    let tupTy : LNIRType := .tuple (acc.map fun _ => .i64)\n"
+        "    .letBind idx tupTy (.mkTuple acc)\n"
+        "      (.letBind (idx + 1) .objPtr (.allocCtor 249 [] [idx]) (.ret (idx + 1)))\n"
+        "  | b :: rest =>\n"
+        "    .letBind idx .i64 (.scalar (.constU64 b)) (mkStrBytesCode rest (idx + 1) (acc ++ [idx]))\n"
+        "def main : IO Unit := do\n"
+        "  let dAdd2 : LNIRDecl := {\n"
+        "    name := \"s41_add2\",\n"
+        "    params := [{ id := 0, name := \"a\", ty := .i32 }, { id := 1, name := \"b\", ty := .i32 }],\n"
+        "    retTy := .i32,\n"
+        "    body := .letBind 2 .i32 (.scalar (.binOp .add (.var 0) (.var 1))) (.ret 2),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let wAdd2 := mkBoxedWrapperDecl 1 \"s41_add2\" [{ ty := .i32, borrow := false }, { ty := .i32, borrow := false }] .i32\n"
+        "  let dMkAddPap : LNIRDecl := {\n"
+        "    name := \"s41_mk_add_pap\",\n"
+        "    params := [{ id := 0, name := \"fixed\", ty := .taggedPtr }],\n"
+        "    retTy := .objPtr,\n"
+        "    body :=\n"
+        "      .letBind 1 .i64 (.scalar (.constU64 1))\n"
+        "        (.letBind 2 .i64 (.scalar (.constU64 2))\n"
+        "          (.letBind 3 .i64 (.scalar (.constU64 1))\n"
+        "            (.letBind 4 .objPtr (.call \"lean_native_rt_alloc_closure\" [1, 2, 3] .objPtr false)\n"
+        "              (.letBind 5 .i64 (.scalar (.constU64 0))\n"
+        "                (.letBind 6 .unit (.call \"lean_native_rt_closure_set\" [4, 5, 0] .unit false)\n"
+        "                  (.ret 4)))))),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dTaskBody : LNIRDecl := {\n"
+        "    name := \"s41_task_body\",\n"
+        "    params := [{ id := 0, name := \"x\", ty := .i32 }],\n"
+        "    retTy := .i32,\n"
+        "    body :=\n"
+        "      .letBind 1 .i32 (.scalar (.binOp .mul (.var 0) (.constU64 3)))\n"
+        "        (.letBind 2 .i32 (.scalar (.binOp .add (.var 1) (.constU64 7))) (.ret 2)),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let wTask := mkBoxedWrapperDecl 2 \"s41_task_body\" [{ ty := .i32, borrow := false }, { ty := .unit, borrow := false }] .i32 true\n"
+        "  let dMkTaskCl : LNIRDecl := {\n"
+        "    name := \"s41_mk_task_closure\",\n"
+        "    params := [{ id := 0, name := \"fixed\", ty := .taggedPtr }],\n"
+        "    retTy := .objPtr,\n"
+        "    body :=\n"
+        "      .letBind 1 .i64 (.scalar (.constU64 2))\n"
+        "        (.letBind 2 .i64 (.scalar (.constU64 2))\n"
+        "          (.letBind 3 .i64 (.scalar (.constU64 1))\n"
+        "            (.letBind 4 .objPtr (.call \"lean_native_rt_alloc_closure\" [1, 2, 3] .objPtr false)\n"
+        "              (.letBind 5 .i64 (.scalar (.constU64 0))\n"
+        "                (.letBind 6 .unit (.call \"lean_native_rt_closure_set\" [4, 5, 0] .unit false)\n"
+        "                  (.ret 4)))))),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dSum18 : LNIRDecl := {\n"
+        "    name := \"s41_sum18\",\n"
+        "    params := (List.range 18).map fun i => { id := i, name := s!\"a{i}\", ty := .i32 },\n"
+        "    retTy := .i32,\n"
+        "    body := mkSum18Body 0,\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let wSum18 := mkBoxedWrapperDecl 3 \"s41_sum18\" (List.replicate 18 { ty := .i32, borrow := false }) .i32\n"
+        "  let dMkSum18Cl : LNIRDecl := {\n"
+        "    name := \"s41_mk_sum18_closure\",\n"
+        "    params := [],\n"
+        "    retTy := .objPtr,\n"
+        "    body :=\n"
+        "      .letBind 1 .i64 (.scalar (.constU64 3))\n"
+        "        (.letBind 2 .i64 (.scalar (.constU64 18))\n"
+        "          (.letBind 3 .i64 (.scalar (.constU64 0))\n"
+        "            (.letBind 4 .objPtr (.call \"lean_native_rt_alloc_closure\" [1, 2, 3] .objPtr false)\n"
+        "              (.ret 4)))),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dStrLit : LNIRDecl := {\n"
+        "    name := \"s41_str_lit\",\n"
+        "    params := [],\n"
+        "    retTy := .objPtr,\n"
+        "    body := mkStrBytesCode [104, 105, 95, 206, 187, 95, 52, 49, 0] 0 [],\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dBig1 : LNIRDecl := {\n"
+        "    name := \"s41_bignat_1limb\",\n"
+        "    params := [],\n"
+        "    retTy := .objPtr,\n"
+        "    body := .letBind 0 .i64 (.scalar (.constU64 0x8000000000003039))\n"
+        "      (.letBind 1 .objPtr (.allocCtor 250 [] [0]) (.ret 1)),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dBig2 : LNIRDecl := {\n"
+        "    name := \"s41_bignat_2limb\",\n"
+        "    params := [],\n"
+        "    retTy := .objPtr,\n"
+        "    body := .letBind 0 .i64 (.scalar (.constU64 42))\n"
+        "      (.letBind 1 .i64 (.scalar (.constU64 64))\n"
+        "        (.letBind 2 .objPtr (.allocCtor 250 [] [0, 1]) (.ret 2))),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dTaggedId : LNIRDecl := {\n"
+        "    name := \"s41_tagged_id\",\n"
+        "    params := [{ id := 0, name := \"x\", ty := .taggedPtr }],\n"
+        "    retTy := .taggedPtr,\n"
+        "    body := .letBind 1 .taggedPtr (.scalar (.var 0)) (.ret 1),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let dTaggedRt : LNIRDecl := {\n"
+        "    name := \"s41_tagged_roundtrip\",\n"
+        "    params := [{ id := 0, name := \"x\", ty := .taggedPtr }],\n"
+        "    retTy := .taggedPtr,\n"
+        "    body := .letBind 1 .taggedPtr (.call \"s41_tagged_id\" [0] .taggedPtr false) (.ret 1),\n"
+        "    assurance := .tested\n"
+        "  }\n"
+        "  let mod : LNIRModule := {\n"
+        "    moduleName := \"s41_closure_literals\",\n"
+        "    decls := [dAdd2, wAdd2, dMkAddPap, dTaskBody, wTask, dMkTaskCl, dSum18, wSum18, dMkSum18Cl, dStrLit, dBig1, dBig2, dTaggedId, dTaggedRt]\n"
+        "  }\n"
+        "  if let some (dn, err) := findUnsupportedLLVMCallWith? true mod .x86_64 then\n"
+        "    throw <| IO.userError s!\"Slice 41 probe gate failed on {dn}: {err}\"\n"
+        "  IO.println (emitLLVMOptimized mod)\n"
+    )
+    out = subprocess.run(["lake", "env", "lean", "--run", str(snippet_file)], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
+S41_CLOSURE_LITERALS_PROBE_C = r'''
+#include <lean/lean.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern void lean_initialize_runtime_module(void);
+extern void lean_init_task_manager(void);
+extern lean_obj_res lean_io_as_task(lean_obj_arg act, lean_obj_arg prio);
+extern lean_obj_res lean_io_wait(lean_obj_arg t);
+
+extern lean_obj_res s41_mk_add_pap(lean_obj_arg fixed);
+extern lean_obj_res s41_mk_task_closure(lean_obj_arg fixed);
+extern lean_obj_res s41_mk_sum18_closure(void);
+extern lean_obj_res s41_str_lit(void);
+extern lean_obj_res s41_bignat_1limb(void);
+extern lean_obj_res s41_bignat_2limb(void);
+extern lean_obj_res s41_tagged_roundtrip(lean_obj_arg x);
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "S41_FAIL: %s\n", msg); return 1; } } while (0)
+
+typedef struct {
+    int tid;
+    int iters;
+    int ok;
+} s41_worker_t;
+
+static void *s41_task_thread(void *raw) {
+    s41_worker_t *w = (s41_worker_t *)raw;
+    w->ok = 1;
+    for (int i = 0; i < w->iters; i++) {
+        size_t x = (size_t)(w->tid * 100 + i);
+        lean_object *cl = s41_mk_task_closure(lean_box(x));
+        if (lean_is_scalar(cl) || lean_obj_tag(cl) != LeanClosure) { w->ok = 0; return NULL; }
+        lean_object *task = lean_io_as_task(cl, lean_box(0));
+        if (lean_is_scalar(task)) { w->ok = 0; return NULL; }
+        lean_object *res = lean_io_wait(task);
+        if (!lean_is_scalar(res) || lean_unbox(res) != (x * 3 + 7)) { w->ok = 0; return NULL; }
+    }
+    return NULL;
+}
+
+int main(void) {
+    lean_initialize_runtime_module();
+    lean_init_task_manager();
+
+    /* 1. C1: stock lean_apply_1 on native LLVM-emitted closure */
+    lean_object *cl1 = s41_mk_add_pap(lean_box(10));
+    CHECK(!lean_is_scalar(cl1) && lean_obj_tag(cl1) == LeanClosure, "cl1 is LeanClosure");
+    lean_object *r1 = lean_apply_1(cl1, lean_box(32));
+    CHECK(lean_is_scalar(r1) && lean_unbox(r1) == 42, "lean_apply_1(cl1, 32) == 42");
+
+    /* 2. C1: stock lean_apply_n on native LLVM-emitted closure */
+    lean_object *cl2 = s41_mk_add_pap(lean_box(100));
+    lean_object *arg_n[1] = { lean_box(23) };
+    lean_object *r2 = lean_apply_n(cl2, 1, arg_n);
+    CHECK(lean_is_scalar(r2) && lean_unbox(r2) == 123, "lean_apply_n(cl2, 1, [23]) == 123");
+
+    /* 3. C2: arity 18 (> 16) boxed wrapper via stock lean_apply_m (`lean_object**` ABI) */
+    lean_object *cl18 = s41_mk_sum18_closure();
+    CHECK(!lean_is_scalar(cl18) && lean_obj_tag(cl18) == LeanClosure, "cl18 is LeanClosure");
+    lean_object *args18[18];
+    for (int i = 0; i < 18; i++) args18[i] = lean_box((size_t)(i + 1));
+    lean_object *r18 = lean_apply_m(cl18, 18, args18);
+    CHECK(lean_is_scalar(r18) && lean_unbox(r18) == 171, "lean_apply_m(cl18, 18, 1..18) == 171");
+
+    /* 4. C1: 4-thread concurrent lean_io_as_task + lean_io_wait over BaseIO world-arg closure */
+    pthread_t tids[4];
+    s41_worker_t ws[4];
+    for (int t = 0; t < 4; t++) {
+        ws[t].tid = t;
+        ws[t].iters = 25;
+        ws[t].ok = 0;
+        CHECK(pthread_create(&tids[t], NULL, s41_task_thread, &ws[t]) == 0, "s41 pthread_create");
+    }
+    for (int t = 0; t < 4; t++) {
+        CHECK(pthread_join(tids[t], NULL) == 0, "s41 pthread_join");
+        CHECK(ws[t].ok == 1, "4-thread lean_io_as_task + lean_io_wait exact results");
+    }
+
+    /* 5. C4: UTF-8 string literal via @lean_mk_string_unchecked ("hi_\xce\xbb_41": 8 bytes, 7 chars) */
+    lean_object *s = s41_str_lit();
+    CHECK(!lean_is_scalar(s) && lean_obj_tag(s) == LeanString, "s41_str_lit is LeanString");
+    CHECK(lean_is_exclusive(s), "s41_str_lit is exclusive");
+    CHECK(lean_string_size(s) == 9, "s41_str_lit byte size + NUL == 9");
+    CHECK(lean_string_len(s) == 7, "s41_str_lit UTF-8 char len == 7");
+    CHECK(strcmp(lean_string_cstr(s), "hi_\xce\xbb_41") == 0, "s41_str_lit exact UTF-8 bytes");
+    lean_dec_ref(s);
+
+    /* 6. C4: 1-limb big-Nat via @lean_big_usize_to_nat (2^63 + 12345 = 9223372036854788153) */
+    lean_object *b1 = s41_bignat_1limb();
+    lean_object *e1 = lean_cstr_to_nat("9223372036854788153");
+    CHECK(!lean_is_scalar(b1) && lean_obj_tag(b1) == LeanMPZ, "b1 is LeanMPZ");
+    CHECK(lean_nat_dec_eq(b1, e1), "b1 == 2^63 + 12345");
+    lean_dec_ref(b1);
+    lean_dec_ref(e1);
+
+    /* 7. C4: 2-limb big-Nat via @lean_cstr_to_nat (2^70 + 42 = 1180591620717411303466) */
+    lean_object *b2 = s41_bignat_2limb();
+    lean_object *e2 = lean_cstr_to_nat("1180591620717411303466");
+    CHECK(!lean_is_scalar(b2) && lean_obj_tag(b2) == LeanMPZ, "b2 is LeanMPZ");
+    CHECK(lean_nat_dec_eq(b2, e2), "b2 == 2^70 + 42");
+    lean_dec_ref(b2);
+    lean_dec_ref(e2);
+
+    /* 8. C4: taggedPtr round-trip (both tagged immediate and heap object) */
+    CHECK(s41_tagged_roundtrip(lean_box(99)) == lean_box(99), "taggedPtr scalar round-trip");
+    lean_object *ho = lean_mk_string("tp");
+    lean_object *ho2 = s41_tagged_roundtrip(ho);
+    CHECK(ho2 == ho && lean_is_exclusive(ho2), "taggedPtr heap round-trip");
+    lean_dec_ref(ho2);
+
+    printf("S41_CLOSURE_LITERALS_OK\n");
+    return 0;
+}
+'''
+
+
 def emit_h35_p1b_pair_cancel_llvm_ir(td: str) -> str:
     """H3.5-P1b (Phase 3 Slice 3): emit baseline vs certified `pairCancel`-rewritten LLVM IR
     for live 4-thread -O3 MT linearizability verification + live `isExclusive` mutant kill."""
@@ -1102,8 +2031,12 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         done.append(f"nm {len(defined)} T symbols")
         exported = ([e["exported"] for e in derived if "exported" in e] +
                     [e["sym"] for e in exported_fwds] +
-                    ["lean_dec_ref_cold", "lean_alloc_object", "lean_free_object",
-                     "lean_object_byte_size"])
+                    ["lean_dec_ref_cold", "lean_inc_ref_huge_n", "lean_alloc_object",
+                     "lean_free_object", "lean_object_byte_size",
+                     "lean_mark_mt", "lean_init_task_manager",
+                     "lean_io_as_task", "lean_io_wait",
+                     "lean_apply_1", "lean_apply_n", "lean_apply_m",
+                     "lean_mk_string_unchecked", "lean_cstr_to_nat", "lean_big_usize_to_nat"])
         if exported:
             dyn = subprocess.run(["nm", "-D", "--defined-only", str(lib / "libleanshared.so")], check=True,
                                  capture_output=True, text=True).stdout
@@ -1179,6 +2112,98 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         if out_p1b.returncode != 0 or "H35_P1B_PAIR_CANCEL_PROBE_OK" not in out_p1b.stdout:
             fail(f"H3.5-P1b 4-thread pairCancel probe failed rc={out_p1b.returncode} stderr={out_p1b.stderr}")
         done.append("H3.5-P1b 4-thread -O3 rc_pair_cancel linearizability + isExclusive mutant kill")
+        # Slice 38 (Batch 2B, C11 + C6): live C ABI round-trip probe + C6 NULL-guard mutant
+        s38_ir = emit_slice38_box_escape_llvm_ir(td)
+        s38_ll, s38_o = Path(td, "s38_probe.ll"), Path(td, "s38_probe.o")
+        s38_ll.write_text(s38_ir)
+        subprocess.run([ll_clang, "-c", "-O2", "-Wno-override-module", str(s38_ll), "-o", str(s38_o)],
+                       check=True)
+        s38_c = Path(td, "s38_probe.c")
+        s38_c.write_text(BOX_AT_ESCAPE_PROBE_C)
+        exe_s38 = Path(td, "probe_s38")
+        subprocess.run(["cc", *CFLAGS, f"-I{inc}", str(s38_c), str(s38_o), str(obj),
+                        f"-L{lib}", "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe_s38)],
+                       check=True)
+        out_s38 = subprocess.run([str(exe_s38)], capture_output=True, text=True)
+        if out_s38.returncode != 0 or "S38_BOX_ESCAPE_OK" not in out_s38.stdout:
+            fail(f"Slice 38 box-at-escape C ABI probe failed rc={out_s38.returncode} stderr={out_s38.stderr}")
+        # C6 live mutant: strip NULL guard from emitted @lean_native_ctor_tag and confirm crash on NULL
+        if "  br i1 %is_null, label %null_ret, label %nonnull" not in s38_ir:
+            fail("Slice 38 C6 NULL guard missing from emitted LLVM IR")
+        mut_ir = (s38_ir
+                  .replace("@lean_native_ctor_tag(ptr %o)", "@lean_native_ctor_tag_mutant_nonull(ptr %o)")
+                  .replace("  br i1 %is_null, label %null_ret, label %nonnull", "  br label %nonnull"))
+        mut_ll, mut_o = Path(td, "s38_mut.ll"), Path(td, "s38_mut.o")
+        mut_ll.write_text(mut_ir)
+        subprocess.run([ll_clang, "-c", "-O0", "-Wno-override-module", str(mut_ll), "-o", str(mut_o)],
+                       check=True)
+        mut_c = Path(td, "s38_mut.c")
+        mut_c.write_text(CTOR_TAG_MUTANT_C)
+        exe_mut = Path(td, "probe_s38_mut")
+        subprocess.run(["cc", *CFLAGS, str(mut_c), str(mut_o), "-o", str(exe_mut)], check=True)
+        out_mut = subprocess.run([str(exe_mut)], capture_output=True, text=True)
+        if out_mut.returncode == 0 or "UNEXPECTED_SURVIVE" in out_mut.stdout:
+            fail(f"Slice 38 C6 NULL-guard mutant unexpectedly survived: rc={out_mut.returncode} out={out_mut.stdout}")
+        done.append("Slice 38 box-at-escape C ABI (+C6 NULL-guard mutant killed)")
+        # Slice 40A (Batch 2C): live 4-thread MT refcount stress probe against libleanshared.so
+        s40a_ir = emit_slice40a_mt_rc_llvm_ir(td)
+        s40a_ll, s40a_o = Path(td, "s40a_mt_probe.ll"), Path(td, "s40a_mt_probe.o")
+        s40a_ll.write_text(s40a_ir)
+        subprocess.run([ll_clang, "-c", "-O3", "-Wno-override-module", str(s40a_ll), "-o", str(s40a_o)],
+                       check=True)
+        s40a_c = Path(td, "s40a_mt_probe.c")
+        s40a_c.write_text(MT_RC_STRESS_PROBE_C)
+        exe_s40a = Path(td, "probe_s40a_mt")
+        subprocess.run(["cc", *CFLAGS, "-pthread", f"-I{inc}", str(s40a_c), str(s40a_o), str(obj),
+                        f"-L{lib}", "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe_s40a)],
+                       check=True)
+        out_s40a = subprocess.run([str(exe_s40a)], capture_output=True, text=True)
+        if out_s40a.returncode != 0 or "S40A_MT_RC_STRESS_OK" not in out_s40a.stdout:
+            fail(f"Slice 40A 4-thread MT RC stress probe failed rc={out_s40a.returncode} stderr={out_s40a.stderr}")
+        done.append("Slice 40A 4-thread MT RC stress (-O3 inline + inc/dec/dec_obj + huge_n)")
+        # Slice 40B (H3.2-MT-ST-TASKS): live multi-thread ST.Ref + IO.Promise C ABI probe
+        s40b_c = Path(td, "s40b_mt_st_promise_probe.c")
+        s40b_c.write_text(MT_ST_PROMISE_PROBE_C)
+        exe_s40b = Path(td, "probe_s40b_mt_st")
+        subprocess.run(["cc", *CFLAGS, "-pthread", f"-I{inc}", str(s40b_c), str(s40a_o), str(obj),
+                        f"-L{lib}", "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe_s40b)],
+                       check=True)
+        out_s40b = subprocess.run([str(exe_s40b)], capture_output=True, text=True)
+        if out_s40b.returncode != 0 or "S40B_MT_ST_PROMISE_OK" not in out_s40b.stdout:
+            fail(f"Slice 40B MT ST.Ref/Promise probe failed rc={out_s40b.returncode} stderr={out_s40b.stderr}")
+        done.append("Slice 40B MT ST.Ref + IO.Promise probe (4-thread swap + resolved/dropped promise)")
+        # Slice 41 (H3.4-CLOSURE-MFUN-LITERALS-O3, C1/C2/C4/C5): live 4-thread closure m_fun + arity>16 + literals probe
+        s41_ir = emit_slice41_closure_literals_llvm_ir(td)
+        for req in [
+            "@lean_closure_fn_1___boxed",
+            "@lean_closure_fn_2___boxed",
+            "define dso_local ptr @lean_closure_fn_3___boxed(ptr noundef %arg_arr)",
+            "@lean_mk_string_unchecked",
+            "@lean_big_usize_to_nat",
+            "@lean_cstr_to_nat",
+        ]:
+            if req not in s41_ir:
+                fail(f"Slice 41 emitted LLVM IR missing required fragment: {req}")
+        for forb in [
+            "@lean_alloc_ctor(i32 249",
+            "@lean_alloc_ctor(i32 250",
+        ]:
+            if forb in s41_ir:
+                fail(f"Slice 41 emitted LLVM IR contains forbidden raw literal ctor: {forb}")
+        s41_ll, s41_o = Path(td, "s41_probe.ll"), Path(td, "s41_probe.o")
+        s41_ll.write_text(s41_ir)
+        subprocess.run([ll_clang, "-c", "-O3", "-Wno-override-module", str(s41_ll), "-o", str(s41_o)],
+                       check=True)
+        s41_c = Path(td, "s41_probe.c")
+        s41_c.write_text(S41_CLOSURE_LITERALS_PROBE_C)
+        exe_s41 = Path(td, "probe_s41")
+        subprocess.run(["cc", *CFLAGS, "-pthread", f"-I{inc}", str(s41_c), str(s41_o), str(obj),
+                        f"-L{lib}", "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe_s41)],
+                       check=True)
+        out_s41 = subprocess.run([str(exe_s41)], capture_output=True, text=True)
+        if out_s41.returncode != 0 or "S41_CLOSURE_LITERALS_OK" not in out_s41.stdout:
+            fail(f"Slice 41 4-thread closure/literals probe failed rc={out_s41.returncode} stderr={out_s41.stderr}")
+        done.append("Slice 41 4-thread closure m_fun + arity18 lean_apply_m + string/bignat/taggedPtr (-O3)")
     return done
 
 

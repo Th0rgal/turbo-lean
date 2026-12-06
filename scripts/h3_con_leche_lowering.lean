@@ -2,6 +2,7 @@ import Lean
 import Lean.Compiler.LCNF
 import Lean.Compiler.LCNF.Main
 import LeanNative.IR.Bridge
+import LeanNative.IR.BridgeHelpers.MutualScc
 
 /-!
 H3.4 real-lowering driver for the pinned con-leche `exe_closure`
@@ -15,9 +16,14 @@ Every non-auxiliary impure LCNF declaration of the named modules is passed to
 module list, so a call to another con-leche declaration is a local call.
 
 stdout, one line per declaration:
-  `D\t<module>\t<name>\t<status>\t<reason>` with status
+  `D\t<module>\t<name>\t<status>\t<reason>\t<calls_self>\t<local_callees_csv>\t<uses_trusted_prepass>\t<shim_families_csv>` with status
   `proved` | `proved_nat` | `proved_arr` | `proved_closure` | `proved_str` | `proved_lib` | `lowered_unproved` |
   `rejected` | `mutual_cycle` | `skipped`.
+Provenance columns (aligned with `#608` strict `fully_proved` accounting):
+  - `calls_self`: `true` iff `d.name` appears in its own body (`collectLocalCalleesInto` before self-filtering).
+  - `local_callees_csv`: sorted comma-separated non-self in-closure callees (including `pap F._boxed` aliases).
+  - `uses_trusted_prepass`: `true` iff `PtrEqFusion`, `PanicNullaryFusion`, or `JpOutline` rewrote/outlined `d`.
+  - `shim_families_csv`: sorted comma-separated runtime shim families (`arr`, `ba`, `closure`, `int`, `lib`, `nat`, `str`).
 `proved_nat` = no local callee, but admitted `Nat` operation/conversion calls: covered by
 `lowerRealLCNFDecl_sound_nat` (the `Nat` reference/shim tables), not by `lowerRealLCNFDecl_sound`.
 `proved_arr` = no local callee, but admitted `Array` operation or `ByteArray` read (H3.2-BA) calls
@@ -136,7 +142,9 @@ partial def callsStrRuntime (c : Code .impure) : Bool :=
       (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome ||
       (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome ||
       (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome ||
-      (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome
+      (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.hostedIoFsRuntimeCalleeShim? fn).isSome ||
+      (LeanNative.Runtime.waveBRuntimeCalleeShim? fn).isSome
   match c with
   | .let d k =>
     (match d.value with
@@ -164,6 +172,87 @@ partial def callsClosureRuntime (c : Code .impure) : Bool :=
   | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsClosureRuntime k
   | .cases cs => cs.alts.any (fun alt => callsClosureRuntime alt.getCode)
   | .jmp _ _ | .return _ | .unreach _ => false
+
+/-- True iff `c` contains a call to a `PtrEqFusion` or `PanicNullaryFusion` synthetic shim. -/
+partial def callsTrustedFusionShim (c : Code .impure) : Bool :=
+  match c with
+  | .let d k =>
+    (match d.value with
+      | .fap fn _ _ | .const fn _ _ _ =>
+        (LeanNative.Runtime.ptrEqCalleeShim? fn).isSome ||
+        (LeanNative.Runtime.panicNullaryCalleeShim? fn).isSome
+      | .pap fn _ _ =>
+        let base := RealLCNFBridge.stripBoxedSuffix fn
+        (LeanNative.Runtime.ptrEqCalleeShim? base).isSome ||
+        (LeanNative.Runtime.panicNullaryCalleeShim? base).isSome
+      | _ => false) || callsTrustedFusionShim k
+  | .fun d k _ | .jp d k => callsTrustedFusionShim d.value || callsTrustedFusionShim k
+  | .inc _ _ _ _ k _ | .dec _ _ _ _ _ k _ | .del _ k _
+  | .oset _ _ _ k _ | .uset _ _ _ k _ | .sset _ _ _ _ _ k _ | .setTag _ _ k _ => callsTrustedFusionShim k
+  | .cases cs => cs.alts.any (fun alt => callsTrustedFusionShim alt.getCode)
+  | .jmp _ _ | .return _ | .unreach _ => false
+
+def sortStrings (xs : List String) : List String :=
+  (xs.toArray.qsort (· < ·)).toList
+
+def csvStrings (xs : List String) : String :=
+  ",".intercalate (sortStrings xs)
+
+def declRawCallees (localSet : Std.HashSet Name) (d : Decl .impure) : Std.HashSet Name :=
+  match d.value with
+  | .code c => collectLocalCalleesInto localSet {} c (boxedAlias := true)
+  | _ => {}
+
+def declCallsSelf (localSet : Std.HashSet Name) (d : Decl .impure) : Bool :=
+  (declRawCallees localSet d).contains d.name
+
+def declLocalCalleesCsv (localSet : Std.HashSet Name) (d : Decl .impure) : String :=
+  let raw := declRawCallees localSet d
+  csvStrings ((raw.toList.filter (· != d.name)).map Name.toString)
+
+def declUsesTrustedFusion (d : Decl .impure) : Bool :=
+  match d.value with
+  | .code c =>
+    let cFused := LeanNative.IR.PanicNullaryFusion.fusePanicNullaryCode {}
+      (LeanNative.IR.PtrEqFusion.fusePtrEqCode c)
+    callsTrustedFusionShim cFused
+  | _ => false
+
+def declShimFamilies (d : Decl .impure) (ld? : Option LNIRDecl) (copies : List LNIRDecl) :
+    Bool × Bool × Bool × Bool × Bool × Bool × Bool × List String :=
+  let cFused? : Option (Code .impure) := match d.value with
+    | .code c =>
+      some (LeanNative.IR.PanicNullaryFusion.fusePanicNullaryCode {}
+        (LeanNative.IR.PtrEqFusion.fusePtrEqCode c))
+    | _ => none
+  let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
+  let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
+  let usesBa := match d.value, ld? with
+    | .code c, some ld =>
+      callsBaRuntime c &&
+      (let r := toString (repr ld)
+       LeanNative.Runtime.BaSym.all.any fun b => r.contains s!"\"{b.shim}\"")
+    | _, _ => false
+  let usesInt := match d.value with | .code c => callsIntRuntime c | _ => false
+  let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
+  let usesStr := match cFused? with | some cf => callsStrRuntime cf | none => false
+  let usesLib := copies.any (fun h => !LeanNative.IR.JpOutline.isJpHelperSymbol h.name)
+  let fams : List String :=
+    (if usesArr then ["arr"] else []) ++
+    (if usesBa then ["ba"] else []) ++
+    (if usesClosure then ["closure"] else []) ++
+    (if usesInt then ["int"] else []) ++
+    (if usesLib then ["lib"] else []) ++
+    (if usesNat then ["nat"] else []) ++
+    (if usesStr then ["str"] else [])
+  (usesNat, usesArr, usesBa, usesInt, usesClosure, usesStr, usesLib, fams)
+
+def formatRow (m : Name) (d : Decl .impure) (st reason : String)
+    (localSet : Std.HashSet Name) (usesJpOutline : Bool) (fams : List String) : String :=
+  let callsSelf := declCallsSelf localSet d
+  let calleesCsv := declLocalCalleesCsv localSet d
+  let usesPrepass := usesJpOutline || declUsesTrustedFusion d
+  s!"D\t{m}\t{d.name}\t{st}\t{reason}\t{callsSelf}\t{calleesCsv}\t{usesPrepass}\t{csvStrings fams}"
 
 partial def declInMutualCycle (declMap : Std.HashMap Name (List Name)) (target : Name) : Bool :=
   let rec reaches (visited : Std.HashSet Name) (frontier : Array Name) : Bool :=
@@ -227,34 +316,77 @@ unsafe def main (args : List String) : IO Unit := do
       calleeMap := calleeMap.insert d.name
         ((collectLocalCalleesInto localSet {} c (boxedAlias := true)).toList.filter (· != d.name))
   err.putStrLn s!"G\t{group.size}"; err.flush
+  let mut handledMutual : Std.HashSet Name := {}
   for (m, d) in group do
     let n := d.name.toString
-    if skip.contains n then continue
+    if skip.contains n || handledMutual.contains d.name then continue
     if declInMutualCycle callGraph d.name then
-      IO.println s!"D\t{m}\t{n}\tmutual_cycle\t"
+      let scc := LeanNative.IR.MutualScc.collectMutualSccEntries callGraph group d.name
+      for (_, dm) in scc do
+        handledMutual := handledMutual.insert dm.name
+      if scc.any (fun (_, dm) => skip.contains dm.name.toString) then
+        let msg := "[lean-native] mutual SCC atomic rejection: sibling timed out"
+        for (m2, dm) in scc do
+          let n2 := dm.name.toString
+          if !skip.contains n2 then
+            IO.println (formatRow m2 dm "rejected" msg localSet false [])
+        (← IO.getStdout).flush
+        continue
+      match ← runCoreOnEnv env (scc.toList.mapM fun (_, dm) =>
+          LeanNative.IR.MutualScc.readSccMemberSpecM dm .x86_64) with
+      | .error e =>
+        let msg := clean s!"[lean-native] mutual SCC atomic rejection: precheck error: {e}"
+        for (m2, dm) in scc do
+          IO.println (formatRow m2 dm "rejected" msg localSet false [])
+      | .ok specs =>
+        match LeanNative.IR.MutualScc.sccAtomicPrecheck specs with
+        | .error rej =>
+          let msg := clean rej.describe
+          for (m2, dm) in scc do
+            IO.println (formatRow m2 dm "rejected" msg localSet false [])
+        | .ok () =>
+          let sccNames := scc.map (·.2.name)
+          let mut results : List (Name × Except String Unit) := []
+          let mut sccMeta : Std.HashMap Name (Bool × List String) := {}
+          for (m2, dm) in scc do
+            let n2 := dm.name.toString
+            err.putStrLn s!"L\t{m2}\t{n2}"; err.flush
+            let callees := LeanNative.IR.MutualScc.buildSccMemberCallees sccNames
+              (calleeMap.getD dm.name []).toArray
+            match ← runCoreOnEnv env (ingestImpureDeclWithLibM dm callees .x86_64 true true) with
+            | .ok (ld, copies) =>
+              let usesJp := copies.any (fun h => LeanNative.IR.JpOutline.isJpHelperSymbol h.name)
+              let (_, _, _, _, _, _, _, fams) := declShimFamilies dm (some ld) copies
+              sccMeta := sccMeta.insert dm.name (usesJp, fams)
+              results := results ++ [(dm.name, .ok ())]
+            | .error e => results := results ++ [(dm.name, .error (clean e))]
+          let outcome := LeanNative.IR.MutualScc.sccAtomicFinalize results
+          let st := LeanNative.IR.MutualScc.mutualSccOutcomeStatus outcome
+          match outcome with
+          | .ok _ =>
+            for (m2, dm) in scc do
+              let (usesJp, fams) := sccMeta.getD dm.name (false, [])
+              IO.println (formatRow m2 dm st "" localSet usesJp fams)
+          | .error rej =>
+            let msg := clean rej.describe
+            for (m2, dm) in scc do
+              IO.println (formatRow m2 dm st msg localSet false [])
+      (← IO.getStdout).flush
       continue
     err.putStrLn s!"L\t{m}\t{n}"; err.flush
     let callees := (calleeMap.getD d.name []).toArray
     match ← runCoreOnEnv env (ingestImpureDeclWithLibM d callees .x86_64 true true) with
     | .ok (ld, copies) =>
-      let usesNat := match d.value with | .code c => callsNatRuntime c | _ => false
-      let usesArr := match d.value with | .code c => callsArrRuntime c | _ => false
-      -- I2: on a `.sarray` slice parameter `usize`/`uget` lower to zero-copy intrinsics, not shims;
-      -- only a lowered call to a `ByteArray` shim needs `lowerRealLCNFDecl_sound_nat_arr_ba`.
-      let usesBa := (match d.value with | .code c => callsBaRuntime c | _ => false) &&
-        (let r := toString (repr ld)
-         LeanNative.Runtime.BaSym.all.any fun b => r.contains s!"\"{b.shim}\"")
-      let usesInt := match d.value with | .code c => callsIntRuntime c | _ => false
-      let usesClosure := match d.value with | .code c => callsClosureRuntime c | _ => false
-      let usesStr := match d.value with
-        | .code c => callsStrRuntime (LeanNative.IR.PtrEqFusion.fusePtrEqCode c) | _ => false
-      let st := if !callees.isEmpty then "lowered_unproved"
+      let (usesNat, usesArr, usesBa, usesInt, usesClosure, usesStr, _, fams) :=
+        declShimFamilies d (some ld) copies
+      let usesJpOutline := copies.any (fun h => LeanNative.IR.JpOutline.isJpHelperSymbol h.name)
+      let st := if !callees.isEmpty || usesJpOutline then "lowered_unproved"
         else if !copies.isEmpty then "proved_lib"
         else if usesStr || (usesBa && usesClosure) then "proved_str"
         else if usesClosure then "proved_closure"
         else if usesArr || usesBa then "proved_arr"
         else if usesNat || usesInt then "proved_nat" else "proved"
-      IO.println s!"D\t{m}\t{n}\t{st}\t"
-    | .error e => IO.println s!"D\t{m}\t{n}\trejected\t{clean e}"
+      IO.println (formatRow m d st "" localSet usesJpOutline fams)
+    | .error e => IO.println (formatRow m d "rejected" (clean e) localSet false [])
     (← IO.getStdout).flush
   err.putStrLn "DONE"; err.flush

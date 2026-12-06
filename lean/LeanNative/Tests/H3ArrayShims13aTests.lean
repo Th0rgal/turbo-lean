@@ -44,7 +44,10 @@ private def a3Ctx : RealBridgeCtx :=
   { arch := .x86_64
     allowStage1DHeap := true
     localCallees := a3Names.filterMap fun n => (arrRuntimeCalleeShim? n).map (n, ·)
-    erasedDropCallees := a3Names }
+    erasedDropCallees := a3Names
+    calleeParamAbi := a3Names.filterMap fun n =>
+      (arrSymOfLCNFName? n).map fun r =>
+        (n, r.sig.args.map fun m => (match m with | .scalar _ => false | _ => true, m == .borrowed)) }
 
 private def a3CtxNoDrop : RealBridgeCtx := { a3Ctx with erasedDropCallees := [] }
 

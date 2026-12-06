@@ -46,7 +46,9 @@ theorem lowerRealLCNFDecl_name {fuel : Nat} {ctx : RealBridgeCtx} {decl : Decl .
   | extern _ => rw [hdv] at h; exact nomatch h
   | code c =>
     rw [hdv] at h; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure] at h
-    cases hlc : lowerRealLCNFCode fuel ctx (internRealParams ctx {} decl.params.toList).2 c with
+    cases hlc : lowerRealLCNFCode fuel ctx
+      { (internRealParams ctx {} decl.params.toList).2 with
+        retIsHeapPtr := ctx.allowStage1DHeap && isHeapPtrType (lowerGroundImpureTypeWith ctx decl.type) } c with
     | error _ => rw [hlc] at h; exact nomatch h
     | ok _ => rw [hlc] at h; injection h with hd; rw [← hd]
 

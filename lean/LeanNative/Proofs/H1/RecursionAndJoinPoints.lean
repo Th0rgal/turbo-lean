@@ -279,17 +279,50 @@ def negWitnessSwappedMutualTargets : LNIRDecl → LNIRDecl := fun d =>
   { d with body := mapCalls (fun s args =>
       (if s == "w3_isOdd" then "w3_isEven" else if s == "w3_isEven" then "w3_isOdd" else s, args)) d.body }
 
+private def w3LoweredDecls : List LNIRDecl :=
+  let mk (name : String) (body : LNIRCode) : LNIRDecl :=
+    { name, params := [{ id := 0, name := toString (Name.num `p 1), ty := .i64, borrow := false }],
+      retTy := .i64, body, assurance := .tested, isGpuCand := true, retainedFacts := [] }
+  let parityBody (base : UInt64) (other : String) : LNIRCode :=
+    .letBind 1 .i64 (.scalar (.constU64 0))
+      (.letBind 2 .i1 (.scalar (.binOp .eq (.var 0) (.var 1)))
+        (.ite 2 (.letBind 6 .i64 (.scalar (.constU64 base)) (.ret 6))
+          (.letBind 3 .i64 (.scalar (.constU64 1))
+            (.letBind 4 .i64 (.scalar (.binOp .sub (.var 0) (.var 3)))
+              (.letBind 5 .i64 (.call other [4] .i64 false) (.ret 5))))))
+  [ mk "w3_sumDown"
+      (.letBind 1 .i64 (.scalar (.constU64 0))
+        (.letBind 2 .i1 (.scalar (.binOp .eq (.var 0) (.var 1)))
+          (.ite 2 (.ret 1)
+            (.letBind 3 .i64 (.scalar (.constU64 1))
+              (.letBind 4 .i64 (.scalar (.binOp .sub (.var 0) (.var 3)))
+                (.letBind 5 .i64 (.call "w3_sumDown" [4] .i64 false)
+                  (.letBind 6 .i64 (.scalar (.binOp .add (.var 0) (.var 5))) (.ret 6)))))))),
+    mk "w3_isEven" (parityBody 1 "w3_isOdd"),
+    mk "w3_isOdd" (parityBody 0 "w3_isEven") ]
+
+private theorem w3Module_lowered_eq :
+    lowerRealLCNFModule w3Fuel w3Ctx w3Module = .ok w3LoweredDecls := rfl
+
 /-- The broken `w3_sumDown 4` exhausts the call depth where the source returns `10`. -/
 theorem negWitnessBrokenRecStep_killed : ¬ RecRefinement (mutateModule negWitnessBrokenRecStep) :=
-  rec_killed_of_run (fuel := w3Fuel) w3Module_callees ⟨_, rfl⟩ w3Depth `w3_sumDown "w3_sumDown" _ [.u64 4] (.u64 10, .empty)
+  rec_killed_of_run (fuel := w3Fuel) w3Module_callees
+    ⟨w3LoweredDecls.map negWitnessBrokenRecStep, by rw [mutateModule, w3Module_lowered_eq]; rfl⟩
+    w3Depth `w3_sumDown "w3_sumDown" _ [.u64 4] (.u64 10, .empty)
     (.error (.unsupportedCall "w3_sumDown")) rfl rfl sumDown_src
-    (fun _ _ hds hg => by cases hds; injection hg with hg; subst hg; rfl) (by simp)
+    (fun _ _ hds hg => by
+      rw [mutateModule, w3Module_lowered_eq] at hds
+      cases hds; injection hg with hg; subst hg; rfl) (by simp)
 
 /-- The swapped `w3_isEven 3` counts down through itself to `1` where the source returns `0`. -/
 theorem negWitnessSwappedMutualTargets_killed : ¬ RecRefinement (mutateModule negWitnessSwappedMutualTargets) :=
-  rec_killed_of_run (fuel := w3Fuel) w3Module_callees ⟨_, rfl⟩ w3Depth `w3_isEven "w3_isEven" _ [.u64 3] (.u64 0, .empty)
+  rec_killed_of_run (fuel := w3Fuel) w3Module_callees
+    ⟨w3LoweredDecls.map negWitnessSwappedMutualTargets, by rw [mutateModule, w3Module_lowered_eq]; rfl⟩
+    w3Depth `w3_isEven "w3_isEven" _ [.u64 3] (.u64 0, .empty)
     (.ok (.u64 1, .empty)) rfl rfl rfl
-    (fun _ _ hds hg => by cases hds; injection hg with hg; subst hg; rfl) (by simp)
+    (fun _ _ hds hg => by
+      rw [mutateModule, w3Module_lowered_eq] at hds
+      cases hds; injection hg with hg; subst hg; rfl) (by simp)
 
 /-- Rewrite every variable copy `x := y`, the form a lowered join-point argument takes. -/
 def mapVarCopies (f : VarId → VarId) : LNIRCode → LNIRCode

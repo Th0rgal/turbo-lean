@@ -1541,8 +1541,17 @@ private theorem heapObjUnchanged_evalReadOnlyExpr (env : VarEnv) (st st' : HeapS
             | _ => simp at h
           | cons _ _ => simp at h
         | nil => simp at h
-      · -- lean_native_dec_box (not in builtinCallNames on Slice-37 base)
+      · -- lean_native_dec_box
         simp [evalExpr, ha] at h
+        cases vals with
+        | nil => simp at h
+        | cons _ rest =>
+          cases rest with
+          | nil =>
+            simp at h
+            rcases h with ⟨_, rfl⟩
+            exact hinv
+          | cons _ _ => simp at h
 
 private theorem evalVarList_getElem? (env : VarEnv) (xs : List VarId) (vs : List Val)
     (he : evalVarList env xs = .ok vs) (idx : Nat) (x : VarId)

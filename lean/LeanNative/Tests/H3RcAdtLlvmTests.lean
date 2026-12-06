@@ -164,8 +164,15 @@ def probe (nm : String) (ty : LNIRType) (e : LNIRExpr) : LNIRDecl :=
     name := nm
     body := .letBind 2 .objPtr (.allocCtor 0 [] [0]) (.letBind 3 ty e (.decRef 2 1 (.ret 0))) }
 
-#guard optInRejects (probe "h3_box" .objPtr (.boxScalar 0 .i64)) == some "boxScalar"
-#guard optInRejects (probe "h3_unbox" .i64 (.unboxScalar 2 .i64)) == some "unboxScalar"
+-- Slice 38 (C7): `.boxScalar` / `.unboxScalar` are admitted on hosted 64-bit when dst/src slots
+-- match (`ptr` dst for `boxScalar`, `ptr` src + `i64` dst for `unboxScalar`), while ill-typed
+-- slots, ILP32 heap-width / `.i32` boxes, and direct `lean_native_box_u64`/`unbox_u64` calls
+-- stay rejected.
+#guard optInRejects (probe "h3_box" .objPtr (.boxScalar 0 .i64)) == none
+#guard optInRejects (probe "h3_unbox" .i64 (.unboxScalar 2 .i64)) == none
+#guard optInRejects (probe "h3_box_bad_dst" .i64 (.boxScalar 0 .i64)) == some "boxScalar"
+#guard optInRejects (probe "h3_unbox_bad_src" .i64 (.unboxScalar 0 .i64)) == some "unboxScalar"
+#guard optInRejects (probe "h3_unbox_bad_dst" .objPtr (.unboxScalar 2 .i64)) == some "unboxScalar"
 -- `allocCtor` must bind a `ptr` slot: a tuple / scalar binder would silently drop the object.
 #guard optInRejects (probe "h3_tup" (.tuple [.objPtr, .i64]) (.allocCtor 1 [] [0])) ==
   some "allocCtor"

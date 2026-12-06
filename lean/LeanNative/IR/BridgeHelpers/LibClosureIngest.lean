@@ -1,4 +1,5 @@
 import LeanNative.IR.BridgeHelpers.RealBridgeCtxAndSlices
+import LeanNative.IR.BridgeHelpers.JpOutline
 import Lean.Compiler.LCNF.Passes
 
 set_option autoImplicit true
@@ -75,7 +76,9 @@ def libServedByShim (fn : Name) : Bool :=
   (LeanNative.Runtime.exprDataRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.baStrRuntimeCalleeShim? fn).isSome ||
   (LeanNative.Runtime.strExtRuntimeCalleeShim? fn).isSome ||
-  (LeanNative.Runtime.hostedIoFsRuntimeCalleeShim? fn).isSome
+  (LeanNative.Runtime.hostedIoFsRuntimeCalleeShim? fn).isSome ||
+  (LeanNative.Runtime.waveBRuntimeCalleeShim? fn).isSome ||
+  (LeanNative.Runtime.mtStTasksRuntimeCalleeShim? fn).isSome
 
 /-- `fn` is a library copy candidate: not a module declaration, not a shim, and `leanBody`. -/
 def libCopyCandidate (env : Environment) (localSet : Array Name) (fn : Name) : Bool :=
@@ -170,12 +173,15 @@ def ingestImpureDeclWithLibM (decl : Decl .impure) (localDeclNames : Array Name 
     (arch : TargetArch := .x86_64) (allowRcAdt : Bool := false) (allowClosures : Bool := false)
     (papLibNames? : Option (Array Name) := none) :
     CoreM (LNIRDecl × List LNIRDecl) := do
-  match ← collectLibClosureM decl localDeclNames arch (allowClosures && allowRcAdt) papLibNames? with
-  | some (names, copies) =>
-    let d ← ingestImpureDeclViaReal decl localDeclNames arch allowRcAdt allowClosures names false localDeclNames.size papLibNames?
-    return (d, copies)
-  | none =>
-    let d ← ingestImpureDeclViaReal decl localDeclNames arch allowRcAdt allowClosures #[] false localDeclNames.size papLibNames?
-    return (d, [])
+  let (libNames, libCopies) ← match ← collectLibClosureM decl localDeclNames arch (allowClosures && allowRcAdt) papLibNames? with
+    | some pair => pure pair
+    | none => pure (#[], [])
+  if JpOutline.declExceedsJpBudget decl then
+    let (d, jpHelpers) ← JpOutline.ingestJpOutlinedDeclViaReal decl localDeclNames arch
+      allowRcAdt allowClosures libNames false localDeclNames.size papLibNames?
+    return (d, jpHelpers ++ libCopies)
+  else
+    let d ← ingestImpureDeclViaReal decl localDeclNames arch allowRcAdt allowClosures libNames false localDeclNames.size papLibNames?
+    return (d, libCopies)
 
 end LeanNative.IR

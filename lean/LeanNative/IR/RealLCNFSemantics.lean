@@ -531,6 +531,25 @@ def papSetAll (fs : FnSem) (cl : Val) : Nat → List Val → HeapState → Excep
     | .ok (_, st') => papSetAll fs cl (i + 1) vs st'
     | .error e => .error e
 
+/-- H3.2 Batch 2C (Slice 40A): staged closure application over chunks of `1..16` arguments,
+    matching `lowerClosureApplyChunksPure` (`lean_apply_16` on prefixes, `lean_apply_k` on last). -/
+def evalClosureApplyChunks (ctx : RealBridgeCtx) (funcs : Lean.Name → Option FnSem)
+    (curVal : Val) : List (List Val) → HeapState → Except UBError (Val × HeapState)
+  | [], _ => .error (.unsupportedCall "higher-order fvar")
+  | [lastChunk], st =>
+    match ctx.findLocalCallee? (closureApplyCallee lastChunk.length),
+        funcs (closureApplyCallee lastChunk.length) with
+    | some _, some g => g (curVal :: lastChunk) st
+    | _, _ => .error (.unsupportedCall "higher-order fvar")
+  | chunk :: rest, st =>
+    match ctx.findLocalCallee? (closureApplyCallee chunk.length),
+        funcs (closureApplyCallee chunk.length) with
+    | some _, some g =>
+      match g (curVal :: chunk) st with
+      | .error e => .error e
+      | .ok (midVal, st1) => evalClosureApplyChunks ctx funcs midVal rest st1
+    | _, _ => .error (.unsupportedCall "higher-order fvar")
+
 /-- One `let` right-hand side. H3.2-S1: a string literal is a fresh `rc = 1` string object (tag 249,
     the UTF-8 bytes and the NUL). H3.2-N1: a big `Nat` literal (`isBigNatLit`) is a fresh `rc = 1`
     `LeanMPZ` cell (`encodeNat`); a small one is its tagged word (`evalLit`). -/
@@ -552,13 +571,11 @@ def evalLetValue (ctx : RealBridgeCtx) (env : LEnv) (st : HeapState)
   | .fvar x args =>
     if !args.isEmpty then
       if !ctx.allowClosures then .error (.unsupportedCall "higher-order fvar")
-      else match ctx.findLocalCallee? (closureApplyCallee args.toList.length),
-          env.funcs (closureApplyCallee args.toList.length) with
-        | some _, some g =>
-          match evalJpArgs env.vals (.fvar x :: args.toList) with
-          | .error e => .error e
-          | .ok vs => (g vs st).map fun (v, st') => (v, st', none)
-        | _, _ => .error (.unsupportedCall "higher-order fvar")
+      else match evalJpArgs env.vals (.fvar x :: args.toList) with
+        | .error e => .error e
+        | .ok [] => .error (.unsupportedCall "higher-order fvar")
+        | .ok (fval :: vsa) =>
+          (evalClosureApplyChunks ctx env.funcs fval (chunkArgs16 vsa) st).map fun (v, st') => (v, st', none)
     else match env.vals x with | some v => .ok (v, st, none) | none => .error (.unboundVar 0)
   | .ctor info args _ =>
     if ctx.allowStage1DHeap && (info.usize > 0 || info.ssize > 0) then

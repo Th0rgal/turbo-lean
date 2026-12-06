@@ -166,8 +166,8 @@ theorem evalExpr_call3 {env : VarEnv} {st : HeapState} {funcs : FuncTable} {f : 
     (hy : env y = some b) (hz : env z = some c) (hnb : f ∉ builtinCallNames) (hf : funcs f = some F) :
     evalExpr env st (.call f [x, y, z] ty) funcs = F [a, b, c] st := by
   simp only [builtinCallNames, List.mem_cons, not_or] at hnb
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, -⟩ := hnb
-  simp [evalExpr, evalVarList, hx, hy, hz, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hf]
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, -⟩ := hnb
+  simp [evalExpr, evalVarList, hx, hy, hz, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, hf]
 
 theorem T_set (fuel d : Nat) :
     T fuel (d + 1) acSetName = some (evalDeclWith fuel (T fuel d) acSetDecl) := by

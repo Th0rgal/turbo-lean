@@ -1,6 +1,7 @@
 import LeanNative.IR.Types
 import LeanNative.IR.AST
 import LeanNative.Backend.LLVMLower
+import LeanNative.Backend.RuntimeAbiTable
 
 namespace LeanNative.Backend.LLVM
 
@@ -54,6 +55,7 @@ def rcAdtCtorCallSig? : String → Option (List Bool)
   | "lean_native_ctor_set_tag" => some [true, false]
   | "lean_native_del_obj" => some [true]
   | "lean_native_ctor_tag" => some [true]
+  | "lean_native_dec_box" => some [true]
   | _ => none
 
 /-- Heap-object pointer types: never `noalias` (two arguments may share one object). -/
@@ -260,6 +262,123 @@ theorem codegen_requires_le_target (d : LNIRDecl) (targetIsa : IsaLevel) :
   rw [codegen_rank_le_target]
   simp only [IsaLevel.bool_imp_self, IsaLevel.bool_and_imp_right, Bool.not_false, Bool.true_or, Bool.and_self]
 
+/-- Pure list-based prefix check (reduces cleanly in the Lean kernel). -/
+def strHasPrefix (s pfx : String) : Bool :=
+  pfx.toList.isPrefixOf s.toList
+
+/-- Pure list-based suffix check (reduces cleanly in the Lean kernel). -/
+def strHasSuffix (s sfx : String) : Bool :=
+  sfx.toList.reverse.isPrefixOf s.toList.reverse
+
+/-- H3.4 (Slice 41, C1): deterministic boxed entry-point symbol for closure target `funId`
+    (identical to `LeanNative.Runtime.closureBoxedSym`). -/
+def closureBoxedSymLLVM (funId : Nat) : String :=
+  "lean_closure_fn_" ++ toString funId ++ "___boxed"
+
+/-- H3.4 (Slice 41, C1/C2): true iff `name` is a generated `closureBoxedSym` wrapper declaration. -/
+def isClosureBoxedWrapperName (name : String) : Bool :=
+  strHasPrefix name "lean_closure_fn_" && strHasSuffix name "___boxed"
+
+/-- H3.4 (Slice 41, C2): maximum closure arity using direct `ptr` parameters (`lean_apply_1..16`). -/
+def closureWrapperMaxDirectArity : Nat := 16
+
+/-- H3.4 (Slice 41, C2): true iff `d` is a boxed closure wrapper with `arity > 16`, which must
+    emit stock `libleanshared`'s single `lean_object**` (`ptr %arg_arr`) parameter signature. -/
+def closureWrapperUsesArgArray (d : LNIRDecl) : Bool :=
+  isClosureBoxedWrapperName d.name && d.params.length > closureWrapperMaxDirectArity
+
+/-- H3.4 (Slice 41, C4): UTF-8 scalar-value count (number of non-continuation bytes) for
+    `lean_mk_string_unchecked(ptr, byteLen, charLen)`. -/
+def utf8CharLenLLVM (bytes : List UInt8) : Nat :=
+  (bytes.filter fun b => (b &&& 0xC0) != 0x80).length
+
+/-- Uppercase hexadecimal digit for LLVM `c"...\XX"` byte escapes. -/
+private def hexDigitCharLLVM (n : Nat) : Char :=
+  match n % 16 with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3' | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'A' | 11 => 'B' | 12 => 'C' | 13 => 'D' | 14 => 'E' | _ => 'F'
+
+/-- Format a byte sequence as an LLVM IR NUL-terminated string constant body (without `c"..."`). -/
+def formatLLVMByteString (bytes : List UInt8) : String :=
+  let esc (b : UInt8) : String :=
+    let n := b.toNat
+    if 32 ≤ n && n ≤ 126 && n != 34 && n != 92 then
+      String.ofList [Char.ofNat n]
+    else
+      String.ofList ['\\', hexDigitCharLLVM (n / 16), hexDigitCharLLVM (n % 16)]
+  String.join (bytes.map esc) ++ "\\00"
+
+/-- H3.4 (Slice 41, C4): extract the static UTF-8 byte sequence (without trailing NUL) from an
+    `allocCtor 249 [] [tupVar]` string literal lowered by `RealLCNFBridge`. Fails closed (`none`)
+    if `scalars` is not a single constant byte-tuple ending in `0` with every byte `< 256`. -/
+def extractConstStrBytes? (constU64s : List (VarId × UInt64))
+    (constTuples : List (VarId × List VarId)) (scalars : List VarId) : Option (List UInt8) :=
+  match scalars with
+  | [tupVar] =>
+    match constTuples.lookup tupVar with
+    | none => none
+    | some elemVars =>
+      let bytes? := elemVars.mapM fun v =>
+        match constU64s.lookup v with
+        | some w => if w.toNat < 256 then some (UInt8.ofNat w.toNat) else none
+        | none => none
+      match bytes? with
+      | some bs =>
+        if !bs.isEmpty && bs.getLast? == some 0 then some bs.dropLast else none
+      | none => none
+  | _ => none
+
+/-- Reconstruct an arbitrary-precision `Nat` from canonical little-endian base-`2^64` limbs. -/
+def limbsToNatLLVM (limbs : List UInt64) : Nat :=
+  limbs.foldr (fun w acc => acc * (2 ^ 64) + w.toNat) 0
+
+/-- H3.4 (Slice 41, C4): extract the static big-`Nat` value from an `allocCtor 250 [] limbVars`
+    literal lowered by `RealLCNFBridge`. Fails closed (`none`) if `scalars` is empty or any limb
+    is not statically known. -/
+def extractConstBigNat? (constU64s : List (VarId × UInt64)) (scalars : List VarId) : Option Nat :=
+  if scalars.isEmpty then none
+  else (scalars.mapM fun v => constU64s.lookup v).map limbsToNatLLVM
+
+/-- H3.4 (Slice 41, C4): hosted 64-bit literal constructor extern declarations (`libleanshared.so`). -/
+def hostedLiteralExternDecls : List String := [
+  "declare ptr @lean_mk_string_unchecked(ptr, i64, i64)",
+  "declare ptr @lean_cstr_to_nat(ptr)",
+  "declare ptr @lean_big_usize_to_nat(i64)"
+]
+
+/-- Collect tuple variables that ONLY feed `allocCtor 249 [] [tupVar]` (never used anywhere else),
+    so huge string-literal byte tuples do not allocate multi-hundred-field stack aggregates. -/
+private partial def collectNonStr249Uses : LNIRCode → List VarId
+  | .letBind _ _ (.allocCtor 249 [] [_]) k => collectNonStr249Uses k
+  | .letBind _ _ rhs k => (collectExprVars rhs).map Prod.fst ++ collectNonStr249Uses k
+  | .rawStore pv iv vv _ k => [pv, iv, vv] ++ collectNonStr249Uses k
+  | .incRef ov _ k | .decRef ov _ k => ov :: collectNonStr249Uses k
+  | .ite cv t e => cv :: collectNonStr249Uses t ++ collectNonStr249Uses e
+  | .seqFor _ lo hi _ accInit _ body k =>
+    [lo, hi, accInit] ++ collectNonStr249Uses body ++ collectNonStr249Uses k
+  | .parFor _ len inputs _ kernel k =>
+    let kVars := match kernel with
+      | .customScalar _ ins body => ins ++ (collectScalarVars body).map Prod.fst
+      | _ => []
+    len :: inputs ++ kVars ++ collectNonStr249Uses k
+  | .ret v => [v]
+  | .unreachable => []
+
+private partial def collectStr249TupleCandidates : LNIRCode → List VarId
+  | .letBind _ _ (.allocCtor 249 [] [tupVar]) k => tupVar :: collectStr249TupleCandidates k
+  | .letBind _ _ _ k | .rawStore _ _ _ _ k | .incRef _ _ k | .decRef _ _ k | .parFor _ _ _ _ _ k =>
+    collectStr249TupleCandidates k
+  | .ite _ t e | .seqFor _ _ _ _ _ _ t e =>
+    collectStr249TupleCandidates t ++ collectStr249TupleCandidates e
+  | .ret _ | .unreachable => []
+
+private def strLitOnlyTupleVars (d : LNIRDecl) : List VarId :=
+  let cands := collectStr249TupleCandidates d.body
+  if cands.isEmpty then []
+  else
+    let otherUses := (d.params.map (·.id)) ++ collectNonStr249Uses d.body
+    cands.filter fun v => !otherUses.contains v
+
 /-- Mutable state for emitting LLVM instructions within a single declaration. -/
 structure EmitState where
   optimized : Bool
@@ -267,11 +386,18 @@ structure EmitState where
   isa       : IsaLevel := IsaLevel.arm64Baseline
   rcMode    : RcMode := .atomic
   localScalarSigs : List (String × List LNIRType × LNIRType) := []
+  closureBoxedDecls : List String := []
+  strLitSkipTuples  : List VarId := []
+  declGlobalPrefix  : String := "ln"
   retainedFacts : FactEnv := []
   varTypes  : List (VarId × LNIRType)
   nextTmp   : Nat := 0
   scalarBindings : List (VarId × String) := []
   ptrBindings    : List (VarId × String) := []
+  constU64Bindings   : List (VarId × UInt64) := []
+  constTupleBindings : List (VarId × List VarId) := []
+  emittedGlobals   : List String := []
+  usedRuntimeShims : List RuntimeShimAbi := []
   lines     : List String := []
   deriving Inhabited
 
@@ -899,15 +1025,71 @@ def emitMulDiv512 (dst aVar bVar denomVar : VarId) (roundUp : Bool) : EmitM Unit
 def emitLetExpr (dst : VarId) (ty : LNIRType) (expr : LNIRExpr) : EmitM Unit := do
   let st ← get
   let opt := st.optimized
+  let clearConsts (v : VarId) : EmitM Unit :=
+    modify fun s => {
+      s with
+      constU64Bindings := s.constU64Bindings.filter (·.1 != v)
+      constTupleBindings := s.constTupleBindings.filter (·.1 != v)
+    }
+  let recordShim (rtAbi : RuntimeShimAbi) : EmitM Unit :=
+    modify fun s =>
+      if s.usedRuntimeShims.any (·.llvmCallee == rtAbi.llvmCallee) then s
+      else { s with usedRuntimeShims := s.usedRuntimeShims ++ [rtAbi] }
+  let emitTypedLocalCallArg (argVar : VarId) (pTy : LNIRType) : EmitM String := do
+    let curTarget := (← get).target
+    let llvmPTy := sigLLVMType curTarget pTy
+    let pAttr := sigLLVMAttr curTarget pTy
+    if llvmPTy == "void" then
+      pure "ptr null"
+    else if llvmPTy == "ptr" then
+      let p ← loadVarAsPtr argVar
+      pure s!"ptr {p}"
+    else
+      let v64 ← loadVarAsI64 argVar
+      let v64' ← if pTy == .i1 then do
+        let m ← freshTmp "call_bmask"
+        emitLine s!"  {m} = and i64 {v64}, 1"
+        pure m
+      else pure v64
+      if llvmPTy == "i64" then
+        pure s!"i64 {v64'}"
+      else if llvmPTy == "double" then
+        let bc ← freshTmp "call_dbc"
+        emitLine s!"  {bc} = bitcast i64 {v64'} to double"
+        pure s!"double {bc}"
+      else
+        let tr ← freshTmp "call_tr"
+        emitLine s!"  {tr} = trunc i64 {v64'} to {llvmPTy}"
+        pure s!"{llvmPTy} {pAttr}{tr}"
+  clearConsts dst
   match expr with
   | .scalar e =>
-    let is256 ← scalarExprIs256Bit e
-    if ty.is256Bit || is256 then
-      let val256 ← emitScalarExpr256 e
-      storeI256ToVar dst val256
-    else
-      let val ← emitScalarExpr e
-      storeI64ToVar dst val
+    match e with
+    | .constU64 c =>
+      modify fun s => { s with constU64Bindings := (dst, c) :: s.constU64Bindings }
+    | _ => pure ()
+    let dstIsPtr := slotLLVMType (← getVarSlotType dst) == "ptr"
+    match e with
+    | .var src =>
+      let srcIsPtr := slotLLVMType (← getVarSlotType src) == "ptr"
+      if dstIsPtr && srcIsPtr then
+        copyVarSlot dst src
+      else
+        let is256 ← scalarExprIs256Bit e
+        if ty.is256Bit || is256 then
+          let val256 ← emitScalarExpr256 e
+          storeI256ToVar dst val256
+        else
+          let val ← emitScalarExpr e
+          storeI64ToVar dst val
+    | _ =>
+      let is256 ← scalarExprIs256Bit e
+      if ty.is256Bit || is256 then
+        let val256 ← emitScalarExpr256 e
+        storeI256ToVar dst val256
+      else
+        let val ← emitScalarExpr e
+        storeI64ToVar dst val
   | .constU256 w =>
     let cVal ← freshTmp "c256"
     emitLine s!"  {cVal} = add i256 0, {w.toNat}"
@@ -936,6 +1118,9 @@ def emitLetExpr (dst : VarId) (ty : LNIRType) (expr : LNIRExpr) : EmitM Unit := 
     ] do emitLine line
     storePtrToVar dst mapPtr
   | .mkTuple fields =>
+    modify fun s => { s with constTupleBindings := (dst, fields) :: s.constTupleBindings }
+    if (← get).strLitSkipTuples.contains dst then
+      return ()
     let dstSlotTy ← getVarSlotType dst
     let llvmTy := slotLLVMType dstSlotTy
     let rcMode := (← get).rcMode
@@ -974,7 +1159,51 @@ def emitLetExpr (dst : VarId) (ty : LNIRType) (expr : LNIRExpr) : EmitM Unit := 
       let v ← loadVarAsI64 tupleVar
       storeI64ToVar dst v
   | .allocCtor tag objFields scalarFields =>
-    if objFields.isEmpty && scalarFields.isEmpty then
+    if tag == 249 then
+      -- H3.4 (Slice 41, C4): string literal → private UTF-8 global + `@lean_mk_string_unchecked`.
+      -- Never emit `@lean_alloc_ctor(249, ...)`.
+      let cur ← get
+      if targetSupportsHostedRuntimeTable cur.target && objFields.isEmpty then
+        match extractConstStrBytes? cur.constU64Bindings cur.constTupleBindings scalarFields with
+        | some bytes =>
+          let gid := cur.emittedGlobals.length
+          let gname := s!"@.{cur.declGlobalPrefix}_str_{gid}"
+          let gdef := s!"{gname} = private unnamed_addr constant [{bytes.length + 1} x i8] c\"{formatLLVMByteString bytes}\", align 1"
+          modify fun s => { s with emittedGlobals := s.emittedGlobals ++ [gdef] }
+          let o ← freshTmp "str_lit"
+          emitLine s!"  {o} = call ptr @lean_mk_string_unchecked(ptr {gname}, i64 {bytes.length}, i64 {utf8CharLenLLVM bytes})"
+          storePtrToVar dst o
+        | none =>
+          emitLine "  call void @llvm.trap()"
+          storePtrToVar dst "null"
+      else
+        emitLine "  call void @llvm.trap()"
+        storePtrToVar dst "null"
+    else if tag == 250 then
+      -- H3.4 (Slice 41, C4): big-Nat literal → `@lean_big_usize_to_nat` (1-limb) or
+      -- private decimal C-string global + `@lean_cstr_to_nat` (multi-limb). Never `@lean_alloc_ctor(250, ...)`.
+      let cur ← get
+      if targetSupportsHostedRuntimeTable cur.target && objFields.isEmpty then
+        match extractConstBigNat? cur.constU64Bindings scalarFields with
+        | some n =>
+          let o ← freshTmp "bignat_lit"
+          if scalarFields.length == 1 && n < 2 ^ 64 then
+            emitLine s!"  {o} = call ptr @lean_big_usize_to_nat(i64 {n})"
+          else
+            let decBytes := (toString n).toUTF8.toList
+            let gid := cur.emittedGlobals.length
+            let gname := s!"@.{cur.declGlobalPrefix}_bignat_{gid}"
+            let gdef := s!"{gname} = private unnamed_addr constant [{decBytes.length + 1} x i8] c\"{formatLLVMByteString decBytes}\", align 1"
+            modify fun s => { s with emittedGlobals := s.emittedGlobals ++ [gdef] }
+            emitLine s!"  {o} = call ptr @lean_cstr_to_nat(ptr {gname})"
+          storePtrToVar dst o
+        | none =>
+          emitLine "  call void @llvm.trap()"
+          storePtrToVar dst "null"
+      else
+        emitLine "  call void @llvm.trap()"
+        storePtrToVar dst "null"
+    else if objFields.isEmpty && scalarFields.isEmpty then
       -- C2.1: a nullary ctor is the immediate `lean_box(tag)` = `inttoptr (2·tag + 1)`, never `null`
       let boxed ← freshTmp "ctor_nullary"
       emitLine s!"  {boxed} = inttoptr i64 {2 * tag + 1} to ptr"
@@ -1196,46 +1425,97 @@ def emitLetExpr (dst : VarId) (ty : LNIRType) (expr : LNIRExpr) : EmitM Unit := 
           emitLine s!"  {t} = call i64 @lean_native_ctor_tag({", ".intercalate argStrs})"
           storeI64ToVar dst t
         else storeI64ToVar dst (← loadVarAsI64 args.head!)
+      else if callee == "lean_native_dec_box" then
+        -- H3.2 Batch 2B (Slice 38, C4): release a fresh temporary `.boxScalar` allocation after a
+        -- borrowed (`@&`) call via `@lean_native_dec_obj(ptr %b, i64 1)`.
+        if st.rcMode != .freestanding then
+          emitLine s!"  call void @lean_native_dec_obj({", ".intercalate argStrs}, i64 1)"
+        storeI64ToVar dst "0"
       else
         emitLine s!"  call void @{callee}({", ".intercalate argStrs})"
         storeI64ToVar dst "0"
+    else if !isExt && callee == "lean_native_rt_alloc_closure" then
+      -- H3.4 (Slice 41, C1): emit real C function pointer `@lean_closure_fn_<funId>___boxed` for
+      -- `m_fun` in `lean_native_rt_alloc_closure(void*, unsigned, unsigned)`; never `inttoptr funId`.
+      let cur ← get
+      match lookupRuntimeShimAbi? cur.target callee, args with
+      | some rtAbi, [funVar, arVar, nfVar] =>
+        match cur.constU64Bindings.lookup funVar with
+        | some funId =>
+          let fnSym := closureBoxedSymLLVM funId.toNat
+          if cur.closureBoxedDecls.contains fnSym then
+            recordShim rtAbi
+            let ar64 ← loadVarAsI64 arVar
+            let nf64 ← loadVarAsI64 nfVar
+            let ar32 ← freshTmp "cl_ar32"
+            let nf32 ← freshTmp "cl_nf32"
+            let clObj ← freshTmp "cl_obj"
+            emitLine s!"  {ar32} = trunc i64 {ar64} to i32"
+            emitLine s!"  {nf32} = trunc i64 {nf64} to i32"
+            emitLine s!"  {clObj} = call ptr @{rtAbi.llvmCallee}(ptr @{fnSym}, i32 {ar32}, i32 {nf32})"
+            storePtrToVar dst clObj
+          else
+            emitLine "  call void @llvm.trap()"
+            storePtrToVar dst "null"
+        | none =>
+          emitLine "  call void @llvm.trap()"
+          storePtrToVar dst "null"
+      | _, _ =>
+        emitLine "  call void @llvm.trap()"
+        storePtrToVar dst "null"
+    else if !isExt && strHasPrefix callee "lean_native_rt_" then
+      -- H3.4 (Slice 41, C5): verified closed `RuntimeTable` shim dispatch.
+      match lookupRuntimeShimAbi? st.target callee with
+      | some rtAbi =>
+        if rtAbi.sig.args.length == args.length && runtimeShimRetSlotOk ty rtAbi.sig.ret then
+          recordShim rtAbi
+          let argVals ← (args.zip rtAbi.sig.args).mapM fun (argVar, mode) => do
+            if argModeIsPtr mode then
+              pure s!"ptr {← loadVarAsPtr argVar}"
+            else
+              let lt := argModeLLVMType mode
+              let v64 ← loadVarAsI64 argVar
+              if lt == "i64" then pure s!"i64 {v64}"
+              else
+                let tr ← freshTmp "rt_tr"
+                emitLine s!"  {tr} = trunc i64 {v64} to {lt}"
+                pure s!"{lt} {tr}"
+          let argSig := String.intercalate ", " argVals
+          let retLLVM := retModeLLVMType rtAbi.sig.ret
+          if retLLVM == "void" then
+            emitLine s!"  call void @{rtAbi.llvmCallee}({argSig})"
+            storeI64ToVar dst "0"
+          else if retLLVM == "ptr" then
+            let r ← freshTmp "rt_ptr"
+            emitLine s!"  {r} = call ptr @{rtAbi.llvmCallee}({argSig})"
+            storePtrToVar dst r
+          else if retLLVM == "i64" then
+            let r ← freshTmp "rt_i64"
+            emitLine s!"  {r} = call i64 @{rtAbi.llvmCallee}({argSig})"
+            storeI64ToVar dst r
+          else
+            let r ← freshTmp "rt_sc"
+            let zx ← freshTmp "rt_zx"
+            emitLine s!"  {r} = call {retLLVM} @{rtAbi.llvmCallee}({argSig})"
+            emitLine s!"  {zx} = zext {retLLVM} {r} to i64"
+            storeI64ToVar dst zx
+        else
+          emitLine "  call void @llvm.trap()"
+          if slotLLVMType ty == "ptr" then storePtrToVar dst "null" else storeI64ToVar dst "0"
+      | none =>
+        emitLine "  call void @llvm.trap()"
+        if slotLLVMType ty == "ptr" then storePtrToVar dst "null" else storeI64ToVar dst "0"
     else if !isExt && slotLLVMType ty == "ptr" && (localSig?.any fun (_, r) => sigLLVMType st.target r == "ptr") then
-      -- H3.1: a local call returning a heap object (`ptr` ABI); arguments are `ptr` or `i64` words
+      -- H3.1 / H3.4 (C4): a local call returning a heap/tagged object (`ptr` ABI); arguments use exact param ABI types.
       let some (paramTys, _) := localSig? | storePtrToVar dst "null"
-      let argVals ← (args.zip paramTys).mapM fun (argVar, pTy) => do
-        if sigLLVMType st.target pTy == "ptr" then pure s!"ptr {← loadVarAsPtr argVar}"
-        else pure s!"i64 {← loadVarAsI64 argVar}"
+      let argVals ← (args.zip paramTys).mapM fun (argVar, pTy) => emitTypedLocalCallArg argVar pTy
       let r ← freshTmp "call_obj"
       emitLine s!"  {r} = call ptr @{sanitizeSymbol callee}({", ".intercalate argVals})"
       storePtrToVar dst r
     else if !isExt && slotLLVMType ty == "i64" then
       match localSig? with
       | some (paramTys, retSigTy) =>
-        let argVals ← (args.zip paramTys).mapM fun (argVar, pTy) => do
-          let llvmPTy := sigLLVMType st.target pTy
-          let pAttr := sigLLVMAttr st.target pTy
-            if llvmPTy == "void" then
-              pure "ptr null"
-            else if llvmPTy == "ptr" then
-              let p ← loadVarAsPtr argVar
-              pure s!"ptr {p}"
-            else
-              let v64 ← loadVarAsI64 argVar
-              let v64' ← if pTy == .i1 then do
-                let m ← freshTmp "call_bmask"
-                emitLine s!"  {m} = and i64 {v64}, 1"
-                pure m
-              else pure v64
-              if llvmPTy == "i64" then
-                pure s!"i64 {v64'}"
-              else if llvmPTy == "double" then
-                let bc ← freshTmp "call_dbc"
-                emitLine s!"  {bc} = bitcast i64 {v64'} to double"
-                pure s!"double {bc}"
-              else
-                let tr ← freshTmp "call_tr"
-                emitLine s!"  {tr} = trunc i64 {v64'} to {llvmPTy}"
-                pure s!"{llvmPTy} {pAttr}{tr}"
+        let argVals ← (args.zip paramTys).mapM fun (argVar, pTy) => emitTypedLocalCallArg argVar pTy
         let argSig := String.intercalate ", " argVals
         let llvmRTy := sigLLVMType st.target retSigTy
         let rAttr := sigLLVMAttr st.target retSigTy
@@ -1265,14 +1545,23 @@ def emitLetExpr (dst : VarId) (ty : LNIRType) (expr : LNIRExpr) : EmitM Unit := 
       else if sTy == "i256" then storeI256ToVar dst "0"
       else storeI64ToVar dst "0"
 
-/-- Emit inline or baseline reference count adjustment (`incRef` / `decRef`) under `RcMode`. -/
+/-- Emit inline or baseline reference count adjustment (`incRef` / `decRef`) under `RcMode`.
+    H3.2 Batch 2C (Slice 40A): on hosted 64-bit targets (`!isFreestandingEmbedded && !isILP32`),
+    `count == 0` is a no-op, `incRef` with `count > 65536` (`LEAN_RC_INC_MAX`) delegates to
+    `@lean_native_inc`, and the `-O3` inline `rc <= 0` cold branch across ALL hosted `rcMode`s
+    calls out-of-line `@lean_native_inc` / `@lean_native_dec` so MT (`m_rc < 0`) and persistent/sticky
+    objects obey exact pinned `v4.35.0` `lean.h` semantics. Freestanding and ILP32 stay unchanged. -/
 def emitRefCountOp (isInc : Bool) (objVar : VarId) (count : Nat) : EmitM Unit := do
   let st ← get
   if st.rcMode == .freestanding then return ()
+  let hosted64 := !st.target.isFreestandingEmbedded && !st.target.isILP32
+  if hosted64 && count == 0 then return ()
   let objPtr ← loadVarAsPtr objVar
   if !isInc && st.rcMode == .singleThreaded && isCtorObjType (← getVarSlotType objVar) then
-    -- H3.1: a ctor object reaching `rc = 0` releases its object fields and frees its shell (C3.2 / C5)
+    -- H3.1 / Slice 40A: `@lean_native_dec_obj` handles both ST (`rc == c` release) and hosted 64-bit MT (`rc < 0`).
     emitLine s!"  call void @lean_native_dec_obj(ptr {objPtr}, i64 {count})"
+  else if st.optimized && hosted64 && isInc && count > 65536 then
+    emitLine s!"  call void @lean_native_inc(ptr {objPtr}, i64 {count})"
   else if st.optimized then
     let isNull ← freshTmp "rc_null"
     let chkTagLbl ← freshLabel "rc_tag"
@@ -1286,21 +1575,33 @@ def emitRefCountOp (isInc : Bool) (objVar : VarId) (count : Nat) : EmitM Unit :=
     let isPos ← freshTmp "rc_pos"
     let expPos ← freshTmp "rc_exp"
     let nextRc ← freshTmp "rc_next"
-    let updLine :=
+    let updBody :=
       if st.rcMode == .atomic then
         let rmwOp := if isInc then "add" else "sub"
         let ord := if isInc then "monotonic" else "acq_rel"
-        s!"{updLbl}:\n  {nextRc} = atomicrmw {rmwOp} ptr {objPtr}, i32 {count} {ord}, align 4\n  br label %{doneLbl}\n{doneLbl}:"
+        s!"{updLbl}:\n  {nextRc} = atomicrmw {rmwOp} ptr {objPtr}, i32 {count} {ord}, align 4\n  br label %{doneLbl}"
       else
-        let opStr := if isInc then "add nsw" else "sub nsw"
-        s!"{updLbl}:\n  {nextRc} = {opStr} i32 {rcVal}, {count}\n  store i32 {nextRc}, ptr {objPtr}, align 4\n  br label %{doneLbl}\n{doneLbl}:"
-    for line in [
-      s!"  {isNull} = icmp eq ptr {objPtr}, null\n  br i1 {isNull}, label %{doneLbl}, label %{chkTagLbl}",
-      s!"{chkTagLbl}:\n  {pInt} = ptrtoint ptr {objPtr} to i64\n  {tagBit} = and i64 {pInt}, 1\n  {isTagged} = icmp ne i64 {tagBit}, 0\n  br i1 {isTagged}, label %{doneLbl}, label %{chkLbl}",
-      s!"{chkLbl}:\n  {rcVal} = load i32, ptr {objPtr}, align 4\n  {isPos} = icmp sgt i32 {rcVal}, 0",
-      s!"  {expPos} = call i1 @llvm.expect.i1(i1 {isPos}, i1 true)\n  br i1 {expPos}, label %{updLbl}, label %{doneLbl}",
-      updLine
-    ] do emitLine line
+        let opStr := if isInc then (if hosted64 then "add" else "add nsw") else "sub nsw"
+        s!"{updLbl}:\n  {nextRc} = {opStr} i32 {rcVal}, {count}\n  store i32 {nextRc}, ptr {objPtr}, align 4\n  br label %{doneLbl}"
+    if hosted64 then
+      let coldLbl ← freshLabel "rc_cold"
+      let coldFn := if isInc then "@lean_native_inc" else "@lean_native_dec"
+      for line in [
+        s!"  {isNull} = icmp eq ptr {objPtr}, null\n  br i1 {isNull}, label %{doneLbl}, label %{chkTagLbl}",
+        s!"{chkTagLbl}:\n  {pInt} = ptrtoint ptr {objPtr} to i64\n  {tagBit} = and i64 {pInt}, 1\n  {isTagged} = icmp ne i64 {tagBit}, 0\n  br i1 {isTagged}, label %{doneLbl}, label %{chkLbl}",
+        s!"{chkLbl}:\n  {rcVal} = load i32, ptr {objPtr}, align 4\n  {isPos} = icmp sgt i32 {rcVal}, 0",
+        s!"  {expPos} = call i1 @llvm.expect.i1(i1 {isPos}, i1 true)\n  br i1 {expPos}, label %{updLbl}, label %{coldLbl}",
+        updBody,
+        s!"{coldLbl}:\n  call void {coldFn}(ptr {objPtr}, i64 {count})\n  br label %{doneLbl}\n{doneLbl}:"
+      ] do emitLine line
+    else
+      for line in [
+        s!"  {isNull} = icmp eq ptr {objPtr}, null\n  br i1 {isNull}, label %{doneLbl}, label %{chkTagLbl}",
+        s!"{chkTagLbl}:\n  {pInt} = ptrtoint ptr {objPtr} to i64\n  {tagBit} = and i64 {pInt}, 1\n  {isTagged} = icmp ne i64 {tagBit}, 0\n  br i1 {isTagged}, label %{doneLbl}, label %{chkLbl}",
+        s!"{chkLbl}:\n  {rcVal} = load i32, ptr {objPtr}, align 4\n  {isPos} = icmp sgt i32 {rcVal}, 0",
+        s!"  {expPos} = call i1 @llvm.expect.i1(i1 {isPos}, i1 true)\n  br i1 {expPos}, label %{updLbl}, label %{doneLbl}",
+        s!"{updBody}\n{doneLbl}:"
+      ] do emitLine line
   else
     let fn := if isInc then "@lean_native_inc" else "@lean_native_dec"
     emitLine s!"  call void {fn}(ptr {objPtr}, i64 {count})"
@@ -1511,12 +1812,16 @@ partial def emitCode (code : LNIRCode) (retTy : LNIRType)
         for (caseLbl, _, brCode) in labeledCases do
           let savedPtrs := (← get).ptrBindings
           let savedFacts := (← get).retainedFacts
+          let savedC64 := (← get).constU64Bindings
+          let savedCTup := (← get).constTupleBindings
           emitLine s!"{caseLbl}:"; emitCode brCode retTy loopAccTarget
-          modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts }
+          modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts, constU64Bindings := savedC64, constTupleBindings := savedCTup }
         let savedPtrs := (← get).ptrBindings
         let savedFacts := (← get).retainedFacts
+        let savedC64 := (← get).constU64Bindings
+        let savedCTup := (← get).constTupleBindings
         emitLine s!"{defLbl}:"; emitCode defaultBranch retTy loopAccTarget
-        modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts }
+        modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts, constU64Bindings := savedC64, constTupleBindings := savedCTup }
       else emitLetExpr dst ty val; killVarFacts dst; emitCode k retTy loopAccTarget
     | none =>
       let st ← get
@@ -1569,12 +1874,14 @@ partial def emitCode (code : LNIRCode) (retTy : LNIRType)
     emitLine s!"  br i1 {cBool}, label %{thenLbl}, label %{elseLbl}"
     let savedPtrs := (← get).ptrBindings
     let savedFacts := (← get).retainedFacts
+    let savedC64 := (← get).constU64Bindings
+    let savedCTup := (← get).constTupleBindings
     emitLine s!"{thenLbl}:"
     emitCode thenBranch retTy loopAccTarget
-    modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts }
+    modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts, constU64Bindings := savedC64, constTupleBindings := savedCTup }
     emitLine s!"{elseLbl}:"
     emitCode elseBranch retTy loopAccTarget
-    modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts }
+    modify fun s => { s with ptrBindings := savedPtrs, retainedFacts := savedFacts, constU64Bindings := savedC64, constTupleBindings := savedCTup }
   | .seqFor idxVar loVar hiVar accVar accInit _ stepBody k =>
     let loVal ← loadVarAsI64 loVar
     let hiVal ← loadVarAsI64 hiVar
@@ -1594,12 +1901,20 @@ partial def emitCode (code : LNIRCode) (retTy : LNIRType)
     emitLine s!"  br i1 {cmp}, label %{bodyLbl}, label %{exitLbl}"
     let savedPtrs := (← get).ptrBindings
     let savedFacts := (← get).retainedFacts
-    modify fun s => { s with retainedFacts := [] }
+    let savedC64 := (← get).constU64Bindings
+    let savedCTup := (← get).constTupleBindings
+    modify fun s => { s with
+      retainedFacts := []
+      constU64Bindings := s.constU64Bindings.filter (fun p => p.1 != accVar && p.1 != idxVar)
+      constTupleBindings := s.constTupleBindings.filter (fun p => p.1 != accVar && p.1 != idxVar)
+    }
     emitLine s!"{bodyLbl}:"
     emitCode stepBody retTy (some (accVar, latchLbl))
     modify fun s => {
       s with
       ptrBindings := savedPtrs.filter (·.1 != accVar)
+      constU64Bindings := savedC64.filter (fun p => p.1 != accVar && p.1 != idxVar)
+      constTupleBindings := savedCTup.filter (fun p => p.1 != accVar && p.1 != idxVar)
       retainedFacts := savedFacts.filter fun
         | .idxLt i n => i != accVar && i != idxVar && n != accVar && n != idxVar
         | .noOverflowAdd a b _ _ | .noOverflowSub a b _ _ | .noOverflowMul a b _ _ =>
@@ -1676,11 +1991,19 @@ partial def emitCode (code : LNIRCode) (retTy : LNIRType)
                 else if llvmRet == "i8" || llvmRet == "i16" || llvmRet == "i32" || llvmRet == "i64" then s!"  ret {llvmRet} 0"
                 else s!"  ret {llvmRet} zeroinitializer")
 
-/-- Emit an LLVM 18 function definition for a single `LNIRDecl`, parameterized by `IsaLevel`. -/
-def emitDeclLLVM (optimized : Bool) (d : LNIRDecl) (target : TargetArch := .x86_64)
-    (localScalarSigs : List (String × List LNIRType × LNIRType) := []) (isaOverride? : Option IsaLevel := none) : String :=
+/-- Emit an LLVM 18 function definition for a single `LNIRDecl` along with any emitted private
+    literal globals (C4) and referenced `RuntimeTable` shims (C5).
+    H3.4 (Slice 41, C2): `closureBoxedSym` wrappers with `arity > 16` emit stock `libleanshared`'s
+    single `lean_object**` (`ptr noundef %arg_arr`) parameter signature and load each argument from
+    `%arg_arr[idx]` at function entry. -/
+def emitDeclLLVMWithMeta (optimized : Bool) (d : LNIRDecl) (target : TargetArch := .x86_64)
+    (localScalarSigs : List (String × List LNIRType × LNIRType) := [])
+    (isaOverride? : Option IsaLevel := none)
+    (closureBoxedDecls : List String := [])
+    (declGlobalPrefix : String := "ln") : String × List String × List RuntimeShimAbi :=
   let fnSym := sanitizeSymbol d.name
   let retTypeStr := sigLLVMAttr target d.retTy ++ sigLLVMType target d.retTy
+  let usesArgArray := closureWrapperUsesArgArray d
   let isWordParam (id : VarId) : Bool :=
     match d.params.find? (·.id == id) with
     | some p => p.ty == .i64 || (p.ty == .usize && !target.isILP32)
@@ -1700,44 +2023,56 @@ def emitDeclLLVM (optimized : Bool) (d : LNIRDecl) (target : TargetArch := .x86_
       match d.params.find? (·.id == o) with
       | some p => match p.ty with | .sarray _ | .objPtr => true | _ => false
       | none => false
-  let paramSigs := d.params.map fun p =>
-    let rawPTy := sigLLVMType target p.ty
-    let pTy := if rawPTy == "void" then "ptr" else rawPTy
-    let zAttr := sigLLVMAttr target p.ty
-    let attrs :=
-      if pTy == "ptr" then
-        if optimized && !isCtorObjType p.ty then " noalias noundef" else " noundef"
-      else if pTy == "i8" || pTy == "i16" || pTy == "i32" || pTy == "i64" || pTy == "i256" || pTy == "double" then
-        " " ++ zAttr ++ "noundef"
-      else if zAttr != "" then " zeroext"
-      else ""
-    s!"{pTy}{attrs} %arg_v{p.id}"
-  let paramSigStr := String.intercalate ", " paramSigs
+  let paramSigStr :=
+    if usesArgArray then
+      "ptr noundef %arg_arr"
+    else
+      let paramSigs := d.params.map fun p =>
+        let rawPTy := sigLLVMType target p.ty
+        let pTy := if rawPTy == "void" then "ptr" else rawPTy
+        let zAttr := sigLLVMAttr target p.ty
+        let attrs :=
+          if pTy == "ptr" then
+            if optimized && !isCtorObjType p.ty then " noalias noundef" else " noundef"
+          else if pTy == "i8" || pTy == "i16" || pTy == "i32" || pTy == "i64" || pTy == "i256" || pTy == "double" then
+            " " ++ zAttr ++ "noundef"
+          else if zAttr != "" then " zeroext"
+          else ""
+        s!"{pTy}{attrs} %arg_v{p.id}"
+      String.intercalate ", " paramSigs
   let fnAttr := if optimized then "#0" else "#1"
+  let skipTuples := strLitOnlyTupleVars d
   let allVars := declSlotVars d
   let allocaLines := allVars.foldl (fun acc (vid, ty) =>
-    let sTy := slotLLVMType ty
-    let zeroVal := if sTy == "ptr" then "null" else if sTy == "i64" || sTy == "i256" then "0" else "zeroinitializer"
-    acc ++ [s!"  %slot_v{vid} = alloca {sTy}, align 8\n  store {sTy} {zeroVal}, ptr %slot_v{vid}, align 8"]
-  ) []
-  let storeArgLines := d.params.map fun p =>
-    let sigTy := sigLLVMType target p.ty
-    let sTy := slotLLVMType p.ty
-    if sigTy == "void" then
-      s!"  store {sTy} 0, ptr %slot_v{p.id}, align 8"
-    else if sigTy == "double" then
-      s!"  %arg_bc_v{p.id} = bitcast double %arg_v{p.id} to i64\n  store i64 %arg_bc_v{p.id}, ptr %slot_v{p.id}, align 8"
-    else if isNarrowSigType target p.ty then
-      let extLines :=
-        if p.ty == .i1 then
-          s!"  %arg_ext_v{p.id} = zext {sigTy} %arg_v{p.id} to i64\n  %arg_b_v{p.id} = and i64 %arg_ext_v{p.id}, 1\n  store i64 %arg_b_v{p.id}, ptr %slot_v{p.id}, align 8"
-        else
-          s!"  %arg_ext_v{p.id} = zext {sigTy} %arg_v{p.id} to i64\n  store i64 %arg_ext_v{p.id}, ptr %slot_v{p.id}, align 8"
-      extLines
-    else if p.ty == .i1 && sTy == "i64" then
-      s!"  %arg_b_v{p.id} = and i64 %arg_v{p.id}, 1\n  store i64 %arg_b_v{p.id}, ptr %slot_v{p.id}, align 8"
+    if skipTuples.contains vid then acc
     else
-      s!"  store {sTy} %arg_v{p.id}, ptr %slot_v{p.id}, align 8"
+      let sTy := slotLLVMType ty
+      let zeroVal := if sTy == "ptr" then "null" else if sTy == "i64" || sTy == "i256" then "0" else "zeroinitializer"
+      acc ++ [s!"  %slot_v{vid} = alloca {sTy}, align 8\n  store {sTy} {zeroVal}, ptr %slot_v{vid}, align 8"]
+  ) []
+  let storeArgLines :=
+    if usesArgArray then
+      (d.params.zipIdx).map fun (p, idx) =>
+        s!"  %arg_gep_v{p.id} = getelementptr inbounds ptr, ptr %arg_arr, i64 {idx}\n  %arg_v{p.id} = load ptr, ptr %arg_gep_v{p.id}, align 8\n  store ptr %arg_v{p.id}, ptr %slot_v{p.id}, align 8"
+    else
+      d.params.map fun p =>
+        let sigTy := sigLLVMType target p.ty
+        let sTy := slotLLVMType p.ty
+        if sigTy == "void" then
+          s!"  store {sTy} 0, ptr %slot_v{p.id}, align 8"
+        else if sigTy == "double" then
+          s!"  %arg_bc_v{p.id} = bitcast double %arg_v{p.id} to i64\n  store i64 %arg_bc_v{p.id}, ptr %slot_v{p.id}, align 8"
+        else if isNarrowSigType target p.ty then
+          let extLines :=
+            if p.ty == .i1 then
+              s!"  %arg_ext_v{p.id} = zext {sigTy} %arg_v{p.id} to i64\n  %arg_b_v{p.id} = and i64 %arg_ext_v{p.id}, 1\n  store i64 %arg_b_v{p.id}, ptr %slot_v{p.id}, align 8"
+            else
+              s!"  %arg_ext_v{p.id} = zext {sigTy} %arg_v{p.id} to i64\n  store i64 %arg_ext_v{p.id}, ptr %slot_v{p.id}, align 8"
+          extLines
+        else if p.ty == .i1 && sTy == "i64" then
+          s!"  %arg_b_v{p.id} = and i64 %arg_v{p.id}, 1\n  store i64 %arg_b_v{p.id}, ptr %slot_v{p.id}, align 8"
+        else
+          s!"  store {sTy} %arg_v{p.id}, ptr %slot_v{p.id}, align 8"
   let evmScratchLines :=
     if codeHasStorageOps d.body then
       ["  %evm_scratch_slot = alloca i256, align 8\n  %evm_scratch_val = alloca i256, align 8"]
@@ -1747,91 +2082,348 @@ def emitDeclLLVM (optimized : Bool) (d : LNIRDecl) (target : TargetArch := .x86_
   let declIsa := codegenRequires d targetIsa
   let (_, finalState) := (emitCode d.body d.retTy none).run {
     optimized, target, isa := declIsa, rcMode, localScalarSigs,
+    closureBoxedDecls, strLitSkipTuples := skipTuples, declGlobalPrefix,
     retainedFacts := initFacts, varTypes := allVars
   }
-  String.intercalate "\n" ([
+  let fnStr := String.intercalate "\n" ([
     s!"; LNIRDecl: {d.name} (assurance={d.assurance}, isGpuCand={d.isGpuCand}, rcMode={repr rcMode}, isaMask={declIsa.hwcapMask})",
     s!"define dso_local {retTypeStr} @{fnSym}({paramSigStr}) {fnAttr} \{\nentry:"
   ] ++ allocaLines ++ evmScratchLines ++ storeArgLines ++ finalState.lines ++ ["}"])
+  (fnStr, finalState.emittedGlobals, finalState.usedRuntimeShims)
+
+/-- Emit an LLVM 18 function definition for a single `LNIRDecl`, parameterized by `IsaLevel`. -/
+def emitDeclLLVM (optimized : Bool) (d : LNIRDecl) (target : TargetArch := .x86_64)
+    (localScalarSigs : List (String × List LNIRType × LNIRType) := []) (isaOverride? : Option IsaLevel := none) : String :=
+  let (fnStr, globals, _) := emitDeclLLVMWithMeta optimized d target localScalarSigs isaOverride?
+  if globals.isEmpty then fnStr
+  else String.intercalate "\n" globals ++ "\n\n" ++ fnStr
 
 /-- Slice 32: `extern_weak` declaration of Lean's `lean_dec_ref_cold`, resolved to `libleanshared`
     in hosted builds and `null` (fail-closed `@abort`) in standalone builds. -/
 def decRefColdDecl : String :=
   "declare extern_weak void @lean_dec_ref_cold(ptr)"
 
-/-- Slice 32: LLVM IR lines of `@lean_native_dec_obj(ptr %o, i64 %c)`.
-    When `rc == c` reaches 0, dispatches on byte 7 (`m_tag`):
+/-- Slice 40A (Batch 2C): `extern_weak` declaration of Lean's `lean_inc_ref_huge_n`, resolved to
+    `libleanshared` in hosted 64-bit builds and `null` (fail-closed `@abort`) in standalone builds;
+    never emitted on freestanding or ILP32 targets. -/
+def incRefHugeNDecl : String :=
+  "declare extern_weak void @lean_inc_ref_huge_n(ptr, i64)"
+
+/-- Slice 40A (Batch 2C): LLVM IR lines of `@lean_native_inc(ptr %obj, i64 %count)`.
+    On hosted 64-bit targets (`isILP32 = false`), implements pinned `v4.35.0` `lean.h:694-712`
+    `lean_inc_ref_n`:
+    * `%count == 0`, `null`, or tagged immediate → immediate return.
+    * `%count > 65536` (`LEAN_RC_INC_MAX = 0x10000`) → `@lean_inc_ref_huge_n` if linked, else `@abort()`.
+    * `m_rc > 0` (ST) → wrapping `add i32 %rc, %c32` (matches `lean.h:702` ST→sticky saturation).
+    * `m_rc <= 0`: unsigned `icmp ugt i32 %rc, -1879048192` (`LEAN_RC_STICKY = 0x90000000`) selects
+      unstuck MT objects (`atomicrmw sub ptr %obj, i32 %c32 monotonic`, matching `lean.h:706`) while
+      leaving persistent (`m_rc == 0`) and sticky (`INT_MIN..LEAN_RC_STICKY`) objects untouched.
+    On ILP32 targets, stays on the original ST-only path. -/
+def incFnLines (attr : String) (isILP32 : Bool := false) : List String :=
+  if isILP32 then [
+    s!"define weak_odr dso_local void @lean_native_inc(ptr %obj, i64 %count) {attr} \{",
+    "entry:\n  %is_null = icmp eq ptr %obj, null\n  br i1 %is_null, label %done, label %check",
+    "check:\n  %p_int = ptrtoint ptr %obj to i64\n  %tag = and i64 %p_int, 1\n  %is_scalar = icmp ne i64 %tag, 0\n  br i1 %is_scalar, label %done, label %upd",
+    "upd:\n  %rc = load i32, ptr %obj, align 4\n  %is_pos = icmp sgt i32 %rc, 0\n  br i1 %is_pos, label %do_inc, label %done",
+    "do_inc:\n  %c32 = trunc i64 %count to i32\n  %rc_prev = atomicrmw add ptr %obj, i32 %c32 monotonic, align 4\n  br label %done",
+    "done:\n  ret void\n}"
+  ] else [
+    s!"define weak_odr dso_local void @lean_native_inc(ptr %obj, i64 %count) {attr} \{",
+    "entry:",
+    "  %c_zero = icmp eq i64 %count, 0",
+    "  br i1 %c_zero, label %done, label %chk_null",
+    "chk_null:",
+    "  %is_null = icmp eq ptr %obj, null",
+    "  br i1 %is_null, label %done, label %check",
+    "check:",
+    "  %p_int = ptrtoint ptr %obj to i64",
+    "  %tag = and i64 %p_int, 1",
+    "  %is_scalar = icmp ne i64 %tag, 0",
+    "  br i1 %is_scalar, label %done, label %chk_huge",
+    "chk_huge:",
+    "  %is_huge = icmp ugt i64 %count, 65536",
+    "  br i1 %is_huge, label %huge, label %upd",
+    "huge:",
+    "  %has_huge = icmp ne ptr @lean_inc_ref_huge_n, null",
+    "  br i1 %has_huge, label %call_huge, label %fail_huge",
+    "call_huge:",
+    "  tail call void @lean_inc_ref_huge_n(ptr %obj, i64 %count)",
+    "  ret void",
+    "fail_huge:",
+    "  call void @abort()",
+    "  unreachable",
+    "upd:",
+    "  %rc = load i32, ptr %obj, align 4",
+    "  %c32 = trunc i64 %count to i32",
+    "  %is_pos = icmp sgt i32 %rc, 0",
+    "  br i1 %is_pos, label %do_inc, label %chk_mt",
+    "do_inc:",
+    "  %rc_st = add i32 %rc, %c32",
+    "  store i32 %rc_st, ptr %obj, align 4",
+    "  br label %done",
+    "chk_mt:",
+    "  %is_unstuck_mt = icmp ugt i32 %rc, -1879048192",
+    "  br i1 %is_unstuck_mt, label %do_mt_inc, label %done",
+    "do_mt_inc:",
+    "  %rc_prev = atomicrmw sub ptr %obj, i32 %c32 monotonic, align 4",
+    "  br label %done",
+    "done:",
+    "  ret void",
+    "}"
+  ]
+
+/-- Slice 40A (Batch 2C): LLVM IR lines of `@lean_native_dec(ptr %obj, i64 %count)`.
+    On hosted 64-bit targets (`isILP32 = false`), adds pre-loop `%count == 0` guard and full
+    pinned `v4.35.0` `lean.h` MT (`m_rc < 0`) support:
+    * Persistent (`m_rc == 0`) and sticky (`(uint32_t)m_rc <= LEAN_RC_STICKY_DROP = 0xA0000000`,
+      i.e., `icmp ule i32 %mr, -1610612736`) return immediately with zero atomic operations.
+    * Unstuck MT loops `%count` times performing `atomicrmw add ptr %obj, i32 1 acq_rel, align 4`;
+      when old `m_rc == -1` (the `-1 → 0` final release transition), restores `store i32 1, ptr %obj, align 4`
+      and delegates to `@lean_dec_ref_cold(ptr %obj)` (fail-closed `@abort()` if unlinked).
+    On ILP32 targets, stays on the original ST-only path. -/
+def decFnLines (attr : String) (isILP32 : Bool := false) : List String :=
+  if isILP32 then [
+    s!"define weak_odr dso_local void @lean_native_dec(ptr %obj, i64 %count) {attr} \{",
+    "entry:\n  %is_null = icmp eq ptr %obj, null\n  br i1 %is_null, label %done, label %check",
+    "check:\n  %p_int = ptrtoint ptr %obj to i64\n  %tag = and i64 %p_int, 1\n  %is_scalar = icmp ne i64 %tag, 0\n  br i1 %is_scalar, label %done, label %upd",
+    "upd:\n  %rc = load i32, ptr %obj, align 4\n  %is_pos = icmp sgt i32 %rc, 0\n  br i1 %is_pos, label %do_dec, label %done",
+    "do_dec:\n  %c32 = trunc i64 %count to i32\n  %rc_prev = atomicrmw sub ptr %obj, i32 %c32 acq_rel, align 4\n  br label %done",
+    "done:\n  ret void\n}"
+  ] else [
+    s!"define weak_odr dso_local void @lean_native_dec(ptr %obj, i64 %count) {attr} \{",
+    "entry:",
+    "  %c_zero = icmp eq i64 %count, 0",
+    "  br i1 %c_zero, label %done, label %chk_null",
+    "chk_null:",
+    "  %is_null = icmp eq ptr %obj, null",
+    "  br i1 %is_null, label %done, label %check",
+    "check:",
+    "  %p_int = ptrtoint ptr %obj to i64",
+    "  %tag = and i64 %p_int, 1",
+    "  %is_scalar = icmp ne i64 %tag, 0",
+    "  br i1 %is_scalar, label %done, label %upd",
+    "upd:",
+    "  %rc = load i32, ptr %obj, align 4",
+    "  %is_pos = icmp sgt i32 %rc, 0",
+    "  br i1 %is_pos, label %do_dec, label %mt_loop",
+    "do_dec:",
+    "  %c32 = trunc i64 %count to i32",
+    "  %rc_prev = atomicrmw sub ptr %obj, i32 %c32 acq_rel, align 4",
+    "  br label %done",
+    "mt_loop:",
+    "  %mi = phi i64 [ 0, %upd ], [ %mi1, %mt_next ]",
+    "  %mr = load atomic i32, ptr %obj monotonic, align 4",
+    "  %never_free = icmp ule i32 %mr, -1610612736",
+    "  br i1 %never_free, label %done, label %mt_step",
+    "mt_step:",
+    "  %mold = atomicrmw add ptr %obj, i32 1 acq_rel, align 4",
+    "  %was_last = icmp eq i32 %mold, -1",
+    "  br i1 %was_last, label %mt_free, label %mt_next",
+    "mt_free:",
+    "  store i32 1, ptr %obj, align 4",
+    "  %has_cold = icmp ne ptr @lean_dec_ref_cold, null",
+    "  br i1 %has_cold, label %call_cold, label %mt_abort",
+    "call_cold:",
+    "  call void @lean_dec_ref_cold(ptr %obj)",
+    "  br label %done",
+    "mt_abort:",
+    "  call void @abort()",
+    "  unreachable",
+    "mt_next:",
+    "  %mi1 = add nuw i64 %mi, 1",
+    "  %mmore = icmp ult i64 %mi1, %count",
+    "  br i1 %mmore, label %mt_loop, label %done",
+    "done:",
+    "  ret void",
+    "}"
+  ]
+
+/-- Slice 32 & Slice 40A (Batch 2C): LLVM IR lines of `@lean_native_dec_obj(ptr %o, i64 %c)`.
+    When ST `rc == c` reaches 0, dispatches on byte 7 (`m_tag`):
     * `m_tag ≤ 243` (`LeanMaxCtorTag` in `lean.h`): decrement object fields and call `@lean_native_free_obj`.
     * `m_tag > 243` (non-ctor runtime objects: `LeanPromise 244`, `Closure 245`, `Array 246`,
       `StructArray 247`, `ScalarArray`/`ByteArray 248`, `String 249`, `LeanMPZ 250`, …):
       restore `m_rc = 1` (`store i32 1, ptr %o, align 4`, satisfying `lean_dec_ref_cold`'s
       precondition even when `c > 1`) and delegate to `@lean_dec_ref_cold(ptr %o)` (fail-closed
-      `@abort` when no Lean runtime is linked). -/
-def decObjFnLines (attr : String) : List String := [
-  s!"define weak_odr dso_local void @lean_native_dec_obj(ptr %o, i64 %c) {attr} \{",
+      `@abort` when no Lean runtime is linked).
+    On hosted 64-bit targets (`isILP32 = false`), additionally guards `%c == 0` up front and handles
+    MT (`m_rc < 0`) objects via `LEAN_RC_STICKY_DROP` (`-1610612736`), `atomicrmw add ptr %o, i32 1 acq_rel`,
+    and `%non_ctor` (`store i32 1` + `@lean_dec_ref_cold`) on the `-1 → 0` transition.
+    On ILP32 targets (`isILP32 = true`), stays on the ST-only path. -/
+def decObjFnLines (attr : String) (isILP32 : Bool := false) : List String :=
+  if isILP32 then [
+    s!"define weak_odr dso_local void @lean_native_dec_obj(ptr %o, i64 %c) {attr} \{",
+    "entry:",
+    "  %nul = icmp eq ptr %o, null",
+    "  br i1 %nul, label %done, label %chk",
+    "chk:",
+    "  %pi = ptrtoint ptr %o to i64",
+    "  %tb = and i64 %pi, 1",
+    "  %imm = icmp ne i64 %tb, 0",
+    "  br i1 %imm, label %done, label %rc",
+    "rc:",
+    "  %r = load i32, ptr %o, align 4",
+    "  %pos = icmp sgt i32 %r, 0",
+    "  br i1 %pos, label %sub, label %done",
+    "sub:",
+    "  %cbig = icmp ugt i64 %c, 4294967295",
+    "  br i1 %cbig, label %over, label %cmp",
+    "cmp:",
+    "  %c32 = trunc i64 %c to i32",
+    "  %live = icmp ugt i32 %r, %c32",
+    "  br i1 %live, label %keep, label %last",
+    "keep:",
+    "  %nr = sub i32 %r, %c32",
+    "  store i32 %nr, ptr %o, align 4",
+    "  br label %done",
+    "last:",
+    "  %eq = icmp eq i32 %r, %c32",
+    "  br i1 %eq, label %rel, label %over",
+    "over:",
+    "  call void @abort()",
+    "  unreachable",
+    "rel:",
+    "  %tga = getelementptr inbounds i8, ptr %o, i64 7",
+    "  %t8 = load i8, ptr %tga, align 1",
+    "  %is_ctor = icmp ule i8 %t8, 243",
+    "  br i1 %is_ctor, label %ctor_rel, label %non_ctor",
+    "non_ctor:",
+    "  store i32 1, ptr %o, align 4",
+    "  %has_cold = icmp ne ptr @lean_dec_ref_cold, null",
+    "  br i1 %has_cold, label %call_cold, label %over",
+    "call_cold:",
+    "  call void @lean_dec_ref_cold(ptr %o)",
+    "  br label %done",
+    "ctor_rel:",
+    "  %ota = getelementptr inbounds i8, ptr %o, i64 6",
+    "  %n8 = load i8, ptr %ota, align 1",
+    "  %n = zext i8 %n8 to i64",
+    "  br label %loop",
+    "loop:",
+    "  %i = phi i64 [ 0, %ctor_rel ], [ %i1, %body ]",
+    "  %more = icmp ult i64 %i, %n",
+    "  br i1 %more, label %body, label %free",
+    "body:",
+    "  %w = shl i64 %i, 3",
+    "  %off = add i64 %w, 8",
+    "  %fa = getelementptr inbounds i8, ptr %o, i64 %off",
+    "  %f = load ptr, ptr %fa, align 8",
+    "  call void @lean_native_dec_obj(ptr %f, i64 1)",
+    "  %i1 = add i64 %i, 1",
+    "  br label %loop",
+    "free:",
+    "  call void @lean_native_free_obj(ptr %o)",
+    "  br label %done",
+    "done:",
+    "  ret void",
+    "}"
+  ] else [
+    s!"define weak_odr dso_local void @lean_native_dec_obj(ptr %o, i64 %c) {attr} \{",
+    "entry:",
+    "  %c0 = icmp eq i64 %c, 0",
+    "  br i1 %c0, label %done, label %chk_null",
+    "chk_null:",
+    "  %nul = icmp eq ptr %o, null",
+    "  br i1 %nul, label %done, label %chk",
+    "chk:",
+    "  %pi = ptrtoint ptr %o to i64",
+    "  %tb = and i64 %pi, 1",
+    "  %imm = icmp ne i64 %tb, 0",
+    "  br i1 %imm, label %done, label %rc",
+    "rc:",
+    "  %r = load i32, ptr %o, align 4",
+    "  %pos = icmp sgt i32 %r, 0",
+    "  br i1 %pos, label %sub, label %mt_loop",
+    "mt_loop:",
+    "  %mi = phi i64 [ 0, %rc ], [ %mi1, %mt_next ]",
+    "  %mr = load atomic i32, ptr %o monotonic, align 4",
+    "  %never_free = icmp ule i32 %mr, -1610612736",
+    "  br i1 %never_free, label %done, label %mt_step",
+    "mt_step:",
+    "  %mold = atomicrmw add ptr %o, i32 1 acq_rel, align 4",
+    "  %was_last = icmp eq i32 %mold, -1",
+    "  br i1 %was_last, label %non_ctor, label %mt_next",
+    "mt_next:",
+    "  %mi1 = add nuw i64 %mi, 1",
+    "  %mmore = icmp ult i64 %mi1, %c",
+    "  br i1 %mmore, label %mt_loop, label %done",
+    "sub:",
+    "  %cbig = icmp ugt i64 %c, 4294967295",
+    "  br i1 %cbig, label %over, label %cmp",
+    "cmp:",
+    "  %c32 = trunc i64 %c to i32",
+    "  %live = icmp ugt i32 %r, %c32",
+    "  br i1 %live, label %keep, label %last",
+    "keep:",
+    "  %nr = sub i32 %r, %c32",
+    "  store i32 %nr, ptr %o, align 4",
+    "  br label %done",
+    "last:",
+    "  %eq = icmp eq i32 %r, %c32",
+    "  br i1 %eq, label %rel, label %over",
+    "over:",
+    "  call void @abort()",
+    "  unreachable",
+    "rel:",
+    "  %tga = getelementptr inbounds i8, ptr %o, i64 7",
+    "  %t8 = load i8, ptr %tga, align 1",
+    "  %is_ctor = icmp ule i8 %t8, 243",
+    "  br i1 %is_ctor, label %ctor_rel, label %non_ctor",
+    "non_ctor:",
+    "  store i32 1, ptr %o, align 4",
+    "  %has_cold = icmp ne ptr @lean_dec_ref_cold, null",
+    "  br i1 %has_cold, label %call_cold, label %over",
+    "call_cold:",
+    "  call void @lean_dec_ref_cold(ptr %o)",
+    "  br label %done",
+    "ctor_rel:",
+    "  %ota = getelementptr inbounds i8, ptr %o, i64 6",
+    "  %n8 = load i8, ptr %ota, align 1",
+    "  %n = zext i8 %n8 to i64",
+    "  br label %loop",
+    "loop:",
+    "  %i = phi i64 [ 0, %ctor_rel ], [ %i1, %body ]",
+    "  %more = icmp ult i64 %i, %n",
+    "  br i1 %more, label %body, label %free",
+    "body:",
+    "  %w = shl i64 %i, 3",
+    "  %off = add i64 %w, 8",
+    "  %fa = getelementptr inbounds i8, ptr %o, i64 %off",
+    "  %f = load ptr, ptr %fa, align 8",
+    "  call void @lean_native_dec_obj(ptr %f, i64 1)",
+    "  %i1 = add i64 %i, 1",
+    "  br label %loop",
+    "free:",
+    "  call void @lean_native_free_obj(ptr %o)",
+    "  br label %done",
+    "done:",
+    "  ret void",
+    "}"
+  ]
+
+/-- H3.2 Batch 2B (Slice 38, C6): LLVM IR lines of `@lean_native_ctor_tag(ptr %o)` with a NULL
+    guard (`icmp eq ptr %o, null → ret i64 0`, matching `Eval.lean:446`) before inspecting the
+    tagged-immediate low bit or reading `m_tag` at byte offset `7`. -/
+def ctorTagFnLines (attr : String) : List String := [
+  s!"define weak_odr dso_local i64 @lean_native_ctor_tag(ptr %o) {attr} \{",
   "entry:",
-  "  %nul = icmp eq ptr %o, null",
-  "  br i1 %nul, label %done, label %chk",
-  "chk:",
+  "  %is_null = icmp eq ptr %o, null",
+  "  br i1 %is_null, label %null_ret, label %nonnull",
+  "null_ret:",
+  "  ret i64 0",
+  "nonnull:",
   "  %pi = ptrtoint ptr %o to i64",
   "  %tb = and i64 %pi, 1",
   "  %imm = icmp ne i64 %tb, 0",
-  "  br i1 %imm, label %done, label %rc",
-  "rc:",
-  "  %r = load i32, ptr %o, align 4",
-  "  %pos = icmp sgt i32 %r, 0",
-  "  br i1 %pos, label %sub, label %done",
-  "sub:",
-  "  %cbig = icmp ugt i64 %c, 4294967295",
-  "  br i1 %cbig, label %over, label %cmp",
-  "cmp:",
-  "  %c32 = trunc i64 %c to i32",
-  "  %live = icmp ugt i32 %r, %c32",
-  "  br i1 %live, label %keep, label %last",
-  "keep:",
-  "  %nr = sub i32 %r, %c32",
-  "  store i32 %nr, ptr %o, align 4",
-  "  br label %done",
-  "last:",
-  "  %eq = icmp eq i32 %r, %c32",
-  "  br i1 %eq, label %rel, label %over",
-  "over:",
-  "  call void @abort()",
-  "  unreachable",
-  "rel:",
-  "  %tga = getelementptr inbounds i8, ptr %o, i64 7",
-  "  %t8 = load i8, ptr %tga, align 1",
-  "  %is_ctor = icmp ule i8 %t8, 243",
-  "  br i1 %is_ctor, label %ctor_rel, label %non_ctor",
-  "non_ctor:",
-  "  store i32 1, ptr %o, align 4",
-  "  %has_cold = icmp ne ptr @lean_dec_ref_cold, null",
-  "  br i1 %has_cold, label %call_cold, label %over",
-  "call_cold:",
-  "  call void @lean_dec_ref_cold(ptr %o)",
-  "  br label %done",
-  "ctor_rel:",
-  "  %ota = getelementptr inbounds i8, ptr %o, i64 6",
-  "  %n8 = load i8, ptr %ota, align 1",
-  "  %n = zext i8 %n8 to i64",
-  "  br label %loop",
-  "loop:",
-  "  %i = phi i64 [ 0, %ctor_rel ], [ %i1, %body ]",
-  "  %more = icmp ult i64 %i, %n",
-  "  br i1 %more, label %body, label %free",
-  "body:",
-  "  %w = shl i64 %i, 3",
-  "  %off = add i64 %w, 8",
-  "  %fa = getelementptr inbounds i8, ptr %o, i64 %off",
-  "  %f = load ptr, ptr %fa, align 8",
-  "  call void @lean_native_dec_obj(ptr %f, i64 1)",
-  "  %i1 = add i64 %i, 1",
-  "  br label %loop",
-  "free:",
-  "  call void @lean_native_free_obj(ptr %o)",
-  "  br label %done",
-  "done:",
-  "  ret void",
+  "  br i1 %imm, label %box, label %heap",
+  "box:",
+  "  %u = lshr i64 %pi, 1",
+  "  ret i64 %u",
+  "heap:",
+  "  %a = getelementptr inbounds i8, ptr %o, i64 7",
+  "  %t8 = load i8, ptr %a, align 1",
+  "  %t = zext i8 %t8 to i64",
+  "  ret i64 %t",
   "}"
 ]
 
@@ -2081,16 +2673,6 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
       "compute.out:\n  %final.sum = phi i64 [ %initial.sum, %scalar.check ], [ %sum_next, %loop.body ]\n  %final.sumSq = phi i64 [ %initial.sumSq, %scalar.check ], [ %sumSq_next, %loop.body ]\n  %final.cnt = phi i64 [ %initial.cnt, %scalar.check ], [ %cnt_next, %loop.body ]\n  %mean = udiv i64 %final.sum, %final.cnt\n  %meanSq = udiv i64 %final.sumSq, %final.cnt\n  %sq = mul nuw i64 %mean, %mean\n  %gt = icmp ugt i64 %meanSq, %sq\n  %diff = sub i64 %meanSq, %sq\n  %var = select i1 %gt, i64 %diff, i64 0\n  %var_hi = shl i64 %var, 32\n  %mean_lo = and i64 %mean, 4294967295\n  %packed = or i64 %var_hi, %mean_lo\n  ret i64 %packed",
       "exit.zero:\n  ret i64 0\n}"
     ]
-  let mkRcFn (fnName lbl op : String) (isDec : Bool := false) : String :=
-    let ord := if isDec then "acq_rel" else "monotonic"
-    String.intercalate "\n" [
-      s!"define weak_odr dso_local void @{fnName}(ptr %obj, i64 %count) {attr} \{",
-      "entry:\n  %is_null = icmp eq ptr %obj, null\n  br i1 %is_null, label %done, label %check",
-      "check:\n  %p_int = ptrtoint ptr %obj to i64\n  %tag = and i64 %p_int, 1\n  %is_scalar = icmp ne i64 %tag, 0\n  br i1 %is_scalar, label %done, label %upd",
-      s!"upd:\n  %rc = load i32, ptr %obj, align 4\n  %is_pos = icmp sgt i32 %rc, 0\n  br i1 %is_pos, label %{lbl}, label %done",
-      s!"{lbl}:\n  %c32 = trunc i64 %count to i32\n  %rc_prev = atomicrmw {op} ptr %obj, i32 %c32 {ord}, align 4\n  br label %done",
-      "done:\n  ret void\n}"
-    ]
   let mkEnsureExclFn (fnName : String) (copyPayload : Bool) (elemShift : Nat := 3) : String :=
     let hdrBytes := sarrayDataByteOffset target
     let copyBytes := if copyPayload then "%total_bytes" else s!"{hdrBytes}"
@@ -2283,18 +2865,20 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
       "declare void @lean_native_evm_sload(ptr, ptr, ptr)\ndeclare void @lean_native_evm_sstore(ptr, ptr, ptr)\ndeclare i64 @lean_native_trm_matryoshka_parity_u64(i64)",
       (if target.isILP32 then "declare noalias ptr @malloc(i32 noundef)" else "declare noalias ptr @malloc(i64 noundef)") ++
         "\ndeclare void @free(ptr noundef)\ndeclare void @abort() noreturn nounwind\n" ++ decRefColdDecl ++
-        (if target.isILP32 then "" else "\n" ++ String.intercalate "\n" hostedAllocExternDecls) ++
+        (if target.isILP32 then "" else "\n" ++ incRefHugeNDecl ++ "\n" ++
+          String.intercalate "\n" hostedAllocExternDecls ++ "\n" ++
+          String.intercalate "\n" hostedLiteralExternDecls) ++
         "\ndeclare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg)"
     ],
     mkU256LimbOpFn "lean_native_u256_uadd_limbs" "uadd",
     mkU256LimbOpFn "lean_native_u256_usub_limbs" "usub",
-    mkRcFn "lean_native_inc" "do_inc" "add" false,
-    mkRcFn "lean_native_dec" "do_dec" "sub" true] ++
+    String.intercalate "\n" (incFnLines attr target.isILP32),
+    String.intercalate "\n" (decFnLines attr target.isILP32)] ++
     (if target.isILP32 then [] else [String.intercalate "\n" (allocRawFnLines attr)]) ++ [
     -- H3.2 Batch 2A (Slice 36): unified 3-priority `lean_alloc_ctor` & symmetric `lean_native_free_obj`.
     String.intercalate "\n" (allocCtorFnLines attr target.isILP32),
     String.intercalate "\n" (freeObjFnLines attr target.isILP32),
-    String.intercalate "\n" (decObjFnLines attr),
+    String.intercalate "\n" (decObjFnLines attr target.isILP32),
     s!"define weak_odr dso_local void @lean_native_ctor_set(ptr %o, i64 %i, ptr %v) {attr} \{\nentry:\n" ++
       "  %w = shl i64 %i, 3\n  %off = add i64 %w, 8\n  %a = getelementptr inbounds i8, ptr %o, i64 %off\n  store ptr %v, ptr %a, align 8\n  ret void\n}",
     s!"define weak_odr dso_local void @lean_native_ctor_set_scalar(ptr %o, i64 %i, i64 %v) {attr} \{\nentry:\n" ++
@@ -2304,10 +2888,7 @@ def emitRuntimeAndCAbiHelpers (optimized : Bool) (target : TargetArch := .x86_64
     s!"define weak_odr dso_local void @lean_native_ctor_set_tag(ptr %o, i64 %t) {attr} \{\nentry:\n" ++
       "  %a = getelementptr inbounds i8, ptr %o, i64 7\n  %t8 = trunc i64 %t to i8\n  store i8 %t8, ptr %a, align 1\n  ret void\n}",
     s!"define weak_odr dso_local void @lean_native_del_obj(ptr %o) {attr} \{\nentry:\n  call void @lean_native_free_obj(ptr %o)\n  ret void\n}",
-    s!"define weak_odr dso_local i64 @lean_native_ctor_tag(ptr %o) {attr} \{\nentry:\n" ++
-      "  %pi = ptrtoint ptr %o to i64\n  %tb = and i64 %pi, 1\n  %imm = icmp ne i64 %tb, 0\n  br i1 %imm, label %box, label %heap\n" ++
-      "box:\n  %u = lshr i64 %pi, 1\n  ret i64 %u\n" ++
-      "heap:\n  %a = getelementptr inbounds i8, ptr %o, i64 7\n  %t8 = load i8, ptr %a, align 1\n  %t = zext i8 %t8 to i64\n  ret i64 %t\n}",
+    String.intercalate "\n" (ctorTagFnLines attr),
     s!"define weak_odr dso_local ptr @lean_native_box_u64(i64 %val) {attr} \{\nentry:\n  %sh = shl i64 %val, 1\n  %tagged = or i64 %sh, 1\n  %p = inttoptr i64 %tagged to ptr\n  ret ptr %p\n}",
     s!"define weak_odr dso_local i64 @lean_native_unbox_u64(ptr %boxed) {attr} \{\nentry:\n  %i = ptrtoint ptr %boxed to i64\n  %v = lshr i64 %i, 1\n  ret i64 %v\n}",
     mkEnsureExclFn "lean_native_ensure_exclusive" true 3,
@@ -2696,7 +3277,8 @@ def isExternDecl (d : LNIRDecl) : Bool :=
   | _ => false
 
 def emitLLVMABIWrapperDecl (d : LNIRDecl) (target : TargetArch := .x86_64) : String :=
-  if isExternDecl d || !(d.params.all (fun p => isABIThunkableType p.ty)) || !(isABIThunkableType d.retTy) then ""
+  if isExternDecl d || closureWrapperUsesArgArray d ||
+      !(d.params.all (fun p => isABIThunkableType p.ty)) || !(isABIThunkableType d.retTy) then ""
   else
     let fnSym := sanitizeSymbol d.name
     let indexedParams := (List.range d.params.length).zip d.params
@@ -2776,10 +3358,28 @@ def findUnsupportedLLVMCall? (m : LNIRModule) (target : TargetArch := .x86_64) :
   let sigs := localScalarSigsOfModule m
   m.decls.findSome? fun d => (findUnsupportedLLVMCallInDecl sigs d target).map (d.name, ·)
 
-/-- H3.1 opt-in (`--allow-rc-adt-llvm`) leaf: the RC-ADT expressions the LLVM backend lowers —
-    `allocCtor` within the `lean_alloc_ctor` header limits, a `ptr`-typed `ctorGetObj`, and an
-    8-byte-slot `ctorGetScalar`; every other RC-ADT expression keeps its fail-closed name. -/
-def rcAdtLLVMLeafExpr? (ty : LNIRType) : LNIRExpr → Option String
+/-- H3.2 Batch 2B (Slice 38, C3 + C7): valid `.boxScalar` / `.unboxScalar` scalar class for
+    `target` in the LLVM RC-ADT gate:
+    * narrow tagged classes: `.i1`/`.i8`/`.i16` always; `.i32` only on non-ILP32 targets;
+    * heap-width classes: `.i64`/`.usize`/`.f64`/`.f32` only on hosted non-ILP32 CPU targets. -/
+def rcAdtBoxClassOk (target : TargetArch) : LNIRType → Bool
+  | .i1 | .i8 | .i16 => true
+  | .i32 => !target.isILP32
+  | .i64 | .usize | .f64 | .f32 =>
+    !target.isILP32 && !target.isFreestandingEmbedded && target != .nvptx64 && target != .hybridCpuGpu
+  | _ => false
+
+/-- H3.1 / H3.2 Batch 2B (Slice 38, C7) opt-in (`--allow-rc-adt-llvm`) leaf:
+    * `allocCtor` within the `lean_alloc_ctor` header limits (`tag ≤ 243`, `objs ≤ 255`,
+      `8 * scalars < 1024`, `slotLLVMType ty == "ptr"`),
+    * `ctorGetObj` into a `ptr` slot, `ctorGetScalar` into an `i64` slot, `isExclusive` into `i64`,
+    * `boxScalar` ONLY when dst slot is `ptr` and `rcAdtBoxClassOk target bty` (C3 + C7),
+    * `unboxScalar` ONLY when src slot in `vars` is `ptr`, dst slot is `i64`, and
+      `rcAdtBoxClassOk target bty` (C5 + C7).
+    Direct `lean_native_box_u64`/`unbox_u64` calls stay rejected in `findUnsupportedRcAdtLLVMInCode`. -/
+def rcAdtLLVMLeafExpr? (ty : LNIRType) (e : LNIRExpr)
+    (vars : List (VarId × LNIRType) := []) (target : TargetArch := .x86_64) : Option String :=
+  match e with
   | .allocCtor tag objs scalars =>
     let fits := tag ≤ 243 && objs.length ≤ 255 && 8 * scalars.length < 1024
     if fits && slotLLVMType ty == "ptr" then none else some "allocCtor"
@@ -2787,58 +3387,132 @@ def rcAdtLLVMLeafExpr? (ty : LNIRType) : LNIRExpr → Option String
   | .ctorGetScalar _ _ sty =>
     if slotLLVMType sty == "i64" && slotLLVMType ty == "i64" then none else some "ctorGetScalar"
   | .isExclusive _ => if slotLLVMType ty == "i64" then none else some "isExclusive"
-  | .boxScalar _ _ => some "boxScalar"
-  | .unboxScalar _ _ => some "unboxScalar"
+  | .boxScalar _ bty =>
+    if slotLLVMType ty == "ptr" && rcAdtBoxClassOk target bty then none else some "boxScalar"
+  | .unboxScalar srcVar bty =>
+    let srcIsPtr := match vars.lookup srcVar with
+      | some svTy => slotLLVMType svTy == "ptr"
+      | none => false
+    if srcIsPtr && slotLLVMType ty == "i64" && rcAdtBoxClassOk target bty then none else some "unboxScalar"
   | _ => if ty.containsHeapObject && slotLLVMType ty != "ptr" then some "rc_adt" else none
 
-/-- H3.1 opt-in body gate: RC-ADT leaf expressions plus `incRef`/`decRef`; calls keep the default
-    allowlist minus the heap-box helpers (`box`/`unbox_u64`) and `ensure_exclusive` on a
-    non-`sarray` (`vars`: decl slot types); heap-typed stores and loop carriers stay rejected. -/
-def findUnsupportedRcAdtLLVMInCode (sigs : List (String × List LNIRType × LNIRType))
-    (vars : List (VarId × LNIRType)) : LNIRCode → Option String
+/-- Syntactic check whether an `LNIRCode` block calls any `lean_native_rt_*` shim. -/
+def codeHasRuntimeShimCalls : LNIRCode → Bool
+  | .letBind _ _ (.call callee _ _ isExt) k =>
+    (!isExt && strHasPrefix callee "lean_native_rt_") || codeHasRuntimeShimCalls k
+  | .letBind _ _ _ k | .rawStore _ _ _ _ k | .incRef _ _ k | .decRef _ _ k | .parFor _ _ _ _ _ k =>
+    codeHasRuntimeShimCalls k
+  | .ite _ t e | .seqFor _ _ _ _ _ _ t e =>
+    codeHasRuntimeShimCalls t || codeHasRuntimeShimCalls e
+  | .ret _ | .unreachable => false
+
+/-- H3.1 / H3.4 (Slice 41, C1/C4/C5) opt-in body gate:
+    * RC-ADT leaf expressions plus `incRef`/`decRef`;
+    * C1: `lean_native_rt_alloc_closure` requires hosted 64-bit target, 3 args, `ptr` dst,
+      a statically known `constU64 funId`, and `closureBoxedSymLLVM funId ∈ closureBoxedDecls`;
+    * C4: `allocCtor 249` (string literal) and `allocCtor 250` (big-Nat literal) require hosted
+      64-bit target, empty `objs`, `ptr` dst, and statically extractable constant bytes/limbs
+      (rejecting arbitrary tag-249/250 raw ctors fail-closed);
+    * C5: every other `lean_native_rt_*` call is admitted strictly by `lookupRuntimeShimAbi?`
+      with exact arity and compatible return slot. -/
+def findUnsupportedRcAdtLLVMInCodeAux (sigs : List (String × List LNIRType × LNIRType))
+    (vars : List (VarId × LNIRType)) (target : TargetArch := .x86_64)
+    (closureBoxedDecls : List String := [])
+    (constU64s : List (VarId × UInt64) := [])
+    (constTuples : List (VarId × List VarId) := []) : LNIRCode → Option String
   | .letBind dst ty e k =>
     let isSarray (v : VarId) : Bool :=
       match vars.lookup v with
       | some (.sarray _) => true
       | _ => false
+    let c64' :=
+      match e with
+      | .scalar (.constU64 c) => (dst, c) :: constU64s.filter (·.1 != dst)
+      | _ => constU64s.filter (·.1 != dst)
+    let cTup' :=
+      match e with
+      | .mkTuple fs => (dst, fs) :: constTuples.filter (·.1 != dst)
+      | _ => constTuples.filter (·.1 != dst)
     let here := match e with
-      | .call fn args _ _ =>
+      | .allocCtor 249 objs scalars =>
+        if targetSupportsHostedRuntimeTable target && objs.isEmpty &&
+            (extractConstStrBytes? constU64s constTuples scalars).isSome &&
+            slotLLVMType ty == "ptr" then none
+        else some "allocCtor_str_tag249"
+      | .allocCtor 250 objs scalars =>
+        if targetSupportsHostedRuntimeTable target && objs.isEmpty &&
+            (extractConstBigNat? constU64s scalars).isSome &&
+            slotLLVMType ty == "ptr" then none
+        else some "allocCtor_bignat_tag250"
+      | .call fn args _ isExt =>
         if fn == "lean_native_box_u64" || fn == "lean_native_unbox_u64" then some fn
         else if fn == "lean_native_ensure_exclusive" && !args.all isSarray then some fn
         -- H3.1 (C4.2): stock-layout `oset`/`sset`/`setTag`/`del`/ctor-tag helpers
-        else if (rcAdtCtorCallSig? fn).any (·.length == args.length) then none
+        else if !isExt && (rcAdtCtorCallSig? fn).any (·.length == args.length) then none
+        -- H3.4 (Slice 41, C1): closure allocation requires a real boxed wrapper function pointer
+        else if !isExt && fn == "lean_native_rt_alloc_closure" then
+          match args with
+          | [funVar, _, _] =>
+            if targetSupportsHostedRuntimeTable target && slotLLVMType ty == "ptr" &&
+                ((constU64s.lookup funVar).any fun fid =>
+                  closureBoxedDecls.contains (closureBoxedSymLLVM fid.toNat)) then none
+            else some "closure_mfun_not_fnptr"
+          | _ => some "closure_mfun_not_fnptr"
+        -- H3.4 (Slice 41, C5): closed `RuntimeTable` shim gate (exact symbol, arity, return slot)
+        else if !isExt && strHasPrefix fn "lean_native_rt_" then
+          match lookupRuntimeShimAbi? target fn with
+          | some rtAbi =>
+            if rtAbi.sig.args.length == args.length && runtimeShimRetSlotOk ty rtAbi.sig.ret then none
+            else some fn
+          | none => some fn
         -- H3.1: a module-local call returning a ctor object (recursive heap ADTs)
-        else if isCtorObjType ty && sigs.any (fun (nm, pTys, r) =>
+        else if !isExt && isCtorObjType ty && sigs.any (fun (nm, pTys, r) =>
             nm == fn && pTys.length == args.length && isCtorObjType r) then none
         else findUnsupportedLLVMCallInCodeAux sigs (.letBind dst ty e .unreachable)
-      | _ => rcAdtLLVMLeafExpr? ty e
-    here <|> findUnsupportedRcAdtLLVMInCode sigs vars k
+      | _ => rcAdtLLVMLeafExpr? ty e vars target
+    here <|> findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls c64' cTup' k
   | .rawStore _ _ _ ety k =>
-    if ety.containsHeapObject then some "rc_adt" else findUnsupportedRcAdtLLVMInCode sigs vars k
-  | .incRef _ _ k | .decRef _ _ k => findUnsupportedRcAdtLLVMInCode sigs vars k
+    if ety.containsHeapObject then some "rc_adt"
+    else findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls constU64s constTuples k
+  | .incRef _ _ k | .decRef _ _ k =>
+    findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls constU64s constTuples k
   | .ite _ t e =>
-    findUnsupportedRcAdtLLVMInCode sigs vars t <|> findUnsupportedRcAdtLLVMInCode sigs vars e
-  | .seqFor _ _ _ _ _ aty body k =>
+    findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls constU64s constTuples t <|>
+      findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls constU64s constTuples e
+  | .seqFor idxVar _ _ accVar _ aty body k =>
+    let c64' := constU64s.filter (fun p => p.1 != accVar && p.1 != idxVar)
+    let cTup' := constTuples.filter (fun p => p.1 != accVar && p.1 != idxVar)
     if aty.containsHeapObject then some "rc_adt" else
-      findUnsupportedRcAdtLLVMInCode sigs vars body <|>
-        findUnsupportedRcAdtLLVMInCode sigs vars k
+      findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls c64' cTup' body <|>
+        findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls c64' cTup' k
   | .parFor _ _ _ ety _ k =>
-    if ety.containsHeapObject then some "rc_adt" else findUnsupportedRcAdtLLVMInCode sigs vars k
+    if ety.containsHeapObject then some "rc_adt"
+    else findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls constU64s constTuples k
   | .ret _ | .unreachable => none
 
-/-- H3.1 opt-in decl gate. A non-RC-ADT decl takes the default gate unchanged. An RC-ADT decl must
-    target a 64-bit CPU (the 8-byte-word ctor layout); its params and return may be ctor objects
-    (`objPtr`/`taggedPtr`, passed as `ptr`), so recursive and module-local calls move owned
-    objects across calls. Other heap-carrying signature types (tuples, arrays of objects) stay refused. -/
+/-- Backwards-compatible wrapper for `findUnsupportedRcAdtLLVMInCodeAux`. -/
+def findUnsupportedRcAdtLLVMInCode (sigs : List (String × List LNIRType × LNIRType))
+    (vars : List (VarId × LNIRType)) (target : TargetArch := .x86_64) (code : LNIRCode)
+    (closureBoxedDecls : List String := []) : Option String :=
+  findUnsupportedRcAdtLLVMInCodeAux sigs vars target closureBoxedDecls [] [] code
+
+/-- H3.1 / H3.4 (Slice 41, C1/C2/C4/C5) opt-in decl gate. A non-RC-ADT decl without runtime shims
+    takes the default gate unchanged. An RC-ADT decl must target a 64-bit CPU; its params and
+    return may be ctor objects (`objPtr`/`taggedPtr`, passed as `ptr`); boxed closure wrappers with
+    `arity > 16` must have all `isCtorObjType` params and return (`lean_object**` ABI, C2). -/
 def findUnsupportedRcAdtLLVMInDecl (localSigs : List (String × List LNIRType × LNIRType))
-    (d : LNIRDecl) (target : TargetArch := .x86_64) : Option String :=
+    (d : LNIRDecl) (target : TargetArch := .x86_64)
+    (closureBoxedDecls : List String := []) : Option String :=
   let sigOk (ty : LNIRType) : Bool := !ty.containsHeapObject || isCtorObjType ty
-  if !d.containsRcAdt then findUnsupportedLLVMCallInDecl localSigs d target
+  if !d.containsRcAdt && !codeHasRuntimeShimCalls d.body then findUnsupportedLLVMCallInDecl localSigs d target
   else if target.isILP32 || target == .nvptx64 || target == .hybridCpuGpu then some "rc_adt_target"
+  else if closureWrapperUsesArgArray d && !(d.params.all (isCtorObjType ·.ty) && isCtorObjType d.retTy) then
+    some "closure_wrapper_gt16_nonptr"
   else if !(d.params.all (sigOk ·.ty) && sigOk d.retTy) then
     some "rc_adt_signature"
   else
-    findUnsupportedRcAdtLLVMInCode localSigs (declSlotVars d) d.body <|> d.checkElemTypes localSigs
+    findUnsupportedRcAdtLLVMInCode localSigs (declSlotVars d) target d.body closureBoxedDecls <|>
+      d.checkElemTypes localSigs
 
 /-- H3.1 CLI opt-in flag (`--allow-rc-adt-llvm`); without it LLVM paths refuse RC-ADT (C5). -/
 def rcAdtLLVMOptIn (args : List String) : Bool := args.contains "--allow-rc-adt-llvm"
@@ -2851,12 +3525,18 @@ def rcAdtLLVMMisuse? (args : List String) : Option String :=
   if !rcAdtLLVMOptIn args || llvmOnly then none
   else some s!"[lean-native] --allow-rc-adt-llvm is only supported by LLVM emission via {cmds}"
 
-/-- LLVM emission gate: the default C5 refusal, or the H3.1 RC-ADT leaf when `allowRcAdt`. -/
+/-- Collect all defined `closureBoxedSym` wrapper names in `m`. -/
+def closureBoxedDeclsOfModule (m : LNIRModule) : List String :=
+  m.decls.filterMap fun d =>
+    if isClosureBoxedWrapperName d.name then some (sanitizeSymbol d.name) else none
+
+/-- LLVM emission gate: the default C5 refusal, or the H3.1/H3.4 RC-ADT leaf when `allowRcAdt`. -/
 def findUnsupportedLLVMCallWith? (allowRcAdt : Bool) (m : LNIRModule)
     (target : TargetArch := .x86_64) : Option (String × String) :=
   if !allowRcAdt then findUnsupportedLLVMCall? m target else
     let sigs := localScalarSigsOfModule m
-    m.decls.findSome? fun d => (findUnsupportedRcAdtLLVMInDecl sigs d target).map (d.name, ·)
+    let cDecls := closureBoxedDeclsOfModule m
+    m.decls.findSome? fun d => (findUnsupportedRcAdtLLVMInDecl sigs d target cDecls).map (d.name, ·)
 
 /-- Syntactic check whether an `LNIRCode` block calls any heap/runtime helper (`malloc`, boxing, CoW, or `extern`). -/
 def codeHasHeapRuntimeCalls : LNIRCode → Bool
@@ -2918,13 +3598,26 @@ def emitLLVMModule (optimized : Bool) (m : LNIRModule) (target : TargetArch := .
     s!"target triple = \"{cpuTriple target}\""
   ]
   let localScalarSigs := localScalarSigsOfModule m
-  let declStrs := m.decls.map (emitDeclLLVM optimized · target localScalarSigs isaOverride?)
+  let cDecls := closureBoxedDeclsOfModule m
+  let emitted := m.decls.zipIdx.map fun (d, idx) =>
+    emitDeclLLVMWithMeta optimized d target localScalarSigs isaOverride? cDecls s!"ln_d{idx}"
+  let declStrs := emitted.map (·.1)
+  let globalLines := emitted.foldl (fun acc (_, gs, _) => acc ++ gs) []
+  let shimDecls := emitted.foldl (fun (acc : List RuntimeShimAbi) (_, _, shims) =>
+    shims.foldl (fun a s =>
+      if runtimeShimAlreadyDeclared s || a.any (·.llvmCallee == s.llvmCallee) then a
+      else a ++ [s]) acc) []
+  let extraSections :=
+    if freestanding then []
+    else
+      (if shimDecls.isEmpty then [] else [String.intercalate "\n" (shimDecls.map runtimeShimLLVMDecl)]) ++
+      (if globalLines.isEmpty then [] else [String.intercalate "\n" globalLines])
   let abiWrapperStrs :=
     if optimized && !freestanding then (m.decls.map (emitLLVMABIWrapperDecl · target)).filter (!·.isEmpty)
     else []
   let runtimeStr := if freestanding then emitFreestandingIntrinsics else emitRuntimeAndCAbiHelpers optimized target
   let footer := emitMetadataFooter target isaOverride? wasmSimd128 freestanding
-  String.intercalate "\n\n" ([header, runtimeStr] ++ declStrs ++ abiWrapperStrs ++ [footer]) ++ "\n"
+  String.intercalate "\n\n" ([header, runtimeStr] ++ extraSections ++ declStrs ++ abiWrapperStrs ++ [footer]) ++ "\n"
 
 def emitLLVMBaseline (m : LNIRModule) (target : TargetArch := .x86_64)
     (isaOverride? : Option IsaLevel := none) (wasmSimd128 : Bool := false)
