@@ -2006,9 +2006,6 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.HybridFallbackBridge.verifyNmNativeResolution_rejects_init_in_lnir
   , ``LeanNative.Proofs.H3.HybridFallbackBridge.verifyNmNativeResolution_rejects_empty_native
   , ``LeanNative.Proofs.H3.HybridFallbackBridge.verifyNmNativeResolution_ok_witness
-  ]
-
-#guard auditedTheoremNames.length == 2025
   -- H3.5-P1a Certified Code-Level CodeRewriteCert soundness (17 theorems)
   , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.incMerge_sound
   , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.immElide_sound
@@ -2110,7 +2107,7 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.applyRewriteCertCode_sound
   ]
 
-#guard auditedTheoremNames.length == 1930
+#guard auditedTheoremNames.length == 2120
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

@@ -151,8 +151,8 @@ elab "#verify_cert_theorem_refs" : command => do
 
 /-! ## Exact Registry Counts & Canonical Fixes -/
 
-#guard verifiedTheoremRegistry.length == 1131
-#guard verifiedTheoremRegistry.eraseDups.length == 1131
+#guard verifiedTheoremRegistry.length == 1321
+#guard verifiedTheoremRegistry.eraseDups.length == 1321
 #guard isRegisteredTheoremName ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str == true
 #guard isRegisteredTheoremName ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound == true
 #guard isRegisteredTheoremName ``LeanNative.Proofs.rewriteCodeVerified_refines == true
