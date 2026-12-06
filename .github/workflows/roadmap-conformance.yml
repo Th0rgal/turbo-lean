@@ -19,6 +19,7 @@ env:
   # not read it (an empty value disables it), or modules come back cached, not compiled.
   TURBO_LEAN_REMOTE_CACHE: ""
   TURBO_LEAN_REMOTE_TOKEN: ""
+  LAKE_ARTIFACT_CACHE: "false"
 
 jobs:
   impact:
