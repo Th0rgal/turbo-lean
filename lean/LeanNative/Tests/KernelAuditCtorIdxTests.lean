@@ -141,4 +141,74 @@ inductive KAShardT7 (α : Type u) : Nat → Type u
   unless failures.isEmpty do
     throwError s!"KernelAuditCtorIdxTests failures:\n{String.intercalate "\n" failures}"
 
+-- StatementHash layer (`TurboLean.StatementHash.shouldReportUnsafeDecl` /
+-- `shouldReportImplementedBy`, used by `pr-verify`'s `--base` policy gate):
+-- verify genuine non-`Prop` derived `ctorIdx` / `ctorIdx._impl` pairs are exempted while
+-- forged `Prop` and forged non-`Prop` pairs are still flagged.
+#eval show Lean.CoreM Unit from do
+  let env ← Lean.getEnv
+  let mut failures : List String := []
+  let c := ``PinC.ctorIdx
+  let cImpl := Lean.Name.mkStr c "_impl"
+  match env.find? cImpl with
+  | some cImplInfo =>
+    if TurboLean.StatementHash.shouldReportUnsafeDecl env none cImplInfo then
+      failures := failures ++ ["StatementHash: genuine PinC.ctorIdx._impl must be exempted from unsafe_decls"]
+  | none =>
+    failures := failures ++ ["StatementHash: expected PinC.ctorIdx._impl in environment"]
+  if TurboLean.StatementHash.shouldReportImplementedBy env none c then
+    failures := failures ++ ["StatementHash: genuine PinC.ctorIdx must be exempted from implemented_by"]
+
+  let elabEnv (src : String) : IO Environment := do
+    let baseState := Lean.Elab.Command.mkState env {} {}
+    let (_, _, _, _, errs, _, _, _, _, _, finalSt) ←
+      runCommandsFromState baseState src "<stmt-hash-ctoridx-test>"
+    if finalSt.messages.hasErrors then
+      throw <| IO.userError s!"failed to elaborate test shard: {errs}"
+    return finalSt.env
+
+  -- Forged `Prop` inductive `ctorIdx` / `ctorIdx._impl` pair must STILL be flagged.
+  let envProp ← elabEnv "inductive SHPinP : Prop | mk
+unsafe def SHPinP.ctorIdx._impl : SHPinP → Nat := fun _ => 0
+@[implemented_by SHPinP.ctorIdx._impl] def SHPinP.ctorIdx : SHPinP → Nat := fun _ => 0"
+  match envProp.find? `SHPinP.ctorIdx._impl with
+  | some info =>
+    unless TurboLean.StatementHash.shouldReportUnsafeDecl envProp none info do
+      failures := failures ++ ["StatementHash: forged Prop SHPinP.ctorIdx._impl must be flagged in unsafe_decls"]
+  | none =>
+    failures := failures ++ ["StatementHash: missing elaborated SHPinP.ctorIdx._impl"]
+  unless TurboLean.StatementHash.shouldReportImplementedBy envProp none `SHPinP.ctorIdx do
+    failures := failures ++ ["StatementHash: forged Prop SHPinP.ctorIdx must be flagged in implemented_by"]
+
+  -- Forged 2-ctor non-`Prop` pair (`genCtorIdx false`) with arbitrary unsafe body must STILL be flagged.
+  let envForged ← elabEnv "set_option genCtorIdx false in
+inductive SHPinF | a | b
+unsafe def SHPinF.ctorIdx._impl : SHPinF → Nat := fun _ => 42
+@[implemented_by SHPinF.ctorIdx._impl] def SHPinF.ctorIdx : SHPinF → Nat := fun _ => 0"
+  match envForged.find? `SHPinF.ctorIdx._impl with
+  | some info =>
+    unless TurboLean.StatementHash.shouldReportUnsafeDecl envForged none info do
+      failures := failures ++ ["StatementHash: forged 2-ctor SHPinF.ctorIdx._impl must be flagged in unsafe_decls"]
+  | none =>
+    failures := failures ++ ["StatementHash: missing elaborated SHPinF.ctorIdx._impl"]
+  unless TurboLean.StatementHash.shouldReportImplementedBy envForged none `SHPinF.ctorIdx do
+    failures := failures ++ ["StatementHash: forged 2-ctor SHPinF.ctorIdx must be flagged in implemented_by"]
+
+  -- Genuine universe-polymorphic parameterized & indexed 2-ctor inductive must be exempted.
+  let envGen ← elabEnv "universe u
+inductive SHPinT (α : Type u) : Nat → Type u
+  | a (x : α) : SHPinT α 0
+  | b : SHPinT α 1"
+  match envGen.find? `SHPinT.ctorIdx._impl with
+  | some info =>
+    if TurboLean.StatementHash.shouldReportUnsafeDecl envGen none info then
+      failures := failures ++ ["StatementHash: genuine SHPinT.ctorIdx._impl must be exempted from unsafe_decls"]
+  | none =>
+    failures := failures ++ ["StatementHash: missing elaborated SHPinT.ctorIdx._impl"]
+  if TurboLean.StatementHash.shouldReportImplementedBy envGen none `SHPinT.ctorIdx then
+    failures := failures ++ ["StatementHash: genuine SHPinT.ctorIdx must be exempted from implemented_by"]
+
+  unless failures.isEmpty do
+    throwError s!"StatementHash CtorIdx tests failed:\n{String.intercalate "\n" failures}"
+
 end LeanNative.Tests.KernelAuditCtorIdxTests
