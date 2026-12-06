@@ -2179,13 +2179,16 @@ use super::*;
         let dir =
             std::env::temp_dir().join(format!("turbo_eval_options_{}", crate::pack::next_tmp_id()));
         let store = TurboStore::open(Some(&dir))?;
+        let empty_lp = dir.join("empty_lean_path");
+        fs::create_dir_all(&empty_lp)?;
+        let empty_lp_str = empty_lp.to_string_lossy().to_string();
         let source = "#eval 17305\n";
         let file_name = dir.join("Cached.lean").to_string_lossy().to_string();
         let cwd = std::env::current_dir()?.to_string_lossy().to_string();
         let (imports_csv, _) = split_shard_for_zygote(source);
         let context = resolve_zygote_context(
             "test",
-            "",
+            &empty_lp_str,
             &std::collections::HashMap::new(),
             Path::new("/no-lean-needed"),
             &imports_csv,
@@ -2211,7 +2214,7 @@ use super::*;
                 &std::collections::HashMap::new(),
                 Path::new("/no-lean-needed"),
                 "test",
-                "",
+                &empty_lp_str,
                 source,
                 Some(&file_name),
                 1000,
@@ -2219,7 +2222,10 @@ use super::*;
             )
         };
         let cached = eval(&[])?.expect("fixture must hit the empty-option cache");
-        assert!(cached.ok && cached.env_cache_hit && cached.prefix_cache_hit);
+        assert!(
+            cached.ok && cached.env_cache_hit && cached.prefix_cache_hit,
+            "expected empty-option cache hit: {cached:?}"
+        );
         assert_eq!(cached.stdout, reply.stdout);
         for invalid in ["--plugin=bad.so", "--json", "-q", " -DautoImplicit=false "] {
             let rejected =

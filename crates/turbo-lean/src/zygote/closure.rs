@@ -2056,8 +2056,23 @@ pub(super) fn compute_lean_path_lake_inputs_digest(
             for part in effective_lean_path.split(':').filter(|p| !p.is_empty()) {
                 // Walk every ancestor without an arbitrary depth cap so deeply nested custom
                 // `buildDir` / `leanLibDir` layouts still resolve their enclosing package root.
+                // Skip Lake-managed dependencies under `<workspace>/.lake/packages/<dep>` when
+                // `<workspace>` itself has a Lake config: Lake builds dependencies under the
+                // enclosing workspace's toolchain (and `resolve_project_config(<workspace>)`
+                // already covers every `dep_pkg`), whereas treating `<dep>` as a standalone root
+                // evaluates `<dep>`'s own potentially-older `lean-toolchain` and custom targets.
                 for anc in Path::new(part).ancestors() {
                     if !crate::lake_build::has_lake_config(anc) {
+                        continue;
+                    }
+                    let is_managed_dep = anc
+                        .parent()
+                        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("packages"))
+                        .and_then(|p| p.parent())
+                        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some(".lake"))
+                        .and_then(|p| p.parent())
+                        .is_some_and(crate::lake_build::has_lake_config);
+                    if is_managed_dep {
                         continue;
                     }
                     record_workspace(anc);
@@ -2333,6 +2348,56 @@ mod snapshot_tests {
         assert_eq!(cwd_only, proj_only, "caller cwd fallback matches project dir");
         let (empty_lp, _) = digest("", &env_proj);
         assert_eq!(empty_lp, proj_only, "empty LEAN_PATH still names the project inputs");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lake_inputs_digest_skips_dot_lake_packages_dep_as_standalone_root() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "turbo_zcl_managed_dep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let root = base.join("root");
+        let dep = root.join(".lake/packages/old-dep");
+        fs::create_dir_all(root.join(".lake/build/lib/lean")).unwrap();
+        fs::create_dir_all(dep.join(".lake/build/lib/lean")).unwrap();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            root.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\ninput_dir smokeSources where\n  path := \"Data\"\n  filter := .extension \"sol\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.submodules `Smoke]\n  needs := #[smokeSources]\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/a.sol"), "contract Root {}").unwrap();
+        // Dependency inside `.lake/packages/` has an older/missing toolchain and an unmaterialized
+        // custom target that would fail closed if treated as a standalone root workspace.
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v0.0.0-nonexistent\n").unwrap();
+        fs::write(
+            dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage olddep\ntarget shim_o pkg : System.FilePath := do\n  return pkg.buildDir / \"c\" / \"shim.o\"\n",
+        )
+        .unwrap();
+        let lp = format!(
+            "{}:{}",
+            root.join(".lake/build/lib/lean").display(),
+            dep.join(".lake/build/lib/lean").display()
+        );
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let (combined, uncacheable) =
+            compute_lean_path_lake_inputs_digest(&lp, &std::collections::HashMap::new());
+        assert!(
+            !uncacheable,
+            "Lake-managed dep under `.lake/packages/` must resolve to enclosing root: {combined}"
+        );
+        assert_eq!(
+            combined.split(',').filter(|s| !s.is_empty()).count(),
+            1,
+            "only enclosing root workspace tag should be recorded: {combined}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
