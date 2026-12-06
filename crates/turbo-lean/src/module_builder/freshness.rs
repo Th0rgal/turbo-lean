@@ -2133,6 +2133,17 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !st_out.status.success() {
             return Some(false);
         }
+        let build_dir_rel: Option<PathBuf> = pkg_opt.and_then(|pkg| {
+            let mut norm = PathBuf::new();
+            for comp in pkg.build_dir.components() {
+                match comp {
+                    std::path::Component::Normal(c) => norm.push(c),
+                    std::path::Component::CurDir => {}
+                    _ => return None,
+                }
+            }
+            (!norm.as_os_str().is_empty()).then_some(norm)
+        });
         let entries = st_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
         for rec in entries {
             if rec.len() < 4 {
@@ -2145,6 +2156,16 @@ pub(crate) fn is_clean_pinned_git_checkout(
             let rel = Path::new(rel_str);
             if xy.contains(&b'R') || xy.contains(&b'C') {
                 return Some(false);
+            }
+            // Untracked non-`.lean` build artifacts inside this package's own Lake build directory
+            // (e.g. `.lake/build/lib/lean/...` when a pinned dep has no `.gitignore`) are outputs
+            // produced by building the dependency, never dirty source modifications. Tracked or
+            // modified files (even inside `.lake/build`) and any `.lean` files still fail closed.
+            if xy == b"??"
+                && build_dir_rel.as_ref().is_some_and(|bd| rel.starts_with(bd))
+                && rel.extension().and_then(|e| e.to_str()) != Some("lean")
+            {
+                continue;
             }
             if !allowed_gitlinks.iter().any(|gl| gl == rel) {
                 return Some(false);

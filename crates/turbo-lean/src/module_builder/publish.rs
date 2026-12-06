@@ -5339,9 +5339,27 @@ pub(crate) fn build_project_modules_native_with_options(
     // Tracks every module with unverified on-disk artifacts (compiled, freshly materialized,
     // or dispatched to compile) so any ancestor audit failure rolls back all speculative outputs.
     let mut unverified_published_mods: HashSet<String> = HashSet::new();
-    // Modules whose speculative unlock descends from an unverified `WarmAdopted` module
-    // (which has a non-fatal fallback to compile); we avoid speculative compiles beneath them.
+    // Modules whose speculative unlock descends from an unverified `WarmAdopted` or `CasRestored`
+    // module (or a `WarmAdopted` fallback recompile before it passes audit); we avoid speculative
+    // compiles beneath them so dependents never start before the ancestor passes audit.
     let mut warm_spec_tainted: HashSet<String> = HashSet::new();
+    let max_lakefile_mtime = std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .flat_map(|pkg| {
+            [
+                "lakefile.lean",
+                "lakefile.toml",
+                "lake-manifest.json",
+                "lean-toolchain",
+            ]
+            .into_iter()
+            .filter_map(|name| {
+                fs::metadata(pkg.pkg_root.join(name))
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
+        })
+        .max();
     let remote_cache_url = crate::pack::resolve_remote_cache_url();
     let remote_cache_token = crate::pack::resolve_remote_cache_token();
     let mut remote_manifest_cache: Option<crate::pack::DeltaManifest> = None;
@@ -5737,6 +5755,15 @@ pub(crate) fn build_project_modules_native_with_options(
                                     if !validate_materialized_module_artifacts(node, preserve_lake) {
                                         return false;
                                     }
+                                    if let Some(lm) = max_lakefile_mtime {
+                                        if fs::metadata(&node.olean_path)
+                                            .and_then(|m| m.modified())
+                                            .ok()
+                                            .is_none_or(|om| om < lm)
+                                        {
+                                            return false;
+                                        }
+                                    }
                                     if !node.needs_c
                                         && fs::symlink_metadata(&node.c_path).is_ok()
                                     {
@@ -5882,13 +5909,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     probe_olean_digests.insert(mod_name.clone(), dig.clone());
                                     probe_tier_digests.insert(mod_name.clone(), cas_tiers);
                                     spec_unlocked.insert(mod_name.clone());
-                                    if node
-                                        .direct_dag_deps
-                                        .iter()
-                                        .any(|d| warm_spec_tainted.contains(d))
-                                    {
-                                        warm_spec_tainted.insert(mod_name.clone());
-                                    }
+                                    warm_spec_tainted.insert(mod_name.clone());
                                     if let Some(deps) = dependents.get(&mod_name) {
                                         for dep_child in deps {
                                             if let Some(sdeg) = spec_in_degree.get_mut(dep_child) {
@@ -6588,7 +6609,9 @@ pub(crate) fn build_project_modules_native_with_options(
                                         }
                                         probe_olean_digests.remove(&mod_name);
                                         probe_tier_digests.remove(&mod_name);
-                                        warm_spec_tainted.remove(&mod_name);
+                                        // Keep `mod_name` tainted across fallback recompilation until
+                                        // its rebuilt `.olean` passes in-kernel audit (`module_accepted`).
+                                        warm_spec_tainted.insert(mod_name.clone());
                                         for d in &to_invalidate {
                                             probe_olean_digests.remove(d);
                                             probe_tier_digests.remove(d);
