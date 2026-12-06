@@ -525,37 +525,89 @@ pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<Str
     Ok(pre_digest)
 }
 
-/// Structural validator for `LNIR_WIRE_V1` wire strings matching `LeanNative/IR/Codec.lean`'s
-/// exact token grammar so malformed wire payloads fail closed BEFORE reaching any external
-/// `lean-native-core` binary (including older binaries that silently fell back to canonical).
-pub(crate) fn is_valid_lnir_wire_str(s: &str) -> bool {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LnirWireParseError {
+    InvalidWire,
+    UnsupportedAssuranceLevelDecl,
+}
+
+impl LnirWireParseError {
+    fn as_error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidWire => "invalid_lnir_wire",
+            Self::UnsupportedAssuranceLevelDecl => "unsupported_assurance_level_decl",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedLnirWire {
+    /// Canonical wire string ready to send to `<lean-native-core> worker`
+    /// (unwrapped from JSON `{"wire": "..."}` when wrapped).
+    pub canonical_wire: String,
+    /// Decoded module name (from `LNIR_WIRE_V1|<hex_mod>|...` or known short name).
+    pub module_name: Option<String>,
+    /// Decoded declaration names from `LNIR_WIRE_V1` (empty for short aliases).
+    pub decl_names: Vec<String>,
+    /// True when the wire is an explicit `LNIR_WIRE_V1|...` module payload.
+    pub is_custom_wire: bool,
+}
+
+/// Structural parser and normalizer for `LNIR_WIRE_V1` wire strings matching
+/// `LeanNative/IR/Codec.lean`'s exact token grammar and `Worker.lean`'s `A_L0` rejection
+/// (`unsupported_assurance_level_decl`). Unwraps JSON-wrapped `{"wire": "LNIR_WIRE_V1|..."}`
+/// strings to their canonical inner `LNIR_WIRE_V1|...` string and extracts module/decl provenance.
+pub(crate) fn parse_and_normalize_lnir_wire_str(
+    s: &str,
+) -> std::result::Result<ParsedLnirWire, LnirWireParseError> {
     let trimmed = s.trim();
-    if matches!(
-        trimmed,
-        "canonical"
-            | "LeanNative.Benchmarks.Canonical"
-            | "fastcheck"
-            | "LeanNative.FastCheck.Sample"
-    ) {
-        return true;
+    match trimmed {
+        "canonical" | "LeanNative.Benchmarks.Canonical" => {
+            return Ok(ParsedLnirWire {
+                canonical_wire: trimmed.to_string(),
+                module_name: Some("LeanNative.Benchmarks.Canonical".to_string()),
+                decl_names: Vec::new(),
+                is_custom_wire: false,
+            });
+        }
+        "fastcheck" | "LeanNative.FastCheck.Sample" => {
+            return Ok(ParsedLnirWire {
+                canonical_wire: trimmed.to_string(),
+                module_name: Some("LeanNative.FastCheck.Sample".to_string()),
+                decl_names: Vec::new(),
+                is_custom_wire: false,
+            });
+        }
+        _ => {}
     }
     if trimmed.starts_with('{') {
         let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(trimmed)
         else {
-            return false;
+            return Err(LnirWireParseError::InvalidWire);
         };
         let Some(inner) = obj.get("wire").and_then(|v| v.as_str()) else {
-            return false;
+            return Err(LnirWireParseError::InvalidWire);
         };
-        return is_valid_lnir_wire_v1_tokens(inner);
+        return parse_lnir_wire_v1_tokens(inner);
     }
-    is_valid_lnir_wire_v1_tokens(trimmed)
+    parse_lnir_wire_v1_tokens(trimmed)
 }
 
-fn is_valid_lnir_wire_v1_tokens(raw: &str) -> bool {
+/// Structural validator for `LNIR_WIRE_V1` wire strings matching `LeanNative/IR/Codec.lean`'s
+/// exact token grammar so malformed wire payloads fail closed BEFORE reaching any external
+/// `lean-native-core` binary (including older binaries that silently fell back to canonical).
+#[cfg(test)]
+pub(crate) fn is_valid_lnir_wire_str(s: &str) -> bool {
+    parse_and_normalize_lnir_wire_str(s).is_ok()
+}
+
+fn parse_lnir_wire_v1_tokens(
+    raw: &str,
+) -> std::result::Result<ParsedLnirWire, LnirWireParseError> {
     struct Cursor<'a> {
         toks: Vec<&'a str>,
         pos: usize,
+        saw_unsupported_assurance: bool,
     }
     impl<'a> Cursor<'a> {
         fn next(&mut self) -> Option<&'a str> {
@@ -588,10 +640,10 @@ fn is_valid_lnir_wire_v1_tokens(raw: &str) -> bool {
                 _ => None,
             }
         }
-        fn hex_str(&mut self) -> Option<()> {
+        fn hex_str(&mut self) -> Option<String> {
             let t = self.next()?;
             if t == "_" {
-                return Some(());
+                return Some(String::new());
             }
             let bytes = t.as_bytes();
             if bytes.is_empty() || bytes.len() % 2 != 0 {
@@ -603,8 +655,7 @@ fn is_valid_lnir_wire_v1_tokens(raw: &str) -> bool {
                 let lo = (pair[1] as char).to_digit(16)?;
                 decoded.push(((hi << 4) | lo) as u8);
             }
-            std::str::from_utf8(&decoded).ok()?;
-            Some(())
+            String::from_utf8(decoded).ok()
         }
         fn nat_list(&mut self) -> Option<()> {
             let n = self.nat()?;
@@ -844,13 +895,16 @@ fn is_valid_lnir_wire_v1_tokens(raw: &str) -> bool {
                 _ => None,
             }
         }
-        fn decl(&mut self, depth: usize) -> Option<()> {
+        fn decl(&mut self, depth: usize) -> Option<String> {
             if self.next()? != "D_decl" {
                 return None;
             }
-            self.hex_str()?;
+            let decl_name = self.hex_str()?;
             match self.next()? {
-                "A_L0" | "A_L1" | "A_L2" | "A_L3" | "A_L4" | "A_TEST" => {}
+                "A_L0" => {
+                    self.saw_unsupported_assurance = true;
+                }
+                "A_L1" | "A_L2" | "A_L3" | "A_L4" | "A_TEST" => {}
                 _ => return None,
             }
             self.bool_tok()?;
@@ -876,32 +930,74 @@ fn is_valid_lnir_wire_v1_tokens(raw: &str) -> bool {
                     self.fact()?;
                 }
             }
-            Some(())
+            Some(decl_name)
         }
     }
 
     let mut cur = Cursor {
         toks: raw.split('|').collect(),
         pos: 0,
+        saw_unsupported_assurance: false,
     };
     if cur.next() != Some("LNIR_WIRE_V1") {
-        return false;
+        return Err(LnirWireParseError::InvalidWire);
     }
-    if cur.hex_str().is_none() {
-        return false;
-    }
+    let Some(module_name) = cur.hex_str() else {
+        return Err(LnirWireParseError::InvalidWire);
+    };
     let Some(decl_count) = cur.nat() else {
-        return false;
+        return Err(LnirWireParseError::InvalidWire);
     };
     if decl_count > cur.toks.len().saturating_sub(cur.pos) {
-        return false;
+        return Err(LnirWireParseError::InvalidWire);
     }
+    let mut decl_names = Vec::with_capacity(decl_count);
     for _ in 0..decl_count {
-        if cur.decl(512).is_none() {
-            return false;
+        let Some(decl_name) = cur.decl(512) else {
+            return Err(LnirWireParseError::InvalidWire);
+        };
+        decl_names.push(decl_name);
+    }
+    if cur.pos != cur.toks.len() {
+        return Err(LnirWireParseError::InvalidWire);
+    }
+    if cur.saw_unsupported_assurance {
+        return Err(LnirWireParseError::UnsupportedAssuranceLevelDecl);
+    }
+    Ok(ParsedLnirWire {
+        canonical_wire: raw.to_string(),
+        module_name: Some(module_name),
+        decl_names,
+        is_custom_wire: true,
+    })
+}
+
+fn validate_and_unwrap_wire_field(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> std::result::Result<Option<ParsedLnirWire>, LnirWireParseError> {
+    let mut active: Option<ParsedLnirWire> = None;
+    if let Some(v) = map.get_mut(key) {
+        let Some(raw) = v.as_str() else {
+            return Err(LnirWireParseError::InvalidWire);
+        };
+        let parsed = parse_and_normalize_lnir_wire_str(raw)?;
+        *v = serde_json::Value::String(parsed.canonical_wire.clone());
+        active = Some(parsed);
+    }
+    if let Some(params) = map.get_mut("params").and_then(|v| v.as_object_mut()) {
+        if let Some(v) = params.get_mut(key) {
+            let Some(raw) = v.as_str() else {
+                return Err(LnirWireParseError::InvalidWire);
+            };
+            let parsed = parse_and_normalize_lnir_wire_str(raw)?;
+            *v = serde_json::Value::String(parsed.canonical_wire.clone());
+            if active.is_none() {
+                active = Some(parsed);
+            }
         }
     }
-    cur.pos == cur.toks.len()
+    Ok(active)
 }
 
 fn collect_root_and_params_field<'a>(
@@ -962,7 +1058,7 @@ pub fn query_lean_native_core_worker(
         None => (None, false),
     };
 
-    let parsed_extra = match extra_fields_json {
+    let mut parsed_extra = match extra_fields_json {
         Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(serde_json::Value::Object(map)) => Some(map),
             _ => {
@@ -978,10 +1074,13 @@ pub fn query_lean_native_core_worker(
         None => None,
     };
 
-    // Strict LNIR wire & `decl_wire`/`declWire` validation across BOTH root and `"params"`,
-    // mirroring `LeanNative/Driver/Worker.lean` + `LeanNative/IR/Codec.lean`.
-    let mut eval_cex_has_decl_wire = false;
-    if let Some(ref map) = parsed_extra {
+    // Strict LNIR wire & `decl_wire`/`declWire` validation, `A_L0` rejection, and JSON-wrapped
+    // `{"wire": inner}` unwrapping across BOTH root and `"params"`, mirroring
+    // `LeanNative/Driver/Worker.lean` + `LeanNative/IR/Codec.lean`.
+    let mut active_wire_meta: Option<ParsedLnirWire> = None;
+    let mut active_decl_wire_meta: Option<ParsedLnirWire> = None;
+    let mut requested_eval_decl: Option<String> = None;
+    if let Some(ref mut map) = parsed_extra {
         let wire_vals = collect_root_and_params_field(map, "wire");
         if !wire_vals.is_empty() {
             if wire_vals.iter().any(|v| !v.is_string()) {
@@ -1002,39 +1101,54 @@ pub fn query_lean_native_core_worker(
                     false,
                 ));
             }
-            if wire_vals
-                .iter()
-                .any(|v| !v.as_str().is_some_and(is_valid_lnir_wire_str))
-            {
-                return Ok(fail_closed_lean_native_worker_response(
-                    method,
-                    "invalid_lnir_wire",
-                    None,
-                    false,
-                    false,
-                ));
-            }
-        }
-        if method == "eval-cex" {
-            let mut decl_wire_vals = collect_root_and_params_field(map, "decl_wire");
-            decl_wire_vals.extend(collect_root_and_params_field(map, "declWire"));
-            if !decl_wire_vals.is_empty() {
-                if decl_wire_vals
-                    .iter()
-                    .any(|v| !v.as_str().is_some_and(is_valid_lnir_wire_str))
-                {
+            match validate_and_unwrap_wire_field(map, "wire") {
+                Ok(meta) => {
+                    active_wire_meta = meta;
+                }
+                Err(err) => {
                     return Ok(fail_closed_lean_native_worker_response(
                         method,
-                        "invalid_lnir_wire",
+                        err.as_error_code(),
                         None,
                         false,
                         false,
                     ));
                 }
-                eval_cex_has_decl_wire = true;
             }
         }
+        if method == "eval-cex" {
+            requested_eval_decl = lookup_root_or_params(map, "decl")
+                .or_else(|| lookup_root_or_params(map, "declName"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let parsed_snake = match validate_and_unwrap_wire_field(map, "decl_wire") {
+                Ok(m) => m,
+                Err(err) => {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        err.as_error_code(),
+                        None,
+                        false,
+                        false,
+                    ));
+                }
+            };
+            let parsed_camel = match validate_and_unwrap_wire_field(map, "declWire") {
+                Ok(m) => m,
+                Err(err) => {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        err.as_error_code(),
+                        None,
+                        false,
+                        false,
+                    ));
+                }
+            };
+            active_decl_wire_meta = parsed_snake.or(parsed_camel);
+        }
     }
+    let eval_cex_has_decl_wire = active_decl_wire_meta.is_some();
 
     if method == "eval-cex" && !eval_cex_has_decl_wire {
         let mut eval_decl_name = "candidate_witness".to_string();
@@ -1226,6 +1340,84 @@ pub fn query_lean_native_core_worker(
         ));
     }
 
+    // Post-RPC provenance binding: reject responses from older `lean-native-core` binaries that
+    // silently fell back to `LeanNative.Benchmarks.Canonical` or ignored `decl_wire` and returned
+    // an unrelated declaration such as `evm_constrained_buggy_prop`.
+    if method == "eval-cex" {
+        if let Some(ref dw) = active_decl_wire_meta {
+            let actual_decl = resp
+                .get("result")
+                .and_then(|r| r.get("declName"))
+                .and_then(|v| v.as_str());
+            let decl_matches = match actual_decl {
+                Some(actual) => {
+                    let in_wire = !dw.is_custom_wire || dw.decl_names.iter().any(|d| d == actual);
+                    let matches_req = requested_eval_decl
+                        .as_deref()
+                        .is_none_or(|req| req == actual);
+                    in_wire && matches_req
+                }
+                None => false,
+            };
+            if !decl_matches {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "worker_decl_mismatch",
+                    Some(&bin_digest),
+                    false,
+                    false,
+                ));
+            }
+        }
+    } else if let Some(ref wm) = active_wire_meta {
+        if wm.is_custom_wire {
+            if let Some(expected_mod) = wm.module_name.as_deref() {
+                let res_opt = resp.get("result");
+                let provenance_ok = match method {
+                    "verify-certs" | "validate-tv" | "compile-fastcheck" | "superopt"
+                    | "plugins" => {
+                        res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(expected_mod)
+                    }
+                    "batch-fastcheck" => {
+                        res_opt
+                            .and_then(|r| r.get("report"))
+                            .and_then(|rep| rep.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(expected_mod)
+                    }
+                    "compile-llvm" | "compile-ptx" | "compile-metal" | "compile-mlir"
+                    | "compile-tpu" => {
+                        let mod_ok = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|m| m == expected_mod);
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        mod_ok && decls_ok
+                    }
+                    _ => res_opt
+                        .and_then(|r| r.get("moduleName"))
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|m| m == expected_mod),
+                };
+                if !provenance_ok {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        "worker_module_mismatch",
+                        Some(&bin_digest),
+                        false,
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
     let certified = {
         let res = resp.get("result");
         match method {
@@ -1242,6 +1434,14 @@ pub fn query_lean_native_core_worker(
             }
             "eval-cex" => {
                 res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)
+                    && res
+                        .and_then(|r| r.get("certification"))
+                        .and_then(|v| v.as_str())
+                        == Some("evalCode")
+                    && res
+                        .and_then(|r| r.get("falsePositives"))
+                        .and_then(|v| v.as_u64())
+                        == Some(0)
             }
             "compile-fastcheck" => {
                 res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)

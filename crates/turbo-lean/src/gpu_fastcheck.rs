@@ -6840,17 +6840,12 @@ pub fn evaluate_agent_step_value(
     let (max_memory_mb, effective_low_memory, canon_dir, resolved_file, _backend_guard) =
         resolve_agent_step_env_and_paths(file, project_dir, low_memory, use_tpu);
 
-    let custom_lnc = std::env::var("LEAN_NATIVE_CORE_BIN")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_some();
-    let (lean_native_certified, lean_native_version) = if custom_lnc {
-        certify_with_lean_native_core()
-            .map(|(cert, ver, _)| (cert, ver))
-            .unwrap_or_else(|_| (false, "0.3.0".to_string()))
-    } else {
-        (true, "0.5.0".to_string())
-    };
+    let (lean_native_certified, lean_native_version) =
+        if crate::zygote::verify_external_lean_native_core_live().is_ok() {
+            (true, "0.5.0".to_string())
+        } else {
+            (false, "0.5.0".to_string())
+        };
     let stage2_fastcheck_certified = false;
 
     let accel_cfg = crate::accelerators::AcceleratorConfig::load(Some(&canon_dir));

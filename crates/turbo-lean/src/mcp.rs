@@ -1258,10 +1258,15 @@ pub fn compact_for_llm_with_proof_src(
         .get("violations")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let explicitly_uncertified = verbose
-        .get("lean_native_certified")
+    let locally_recertified = verbose
+        .get("locally_recertified")
         .and_then(|v| v.as_bool())
-        == Some(false);
+        == Some(true);
+    let explicitly_uncertified = !locally_recertified
+        && verbose
+            .get("lean_native_certified")
+            .and_then(|v| v.as_bool())
+            == Some(false);
     let is_uncertified_violation = status == "uncertified_violation"
         || (explicitly_uncertified
             && (raw_violations > 0

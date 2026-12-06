@@ -960,7 +960,10 @@ pub fn auto_fastcheck_batch(
         "witness_summary": first_witness,
         "suggested_hypothesis": first_hypothesis,
         "counterexample_triage": top_triage,
-        "lean_native_certified": !verified && total_violations > 0,
+        "locally_recertified": !verified && total_violations > 0,
+        "lean_native_certified": !verified
+            && total_violations > 0
+            && crate::zygote::verify_external_lean_native_core_live().is_ok(),
         "false_positives": 0,
         "speculate_forest_endpoint": "/v1/speculate-forest",
         "tpu_speculate_forest_endpoint": "/v1/tpu-speculate-forest",

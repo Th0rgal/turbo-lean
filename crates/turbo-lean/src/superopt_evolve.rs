@@ -290,20 +290,23 @@ pub fn hash_binary_file(path: &Path) -> Result<String> {
     Ok(digest)
 }
 
-/// Optionally locate an external `lean-native-core` binary via `LEAN_NATIVE_CORE_BIN` or `PATH`.
-/// Returns `None` (never probing repo-relative build paths) when unavailable or when an explicit
-/// `LEAN_NATIVE_CORE_BIN` points to a missing, unreadable, or non-executable file.
-pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("LEAN_NATIVE_CORE_BIN") {
-        let trimmed = raw.trim();
+/// Pure path-resolution helper taking explicit `LEAN_NATIVE_CORE_BIN` and `PATH` values so callers
+/// and unit tests never have to mutate process-wide `PATH`.
+pub(crate) fn resolve_optional_lean_native_core_bin_from(
+    explicit_bin: Option<&std::ffi::OsStr>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw_os) = explicit_bin {
+        let trimmed = raw_os.to_string_lossy();
+        let trimmed = trimmed.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
             return is_executable_regular_file(&candidate).then_some(candidate);
         }
     }
 
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
+    if let Some(path_os) = search_path {
+        for dir in std::env::split_paths(path_os) {
             let candidate = dir.join("lean-native-core");
             if is_executable_regular_file(&candidate) {
                 return Some(candidate);
@@ -314,9 +317,13 @@ pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
     None
 }
 
-pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
-    if let Ok(raw) = std::env::var("LEAN_NATIVE_CORE_BIN") {
-        let trimmed = raw.trim();
+pub(crate) fn resolve_lean_native_core_bin_from(
+    explicit_bin: Option<&std::ffi::OsStr>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(raw_os) = explicit_bin {
+        let trimmed = raw_os.to_string_lossy();
+        let trimmed = trimmed.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
             anyhow::ensure!(
@@ -328,8 +335,8 @@ pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
         }
     }
 
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
+    if let Some(path_os) = search_path {
+        for dir in std::env::split_paths(path_os) {
             let candidate = dir.join("lean-native-core");
             if is_executable_regular_file(&candidate) {
                 return Ok(candidate);
@@ -339,6 +346,23 @@ pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
 
     anyhow::bail!(
         "lean_native_unavailable: unable to locate executable lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
+    )
+}
+
+/// Optionally locate an external `lean-native-core` binary via `LEAN_NATIVE_CORE_BIN` or `PATH`.
+/// Returns `None` (never probing repo-relative build paths) when unavailable or when an explicit
+/// `LEAN_NATIVE_CORE_BIN` points to a missing, unreadable, or non-executable file.
+pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
+    resolve_optional_lean_native_core_bin_from(
+        std::env::var_os("LEAN_NATIVE_CORE_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
+    resolve_lean_native_core_bin_from(
+        std::env::var_os("LEAN_NATIVE_CORE_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
     )
 }
 
@@ -1170,33 +1194,32 @@ mod tests {
         assert!(hash_binary_file(&mode0000_bin).is_err());
         assert!(hash_binary_file(&real_bin).is_ok());
 
-        let prev_bin = std::env::var_os("LEAN_NATIVE_CORE_BIN");
-        let prev_path = std::env::var_os("PATH");
-
         // Non-executable earlier PATH entries must NOT shadow a later executable entry.
-        std::env::remove_var("LEAN_NATIVE_CORE_BIN");
+        // Uses pure `*_from` helpers so we never mutate process-wide `PATH` in parallel tests.
         let joined = std::env::join_paths([&dir_nonexec, &dir_mode0000, &dir_real]).unwrap();
-        std::env::set_var("PATH", &joined);
-        let resolved_opt = resolve_optional_lean_native_core_bin();
-        let resolved_res = resolve_lean_native_core_bin();
+        let resolved_opt = resolve_optional_lean_native_core_bin_from(None, Some(&joined));
+        let resolved_res = resolve_lean_native_core_bin_from(None, Some(&joined));
 
         // Explicit non-executable / 0000 LEAN_NATIVE_CORE_BIN must fail closed (never fall back to PATH).
-        std::env::set_var("LEAN_NATIVE_CORE_BIN", &nonexec_bin);
-        let nonexec_opt = resolve_optional_lean_native_core_bin();
-        let nonexec_res = resolve_lean_native_core_bin();
+        let nonexec_opt = resolve_optional_lean_native_core_bin_from(
+            Some(nonexec_bin.as_os_str()),
+            Some(&joined),
+        );
+        let nonexec_res =
+            resolve_lean_native_core_bin_from(Some(nonexec_bin.as_os_str()), Some(&joined));
 
-        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mode0000_bin);
-        let m0_opt = resolve_optional_lean_native_core_bin();
-        let m0_res = resolve_lean_native_core_bin();
+        let m0_opt = resolve_optional_lean_native_core_bin_from(
+            Some(mode0000_bin.as_os_str()),
+            Some(&joined),
+        );
+        let m0_res =
+            resolve_lean_native_core_bin_from(Some(mode0000_bin.as_os_str()), Some(&joined));
 
-        match prev_bin {
-            Some(v) => std::env::set_var("LEAN_NATIVE_CORE_BIN", v),
-            None => std::env::remove_var("LEAN_NATIVE_CORE_BIN"),
-        }
-        match prev_path {
-            Some(v) => std::env::set_var("PATH", v),
-            None => std::env::remove_var("PATH"),
-        }
+        // Empty search path with no explicit bin must fail closed (`None` / `Err`).
+        let empty_dir = dir.join("p4_empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        assert!(resolve_optional_lean_native_core_bin_from(None, Some(empty_dir.as_os_str())).is_none());
+        assert!(resolve_lean_native_core_bin_from(None, Some(empty_dir.as_os_str())).is_err());
 
         assert_eq!(resolved_opt.as_deref(), Some(real_bin.as_path()));
         assert_eq!(resolved_res.unwrap(), real_bin);
