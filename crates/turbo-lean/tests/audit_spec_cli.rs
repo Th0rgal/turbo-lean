@@ -1803,8 +1803,8 @@ fn kernel_mode_catches_obfuscated_bypasses_the_lexical_audit_accepts() {
         .output()
         .unwrap();
     let batch_json = assert_cli_fail_json(&batch, "kernel batch");
-    assert_eq!(batch_json["kernel_audit"]["files"].as_u64(), Some(2));
-    assert_eq!(batch_json["kernel_audit"]["rejected"].as_u64(), Some(1));
+    assert_eq!(batch_json["kernel_audit"]["files"].as_u64(), Some(2), "{batch_json}");
+    assert_eq!(batch_json["kernel_audit"]["rejected"].as_u64(), Some(1), "{batch_json}");
 }
 
 #[test]

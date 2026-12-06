@@ -738,6 +738,35 @@ jobs:
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
             PR_BASE_REF="$PR_BASE_SHA"
+            HEAD_TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
+            BASE_TOOLCHAIN="$(git show "${PR_BASE_REF}:lean/lean-toolchain" 2>/dev/null | tr -d '[:space:]' || true)"
+            if [ -n "$BASE_TOOLCHAIN" ] && [ "$BASE_TOOLCHAIN" != "$HEAD_TOOLCHAIN" ]; then
+              if ! printf '%s' "$BASE_TOOLCHAIN" | grep -Eq '^[A-Za-z0-9_./:@-]+$'; then
+                echo "Invalid base toolchain string: $BASE_TOOLCHAIN" >&2
+                exit 1
+              fi
+              echo "[self-verify-pr] base toolchain differs (${BASE_TOOLCHAIN} != ${HEAD_TOOLCHAIN}); ensuring base toolchain is installed"
+              BACKOFFS=(2 4 8 16 20)
+              BASE_READY=0
+              for ATTEMPT in 1 2 3 4 5 6; do
+                if "$HOME/.elan/bin/elan" toolchain list | awk -v tc="$BASE_TOOLCHAIN" '$1 == tc { found=1 } END { exit !found }' \
+                  || "$HOME/.elan/bin/elan" toolchain install "$BASE_TOOLCHAIN"; then
+                  BASE_READY=1
+                  break
+                fi
+                rm -rf "$HOME/.elan/tmp"
+                if [ "$ATTEMPT" -lt 6 ]; then
+                  DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
+                  echo "elan install base toolchain attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
+                  sleep "$DELAY"
+                fi
+              done
+              if [ "$BASE_READY" -ne 1 ]; then
+                echo "elan install failed after 6 attempts for base toolchain $BASE_TOOLCHAIN" >&2
+                exit 1
+              fi
+              "$HOME/.elan/bin/elan" default "$HEAD_TOOLCHAIN"
+            fi
           fi
           echo "[self-verify-pr] mode=${VERIFY_MODE} base=${PR_BASE_REF}"
           t0=$(date +%s)
