@@ -7812,6 +7812,7 @@ globs = ["Opt.+"]
             let no_build_from_lake_cache = Command::new(&lake_bin)
                 .args(["build", "Opt.A:olean", "--no-build"])
                 .env("LAKE_CACHE_DIR", &lake_cache)
+                .env("LAKE_ARTIFACT_CACHE", "true")
                 .current_dir(&opt_proj)
                 .status()
                 .unwrap();
