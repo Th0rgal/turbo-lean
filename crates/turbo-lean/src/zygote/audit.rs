@@ -1522,6 +1522,23 @@ pub(crate) fn build_auditor_bootstrap_env(
     bootstrap_env
 }
 
+/// Derive `LEAN_SYSROOT` strictly from the verified toolchain `lean_bin` binary path
+/// (never from ambient `LEAN_SYSROOT`), verifying the resolved directory is absolute,
+/// non-root, and contains `lib/lean`.
+pub(crate) fn derive_lean_sysroot_from_bin(lean_bin: &Path) -> Option<PathBuf> {
+    let canon_bin = lean_bin.canonicalize().ok()?;
+    let sysroot = canon_bin.parent()?.parent()?.to_path_buf();
+    if sysroot.is_dir()
+        && sysroot.is_absolute()
+        && sysroot != Path::new("/")
+        && sysroot.join("lib").join("lean").is_dir()
+    {
+        Some(sysroot)
+    } else {
+        None
+    }
+}
+
 /// The audited `.olean` reader process (the zygote binary with initializers disabled; sandboxed
 /// for untrusted inputs), shared by module audits and declaration-identity readout.
 pub(crate) fn kernel_reader_command(
@@ -1536,6 +1553,7 @@ pub(crate) fn kernel_reader_command(
         .get("LD_LIBRARY_PATH")
         .map(String::as_str)
         .unwrap_or("");
+    let derived_sysroot = derive_lean_sysroot_from_bin(&cfg.lean_bin);
     let zygote_bin = ensure_zygote_binary_at(store_root, &cfg.lean_bin, &bootstrap_env)?;
     let canon_zygote = zygote_bin.canonicalize().unwrap_or(zygote_bin);
 
@@ -1593,6 +1611,11 @@ pub(crate) fn kernel_reader_command(
         if !auditor_ld_library_path.is_empty() {
             c.args(["--setenv", "LD_LIBRARY_PATH", auditor_ld_library_path]);
         }
+        if let Some(ref sysroot) = derived_sysroot {
+            if tc_prefix.canonicalize().ok().as_deref() == Some(sysroot.as_path()) {
+                c.args(["--setenv", "LEAN_SYSROOT", &tc_prefix.to_string_lossy()]);
+            }
+        }
         for (key, allow) in request_policy(&Default::default()) {
             c.args(["--setenv", &key, &allow]);
         }
@@ -1634,6 +1657,11 @@ pub(crate) fn kernel_reader_command(
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", auditor_ld_library_path)
             .env("LEAN_STACK_SIZE_KB", &stack_kb);
+        if let Some(ref sysroot) = derived_sysroot {
+            c.env("LEAN_SYSROOT", sysroot);
+        } else {
+            c.env_remove("LEAN_SYSROOT");
+        }
         c
     };
     Ok((cmd, std::time::Duration::from_millis(timeout_ms)))

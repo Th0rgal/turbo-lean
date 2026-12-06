@@ -868,6 +868,7 @@ pub fn run_build_command(
         );
     };
     let is_untrusted = trust_domain.starts_with("untrusted");
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let mut resolved_exe_targets: Vec<crate::module_builder::ResolvedExeLinkTarget> = Vec::new();
     let mut module_prep_targets: Vec<String> = targets.clone();
     if has_lake_config(&canon_dir) {

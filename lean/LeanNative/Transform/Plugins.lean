@@ -95,14 +95,14 @@ def passToBuiltinPlugin (pluginName : String) (pass : TransformPass) (target : S
     Option (LNIRDecl × OptPluginCertificate) :=
   let (d', stepCert) := pass.runDecl d
   if !stepCert.changed then none
-  else some (d', { pluginName, kind := "builtin_verified", theoremOrRule := stepCert.theoremRef
+  else some (d', { pluginName, kind := "builtin_verified", theoremOrRule := stepCert.theoremRef.toString
                    costBefore := declScalarCost target d, costAfter := declScalarCost target d'
                    notes := stepCert.notes })
 
 /-- Machine-checked verification contract (`Contract V2`) for intra-kernel `parFor`
     scalar folding and primitive specialization (`LeanNative.Proofs.specializeKernelCode_refines`). -/
 def verifiedKernelSpecializeContract : VerifiedCodePassContract :=
-  { name := "KernelSpecialize", theoremRef := "LeanNative.Proofs.specializeKernelCode_refines"
+  { name := "KernelSpecialize", theoremRef := ``LeanNative.Proofs.specializeKernelCode_refines
     notes := "Specialized parFor scalar kernel bodies via verified UInt64 identities and FMA contraction"
     runCode := specializeKernelCode, sound := LeanNative.Proofs.specializeKernelCode_refines }
 

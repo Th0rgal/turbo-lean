@@ -164,7 +164,7 @@ theorem scheduleStructuredLoop_sound (sched : LoopScheduleSpec) (code : LNIRCode
 
 def verifiedLoopScheduleContract (sched : LoopScheduleSpec := {}) : VerifiedCodePassContract where
   name       := "LoopSchedule"
-  theoremRef := "LeanNative.Proofs.scheduleStructuredLoop_sound"
+  theoremRef := ``LeanNative.Transform.scheduleStructuredLoop_sound
   notes      := "Structured polyhedral loop (seqFor/parFor) schedule & recursive step-body peephole pass"
   runCode    := applyLoopScheduleAux sched
   sound      := applyLoopScheduleAux_refines sched

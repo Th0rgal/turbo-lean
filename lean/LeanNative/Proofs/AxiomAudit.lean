@@ -34,6 +34,9 @@ import LeanNative.Proofs.H3.SigC12Bridge
 import LeanNative.Proofs.H3.StrExtBridge
 import LeanNative.Proofs.H3.HostedAllocBridge
 import LeanNative.Proofs.H3.HostedIoFsBridge
+import LeanNative.Proofs.H3.CodeRewriteCertSoundness
+import LeanNative.Proofs.H3.HeapRcEquiv
+import LeanNative.Proofs.H3.RcPairCancelSoundness
 import LeanNative.Proofs.H3.BaSigBridge
 import LeanNative.Proofs.H3.PropSigBridge
 import LeanNative.Proofs.H3.PapLibBridge
@@ -54,6 +57,7 @@ import LeanNative.Proofs.SymbolicTVRefinesSoundness
 import LeanNative.Proofs.SuperoptSoundness
 import LeanNative.Proofs.StochasticCertSoundness
 import LeanNative.Proofs.CertChecker
+import LeanNative.Proofs.RewriteCert
 import LeanNative.Proofs.MutantSuite
 import LeanNative.Transform.EqSat
 import LeanNative.Transform.LoopSchedule
@@ -1804,9 +1808,108 @@ def auditedTheoremNames : List Name :=
   , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_dropUnitArgs_preserves_arity_and_guards
   , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_realPath_and_handleRead_exact
   , ``LeanNative.Proofs.H3.HostedIoFsBridge.papTargetFunIdWithHostedAt_tier3_disjoint
+  -- H3.5-P1a Certified Code-Level CodeRewriteCert soundness (17 theorems)
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.incMerge_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.immElide_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.ctorProjFwd_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.applyAtPath_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.replayCodeCert_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.replayCodeCert_eq_catalog
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.checkCodeProposal_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.codeRewriteCertPassWith_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.runCodeRewriteCertCatalog_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.incMerge_nonvacuous_witness
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.immElide_nonvacuous_witness
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.ctorProjFwd_nonvacuous_witness
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m1_oob_rule_and_bad_path_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m2_incMerge_diff_var_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m3_ctorProjFwd_oob_and_oset_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m4_immElide_boxScalar_u64_and_call_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m5_tampered_target_proposal_rejected
+  -- H3.5-P1b HeapState.RcEquiv & HeapRcSim congruence (57 theorems)
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_cons
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_cons_true_false
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_cons_false_true
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_filter_of_pred
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_filter_none_of_disjoint
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupRcKeys_filter
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.length_filter_dropKey_of_some
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupRcKeys_length_le_of_key_sub
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupRcKeys_length_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupBufIds_map_preserve_id
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupBufIds_filter
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.heapIdsWF_empty
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.findBuffer_eq_of_mem
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.setBufferExclusive_setBufferExclusive_cancel
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getObjRefCount_eq_lookupRc
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getBufRefCount_eq_lookupRc
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getBufRefCount_shared_ge_two
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getBufRefCount_pos
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapIdsWF.lookupRc_of_getBufRefCount_ge_three
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.refl_of_wf
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.trans
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.mk_of_lookup
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.symm
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.toSim
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.refCounts_length_le
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.refCounts_length_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.releaseFuelBound_le
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.releaseFuelBound_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.getObjRefCount_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.findBuffer_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.findHeapObj_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.liveHeapObj_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.setObjRc_wf
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.setObjRc_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefObj_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefBuf_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefBuf_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefValsFuel_mono
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefValsFuel_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefObj_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalIncRef_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalDecRef_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.allocHeapCtor_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.delObjShell_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.mutateHeapObjExclusive_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.ensureExclusive_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.writeElemExclusive_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalExpr_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalParFor_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalCode_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalCode_rcSim_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalCode_rcEquiv_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefObj_decRefObj_rcEquiv
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.CodeRefinesRc.refl
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.CodeRefinesRc.trans
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.codeRefines_to_codeRefinesRc
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefObj_decRefObj_multiObj_witness
+  -- H3.5-P1b Certified rc_pair_cancel soundness under CodeRefinesRc (14 theorems)
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.pairCancel_sound_rc
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.applyAtPath_sound_rc
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.replayCodeCertRc_sound
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.replayCodeCertRc_eq_catalog
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.codeRewriteCertPassRcWith_sound
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.runCodeRewriteCertCatalogRc_sound
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.pairCancel_nonvacuous_multiObj_witness
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_isExclusive_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_ensureExclusive_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_other_decRef_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_call_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_mismatched_gt_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_partial_keeps_remainder
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_rebind_rejected
+  -- G4-T1 RewriteCert soundness closure (7 theorems completing 100% CertChecker coverage)
+  , ``LeanNative.Proofs.replaySteps_sound
+  , ``LeanNative.Proofs.replayCert_sound
+  , ``LeanNative.Proofs.replaySteps_isSome_iff
+  , ``LeanNative.Proofs.replayCert_isSome_iff
+  , ``LeanNative.Proofs.replayCert_eq_none_of_oob
+  , ``LeanNative.Proofs.rewriteCertRule_sound
+  , ``LeanNative.Proofs.applyRewriteCertCode_sound
   ]
 
-#guard auditedTheoremNames.length == 1835
+#guard auditedTheoremNames.length == 1930
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/

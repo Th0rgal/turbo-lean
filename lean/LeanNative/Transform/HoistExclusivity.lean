@@ -1,6 +1,7 @@
 import LeanNative.IR.Types
 import LeanNative.IR.AST
 import LeanNative.Transform.Pass
+import LeanNative.Proofs.LoopOptProofs
 import LeanNative.Proofs.SymbolicTVRefinesSoundness
 
 namespace LeanNative.Transform
@@ -288,7 +289,7 @@ def hoistExclusivityDecl (d : LNIRDecl) : LNIRDecl :=
 /-- Verified TV pass contract (`Contract V2`) for `HoistExclusivity` gated by `symbolicCodeRefines`. -/
 def verifiedHoistExclusivityTVContract : VerifiedTVPassContract where
   name       := "HoistExclusivity"
-  theoremRef := "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicValidatedDeclOpt_sound"
+  theoremRef := ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound
   notes      := "Loop exclusivity & data pointer hoisting gated by symbolicCodeRefines_sound"
   run        := LeanNative.Proofs.runSymbolicValidatedDecl hoistExclusivityDecl
   sound      := LeanNative.Proofs.symbolicValidatedDeclOpt_sound hoistExclusivityDecl
@@ -298,7 +299,7 @@ def hoistExclusivityPass : TransformPass :=
   TransformPass.ofCodeTransform
     "HoistExclusivity"
     .verifiedKernelProof
-    "LeanNative.Proofs.LoopOptProofs.hoistExclusivity_sound"
+    ``LeanNative.Proofs.hoistExclusivity_sound
     "Hoists sarrayEnsureExclusive and sarrayDataPtr before seqFor loops and rewrites inside-loop sarrayGet/sarraySet to rawLoad/rawStore"
     (fun d =>
       let startId := maxVarDecl d + 100

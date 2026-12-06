@@ -466,7 +466,7 @@ jobs:
         run: |
           test -f lake-manifest.json
           lake build SailRiscvBridge
-          python3 ../../scripts/check_sail_riscv_bridge_sync.py --json
+          python3 ../../scripts/check_sail_riscv_bridge_sync.py --require-upstream-instsend --json
 
       - name: Save Lean v4.29.0 toolchain & opencompl/sail-riscv-lean build artifacts (main push only)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-sail-cache.outputs.cache-hit != 'true'

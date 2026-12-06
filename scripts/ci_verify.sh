@@ -172,6 +172,9 @@ AUDIT_PROOF_FILES=(
   lean/LeanNative/Proofs/H3/StrExtBridge.lean
   lean/LeanNative/Proofs/H3/HostedAllocBridge.lean
   lean/LeanNative/Proofs/H3/HostedIoFsBridge.lean
+  lean/LeanNative/Proofs/H3/CodeRewriteCertSoundness.lean
+  lean/LeanNative/Proofs/H3/HeapRcEquiv.lean
+  lean/LeanNative/Proofs/H3/RcPairCancelSoundness.lean
   lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean
   lean/LeanNative/Proofs/SymbolicTVUnarySoundness.lean
   lean/LeanNative/Proofs/SymbolicTVBinOpSoundness.lean
@@ -346,6 +349,13 @@ open HeapObjXfailCheck in
     let errs ← preds.flatMapM fun p => checkPred (`LeanNative.Tests.HeapObjContract ++ p.toName)
     unless errs.isEmpty do throwError "XFAIL predicates: {errs}"
     IO.println s!"XFAIL meta check: {preds.length} predicates reach the evaluator/emitter/validator; self-test rejected {bad.length} malformed"
+LEAN
+
+echo "[3c/3] G4-T1 CertChecker typed theorem-ref resolution & mutant-kill gate..."
+(cd lean && lake env lean --stdin) <<'LEAN'
+import LeanNative.Tests.TheoremRefResolveTests
+#eval show IO Unit from do
+  IO.println s!"[g4-t1] CertChecker verifiedTheoremRegistry={LeanNative.Proofs.verifiedTheoremRegistry.length} (100% thmInfo, 100% AxiomAudit-covered), AxiomAudit={LeanNative.Proofs.verifiedAxiomAuditReport.theoremsAudited} (0 sorryAx)"
 LEAN
 
 if [ "$SKIP_LAKE_BUILD" != "1" ]; then

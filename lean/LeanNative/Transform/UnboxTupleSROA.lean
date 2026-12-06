@@ -1,5 +1,6 @@
 import LeanNative.IR.Types
 import LeanNative.IR.AST
+import LeanNative.Proofs.LoopOptProofs
 import LeanNative.Transform.Pass
 
 namespace LeanNative.Transform
@@ -175,7 +176,7 @@ def unboxTupleSROAPass : TransformPass :=
   TransformPass.ofCodeTransform
     "UnboxTupleSROA"
     .verifiedKernelProof
-    "LeanNative.Proofs.LoopOptProofs.unboxTupleProj_sound"
+    ``LeanNative.Proofs.unboxTupleProj_sound
     "Forwards projTuple through SSA mkTuple alias map and eliminates dead tuple allocations"
     (fun d => (optimizeCodeTupleSROA [] d.body, none))
 

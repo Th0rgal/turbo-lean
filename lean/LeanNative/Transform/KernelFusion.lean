@@ -442,7 +442,7 @@ def fuseParForDecl (d : LNIRDecl) : LNIRDecl :=
 def kernelFusionPass : TransformPass where
   name := "KernelFusion"
   assurance := .tested
-  theoremRef := "LeanNative.Proofs.fuseParForKernels_sound"
+  theoremRef := `LeanNative.Proofs.fuseParForKernels_sound
   runDecl := fun d =>
     let inHash := d.structuralHash
     let d' := fuseParForDecl d
@@ -452,10 +452,10 @@ def kernelFusionPass : TransformPass where
     let comb := AssuranceLevel.combine d.assurance stepAssurance
     let dOut : LNIRDecl := { d' with assurance := comb }
     let outHash := dOut.structuralHash
-    let thmRef :=
-      if !changed then "LeanNative.Semantics.CodeRefines.refl"
-      else if isVerified2Stage then "LeanNative.Proofs.fuseParForKernels_sound"
-      else "KernelFusion.multi_stage_tested"
+    let thmRef : Lean.Name :=
+      if !changed then ``LeanNative.Semantics.CodeRefines.refl
+      else if isVerified2Stage then `LeanNative.Proofs.fuseParForKernels_sound
+      else `KernelFusion.multi_stage_tested
     (dOut, {
       passName := "KernelFusion"
       declName := d.name

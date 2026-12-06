@@ -202,10 +202,197 @@ pub fn axiom_allowed_under(ax: &str, allowed: &[String]) -> bool {
     ax != "sorryAx" && ax != "Lean.trustCompiler" && allowed.iter().any(|p| glob_match(p, ax))
 }
 
+static READ_PROJECT_CONFIG_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, std::path::PathBuf, String), Option<String>>>,
+> = std::sync::OnceLock::new();
+
+#[derive(Clone)]
+struct RevOidMemoEntry {
+    epoch: u64,
+    watched: Vec<(std::path::PathBuf, crate::trusted_tools::ConfigFileStamp)>,
+    oid: String,
+}
+
+static READ_PROJECT_CONFIG_REV_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), RevOidMemoEntry>>,
+> = std::sync::OnceLock::new();
+
+fn is_simple_memoizable_git_ref(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && !rev.contains('@')
+        && !rev.contains('~')
+        && !rev.contains('^')
+        && !rev.contains(':')
+        && !rev.starts_with('/')
+        && !rev.ends_with('/')
+        && rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+fn build_rev_watched_stamps(
+    gitdir: &std::path::Path,
+    commondir: &std::path::Path,
+    rev: &str,
+) -> Option<Vec<(std::path::PathBuf, crate::trusted_tools::ConfigFileStamp)>> {
+    // Fail closed (disable rev memoization) if the repository uses the reftable backend.
+    if commondir.join("reftable").exists() || gitdir.join("reftable").exists() {
+        return None;
+    }
+
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, usize)> =
+        std::collections::VecDeque::new();
+    let mut seen_paths: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+
+    let push_path = |p: std::path::PathBuf,
+                     depth: usize,
+                     paths: &mut Vec<std::path::PathBuf>,
+                     queue: &mut std::collections::VecDeque<(std::path::PathBuf, usize)>,
+                     seen: &mut std::collections::HashSet<std::path::PathBuf>| {
+        if seen.insert(p.clone()) {
+            paths.push(p.clone());
+            queue.push_back((p, depth));
+        }
+    };
+
+    push_path(gitdir.join("HEAD"), 0, &mut paths, &mut queue, &mut seen_paths);
+    push_path(
+        commondir.join("packed-refs"),
+        0,
+        &mut paths,
+        &mut queue,
+        &mut seen_paths,
+    );
+
+    if rev.starts_with("refs/") {
+        push_path(
+            commondir.join(rev),
+            0,
+            &mut paths,
+            &mut queue,
+            &mut seen_paths,
+        );
+        if gitdir != commondir {
+            push_path(gitdir.join(rev), 0, &mut paths, &mut queue, &mut seen_paths);
+        }
+    } else {
+        if !rev.contains('/') {
+            push_path(gitdir.join(rev), 0, &mut paths, &mut queue, &mut seen_paths);
+            if commondir != gitdir {
+                push_path(
+                    commondir.join(rev),
+                    0,
+                    &mut paths,
+                    &mut queue,
+                    &mut seen_paths,
+                );
+            }
+        }
+        for candidate in [
+            commondir.join("refs").join(rev),
+            commondir.join("refs/tags").join(rev),
+            commondir.join("refs/heads").join(rev),
+            commondir.join("refs/remotes").join(rev),
+            commondir.join("refs/remotes").join(rev).join("HEAD"),
+        ] {
+            push_path(candidate, 0, &mut paths, &mut queue, &mut seen_paths);
+        }
+        if gitdir != commondir {
+            for candidate in [
+                gitdir.join("refs").join(rev),
+                gitdir.join("refs/heads").join(rev),
+                gitdir.join("refs/tags").join(rev),
+            ] {
+                push_path(candidate, 0, &mut paths, &mut queue, &mut seen_paths);
+            }
+        }
+    }
+
+    // Follow symbolic refs (`ref: <target>`) up to bounded depth 8; fail closed on cycles,
+    // unsafe targets, or unreadable existing ref files (kills G10).
+    let mut followed_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some((path, depth)) = queue.pop_front() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if meta.file_type().is_dir() {
+            continue;
+        }
+        if !(meta.file_type().is_file() || meta.file_type().is_symlink()) {
+            return None;
+        }
+        let raw = std::fs::read(&path).ok()?;
+        if let Some(rest_bytes) = raw.strip_prefix(b"ref:") {
+            if depth >= 8 {
+                return None;
+            }
+            let target = std::str::from_utf8(rest_bytes).ok()?.trim();
+            if !is_simple_memoizable_git_ref(target)
+                || target.starts_with('/')
+                || target.contains("..")
+            {
+                return None;
+            }
+            if !followed_targets.insert(target.to_string()) {
+                return None;
+            }
+            push_path(
+                commondir.join(target),
+                depth + 1,
+                &mut paths,
+                &mut queue,
+                &mut seen_paths,
+            );
+            if gitdir != commondir {
+                push_path(
+                    gitdir.join(target),
+                    depth + 1,
+                    &mut paths,
+                    &mut queue,
+                    &mut seen_paths,
+                );
+            }
+        }
+    }
+
+    Some(
+        paths
+            .into_iter()
+            .map(|p| {
+                let st = crate::trusted_tools::stat_config_file(&p);
+                (p, st)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn clear_read_project_config_memo_for_test() {
+    if let Some(m) = READ_PROJECT_CONFIG_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = READ_PROJECT_CONFIG_REV_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
 /// Text of the nearest `turbo-lean.toml` at or above `dir`, read at git revision `rev` when given
-/// (pr-verify uses `--base`, so a PR cannot change the policy it is checked under). A config the
-/// revision's tree names but whose blob is unreadable (e.g. a promised object of a partial clone,
-/// never lazily fetched) is an error, never a silently absent policy.
+/// (pr-verify uses `--base`, so a PR cannot change the policy it is checked under). When `rev` is
+/// given, the ancestor walk stops at the containing Git repository's top level (never leaking an
+/// outer repository's `turbo-lean.toml` across nested repo boundaries, and failing closed if `dir`
+/// is outside any Git repository). A config the revision's tree names but whose blob is unreadable
+/// (e.g. a promised object of a partial clone, never lazily fetched) is an error, never a silently
+/// absent policy.
 pub fn read_project_config(
     dir: &std::path::Path,
     rev: Option<&str>,
@@ -217,29 +404,167 @@ pub fn read_project_config(
             .find_map(|a| std::fs::read_to_string(a.join("turbo-lean.toml")).ok()));
     };
     anyhow::ensure!(!rev.starts_with('-'), "Invalid git revision `{rev}`");
-    let spec = format!("{rev}:./turbo-lean.toml");
-    for a in dir.ancestors() {
-        let git = |args: &[&str]| -> anyhow::Result<std::process::Output> {
-            Ok(crate::trusted_tools::git(&dir)?
-                .arg("-C")
-                .arg(a)
-                .args(args)
-                .output()?)
-        };
-        let shown = git(&["show", "--no-textconv", "--no-ext-diff", &spec])?;
-        if shown.status.success() {
-            return Ok(Some(String::from_utf8_lossy(&shown.stdout).into_owned()));
+
+    // 1. Resolve containing repository toplevel; fail closed if `dir` is outside any Git repo (G9).
+    let no_exec_dirs = crate::trusted_tools::resolve_repo_toplevel_and_gitdirs_no_exec(&dir);
+    let toplevel = if let Some((ref top, _, _)) = no_exec_dirs {
+        top.clone()
+    } else {
+        let top_out = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()?;
+        anyhow::ensure!(
+            top_out.status.success(),
+            "Cannot read `{rev}:./turbo-lean.toml`: `{}` is outside any Git repository ({})",
+            dir.display(),
+            String::from_utf8_lossy(&top_out.stderr).trim()
+        );
+        let top_raw = String::from_utf8(top_out.stdout)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in git toplevel path: {e}"))?;
+        let t = std::path::PathBuf::from(top_raw.trim());
+        t.canonicalize().unwrap_or(t)
+    };
+    anyhow::ensure!(
+        dir.starts_with(&toplevel),
+        "Directory `{}` is not inside resolved Git toplevel `{}`",
+        dir.display(),
+        toplevel.display()
+    );
+
+    // 2. Resolve exact commit/tree OID for `rev` so per-process memo keys on immutable OID.
+    let epoch_before = crate::trusted_tools::current_foreign_exec_epoch();
+    let memoizable_ref = is_simple_memoizable_git_ref(rev);
+    let mut resolved_oid_opt: Option<String> = None;
+    if memoizable_ref {
+        if let Some((_, ref gitdir, ref commondir)) = no_exec_dirs {
+            let rev_memo = READ_PROJECT_CONFIG_REV_MEMO
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(guard) = rev_memo.lock() {
+                if let Some(entry) = guard.get(&(toplevel.clone(), rev.to_string())) {
+                    if entry.epoch == epoch_before
+                        && entry
+                            .watched
+                            .iter()
+                            .all(|(p, st)| crate::trusted_tools::stat_config_file(p) == *st)
+                    {
+                        let _ = (gitdir, commondir);
+                        resolved_oid_opt = Some(entry.oid.clone());
+                    }
+                }
+            }
         }
-        // Present in the tree but unreadable: fail closed.
-        let named = git(&["rev-parse", "--verify", "-q", "--end-of-options", &spec])?;
+    }
+    let resolved_oid = if let Some(oid) = resolved_oid_opt {
+        oid
+    } else {
+        let oid_out = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["rev-parse", "--verify", "-q", "--end-of-options", rev])
+            .output()?;
+        anyhow::ensure!(
+            oid_out.status.success(),
+            "Cannot resolve git revision `{rev}` in `{}`: {}",
+            toplevel.display(),
+            String::from_utf8_lossy(&oid_out.stderr).trim()
+        );
+        let oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
+        anyhow::ensure!(
+            !oid.is_empty(),
+            "Empty object id for git revision `{rev}` in `{}`",
+            toplevel.display()
+        );
+        if memoizable_ref {
+            if let Some((_, ref gitdir, ref commondir)) = no_exec_dirs {
+                if let Some(watched) = build_rev_watched_stamps(gitdir, commondir, rev) {
+                    if crate::trusted_tools::current_foreign_exec_epoch() == epoch_before {
+                        let rev_memo = READ_PROJECT_CONFIG_REV_MEMO
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        if let Ok(mut g) = rev_memo.lock() {
+                            if g.len() >= 256 {
+                                g.clear();
+                            }
+                            g.insert(
+                                (toplevel.clone(), rev.to_string()),
+                                RevOidMemoEntry {
+                                    epoch: epoch_before,
+                                    watched,
+                                    oid: oid.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        oid
+    };
+
+    let memo_key = (dir.clone(), toplevel.clone(), resolved_oid.clone());
+    if let Ok(guard) = READ_PROJECT_CONFIG_MEMO
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        if let Some(cached) = guard.get(&memo_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    // 3. Walk ancestors strictly within `[dir ..= toplevel]` (never escaping into an outer repo; G8).
+    let mut found: Option<String> = None;
+    for a in dir.ancestors() {
+        if !a.starts_with(&toplevel) {
+            break;
+        }
+        let rel = a.strip_prefix(&toplevel).unwrap_or(std::path::Path::new(""));
+        let spec = if rel.as_os_str().is_empty() {
+            format!("{resolved_oid}:turbo-lean.toml")
+        } else {
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{resolved_oid}:{rel_posix}/turbo-lean.toml")
+        };
+        let shown = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["show", "--no-textconv", "--no-ext-diff", &spec])
+            .output()?;
+        if shown.status.success() {
+            found = Some(String::from_utf8_lossy(&shown.stdout).into_owned());
+            break;
+        }
+        // Present in the tree but unreadable: fail closed (never cache failure).
+        let named = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["rev-parse", "--verify", "-q", "--end-of-options", &spec])
+            .output()?;
         anyhow::ensure!(
             !named.status.success(),
             "Cannot read `{spec}` in {}: {}",
             a.display(),
             String::from_utf8_lossy(&shown.stderr).trim()
         );
+        if a == toplevel {
+            break;
+        }
     }
-    Ok(None)
+
+    if let Ok(mut guard) = READ_PROJECT_CONFIG_MEMO
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(memo_key, found.clone());
+    }
+    Ok(found)
 }
 
 /// Kind of a hygiene item (`"L12: bv_decide"` -> `"bv_decide"`).
@@ -1788,18 +2113,38 @@ pub(crate) fn source_violates_pure_elab_defense_in_depth(
 /// Returns true if `src` uses `@[extern]`, pure-escape `IO` (`unsafeIO` / `unsafeBaseIO` /
 /// `unsafePerformIO`), or unallowlisted `@[implemented_by]`/`@[csimp]` attributes on a
 /// root-package module.
-pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str) -> bool {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RawRootRuntimeReplacementFlags {
+    pub has_extern_or_unsafe_io: bool,
+    pub has_implemented_by: bool,
+    pub has_csimp: bool,
+}
+
+impl RawRootRuntimeReplacementFlags {
+    pub(crate) fn is_disallowed_under_current_env(self) -> bool {
+        self.has_extern_or_unsafe_io
+            || (self.has_implemented_by
+                && !has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"))
+            || (self.has_csimp && !has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"))
+    }
+}
+
+pub(crate) fn scan_raw_root_runtime_replacement_flags(src: &str) -> RawRootRuntimeReplacementFlags {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
     let unquoted = clean.replace(['«', '»'], "");
-    contains_lean_attribute_word(&unquoted, &["extern"])
-        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
-            .iter()
-            .any(|w| contains_lean_ident_segment(&unquoted, w))
-        || (!has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY")
-            && contains_lean_attribute_word(&unquoted, &["implemented_by"]))
-        || (!has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP")
-            && contains_lean_attribute_word(&unquoted, &["csimp"]))
+    RawRootRuntimeReplacementFlags {
+        has_extern_or_unsafe_io: contains_lean_attribute_word(&unquoted, &["extern"])
+            || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
+                .iter()
+                .any(|w| contains_lean_ident_segment(&unquoted, w)),
+        has_implemented_by: contains_lean_attribute_word(&unquoted, &["implemented_by"]),
+        has_csimp: contains_lean_attribute_word(&unquoted, &["csimp"]),
+    }
+}
+
+pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str) -> bool {
+    scan_raw_root_runtime_replacement_flags(src).is_disallowed_under_current_env()
 }
 
 /// Returns true if comment- and string-stripped `src` references `include_dir`.
@@ -16637,6 +16982,182 @@ public def api := by
         let host_effects_only = current_kernel_policy_digest();
         assert!(!host_effects_only.is_empty());
         assert_ne!(host_effects_only, with_host_effects);
+    }
+
+    #[test]
+    fn p4_h1_mutants_g8_g9_read_project_config_repo_boundary_and_outside_git() -> anyhow::Result<()> {
+        let root = std::path::Path::new("/tmp").join(format!(
+            "turbo-p4-h1-g8-g9-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&root)?
+        else {
+            let _ = std::fs::remove_dir_all(&root);
+            return Ok(());
+        };
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> anyhow::Result<()> {
+            let out = std::process::Command::new(&git_bin)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+
+        let res = (|| -> anyhow::Result<()> {
+            clear_read_project_config_memo_for_test();
+
+            // G8: outer repo has main:turbo-lean.toml; nested inner repo has main without it.
+            // read_project_config(&inner, Some("main")) must stop at inner's toplevel and return Ok(None).
+            let outer = root.join("outer");
+            std::fs::create_dir_all(&outer)?;
+            run_git(&outer, &["init", "-b", "main"])?;
+            run_git(&outer, &["config", "user.email", "test@example.invalid"])?;
+            run_git(&outer, &["config", "user.name", "Test"])?;
+            std::fs::write(outer.join("turbo-lean.toml"), "[axioms]\nallow = [\"Outer.Ax\"]\n")?;
+            run_git(&outer, &["add", "turbo-lean.toml"])?;
+            run_git(&outer, &["commit", "-m", "outer policy"])?;
+
+            let inner = outer.join("inner");
+            let inner_sub = inner.join("sub");
+            std::fs::create_dir_all(&inner_sub)?;
+            run_git(&inner, &["init", "-b", "main"])?;
+            run_git(&inner, &["config", "user.email", "test@example.invalid"])?;
+            run_git(&inner, &["config", "user.name", "Test"])?;
+            std::fs::write(inner_sub.join("A.lean"), "def a := 1\n")?;
+            run_git(&inner, &["add", "sub/A.lean"])?;
+            run_git(&inner, &["commit", "-m", "inner init"])?;
+
+            let outer_cfg = read_project_config(&outer, Some("main"))?;
+            assert!(
+                outer_cfg
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Outer.Ax")),
+                "outer repo must read its own main:turbo-lean.toml"
+            );
+
+            let inner_cfg = read_project_config(&inner, Some("main"))?;
+            assert_eq!(
+                inner_cfg, None,
+                "G8: nested inner repo must NOT inherit outer repo's main:turbo-lean.toml"
+            );
+            let inner_sub_cfg = read_project_config(&inner_sub, Some("main"))?;
+            assert_eq!(
+                inner_sub_cfg, None,
+                "G8: nested inner/sub must stop at inner toplevel and NOT leak outer policy"
+            );
+            // Second call hits memo and returns identical None.
+            assert_eq!(read_project_config(&inner, Some("main"))?, None);
+
+            // G9: directory outside any Git repository must fail closed (Err) when rev is Some.
+            let non_git = root.join("non-git-dir");
+            std::fs::create_dir_all(&non_git)?;
+            let err = read_project_config(&non_git, Some("HEAD"))
+                .expect_err("G9: read_project_config outside any Git repo must fail closed");
+            assert!(
+                format!("{err:#}").contains("outside any Git repository"),
+                "G9: unexpected error message: {err:#}"
+            );
+
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
+
+    #[test]
+    fn p4_h1_mutant_g10_head_and_full_ref_observe_same_branch_commit() -> anyhow::Result<()> {
+        let root = std::path::Path::new("/tmp").join(format!(
+            "turbo-p4-h1-g10-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&root)?
+        else {
+            let _ = std::fs::remove_dir_all(&root);
+            return Ok(());
+        };
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> anyhow::Result<()> {
+            let out = std::process::Command::new(&git_bin)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+
+        let res = (|| -> anyhow::Result<()> {
+            let repo = root.join("repo");
+            std::fs::create_dir_all(&repo)?;
+            run_git(&repo, &["init", "-b", "main"])?;
+            run_git(&repo, &["config", "user.email", "test@example.invalid"])?;
+            run_git(&repo, &["config", "user.name", "Test"])?;
+            std::fs::write(repo.join("turbo-lean.toml"), "[axioms]\nallow = [\"V1.Ax\"]\n")?;
+            run_git(&repo, &["add", "turbo-lean.toml"])?;
+            run_git(&repo, &["commit", "-m", "v1 policy"])?;
+
+            // Prime per-process rev memo for both "HEAD" (symbolic ref -> refs/heads/main)
+            // and full ref name "refs/heads/main".
+            let head_v1 = read_project_config(&repo, Some("HEAD"))?;
+            let full_v1 = read_project_config(&repo, Some("refs/heads/main"))?;
+            assert!(head_v1.as_deref().is_some_and(|s| s.contains("V1.Ax")));
+            assert!(full_v1.as_deref().is_some_and(|s| s.contains("V1.Ax")));
+
+            // Commit a new policy on the SAME branch `main` (updates refs/heads/main without
+            // changing `.git/HEAD`, which still reads `ref: refs/heads/main`).
+            std::fs::write(repo.join("turbo-lean.toml"), "[axioms]\nallow = [\"V2.Ax\"]\n")?;
+            run_git(&repo, &["add", "turbo-lean.toml"])?;
+            run_git(&repo, &["commit", "-m", "v2 policy"])?;
+
+            let head_v2 = read_project_config(&repo, Some("HEAD"))?;
+            let full_v2 = read_project_config(&repo, Some("refs/heads/main"))?;
+            assert!(
+                head_v2.as_deref().is_some_and(|s| s.contains("V2.Ax") && !s.contains("V1.Ax")),
+                "G10: HEAD must immediately observe same-branch commit update, got {head_v2:?}"
+            );
+            assert!(
+                full_v2.as_deref().is_some_and(|s| s.contains("V2.Ax") && !s.contains("V1.Ax")),
+                "G10: refs/heads/main must immediately observe same-branch commit update, got {full_v2:?}"
+            );
+
+            // Symref cycle must fail closed to unmemoizable (`None`) rather than looping.
+            let cycle_dir = root.join("symref-cycle");
+            std::fs::create_dir_all(cycle_dir.join("refs/heads"))?;
+            std::fs::write(cycle_dir.join("HEAD"), "ref: refs/heads/a\n")?;
+            std::fs::write(cycle_dir.join("refs/heads/a"), "ref: refs/heads/b\n")?;
+            std::fs::write(cycle_dir.join("refs/heads/b"), "ref: refs/heads/a\n")?;
+            assert!(
+                build_rev_watched_stamps(&cycle_dir, &cycle_dir, "HEAD").is_none(),
+                "G10: symref cycle must fail closed to unmemoizable"
+            );
+
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
     }
 }
 

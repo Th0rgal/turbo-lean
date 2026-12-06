@@ -9487,3 +9487,341 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         }
         let _ = fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn test_p4_h4a_scc_axiom_memo_catches_mutual_inductive_cycle_all_entry_orders() -> Result<()> {
+        let Some((tmp_dir, store, _env_vars, _lean_bin)) = open_test_zygote_env("h4a_scc_cycle")
+        else {
+            return Ok(());
+        };
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Cyc"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            concat!(
+                "name = \"cyc\"\n",
+                "defaultTargets = [\"Cyc\"]\n",
+                "[[lean_lib]]\n",
+                "name = \"Cyc\"\n",
+                "globs = [\"Cyc.+\"]\n",
+            ),
+        )?;
+        // Mutual inductive cycle where CycleA <-> CycleB and only CycleB's constructor
+        // references `evilCycleAx`. Naive DFS memoization breaks when entering CycleA first
+        // if CycleB's cached result is truncated by a back-edge to CycleA.
+        fs::write(
+            proj.join("Cyc/Bad.lean"),
+            concat!(
+                "axiom evilCycleAx : Type\n",
+                "mutual\n",
+                "  inductive CycleA : Type where\n",
+                "    | base : CycleA\n",
+                "    | toB : CycleB → CycleA\n",
+                "  inductive CycleB : Type where\n",
+                "    | toA : CycleA → evilCycleAx → CycleB\n",
+                "end\n",
+            ),
+        )?;
+        fs::write(
+            proj.join("Cyc/UseA.lean"),
+            "import Cyc.Bad\ndef useA (x : CycleA) : CycleA := x\n",
+        )?;
+        fs::write(
+            proj.join("Cyc/UseB.lean"),
+            "import Cyc.Bad\ndef useB (x : CycleB) : CycleB := x\n",
+        )?;
+        fs::write(
+            proj.join("Cyc/UseRec.lean"),
+            concat!(
+                "import Cyc.Bad\n",
+                "def depthA : CycleA → Nat\n",
+                "  | .base => 0\n",
+                "  | .toB b => depthB b + 1\n",
+                "where\n",
+                "  depthB : CycleB → Nat\n",
+                "    | .toA a _ => depthA a + 1\n",
+            ),
+        )?;
+        fs::write(
+            proj.join("Cyc/Good.lean"),
+            concat!(
+                "mutual\n",
+                "  inductive GoodA : Type where\n",
+                "    | base : GoodA\n",
+                "    | toB : GoodB → GoodA\n",
+                "  inductive GoodB : Type where\n",
+                "    | toA : GoodA → Nat → GoodB\n",
+                "end\n",
+                "def goodDepthA : GoodA → Nat\n",
+                "  | .base => 0\n",
+                "  | .toB (.toA a _) => goodDepthA a + 1\n",
+            ),
+        )?;
+
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        let env = build_auditor_bootstrap_env(&cfg);
+        let ld = env.get("LD_LIBRARY_PATH").cloned().unwrap_or_default();
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+        let out_dir = proj.join(".lake/build/lib/lean/Cyc");
+        fs::create_dir_all(&out_dir)?;
+
+        for m in ["Bad", "UseA", "UseB", "UseRec", "Good"] {
+            let st = std::process::Command::new(&cfg.lean_bin)
+                .current_dir(&proj)
+                .env("LEAN_PATH", &lean_path_env)
+                .env("LD_LIBRARY_PATH", &ld)
+                .args(["-R", "."])
+                .arg(proj.join(format!("Cyc/{m}.lean")))
+                .arg("-o")
+                .arg(out_dir.join(format!("{m}.olean")))
+                .status()?;
+            anyhow::ensure!(st.success(), "compiling Cyc.{m} must succeed");
+        }
+
+        // Good mutual inductive + recursion must pass audit cleanly.
+        audit_compiled_modules_with_zygote(
+            &store,
+            &cfg,
+            &["Cyc.Good".to_string()],
+            &lean_path_env,
+            &[],
+            false,
+        )?;
+
+        // Every entry order into the mutual inductive cycle must catch `evilCycleAx`.
+        for batch in [
+            vec!["Cyc.UseA".to_string()],
+            vec!["Cyc.UseB".to_string()],
+            vec!["Cyc.UseRec".to_string()],
+            vec![
+                "Cyc.UseA".to_string(),
+                "Cyc.UseB".to_string(),
+                "Cyc.UseRec".to_string(),
+            ],
+            vec![
+                "Cyc.UseB".to_string(),
+                "Cyc.UseA".to_string(),
+                "Cyc.UseRec".to_string(),
+            ],
+        ] {
+            let err = audit_compiled_modules_with_zygote(
+                &store,
+                &cfg,
+                &batch,
+                &lean_path_env,
+                &[],
+                false,
+            )
+            .expect_err(&format!(
+                "audit of {:?} must reject mutual inductive cycle referencing evilCycleAx",
+                batch
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("evilCycleAx"),
+                "audit error for {:?} must name evilCycleAx, got: {msg}",
+                batch
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p4_h4a_tarjan_memo_differential_equivalence_vs_lean_collect_axioms() -> Result<()> {
+        let Some((tmp_dir, _store, _env_vars, lean_bin)) = open_test_zygote_env("h4a_diff_equiv")
+        else {
+            return Ok(());
+        };
+        let src_dir = tmp_dir.join("src");
+        let build_dir = tmp_dir.join("build");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&build_dir)?;
+
+        // Write embedded ZygoteWorker modules up through KernelAudit and compile them.
+        let kernel_audit_end = worker::ZYGOTE_EMBEDDED_MODULES
+            .iter()
+            .position(|m| m.module == "TurboLean.ZygoteWorker.KernelAudit")
+            .expect("KernelAudit in ZYGOTE_EMBEDDED_MODULES")
+            + 1;
+        let subset = &worker::ZYGOTE_EMBEDDED_MODULES[..kernel_audit_end];
+        let written = worker::write_zygote_scratch_sources(&src_dir, subset, "diff")?;
+        let lean_path = format!(
+            "{}:{}",
+            build_dir.display(),
+            lean_bin
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("lib/lean").display().to_string())
+                .unwrap_or_default()
+        );
+        for (m, src_p) in subset.iter().zip(written.iter()) {
+            let rel_olean = format!("{}.olean", m.module.replace('.', "/"));
+            let out_olean = build_dir.join(&rel_olean);
+            if let Some(p) = out_olean.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let out = std::process::Command::new(&lean_bin)
+                .env("LEAN_PATH", &lean_path)
+                .arg("-R")
+                .arg(&src_dir)
+                .arg(src_p)
+                .arg("-o")
+                .arg(&out_olean)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "compile {}: {} {}",
+                m.module,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Compile a multi-module fixture exercising standard axioms, custom axioms,
+        // mutual inductive cycles, WF recursion, structural recursion, and partial defs.
+        let fix_dir = tmp_dir.join("fix");
+        fs::create_dir_all(&fix_dir)?;
+        fs::write(
+            fix_dir.join("DiffBase.lean"),
+            concat!(
+                "axiom axAlpha : Prop\n",
+                "axiom axBeta : Type\n",
+                "theorem useChoice : Exists (fun n : Nat => n = 0) := by\n",
+                "  have h := Classical.em axAlpha\n",
+                "  exact ⟨0, rfl⟩\n",
+                "def useBeta (b : axBeta) : axBeta := b\n",
+            ),
+        )?;
+        fs::write(
+            fix_dir.join("DiffCycle.lean"),
+            concat!(
+                "import DiffBase\n",
+                "axiom axCycle : Type\n",
+                "mutual\n",
+                "  inductive MCycA : Type where\n",
+                "    | nil : MCycA\n",
+                "    | step : MCycB → MCycA\n",
+                "  inductive MCycB : Type where\n",
+                "    | back : MCycA → axCycle → MCycB\n",
+                "end\n",
+                "def touchA (x : MCycA) : MCycA := x\n",
+                "def touchB (x : MCycB) : MCycB := x\n",
+                "def wfLoop (n : Nat) : Nat :=\n",
+                "  if h : n = 0 then 0 else wfLoop (n / 2) + 1\n",
+                "termination_by n\n",
+                "decreasing_by omega\n",
+                "partial def partLoop (n : Nat) : Nat := if n == 0 then 0 else partLoop (n - 1)\n",
+            ),
+        )?;
+        for m in ["DiffBase", "DiffCycle"] {
+            let out = std::process::Command::new(&lean_bin)
+                .env("LEAN_PATH", &lean_path)
+                .arg("-R")
+                .arg(&fix_dir)
+                .arg(fix_dir.join(format!("{m}.lean")))
+                .arg("-o")
+                .arg(build_dir.join(format!("{m}.olean")))
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "compile fixture {m}: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let driver = tmp_dir.join("DiffDriver.lean");
+        fs::write(
+            &driver,
+            concat!(
+                "import Lean\n",
+                "import TurboLean.ZygoteWorker.KernelAudit\n",
+                "open Lean TurboLean.ZygoteWorker\n",
+                "def sortDedup (xs : Array Name) : Array Name := Id.run do\n",
+                "  let mut s : Std.HashSet Name := {}\n",
+                "  for x in xs do s := s.insert x\n",
+                "  return (s.fold (init := #[]) (·.push ·)).qsort Name.lt\n",
+                "def main : IO Unit := do\n",
+                "  initSearchPath (← findSysroot)\n",
+                "  let env ← importModules #[{ module := `DiffCycle }] {} 0\n",
+                "  let mut roots : Array Name := #[]\n",
+                "  for modName in #[`DiffBase, `DiffCycle] do\n",
+                "    let some idx := env.getModuleIdx? modName | throw (IO.userError s!\"missing {modName}\")\n",
+                "    let mdata := env.header.moduleData[idx.toNat]!\n",
+                "    for c in mdata.constants do\n",
+                "      roots := roots.push c.name\n",
+                "  -- Include Init sample roots to test deep transitive DAGs too.\n",
+                "  for n in #[`Nat.add_comm, `List.length_append, `Classical.propDecidable, `Quot.ind] do\n",
+                "    if env.contains n then roots := roots.push n\n",
+                "  let fwdMemo := collectImportedAxiomsTarjan env {} roots\n",
+                "  let revMemo := collectImportedAxiomsTarjan env {} roots.reverse\n",
+                "  let ioMemoRef ← IO.mkRef ({} : ImportedAxiomMemo)\n",
+                "  let mut checked : Nat := 0\n",
+                "  for r in roots do\n",
+                "    let refAxs := sortDedup (Id.run ((Lean.collectAxioms r : ReaderT Environment Id (Array Name)).run env))\n",
+                "    let fwdAxs := sortDedup (fwdMemo[r]?.getD #[])\n",
+                "    let revAxs := sortDedup (revMemo[r]?.getD #[])\n",
+                "    let ioAxs := sortDedup (← collectDeclAxiomsIO {} env r (fun _ => false) none (some ioMemoRef))\n",
+                "    if fwdAxs != refAxs then\n",
+                "      throw (IO.userError s!\"fwd mismatch on {r}: got {fwdAxs} vs ref {refAxs}\")\n",
+                "    if revAxs != refAxs then\n",
+                "      throw (IO.userError s!\"rev mismatch on {r}: got {revAxs} vs ref {refAxs}\")\n",
+                "    if ioAxs != refAxs then\n",
+                "      throw (IO.userError s!\"ioMemo mismatch on {r}: got {ioAxs} vs ref {refAxs}\")\n",
+                "    checked := checked + 1\n",
+                "  -- Explicitly assert every cycle member carries axCycle regardless of entry order.\n",
+                "  for cycN in #[`MCycA, `MCycB, `MCycA.step, `MCycB.back, `touchA, `touchB] do\n",
+                "    let axs := fwdMemo[cycN]?.getD #[]\n",
+                "    if !axs.contains `axCycle then\n",
+                "      throw (IO.userError s!\"cycle member {cycN} missing axCycle: {axs}\")\n",
+                "    let rAxs := revMemo[cycN]?.getD #[]\n",
+                "    if !rAxs.contains `axCycle then\n",
+                "      throw (IO.userError s!\"rev cycle member {cycN} missing axCycle: {rAxs}\")\n",
+                "  IO.println s!\"DIFF_OK:{checked}\"\n",
+            ),
+        )?;
+        let run_out = std::process::Command::new(&lean_bin)
+            .env("LEAN_PATH", &lean_path)
+            .arg("--run")
+            .arg(&driver)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        anyhow::ensure!(
+            run_out.status.success() && stdout.contains("DIFF_OK:"),
+            "H4a differential equivalence test failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p4_h4c_derive_lean_sysroot_strictly_from_lean_bin() {
+        let lean_bin = PathBuf::from(
+            crate::lake_build::resolve_lean_bin(Path::new(".")).expect("lean binary"),
+        );
+        // Set a bogus ambient LEAN_SYSROOT and prove derive_lean_sysroot_from_bin ignores it.
+        let prev = std::env::var_os("LEAN_SYSROOT");
+        std::env::set_var("LEAN_SYSROOT", "/nonexistent/ambient/poison/sysroot");
+        let derived = derive_lean_sysroot_from_bin(&lean_bin);
+        match prev {
+            Some(v) => std::env::set_var("LEAN_SYSROOT", v),
+            None => std::env::remove_var("LEAN_SYSROOT"),
+        }
+        let sysroot = derived.expect("valid toolchain lean_bin must yield sysroot");
+        assert!(sysroot.is_absolute());
+        assert_ne!(sysroot, Path::new("/"));
+        assert!(sysroot.join("lib/lean").is_dir());
+        assert_ne!(
+            sysroot,
+            PathBuf::from("/nonexistent/ambient/poison/sysroot"),
+            "derive_lean_sysroot_from_bin must never read ambient LEAN_SYSROOT"
+        );
+        // Non-existent or non-toolchain binary must return None (fail-closed).
+        assert!(derive_lean_sysroot_from_bin(Path::new("/nonexistent/bin/lean")).is_none());
+        assert!(derive_lean_sysroot_from_bin(Path::new("/bin/sh")).is_none());
+    }

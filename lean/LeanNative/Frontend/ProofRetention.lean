@@ -869,10 +869,11 @@ def boundsFreeMetalKernel (facts : FactEnv) (idxVar lenVar : VarId)
 
 /-- Build the `VerifiedCodePassContract` from the kernel proof in `ProofRetentionProofs`. -/
 def verifiedProofRetentionContract
+    (theoremRef : Lean.Name)
     (h : ∀ c : LNIRCode, LeanNative.Semantics.CodeRefines c (dischargeLocalExclusivity c)) :
     LeanNative.Transform.VerifiedCodePassContract where
   name := "ProofRetention"
-  theoremRef := "LeanNative.Proofs.dischargeLocalExclusivity_refines"
+  theoremRef := theoremRef
   notes := "Discharge local exclusivity facts retained from pre-erasure LCNF"
   runCode := dischargeLocalExclusivity
   sound := h

@@ -285,7 +285,11 @@ def render_mirrored_model(policy_slice: str, types_slice: str) -> str:
     )
 
 
-def check_bridge_tree(root_dir: Path, sync_mirrors: bool = False) -> dict[str, object]:
+def check_bridge_tree(
+    root_dir: Path,
+    sync_mirrors: bool = False,
+    require_upstream_instsend: bool = False,
+) -> dict[str, object]:
     bridge_root = root_dir / "verification" / "sail-riscv-bridge"
     errors: list[str] = []
 
@@ -461,6 +465,11 @@ def check_bridge_tree(root_dir: Path, sync_mirrors: bool = False) -> dict[str, o
                     )
         except Exception as exc:
             errors.append(f"Upstream InstsEnd.lean snippet check failed: {exc}")
+    elif require_upstream_instsend:
+        errors.append(
+            f"Required upstream {UPSTREAM_INSTSEND_REL} not found "
+            "(fail-closed under --require-upstream-instsend; run `lake build SailRiscvBridge` first)"
+        )
 
     return {
         "ok": len(errors) == 0,
@@ -1668,10 +1677,18 @@ class SelfTests(unittest.TestCase):
             self.assertFalse(rep_absent["upstream_instsend_checked"])
             self.assertEqual(rep_absent["upstream_instsend_digests"], {})
 
+            rep_absent_req = check_bridge_tree(root, require_upstream_instsend=True)
+            self.assertFalse(rep_absent_req["ok"], rep_absent_req)
+            self.assertFalse(rep_absent_req["upstream_instsend_checked"])
+            self.assertIn(
+                "--require-upstream-instsend",
+                "\n".join(str(e) for e in rep_absent_req["errors"]),
+            )
+
             instsend_file = b_root / UPSTREAM_INSTSEND_REL
             instsend_file.parent.mkdir(parents=True, exist_ok=True)
             instsend_file.write_text(SYNTHETIC_INSTSEND_TEXT, encoding="utf-8")
-            rep_present = check_bridge_tree(root)
+            rep_present = check_bridge_tree(root, require_upstream_instsend=True)
             self.assertTrue(rep_present["ok"], rep_present)
             self.assertTrue(rep_present["upstream_instsend_checked"])
             self.assertEqual(rep_present["upstream_instsend_digests"], PINNED_INSTSEND_SNIPPET_DIGESTS)
@@ -1730,6 +1747,11 @@ def main() -> int:
     ap.add_argument("--sync", action="store_true", help="Re-render MirroredModel.lean from canonical slices")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument(
+        "--require-upstream-instsend",
+        action="store_true",
+        help="Fail closed if upstream .lake/packages/Lean_RV64D/LeanRV64D/InstsEnd.lean is absent",
+    )
     args = ap.parse_args()
 
     if args.self_test:
@@ -1738,7 +1760,11 @@ def main() -> int:
         )
         return 0 if res.wasSuccessful() else 1
 
-    rep = check_bridge_tree(ROOT_DIR, sync_mirrors=args.sync)
+    rep = check_bridge_tree(
+        ROOT_DIR,
+        sync_mirrors=args.sync,
+        require_upstream_instsend=args.require_upstream_instsend,
+    )
     if args.json:
         print(json.dumps(rep, indent=2, sort_keys=True))
     else:

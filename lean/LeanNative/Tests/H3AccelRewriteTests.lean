@@ -213,8 +213,8 @@ def accelRegistryNames : List Lean.Name :=
 
 #guard accelRegistryNames.length == 20
 #guard accelRegistryNames.all (isRegisteredTheorem ·.toString)
-#guard (verifiedTheoremRegistry.filter fun s => s.startsWith "LeanNative.Proofs.H3.Accel" ||
-  s.startsWith "LeanNative.Transform.Accel.").length == 20
+#guard (verifiedTheoremRegistry.filter fun n => n.toString.startsWith "LeanNative.Proofs.H3.Accel" ||
+  n.toString.startsWith "LeanNative.Transform.Accel.").length == 20
 #guard !isRegisteredTheorem "LeanNative.Proofs.checkClaim_sound"
 
 end LeanNative.Tests.H3AccelRewriteTests

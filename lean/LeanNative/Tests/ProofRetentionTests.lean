@@ -461,12 +461,12 @@ def passCert : OptimizationCert :=
 
 -- REGRESSION(registeredProofRetentionContract)
 -- The discharge theorem is registered and the emitted pass certificate verifies.
-#guard LeanNative.Proofs.isRegisteredTheorem proofRetentionContract.theoremRef
+#guard LeanNative.Proofs.isRegisteredTheoremName proofRetentionContract.theoremRef
 #guard verifiedKernelPasses.any (fun p => p.name == "ProofRetention")
 #guard passOut.1.body == dischargedLocal
 #guard passCert.theoremRef == proofRetentionContract.theoremRef
 #guard (verifySingleCert passCert).1
-#guard !(verifySingleCert { passCert with theoremRef := "LeanNative.Proofs.missing" }).1
+#guard !(verifySingleCert { passCert with theoremRef := `LeanNative.Proofs.missing }).1
 
 -- REGRESSION(llvmFactSpecialization)
 -- Retained facts attach nuw, nsw, align and noalias without changing the value.

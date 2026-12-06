@@ -461,17 +461,25 @@ pub(crate) fn is_toolchain_dir_match(dir: &Path, toolchain_lib: Option<&Path>) -
     }
 }
 
-pub(crate) fn is_resolved_toolchain_builtin(
+pub(crate) fn is_resolved_toolchain_builtin_with_githash(
     search_dirs: &[&Path],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
+    toolchain_githash: Option<&str>,
 ) -> bool {
     if !is_toolchain_builtin_prefix(mod_name) {
         return false;
     }
     if let Some(tc) = toolchain_lib.filter(|p| !p.as_os_str().is_empty()) {
-        let gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(tc);
-        return crate::module_builder::is_builtin_toolchain_module(tc, gh.as_deref(), mod_name);
+        let owned_gh;
+        let gh = match toolchain_githash.filter(|s| !s.trim().is_empty()) {
+            Some(g) => Some(g),
+            None => {
+                owned_gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(tc);
+                owned_gh.as_deref()
+            }
+        };
+        return crate::module_builder::is_builtin_toolchain_module(tc, gh, mod_name);
     }
     if !search_dirs.iter().copied().any(is_sysroot_lib_lean_dir) {
         return true;
@@ -481,9 +489,24 @@ pub(crate) fn is_resolved_toolchain_builtin(
         .copied()
         .filter(|d| is_sysroot_lib_lean_dir(d))
         .any(|d| {
-            let gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(d);
-            crate::module_builder::is_builtin_toolchain_module(d, gh.as_deref(), mod_name)
+            let owned_gh;
+            let gh = match toolchain_githash.filter(|s| !s.trim().is_empty()) {
+                Some(g) => Some(g),
+                None => {
+                    owned_gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(d);
+                    owned_gh.as_deref()
+                }
+            };
+            crate::module_builder::is_builtin_toolchain_module(d, gh, mod_name)
         })
+}
+
+pub(crate) fn is_resolved_toolchain_builtin(
+    search_dirs: &[&Path],
+    mod_name: &str,
+    toolchain_lib: Option<&Path>,
+) -> bool {
+    is_resolved_toolchain_builtin_with_githash(search_dirs, mod_name, toolchain_lib, None)
 }
 
 /// Resolve `mod_name` along `search_dirs` the way Lean's `findOLean` (`findWithExt`) does:
@@ -491,10 +514,11 @@ pub(crate) fn is_resolved_toolchain_builtin(
 /// so a closure snapshot with one search root resolves every module exactly as the live
 /// search path did. `None` for a toolchain builtin no other directory shadows, or for a
 /// missing module.
-pub(crate) fn resolve_closure_module(
+pub(crate) fn resolve_closure_module_with_githash(
     search_dirs: &[&Path],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
+    toolchain_githash: Option<&str>,
 ) -> Option<PathBuf> {
     let resolved = crate::module_builder::resolve_olean_along_search_dirs(search_dirs, mod_name);
     let rel = crate::module_builder::module_name_to_rel_slash(mod_name);
@@ -502,12 +526,24 @@ pub(crate) fn resolve_closure_module(
     let root = search_dirs
         .iter()
         .find(|d| d.join(pkg).is_dir() || d.join(format!("{pkg}.olean")).exists());
-    if is_resolved_toolchain_builtin(search_dirs, mod_name, toolchain_lib)
-        && root.is_none_or(|d| is_toolchain_dir_match(d, toolchain_lib))
+    if is_resolved_toolchain_builtin_with_githash(
+        search_dirs,
+        mod_name,
+        toolchain_lib,
+        toolchain_githash,
+    ) && root.is_none_or(|d| is_toolchain_dir_match(d, toolchain_lib))
     {
         return None;
     }
     resolved
+}
+
+pub(crate) fn resolve_closure_module(
+    search_dirs: &[&Path],
+    mod_name: &str,
+    toolchain_lib: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_closure_module_with_githash(search_dirs, mod_name, toolchain_lib, None)
 }
 
 pub(super) fn split_lean_path(lean_path: &str) -> Vec<&Path> {

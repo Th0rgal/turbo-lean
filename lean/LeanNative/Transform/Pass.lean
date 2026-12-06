@@ -10,29 +10,32 @@ open LeanNative.Semantics
 open LeanNative.Proofs
 
 /-- Machine-checked verification contract for a code-level `LNIRCode → LNIRCode` pass (`Contract V2`).
-    Closes the stringly-typed `theoremRef : String` loophole by requiring an actual
-    Lean 4 kernel proof of `∀ c : LNIRCode, CodeRefines c (runCode c)`. -/
+    Closes the stringly-typed `theoremRef : String` loophole by requiring both an elaboration-checked
+    Lean `Name` (`theoremRef : Lean.Name`, constructed via double-backtick `` ``... `` literals) and
+    an actual Lean 4 kernel proof of `∀ c : LNIRCode, CodeRefines c (runCode c)`. -/
 structure VerifiedCodePassContract where
   name       : String
-  theoremRef : String
+  theoremRef : Lean.Name
   notes      : String
   runCode    : LNIRCode → LNIRCode
   sound      : ∀ c : LNIRCode, CodeRefines c (runCode c)
 
 /-- Declaration-level proof-carrying transformation contract (`Contract V2`).
-    Requires a machine-checked Lean 4 kernel proof of `∀ d, CodeRefines d.body (run d).body`. -/
+    Requires an elaboration-checked `Lean.Name` and a machine-checked Lean 4 kernel proof of
+    `∀ d, CodeRefines d.body (run d).body`. -/
 structure VerifiedTransformContract where
   name       : String
-  theoremRef : String
+  theoremRef : Lean.Name
   notes      : String
   run        : LNIRDecl → LNIRDecl
   sound      : ∀ d : LNIRDecl, CodeRefines d.body (run d).body
 
 /-- Translation-validated partial transformation contract (`Contract V2`).
-    Requires a machine-checked Lean 4 kernel proof of `∀ d d', run d = some d' → CodeRefines d.body d'.body`. -/
+    Requires an elaboration-checked `Lean.Name` and a machine-checked Lean 4 kernel proof of
+    `∀ d d', run d = some d' → CodeRefines d.body d'.body`. -/
 structure VerifiedTVPassContract where
   name       : String
-  theoremRef : String
+  theoremRef : Lean.Name
   notes      : String
   run        : LNIRDecl → Option LNIRDecl
   sound      : ∀ (d d' : LNIRDecl), run d = some d' → CodeRefines d.body d'.body
@@ -45,7 +48,7 @@ structure PassStepCert where
   outputHash : String
   changed    : Bool
   assurance  : AssuranceLevel
-  theoremRef : String
+  theoremRef : Lean.Name
   notes      : String
   deriving Repr, DecidableEq, Inhabited, BEq
 
@@ -53,7 +56,7 @@ structure PassStepCert where
 structure TransformPass where
   name       : String
   assurance  : AssuranceLevel
-  theoremRef : String
+  theoremRef : Lean.Name
   runDecl    : LNIRDecl → LNIRDecl × PassStepCert
 
 namespace TransformPass
@@ -130,7 +133,7 @@ def ofVerifiedTVPassContract (vc : VerifiedTVPassContract)
     | some cand =>
       let unchanged := cand.body == d.body
       let stepAssurance := if unchanged then AssuranceLevel.verifiedKernelProof else branchAssurance
-      let stepRef := if unchanged then "LeanNative.Semantics.CodeRefines.refl" else vc.theoremRef
+      let stepRef := if unchanged then ``LeanNative.Semantics.CodeRefines.refl else vc.theoremRef
       let effAssurance := AssuranceLevel.combine d.assurance stepAssurance
       let d' : LNIRDecl := { cand with assurance := effAssurance }
       let outHash := d'.structuralHash
@@ -146,7 +149,7 @@ def ofVerifiedTVPassContract (vc : VerifiedTVPassContract)
       (d', {
         passName := vc.name, declName := d.name, inputHash := inHash, outputHash := outHash,
         changed := false, assurance := effAssurance,
-        theoremRef := "LeanNative.Semantics.CodeRefines.refl",
+        theoremRef := ``LeanNative.Semantics.CodeRefines.refl,
         notes := s!"{vc.notes} (TV contract rejected candidate; preserved original via CodeRefines.refl)"
       })
 
@@ -187,7 +190,7 @@ def ofHybridVerifiedContract (vc : VerifiedCodePassContract)
         let tvRes := validateTranslationDecl d candDecl 64
         if tvRes.passed then
           (candBody, AssuranceLevel.translationValidated,
-           "LeanNative.Proofs.SymbolicTV.validateTranslationDecl",
+           ``LeanNative.Proofs.validateTranslationDecl,
            s!"{customNote.getD vc.notes} (extended candidate accepted by SymbolicTV; branch assurance=TranslationValidated)")
         else
           (kernelBody, AssuranceLevel.verifiedKernelProof, vc.theoremRef,
@@ -227,7 +230,7 @@ theorem hybridFallback_refines (vc : VerifiedCodePassContract) (c : LNIRCode) :
       - If TV passes, step assurance is capped at `AssuranceLevel.combine assurance .translationValidated`
         (never `.verifiedKernelProof` for a non-identity transform lacking `VerifiedCodePassContract`).
       - If TV fails, `ofCodeTransform` falls back to `d.body` (`CodeRefines.refl`) or records `.tested` if explicitly requested. -/
-def ofCodeTransform (name : String) (assurance : AssuranceLevel) (theoremRef : String)
+def ofCodeTransform (name : String) (assurance : AssuranceLevel) (theoremRef : Lean.Name)
     (defaultNotes : String) (f : LNIRDecl → LNIRCode × Option String) : TransformPass where
   name := name
   assurance := if assurance == .verifiedKernelProof then .translationValidated else assurance
@@ -237,17 +240,17 @@ def ofCodeTransform (name : String) (assurance : AssuranceLevel) (theoremRef : S
     let (candBody, customNote) := f d
     let (body', stepAssurance, stepThmRef, stepNotes) :=
       if candBody == d.body then
-        (d.body, AssuranceLevel.verifiedKernelProof, "LeanNative.Semantics.CodeRefines.refl", customNote.getD defaultNotes)
+        (d.body, AssuranceLevel.verifiedKernelProof, ``LeanNative.Semantics.CodeRefines.refl, customNote.getD defaultNotes)
       else
         let candDecl : LNIRDecl := { d with body := candBody }
         let tvRes := validateTranslationDecl d candDecl 64
         let cappedAssurance := if assurance == .verifiedKernelProof then .translationValidated else assurance
         if tvRes.passed then
           (candBody, cappedAssurance,
-           if theoremRef.isEmpty then "LeanNative.Proofs.SymbolicTV.validateTranslationDecl" else theoremRef,
+           if theoremRef == .anonymous then ``LeanNative.Proofs.validateTranslationDecl else theoremRef,
            s!"{customNote.getD defaultNotes} (branch assurance={cappedAssurance})")
         else
-          (d.body, AssuranceLevel.verifiedKernelProof, "LeanNative.Semantics.CodeRefines.refl",
+          (d.body, AssuranceLevel.verifiedKernelProof, ``LeanNative.Semantics.CodeRefines.refl,
            s!"{defaultNotes} (TV rejected candidate; preserved original body via CodeRefines.refl)")
     let effAssurance := AssuranceLevel.combine d.assurance stepAssurance
     let d' : LNIRDecl := {

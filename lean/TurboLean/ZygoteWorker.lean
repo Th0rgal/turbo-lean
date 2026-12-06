@@ -1229,60 +1229,56 @@ def isWhitelistedInitExecBridge (env : Environment) (modIdx : ModuleIdx) (declNa
     | none => false
 
 /-- Forbidden axioms reachable from each root; the values of `opaqueStubs` (validated prefix stubs,
-    whose proofs are verified separately) are not traversed. -/
-def collectForbiddenAxiomsByDecl (env : Environment) (roots : Array Name) (patterns : List String := [])
-    (opaqueStubs : Std.HashSet Name := {}) : Std.HashMap Name (Array Name) := Id.run do
-  let mut memo : Std.HashMap Name (Array Name) := {}
-  let mut visiting : Std.HashMap Name Bool := {}
-  let mut stack : Array (Name × Bool) := #[]
+    whose proofs are verified separately) are not traversed. Uses iterative Tarjan SCC so mutual
+    inductive/constructor cycles never miss an axiom, and shares the imported (`map₁`) axiom memo
+    when `importedMemoRef?` is provided. -/
+def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name)
+    (patterns : List String := []) (opaqueStubs : Std.HashSet Name := {})
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) :
+    IO (Std.HashMap Name (Array Name)) := do
+  -- When `opaqueStubs` is empty and `env.constants.map₂` is empty (the whole-module audit path),
+  -- populate `importedMemoRef?` directly via Tarjan SCC so `RecAudit` reuses every `map₁` result
+  -- in `O(1)`. Otherwise compute with a call-local Tarjan SCC honoring `opaqueStubs`.
+  let fullMemo ←
+    if opaqueStubs.isEmpty && env.constants.map₂.isEmpty then
+      match importedMemoRef? with
+      | some ref =>
+        let st ← ref.get
+        let m' := collectImportedAxiomsTarjan env st.memo roots
+        ref.set { memo := m' }
+        pure m'
+      | none =>
+        pure (collectImportedAxiomsTarjan env {} roots)
+    else
+      let edgesOf (c : Name) : Bool × Array Name :=
+        match env.find? c with
+        | none => (false, #[])
+        | some cinfo => constAxiomEdges cinfo (opaqueStubs.contains c)
+      pure (collectAxiomsTarjan edgesOf {} roots)
+  let mut forbidden : Std.HashMap Name (Array Name) := {}
   for r in roots do
-    if !memo.contains r then
-      stack := stack.push (r, false)
-  while !stack.isEmpty do
-    let (curr, processed) := stack.back!
-    stack := stack.pop
-    if memo.contains curr then
-      continue
-    match env.find? curr with
-    | none =>
-      memo := memo.insert curr #[]
-    | some cinfo =>
-      let deps : Array Name := match cinfo with
-        | .axiomInfo _ => #[]
-        | .defnInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
-        | .thmInfo v =>
-          if opaqueStubs.contains curr then v.type.getUsedConstants
-          else v.type.getUsedConstants ++ v.value.getUsedConstants
-        | .opaqueInfo v => v.type.getUsedConstants ++ v.value.getUsedConstants
-        | .quotInfo _ => #[]
-        | .ctorInfo v => v.type.getUsedConstants
-        | .recInfo v => v.type.getUsedConstants
-        | .inductInfo v =>
-          Id.run do
-            let mut cs := v.type.getUsedConstants
-            for ctor in v.ctors do
-              cs := cs.push ctor
-            return cs
-      if !processed then
-        visiting := visiting.insert curr true
-        stack := stack.push (curr, true)
-        for d in deps do
-          if !memo.contains d && !(visiting[d]?.getD false) then
-            stack := stack.push (d, false)
+    if let some axs := fullMemo[r]? then
+      let bad := axs.filter (!isAllowedAxiom patterns ·)
+      forbidden := forbidden.insert r bad
+    else
+      forbidden := forbidden.insert r #[]
+  return forbidden
+
+def collectForbiddenAxiomsByDecl (env : Environment) (roots : Array Name) (patterns : List String := [])
+    (opaqueStubs : Std.HashSet Name := {}) : Std.HashMap Name (Array Name) :=
+  let edgesOf (c : Name) : Bool × Array Name :=
+    match env.find? c with
+    | none => (false, #[])
+    | some cinfo => constAxiomEdges cinfo (opaqueStubs.contains c)
+  let fullMemo := collectAxiomsTarjan edgesOf {} roots
+  Id.run do
+    let mut forbidden : Std.HashMap Name (Array Name) := {}
+    for r in roots do
+      if let some axs := fullMemo[r]? then
+        forbidden := forbidden.insert r (axs.filter (!isAllowedAxiom patterns ·))
       else
-        let mut axArr : Array Name := #[]
-        match cinfo with
-        | .axiomInfo _ =>
-          if !isAllowedAxiom patterns curr then
-            axArr := axArr.push curr
-        | _ => pure ()
-        for d in deps do
-          if let some dAxs := memo[d]? then
-            for ax in dAxs do
-              if !axArr.contains ax then
-                axArr := axArr.push ax
-        memo := memo.insert curr axArr
-  return memo
+        forbidden := forbidden.insert r #[]
+    return forbidden
 
 def nestedContainerAllowlist : Array Name := #[``List, ``Array, ``Option, ``Prod]
 
@@ -1811,6 +1807,9 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     return ce
   let cliqueCacheRef ← IO.mkRef ({} : Std.HashMap (Option ModuleIdx × Name) Bool)
   let csimpCliqueCacheRef ← IO.mkRef ({} : Std.HashMap (Option ModuleIdx × Name) Bool)
+  -- Per-env, per-stub-predicate SCC-safe imported-axiom memo (never leaked across environments).
+  let importedAxiomMemoRef ← IO.mkRef ({} : ImportedAxiomMemo)
+  let csimpImportedAxiomMemoRef ← IO.mkRef ({} : ImportedAxiomMemo)
   let sysrootLibPrefix? : Option String ← try
     let libDir ← IO.FS.realPath ((← Lean.findSysroot) / "lib" / "lean")
     let s := libDir.toString
@@ -1900,7 +1899,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
     let check : IO Bool := do
       let some (.thmInfo tv) := env.find? name | return false
       let some (lhs, rhs) := csimpReplacementPair? env (.thmInfo tv) | return false
-      if !(collectDeclAxioms {} env name).all isAllowedStandardAxiom then return false
+      if !(← collectDeclAxiomsIO {} env name (fun _ => false) none (some csimpImportedAxiomMemoRef)).all isAllowedStandardAxiom then return false
       let dupExtras ← getDupThmExtras
       let mut seen : Std.HashSet Name := {}
       let mut work := #[name, lhs, rhs]
@@ -1913,7 +1912,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
         if ci.isUnsafe then return false
         if ci matches .axiomInfo _ then
           if !isAllowedStandardAxiom n then return false
-        if !(collectDeclAxioms {} env n).all isAllowedStandardAxiom then return false
+        if !(← collectDeclAxiomsIO {} env n (fun _ => false) none (some csimpImportedAxiomMemoRef)).all isAllowedStandardAxiom then return false
         if let .inductInfo iv := ci then
           if iv.isUnsafe || (iv.isNested && !nestedInductiveAllowed env iv) then return false
         let isCoreInit ← match env.getModuleIdxFor? n with
@@ -1928,7 +1927,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                 if (safeUnsafeCallWrapperBridgeParent? env idx n).isSome && !implByAllowed n then return false
                 if Lean.isExtern env n && !isPinnedFfiOpaque env ffiAllow idx ci then return false
                 if (ci.isPartial || (Lean.Compiler.isUnsafeRecName? n).isSome) &&
-                   !(← isCompilerPartialRecDefn env hydratedEnvRef csimpCliqueCacheRef [] {} (some idx) ci #[] (fun _ => false) false) then
+                   !(← isCompilerPartialRecDefn env hydratedEnvRef csimpCliqueCacheRef [] {} (some idx) ci #[] (fun _ => false) false (some csimpImportedAxiomMemoRef)) then
                   return false
                 pure false
             | none => return false
@@ -1985,7 +1984,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                 allRoots := allRoots.push u
         for extraName in mdata.extraConstNames do
           allRoots := allRoots.push extraName
-  let axMap := collectForbiddenAxiomsByDecl env allRoots patterns stubs
+  let axMap ← collectForbiddenAxiomsByDeclWithMemo env allRoots patterns stubs (if stubs.isEmpty then some importedAxiomMemoRef else none)
   let kernelCone : Std.HashSet Name := Id.run do
     if !isImportAudit then return {}
     let mut work := allRoots.filter fun n => (env.find? n).any fun ci =>
@@ -2152,7 +2151,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
             let hint := if canAllowUnsafe then kernelPolicyHint unsfTag declName else ""
             violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{declName}` in `{rawStr}` is forbidden{hint}"]
           if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? declName).isSome) &&
-             !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry) then
+             !(← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns {} (some modIdx) cinfo #[] stubs.contains allowSorry (if stubs.isEmpty then some importedAxiomMemoRef else none)) then
             violations := violations ++ [s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{declName}` in `{rawStr}` is forbidden"]
           -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
           -- applied to the `implemented_by` conjunct only: an `@[extern]` on a derived

@@ -219,7 +219,7 @@ theorem elideAndMutateRC_sound (code : LNIRCode) :
 
 def verifiedOwnershipRCContract : VerifiedCodePassContract where
   name       := "OwnershipRC"
-  theoremRef := "LeanNative.Proofs.elideAndMutateRC_sound"
+  theoremRef := ``LeanNative.Transform.elideAndMutateRC_sound
   notes      := "Zero-delta incRef/decRef elision & verified expression peephole pass"
   runCode    := optimizeOwnershipRC
   sound      := elideAndMutateRC_sound
@@ -780,7 +780,7 @@ theorem optimizeThreadLocalOwnershipRC_sound (code : LNIRCode) :
 
 def verifiedThreadLocalRCContract : VerifiedCodePassContract where
   name       := "ThreadLocalRC"
-  theoremRef := "LeanNative.Proofs.optimizeThreadLocalOwnershipRC_sound"
+  theoremRef := ``LeanNative.Transform.optimizeThreadLocalOwnershipRC_sound
   notes      := "Escape-gated lean_mark_mt elision and zero-delta incRef/decRef pass"
   runCode    := optimizeThreadLocalOwnershipRC
   sound      := optimizeThreadLocalOwnershipRC_sound

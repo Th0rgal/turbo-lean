@@ -209,7 +209,7 @@ def optimizeCodeAlgebraic (env : List (VarId × ScalarExpr)) (code : LNIRCode) :
     algebraic peephole & binary constant-folding pass (`LeanNative.Proofs.rewriteCodeVerified`). -/
 def verifiedAlgebraicPeepholeContract : VerifiedCodePassContract where
   name       := "AlgebraicOpt"
-  theoremRef := "LeanNative.Proofs.PeepholeProofs.rewriteScalarPeephole_sound"
+  theoremRef := ``LeanNative.Proofs.rewriteCodeVerified_refines
   notes      := "Strength reduction (*2^k -> <<<k, /2^k -> >>>k, %2^k -> &&&(2^k-1)), " ++
                 "identity folding, constant branch elimination, and EVM SSTORE->SLOAD " ++
                 "forwarding (storageStore_load_same_sound)"
@@ -238,7 +238,7 @@ def algebraicOptPass : TransformPass :=
 /-- Verified TV pass contract (`Contract V2`) for extended `optimizeCodeAlgebraic` gated by `symbolicCodeRefines`. -/
 def verifiedAlgebraicTVContract : VerifiedTVPassContract where
   name       := "AlgebraicOpt"
-  theoremRef := "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicValidatedDeclOpt_sound"
+  theoremRef := ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound
   notes      := "Extended algebraic peephole & shift-add strength reduction gated by symbolicCodeRefines_sound"
   run        := LeanNative.Proofs.runSymbolicValidatedDecl (fun d => { d with body := optimizeCodeAlgebraic [] d.body })
   sound      := LeanNative.Proofs.symbolicValidatedDeclOpt_sound (fun d => { d with body := optimizeCodeAlgebraic [] d.body })

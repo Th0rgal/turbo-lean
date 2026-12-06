@@ -73,7 +73,7 @@ def packedU32Layout : UnboxedStructLayout :=
   .letBind 0 .i64 (.scalar (.constU64 0)) (.decRef 3 1 (.ret 4)))
 #guard (elideBorrowedAndThreadLocalRC 1 sampleShadowCode ==
   .letBind 1 .objPtr (.allocCtor 0 [] []) (.decRef 1 1 (.ret 1)))
-#guard LeanNative.Proofs.isRegisteredTheorem verifiedThreadLocalRCContract.theoremRef = true
+#guard LeanNative.Proofs.isRegisteredTheoremName verifiedThreadLocalRCContract.theoremRef = true
 #guard (lowerSimdBuildVec "v" .v2i64 [.constInt .i64 5#64, .constInt .i64 9#64]).length = 2
 #guard (lowerBorrowedSliceLoad 0 2 1
   { sampleAlignedSlice with view := { sampleAlignedSlice.view with offset := 1 } }

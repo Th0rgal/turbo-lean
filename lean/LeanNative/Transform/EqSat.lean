@@ -44,7 +44,7 @@ theorem optimizeEqSatCode_sound (rules : List VerifiedExprRule) (code : LNIRCode
 /-- Machine-checked `VerifiedCodePassContract` (`Contract V2`) for the declarative `EqSat` pass. -/
 def verifiedEqSatContract (rules : List VerifiedExprRule := defaultEqSatRules) : VerifiedCodePassContract where
   name       := "EqSat"
-  theoremRef := "LeanNative.Proofs.applyRewriteTable_sound"
+  theoremRef := ``LeanNative.Proofs.applyRewriteTable_sound
   notes      := "Declarative Equality-Saturation / VerifiedExprRule table congruence pass over LNIRCode"
   runCode    := optimizeEqSatCode rules
   sound      := optimizeEqSatCode_sound rules

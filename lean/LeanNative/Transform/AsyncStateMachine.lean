@@ -633,7 +633,7 @@ theorem optimizeAsyncStateMachine_refines (c : LNIRCode) :
 /-- Machine-checked contract: unbox non-escaping async frames. -/
 def verifiedAsyncStateMachineContract : VerifiedCodePassContract where
   name := "AsyncStateMachine"
-  theoremRef := "LeanNative.Proofs.asyncStateMachinePass_sound"
+  theoremRef := ``LeanNative.Transform.optimizeAsyncStateMachine_refines
   notes := "Unbox non-escaping (tag, state, payload) async frames; 0 allocCtor per poll"
   runCode := optimizeAsyncStateMachine
   sound := optimizeAsyncStateMachine_refines
