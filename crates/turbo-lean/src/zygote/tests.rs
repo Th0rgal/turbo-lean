@@ -9831,3 +9831,63 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert!(derive_lean_sysroot_from_bin(Path::new("/nonexistent/bin/lean")).is_none());
         assert!(derive_lean_sysroot_from_bin(Path::new("/bin/sh")).is_none());
     }
+
+    #[test]
+    fn test_zygote_worker_ctor_field_info_spilled_shim_guard() -> Result<()> {
+        let src = super::worker::ZYGOTE_WORKER_LEAN_SRC;
+        let shim_start = src
+            .find("local elab \"#emit_zygote_toolchain_shims\"")
+            .expect("shim elaborator must exist in ZygoteWorker.lean");
+        let shim_end = src
+            .find("#emit_zygote_toolchain_shims\n")
+            .expect("shim invocation must exist in ZygoteWorker.lean");
+        assert!(shim_start < shim_end);
+        let shim_body = &src[shim_start..shim_end];
+        let rest_body = &src[shim_end..];
+        assert!(
+            shim_body.contains("env.contains `Lean.Compiler.LCNF.CtorFieldInfo.spilled"),
+            "formatCtorFieldInfo must guard CtorFieldInfo.spilled via env.contains inside #emit_zygote_toolchain_shims"
+        );
+        assert!(
+            shim_body.contains("| .spilled depth i ty =>"),
+            "v4.36+ branch of formatCtorFieldInfo must preserve .spilled hashing"
+        );
+        assert!(
+            !rest_body.contains(".spilled"),
+            "no unguarded .spilled reference may appear outside #emit_zygote_toolchain_shims"
+        );
+        // Verify real compilation of the embedded ZygoteWorker modules on every installed
+        // stack toolchain (v4.36.0, plus pre-v4.36 toolchains v4.35.0 / v4.31.0 when present).
+        let current_lean = PathBuf::from(
+            crate::lake_build::resolve_lean_bin(Path::new(".")).expect("active lean binary"),
+        );
+        let mut toolchains_to_check: Vec<(&str, PathBuf)> = vec![("active", current_lean.clone())];
+        if let Some(toolchains_dir) = current_lean
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            for ver in ["v4.35.0", "v4.31.0"] {
+                let candidate = toolchains_dir
+                    .join(format!("leanprover--lean4---{ver}"))
+                    .join("bin/lean");
+                if candidate.is_file() && candidate != current_lean {
+                    toolchains_to_check.push((ver, candidate));
+                }
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_zygote_multi_tc_{}",
+            crate::pack::next_tmp_id()
+        ));
+        let empty_env = std::collections::HashMap::new();
+        for (label, lean_bin) in &toolchains_to_check {
+            let store_dir = tmp_root.join(label);
+            fs::create_dir_all(&store_dir)?;
+            let bin = ensure_zygote_binary_at(&store_dir, lean_bin, &empty_env)
+                .with_context(|| format!("ZygoteWorker must compile cleanly on toolchain {label} ({})", lean_bin.display()))?;
+            assert!(bin.is_file(), "compiled zygote binary missing for {label}");
+        }
+        let _ = fs::remove_dir_all(&tmp_root);
+        Ok(())
+    }

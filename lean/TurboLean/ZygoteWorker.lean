@@ -100,6 +100,31 @@ local elab "#emit_zygote_toolchain_shims" : command => do
       | .semireducible => "semireducible"
       | .irreducible => "irreducible"
       | .implicitReducible => "implicit_reducible"))
+  Command.elabCommand (← if env.contains `Lean.Compiler.LCNF.CtorFieldInfo.spilled then
+    `(command| private def formatCtorFieldInfo (norm : Name → Name) : Compiler.LCNF.CtorFieldInfo → String
+      | .erased => "erased"
+      | .void => "void"
+      | .usize i => s!"usize:{i}"
+      | .object i ty =>
+        let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
+        s!"obj:{i}:{tyH}"
+      | .scalar sz off ty =>
+        let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
+        s!"scalar:{sz}:{off}:{tyH}"
+      | .spilled depth i ty =>
+        let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
+        s!"spilled:{depth}:{i}:{tyH}")
+    else
+    `(command| private def formatCtorFieldInfo (norm : Name → Name) : Compiler.LCNF.CtorFieldInfo → String
+      | .erased => "erased"
+      | .void => "void"
+      | .usize i => s!"usize:{i}"
+      | .object i ty =>
+        let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
+        s!"obj:{i}:{tyH}"
+      | .scalar sz off ty =>
+        let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
+        s!"scalar:{sz}:{off}:{tyH}"))
   let some monoType := env.find? `Lean.Compiler.LCNF.monoTypeExt
     | throwError "missing monomorphic type extension"
   let hasMonoEntries := monoType.type.getAppFn.isConstOf `Lean.MapDeclarationExtension
@@ -2658,20 +2683,6 @@ private def formatNoConfusionInfo : NoConfusionInfo → String
 private def formatTrivialStructOpt (norm : Name → Name) : Option Compiler.LCNF.TrivialStructureInfo → String
   | none => "none"
   | some tsi => s!"some:{canonicalName (norm tsi.ctorName)}:{tsi.numParams}:{tsi.fieldIdx}"
-
-private def formatCtorFieldInfo (norm : Name → Name) : Compiler.LCNF.CtorFieldInfo → String
-  | .erased => "erased"
-  | .void => "void"
-  | .usize i => s!"usize:{i}"
-  | .object i ty =>
-    let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
-    s!"obj:{i}:{tyH}"
-  | .scalar sz off ty =>
-    let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
-    s!"scalar:{sz}:{off}:{tyH}"
-  | .spilled depth i ty =>
-    let tyH := TurboLean.Blake3.blake3Bytes (TurboLean.StatementHash.exprJson norm ty).compress.toUTF8
-    s!"spilled:{depth}:{i}:{tyH}"
 
 private def isWhitelistedPublicSigExtName (extStr : String) : Bool :=
   extStr == "Lean.Meta.simpExtension"
