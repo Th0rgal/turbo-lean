@@ -2246,7 +2246,11 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
     let (mut audit, replay): (Vec<String>, Vec<String>) = mod_names
         .iter()
         .cloned()
-        .partition(|m| is_untrusted || dag.nodes.get(m).is_none_or(|n| n.is_root_pkg));
+        .partition(|m| {
+            is_untrusted
+                || dag.nodes.get(m).is_none_or(|n| n.is_root_pkg)
+                || crate::splitter::module_has_allowed_ffi(m)
+        });
     audit.sort();
     audit.dedup();
     let mut replay_sorted = replay;

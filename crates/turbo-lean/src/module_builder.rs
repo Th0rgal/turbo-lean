@@ -4872,6 +4872,129 @@ lean_lib Smoke where
         Ok(())
     }
 
+    #[test]
+    fn test_p7_external_path_dep_warm_adopt_runs_full_kernel_gate_on_allowed_ffi() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_kgate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(&app_root)?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::set_var(
+            "TURBO_LEAN_ALLOWED_FFI",
+            "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open",
+        );
+
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            // 1) Wrong declaration name & non-opaque `def` using the allowlisted C symbol must be
+            //    REJECTED fail-closed by KernelGate during warm-adoption of the external path dep.
+            fs::write(
+                dep_root.join("ExtDep/Posix.lean"),
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] def wrongDeclNotRawOpen (p : @& String) : UInt64 := 0\nend ExtDep.Posix\n",
+            )?;
+            fs::write(
+                app_root.join("App.lean"),
+                "import ExtDep.Posix\ndef appOk : Nat := 1\n",
+            )?;
+            let out = Command::new("lake")
+                .args(["build", "ExtDep.Posix"])
+                .current_dir(&dep_root)
+                .output()?;
+            anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let out_manifest = Command::new("lake")
+                .args(["update"])
+                .current_dir(&app_root)
+                .output()?;
+            anyhow::ensure!(
+                out_manifest.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out_manifest.stderr)
+            );
+            let mut store = TurboStore::open(Some(&tmp_root.join("cache_bad")))?;
+            let targets = vec!["App".to_string()];
+            let bad_res = build_project_modules_native(
+                &mut store,
+                &app_root,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            );
+            assert!(
+                bad_res.is_err(),
+                "wrong-decl non-opaque @[extern] in warm-adopted path dep MUST be rejected by KernelGate"
+            );
+
+            // 2) Valid `opaque rawOpen` matching `(ExtDep.Posix, ExtDep.Posix.rawOpen, ext_dep_open)`
+            //    must warm-adopt, pass KernelGate audit, and allow `App` to build cleanly.
+            fs::write(
+                dep_root.join("ExtDep/Posix.lean"),
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] opaque rawOpen (p : @& String) : IO UInt64\nend ExtDep.Posix\n",
+            )?;
+            let out2 = Command::new("lake")
+                .args(["build", "ExtDep.Posix"])
+                .current_dir(&dep_root)
+                .output()?;
+            anyhow::ensure!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+            let mut store_ok = TurboStore::open(Some(&tmp_root.join("cache_ok")))?;
+            let report = build_project_modules_native(
+                &mut store_ok,
+                &app_root,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            )?;
+            assert_eq!(report.modules_compiled, 1, "only App should compile; ExtDep.Posix warm-adopts");
+            Ok(())
+        }));
+
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        match test_res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     /// `#436` regression: warm-adopt of an external path dependency with a stale manifest,
     /// `hydrate_project_traces`, and direct `record_verified_dep_source` must never write,
     /// overwrite, or delete `.turbo_verified_sources.json`, lock files, or directories inside

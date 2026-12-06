@@ -1880,27 +1880,69 @@ pub(crate) fn contains_lean_ident_segment(haystack: &str, seg: &str) -> bool {
     lean_word_ends(haystack, seg, false).next().is_some()
 }
 
+/// Scrub Lean guillemet identifiers `«...»` safely without ever exposing raw punctuation
+/// (`[](){},"'@#`) into stripped source scans: pure identifier-only guillemets like `«extern»`
+/// or `«csimp»` unwrap to their identifier text (so keyword/attribute detectors still catch
+/// them), while any guillemet containing punctuation or whitespace (such as `«]»`, `«(»`, or
+/// `«a\"b»`) is replaced with benign `_` identifier characters.
+fn scrub_lean_guillemet_idents(s: &str) -> String {
+    if !s.contains('«') && !s.contains('»') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < s.len() {
+        if let Some(end) = scan_lean_guillemet_ident_end(s, i) {
+            let inner = &s[i + '«'.len_utf8()..end - '»'.len_utf8()];
+            if !inner.is_empty() && inner.chars().all(|c| is_lean_id_rest(c) || c == '.') {
+                out.push_str(inner);
+            } else {
+                out.push('_');
+            }
+            i = end;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        if ch == '«' || ch == '»' {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Find the first word-bounded `attribute [` command opening in `rest` (scanning past
+/// non-matching identifiers such as `attribute_x` that contain `"attribute"` as a prefix).
+fn find_attribute_kw_open(rest: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(rel) = rest[offset..].find("attribute") {
+        let p = offset + rel;
+        let prev_ok = p == 0
+            || !rest[..p]
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_lean_id_rest(c) || c == '.');
+        let after_kw = p + "attribute".len();
+        let after = &rest[after_kw..];
+        let trimmed = after.trim_start();
+        if prev_ok
+            && (after.len() != trimmed.len() || after.starts_with('['))
+            && trimmed.starts_with('[')
+        {
+            return Some((p, rest.len() - trimmed.len() + 1));
+        }
+        offset = after_kw;
+    }
+    None
+}
+
 fn contains_lean_attribute_word(unquoted: &str, attrs: &[&str]) -> bool {
     let mut rest = unquoted;
     while !rest.is_empty() {
         let at_pos = rest.find("@[");
-        let kw_pos = rest.find("attribute").and_then(|p| {
-            let prev_ok = p == 0
-                || !rest[..p]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| is_lean_id_rest(c) || c == '.');
-            let after = &rest[p + "attribute".len()..];
-            let trimmed = after.trim_start();
-            if prev_ok
-                && (after.len() != trimmed.len() || after.starts_with('['))
-                && trimmed.starts_with('[')
-            {
-                Some((p, rest.len() - trimmed.len() + 1))
-            } else {
-                None
-            }
-        });
+        let kw_pos = find_attribute_kw_open(rest);
         let (advance_from, open_inner) = match (at_pos, kw_pos) {
             (Some(a), Some((k, _inner))) if a <= k => (a + 2, a + 2),
             (None, Some((_, inner))) => (inner, inner),
@@ -2013,7 +2055,7 @@ fn source_may_execute_elab_host_effects_inner(
 ) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let unquoted = scrub_lean_guillemet_idents(&clean);
     let forbidden_attrs: &[&str] = if allow_csimp {
         &["extern", "implemented_by"]
     } else {
@@ -2093,7 +2135,7 @@ pub(crate) fn source_violates_pure_elab_defense_in_depth(
     }
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let unquoted = scrub_lean_guillemet_idents(&clean);
     contains_lean_attribute_word(&unquoted, &["extern"])
         || [
             "unsafeIO",
@@ -2132,7 +2174,7 @@ impl RawRootRuntimeReplacementFlags {
 pub(crate) fn scan_raw_root_runtime_replacement_flags(src: &str) -> RawRootRuntimeReplacementFlags {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let unquoted = scrub_lean_guillemet_idents(&clean);
     RawRootRuntimeReplacementFlags {
         has_extern_or_unsafe_io: contains_lean_attribute_word(&unquoted, &["extern"])
             || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
@@ -2171,31 +2213,34 @@ pub(crate) fn module_has_allowed_ffi(module_name: &str) -> bool {
 }
 
 /// Split a top-level comma-separated attribute list inside `@[...]` while respecting nested
-/// delimiters and string literals.
-fn split_extern_attr_items(body: &str) -> Vec<&str> {
+/// delimiters and Lean lexemes (comments, string/raw-string/char literals, guillemet idents).
+/// Returns `None` (fail-closed) if nested delimiters underflow, remain unclosed at EOF, or an
+/// unterminated lexeme is encountered.
+fn split_extern_attr_items(body: &str) -> Option<Vec<&str>> {
     let bytes = body.as_bytes();
     let mut items = Vec::new();
     let mut start = 0usize;
     let mut i = 0usize;
     let mut depth = 0usize;
-    let mut in_str = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' {
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+        if let Some(span) = skip_lean_lexeme(body, i) {
+            i = span.end;
             continue;
         }
-        match b {
-            b'"' => in_str = true,
+        if bytes[i] == b'"'
+            || (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+            || body[i..].starts_with('«')
+        {
+            return None;
+        }
+        match bytes[i] {
             b'[' | b'(' | b'{' => depth += 1,
-            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b']' | b')' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
             b',' if depth == 0 => {
                 items.push(&body[start..i]);
                 start = i + 1;
@@ -2204,99 +2249,115 @@ fn split_extern_attr_items(body: &str) -> Vec<&str> {
         }
         i += 1;
     }
+    if depth != 0 {
+        return None;
+    }
     items.push(&body[start..]);
-    items
+    Some(items)
 }
 
-/// Parse all `@[...]` attribute blocks in `comment_free` (skipping string literals) and verify
-/// that every `extern` attribute is a simple `@[extern "<sym>"]` whose `<sym>` is in
-/// `allowed_syms`. Returns `Some(extern_count)` on success or `None` (fail-closed) on any
-/// unallowlisted/malformed/unterminated `@[extern ...]` attribute.
+/// Count every occurrence of identifier segment `attr` inside `@[...]` or `attribute [...]`
+/// blocks in an already comment- and literal-stripped, guillemet-scrubbed source string.
+fn count_lean_attribute_word_occurrences(unquoted: &str, attr: &str) -> usize {
+    let mut total = 0usize;
+    let mut rest = unquoted;
+    while !rest.is_empty() {
+        let at_pos = rest.find("@[");
+        let kw_pos = find_attribute_kw_open(rest);
+        let (advance_from, open_inner) = match (at_pos, kw_pos) {
+            (Some(a), Some((k, _inner))) if a <= k => (a + 2, a + 2),
+            (None, Some((_, inner))) => (inner, inner),
+            (_, Some((_, inner))) => (inner, inner),
+            (Some(a), None) => (a + 2, a + 2),
+            (None, None) => break,
+        };
+        let tail = &rest[open_inner..];
+        let mut depth = 1usize;
+        let mut close_idx = tail.len();
+        for (i, ch) in tail.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = &tail[..close_idx];
+        let mut cur = inner;
+        while let Some(pos) = cur.find(attr) {
+            let before_ok = pos == 0
+                || !cur[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_lean_id_rest);
+            let after_idx = pos + attr.len();
+            let after_ok = after_idx == cur.len()
+                || !cur[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_lean_id_rest);
+            if before_ok && after_ok {
+                total += 1;
+            }
+            cur = &cur[after_idx..];
+        }
+        let next = if close_idx < tail.len() {
+            open_inner + close_idx + 1
+        } else {
+            advance_from
+        };
+        rest = &rest[next..];
+    }
+    total
+}
+
+/// Parse all `@[...]` attribute blocks in `src` using `skip_lean_lexeme` (properly handling
+/// comments, string/raw-string literals including zero-hash `r"\"`, char literals like `'\"'`,
+/// and guillemet identifiers like `«a\"b»`, `«]»`, `«(»`) and verify that every `extern`
+/// attribute is a simple `@[extern "<sym>"]` whose `<sym>` is in `allowed_syms`. Returns
+/// `Some(extern_count)` on success or `None` (fail-closed) on any unallowlisted/malformed/
+/// unterminated `@[extern ...]` attribute or unterminated lexeme.
 fn count_allowlisted_extern_attrs(
-    comment_free: &str,
+    src: &str,
     allowed_syms: &std::collections::HashSet<String>,
 ) -> Option<usize> {
-    let bytes = comment_free.as_bytes();
+    let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut extern_count = 0usize;
     while i < bytes.len() {
-        // Skip raw string literals `r#*"..."#*`
-        if bytes[i] == b'r'
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            let mut j = i + 1;
-            let mut hashes = 0usize;
-            while j < bytes.len() && bytes[j] == b'#' {
-                hashes += 1;
-                j += 1;
-            }
-            if hashes > 0 && j < bytes.len() && bytes[j] == b'"' {
-                j += 1;
-                let mut closed = false;
-                while j < bytes.len() {
-                    if bytes[j] == b'"' {
-                        let mut k = j + 1;
-                        let mut end_hashes = 0usize;
-                        while k < bytes.len() && end_hashes < hashes && bytes[k] == b'#' {
-                            end_hashes += 1;
-                            k += 1;
-                        }
-                        if end_hashes == hashes {
-                            i = k;
-                            closed = true;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                if !closed {
-                    return None;
-                }
-                continue;
-            }
-        }
-        // Skip normal string literals `"..."`
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(bytes.len());
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
-                i += 1;
-            }
-            if !closed {
-                return None;
-            }
+        if let Some(span) = skip_lean_lexeme(src, i) {
+            i = span.end;
             continue;
         }
-        // Parse `@[...]` attribute block
+        // Fail closed on unterminated string literals, block comments, or guillemet idents.
+        if bytes[i] == b'"'
+            || (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+            || src[i..].starts_with('«')
+        {
+            return None;
+        }
+        // Parse `@[...]` attribute block using skip_lean_lexeme inside brackets as well.
         if bytes[i] == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             let body_start = i + 2;
             let mut j = body_start;
             let mut depth = 1usize;
-            let mut in_str = false;
             while j < bytes.len() && depth > 0 {
-                let b = bytes[j];
-                if in_str {
-                    if b == b'\\' {
-                        j = (j + 2).min(bytes.len());
-                        continue;
-                    }
-                    if b == b'"' {
-                        in_str = false;
-                    }
-                    j += 1;
+                if let Some(span) = skip_lean_lexeme(src, j) {
+                    j = span.end;
                     continue;
                 }
-                match b {
-                    b'"' => in_str = true,
+                if bytes[j] == b'"'
+                    || (bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'-')
+                    || src[j..].starts_with('«')
+                {
+                    return None;
+                }
+                match bytes[j] {
                     b'[' => depth += 1,
                     b']' => depth -= 1,
                     _ => {}
@@ -2306,9 +2367,10 @@ fn count_allowlisted_extern_attrs(
             if depth != 0 {
                 return None;
             }
-            let body = &comment_free[body_start..j - 1];
-            for raw_item in split_extern_attr_items(body) {
-                let mut item = raw_item.trim();
+            let body = &src[body_start..j - 1];
+            for raw_item in split_extern_attr_items(body)? {
+                let cleaned_item = strip_lean_comments(raw_item);
+                let mut item = cleaned_item.trim();
                 for prefix in ["local", "scoped"] {
                     if let Some(after) = item.strip_prefix(prefix) {
                         if after.starts_with(char::is_whitespace) {
@@ -2319,7 +2381,7 @@ fn count_allowlisted_extern_attrs(
                 let head_end = item
                     .find(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '"')
                     .unwrap_or(item.len());
-                let head = item[..head_end].replace(['«', '»'], "");
+                let head = scrub_lean_guillemet_idents(&item[..head_end]);
                 if head == "extern" {
                     let rest = item[head_end..].trim();
                     if !(rest.len() >= 3 && rest.starts_with('"') && rest.ends_with('"')) {
@@ -2330,6 +2392,12 @@ fn count_allowlisted_extern_attrs(
                         return None;
                     }
                     extern_count += 1;
+                } else {
+                    let item_unquoted =
+                        scrub_lean_guillemet_idents(&strip_string_literals_inner(&cleaned_item, true));
+                    if contains_lean_ident_segment(&item_unquoted, "extern") {
+                        return None;
+                    }
                 }
             }
             i = j;
@@ -2347,8 +2415,10 @@ fn count_allowlisted_extern_attrs(
 /// - `src` has ZERO host-state reads, ZERO elaboration triggers, ZERO macros/macro_rules,
 ///   ZERO `unsafe` / `unsafe*IO` / `unsafeCast` / `ptrAddrUnsafe` / `lcProof`, ZERO
 ///   `@[implemented_by]` / `@[csimp]`, and ZERO `attribute [extern ...]` commands, AND
-/// - every `@[extern ...]` attribute in `src` is a simple `@[extern "<sym>"]` whose `<sym>`
-///   is explicitly listed for `module_name` in `TURBO_LEAN_ALLOWED_FFI`.
+/// - every `extern` attribute occurrence in the comment-and-literal-stripped token stream is
+///   accounted for 1-for-1 (`allowlisted_count == total_extern_occurrences`) by a simple
+///   `@[extern "<sym>"]` whose `<sym>` is explicitly listed for `module_name` in
+///   `TURBO_LEAN_ALLOWED_FFI`.
 /// Warm-adopted `.olean`s are still audited by `KernelGate`, which verifies the exact
 /// `(Module, Decl, CSym)` triple and safe `opaque` declaration kind in the kernel environment.
 pub(crate) fn source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
@@ -2361,7 +2431,7 @@ pub(crate) fn source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
     }
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let unquoted = scrub_lean_guillemet_idents(&clean);
     if unquoted_has_elab_exec_trigger(&unquoted)
         || contains_lean_word(&unquoted, "unsafe")
         || [
@@ -2383,9 +2453,14 @@ pub(crate) fn source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
     {
         return true;
     }
-    let has_extern_attr = contains_lean_attribute_word(&unquoted, &["extern"]);
-    match count_allowlisted_extern_attrs(&comment_free, &allowed_syms) {
-        Some(n) if !has_extern_attr || n > 0 => false,
+    let total_extern_occurrences = count_lean_attribute_word_occurrences(&unquoted, "extern");
+    match count_allowlisted_extern_attrs(src, &allowed_syms) {
+        Some(allowlisted_count)
+            if allowlisted_count == total_extern_occurrences
+                && (total_extern_occurrences == 0 || allowlisted_count > 0) =>
+        {
+            false
+        }
         _ => true,
     }
 }
@@ -2498,7 +2573,7 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let unquoted = scrub_lean_guillemet_idents(&clean);
     if ["#eval", "#eval!"]
         .iter()
         .any(|w| contains_lean_word(&unquoted, w))
@@ -16208,6 +16283,110 @@ opaque rawWrite (fd : UInt32) : IO UInt64
                     "opaque f : IO UInt64\nattribute [extern \"leansys_open\"] f\n"
                 ),
                 "attribute [extern ...] must fail closed"
+            );
+            assert!(
+                !source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def q : Char := '\\\"'\n@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\ndef «a\\\"b» : Nat := 1\n"
+                ),
+                "benign char literal '\\\"' and guillemet ident «a\\\"b» with allowlisted @[extern] must pass"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def c : Char := '\\\"'\n@[extern \"evil_sym\"] opaque e : IO Unit\ndef d : Char := '\\\"'\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "char literal '\\\"' quote-flipping smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def «a\\\"b» : Nat := 1\n@[extern \"evil_sym\"] opaque e : IO Unit\ndef «c\\\"d» : Nat := 2\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet ident «a\\\"b» quote-flipping smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inline, extern \"evil_sym\"] opaque e : IO Unit\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "multi-attribute @[inline, extern \"evil_sym\"] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\", extern \"evil_sym\"] opaque e : IO Unit\n"
+                ),
+                "multi-extern @[extern \"leansys_open\", extern \"evil_sym\"] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def s : String := r\"\\\"\n@[extern \"evil_sym\"] opaque e : IO Unit\ndef t : String := r\"\\\"\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "zero-hash raw string r\"\\\" quote-flipping smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\", inherit_doc «(», extern \"evil_sym\"] opaque e : IO Unit\n"
+                ),
+                "guillemet «(» comma-fusion smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», extern \"evil_sym\"] opaque e : IO Unit\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», csimp] theorem t : 1 = 1 := rfl\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[csimp] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», implemented_by ok] def bad : IO UInt64 := pure 0\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[implemented_by] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», command_elab sneaky] def elabFn : Nat := 0\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[command_elab] must fail closed"
+            );
+            assert!(
+                source_may_read_host_state(
+                    "/-- doc -/ def «]» : Nat := 0\n@[inherit_doc «]», command_elab sneaky] def readHost := IO.FS.readFile \"/etc/passwd\"\n"
+                ),
+                "source_may_read_host_state must not be bypassed by guillemet «]» premature bracket close"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def attribute_x : Nat := 0\nopaque attrEvil : IO Unit\nattribute [extern \"evil_attr_sym\"] attrEvil\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "def attribute_x before `attribute [extern ...]` must not bypass contains_lean_attribute_word"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern 2 \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "non-literal arity @[extern 2 \"...\"] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern c inline \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "inline C @[extern c inline \"...\"] must fail closed"
             );
             for (label, bad_src) in [
                 ("macro", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nmacro \"m\" : term => `(Nat)\n"),
