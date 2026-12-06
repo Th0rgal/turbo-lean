@@ -5219,7 +5219,7 @@ pub(crate) fn build_project_modules_native_with_options(
         let ext_replay_res = if !unverified_external_audit_deps.is_empty() {
             let audit_vec: Vec<String> = unverified_external_audit_deps.into_iter().collect();
             let replay_vec: Vec<String> = unverified_external_deps.into_iter().collect();
-            crate::zygote::replay_and_audit_modules_with_zygote(
+            crate::zygote::replay_and_audit_modules_with_zygote_snapshot(
                 store,
                 &cfg,
                 &audit_vec,
@@ -5227,6 +5227,7 @@ pub(crate) fn build_project_modules_native_with_options(
                 &lean_path_env,
                 None,
             )
+            .map(|_| ())
             .context("External dependency `.olean` failed independent kernel replay/audit")
         } else {
             crate::zygote::kernel_replay_modules_with_zygote(
