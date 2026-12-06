@@ -2988,23 +2988,11 @@ fn certify_file_decl_cex_via_lean_kernel(
 /// (`turbo_spec_certify_cex_witnesses`, `turbo_spec_fastcheck_eval_u64_binop`, `turbo_spec_fastcheck_rewrite_step`)
 /// AND Lean kernel refutation elaboration (`0 sorryAx`).
 pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Value)> {
-    let explicit_bin = std::env::var("LEAN_NATIVE_CORE_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let custom_unavailable = explicit_bin
-        .as_deref()
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)));
-    let (core_bin_digest, hash_failed) = if custom_unavailable {
-        (None, false)
-    } else if let Some(p) = crate::superopt_evolve::resolve_optional_lean_native_core_bin() {
-        match crate::superopt_evolve::hash_binary_file(&p) {
-            Ok(d) => (Some(d), false),
-            Err(_) => (None, true),
-        }
-    } else {
-        (None, false)
-    };
+    let (core_bin_digest, external_ok, external_err) =
+        match crate::zygote::verify_external_lean_native_core_live() {
+            Ok(d) => (Some(d), true, None),
+            Err(r) => (None, false, Some(r)),
+        };
     let span_ok = crate::c_abi::pack_slice_span_u64(0, 1, 0) != 0
         && !crate::c_abi::fastcheck_has_domain_hazard_u64(0, 1, 1);
     let cabi_ok =
@@ -3018,19 +3006,12 @@ pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Valu
     let triage_code = crate::c_abi::fastcheck_rewrite_step(
         lhs[0], rhs[0], 5, 5, a[0], b[0], false,
     );
-    let kernel_ok = !custom_unavailable && !hash_failed && canonical_cex_kernel_certified();
-    let certified = !custom_unavailable
-        && !hash_failed
-        && cabi_ok
-        && lhs != rhs
-        && triage_code == 3
-        && kernel_ok;
+    let kernel_ok = external_ok && canonical_cex_kernel_certified();
+    let certified = external_ok && cabi_ok && lhs != rhs && triage_code == 3 && kernel_ok;
     let reason: Option<&str> = if certified {
         None
-    } else if custom_unavailable {
-        Some("lean_native_unavailable")
-    } else if hash_failed {
-        Some("lean_native_bin_hash_failed")
+    } else if let Some(err) = external_err {
+        Some(err)
     } else if !(cabi_ok && lhs != rhs && triage_code == 3) {
         Some("cabi_self_check_failed")
     } else {
@@ -3792,6 +3773,7 @@ theorem bool_buggy (a b : Bool) : (a && b) = (a || b) := by sorry
 
     #[test]
     fn test_transpile_buggy_word256_theorem_catches_counterexample() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let buggy_lean_src = r#"
   theorem buggy_de_morgan (a b : Word256) :
       Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b) := by sorry
@@ -3846,6 +3828,7 @@ theorem bool_buggy (a b : Bool) : (a && b) = (a || b) := by sorry
 
     #[test]
     fn test_equality_precondition_substitution_catches_buggy_theorem() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let lean_src = r#"
   theorem buggy_eq_hyp (a b : Word256) (h : b = Word256.add a ⟨1337, 42, 99, 7⟩) :
       Word256.sub b a = Word256.zero := by sorry
@@ -3907,9 +3890,22 @@ theorem buggy_fc_core_word256 (a : TurboLean.FastCheckCore.Word256) :
 
     #[test]
     fn test_lean_native_core_v03_cex_certification_and_ptx_emission() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let has_external_core =
+            crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
         let (certified, version, result) = certify_with_lean_native_core().unwrap();
-        assert!(certified && matches!(version.as_str(), "0.5.0" | "0.3.0" | "0.3.0-builtin"));
-        assert_eq!(result["falsePositives"], 0);
+        assert!(matches!(version.as_str(), "0.5.0" | "0.3.0" | "0.3.0-builtin"));
+        if has_external_core {
+            assert!(certified, "expected live certification: {result}");
+            assert_eq!(result["falsePositives"], 0);
+            assert_eq!(result["overallAssurance"], "VerifiedKernelProof");
+            assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+        } else {
+            assert!(!certified, "must fail closed without external core: {result}");
+            assert_eq!(result["overallAssurance"], "FallbackUnverified");
+            assert_eq!(result["reason"], "lean_native_unavailable");
+            assert!(result["lean_native_core_bin_digest"].is_null());
+        }
         assert!(result["theorem"]
             .as_str()
             .unwrap_or("")
@@ -3949,6 +3945,7 @@ theorem buggy_fc_core_word256 (a : TurboLean.FastCheckCore.Word256) :
 
     #[test]
     fn test_lower_decl_to_lnir_wire_and_try_lnir_fast_reject() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let params = vec![
             ("a".to_string(), "Word256".to_string()),
             ("b".to_string(), "Word256".to_string()),
@@ -7942,6 +7939,7 @@ theorem swar_scale_let_conclusion (a b : UInt64) (h : a < 100) :
 
     #[test]
     fn test_subword_and_nat_fastcheck_soundness() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let valid_theorems = [
             ("u8_shl_mod8", "theorem u8_shl_mod8 (x : UInt8) : x <<< 8 = x := by sorry"),
             ("u8_shr_mod8", "theorem u8_shr_mod8 (x : UInt8) : x >>> 8 = x := by sorry"),
@@ -8350,6 +8348,7 @@ allow_decl_names = [\"ShadowAst\"]
 
     #[test]
     fn test_stateless_agent_step_returns_none_for_absent_local_decl() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let tmp_dir = std::env::temp_dir().join(format!(
             "tl_agent_step_imported_fallback_{}_{}",
             std::process::id(),
@@ -8372,9 +8371,7 @@ allow_decl_names = [\"ShadowAst\"]
 
     #[test]
     fn test_stateless_agent_step_cex_preserves_scoped_tpu_backend() {
-        let _guard = crate::pack::tests::env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let prev = std::env::var_os("TURBO_LEAN_FASTCHECK_BACKEND");
         std::env::remove_var("TURBO_LEAN_FASTCHECK_BACKEND");
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -8418,6 +8415,7 @@ allow_decl_names = [\"ShadowAst\"]
 
     #[test]
     fn test_kernel_cex_certification_rejects_bogus_witness_and_verifies_valid_shadowed_theorem() {
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let valid_decl = ExtractedDecl {
             name: "valid_nat_eq".to_string(),
             binders: vec![(vec!["n".to_string()], "Nat".to_string())],
@@ -8542,9 +8540,7 @@ allow_decl_names = [\"ShadowAst\"]
 
     #[test]
     fn test_standalone_cex_memo_never_caches_transient_failure() {
-        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         let snippet = "\
 import TurboLean.FastCheckCore
 open TurboLean.FastCheckCore
