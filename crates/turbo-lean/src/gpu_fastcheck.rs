@@ -2988,10 +2988,23 @@ fn certify_file_decl_cex_via_lean_kernel(
 /// (`turbo_spec_certify_cex_witnesses`, `turbo_spec_fastcheck_eval_u64_binop`, `turbo_spec_fastcheck_rewrite_step`)
 /// AND Lean kernel refutation elaboration (`0 sorryAx`).
 pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Value)> {
-    let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
+    let explicit_bin = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !Path::new(s.trim()).is_file());
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_unavailable = explicit_bin
+        .as_deref()
+        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)));
+    let (core_bin_digest, hash_failed) = if custom_unavailable {
+        (None, false)
+    } else if let Some(p) = crate::superopt_evolve::resolve_optional_lean_native_core_bin() {
+        match crate::superopt_evolve::hash_binary_file(&p) {
+            Ok(d) => (Some(d), false),
+            Err(_) => (None, true),
+        }
+    } else {
+        (None, false)
+    };
     let span_ok = crate::c_abi::pack_slice_span_u64(0, 1, 0) != 0
         && !crate::c_abi::fastcheck_has_domain_hazard_u64(0, 1, 1);
     let cabi_ok =
@@ -3005,24 +3018,39 @@ pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Valu
     let triage_code = crate::c_abi::fastcheck_rewrite_step(
         lhs[0], rhs[0], 5, 5, a[0], b[0], false,
     );
-    let kernel_ok = !custom_nonexistent && canonical_cex_kernel_certified();
-    let certified = cabi_ok && lhs != rhs && triage_code == 3 && kernel_ok;
-    let core_bin_digest = crate::superopt_evolve::resolve_optional_lean_native_core_bin()
-        .and_then(|p| crate::superopt_evolve::hash_binary_file(&p).ok());
+    let kernel_ok = !custom_unavailable && !hash_failed && canonical_cex_kernel_certified();
+    let certified = !custom_unavailable
+        && !hash_failed
+        && cabi_ok
+        && lhs != rhs
+        && triage_code == 3
+        && kernel_ok;
+    let reason: Option<&str> = if certified {
+        None
+    } else if custom_unavailable {
+        Some("lean_native_unavailable")
+    } else if hash_failed {
+        Some("lean_native_bin_hash_failed")
+    } else if !(cabi_ok && lhs != rhs && triage_code == 3) {
+        Some("cabi_self_check_failed")
+    } else {
+        Some("kernel_refutation_failed")
+    };
     Ok((
         certified,
         "0.5.0".to_string(),
         serde_json::json!({
             "certified": certified,
             "lean_native_certified": certified,
+            "overallAssurance": if certified { "VerifiedKernelProof" } else { "FallbackUnverified" },
             "kernelCertified": kernel_ok,
-            "falsePositives": 0,
+            "falsePositives": u8::from(!certified),
             "triageClassCode": triage_code,
             "theorem": "TurboLean.FastCheckCore.certifyCounterexample_no_false_positive",
             "engine": "lean-kernel-refutation-v1",
             "version": "0.5.0",
             "lean_native_core_bin_digest": core_bin_digest,
-            "reason": if custom_nonexistent { Some("lean_native_unavailable") } else { None::<&str> }
+            "reason": reason
         }),
     ))
 }
@@ -3859,6 +3887,25 @@ theorem bool_buggy (a b : Bool) : (a && b) = (a || b) := by sorry
     }
 
     #[test]
+    fn test_stage1_accepts_qualified_fastcheck_core_word256_binder() {
+        assert_eq!(
+            classify_stage1_param_kind("TurboLean.FastCheckCore.Word256"),
+            Some(Stage1ParamKind::U256)
+        );
+        let src = "\
+import TurboLean.FastCheckCore
+theorem buggy_fc_core_word256 (a : TurboLean.FastCheckCore.Word256) :
+    TurboLean.FastCheckCore.Word256.bitNot a = a := by
+  sorry
+";
+        let decls = extract_selected_decls(src, Some("buggy_fc_core_word256")).unwrap();
+        assert_eq!(decls.len(), 1);
+        let (report, _, _) = eval_extracted_decl_in_memory(&decls[0], 64)
+            .expect("Stage 1 fast-check must classify TurboLean.FastCheckCore.Word256 binder");
+        assert!(!report.verified && report.violations > 0 && report.counterexample.is_some());
+    }
+
+    #[test]
     fn test_lean_native_core_v03_cex_certification_and_ptx_emission() {
         let (certified, version, result) = certify_with_lean_native_core().unwrap();
         assert!(certified && matches!(version.as_str(), "0.5.0" | "0.3.0" | "0.3.0-builtin"));
@@ -4257,7 +4304,7 @@ pub fn try_tpu_xla_fast_reject(
     let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !Path::new(s.trim()).is_file());
+        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s.trim())));
     if custom_nonexistent {
         return None;
     }
@@ -5870,7 +5917,13 @@ fn classify_stage1_param_kind(lean_ty: &str) -> Option<Stage1ParamKind> {
     let t = lean_ty.trim();
     if matches!(
         t,
-        "Word256" | "TurboLean.FastCheck.Word256" | "UInt256" | "Uint256" | "BitVec 256"
+        "Word256"
+            | "TurboLean.FastCheck.Word256"
+            | "TurboLean.FastCheckCore.Word256"
+            | "LeanNative.Backend.FastCheck.Word256"
+            | "UInt256"
+            | "Uint256"
+            | "BitVec 256"
     ) {
         Some(Stage1ParamKind::U256)
     } else if t == "Nat" {
@@ -6427,7 +6480,7 @@ fn try_eval_decl_stage1_cex_json(
     let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !Path::new(s.trim()).is_file());
+        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s.trim())));
     if custom_nonexistent {
         return None;
     }
@@ -7029,7 +7082,11 @@ pub fn evaluate_agent_step_value(
                     let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
                         .ok()
                         .filter(|s| !s.trim().is_empty())
-                        .is_some_and(|s| !Path::new(s.trim()).is_file());
+                        .is_some_and(|s| {
+                            !crate::superopt_evolve::is_executable_regular_file(Path::new(
+                                s.trim(),
+                            ))
+                        });
                     if custom_nonexistent {
                         continue;
                     }

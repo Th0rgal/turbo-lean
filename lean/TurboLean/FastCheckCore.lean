@@ -166,6 +166,29 @@ def certifyCexWitnesses (x1 dmA0 dmB0 : UInt64) : UInt8 :=
     (lhsDm != rhsDm) && (fastcheckRewriteStep lhsDm rhsDm 5 5 dmA0 dmB0 0 == 3)
   if constrainedCexOk && deMorganCexOk then 1 else 0
 
+/-- Soundness of the pure C-ABI counterexample self-certifier (`certifyCexWitnesses`):
+    whenever `certifyCexWitnesses x1 dmA0 dmB0 = 1`, both witness obligations hold with
+    zero false positives — the constrained 64-bit witness violates `< 1000000` with
+    `CandidateBug` triage (`3`), and the De Morgan witness strictly disagrees (`lhsDm ≠ rhsDm`)
+    with `CandidateBug` triage (`3`). -/
+theorem certifyCounterexample_no_false_positive (x1 dmA0 dmB0 : UInt64)
+    (h : certifyCexWitnesses x1 dmA0 dmB0 = 1) :
+    let x0 := evalU64BinopC 0 x1 42
+    let lhsDm := ~~~(evalU64BinopC 5 dmA0 dmB0)
+    let rhsDm := evalU64BinopC 5 (~~~dmA0) (~~~dmB0)
+    x0 = x1 + 42 ∧
+    ¬ (x0 < 1000000) ∧
+    fastcheckRewriteStep x0 999999 0 0 x1 42 0 = 3 ∧
+    lhsDm ≠ rhsDm ∧
+    fastcheckRewriteStep lhsDm rhsDm 5 5 dmA0 dmB0 0 = 3 := by
+  unfold certifyCexWitnesses at h
+  dsimp only at h ⊢
+  split at h
+  · rename_i hCond
+    simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq, bne_iff_ne, decide_eq_false_iff_not] at hCond
+    exact ⟨hCond.1.1.1, hCond.1.1.2, hCond.1.2, hCond.2.1, hCond.2.2⟩
+  · cases h
+
 #guard packSliceSpan 10 25 3 == 0x0000000A00001903
 #guard evalU64BinopC 0 1000000 42 == 1000042
 #guard evalU64BinopC 1 0 1 == 0xFFFFFFFFFFFFFFFF

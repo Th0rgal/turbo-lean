@@ -1,6 +1,7 @@
 import Lean
 import TurboLean.ConLeche
 import TurboLean.ElabAudit
+import TurboLean.FastCheckCore
 import TurboLean.Proofs.KernelElabProofs
 
 /-
@@ -52,9 +53,10 @@ def auditedTheoremNames : List Name :=
   , ``TurboLean.Proofs.kernel_conLeche_typecheck_rejects_ill_typed_app_bridge
   , ``TurboLean.Proofs.header_pin_prevents_statement_spoofing_bridge
   , ``TurboLean.Proofs.cas_proof_replay_sound_bridge
+  , ``TurboLean.FastCheckCore.certifyCounterexample_no_false_positive
   ]
 
-#guard auditedTheoremNames.length == 25
+#guard auditedTheoremNames.length == 26
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
@@ -120,7 +122,7 @@ elab "#verify_turbo_lean_axioms" : command => do
 #verify_turbo_lean_axioms
 
 #guard verifiedAxiomAuditReport.passed == true
-#guard verifiedAxiomAuditReport.theoremsAudited == 25
+#guard verifiedAxiomAuditReport.theoremsAudited == 26
 #guard verifiedAxiomAuditReport.forbiddenAxiomsFound.isEmpty
 
 end TurboLean.Proofs

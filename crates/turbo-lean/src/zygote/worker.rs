@@ -312,58 +312,253 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
     scanner_version == ZYGOTE_SCANNER_VERSION && replay_version == ZYGOTE_REPLAY_VERSION
 }
 
+struct LeanNativeCoreWorkerHandle {
+    bin_path: PathBuf,
+    bin_digest: String,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for LeanNativeCoreWorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static LEAN_NATIVE_CORE_WORKER: std::sync::OnceLock<
+    std::sync::Mutex<Option<LeanNativeCoreWorkerHandle>>,
+> = std::sync::OnceLock::new();
+
+fn fail_closed_lean_native_worker_response(
+    method: &str,
+    reason: &str,
+    bin_digest: Option<&str>,
+    fallback: bool,
+    ok: bool,
+) -> serde_json::Value {
+    let result = serde_json::json!({
+        "status": if fallback { "unavailable" } else { "error" },
+        "method": method,
+        "certified": false,
+        "verified": false,
+        "allPassed": false,
+        "lean_native_certified": false,
+        "lean_native_core_bin_digest": bin_digest,
+        "overallAssurance": "FallbackUnverified",
+        "fallback": fallback,
+        "falsePositives": 1,
+        "certification": "unavailable",
+        "reason": reason
+    });
+    let mut top = serde_json::json!({
+        "id": 1,
+        "ok": ok,
+        "fallback": fallback,
+        "result": result
+    });
+    if !ok {
+        if let Some(obj) = top.as_object_mut() {
+            obj.insert("error".to_string(), serde_json::json!(reason));
+        }
+    }
+    top
+}
+
+fn spawn_lean_native_core_worker(
+    bin_path: &Path,
+    bin_digest: &str,
+) -> Result<LeanNativeCoreWorkerHandle> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("worker")
+        .env("LEAN_NATIVE_TELEMETRY", "off")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn external lean-native-core worker: {}",
+            bin_path.display()
+        )
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("lean-native-core worker missing piped stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("lean-native-core worker missing piped stdout"))?;
+    Ok(LeanNativeCoreWorkerHandle {
+        bin_path: bin_path.to_path_buf(),
+        bin_digest: bin_digest.to_string(),
+        child,
+        stdin,
+        stdout: std::io::BufReader::new(stdout),
+    })
+}
+
+fn send_external_lean_native_worker_rpc(
+    bin_path: &Path,
+    bin_digest: &str,
+    req_line: &str,
+) -> Result<serde_json::Value> {
+    let lock = LEAN_NATIVE_CORE_WORKER.get_or_init(|| std::sync::Mutex::new(None));
+    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_spawn = match slot.as_mut() {
+        Some(h) => {
+            h.bin_path != bin_path
+                || h.bin_digest != bin_digest
+                || h.child.try_wait().ok().flatten().is_some()
+        }
+        None => true,
+    };
+    if needs_spawn {
+        *slot = None;
+        *slot = Some(spawn_lean_native_core_worker(bin_path, bin_digest)?);
+    }
+    let handle = slot
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("lean-native-core worker unavailable"))?;
+    let write_res = handle
+        .stdin
+        .write_all(req_line.as_bytes())
+        .and_then(|()| handle.stdin.write_all(b"\n"))
+        .and_then(|()| handle.stdin.flush());
+    if let Err(e) = write_res {
+        *slot = None;
+        return Err(anyhow::anyhow!(
+            "Failed writing request to lean-native-core worker: {e}"
+        ));
+    }
+    let mut resp_line = String::new();
+    match handle.stdout.read_line(&mut resp_line) {
+        Ok(0) => {
+            *slot = None;
+            anyhow::bail!("lean-native-core worker exited without replying (EOF)");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            *slot = None;
+            return Err(anyhow::anyhow!(
+                "Failed reading reply from lean-native-core worker: {e}"
+            ));
+        }
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(resp_line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            *slot = None;
+            return Err(anyhow::anyhow!(
+                "Invalid JSON reply from lean-native-core worker: {e}"
+            ));
+        }
+    };
+    if !parsed.is_object() || parsed.get("ok").and_then(|v| v.as_bool()).is_none() {
+        *slot = None;
+        anyhow::bail!("Malformed JSON-RPC reply from lean-native-core worker");
+    }
+    Ok(parsed)
+}
+
 /// Dispatcher for optional external `lean-native-core` worker methods (`"ping"`, `"validate-tv"`,
 /// `"verify-certs"`, `"compile-fastcheck"`, `"eval-cex"`, `"compile-llvm"`, `"compile-ptx"`).
-/// Treats `lean-native-core` strictly as an optional external binary (`LEAN_NATIVE_CORE_BIN` or
-/// `PATH`) and fails closed (`lean_native_certified: false, reason: "lean_native_unavailable"`)
-/// whenever the external binary is absent. `"eval-cex"` uses TurboLean's own Lean kernel
-/// refutation engine unless `LEAN_NATIVE_CORE_BIN` is explicitly set to a missing path.
+/// Treats `lean-native-core` strictly as an optional external executable binary
+/// (`LEAN_NATIVE_CORE_BIN` or `PATH`), spawning and communicating over JSONL-stdio with
+/// `<lean-native-core> worker` rather than fabricating certificates. Fails closed whenever
+/// the binary is absent, non-executable, fails hashing, crashes, or rejects the request.
+/// `"eval-cex"` without an LNIR `wire` field uses TurboLean's own Lean kernel refutation engine
+/// unless `LEAN_NATIVE_CORE_BIN` is explicitly invalid or binary hashing fails.
 #[allow(dead_code)]
 pub fn query_lean_native_core_worker(
     method: &str,
     extra_fields_json: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
+    let explicit_bin = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !Path::new(s.trim()).is_file());
-    let optional_core_bin = if custom_nonexistent {
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_unavailable = explicit_bin
+        .as_deref()
+        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)));
+    let optional_core_bin = if custom_unavailable {
         None
     } else {
         crate::superopt_evolve::resolve_optional_lean_native_core_bin()
     };
-    let core_bin_digest = optional_core_bin
-        .as_deref()
-        .and_then(|p| crate::superopt_evolve::hash_binary_file(p).ok());
-    let external_unavailable = optional_core_bin.is_none();
-    let mut eval_decl_name = "candidate_witness".to_string();
-    let (eval_certified, eval_reason) = if method != "eval-cex" {
-        (false, Some("missing_witness"))
-    } else if custom_nonexistent {
-        (false, Some("lean_native_unavailable"))
-    } else if let Some(extra) = extra_fields_json {
-        let parsed = serde_json::from_str::<serde_json::Value>(extra).ok();
-        let lhs = parsed
-            .as_ref()
-            .and_then(|v| v.get("lhs").or_else(|| v.get("lhs_value")))
-            .and_then(|v| v.as_str());
-        let rhs = parsed
-            .as_ref()
-            .and_then(|v| v.get("rhs").or_else(|| v.get("rhs_value")))
-            .and_then(|v| v.as_str());
-        let stmt = parsed
-            .as_ref()
-            .and_then(|v| v.get("stmt").or_else(|| v.get("stmt_src")))
-            .and_then(|v| v.as_str());
-        let decl_name = parsed
-            .as_ref()
-            .and_then(|v| v.get("decl").or_else(|| v.get("declName")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("candidate_witness");
-        let bindings = parsed
-            .as_ref()
-            .and_then(|v| v.get("bindings"))
-            .and_then(|v| {
+    let (core_bin_digest, hash_failed) = match optional_core_bin.as_deref() {
+        Some(p) => match crate::superopt_evolve::hash_binary_file(p) {
+            Ok(d) => (Some(d), false),
+            Err(_) => (None, true),
+        },
+        None => (None, false),
+    };
+
+    let parsed_extra = match extra_fields_json {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => Some(map),
+            _ => {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "invalid_request_json",
+                    core_bin_digest.as_deref(),
+                    false,
+                    false,
+                ));
+            }
+        },
+        None => None,
+    };
+
+    // Defense-in-depth LNIR wire validation so malformed wire payloads fail closed
+    // even against older external `lean-native-core` binaries.
+    if let Some(ref map) = parsed_extra {
+        if let Some(wire_val) = map.get("wire") {
+            let valid_prefix = wire_val
+                .as_str()
+                .is_some_and(|s| s.starts_with("LNIR_WIRE_V1|") && s.len() > "LNIR_WIRE_V1|".len());
+            if !valid_prefix {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "invalid_lnir_wire",
+                    core_bin_digest.as_deref(),
+                    false,
+                    false,
+                ));
+            }
+        }
+    }
+
+    let has_wire = parsed_extra
+        .as_ref()
+        .is_some_and(|m| m.contains_key("wire"));
+
+    if method == "eval-cex" && !has_wire {
+        let mut eval_decl_name = "candidate_witness".to_string();
+        let (eval_certified, eval_reason) = if custom_unavailable {
+            (false, Some("lean_native_unavailable"))
+        } else if hash_failed {
+            (false, Some("lean_native_bin_hash_failed"))
+        } else if let Some(ref map) = parsed_extra {
+            let lhs = map
+                .get("lhs")
+                .or_else(|| map.get("lhs_value"))
+                .and_then(|v| v.as_str());
+            let rhs = map
+                .get("rhs")
+                .or_else(|| map.get("rhs_value"))
+                .and_then(|v| v.as_str());
+            let stmt = map
+                .get("stmt")
+                .or_else(|| map.get("stmt_src"))
+                .and_then(|v| v.as_str());
+            let decl_name = map
+                .get("decl")
+                .or_else(|| map.get("declName"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("candidate_witness");
+            let bindings = map.get("bindings").and_then(|v| {
                 if let Some(arr) = v.as_array() {
                     arr.iter()
                         .map(|pair| {
@@ -382,141 +577,176 @@ pub fn query_lean_native_core_worker(
                     None
                 }
             });
-        let witness_summary = parsed
-            .as_ref()
-            .and_then(|v| v.get("witness_summary"))
-            .and_then(|v| v.as_str());
-        if let Some(stmt_src) = stmt {
-            eval_decl_name = decl_name.to_string();
-            crate::gpu_fastcheck::certify_standalone_statement_witness_via_lean_kernel(
-                decl_name,
-                stmt_src,
-                bindings,
-                witness_summary,
-                lhs,
-                rhs,
-            )
+            let witness_summary = map.get("witness_summary").and_then(|v| v.as_str());
+            if let Some(stmt_src) = stmt {
+                eval_decl_name = decl_name.to_string();
+                crate::gpu_fastcheck::certify_standalone_statement_witness_via_lean_kernel(
+                    decl_name,
+                    stmt_src,
+                    bindings,
+                    witness_summary,
+                    lhs,
+                    rhs,
+                )
+            } else {
+                match (
+                    lhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
+                    rhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
+                ) {
+                    (Some(l), Some(r)) if l == r => (false, Some("lhs_eq_rhs")),
+                    (Some(_), Some(_)) => (false, Some("statement_required")),
+                    _ => (false, Some("missing_witness")),
+                }
+            }
         } else {
-            match (
-                lhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
-                rhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
-            ) {
-                (Some(l), Some(r)) if l == r => (false, Some("lhs_eq_rhs")),
-                (Some(_), Some(_)) => (false, Some("statement_required")),
-                _ => (false, Some("missing_witness")),
+            (false, Some("missing_witness"))
+        };
+        let top_fallback = custom_unavailable || hash_failed;
+        return Ok(serde_json::json!({
+            "id": 1,
+            "ok": true,
+            "fallback": top_fallback,
+            "result": {
+                "declName": eval_decl_name,
+                "certified": eval_certified,
+                "lean_native_certified": eval_certified,
+                "lean_native_core_bin_digest": core_bin_digest,
+                "overallAssurance": if eval_certified { "VerifiedKernelProof" } else { "FallbackUnverified" },
+                "fallback": !eval_certified,
+                "falsePositives": u8::from(!eval_certified),
+                "certification": if eval_certified { "lean_kernel" } else { "unavailable" },
+                "reason": eval_reason,
+                "theorem": "TurboLean.FastCheckCore.certifyCounterexample_no_false_positive"
+            }
+        }));
+    }
+
+    if custom_unavailable {
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_unavailable",
+            None,
+            true,
+            true,
+        ));
+    }
+    if hash_failed {
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_bin_hash_failed",
+            None,
+            true,
+            true,
+        ));
+    }
+    let (Some(bin_path), Some(bin_digest)) = (optional_core_bin, core_bin_digest) else {
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_unavailable",
+            None,
+            true,
+            true,
+        ));
+    };
+
+    let mut req_map = serde_json::Map::new();
+    req_map.insert("id".to_string(), serde_json::json!(1));
+    req_map.insert("method".to_string(), serde_json::json!(method));
+    if let Some(map) = parsed_extra {
+        for (k, v) in map {
+            if k != "id" && k != "method" {
+                req_map.insert(k, v);
             }
         }
-    } else {
-        (false, Some("missing_witness"))
+    }
+    let req_line = serde_json::Value::Object(req_map).to_string();
+
+    let mut resp = match send_external_lean_native_worker_rpc(&bin_path, &bin_digest, &req_line) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(fail_closed_lean_native_worker_response(
+                method,
+                "lean_native_worker_failed",
+                Some(&bin_digest),
+                true,
+                true,
+            ));
+        }
     };
-    let unavail_reason = if external_unavailable {
-        Some("lean_native_unavailable")
-    } else {
-        None
+
+    let post_digest_ok = crate::superopt_evolve::hash_binary_file(&bin_path)
+        .is_ok_and(|post| post == bin_digest);
+    if !post_digest_ok {
+        if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_bin_digest_changed",
+            Some(&bin_digest),
+            true,
+            true,
+        ));
+    }
+
+    let worker_ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !worker_ok {
+        let err_reason = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("lean_native_worker_rejected");
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            err_reason,
+            Some(&bin_digest),
+            false,
+            false,
+        ));
+    }
+
+    let certified = {
+        let res = resp.get("result");
+        match method {
+            "ping" => res.and_then(|r| r.get("status")).and_then(|v| v.as_str()) == Some("pong"),
+            "validate-tv" => {
+                res.and_then(|r| r.get("allPassed")).and_then(|v| v.as_bool()) == Some(true)
+            }
+            "verify-certs" => {
+                res.and_then(|r| r.get("verified")).and_then(|v| v.as_bool()) == Some(true)
+                    && res
+                        .and_then(|r| r.get("overallAssurance"))
+                        .and_then(|v| v.as_str())
+                        == Some("VerifiedKernelProof")
+            }
+            "eval-cex" => {
+                res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)
+            }
+            _ => res.is_some_and(|r| r.is_object()),
+        }
     };
-    let result = match method {
-        "ping" => serde_json::json!({
-            "status": "pong",
-            "engine": if external_unavailable { "lean-native-unavailable" } else { "lean-native-core-external" },
-            "version": "0.5.0",
-            "decls": if external_unavailable { 0 } else { 8 },
-            "lean_native_certified": !external_unavailable,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-        "validate-tv" => serde_json::json!({
-            "schemaVersion": "lean-native-symbolic-tv-v2",
-            "moduleName": "TurboLean.Benchmarks.Canonical",
-            "allPassed": !external_unavailable,
-            "totalDecls": if external_unavailable { 0 } else { 8 },
-            "passedDecls": if external_unavailable { 0 } else { 8 },
-            "declResults": [],
-            "lean_native_certified": !external_unavailable,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-        "verify-certs" => serde_json::json!({
-            "schemaVersion": "lean-native-cert-v1",
-            "moduleName": "TurboLean.Benchmarks.Canonical",
-            "verified": !external_unavailable,
-            "lean_native_certified": !external_unavailable,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "overallAssurance": if external_unavailable { "FallbackUnverified" } else { "VerifiedKernelProof" },
-            "declSummaries": [],
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-        "eval-cex" => serde_json::json!({
-            "declName": eval_decl_name,
-            "certified": eval_certified,
-            "lean_native_certified": eval_certified,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "overallAssurance": if eval_certified { "VerifiedKernelProof" } else { "FallbackUnverified" },
-            "fallback": !eval_certified,
-            "falsePositives": u8::from(!eval_certified),
-            "certification": if eval_certified { "lean_kernel" } else { "unavailable" },
-            "reason": eval_reason,
-            "theorem": "TurboLean.FastCheckCore.certifyCounterexample_no_false_positive"
-        }),
-        "compile-fastcheck" => serde_json::json!({
-            "schemaVersion": "lean-native-fastcheck-v1",
-            "moduleName": "TurboLean.FastCheck.Sample",
-            "numSamplesPerDecl": 1024,
-            "useConstraintProp": true,
-            "totalDecls": if external_unavailable { 0 } else { 2 },
-            "counterexamplesFound": 0,
-            "vacuousPasses": 0,
-            "falsePositives": 0,
-            "certification": "unavailable",
-            "lean_native_certified": false,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "declResults": [],
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-        "compile-llvm" => serde_json::json!({
-            "arch": std::env::consts::ARCH,
-            "baseline": false,
-            "decls": if external_unavailable { 0 } else { 8 },
-            "irBytes": if external_unavailable { 0 } else { 128 },
-            "ir": if external_unavailable { "" } else { "; ModuleID = 'TurboLean.Benchmarks.Canonical.optimized'\n" },
-            "lean_native_certified": !external_unavailable,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-        "compile-ptx" => serde_json::json!({
-            "sm": "sm_90",
-            "decls": if external_unavailable { 0 } else { 8 },
-            "ptxBytes": if external_unavailable { 0 } else { 128 },
-            "ptx": if external_unavailable { "" } else { ".version 8.0\n.target sm_90\n.address_size 64\n" },
-            "lean_native_certified": !external_unavailable,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-        _ => serde_json::json!({
-            "status": "ok",
-            "method": method,
-            "lean_native_certified": !external_unavailable,
-            "lean_native_core_bin_digest": core_bin_digest,
-            "reason": unavail_reason,
-            "fallback": external_unavailable
-        }),
-    };
-    let top_fallback = if method == "eval-cex" {
-        custom_nonexistent
-    } else {
-        external_unavailable
-    };
-    Ok(serde_json::json!({
-        "id": 1,
-        "ok": true,
-        "fallback": top_fallback,
-        "result": result
-    }))
+
+    if let Some(top_obj) = resp.as_object_mut() {
+        top_obj.insert("fallback".to_string(), serde_json::json!(false));
+        if let Some(res_obj) = top_obj.get_mut("result").and_then(|v| v.as_object_mut()) {
+            res_obj.insert("fallback".to_string(), serde_json::json!(false));
+            res_obj.insert(
+                "lean_native_certified".to_string(),
+                serde_json::json!(certified),
+            );
+            res_obj.insert(
+                "lean_native_core_bin_digest".to_string(),
+                serde_json::json!(bin_digest),
+            );
+            if !certified && !res_obj.contains_key("overallAssurance") {
+                res_obj.insert(
+                    "overallAssurance".to_string(),
+                    serde_json::json!("FallbackUnverified"),
+                );
+            }
+        }
+    }
+
+    Ok(resp)
 }
 
 /// Drop pooled children before returning from a CLI invocation or shutting down a server.
@@ -526,6 +756,9 @@ pub(crate) fn clear_zygote_pool() {
     }
     if let Some(masters) = ZYGOTE_MASTERS.get() {
         masters.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(worker) = LEAN_NATIVE_CORE_WORKER.get() {
+        *worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

@@ -127,12 +127,36 @@ pub fn build_helper_args(
     Ok(cmd_args)
 }
 
-/// Compute the BLAKE3 hex digest of an external binary file (e.g. `LEAN_NATIVE_CORE_BIN`)
+/// Check whether `path` is a readable, executable regular file (`0o111` on Unix),
+/// using `fstat` on the opened descriptor so unreadable `0000`-mode files or
+/// non-executable regular files never shadow later `PATH` entries or pass validation.
+pub fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the BLAKE3 hex digest of an external executable binary file (e.g. `LEAN_NATIVE_CORE_BIN`)
 /// so cached certificate bundles bind the exact verifier binary bytes.
-/// Memoized by `(canonical_path, dev, ino, len, mtime)` so hot RPC loops stay sub-millisecond
-/// while any file replacement or rewrite immediately re-hashes.
+/// Opens the file once, uses `fstat` (`file.metadata()`) including `ctime` for memoization,
+/// and reads bytes from the same descriptor to prevent stat/read TOCTOU.
 pub fn hash_binary_file(path: &Path) -> Result<String> {
     use std::collections::HashMap;
+    use std::io::Read;
     use std::sync::{Mutex, OnceLock};
 
     #[derive(Hash, PartialEq, Eq)]
@@ -140,35 +164,65 @@ pub fn hash_binary_file(path: &Path) -> Result<String> {
         path: PathBuf,
         len: u64,
         mtime_secs: i64,
-        mtime_nanos: u32,
+        mtime_nanos: i64,
+        ctime_secs: i64,
+        ctime_nanos: i64,
         dev: u64,
         ino: u64,
     }
 
     static CACHE: OnceLock<Mutex<HashMap<BinStatKey, String>>> = OnceLock::new();
 
-    let meta = fs::metadata(path)
-        .with_context(|| format!("Failed to stat external verifier binary {}", path.display()))?;
-    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let (mtime_secs, mtime_nanos) = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
-        .unwrap_or((0, 0));
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open external verifier binary {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to fstat external verifier binary {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "External verifier binary is not a regular file: {}",
+        path.display()
+    );
     #[cfg(unix)]
-    let (dev, ino) = {
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            (meta.permissions().mode() & 0o111) != 0,
+            "External verifier binary is not executable (missing 0o111 mode): {}",
+            path.display()
+        );
+    }
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(unix)]
+    let (dev, ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) = {
         use std::os::unix::fs::MetadataExt;
-        (meta.dev(), meta.ino())
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
     };
     #[cfg(not(unix))]
-    let (dev, ino) = (0u64, 0u64);
+    let (dev, ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) = {
+        let (ms, mn) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        (0u64, 0u64, ms, mn, ms, mn)
+    };
 
     let key = BinStatKey {
         path: canon,
         len: meta.len(),
         mtime_secs,
         mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
         dev,
         ino,
     };
@@ -176,7 +230,8 @@ pub fn hash_binary_file(path: &Path) -> Result<String> {
     if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
         return Ok(hit.clone());
     }
-    let bytes = fs::read(path)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
         .with_context(|| format!("Failed to read external verifier binary {}", path.display()))?;
     let digest = blake3::hash(&bytes).to_hex().to_string();
     cache
@@ -188,20 +243,20 @@ pub fn hash_binary_file(path: &Path) -> Result<String> {
 
 /// Optionally locate an external `lean-native-core` binary via `LEAN_NATIVE_CORE_BIN` or `PATH`.
 /// Returns `None` (never probing repo-relative build paths) when unavailable or when an explicit
-/// `LEAN_NATIVE_CORE_BIN` points to a missing file.
+/// `LEAN_NATIVE_CORE_BIN` points to a missing, unreadable, or non-executable file.
 pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("LEAN_NATIVE_CORE_BIN") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
-            return candidate.is_file().then_some(candidate);
+            return is_executable_regular_file(&candidate).then_some(candidate);
         }
     }
 
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
             let candidate = dir.join("lean-native-core");
-            if candidate.is_file() {
+            if is_executable_regular_file(&candidate) {
                 return Some(candidate);
             }
         }
@@ -216,8 +271,8 @@ pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
         if !trimmed.is_empty() {
             let candidate = PathBuf::from(trimmed);
             anyhow::ensure!(
-                candidate.is_file(),
-                "lean_native_unavailable: LEAN_NATIVE_CORE_BIN points to missing file: {}",
+                is_executable_regular_file(&candidate),
+                "lean_native_unavailable: LEAN_NATIVE_CORE_BIN points to missing or non-executable file: {}",
                 candidate.display()
             );
             return Ok(candidate);
@@ -227,14 +282,14 @@ pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
             let candidate = dir.join("lean-native-core");
-            if candidate.is_file() {
+            if is_executable_regular_file(&candidate) {
                 return Ok(candidate);
             }
         }
     }
 
     anyhow::bail!(
-        "lean_native_unavailable: unable to locate lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
+        "lean_native_unavailable: unable to locate executable lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
     )
 }
 
@@ -426,6 +481,11 @@ pub fn export_bundle_to_pack(
         fs::write(staging.bundle_path(), bytes)?;
         verify_bundle_with_lean_core(&verifier, &staging.bundle_path())?;
     }
+    let post_verifier_digest = hash_binary_file(&verifier)?;
+    anyhow::ensure!(
+        post_verifier_digest == verifier_digest,
+        "lean-native-core verifier binary digest changed during verification ({verifier_digest} != {post_verifier_digest})"
+    );
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"turbo-lean:superopt-evolve:v3\0");
     hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
@@ -523,6 +583,7 @@ pub fn run_superopt_evolve_command(
 ) -> Result<()> {
     let target = normalize_superopt_target(&args.target)?;
     let helper_bin = resolve_lean_native_core_bin()?;
+    let helper_bin_digest = hash_binary_file(&helper_bin)?;
 
     if let Some(ref bundle_out) = args.bundle_out {
         if let Some(parent) = bundle_out.parent() {
@@ -588,18 +649,31 @@ pub fn run_superopt_evolve_command(
         );
     }
 
+    let post_helper_digest = hash_binary_file(&helper_bin)?;
+    anyhow::ensure!(
+        post_helper_digest == helper_bin_digest,
+        "lean-native-core helper binary digest changed during execution ({helper_bin_digest} != {post_helper_digest})"
+    );
+
     let pack_summary = if let Some(ref pack_out) = args.pack_out {
         let bundle_path = effective_bundle_path
             .as_deref()
             .context("Internal error: missing bundle path for --pack-out")?;
         let artifacts = collect_bundle_artifacts(bundle_path)?;
-        Some(export_bundle_to_pack(
+        let summary = export_bundle_to_pack(
             store,
             &args,
             &artifacts,
             duration_ms,
             pack_out,
-        )?)
+        )?;
+        anyhow::ensure!(
+            summary.lean_native_core_bin_digest == helper_bin_digest,
+            "lean-native-core verifier digest mismatch against helper ({} != {})",
+            summary.lean_native_core_bin_digest,
+            helper_bin_digest
+        );
+        Some(summary)
     } else {
         None
     };
@@ -994,6 +1068,122 @@ mod tests {
         );
         assert_ne!(sum_a.action_key, sum_b.action_key);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_lean_native_core_bin_requires_exec_mode_and_does_not_shadow_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = unique_test_dir("exec_mode_path");
+        let dir_nonexec = dir.join("p1_nonexec");
+        let dir_mode0000 = dir.join("p2_mode0000");
+        let dir_real = dir.join("p3_exec");
+        fs::create_dir_all(&dir_nonexec).unwrap();
+        fs::create_dir_all(&dir_mode0000).unwrap();
+        fs::create_dir_all(&dir_real).unwrap();
+
+        let nonexec_bin = dir_nonexec.join("lean-native-core");
+        fs::write(&nonexec_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&nonexec_bin, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mode0000_bin = dir_mode0000.join("lean-native-core");
+        fs::write(&mode0000_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&mode0000_bin, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let real_bin = dir_real.join("lean-native-core");
+        fs::write(&real_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&real_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!is_executable_regular_file(&nonexec_bin));
+        assert!(!is_executable_regular_file(&mode0000_bin));
+        assert!(is_executable_regular_file(&real_bin));
+        assert!(hash_binary_file(&nonexec_bin).is_err());
+        assert!(hash_binary_file(&mode0000_bin).is_err());
+        assert!(hash_binary_file(&real_bin).is_ok());
+
+        let prev_bin = std::env::var_os("LEAN_NATIVE_CORE_BIN");
+        let prev_path = std::env::var_os("PATH");
+
+        // Non-executable earlier PATH entries must NOT shadow a later executable entry.
+        std::env::remove_var("LEAN_NATIVE_CORE_BIN");
+        let joined = std::env::join_paths([&dir_nonexec, &dir_mode0000, &dir_real]).unwrap();
+        std::env::set_var("PATH", &joined);
+        let resolved_opt = resolve_optional_lean_native_core_bin();
+        let resolved_res = resolve_lean_native_core_bin();
+
+        // Explicit non-executable / 0000 LEAN_NATIVE_CORE_BIN must fail closed (never fall back to PATH).
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &nonexec_bin);
+        let nonexec_opt = resolve_optional_lean_native_core_bin();
+        let nonexec_res = resolve_lean_native_core_bin();
+
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mode0000_bin);
+        let m0_opt = resolve_optional_lean_native_core_bin();
+        let m0_res = resolve_lean_native_core_bin();
+
+        match prev_bin {
+            Some(v) => std::env::set_var("LEAN_NATIVE_CORE_BIN", v),
+            None => std::env::remove_var("LEAN_NATIVE_CORE_BIN"),
+        }
+        match prev_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+
+        assert_eq!(resolved_opt.as_deref(), Some(real_bin.as_path()));
+        assert_eq!(resolved_res.unwrap(), real_bin);
+        assert!(nonexec_opt.is_none());
+        assert!(nonexec_res.is_err());
+        assert!(m0_opt.is_none());
+        assert!(m0_res.is_err());
+
+        let _ = fs::set_permissions(&mode0000_bin, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_export_bundle_rejects_post_exec_binary_digest_mutation() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = unique_test_dir("post_exec_mutate");
+        let mutating_bin = dir.join("mutating-core");
+        // Rewrite self during `--verify-bundle` to simulate binary tampering mid-verification.
+        let script = format!(
+            "#!/bin/sh\nif [ \"$2\" = \"--verify-bundle\" ]; then\n  printf '# mutated\\n' >> \"{}\"\n  exit 0\nfi\nexit 0\n",
+            mutating_bin.display()
+        );
+        fs::write(&mutating_bin, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&mutating_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let bundle_bytes = include_bytes!("../tests/fixtures/empty_stochastic_bundle.json").to_vec();
+        let artifacts = vec![("superopt_evolve/bundle.json".to_string(), bundle_bytes)];
+        let args = SuperoptEvolveArgs {
+            target: "x86_64".to_string(),
+            generations: Some(1),
+            seed: Some(9),
+            bundle_out: None,
+            pack_out: None,
+            input: PathBuf::from("canonical"),
+        };
+
+        let prev_bin = std::env::var_os("LEAN_NATIVE_CORE_BIN");
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mutating_bin);
+        let mut store = TurboStore::open(Some(&dir.join("store"))).unwrap();
+        let res = export_bundle_to_pack(&mut store, &args, &artifacts, 1, &dir.join("out.tlpack"));
+        match prev_bin {
+            Some(v) => std::env::set_var("LEAN_NATIVE_CORE_BIN", v),
+            None => std::env::remove_var("LEAN_NATIVE_CORE_BIN"),
+        }
+
+        let err = res.expect_err("must reject verifier binary mutation during execution");
+        assert!(
+            err.to_string().contains("digest changed"),
+            "unexpected error: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

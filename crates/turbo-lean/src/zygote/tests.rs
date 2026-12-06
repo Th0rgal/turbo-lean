@@ -2479,25 +2479,44 @@ use super::*;
     #[test]
     fn test_lean_native_core_persistent_worker_sub_millisecond_rpc() {
         let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let warmup = query_lean_native_core_worker("ping", None).unwrap();
-        assert_eq!(
-            (warmup["ok"].as_bool(), warmup["result"]["status"].as_str()),
-            (Some(true), Some("pong"))
-        );
-        let _ = query_lean_native_core_worker("validate-tv", None);
-        let _ = query_lean_native_core_worker("eval-cex", None);
-
         let has_external_core =
             crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
-        let methods = ["ping", "validate-tv", "verify-certs", "eval-cex"];
+        let warmup = query_lean_native_core_worker("ping", None).unwrap();
+        if has_external_core {
+            assert_eq!(
+                (warmup["ok"].as_bool(), warmup["result"]["status"].as_str()),
+                (Some(true), Some("pong"))
+            );
+        } else {
+            assert_eq!(warmup["result"]["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(warmup["result"]["reason"].as_str(), Some("lean_native_unavailable"));
+        }
+        let _ = query_lean_native_core_worker("validate-tv", Some(r#"{"canonical_benchmark":true}"#));
+        let _ = query_lean_native_core_worker("verify-certs", Some(r#"{"canonical_benchmark":true}"#));
+        let _ = query_lean_native_core_worker("eval-cex", None);
+
+        let methods: [(&str, Option<&str>); 4] = [
+            ("ping", None),
+            ("validate-tv", Some(r#"{"canonical_benchmark":true}"#)),
+            ("verify-certs", Some(r#"{"canonical_benchmark":true}"#)),
+            ("eval-cex", None),
+        ];
         let t0 = std::time::Instant::now();
         for idx in 0..20 {
-            let method = methods[idx % methods.len()];
-            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let (method, extra) = methods[idx % methods.len()];
+            let resp = query_lean_native_core_worker(method, extra).unwrap();
             assert_eq!(resp["ok"].as_bool(), Some(true));
             let result = &resp["result"];
             match method {
-                "ping" => assert_eq!(result["status"].as_str(), Some("pong")),
+                "ping" => {
+                    if has_external_core {
+                        assert_eq!(result["status"].as_str(), Some("pong"));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                    } else {
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                    }
+                }
                 "validate-tv" => {
                     if has_external_core {
                         assert_eq!(
@@ -2507,6 +2526,7 @@ use super::*;
                             ),
                             (Some(true), Some(8))
                         );
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
                         assert!(result["lean_native_core_bin_digest"].as_str().is_some());
                     } else {
                         assert_eq!(result["allPassed"].as_bool(), Some(false));
@@ -2517,6 +2537,7 @@ use super::*;
                 "verify-certs" => {
                     if has_external_core {
                         assert_eq!(result["verified"].as_bool(), Some(true));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
                         assert!(result["lean_native_core_bin_digest"].as_str().is_some());
                     } else {
                         assert_eq!(result["verified"].as_bool(), Some(false));
@@ -3700,6 +3721,160 @@ use super::*;
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_worker_fail_closed_bin_false_mode0000_bad_wire_and_unknown_method() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
+
+        // 1. `/bin/false` is executable, exits immediately with EOF -> must fail closed.
+        let false_bin = if Path::new("/bin/false").is_file() {
+            "/bin/false"
+        } else {
+            "/usr/bin/false"
+        };
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", false_bin);
+        for method in ["ping", "validate-tv", "verify-certs"] {
+            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let res = &resp["result"];
+            assert_eq!(res["fallback"].as_bool(), Some(true), "{method}: {resp}");
+            assert_eq!(
+                res["lean_native_certified"].as_bool(),
+                Some(false),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["reason"].as_str(),
+                Some("lean_native_worker_failed"),
+                "{method}: {resp}"
+            );
+        }
+
+        // 2. `0000`-mode file must be rejected as unavailable (and never certify).
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_fail_closed_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let unreadable = tmp_dir.join("mode0000-core");
+        fs::write(&unreadable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &unreadable);
+        for method in ["ping", "validate-tv", "verify-certs", "eval-cex"] {
+            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let res = &resp["result"];
+            assert_eq!(res["fallback"].as_bool(), Some(true), "{method}: {resp}");
+            assert_eq!(
+                res["lean_native_certified"].as_bool(),
+                Some(false),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["reason"].as_str(),
+                Some("lean_native_unavailable"),
+                "{method}: {resp}"
+            );
+        }
+        let (cert_ok, _, cert_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!cert_ok);
+        assert_eq!(
+            cert_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            cert_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+
+        // 3. Real JSONL mock worker: rejects invalid `wire` and unknown methods fail-closed.
+        let mock_worker = tmp_dir.join("mock-worker");
+        fs::write(
+            &mock_worker,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"ping"'*)
+      printf '{"id":1,"ok":true,"result":{"status":"pong","engine":"mock"}}\n'
+      ;;
+    *'"wire":'*)
+      printf '{"id":1,"ok":false,"error":"invalid_lnir_wire"}\n'
+      ;;
+    *)
+      printf '{"id":1,"ok":false,"error":"unknown_method"}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mock_worker);
+
+        let ping_ok = query_lean_native_core_worker("ping", None).unwrap();
+        assert_eq!(ping_ok["ok"].as_bool(), Some(true));
+        assert_eq!(ping_ok["result"]["lean_native_certified"].as_bool(), Some(true));
+        assert!(ping_ok["result"]["lean_native_core_bin_digest"].as_str().is_some());
+
+        for bad_wire in [
+            r#"{"wire":"garbage"}"#,
+            r#"{"wire":123}"#,
+            r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+        ] {
+            let bad = query_lean_native_core_worker("validate-tv", Some(bad_wire)).unwrap();
+            assert_eq!(bad["ok"].as_bool(), Some(false), "{bad_wire}: {bad}");
+            assert_eq!(
+                bad["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_wire}: {bad}"
+            );
+            assert_eq!(
+                bad["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_wire}: {bad}"
+            );
+            assert_eq!(
+                bad["result"]["reason"].as_str(),
+                Some("invalid_lnir_wire"),
+                "{bad_wire}: {bad}"
+            );
+        }
+
+        let unknown = query_lean_native_core_worker("definitely_unknown_method", None).unwrap();
+        assert_eq!(unknown["ok"].as_bool(), Some(false), "{unknown}");
+        assert_eq!(unknown["result"]["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            unknown["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert!(unknown["result"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("unknown_method")));
+
+        clear_zygote_pool();
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
