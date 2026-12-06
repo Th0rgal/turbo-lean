@@ -139,7 +139,7 @@ pub extern "C" fn lean_cabi_u256_lt(
 
 #[no_mangle]
 pub extern "C" fn lean_cabi_eval_u64_binop(op_code: u8, a: u64, b: u64) -> u64 {
-    crate::c_abi::leannative_eval_u64_binop_safe(op_code, a, b)
+    crate::c_abi::fastcheck_eval_u64_binop(op_code, a, b)
 }
 
 #[no_mangle]

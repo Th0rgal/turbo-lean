@@ -540,6 +540,8 @@ fn flatten_qualified_name(expr: &LeanExpr) -> Option<String> {
                     | "TurboLean"
                     | "TurboLean.FastCheck"
                     | "TurboLean.FastCheck.Word256"
+                    | "TurboLean.FastCheckCore"
+                    | "TurboLean.FastCheckCore.Word256"
                     | "LeanNative"
                     | "LeanNative.Backend"
                     | "LeanNative.Backend.FastCheck"
@@ -571,6 +573,7 @@ fn is_word256_prefix(prefix: &str) -> bool {
         prefix,
         "Word256"
             | "TurboLean.FastCheck.Word256"
+            | "TurboLean.FastCheckCore.Word256"
             | "LeanNative.Backend.FastCheck.Word256"
             | "UInt256"
     )
@@ -2441,8 +2444,8 @@ pub fn execute_transpiled_cuda_kernel(
 }
 
 const CANONICAL_CEX_REFUTATION_SRC: &str = "\
-import LeanNative.Backend.FastCheck
-open LeanNative.Backend.FastCheck
+import TurboLean.FastCheckCore
+open TurboLean.FastCheckCore
 theorem _turbo_canonical_cex_refute :
     let a : Word256 := Word256.zero
     let b : Word256 := Word256.max
@@ -2832,7 +2835,7 @@ fn certify_standalone_decl_cex_via_lean_kernel(
         let mut opens = String::new();
         if lean_src.contains("Word256") || decl.prop_str.contains("Word256") {
             auto_imports.push_str("import TurboLean.FastCheck\n");
-            opens.push_str("open LeanNative.Backend.FastCheck\n");
+            opens.push_str("open TurboLean.FastCheck\n");
         }
         if lean_src.contains("ContractState")
             || lean_src.contains("StorageKey")
@@ -2981,8 +2984,8 @@ fn certify_file_decl_cex_via_lean_kernel(
     }
 }
 
-/// Certify counterexamples in-process via the compiled `LeanNative/Spec.c` C-ABI
-/// (`leannative_certify_cex_witnesses`, `leannative_eval_u64_binop`, `leannative_fastcheck_rewrite_step`)
+/// Certify counterexamples in-process via the compiled `TurboLean/FastCheckCore.c` C-ABI
+/// (`turbo_spec_certify_cex_witnesses`, `turbo_spec_fastcheck_eval_u64_binop`, `turbo_spec_fastcheck_rewrite_step`)
 /// AND Lean kernel refutation elaboration (`0 sorryAx`).
 pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Value)> {
     let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
@@ -2990,31 +2993,36 @@ pub fn certify_with_lean_native_core() -> Result<(bool, String, serde_json::Valu
         .filter(|s| !s.trim().is_empty())
         .is_some_and(|s| !Path::new(s.trim()).is_file());
     let span_ok = crate::c_abi::pack_slice_span_u64(0, 1, 0) != 0
-        && !crate::c_abi::leannative_has_domain_hazard_u64_safe(0, 1, 1);
+        && !crate::c_abi::fastcheck_has_domain_hazard_u64(0, 1, 1);
     let cabi_ok =
-        span_ok && crate::c_abi::leannative_certify_cex_witnesses_safe(1_000_000, 0, u64::MAX);
+        span_ok && crate::c_abi::fastcheck_certify_cex_witnesses(1_000_000, 0, u64::MAX);
     let a = [0u64, 0, 0, 0];
     let b = [u64::MAX, u64::MAX, u64::MAX, u64::MAX];
     let lhs: [u64; 4] =
-        std::array::from_fn(|k| !crate::c_abi::leannative_eval_u64_binop_safe(5, a[k], b[k]));
+        std::array::from_fn(|k| !crate::c_abi::fastcheck_eval_u64_binop(5, a[k], b[k]));
     let rhs: [u64; 4] =
-        std::array::from_fn(|k| crate::c_abi::leannative_eval_u64_binop_safe(5, !a[k], !b[k]));
-    let triage_code = crate::c_abi::leannative_fastcheck_rewrite_step_safe(
+        std::array::from_fn(|k| crate::c_abi::fastcheck_eval_u64_binop(5, !a[k], !b[k]));
+    let triage_code = crate::c_abi::fastcheck_rewrite_step(
         lhs[0], rhs[0], 5, 5, a[0], b[0], false,
     );
     let kernel_ok = !custom_nonexistent && canonical_cex_kernel_certified();
     let certified = cabi_ok && lhs != rhs && triage_code == 3 && kernel_ok;
+    let core_bin_digest = crate::superopt_evolve::resolve_optional_lean_native_core_bin()
+        .and_then(|p| crate::superopt_evolve::hash_binary_file(&p).ok());
     Ok((
         certified,
         "0.5.0".to_string(),
         serde_json::json!({
             "certified": certified,
+            "lean_native_certified": certified,
             "kernelCertified": kernel_ok,
             "falsePositives": 0,
             "triageClassCode": triage_code,
-            "theorem": "LeanNative.Backend.certifyCounterexample_no_false_positive",
+            "theorem": "TurboLean.FastCheckCore.certifyCounterexample_no_false_positive",
             "engine": "lean-kernel-refutation-v1",
-            "version": "0.5.0"
+            "version": "0.5.0",
+            "lean_native_core_bin_digest": core_bin_digest,
+            "reason": if custom_nonexistent { Some("lean_native_unavailable") } else { None::<&str> }
         }),
     ))
 }
@@ -3026,7 +3034,7 @@ fn emit_builtin_fastcheck_ptx(sm_arch: &str) -> String {
         sm_arch.trim()
     };
     format!(
-        r#"// LeanNative NVIDIA PTX 8.0 FastCheck Kernel for Module: LeanNative.FastCheck.Sample
+        r#"// TurboLean NVIDIA PTX 8.0 FastCheck Kernel for Module: TurboLean.FastCheck.Sample
 // Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop
 .version 8.0
 .target {target_arch}
@@ -3072,8 +3080,7 @@ FC_DONE:
 }
 
 /// Builtin CPU fallback `(llvm triple, datalayout)` pair for the FastCheck
-/// SIMD module, mirroring the Lean-side `TargetArch.llvmTriple` /
-/// `TargetArch.dataLayout` constants (lean/LeanNative/IR/Types.lean).
+/// SIMD module, matching the standard x86_64/aarch64 LLVM target layouts.
 fn builtin_fastcheck_cpu_target(cpu_arch: &str) -> (&'static str, &'static str) {
     match cpu_arch.trim() {
         "arm64" | "aarch64" | "aarch64-unknown-linux-gnu" => (
@@ -3099,7 +3106,7 @@ fn host_cpu_arch() -> &'static str {
 fn emit_builtin_fastcheck_llvm(cpu_arch: &str) -> String {
     let (triple, datalayout) = builtin_fastcheck_cpu_target(cpu_arch);
     format!(
-        "; LeanNative FastCheck SIMD Falsification Module: LeanNative.FastCheck.Sample\n; Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop\ntarget datalayout = \"{datalayout}\"\ntarget triple = \"{triple}\"\n"
+        "; TurboLean FastCheck SIMD Falsification Module: TurboLean.FastCheck.Sample\n; Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop\ntarget datalayout = \"{datalayout}\"\ntarget triple = \"{triple}\"\n"
     ) + r#"
 @lean_native_fastcheck_boundary_u64 = private unnamed_addr constant [8 x i64] [
   i64 0, i64 1, i64 2, i64 42, i64 255, i64 65535,
@@ -3885,7 +3892,7 @@ theorem bool_buggy (a b : Bool) : (a && b) = (a || b) := by sorry
         // x86_64 emission is byte-identical to the historical hardcoded header.
         let x86_llvm = emit_builtin_fastcheck_llvm("x86_64");
         assert!(x86_llvm.starts_with(concat!(
-            "; LeanNative FastCheck SIMD Falsification Module: LeanNative.FastCheck.Sample\n",
+            "; TurboLean FastCheck SIMD Falsification Module: TurboLean.FastCheck.Sample\n",
             "; Declarations (2): evm_add_comm_prop, evm_constrained_buggy_prop\n",
             "target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n",
             "target triple = \"x86_64-unknown-linux-gnu\"\n\n",
@@ -8087,7 +8094,7 @@ theorem swar_scale_let_conclusion (a b : UInt64) (h : a < 100) :
                 None,
             ),
             (
-                "lean/LeanNative/Proofs/ShadowProof.lean",
+                "lean/TurboLean/Proofs/ShadowProof.lean",
                 "namespace ConLeche\ninductive Expr where\n  | bvar (idx : Nat)\nend ConLeche\ntheorem valid_looking_thm (a b : UInt64) : a + b = b + a := by omega\n",
                 None,
                 None,
@@ -8124,7 +8131,7 @@ theorem swar_scale_let_conclusion (a b : UInt64) (h : a < 100) :
                 .unwrap();
         let parsed_toml = AuditSpecPolicyConfig::parse_config_str(&toml_text).unwrap();
         let (fk, al, fns) = parsed_toml.effective_forbidden_for_path(Path::new(
-            "lean/LeanNative/Proofs/RoadmapMilestones.lean",
+            "lean/TurboLean/Proofs/RoadmapMilestones.lean",
         ));
         assert_eq!(fk, vec!["inductive".to_string()]);
         assert_eq!(al, vec!["SymExpr".to_string()]);
@@ -8482,8 +8489,8 @@ allow_decl_names = [\"ShadowAst\"]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let snippet = "\
-import LeanNative.Backend.FastCheck
-open LeanNative.Backend.FastCheck
+import TurboLean.FastCheckCore
+open TurboLean.FastCheckCore
 theorem _turbo_memo_retry_probe :
     let a : Word256 := Word256.zero
     let b : Word256 := Word256.max

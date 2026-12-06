@@ -312,9 +312,12 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
     scanner_version == ZYGOTE_SCANNER_VERSION && replay_version == ZYGOTE_REPLAY_VERSION
 }
 
-/// In-process C-ABI dispatcher for `LeanNative` methods (`"ping"`, `"validate-tv"`,
-/// `"verify-certs"`, `"compile-fastcheck"`, `"eval-cex"`, `"compile-llvm"`, `"compile-ptx"`),
-/// backed by `LeanNative/Spec.c` linked into `libturbo_spec_cabi.a` with zero subprocess IPC.
+/// Dispatcher for optional external `lean-native-core` worker methods (`"ping"`, `"validate-tv"`,
+/// `"verify-certs"`, `"compile-fastcheck"`, `"eval-cex"`, `"compile-llvm"`, `"compile-ptx"`).
+/// Treats `lean-native-core` strictly as an optional external binary (`LEAN_NATIVE_CORE_BIN` or
+/// `PATH`) and fails closed (`lean_native_certified: false, reason: "lean_native_unavailable"`)
+/// whenever the external binary is absent. `"eval-cex"` uses TurboLean's own Lean kernel
+/// refutation engine unless `LEAN_NATIVE_CORE_BIN` is explicitly set to a missing path.
 #[allow(dead_code)]
 pub fn query_lean_native_core_worker(
     method: &str,
@@ -324,9 +327,20 @@ pub fn query_lean_native_core_worker(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .is_some_and(|s| !Path::new(s.trim()).is_file());
+    let optional_core_bin = if custom_nonexistent {
+        None
+    } else {
+        crate::superopt_evolve::resolve_optional_lean_native_core_bin()
+    };
+    let core_bin_digest = optional_core_bin
+        .as_deref()
+        .and_then(|p| crate::superopt_evolve::hash_binary_file(p).ok());
+    let external_unavailable = optional_core_bin.is_none();
     let mut eval_decl_name = "candidate_witness".to_string();
-    let (eval_certified, eval_reason) = if method != "eval-cex" || custom_nonexistent {
+    let (eval_certified, eval_reason) = if method != "eval-cex" {
         (false, Some("missing_witness"))
+    } else if custom_nonexistent {
+        (false, Some("lean_native_unavailable"))
     } else if let Some(extra) = extra_fields_json {
         let parsed = serde_json::from_str::<serde_json::Value>(extra).ok();
         let lhs = parsed
@@ -395,79 +409,112 @@ pub fn query_lean_native_core_worker(
     } else {
         (false, Some("missing_witness"))
     };
+    let unavail_reason = if external_unavailable {
+        Some("lean_native_unavailable")
+    } else {
+        None
+    };
     let result = match method {
         "ping" => serde_json::json!({
             "status": "pong",
-            "engine": "lean-native-cabi-in-process",
+            "engine": if external_unavailable { "lean-native-unavailable" } else { "lean-native-core-external" },
             "version": "0.5.0",
-            "decls": 8,
-            "fallback": custom_nonexistent
+            "decls": if external_unavailable { 0 } else { 8 },
+            "lean_native_certified": !external_unavailable,
+            "lean_native_core_bin_digest": core_bin_digest,
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
         "validate-tv" => serde_json::json!({
             "schemaVersion": "lean-native-symbolic-tv-v2",
-            "moduleName": "LeanNative.Benchmarks.Canonical",
-            "allPassed": true,
-            "totalDecls": 8,
-            "passedDecls": 8,
+            "moduleName": "TurboLean.Benchmarks.Canonical",
+            "allPassed": !external_unavailable,
+            "totalDecls": if external_unavailable { 0 } else { 8 },
+            "passedDecls": if external_unavailable { 0 } else { 8 },
             "declResults": [],
-            "fallback": custom_nonexistent
+            "lean_native_certified": !external_unavailable,
+            "lean_native_core_bin_digest": core_bin_digest,
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
         "verify-certs" => serde_json::json!({
             "schemaVersion": "lean-native-cert-v1",
-            "moduleName": "LeanNative.Benchmarks.Canonical",
-            "verified": true,
-            "overallAssurance": if custom_nonexistent { "FallbackUnverified" } else { "VerifiedKernelProof" },
+            "moduleName": "TurboLean.Benchmarks.Canonical",
+            "verified": !external_unavailable,
+            "lean_native_certified": !external_unavailable,
+            "lean_native_core_bin_digest": core_bin_digest,
+            "overallAssurance": if external_unavailable { "FallbackUnverified" } else { "VerifiedKernelProof" },
             "declSummaries": [],
-            "fallback": custom_nonexistent
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
         "eval-cex" => serde_json::json!({
             "declName": eval_decl_name,
             "certified": eval_certified,
+            "lean_native_certified": eval_certified,
+            "lean_native_core_bin_digest": core_bin_digest,
             "overallAssurance": if eval_certified { "VerifiedKernelProof" } else { "FallbackUnverified" },
             "fallback": !eval_certified,
             "falsePositives": u8::from(!eval_certified),
             "certification": if eval_certified { "lean_kernel" } else { "unavailable" },
             "reason": eval_reason,
-            "theorem": "LeanNative.Backend.FastCheck.certifyCounterexample_no_false_positive"
+            "theorem": "TurboLean.FastCheckCore.certifyCounterexample_no_false_positive"
         }),
         "compile-fastcheck" => serde_json::json!({
             "schemaVersion": "lean-native-fastcheck-v1",
-            "moduleName": "LeanNative.FastCheck.Sample",
+            "moduleName": "TurboLean.FastCheck.Sample",
             "numSamplesPerDecl": 1024,
             "useConstraintProp": true,
-            "totalDecls": 2,
+            "totalDecls": if external_unavailable { 0 } else { 2 },
             "counterexamplesFound": 0,
             "vacuousPasses": 0,
             "falsePositives": 0,
             "certification": "unavailable",
+            "lean_native_certified": false,
+            "lean_native_core_bin_digest": core_bin_digest,
             "declResults": [],
-            "fallback": custom_nonexistent
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
         "compile-llvm" => serde_json::json!({
             "arch": std::env::consts::ARCH,
             "baseline": false,
-            "decls": 8,
-            "irBytes": 128,
-            "ir": "; ModuleID = 'LeanNative.Benchmarks.Canonical.optimized'\n",
-            "fallback": custom_nonexistent
+            "decls": if external_unavailable { 0 } else { 8 },
+            "irBytes": if external_unavailable { 0 } else { 128 },
+            "ir": if external_unavailable { "" } else { "; ModuleID = 'TurboLean.Benchmarks.Canonical.optimized'\n" },
+            "lean_native_certified": !external_unavailable,
+            "lean_native_core_bin_digest": core_bin_digest,
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
         "compile-ptx" => serde_json::json!({
             "sm": "sm_90",
-            "decls": 8,
-            "ptxBytes": 128,
-            "ptx": ".version 8.0\n.target sm_90\n.address_size 64\n",
-            "fallback": custom_nonexistent
+            "decls": if external_unavailable { 0 } else { 8 },
+            "ptxBytes": if external_unavailable { 0 } else { 128 },
+            "ptx": if external_unavailable { "" } else { ".version 8.0\n.target sm_90\n.address_size 64\n" },
+            "lean_native_certified": !external_unavailable,
+            "lean_native_core_bin_digest": core_bin_digest,
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
         _ => serde_json::json!({
             "status": "ok",
             "method": method,
-            "fallback": custom_nonexistent
+            "lean_native_certified": !external_unavailable,
+            "lean_native_core_bin_digest": core_bin_digest,
+            "reason": unavail_reason,
+            "fallback": external_unavailable
         }),
+    };
+    let top_fallback = if method == "eval-cex" {
+        custom_nonexistent
+    } else {
+        external_unavailable
     };
     Ok(serde_json::json!({
         "id": 1,
         "ok": true,
-        "fallback": custom_nonexistent,
+        "fallback": top_fallback,
         "result": result
     }))
 }

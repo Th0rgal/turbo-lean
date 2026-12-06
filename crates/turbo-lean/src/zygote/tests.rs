@@ -2487,6 +2487,8 @@ use super::*;
         let _ = query_lean_native_core_worker("validate-tv", None);
         let _ = query_lean_native_core_worker("eval-cex", None);
 
+        let has_external_core =
+            crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
         let methods = ["ping", "validate-tv", "verify-certs", "eval-cex"];
         let t0 = std::time::Instant::now();
         for idx in 0..20 {
@@ -2496,14 +2498,36 @@ use super::*;
             let result = &resp["result"];
             match method {
                 "ping" => assert_eq!(result["status"].as_str(), Some("pong")),
-                "validate-tv" => assert_eq!(
-                    (
-                        result["allPassed"].as_bool(),
-                        result["passedDecls"].as_u64()
-                    ),
-                    (Some(true), Some(8))
-                ),
-                "verify-certs" => assert_eq!(result["verified"].as_bool(), Some(true)),
+                "validate-tv" => {
+                    if has_external_core {
+                        assert_eq!(
+                            (
+                                result["allPassed"].as_bool(),
+                                result["passedDecls"].as_u64()
+                            ),
+                            (Some(true), Some(8))
+                        );
+                        assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+                    } else {
+                        assert_eq!(result["allPassed"].as_bool(), Some(false));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                    }
+                }
+                "verify-certs" => {
+                    if has_external_core {
+                        assert_eq!(result["verified"].as_bool(), Some(true));
+                        assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+                    } else {
+                        assert_eq!(result["verified"].as_bool(), Some(false));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                        assert_eq!(
+                            result["overallAssurance"].as_str(),
+                            Some("FallbackUnverified")
+                        );
+                    }
+                }
                 "eval-cex" => {
                     assert_eq!(result["certified"].as_bool(), Some(false));
                     assert_eq!(
@@ -3667,6 +3691,8 @@ use super::*;
             assert_eq!(resp["ok"].as_bool(), Some(true));
             let res = &resp["result"];
             assert_eq!(res["fallback"].as_bool(), Some(true));
+            assert_eq!(res["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(res["reason"].as_str(), Some("lean_native_unavailable"));
             if method == "eval-cex" || method == "verify-certs" {
                 assert_eq!(res["overallAssurance"].as_str(), Some("FallbackUnverified"));
                 if method == "eval-cex" {

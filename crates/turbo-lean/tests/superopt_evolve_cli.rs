@@ -250,13 +250,45 @@ fn pack_export_rejects_missing_bundle_and_report_schema() {
 
 #[test]
 fn real_bundle_json_raw_and_zstd_pack_consumption_and_rejection() {
-    let root = temp_test_dir("real_bundle");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let core = repo.join("lean/.lake/build/bin/lean-native-core");
-    assert!(
-        core.is_file(),
-        "Build lean-native-core before running integration tests"
-    );
+    let core = std::env::var("LEAN_NATIVE_CORE_BIN")
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let local = repo.join("lean/.lake/build/bin/lean-native-core");
+            local.is_file().then_some(local)
+        })
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|path_os| {
+                std::env::split_paths(&path_os)
+                    .map(|d| d.join("lean-native-core"))
+                    .find(|p| p.is_file())
+            })
+        });
+    let Some(core) = core else {
+        eprintln!(
+            "skipping real_bundle_json_raw_and_zstd_pack_consumption_and_rejection: optional external lean-native-core binary not present (set LEAN_NATIVE_CORE_BIN or add to PATH)"
+        );
+        return;
+    };
+    let probe = Command::new(&core).arg("--help").output();
+    let supports_superopt = probe.as_ref().is_ok_and(|o| {
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        combined.contains("superopt-evolve")
+    });
+    if !supports_superopt {
+        eprintln!(
+            "skipping real_bundle_json_raw_and_zstd_pack_consumption_and_rejection: {} does not support `superopt-evolve`",
+            core.display()
+        );
+        return;
+    }
+    let root = temp_test_dir("real_bundle");
     let bundle = root.join("bundle.json");
     let pack = root.join("bundle.tlpack");
     let out = run_turbo(

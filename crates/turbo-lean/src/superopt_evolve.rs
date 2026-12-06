@@ -46,6 +46,7 @@ pub struct PackExportSummary {
     pub exported_blobs: usize,
     pub raw_bytes: u64,
     pub archive: PathBuf,
+    pub lean_native_core_bin_digest: String,
 }
 
 struct TempBundleGuard(PathBuf);
@@ -76,7 +77,7 @@ impl Drop for TempBundleGuard {
 pub fn normalize_superopt_target(raw: &str) -> Result<&'static str> {
     match raw.trim() {
         // `aarch64` / `amd64` are accepted as aliases, matching the Lean-side
-        // `parseSuperoptTarget?` spellings (lean/LeanNative/Driver/Worker.lean).
+        // `parseSuperoptTarget?` spellings.
         "x86_64" | "amd64" => Ok("x86_64"),
         "arm64" | "aarch64" => Ok("arm64"),
         "cuda_ptx" => Ok("cuda_ptx"),
@@ -126,6 +127,89 @@ pub fn build_helper_args(
     Ok(cmd_args)
 }
 
+/// Compute the BLAKE3 hex digest of an external binary file (e.g. `LEAN_NATIVE_CORE_BIN`)
+/// so cached certificate bundles bind the exact verifier binary bytes.
+/// Memoized by `(canonical_path, dev, ino, len, mtime)` so hot RPC loops stay sub-millisecond
+/// while any file replacement or rewrite immediately re-hashes.
+pub fn hash_binary_file(path: &Path) -> Result<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct BinStatKey {
+        path: PathBuf,
+        len: u64,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+        dev: u64,
+        ino: u64,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<BinStatKey, String>>> = OnceLock::new();
+
+    let meta = fs::metadata(path)
+        .with_context(|| format!("Failed to stat external verifier binary {}", path.display()))?;
+    let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (mtime_secs, mtime_nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (dev, ino) = (0u64, 0u64);
+
+    let key = BinStatKey {
+        path: canon,
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        dev,
+        ino,
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(hit.clone());
+    }
+    let bytes = fs::read(path)
+        .with_context(|| format!("Failed to read external verifier binary {}", path.display()))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, digest.clone());
+    Ok(digest)
+}
+
+/// Optionally locate an external `lean-native-core` binary via `LEAN_NATIVE_CORE_BIN` or `PATH`.
+/// Returns `None` (never probing repo-relative build paths) when unavailable or when an explicit
+/// `LEAN_NATIVE_CORE_BIN` points to a missing file.
+pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("LEAN_NATIVE_CORE_BIN") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            return candidate.is_file().then_some(candidate);
+        }
+    }
+
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let candidate = dir.join("lean-native-core");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
 pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
     if let Ok(raw) = std::env::var("LEAN_NATIVE_CORE_BIN") {
         let trimmed = raw.trim();
@@ -133,7 +217,7 @@ pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
             let candidate = PathBuf::from(trimmed);
             anyhow::ensure!(
                 candidate.is_file(),
-                "LEAN_NATIVE_CORE_BIN points to missing file: {}",
+                "lean_native_unavailable: LEAN_NATIVE_CORE_BIN points to missing file: {}",
                 candidate.display()
             );
             return Ok(candidate);
@@ -149,42 +233,8 @@ pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let sibling = parent.join("lean-native-core");
-            if sibling.is_file() {
-                return Ok(sibling);
-            }
-        }
-        for anc in exe.ancestors() {
-            let candidate = anc
-                .join("lean")
-                .join(".lake")
-                .join("build")
-                .join("bin")
-                .join("lean-native-core");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
-    if let Ok(cwd) = std::env::current_dir() {
-        for anc in cwd.ancestors() {
-            let candidate = anc
-                .join("lean")
-                .join(".lake")
-                .join("build")
-                .join("bin")
-                .join("lean-native-core");
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-
     anyhow::bail!(
-        "Unable to locate lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
+        "lean_native_unavailable: unable to locate lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
     )
 }
 
@@ -369,6 +419,7 @@ pub fn export_bundle_to_pack(
     // Verify the exact bytes that will be published, including callers that
     // bypass collect_bundle_artifacts. Missing Lean verification fails closed.
     let verifier = resolve_lean_native_core_bin()?;
+    let verifier_digest = hash_binary_file(&verifier)?;
     let staging = TempBundleGuard::new(store)?;
     for (_, bytes) in artifacts {
         validate_stochastic_cert_bundle(&serde_json::from_slice(bytes)?)?;
@@ -376,8 +427,11 @@ pub fn export_bundle_to_pack(
         verify_bundle_with_lean_core(&verifier, &staging.bundle_path())?;
     }
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"turbo-lean:superopt-evolve:v2\0");
+    hasher.update(b"turbo-lean:superopt-evolve:v3\0");
     hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(b"lean-native-core-bin:");
+    hasher.update(verifier_digest.as_bytes());
     hasher.update(b"\0");
     hasher.update(target.as_bytes());
     hasher.update(b"\0");
@@ -458,6 +512,7 @@ pub fn export_bundle_to_pack(
         exported_blobs,
         raw_bytes,
         archive: pack_out.to_path_buf(),
+        lean_native_core_bin_digest: verifier_digest,
     })
 }
 
@@ -582,6 +637,7 @@ pub fn run_superopt_evolve_command(
                         "exported_blobs": summary.exported_blobs,
                         "raw_bytes": summary.raw_bytes,
                         "archive": summary.archive.display().to_string(),
+                        "lean_native_core_bin_digest": summary.lean_native_core_bin_digest,
                     }),
                 );
             }
@@ -890,6 +946,53 @@ mod tests {
         assert!(pack_out.is_file());
         let seen_temp_bundle = PathBuf::from(fs::read_to_string(&bundle_seen).unwrap());
         assert!(!seen_temp_bundle.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_superopt_evolve_binds_lean_native_core_bin_digest_in_action_key() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = unique_test_dir("digest_bind");
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let bin_a = write_mock_helper(&dir_a, "#!/bin/sh\n# variant A\nexit 0\n");
+        let bin_b = write_mock_helper(&dir_b, "#!/bin/sh\n# variant B\nexit 0\n");
+        let bundle_bytes = include_bytes!("../tests/fixtures/empty_stochastic_bundle.json").to_vec();
+        let artifacts = vec![("superopt_evolve/bundle.json".to_string(), bundle_bytes)];
+        let args = SuperoptEvolveArgs {
+            target: "x86_64".to_string(),
+            generations: Some(1),
+            seed: Some(7),
+            bundle_out: None,
+            pack_out: None,
+            input: PathBuf::from("canonical"),
+        };
+
+        let prev_bin = std::env::var_os("LEAN_NATIVE_CORE_BIN");
+        let mut store_a = TurboStore::open(Some(&dir.join("store_a"))).unwrap();
+        let mut store_b = TurboStore::open(Some(&dir.join("store_b"))).unwrap();
+
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &bin_a);
+        let sum_a = export_bundle_to_pack(&mut store_a, &args, &artifacts, 1, &dir.join("a.tlpack"));
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &bin_b);
+        let sum_b = export_bundle_to_pack(&mut store_b, &args, &artifacts, 1, &dir.join("b.tlpack"));
+
+        match prev_bin {
+            Some(v) => std::env::set_var("LEAN_NATIVE_CORE_BIN", v),
+            None => std::env::remove_var("LEAN_NATIVE_CORE_BIN"),
+        }
+
+        let sum_a = sum_a.unwrap();
+        let sum_b = sum_b.unwrap();
+        assert_ne!(
+            sum_a.lean_native_core_bin_digest,
+            sum_b.lean_native_core_bin_digest
+        );
+        assert_ne!(sum_a.action_key, sum_b.action_key);
 
         let _ = fs::remove_dir_all(&dir);
     }
