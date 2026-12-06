@@ -528,6 +528,7 @@ pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<Str
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LnirWireParseError {
     InvalidWire,
+    MalformedDeclWire,
     UnsupportedAssuranceLevelDecl,
 }
 
@@ -535,6 +536,7 @@ impl LnirWireParseError {
     fn as_error_code(&self) -> &'static str {
         match self {
             Self::InvalidWire => "invalid_lnir_wire",
+            Self::MalformedDeclWire => "malformed_lnir_wire",
             Self::UnsupportedAssuranceLevelDecl => "unsupported_assurance_level_decl",
         }
     }
@@ -972,32 +974,148 @@ fn parse_lnir_wire_v1_tokens(
     })
 }
 
+fn hex_encode_lnir_token(s: &str) -> String {
+    if s.is_empty() {
+        return "_".to_string();
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Tag token 1 (`<hex_mod>`) of a custom `LNIR_WIRE_V1|<hex_mod>|...` payload with a
+/// deterministic 64-bit BLAKE3 nonce suffix (`<orig_mod>.__tlw_<16hex>`). Because no built-in
+/// fallback (`LeanNative.Benchmarks.Canonical` or `LeanNative.FastCheck.Sample`) can predict this
+/// nonce, post-RPC verification of `tagged_mod` cryptographically detects silent fallback even when
+/// `<orig_mod>` collides with `"LeanNative.Benchmarks.Canonical"` and has identical decl names.
+fn tag_custom_lnir_wire_with_nonce(parsed: &ParsedLnirWire) -> Option<(String, String, String)> {
+    if !parsed.is_custom_wire {
+        return None;
+    }
+    let orig_mod = parsed.module_name.as_deref()?;
+    let mut parts = parsed.canonical_wire.splitn(3, '|');
+    let magic = parts.next()?;
+    let _old_mod_hex = parts.next()?;
+    let rest = parts.next()?;
+    if magic != "LNIR_WIRE_V1" {
+        return None;
+    }
+    let digest = blake3::hash(parsed.canonical_wire.as_bytes()).to_hex();
+    let nonce_suffix = format!(".__tlw_{}", &digest[..16]);
+    let tagged_mod = format!("{orig_mod}{nonce_suffix}");
+    let tagged_wire = format!("LNIR_WIRE_V1|{}|{rest}", hex_encode_lnir_token(&tagged_mod));
+    Some((tagged_wire, tagged_mod, nonce_suffix))
+}
+
 fn validate_and_unwrap_wire_field(
     map: &mut serde_json::Map<String, serde_json::Value>,
     key: &str,
-) -> std::result::Result<Option<ParsedLnirWire>, LnirWireParseError> {
-    let mut active: Option<ParsedLnirWire> = None;
-    if let Some(v) = map.get_mut(key) {
+    require_custom_wire: bool,
+    tag_module_nonce: bool,
+) -> std::result::Result<Option<(ParsedLnirWire, Option<(String, String)>)>, LnirWireParseError> {
+    let mut active: Option<(ParsedLnirWire, Option<(String, String)>)> = None;
+    let process_val = |v: &mut serde_json::Value| -> std::result::Result<(ParsedLnirWire, Option<(String, String)>), LnirWireParseError> {
         let Some(raw) = v.as_str() else {
             return Err(LnirWireParseError::InvalidWire);
         };
         let parsed = parse_and_normalize_lnir_wire_str(raw)?;
+        if require_custom_wire && !parsed.is_custom_wire {
+            return Err(LnirWireParseError::MalformedDeclWire);
+        }
+        if tag_module_nonce {
+            if let Some((tagged_wire, tagged_mod, nonce_suffix)) =
+                tag_custom_lnir_wire_with_nonce(&parsed)
+            {
+                *v = serde_json::Value::String(tagged_wire);
+                return Ok((parsed, Some((tagged_mod, nonce_suffix))));
+            }
+        }
         *v = serde_json::Value::String(parsed.canonical_wire.clone());
-        active = Some(parsed);
+        Ok((parsed, None))
+    };
+    if let Some(v) = map.get_mut(key) {
+        active = Some(process_val(v)?);
     }
     if let Some(params) = map.get_mut("params").and_then(|v| v.as_object_mut()) {
         if let Some(v) = params.get_mut(key) {
-            let Some(raw) = v.as_str() else {
-                return Err(LnirWireParseError::InvalidWire);
-            };
-            let parsed = parse_and_normalize_lnir_wire_str(raw)?;
-            *v = serde_json::Value::String(parsed.canonical_wire.clone());
+            let p = process_val(v)?;
             if active.is_none() {
-                active = Some(parsed);
+                active = Some(p);
             }
         }
     }
     Ok(active)
+}
+
+fn decl_array_matches(arr: &[serde_json::Value], expected: &[String]) -> bool {
+    if arr.len() != expected.len() {
+        return false;
+    }
+    arr.iter().zip(expected.iter()).all(|(item, exp)| {
+        item.get("declName").and_then(|v| v.as_str()) == Some(exp.as_str())
+    })
+}
+
+fn check_module_report_provenance(
+    obj: &serde_json::Value,
+    tagged_mod: &str,
+    expected_decls: &[String],
+) -> bool {
+    if obj.get("moduleName").and_then(|v| v.as_str()) != Some(tagged_mod) {
+        return false;
+    }
+    if let Some(total) = obj.get("totalDecls").and_then(|v| v.as_u64()) {
+        if total != expected_decls.len() as u64 {
+            return false;
+        }
+    }
+    if let Some(decls) = obj.get("decls").and_then(|v| v.as_u64()) {
+        if decls != expected_decls.len() as u64 {
+            return false;
+        }
+    }
+    for key in ["declSummaries", "declResults", "results"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            if !decl_array_matches(arr, expected_decls) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn strip_nonce_suffix_from_response(resp: &mut serde_json::Value, nonce_suffix: &str) {
+    let strip_field = |obj: &mut serde_json::Map<String, serde_json::Value>,
+                       field: &str,
+                       bytes_field: Option<&str>| {
+        if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+            if s.contains(nonce_suffix) {
+                let cleaned = s.replace(nonce_suffix, "");
+                let new_len = cleaned.len();
+                obj.insert(field.to_string(), serde_json::Value::String(cleaned));
+                if let Some(bf) = bytes_field {
+                    if obj.contains_key(bf) {
+                        obj.insert(bf.to_string(), serde_json::json!(new_len));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(res_obj) = resp.get_mut("result").and_then(|v| v.as_object_mut()) {
+        strip_field(res_obj, "moduleName", None);
+        strip_field(res_obj, "ir", Some("irBytes"));
+        strip_field(res_obj, "ptx", Some("ptxBytes"));
+        strip_field(res_obj, "metal", Some("metalBytes"));
+        strip_field(res_obj, "mlir", Some("mlirBytes"));
+        strip_field(res_obj, "stablehlo", Some("stablehloBytes"));
+        strip_field(res_obj, "pallas", Some("pallasBytes"));
+        if let Some(rep_obj) = res_obj.get_mut("report").and_then(|v| v.as_object_mut()) {
+            strip_field(rep_obj, "moduleName", None);
+        }
+    }
 }
 
 fn collect_root_and_params_field<'a>(
@@ -1077,7 +1195,7 @@ pub fn query_lean_native_core_worker(
     // Strict LNIR wire & `decl_wire`/`declWire` validation, `A_L0` rejection, and JSON-wrapped
     // `{"wire": inner}` unwrapping across BOTH root and `"params"`, mirroring
     // `LeanNative/Driver/Worker.lean` + `LeanNative/IR/Codec.lean`.
-    let mut active_wire_meta: Option<ParsedLnirWire> = None;
+    let mut active_wire_meta: Option<(ParsedLnirWire, Option<(String, String)>)> = None;
     let mut active_decl_wire_meta: Option<ParsedLnirWire> = None;
     let mut requested_eval_decl: Option<String> = None;
     if let Some(ref mut map) = parsed_extra {
@@ -1101,7 +1219,7 @@ pub fn query_lean_native_core_worker(
                     false,
                 ));
             }
-            match validate_and_unwrap_wire_field(map, "wire") {
+            match validate_and_unwrap_wire_field(map, "wire", false, true) {
                 Ok(meta) => {
                     active_wire_meta = meta;
                 }
@@ -1121,8 +1239,8 @@ pub fn query_lean_native_core_worker(
                 .or_else(|| lookup_root_or_params(map, "declName"))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let parsed_snake = match validate_and_unwrap_wire_field(map, "decl_wire") {
-                Ok(m) => m,
+            let parsed_snake = match validate_and_unwrap_wire_field(map, "decl_wire", true, false) {
+                Ok(m) => m.map(|(p, _)| p),
                 Err(err) => {
                     return Ok(fail_closed_lean_native_worker_response(
                         method,
@@ -1133,8 +1251,8 @@ pub fn query_lean_native_core_worker(
                     ));
                 }
             };
-            let parsed_camel = match validate_and_unwrap_wire_field(map, "declWire") {
-                Ok(m) => m,
+            let parsed_camel = match validate_and_unwrap_wire_field(map, "declWire", true, false) {
+                Ok(m) => m.map(|(p, _)| p),
                 Err(err) => {
                     return Ok(fail_closed_lean_native_worker_response(
                         method,
@@ -1342,16 +1460,20 @@ pub fn query_lean_native_core_worker(
 
     // Post-RPC provenance binding: reject responses from older `lean-native-core` binaries that
     // silently fell back to `LeanNative.Benchmarks.Canonical` or ignored `decl_wire` and returned
-    // an unrelated declaration such as `evm_constrained_buggy_prop`.
+    // built-in `evm_constrained_buggy_prop` without `"certification": "evalCode"`.
     if method == "eval-cex" {
         if let Some(ref dw) = active_decl_wire_meta {
-            let actual_decl = resp
-                .get("result")
+            let res_opt = resp.get("result");
+            let actual_decl = res_opt
                 .and_then(|r| r.get("declName"))
                 .and_then(|v| v.as_str());
+            let cert_is_eval_code = res_opt
+                .and_then(|r| r.get("certification"))
+                .and_then(|v| v.as_str())
+                == Some("evalCode");
             let decl_matches = match actual_decl {
                 Some(actual) => {
-                    let in_wire = !dw.is_custom_wire || dw.decl_names.iter().any(|d| d == actual);
+                    let in_wire = dw.is_custom_wire && dw.decl_names.iter().any(|d| d == actual);
                     let matches_req = requested_eval_decl
                         .as_deref()
                         .is_none_or(|req| req == actual);
@@ -1359,7 +1481,7 @@ pub fn query_lean_native_core_worker(
                 }
                 None => false,
             };
-            if !decl_matches {
+            if !(decl_matches && cert_is_eval_code) {
                 return Ok(fail_closed_lean_native_worker_response(
                     method,
                     "worker_decl_mismatch",
@@ -1369,41 +1491,114 @@ pub fn query_lean_native_core_worker(
                 ));
             }
         }
-    } else if let Some(ref wm) = active_wire_meta {
+    } else if let Some((ref wm, ref nonce_info)) = active_wire_meta {
         if wm.is_custom_wire {
-            if let Some(expected_mod) = wm.module_name.as_deref() {
+            if let Some((ref tagged_mod, ref nonce_suffix)) = nonce_info {
                 let res_opt = resp.get("result");
                 let provenance_ok = match method {
                     "verify-certs" | "validate-tv" | "compile-fastcheck" | "superopt"
-                    | "plugins" => {
-                        res_opt
+                    | "plugins" => res_opt.is_some_and(|r| {
+                        check_module_report_provenance(r, tagged_mod, &wm.decl_names)
+                    }),
+                    "batch-fastcheck" => res_opt
+                        .and_then(|r| r.get("report"))
+                        .is_some_and(|rep| {
+                            check_module_report_provenance(rep, tagged_mod, &wm.decl_names)
+                        }),
+                    "compile-llvm" => {
+                        let has_nonce = res_opt
                             .and_then(|r| r.get("moduleName"))
                             .and_then(|v| v.as_str())
-                            == Some(expected_mod)
-                    }
-                    "batch-fastcheck" => {
-                        res_opt
-                            .and_then(|r| r.get("report"))
-                            .and_then(|rep| rep.get("moduleName"))
-                            .and_then(|v| v.as_str())
-                            == Some(expected_mod)
-                    }
-                    "compile-llvm" | "compile-ptx" | "compile-metal" | "compile-mlir"
-                    | "compile-tpu" => {
-                        let mod_ok = res_opt
-                            .and_then(|r| r.get("moduleName"))
-                            .and_then(|v| v.as_str())
-                            .is_none_or(|m| m == expected_mod);
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("ir"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
                         let decls_ok = res_opt
                             .and_then(|r| r.get("decls"))
                             .and_then(|v| v.as_u64())
                             == Some(wm.decl_names.len() as u64);
-                        mod_ok && decls_ok
+                        let ir_decls_ok = res_opt
+                            .and_then(|r| r.get("ir"))
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|ir| {
+                                wm.decl_names
+                                    .iter()
+                                    .filter(|d| !d.is_empty())
+                                    .all(|d| ir.contains(d.as_str()))
+                            });
+                        has_nonce && decls_ok && ir_decls_ok
                     }
-                    _ => res_opt
-                        .and_then(|r| r.get("moduleName"))
-                        .and_then(|v| v.as_str())
-                        .is_none_or(|m| m == expected_mod),
+                    "compile-ptx" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("ptx"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    "compile-metal" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("metal"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    "compile-mlir" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("mlir"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    "compile-tpu" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || (res_opt
+                                .and_then(|r| r.get("stablehlo"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()))
+                                && res_opt
+                                    .and_then(|r| r.get("pallas"))
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s.contains(tagged_mod.as_str())));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    _ => {
+                        res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                    }
                 };
                 if !provenance_ok {
                     return Ok(fail_closed_lean_native_worker_response(
@@ -1414,6 +1609,7 @@ pub fn query_lean_native_core_worker(
                         false,
                     ));
                 }
+                strip_nonce_suffix_from_response(&mut resp, nonce_suffix);
             }
         }
     }
@@ -1479,6 +1675,28 @@ pub fn query_lean_native_core_worker(
                     "overallAssurance".to_string(),
                     serde_json::json!("FallbackUnverified"),
                 );
+                if res_obj.contains_key("certified")
+                    || matches!(method, "eval-cex" | "compile-fastcheck")
+                {
+                    res_obj.insert("certified".to_string(), serde_json::json!(false));
+                }
+                if res_obj.contains_key("verified") || method == "verify-certs" {
+                    res_obj.insert("verified".to_string(), serde_json::json!(false));
+                }
+                if res_obj.contains_key("allPassed")
+                    && matches!(method, "validate-tv" | "batch-fastcheck")
+                {
+                    res_obj.insert("allPassed".to_string(), serde_json::json!(false));
+                }
+                if method == "eval-cex"
+                    && res_obj
+                        .get("falsePositives")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    res_obj.insert("falsePositives".to_string(), serde_json::json!(1));
+                }
             }
         }
     }
