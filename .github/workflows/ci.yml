@@ -78,10 +78,10 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -169,7 +169,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
 
   rust-tests-shard-1:
     needs: [impact, build-core]
@@ -205,10 +205,10 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -295,10 +295,10 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -376,10 +376,10 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -512,10 +512,10 @@ jobs:
           path: |
             ~/.elan
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -644,10 +644,10 @@ jobs:
           path: |
             ~/.elan
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -804,10 +804,10 @@ jobs:
           path: |
             ~/.elan
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
+            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
@@ -1081,9 +1081,9 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       # Lean v4.36.0 publishes linux_aarch64 release artifacts, so elan resolves
       # the pinned toolchain natively on this runner.
@@ -1135,7 +1135,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
 
   emitter-mutation-report:
     name: Emitter Mutation Report (B-3, Non-Blocking)
@@ -1295,9 +1295,9 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ needs.impact.outputs.impact_digest }}
+          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-
+            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: Setup Lean 4 toolchain
         run: |
