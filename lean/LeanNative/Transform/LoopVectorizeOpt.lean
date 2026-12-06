@@ -226,7 +226,7 @@ def loopVectorizeOptDecl (d : LNIRDecl) : LNIRDecl × Nat :=
 def loopVectorizeOptPass : TransformPass where
   name := "LoopVectorizeOpt"
   assurance := .translationValidated
-  theoremRef := "LeanNative.Proofs.LoopOptProofs.hoistExclusivity_sound"
+  theoremRef := ``LeanNative.Proofs.hoistExclusivity_sound
   runDecl := fun d =>
     let inHash := d.structuralHash
     let (candDecl, vecCount) := loopVectorizeOptDecl d
@@ -236,13 +236,13 @@ def loopVectorizeOptPass : TransformPass where
         let comb := AssuranceLevel.combine d.assurance .verifiedKernelProof
         ({ candDecl with assurance := comb },
          comb,
-         "LeanNative.Semantics.CodeRefines.refl",
+         ``LeanNative.Semantics.CodeRefines.refl,
          s!"Analyzed {vecCount} SIMD/data-parallel loop/borrow regions (declaration unchanged)")
       else if candDecl.body == d.body then
         let comb := AssuranceLevel.combine d.assurance .tested
         ({ candDecl with assurance := comb },
          comb,
-          "LoopVectorizeOpt.metadata_tested",
+          `LoopVectorizeOpt.metadata_tested,
           s!"Annotated {vecCount} SIMD/borrow metadata flags (body unchanged; TV not run; metadata tested)")
       else
         let tvRes := LeanNative.Proofs.validateTranslationDecl d candDecl 64
@@ -252,13 +252,13 @@ def loopVectorizeOptPass : TransformPass where
           let comb := AssuranceLevel.combine d.assurance branch
           ({ candDecl with assurance := comb },
            comb,
-           "LeanNative.Proofs.SymbolicTV.validateTranslationDecl",
+           ``LeanNative.Proofs.validateTranslationDecl,
            s!"Contracted {vecCount} loop FMA/borrow regions (body validated by SymbolicTV; metadata outside TV; branch assurance={comb})")
         else
           let comb := AssuranceLevel.combine d.assurance .verifiedKernelProof
           ({ d with assurance := comb },
            comb,
-           "LeanNative.Semantics.CodeRefines.refl",
+           ``LeanNative.Semantics.CodeRefines.refl,
            "TV rejected loop vectorize body rewrite; preserved original declaration via CodeRefines.refl")
     let outHash := d'.structuralHash
     (d', { passName := "LoopVectorizeOpt", declName := d.name, inputHash := inHash, outputHash := outHash,
@@ -269,7 +269,7 @@ def loopVectorizeOptPass : TransformPass where
 /-- Verified TV pass contract (`Contract V2`) for `UnboxTupleSROA` gated by `symbolicCodeRefines`. -/
 def verifiedUnboxTupleSROATVContract : VerifiedTVPassContract where
   name       := "UnboxTupleSROA"
-  theoremRef := "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicValidatedDeclOpt_sound"
+  theoremRef := ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound
   notes      := "Tuple SROA projection forwarding and dead tuple elimination gated by symbolicCodeRefines_sound"
   run        := LeanNative.Proofs.runSymbolicValidatedDecl unboxTupleSROADecl
   sound      := LeanNative.Proofs.symbolicValidatedDeclOpt_sound unboxTupleSROADecl
@@ -277,7 +277,7 @@ def verifiedUnboxTupleSROATVContract : VerifiedTVPassContract where
 /-- Verified TV pass contract (`Contract V2`) for `LoopVectorizeOpt` gated by `symbolicCodeRefines`. -/
 def verifiedLoopVectorizeTVContract : VerifiedTVPassContract where
   name       := "LoopVectorizeOpt"
-  theoremRef := "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicValidatedDeclOpt_sound"
+  theoremRef := ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound
   notes      := "Loop FMA contraction and read-only borrow region optimization gated by symbolicCodeRefines_sound"
   run        := LeanNative.Proofs.runSymbolicValidatedDecl (fun d => (loopVectorizeOptDecl d).1)
   sound      := LeanNative.Proofs.symbolicValidatedDeclOpt_sound (fun d => (loopVectorizeOptDecl d).1)
@@ -286,6 +286,7 @@ def verifiedLoopVectorizeTVContract : VerifiedTVPassContract where
     backed by an unconditional Lean 4 kernel theorem `∀ c, CodeRefines c (runCode c)`. -/
 def proofRetentionContract : VerifiedCodePassContract :=
   LeanNative.Frontend.ProofRetention.verifiedProofRetentionContract
+    ``LeanNative.Proofs.dischargeLocalExclusivity_refines
     LeanNative.Proofs.dischargeLocalExclusivity_refines
 
 def proofRetentionPass : TransformPass :=
@@ -293,6 +294,7 @@ def proofRetentionPass : TransformPass :=
 
 def costAutotuneContract : VerifiedCodePassContract :=
   verifiedCostAutotuneContract (HardwareCostProfile.forTarget .x86_64) [] [] []
+    ``LeanNative.Proofs.autotuneCodeWithAmdahl_sound
     (LeanNative.Proofs.autotuneCodeWithAmdahl_sound
       (HardwareCostProfile.forTarget .x86_64) [] [] [])
 
@@ -301,7 +303,7 @@ def costAutotunePassFor (base : HardwareCostProfile) (samples : List OpTimingSam
     TransformPass :=
   TransformPass.ofVerifiedTransformContract {
     name := "CostAutotune"
-    theoremRef := "LeanNative.Proofs.autotuneDeclWithAmdahl_sound"
+    theoremRef := ``LeanNative.Proofs.autotuneDeclWithAmdahl_sound
     notes := "Declaration-bound calibration and ablation evidence"
     run := fun d => (autotuneDeclWithAmdahl base samples corpus d ablations).1
     sound := fun d => LeanNative.Proofs.autotuneDeclWithAmdahl_sound base samples corpus d ablations }

@@ -22,6 +22,14 @@ use super::single_decl::{
 };
 use super::{default_parallel_jobs, make_attested_shard_receipt_bytes};
 
+pub(super) struct DeferredShardPublish {
+    pub con_leche_key: String,
+    pub standard_key: String,
+    pub decl_name: String,
+    pub receipt: Vec<u8>,
+    pub dur_ms: i64,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_single_file(
     store: &mut TurboStore,
@@ -43,6 +51,7 @@ pub(super) fn check_single_file(
     _parallel_shards: bool,
     remote_http: Option<&str>,
     allow_sorry: bool,
+    mut defer_shard_publish: Option<&mut Vec<DeferredShardPublish>>,
 ) -> Result<serde_json::Value> {
     let cas_lookup_started = Instant::now();
     let file_lean_args = crate::module_builder::try_resolve_lean_args_for_path(
@@ -1301,7 +1310,7 @@ pub(super) fn check_single_file(
                     }
                 }
             }
-            if !verified.is_empty() {
+            if !verified.is_empty() && defer_shard_publish.is_none() {
                 let now = db::now_unix();
                 let mut partial_items = Vec::with_capacity(verified.len());
                 for (shard_key, shard, shard_dur_ms) in &verified {
@@ -1330,24 +1339,46 @@ pub(super) fn check_single_file(
         };
 
         let now = db::now_unix();
-        let mut batch_items = Vec::with_capacity(all_verified.len());
-        for (shard_key, shard, shard_dur_ms) in all_verified {
-            let receipt = make_attested_shard_receipt_bytes(
-                shard.decl_name(),
-                &shard.prefix_env_hash,
-                &shard.stmt_hash,
-                &shard.proof_hash,
-                now,
-                attested_kths.get(&shard_key).map(String::as_str),
-            )?;
-            batch_items.push((
-                shard_key,
-                shard.decl_name().to_string(),
-                receipt,
-                shard_dur_ms,
-            ));
+        if let Some(ref mut deferred) = defer_shard_publish {
+            for (shard_key, shard, shard_dur_ms) in all_verified {
+                let receipt = make_attested_shard_receipt_bytes(
+                    shard.decl_name(),
+                    &shard.prefix_env_hash,
+                    &shard.stmt_hash,
+                    &shard.proof_hash,
+                    now,
+                    attested_kths.get(&shard_key).map(String::as_str),
+                )?;
+                let standard_key =
+                    compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
+                deferred.push(DeferredShardPublish {
+                    con_leche_key: shard_key,
+                    standard_key,
+                    decl_name: shard.decl_name().to_string(),
+                    receipt,
+                    dur_ms: shard_dur_ms,
+                });
+            }
+        } else {
+            let mut batch_items = Vec::with_capacity(all_verified.len());
+            for (shard_key, shard, shard_dur_ms) in all_verified {
+                let receipt = make_attested_shard_receipt_bytes(
+                    shard.decl_name(),
+                    &shard.prefix_env_hash,
+                    &shard.stmt_hash,
+                    &shard.proof_hash,
+                    now,
+                    attested_kths.get(&shard_key).map(String::as_str),
+                )?;
+                batch_items.push((
+                    shard_key,
+                    shard.decl_name().to_string(),
+                    receipt,
+                    shard_dur_ms,
+                ));
+            }
+            store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
         }
-        store.batch_publish_theorem_shards(toolchain, "trusted", &batch_items)?;
         let dur_ms = t0.elapsed().as_millis() as i64;
         let mut out_json = serde_json::json!({
             "status": "file_verified",
@@ -1648,10 +1679,8 @@ pub(super) fn check_single_file(
         let dur_ms = t0.elapsed().as_millis() as i64;
         if actual_hygiene_strictly_clean && !uncached_shards.is_empty() {
             let now = db::now_unix();
-            for (shard_key, shard) in uncached_shards {
-                if let SingleflightOutcome::Leader(lease) =
-                    store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
-                {
+            if let Some(ref mut deferred) = defer_shard_publish {
+                for (shard_key, shard) in uncached_shards {
                     let kth_opt = attested_kths
                         .get(&shard_key)
                         .or_else(|| whole_verified_types.get(shard.decl_name()))
@@ -1664,15 +1693,43 @@ pub(super) fn check_single_file(
                         now,
                         kth_opt,
                     )?;
-                    let rel_path = format!("thm:{}", shard.decl_name());
-                    store.publish_action_with_blob(
-                        &lease,
-                        &receipt,
-                        "expr_shard",
-                        &rel_path,
+                    let standard_key =
+                        compute_shard_key_with_args(toolchain, shard, &file_lean_args, None);
+                    deferred.push(DeferredShardPublish {
+                        con_leche_key: shard_key,
+                        standard_key,
+                        decl_name: shard.decl_name().to_string(),
+                        receipt,
                         dur_ms,
-                        "trusted",
-                    )?;
+                    });
+                }
+            } else {
+                for (shard_key, shard) in uncached_shards {
+                    if let SingleflightOutcome::Leader(lease) =
+                        store.acquire_singleflight(&shard_key, toolchain, "theorem_shard", "trusted")?
+                    {
+                        let kth_opt = attested_kths
+                            .get(&shard_key)
+                            .or_else(|| whole_verified_types.get(shard.decl_name()))
+                            .map(String::as_str);
+                        let receipt = make_attested_shard_receipt_bytes(
+                            shard.decl_name(),
+                            &shard.prefix_env_hash,
+                            &shard.stmt_hash,
+                            &shard.proof_hash,
+                            now,
+                            kth_opt,
+                        )?;
+                        let rel_path = format!("thm:{}", shard.decl_name());
+                        store.publish_action_with_blob(
+                            &lease,
+                            &receipt,
+                            "expr_shard",
+                            &rel_path,
+                            dur_ms,
+                            "trusted",
+                        )?;
+                    }
                 }
             }
         }

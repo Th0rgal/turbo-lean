@@ -940,6 +940,131 @@ def emit_dec_obj_llvm_ir(td: str) -> str:
     return out.stdout
 
 
+def emit_h35_p1b_pair_cancel_llvm_ir(td: str) -> str:
+    """H3.5-P1b (Phase 3 Slice 3): emit baseline vs certified `pairCancel`-rewritten LLVM IR
+    for live 4-thread -O3 MT linearizability verification + live `isExclusive` mutant kill."""
+    env = {**os.environ, "SANDBOXED_ALLOW_RAW_LAKE": "1"}
+    snippet_file = Path(td, "emit_p1b_probe.lean")
+    snippet_file.write_text(
+        "import LeanNative.Transform.CodeRewriteCert\n"
+        "import LeanNative.Backend.LLVM\n"
+        "open LeanNative.IR LeanNative.Transform.CodeRewriteCert LeanNative.Backend.LLVM\n"
+        "def main : IO Unit := do\n"
+        "  let srcReadBody : LNIRCode :=\n"
+        "    .incRef 0 1 (.letBind 1 .i64 (.ctorGetScalar 0 0 .i64) (.decRef 0 1 (.ret 1)))\n"
+        "  let (optReadBody, readCert) := runCodeRewriteCertCatalogRc srcReadBody\n"
+        "  if countCertRuleFiringsRc readCert != (0, 0, 0, 1) then\n"
+        "    throw <| IO.userError s!\"expected (0,0,0,1) firings on srcReadBody, got {countCertRuleFiringsRc readCert}\"\n"
+        "  let srcExclBody : LNIRCode :=\n"
+        "    .incRef 0 1 (.letBind 1 .i1 (.isExclusive 0) (.decRef 0 1 (.ret 1)))\n"
+        "  let (chkExclBody, exclCert) := runCodeRewriteCertCatalogRc srcExclBody\n"
+        "  if !exclCert.isEmpty || chkExclBody != srcExclBody then\n"
+        "    throw <| IO.userError \"pairCancel unexpectedly fired across isExclusive!\"\n"
+        "  let mutExclBody : LNIRCode :=\n"
+        "    .letBind 1 .i1 (.isExclusive 0) (.ret 1)\n"
+        "  let dSrcRead : LNIRDecl := {\n"
+        "    name := \"p1b_src_read\", params := [{ id := 0, name := \"o\", ty := .objPtr }],\n"
+        "    retTy := .i64, body := srcReadBody, assurance := .tested }\n"
+        "  let dOptRead : LNIRDecl := {\n"
+        "    name := \"p1b_opt_read\", params := [{ id := 0, name := \"o\", ty := .objPtr }],\n"
+        "    retTy := .i64, body := optReadBody, assurance := .tested }\n"
+        "  let dSrcExcl : LNIRDecl := {\n"
+        "    name := \"p1b_src_excl\", params := [{ id := 0, name := \"o\", ty := .objPtr }],\n"
+        "    retTy := .i1, body := srcExclBody, assurance := .tested }\n"
+        "  let dMutExcl : LNIRDecl := {\n"
+        "    name := \"p1b_mut_excl\", params := [{ id := 0, name := \"o\", ty := .objPtr }],\n"
+        "    retTy := .i1, body := mutExclBody, assurance := .tested }\n"
+        "  let mod : LNIRModule := {\n"
+        "    moduleName := \"h35_p1b_pair_cancel_probe\",\n"
+        "    decls := [dSrcRead, dOptRead, dSrcExcl, dMutExcl] }\n"
+        "  if let some (dn, err) := findUnsupportedLLVMCallWith? true mod .x86_64 then\n"
+        "    throw <| IO.userError s!\"H3.5-P1b probe gate failed on {dn}: {err}\"\n"
+        "  IO.println (emitLLVMOptimized mod)\n"
+    )
+    out = subprocess.run(["lake", "env", "lean", "--run", str(snippet_file)], cwd=LEAN_DIR,
+                         check=True, capture_output=True, text=True, env=env)
+    return out.stdout
+
+
+H35_P1B_PAIR_CANCEL_PROBE_C = r'''
+#include <lean/lean.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+
+extern void lean_initialize_runtime_module(void);
+extern uint64_t p1b_src_read(lean_object *o);
+extern uint64_t p1b_opt_read(lean_object *o);
+extern uint8_t p1b_src_excl(lean_object *o);
+extern uint8_t p1b_mut_excl(lean_object *o);
+
+#define CHECK(cond, msg) do { if (!(cond)) { fprintf(stderr, "P1B_FAIL: %s\n", msg); return 1; } } while (0)
+
+typedef struct {
+    lean_object *shared;
+    int iters;
+    int ok;
+} p1b_worker_t;
+
+static const uint64_t PAYLOAD = 0x123456789ABCDEF0ULL;
+
+static void *p1b_mt_reader(void *raw) {
+    p1b_worker_t *w = (p1b_worker_t *)raw;
+    w->ok = 1;
+    for (int i = 0; i < w->iters; i++) {
+        uint64_t a = p1b_src_read(w->shared);
+        uint64_t b = p1b_opt_read(w->shared);
+        if (a != PAYLOAD || b != PAYLOAD) {
+            w->ok = 0;
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    lean_initialize_runtime_module();
+
+    /* 1. 4-thread -O3 MT linearizability check: caller holds a live MT ref while 4 threads
+       hammer baseline (inc+read+dec) and certified pairCancel (read-only) concurrently. */
+    lean_object *obj = lean_alloc_ctor(0, 0, sizeof(uint64_t));
+    lean_ctor_set_uint64(obj, 0, PAYLOAD);
+    lean_mark_mt(obj);
+    int rc_before = obj->m_rc;
+    CHECK(rc_before < 0, "marked MT object must have negative m_rc");
+
+    pthread_t th[4];
+    p1b_worker_t ws[4];
+    for (int i = 0; i < 4; i++) {
+        ws[i].shared = obj;
+        ws[i].iters = 100000;
+        ws[i].ok = 0;
+        CHECK(pthread_create(&th[i], NULL, p1b_mt_reader, &ws[i]) == 0, "pthread_create");
+    }
+    for (int i = 0; i < 4; i++) {
+        CHECK(pthread_join(th[i], NULL) == 0, "pthread_join");
+        CHECK(ws[i].ok == 1, "4-thread pairCancel linearizability mismatch");
+    }
+    CHECK(obj->m_rc == rc_before, "MT refcount must be exact after 4-thread stress");
+    lean_dec(obj);
+
+    /* 2. Live -O3 mutant kill: eliding inc/dec across isExclusive flips exclusivity (0 -> 1)! */
+    lean_object *st_obj = lean_alloc_ctor(0, 0, sizeof(uint64_t));
+    lean_ctor_set_uint64(st_obj, 0, PAYLOAD);
+    CHECK(st_obj->m_rc == 1, "fresh ST ctor must have m_rc == 1");
+    uint8_t src_ex = p1b_src_excl(st_obj);
+    uint8_t mut_ex = p1b_mut_excl(st_obj);
+    CHECK(src_ex == 0, "baseline inc+isExclusive+dec must observe non-exclusive (0)");
+    CHECK(mut_ex == 1, "unsound isExclusive-window mutant must flip observed exclusivity to (1)");
+    CHECK(st_obj->m_rc == 1, "ST refcount must remain 1 after both calls");
+    lean_dec(st_obj);
+
+    printf("H35_P1B_PAIR_CANCEL_PROBE_OK\n");
+    return 0;
+}
+'''
+
+
 def exported_forwarder_disagreements(exported_fwds: list[dict], protos: dict) -> list[str]:
     """Direct exported `libleanshared` forwarders have no `lean.h` prototype; if one ever
     appears in `lean.h`, require full signature compatibility with it."""
@@ -1038,6 +1163,22 @@ def compile_and_probe(shim: str, entries: list[dict], inc: Path, lib: Path,
         if out_m3.returncode != 0 or "MODE3_STANDALONE_OK" not in out_m3.stdout:
             fail(f"Slice 36 Mode 3 (standalone) probe failed rc={out_m3.returncode} stderr={out_m3.stderr}")
         done.append("Slice 36 3-mode alloc stress (10k x3)")
+        # H3.5-P1b (Phase 3 Slice 3): live 4-thread -O3 rc_pair_cancel linearizability + isExclusive mutant kill
+        p1b_ir = emit_h35_p1b_pair_cancel_llvm_ir(td)
+        p1b_ll, p1b_o = Path(td, "h35_p1b_probe.ll"), Path(td, "h35_p1b_probe.o")
+        p1b_ll.write_text(p1b_ir)
+        subprocess.run([ll_clang, "-c", "-O3", "-Wno-override-module", str(p1b_ll), "-o", str(p1b_o)],
+                       check=True)
+        p1b_c = Path(td, "h35_p1b_probe.c")
+        p1b_c.write_text(H35_P1B_PAIR_CANCEL_PROBE_C)
+        exe_p1b = Path(td, "probe_h35_p1b")
+        subprocess.run(["cc", *CFLAGS, "-pthread", f"-I{inc}", str(p1b_c), str(p1b_o), str(obj),
+                        f"-L{lib}", "-lleanshared", f"-Wl,-rpath,{lib}", "-o", str(exe_p1b)],
+                       check=True)
+        out_p1b = subprocess.run([str(exe_p1b)], capture_output=True, text=True)
+        if out_p1b.returncode != 0 or "H35_P1B_PAIR_CANCEL_PROBE_OK" not in out_p1b.stdout:
+            fail(f"H3.5-P1b 4-thread pairCancel probe failed rc={out_p1b.returncode} stderr={out_p1b.stderr}")
+        done.append("H3.5-P1b 4-thread -O3 rc_pair_cancel linearizability + isExclusive mutant kill")
     return done
 
 

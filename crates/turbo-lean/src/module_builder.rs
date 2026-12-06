@@ -18077,4 +18077,249 @@ end Fixture
             t_drop.elapsed()
         );
     }
+
+    #[test]
+    fn test_p4_h4b_speculative_compile_ancestor_audit_failure_rolls_back_downstream() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("p4_h4b_spec_rollback");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Chain"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            concat!(
+                "name = \"chain\"\n",
+                "defaultTargets = [\"Chain\"]\n",
+                "[[lean_lib]]\n",
+                "name = \"Chain\"\n",
+                "globs = [\"Chain.+\"]\n",
+            ),
+        )?;
+        // Ancestor `Chain.A` compiles cleanly with `lean`, publishing `A.olean` and speculatively
+        // unlocking `B1..B4`, but fails `KernelGate` audit due to disallowed custom `evilSpecAx`.
+        fs::write(
+            proj.join("Chain/A.lean"),
+            "axiom evilSpecAx : Prop\ndef badA : Prop := evilSpecAx\n",
+        )?;
+        for i in 1..=4 {
+            fs::write(
+                proj.join(format!("Chain/B{i}.lean")),
+                format!("import Chain.A\ndef useB{i} : Prop := badA\n"),
+            )?;
+        }
+        fs::write(
+            proj.join("Chain/C.lean"),
+            "import Chain.B1\nimport Chain.B2\ndef useC : Prop := useB1 ∧ useB2\n",
+        )?;
+
+        let events_lock = TEST_NATIVE_SCHEDULER_EVENTS.get_or_init(|| Mutex::new(None));
+        *events_lock.lock().unwrap() = Some(Vec::new());
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let targets: Vec<String> = vec!["Chain.C".into(), "Chain.B3".into(), "Chain.B4".into()];
+        let build_res = build_project_modules_native(
+            &mut store,
+            &proj,
+            &targets,
+            "trusted",
+            0,
+            false,
+            true,
+            None,
+        );
+
+        let recorded_events = events_lock.lock().unwrap().take().unwrap_or_default();
+
+        let err = build_res
+            .expect_err("build must fail when ancestor Chain.A uses forbidden axiom evilSpecAx");
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("evilSpecAx"),
+            "audit error must mention evilSpecAx, got: {err_msg}"
+        );
+
+        // Prove speculative compile actually dispatched at least one downstream `Chain.B*`
+        // before ancestor `Chain.A` was ever accepted (and that `Chain.A` was never accepted).
+        assert!(
+            recorded_events
+                .iter()
+                .any(|e| e.kind == "compile_dispatch" && e.modules.iter().any(|m| m.starts_with("Chain.B"))),
+            "expected speculative compile_dispatch for Chain.B* before ancestor audit; events: {:?}",
+            recorded_events
+                .iter()
+                .map(|e| (&e.kind, &e.modules))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !recorded_events
+                .iter()
+                .any(|e| e.kind == "module_accepted"),
+            "no module in failed DAG may be accepted; events: {:?}",
+            recorded_events
+                .iter()
+                .map(|e| (&e.kind, &e.modules))
+                .collect::<Vec<_>>()
+        );
+
+        // File-level rollback invariant: NO `.olean`, `.ilean`, `.setup.json`, `.trace`, or
+        // `.hash` may survive on disk for `Chain.A`, `Chain.B1..B4`, or `Chain.C`.
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag_with_trust(&cfg, &targets, false)?;
+        for (mod_name, node) in &dag.nodes {
+            assert!(
+                !node.olean_path.exists(),
+                "unverified `.olean` survived rollback for {mod_name}: {}",
+                node.olean_path.display()
+            );
+            assert!(
+                !node.ilean_path.exists(),
+                "unverified `.ilean` survived rollback for {mod_name}: {}",
+                node.ilean_path.display()
+            );
+            assert!(
+                !module_setup_json_path(node).exists(),
+                "unverified `.setup.json` survived rollback for {mod_name}: {}",
+                module_setup_json_path(node).display()
+            );
+            assert!(
+                !node.olean_path.with_extension("trace").exists(),
+                "unverified `.trace` survived rollback for {mod_name}"
+            );
+            assert!(
+                !PathBuf::from(format!("{}.hash", node.olean_path.display())).exists(),
+                "unverified `.olean.hash` survived rollback for {mod_name}"
+            );
+        }
+
+        // Manifest invariant: `.turbo_verified_sources.json` must not record any unverified module.
+        let manifest_path = proj.join(".lake/build/.turbo_verified_sources.json");
+        if manifest_path.is_file() {
+            let content = fs::read_to_string(&manifest_path)?;
+            for m in ["Chain/A.lean", "Chain/B1.lean", "Chain/B2.lean", "Chain/B3.lean", "Chain/B4.lean", "Chain/C.lean"] {
+                assert!(
+                    !content.contains(m),
+                    "verified manifest must not contain rejected/speculative module {m}"
+                );
+            }
+        }
+
+        // CAS & audit-authority invariants: zero rows committed for rejected/speculative modules.
+        let cas_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM actions", [], |r| r.get(0))?;
+        assert_eq!(
+            cas_rows, 0,
+            "CAS must not commit any entry when ancestor audit rejects the build"
+        );
+        let audited_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM kernel_audited_oleans_auth", [], |r| r.get(0))?;
+        assert_eq!(
+            audited_rows, 0,
+            "kernel_audited_oleans_auth must remain empty when ancestor audit rejects the build"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p4_h4c_torn_and_zero_length_ephemeral_sidecars_fail_closed() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("p4_h4c_torn_sidecars");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Side"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            concat!(
+                "name = \"side\"\n",
+                "defaultTargets = [\"Side\"]\n",
+                "[[lean_lib]]\n",
+                "name = \"Side\"\n",
+                "globs = [\"Side.+\"]\n",
+            ),
+        )?;
+        fs::write(proj.join("Side/A.lean"), "def sideA : Nat := 11\n")?;
+        fs::write(
+            proj.join("Side/B.lean"),
+            "import Side.A\ndef sideB : Nat := sideA + 1\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let targets = vec!["Side.B".to_string()];
+        build_project_modules_native(&mut store, &proj, &targets, "trusted", 0, false, true, None)?;
+
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag_with_trust(&cfg, &targets, false)?;
+        let node_a = dag.nodes.get("Side.A").expect("Side.A in dag");
+        let node_b = dag.nodes.get("Side.B").expect("Side.B in dag");
+        let a_hash = PathBuf::from(format!("{}.hash", node_a.olean_path.display()));
+        let a_trace = node_a.olean_path.with_extension("trace");
+        let b_setup = module_setup_json_path(node_b);
+
+        assert!(a_hash.is_file() && a_trace.is_file() && b_setup.is_file());
+        let mut closure_cache = LakeClosureCache::default();
+        assert!(
+            root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "clean build sidecars must validate as current"
+        );
+        assert!(
+            prebuilt_olean_export_info(&cfg, false, &node_a.olean_path, &mut closure_cache)
+                .is_some(),
+            "clean build export info must parse"
+        );
+
+        // 1. Zero-length `.olean.hash` must fail closed (rejected, never trusted).
+        fs::write(&a_hash, b"")?;
+        closure_cache = LakeClosureCache::default();
+        assert!(
+            !root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "zero-length .olean.hash must be rejected"
+        );
+        assert!(
+            prebuilt_olean_export_info(&cfg, false, &node_a.olean_path, &mut closure_cache)
+                .is_none(),
+            "zero-length .olean.hash must fail closed in prebuilt_olean_export_info"
+        );
+
+        // Rebuilding must heal the torn `.olean.hash`.
+        build_project_modules_native(&mut store, &proj, &targets, "trusted", 0, false, true, None)?;
+        assert!(
+            root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "rebuild must repair zero-length .olean.hash"
+        );
+
+        // 2. Zero-length and truncated/torn JSON `.trace` must fail closed.
+        for bad_trace in [b"".as_slice(), b"{\"schemaVersion\":\"2025-".as_slice()] {
+            fs::write(&a_trace, bad_trace)?;
+            closure_cache = LakeClosureCache::default();
+            assert!(
+                !root_module_lake_sidecars_current(&cfg, "Side.A"),
+                "torn/zero-length .trace ({} bytes) must be rejected",
+                bad_trace.len()
+            );
+            assert!(
+                prebuilt_olean_export_info(&cfg, false, &node_a.olean_path, &mut closure_cache)
+                    .is_none(),
+                "torn/zero-length .trace must fail closed in prebuilt_olean_export_info"
+            );
+        }
+
+        // 3. Torn/zero-length `.setup.json` must be safely overwritten on rebuild.
+        fs::write(&b_setup, b"")?;
+        build_project_modules_native(&mut store, &proj, &targets, "trusted", 0, false, true, None)?;
+        let repaired_setup: serde_json::Value = serde_json::from_slice(&fs::read(&b_setup)?)?;
+        assert!(
+            repaired_setup.is_object(),
+            "rebuild must repair zero-length .setup.json into valid JSON"
+        );
+        assert!(
+            root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "rebuild must repair torn .trace"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

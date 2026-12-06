@@ -6138,6 +6138,29 @@ pub(crate) fn read_cas_blob_verified(
 /// uncompressed length (`expected_len`) and its BLAKE3 digest (`expected_hash`), transparently
 /// decompressing cold `TLZ1` blobs.
 pub(crate) fn probe_blob_digest(path: &Path, expected_hash: &str, expected_len: u64) -> BlobDisk {
+    // Fast path for immutable read-only (`0444`) uncompressed CAS blobs via the unified
+    // stat+sample_key per-file hash cache (`file_hash_v1`). Symlinks, writable files, torn sizes,
+    // and compressed `TLZ1` blobs always fall through to full open+verify below.
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
+    if let Ok(sym_meta) = fs::symlink_metadata(path) {
+        if !sym_meta.file_type().is_symlink() && sym_meta.file_type().is_file() {
+            #[cfg(unix)]
+            let ro_ok = (sym_meta.permissions().mode() & 0o222) == 0;
+            #[cfg(not(unix))]
+            let ro_ok = true;
+            if ro_ok && sym_meta.len() == expected_len {
+                let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&sym_meta);
+                if let Some(hit) = crate::module_builder::lookup_cached_artifact_file_hash(
+                    path, cur_sig, false, allow_shm,
+                ) {
+                    if blake3::Hash::from(hit.blake3).to_hex().as_str() == expected_hash {
+                        return BlobDisk::Intact;
+                    }
+                }
+            }
+        }
+    }
+    let read_started_ns = crate::zygote::wall_clock_ns();
     let (mut f, meta) = match open_regular_nofollow(path) {
         Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BlobDisk::Missing,
@@ -6147,12 +6170,43 @@ pub(crate) fn probe_blob_digest(path: &Path, expected_hash: &str, expected_len: 
     if (meta.permissions().mode() & 0o222) != 0 {
         return BlobDisk::Torn;
     }
+    let fd_pre = crate::zygote::OleanFileStatSig::from_meta(&meta);
     let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
     if f.read_to_end(&mut buf).is_err() {
         return BlobDisk::Torn;
     }
-    if buf.len() as u64 == expected_len && blake3::hash(&buf).to_hex().as_str() == expected_hash {
-        return BlobDisk::Intact;
+    if buf.len() as u64 == expected_len {
+        let digest = blake3::hash(&buf);
+        if digest.to_hex().as_str() == expected_hash {
+            if let Ok(post_meta) = f.metadata() {
+                let fd_post = crate::zygote::OleanFileStatSig::from_meta(&post_meta);
+                if fd_pre == fd_post {
+                    if let Some(canon_bytes) = crate::module_builder::canon_artifact_path_bytes(path)
+                    {
+                        crate::module_builder::store_cached_artifact_file_hash(
+                            path,
+                            crate::module_builder::CachedArtifactFileHash {
+                                canon_path_bytes: canon_bytes,
+                                stat: fd_post,
+                                blake3: *digest.as_bytes(),
+                                lake_hash: 0,
+                                olean_magic_ok: buf.len() >= 32 && buf.starts_with(b"olean"),
+                                olean_imports: None,
+                                sample_key: Some(
+                                    crate::module_builder::compute_single_file_sample_key_bytes(
+                                        &buf,
+                                    ),
+                                ),
+                                epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                            },
+                            read_started_ns,
+                            allow_shm,
+                        );
+                    }
+                }
+            }
+            return BlobDisk::Intact;
+        }
     }
     if buf.len() >= 12 && &buf[..4] == b"TLZ1" {
         let hdr_len = u64::from_le_bytes(buf[4..12].try_into().unwrap());

@@ -1,10 +1,12 @@
 //! Host tools used at verification boundaries must never come from project PATH.
 use anyhow::{Context, Result};
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 const SYSTEM_BINS: [&str; 6] = [
     "/usr/bin",
@@ -229,6 +231,300 @@ fn resolve_trusted_git_uncached(project: &Path) -> Result<PathBuf> {
 /// Repository-local config and includes stay readable, so every key that can run a
 /// program or reach the network is overridden on the command line, and lazy fetching
 /// of missing partial-clone objects is disabled: a missing object is an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigFileStamp {
+    Absent,
+    Present {
+        is_symlink: bool,
+        size: u64,
+        #[cfg(unix)]
+        dev: u64,
+        #[cfg(unix)]
+        ino: u64,
+        #[cfg(unix)]
+        mtime_sec: i64,
+        #[cfg(unix)]
+        mtime_nsec: i64,
+        #[cfg(unix)]
+        ctime_sec: i64,
+        #[cfg(unix)]
+        ctime_nsec: i64,
+        /// Exact content hash for small config/HEAD files (<= 64 KiB) to eliminate same-tick
+        /// filesystem timestamp collisions in rapid edits (G1–G4).
+        content_blake3: Option<[u8; 32]>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct GitDirPaths {
+    gitdir: PathBuf,
+    commondir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct GitFilterMemoEntry {
+    epoch: u64,
+    watched: Vec<(PathBuf, ConfigFileStamp)>,
+    keys: Vec<String>,
+}
+
+/// Per-process ONLY memoization of repository Git filter keys (NEVER persisted to disk).
+static GIT_FILTER_MEMO: OnceLock<Mutex<HashMap<PathBuf, GitFilterMemoEntry>>> = OnceLock::new();
+
+/// Monotonic override set per canonical `gitdir`: any filter key ever discovered in this process
+/// remains suppressed even after re-probe or foreign-code invalidation.
+static GIT_FILTER_MONOTONIC_KEYS: OnceLock<Mutex<HashMap<PathBuf, BTreeSet<String>>>> =
+    OnceLock::new();
+
+/// Bumped whenever foreign code (Lakefile, Lean elaboration, bwrap job) runs so cached stat
+/// entries are forced to re-probe on the next `trusted_tools::git(...)` call (G7).
+static FOREIGN_EXEC_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static GIT_FILTER_PROBE_COUNT_BY_GITDIR: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+
+pub(crate) fn current_foreign_exec_epoch() -> u64 {
+    FOREIGN_EXEC_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Invalidate all per-process `trusted_tools::git` filter-probe cache entries after executing
+/// foreign code (`lake query`, Lean elaboration, `bwrap` jobs). Monotonic filter keys discovered
+/// earlier in the process remain suppressed.
+pub(crate) fn invalidate_git_filter_memo() {
+    FOREIGN_EXEC_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if let Some(m) = GIT_FILTER_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    crate::module_builder::clear_search_dir_canonical_memo();
+}
+
+#[cfg(test)]
+fn git_filter_probe_count_for_gitdir_for_test(gitdir: &Path) -> u64 {
+    let canon = gitdir.canonicalize().unwrap_or_else(|_| gitdir.to_path_buf());
+    GIT_FILTER_PROBE_COUNT_BY_GITDIR
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&canon).copied())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+fn git_filter_memo_keys_for_gitdir_for_test(gitdir: &Path) -> Option<Vec<String>> {
+    let canon = gitdir.canonicalize().unwrap_or_else(|_| gitdir.to_path_buf());
+    GIT_FILTER_MEMO
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&canon).map(|e| e.keys.clone()))
+}
+
+pub(crate) fn stat_config_file(path: &Path) -> ConfigFileStamp {
+    let Ok(sym) = fs::symlink_metadata(path) else {
+        return ConfigFileStamp::Absent;
+    };
+    let is_symlink = sym.file_type().is_symlink();
+    let Ok(meta) = fs::metadata(path) else {
+        return ConfigFileStamp::Absent;
+    };
+    if !meta.file_type().is_file() {
+        return ConfigFileStamp::Absent;
+    }
+    let content_blake3 = if meta.len() <= 65_536 {
+        fs::read(path).ok().map(|b| *blake3::hash(&b).as_bytes())
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ConfigFileStamp::Present {
+            is_symlink,
+            size: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            content_blake3,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        ConfigFileStamp::Present {
+            is_symlink,
+            size: meta.len(),
+            content_blake3,
+        }
+    }
+}
+
+/// Resolve `(toplevel, gitdir, commondir)` for `dir` purely from `.git` metadata without executing
+/// `git`. Returns `None` if `dir` is outside a standard `.git` checkout (or is a bare repo).
+pub(crate) fn resolve_repo_toplevel_and_gitdirs_no_exec(
+    dir: &Path,
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let canon = dir.canonicalize().ok()?;
+    let start = if canon.is_file() {
+        canon.parent()?
+    } else {
+        canon.as_path()
+    };
+    for anc in start.ancestors() {
+        let dot_git = anc.join(".git");
+        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+            continue;
+        };
+        let gitdir = if meta.file_type().is_dir() {
+            dot_git.canonicalize().ok()?
+        } else if meta.file_type().is_file() {
+            let txt = fs::read_to_string(&dot_git).ok()?;
+            let rest = txt.trim().strip_prefix("gitdir:")?.trim();
+            let p = PathBuf::from(rest);
+            let abs = if p.is_absolute() { p } else { anc.join(p) };
+            abs.canonicalize().ok()?
+        } else {
+            return None;
+        };
+        let commondir = {
+            let cd = gitdir.join("commondir");
+            if cd.is_file() {
+                let rel = fs::read_to_string(&cd).ok()?;
+                let p = PathBuf::from(rel.trim());
+                let abs = if p.is_absolute() { p } else { gitdir.join(p) };
+                abs.canonicalize().ok()?
+            } else {
+                gitdir.clone()
+            }
+        };
+        return Some((anc.to_path_buf(), gitdir, commondir));
+    }
+    None
+}
+
+/// Resolve `(gitdir, commondir)` for `dir` purely from `.git` metadata without executing `git`.
+fn resolve_git_dirs_no_exec(dir: &Path) -> Option<GitDirPaths> {
+    let (_, gitdir, commondir) = resolve_repo_toplevel_and_gitdirs_no_exec(dir)?;
+    Some(GitDirPaths { gitdir, commondir })
+}
+
+/// Parse combined `git config --null --show-origin --get-regexp '^(filter\..*\.(process|smudge|clean|required)|include\.path|includeif\..+\.path)$'`
+/// output in a single subprocess into `(filter_keys, optional_include_paths_if_memo_safe)`.
+/// If ANY entry comes from a non-`file:` origin or uses a `~/` include path, returns
+/// `(filter_keys, None)` so filters are STILL suppressed while memoization is disabled fail-closed.
+fn parse_filter_and_include_show_origin_null(
+    project: &Path,
+    stdout: &[u8],
+) -> Result<(Vec<String>, Option<Vec<PathBuf>>)> {
+    let mut filter_keys = Vec::new();
+    let mut inc_paths = Vec::new();
+    let mut memo_safe = true;
+    let mut parts = stdout.split(|b| *b == 0);
+    while let Some(origin_bytes) = parts.next() {
+        if origin_bytes.is_empty() {
+            break;
+        }
+        let Some(kv_bytes) = parts.next() else {
+            memo_safe = false;
+            break;
+        };
+        let kv = std::str::from_utf8(kv_bytes)?;
+        let (key, val_opt) = match kv.split_once('\n') {
+            Some((k, v)) => (k, Some(v)),
+            None => (kv, None),
+        };
+        let origin_str = std::str::from_utf8(origin_bytes).ok();
+        let origin_file = origin_str.and_then(|o| o.strip_prefix("file:"));
+        if origin_file.is_none() {
+            memo_safe = false;
+        }
+        if key.starts_with("filter.") {
+            filter_keys.push(key.to_owned());
+            continue;
+        }
+        if key == "include.path" || (key.starts_with("includeif.") && key.ends_with(".path")) {
+            let Some(of) = origin_file else {
+                memo_safe = false;
+                continue;
+            };
+            let origin_raw = Path::new(of);
+            let origin_abs = if origin_raw.is_absolute() {
+                origin_raw.to_path_buf()
+            } else {
+                project.join(origin_raw)
+            };
+            let Some(origin_dir) = origin_abs.parent() else {
+                memo_safe = false;
+                continue;
+            };
+            let val = val_opt.unwrap_or("").trim();
+            if val.is_empty() {
+                continue;
+            }
+            if val.starts_with("~/") {
+                memo_safe = false;
+                continue;
+            }
+            let p = PathBuf::from(val);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                origin_dir.join(p)
+            };
+            inc_paths.push(resolved);
+        }
+    }
+    Ok((filter_keys, memo_safe.then_some(inc_paths)))
+}
+
+fn build_watched_config_stamps(
+    dirs: &GitDirPaths,
+    extra_includes: &[PathBuf],
+) -> Vec<(PathBuf, ConfigFileStamp)> {
+    let mut paths = Vec::with_capacity(4 + extra_includes.len());
+    paths.push(dirs.gitdir.join("config"));
+    if dirs.commondir != dirs.gitdir {
+        paths.push(dirs.commondir.join("config"));
+    }
+    paths.push(dirs.gitdir.join("config.worktree"));
+    paths.push(dirs.gitdir.join("HEAD"));
+    for inc in extra_includes {
+        if !paths.contains(inc) {
+            paths.push(inc.clone());
+        }
+    }
+    paths
+        .into_iter()
+        .map(|p| {
+            let st = stat_config_file(&p);
+            (p, st)
+        })
+        .collect()
+}
+
+fn merge_monotonic_filter_keys(gitdir: &Path, new_keys: &[String]) -> Vec<String> {
+    let store = GIT_FILTER_MONOTONIC_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = store.lock() {
+        if g.len() >= 256 && !g.contains_key(gitdir) {
+            let mut set: BTreeSet<String> = new_keys.iter().cloned().collect();
+            if let Some(prev) = g.get(gitdir) {
+                set.extend(prev.iter().cloned());
+            }
+            return set.into_iter().collect();
+        }
+        let entry = g.entry(gitdir.to_path_buf()).or_default();
+        for k in new_keys {
+            entry.insert(k.clone());
+        }
+        entry.iter().cloned().collect()
+    } else {
+        new_keys.to_vec()
+    }
+}
+
 pub(crate) fn git(project: &Path) -> Result<GitCommand> {
     static GIT: OnceLock<std::result::Result<PathBuf, String>> = OnceLock::new();
     let program = GIT
@@ -277,21 +573,52 @@ pub(crate) fn git(project: &Path) -> Result<GitCommand> {
         command.env("GIT_CONFIG_PARAMETERS", config);
         command
     };
+
+    let epoch_before = FOREIGN_EXEC_EPOCH.load(Ordering::SeqCst);
+    let git_dirs = resolve_git_dirs_no_exec(project);
+    if let Some(ref dirs) = git_dirs {
+        let memo = GIT_FILTER_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = memo.lock() {
+            if let Some(entry) = guard.get(&dirs.gitdir) {
+                if entry.epoch == epoch_before
+                    && entry
+                        .watched
+                        .iter()
+                        .all(|(p, expected)| stat_config_file(p) == *expected)
+                {
+                    let keys = entry.keys.clone();
+                    drop(guard);
+                    return Ok(GitCommand {
+                        command: prepare(&keys),
+                        _home: home,
+                    });
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    if let Some(ref dirs) = git_dirs {
+        if let Ok(mut g) = GIT_FILTER_PROBE_COUNT_BY_GITDIR
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            *g.entry(dirs.gitdir.clone()).or_insert(0) += 1;
+        }
+    }
+
     let mut command = prepare(&[]);
-    // Status/diff can run clean filters in this repository. Suppress its filters.
-    // This is NOT checkout isolation: conditional includes can change with the
-    // git directory. Verification snapshots must use raw objects, never checkout.
-    // Nor does it cover a submodule's own config: callers must never let Git recurse
-    // into submodules (`NO_SUBMODULES`, and `reject_gitlinks` where contents matter).
+    // Single combined probe: discovers both repository filter keys (to suppress clean/smudge/process
+    // filters) AND include / includeIf target paths (with origin verification for fail-closed memo).
     let filters = command
         .args(["-C"])
         .arg(project)
         .args([
             "config",
             "--null",
-            "--name-only",
+            "--show-origin",
             "--get-regexp",
-            "^filter\\..*\\.(process|smudge|clean|required)$",
+            "^(filter\\..*\\.(process|smudge|clean|required)|include\\.path|includeif\\..+\\.path)$",
         ])
         .output()?;
     anyhow::ensure!(
@@ -299,12 +626,37 @@ pub(crate) fn git(project: &Path) -> Result<GitCommand> {
         "Cannot isolate repository Git filters: {}",
         String::from_utf8_lossy(&filters.stderr)
     );
-    let keys = filters
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|k| Ok(std::str::from_utf8(k)?.to_owned()))
-        .collect::<Result<Vec<_>>>()?;
+    let (raw_keys, inc_paths_opt) =
+        parse_filter_and_include_show_origin_null(project, &filters.stdout)?;
+
+    let keys = if let Some(ref dirs) = git_dirs {
+        // Monotonic merge: filter keys discovered earlier in this process remain suppressed.
+        let merged_keys = merge_monotonic_filter_keys(&dirs.gitdir, &raw_keys);
+        if let Some(inc_paths) = inc_paths_opt {
+            let watched = build_watched_config_stamps(dirs, &inc_paths);
+            let epoch_after = FOREIGN_EXEC_EPOCH.load(Ordering::SeqCst);
+            if epoch_after == epoch_before {
+                let memo = GIT_FILTER_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut g) = memo.lock() {
+                    if g.len() >= 256 {
+                        g.clear();
+                    }
+                    g.insert(
+                        dirs.gitdir.clone(),
+                        GitFilterMemoEntry {
+                            epoch: epoch_before,
+                            watched,
+                            keys: merged_keys.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        merged_keys
+    } else {
+        raw_keys
+    };
+
     Ok(GitCommand {
         command: prepare(&keys),
         _home: home,
@@ -999,4 +1351,309 @@ fn trusted_git_uncached_resolution_validates_override_and_ci_fail_closed() -> Re
     }
     let _ = fs::remove_dir_all(&root);
     Ok(())
+}
+
+#[cfg(test)]
+fn init_p4_h1_git_repo(git_bin: &Path, dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let run = |args: &[&str]| -> Result<()> {
+        let out = Command::new(git_bin)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    run(&["init", "-b", "main"])?;
+    run(&["config", "user.email", "test@example.invalid"])?;
+    run(&["config", "user.name", "Test"])?;
+    fs::write(dir.join("a.txt"), "hello\n")?;
+    run(&["add", "a.txt"])?;
+    run(&["commit", "-m", "init"])?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn p4_h1_mutants_g1_to_g7_git_filter_dedup_fail_closed() -> Result<()> {
+    // Hold env_test_lock across G1–G7 so sibling tests that execute foreign Lake commands
+    // (which legitimately call `invalidate_git_filter_memo()`) do not clear the process-global
+    // memo between warm-hit assertions.
+    let _env_guard = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = Path::new("/tmp").join(format!(
+        "turbo-p4-h1-g1-g7-{}-{}",
+        std::process::id(),
+        crate::pack::next_tmp_id()
+    ));
+    fs::create_dir_all(&root)?;
+    let Some(git_bin) = discover_or_skip_trusted_git_for_test(&root)? else {
+        let _ = fs::remove_dir_all(&root);
+        return Ok(());
+    };
+
+    let res = (|| -> Result<()> {
+        // --- G1: filter.x.clean added mid-process + monotonic retention ---
+        let r1 = root.join("repo-g1");
+        init_p4_h1_git_repo(&git_bin, &r1)?;
+        let gd1 = r1.join(".git").canonicalize()?;
+        let marker1 = root.join("marker-g1");
+        // Cold fill -> probe count 1.
+        let _ = git(&r1)?.arg("-C").arg(&r1).args(["status", "--porcelain"]).output()?;
+        assert_eq!(git_filter_probe_count_for_gitdir_for_test(&gd1), 1);
+        // Warm hit -> probe count stays 1 (0 extra probes).
+        let _ = git(&r1)?.arg("-C").arg(&r1).args(["status", "--porcelain"]).output()?;
+        assert_eq!(git_filter_probe_count_for_gitdir_for_test(&gd1), 1, "G1: warm call must hit memo");
+        // Mutate .git/config mid-process to add filter.x.clean + .gitattributes + dirty a.txt.
+        let cfg1 = r1.join(".git/config");
+        let orig_cfg1 = fs::read_to_string(&cfg1)?;
+        fs::write(
+            &cfg1,
+            format!(
+                "{orig_cfg1}\n[filter \"x\"]\n\tclean = touch {}\n",
+                marker1.display()
+            ),
+        )?;
+        fs::write(r1.join(".gitattributes"), "*.txt filter=x\n")?;
+        fs::write(r1.join("a.txt"), "edited-g1\n")?;
+        let out = git(&r1)?.arg("-C").arg(&r1).args(["status", "--porcelain"]).output()?;
+        assert!(out.status.success());
+        assert_eq!(
+            git_filter_probe_count_for_gitdir_for_test(&gd1),
+            2,
+            "G1: .git/config edit must trigger re-probe"
+        );
+        assert!(
+            !marker1.exists(),
+            "G1: newly added filter.x.clean must be suppressed"
+        );
+        let keys1 = git_filter_memo_keys_for_gitdir_for_test(&gd1).unwrap_or_default();
+        assert!(
+            keys1.iter().any(|k| k == "filter.x.clean"),
+            "G1: memo must record filter.x.clean, got {keys1:?}"
+        );
+        // Monotonicity: removing filter.x.clean from .git/config re-probes AND retains suppression.
+        fs::write(&cfg1, &orig_cfg1)?;
+        let _ = git(&r1)?.arg("-C").arg(&r1).args(["status", "--porcelain"]).output()?;
+        assert_eq!(git_filter_probe_count_for_gitdir_for_test(&gd1), 3);
+        let keys1_after = git_filter_memo_keys_for_gitdir_for_test(&gd1).unwrap_or_default();
+        assert!(
+            keys1_after.iter().any(|k| k == "filter.x.clean"),
+            "G1: previously discovered filter must remain monotonically suppressed"
+        );
+
+        // --- G2: include.path initially absent, created mid-run with filter.y.clean ---
+        let r2 = root.join("repo-g2");
+        init_p4_h1_git_repo(&git_bin, &r2)?;
+        let gd2 = r2.join(".git").canonicalize()?;
+        let marker2 = root.join("marker-g2");
+        let cfg2 = r2.join(".git/config");
+        let extra_inc = r2.join(".git/extra.inc");
+        let orig_cfg2 = fs::read_to_string(&cfg2)?;
+        fs::write(&cfg2, format!("{orig_cfg2}\n[include]\n\tpath = extra.inc\n"))?;
+        fs::write(r2.join(".gitattributes"), "*.txt filter=y\n")?;
+        // Cold fill while extra.inc is absent (Absent stamp recorded).
+        let _ = git(&r2)?.arg("-C").arg(&r2).args(["status", "--porcelain"]).output()?;
+        assert_eq!(git_filter_probe_count_for_gitdir_for_test(&gd2), 1);
+        // Create extra.inc mid-run defining filter.y.clean.
+        fs::write(
+            &extra_inc,
+            format!("[filter \"y\"]\n\tclean = touch {}\n", marker2.display()),
+        )?;
+        fs::write(r2.join("a.txt"), "edited-g2\n")?;
+        let out = git(&r2)?.arg("-C").arg(&r2).args(["status", "--porcelain"]).output()?;
+        assert!(out.status.success());
+        assert_eq!(
+            git_filter_probe_count_for_gitdir_for_test(&gd2),
+            2,
+            "G2: newly created include target must invalidate Absent stamp and re-probe"
+        );
+        assert!(
+            !marker2.exists(),
+            "G2: filter.y.clean in newly created include target must be suppressed"
+        );
+        let keys2 = git_filter_memo_keys_for_gitdir_for_test(&gd2).unwrap_or_default();
+        assert!(keys2.iter().any(|k| k == "filter.y.clean"));
+
+        // --- G3: includeIf "onbranch:feat" + branch switch mid-run ---
+        let r3 = root.join("repo-g3");
+        init_p4_h1_git_repo(&git_bin, &r3)?;
+        let gd3 = r3.join(".git").canonicalize()?;
+        let marker3 = root.join("marker-g3");
+        let feat_inc = r3.join(".git/feat.inc");
+        fs::write(
+            &feat_inc,
+            format!("[filter \"br\"]\n\tclean = touch {}\n", marker3.display()),
+        )?;
+        let cfg3 = r3.join(".git/config");
+        let orig_cfg3 = fs::read_to_string(&cfg3)?;
+        fs::write(
+            &cfg3,
+            format!("{orig_cfg3}\n[includeIf \"onbranch:feat\"]\n\tpath = feat.inc\n"),
+        )?;
+        fs::write(r3.join(".gitattributes"), "*.txt filter=br\n")?;
+        // Cold fill on branch `main` (filter.br.clean not active yet).
+        let _ = git(&r3)?.arg("-C").arg(&r3).args(["status", "--porcelain"]).output()?;
+        assert_eq!(git_filter_probe_count_for_gitdir_for_test(&gd3), 1);
+        // Switch HEAD to branch `feat`.
+        let sw = Command::new(&git_bin)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .arg("-C")
+            .arg(&r3)
+            .args(["checkout", "-b", "feat"])
+            .output()?;
+        assert!(sw.status.success());
+        fs::write(r3.join("a.txt"), "edited-g3\n")?;
+        let out = git(&r3)?.arg("-C").arg(&r3).args(["status", "--porcelain"]).output()?;
+        assert!(out.status.success());
+        assert_eq!(
+            git_filter_probe_count_for_gitdir_for_test(&gd3),
+            2,
+            "G3: branch switch (HEAD change) must trigger re-probe"
+        );
+        assert!(
+            !marker3.exists(),
+            "G3: onbranch:feat filter must be suppressed after branch switch"
+        );
+        let keys3 = git_filter_memo_keys_for_gitdir_for_test(&gd3).unwrap_or_default();
+        assert!(keys3.iter().any(|k| k == "filter.br.clean"));
+
+        // --- G4: extensions.worktreeConfig + config.worktree created mid-run ---
+        let r4 = root.join("repo-g4");
+        init_p4_h1_git_repo(&git_bin, &r4)?;
+        let gd4 = r4.join(".git").canonicalize()?;
+        let marker4 = root.join("marker-g4");
+        let cfg4 = r4.join(".git/config");
+        let orig_cfg4 = fs::read_to_string(&cfg4)?;
+        fs::write(
+            &cfg4,
+            format!("{orig_cfg4}\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n"),
+        )?;
+        fs::write(r4.join(".gitattributes"), "*.txt filter=wt\n")?;
+        let _ = git(&r4)?.arg("-C").arg(&r4).args(["status", "--porcelain"]).output()?;
+        assert_eq!(git_filter_probe_count_for_gitdir_for_test(&gd4), 1);
+        fs::write(
+            r4.join(".git/config.worktree"),
+            format!("[filter \"wt\"]\n\tclean = touch {}\n", marker4.display()),
+        )?;
+        fs::write(r4.join("a.txt"), "edited-g4\n")?;
+        let out = git(&r4)?.arg("-C").arg(&r4).args(["status", "--porcelain"]).output()?;
+        assert!(out.status.success());
+        assert_eq!(
+            git_filter_probe_count_for_gitdir_for_test(&gd4),
+            2,
+            "G4: config.worktree creation must trigger re-probe"
+        );
+        assert!(
+            !marker4.exists(),
+            "G4: filter.wt.clean in config.worktree must be suppressed"
+        );
+        let keys4 = git_filter_memo_keys_for_gitdir_for_test(&gd4).unwrap_or_default();
+        assert!(keys4.iter().any(|k| k == "filter.wt.clean"));
+
+        // --- G5: nested repos have distinct gitdir cache keys (no cross-contamination) ---
+        let outer = root.join("nested-outer");
+        init_p4_h1_git_repo(&git_bin, &outer)?;
+        let inner = outer.join("inner");
+        init_p4_h1_git_repo(&git_bin, &inner)?;
+        let gd_outer = outer.join(".git").canonicalize()?;
+        let gd_inner = inner.join(".git").canonicalize()?;
+        let m_outer = root.join("marker-g5-outer");
+        let m_inner = root.join("marker-g5-inner");
+        fs::write(
+            outer.join(".git/config"),
+            format!(
+                "{}\n[filter \"fo\"]\n\tclean = touch {}\n",
+                fs::read_to_string(outer.join(".git/config"))?,
+                m_outer.display()
+            ),
+        )?;
+        fs::write(outer.join(".gitattributes"), "*.txt filter=fo\n")?;
+        fs::write(
+            inner.join(".git/config"),
+            format!(
+                "{}\n[filter \"fi\"]\n\tclean = touch {}\n",
+                fs::read_to_string(inner.join(".git/config"))?,
+                m_inner.display()
+            ),
+        )?;
+        fs::write(inner.join(".gitattributes"), "*.txt filter=fi\n")?;
+        fs::write(outer.join("a.txt"), "edited-outer\n")?;
+        fs::write(inner.join("a.txt"), "edited-inner\n")?;
+        let _ = git(&outer)?.arg("-C").arg(&outer).args(["status", "--porcelain"]).output()?;
+        let _ = git(&inner)?.arg("-C").arg(&inner).args(["status", "--porcelain"]).output()?;
+        assert!(!m_outer.exists() && !m_inner.exists(), "G5: both nested filters must be suppressed");
+        let ko = git_filter_memo_keys_for_gitdir_for_test(&gd_outer).unwrap_or_default();
+        let ki = git_filter_memo_keys_for_gitdir_for_test(&gd_inner).unwrap_or_default();
+        assert!(ko.iter().any(|k| k == "filter.fo.clean") && !ko.iter().any(|k| k == "filter.fi.clean"));
+        assert!(ki.iter().any(|k| k == "filter.fi.clean") && !ki.iter().any(|k| k == "filter.fo.clean"));
+
+        // --- G6: hostile GIT_DIR / GIT_CONFIG_GLOBAL / GIT_CONFIG_PARAMETERS ignored/scrubbed ---
+        {
+            let prev_dir = std::env::var_os("GIT_DIR");
+            let prev_global = std::env::var_os("GIT_CONFIG_GLOBAL");
+            let prev_params = std::env::var_os("GIT_CONFIG_PARAMETERS");
+            let hostile_cfg = root.join("hostile-global.gitconfig");
+            let m_hostile = root.join("marker-g6-hostile");
+            fs::write(
+                &hostile_cfg,
+                format!("[filter \"fo\"]\n\tclean = touch {}\n", m_hostile.display()),
+            )?;
+            std::env::set_var("GIT_DIR", &gd_inner);
+            std::env::set_var("GIT_CONFIG_GLOBAL", &hostile_cfg);
+            std::env::set_var("GIT_CONFIG_PARAMETERS", "'filter.fo.clean=touch /tmp/nope'");
+            let out = git(&outer)?
+                .arg("-C")
+                .arg(&outer)
+                .args(["status", "--porcelain"])
+                .output();
+            match prev_dir {
+                Some(v) => std::env::set_var("GIT_DIR", v),
+                None => std::env::remove_var("GIT_DIR"),
+            }
+            match prev_global {
+                Some(v) => std::env::set_var("GIT_CONFIG_GLOBAL", v),
+                None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+            }
+            match prev_params {
+                Some(v) => std::env::set_var("GIT_CONFIG_PARAMETERS", v),
+                None => std::env::remove_var("GIT_CONFIG_PARAMETERS"),
+            }
+            let out = out?;
+            assert!(out.status.success());
+            assert!(
+                !m_outer.exists() && !m_hostile.exists(),
+                "G6: hostile GIT_* env vars must be scrubbed and repo filter suppressed"
+            );
+        }
+
+        // --- G7: invalidate_git_filter_memo() forces re-probe while keeping monotonic keys ---
+        let probes_before_g7 = git_filter_probe_count_for_gitdir_for_test(&gd_outer);
+        invalidate_git_filter_memo();
+        let _ = git(&outer)?.arg("-C").arg(&outer).args(["status", "--porcelain"]).output()?;
+        assert_eq!(
+            git_filter_probe_count_for_gitdir_for_test(&gd_outer),
+            probes_before_g7 + 1,
+            "G7: invalidate_git_filter_memo() must force fresh probe"
+        );
+        let ko_after_g7 = git_filter_memo_keys_for_gitdir_for_test(&gd_outer).unwrap_or_default();
+        assert!(
+            ko_after_g7.iter().any(|k| k == "filter.fo.clean"),
+            "G7: monotonic filter keys must survive invalidation"
+        );
+
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&root);
+    res
 }

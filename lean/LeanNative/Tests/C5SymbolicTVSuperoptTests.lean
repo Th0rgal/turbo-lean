@@ -68,12 +68,13 @@ def unsoundAlgDecl : LNIRDecl :=
 #guard symbolicCodeRefines sampleAlgDecl.body unsoundAlgDecl.body == false
 #guard (runSymbolicValidatedDecl (fun _ => unsoundAlgDecl) sampleAlgDecl).isNone == true
 
--- 3. `CertChecker` registers all new C5 `SymbolicTV` & `Superopt` kernel soundness theorems:
-#guard isRegisteredTheorem "LeanNative.Proofs.SymbolicTVCodeSoundness.symExecCode_pureU64_denotes" == true
-#guard isRegisteredTheorem "LeanNative.Proofs.SymbolicTVCodeSoundness.symExecCode_pureU64_eval_eq" == true
-#guard isRegisteredTheorem "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicCodeRefines_sound" == true
-#guard isRegisteredTheorem "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicValidatedDeclOpt_sound" == true
-#guard isRegisteredTheorem "LeanNative.Proofs.SuperoptSoundness.superoptDecl_sound" == true
-#guard isRegisteredTheorem "LeanNative.Proofs.SuperoptSoundness.superoptModule_sound" == true
+-- 3. `CertChecker` registers all new C5 `SymbolicTV` & `Superopt` kernel soundness theorems (and rejects old dangling prefixes):
+#guard isRegisteredTheoremName ``LeanNative.Proofs.symExecCode_pureU64_denotes == true
+#guard isRegisteredTheoremName ``LeanNative.Proofs.symExecCode_pureU64_eval_eq == true
+#guard isRegisteredTheoremName ``LeanNative.Proofs.symbolicCodeRefines_sound == true
+#guard isRegisteredTheoremName ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound == true
+#guard isRegisteredTheoremName ``LeanNative.Proofs.superoptDecl_sound == true
+#guard isRegisteredTheoremName ``LeanNative.Proofs.superoptModule_sound == true
+#guard isRegisteredTheorem "LeanNative.Proofs.SymbolicTVRefinesSoundness.symbolicValidatedDeclOpt_sound" == false
 
 end LeanNative.Tests.C5SymbolicTVSuperoptTests

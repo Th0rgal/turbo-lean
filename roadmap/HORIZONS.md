@@ -217,7 +217,7 @@ flowchart LR
 | **P10** | Content-hash freshness, `--frozen-cone` (`#339`) | `module_builder/freshness.rs` | S1 | hardlinked-cone fixture, 0 rebuilds | M |
 | **G1a** | `csimp` digest in action and cache keys | `db.rs` keys | P9 | key-diff test | S |
 | **G1b** *RO* *(done `#460` `ad54090`, model only)* | The M2 theorems hold over real `.olean`, or the docs say they are about a model. The `#460` proof covers the documented OLEN v1 model only; the proof against real `.olean` files is still open, so this leaf is not finished | `ConLeche.lean` | – | contract script | L |
-| **G1c** | `--kernel auto` selects the bundled `con-leche` when the toolchain matches | `kernel.rs` | P9 | selection test | S |
+| **G1c** *(done)* | `--kernel auto` selects the bundled `con-leche` when the toolchain matches, with bounded `--help` capability probe, SHA-256 allowlist/TOCTOU exec verification, and anti-poisoning CAS/CI keys (`turbo-lean-kernel-audit-v2`) | `kernel.rs`, `check.rs`, `pr_verify.rs`, `receipt.rs` | P9 | T1–T9 + M1–M8 | S |
 | **G2a** *RO* *(DONE: "G2a scout measurement")* | CAS replay hit rate on recorded edit sequences: build-only replay ran after Lake, skipped no work, and added 6 ms median (125 ms vs 119 ms) | bench script | M1 | number recorded | S |
 | **G2b** *(DONE)* | Replay on by default for warm `check`, or deleted: deleted only the dead build-only `--replay-cas-expr` flag (its replay path, telemetry and tests); `build --seed-shards` stays, as `action.yml` and `README.md` use it | `lake_build/build.rs` | G2a S2 | bench delta: +6 ms, so deleted | M |
 | **H2.3** | Parallel replay under the RAM budget | `zygote/worker.rs` (pool; partly `dispatch.rs`; shared with `S3b-E`/`S3b-M` — do not run in parallel) | P3 | bench scaling | M |
@@ -257,7 +257,7 @@ flowchart LR
 | Where | Says | Is |
 | :--- | :--- | :--- |
 | `GOALS.md` G2 Stage B | queued | landed in `#451`, `#452` |
-| `GOALS.md` G1, `OPEN_CHALLENGES` B1 | wiring `con-leche` into `--kernel` remains | wired as an external binary (`#448`, `#449`); `auto` is routed by PolicyGates to con-leche when `conLecheSupported` is true, but the current Rust resolver does not probe support for `auto`, so production `auto` currently resolves to standard; cache-key binding remains open |
+| `GOALS.md` G1, `OPEN_CHALLENGES` B1 | wiring `con-leche` into `--kernel` remains | wired as an external binary (`#448`, `#449`) and completed in **G1c**: `--kernel auto` probes exact `v4.35.0` toolchain, checkout boundary, SHA-256 pin/TOCTOU digest, and bounded `--help` capabilities, binding `con_leche_bin_digest` into `turbo-lean-kernel-audit-v2` CAS keys, CI action keys, and `schema_version = 2` receipts (zero TCB expansion) |
 | `OPEN_CHALLENGES` B1, B2 gates | the M2 / M3 theorems are discharged | they hold over the in-repo `"OLEN"` model, not real `.olean` (the root `README` says so) |
 | `GOALS.md` "Priority 0" | remaining | describes landed behaviour |
 | `GOALS.md` G5 | `CAbiEmit.lean` removed | file exists, 1,275 LOC |

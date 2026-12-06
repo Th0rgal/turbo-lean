@@ -181,13 +181,13 @@ def fourStepCustomSpec : AsyncCoroutineSpec := {
         cert.changed == false && d'.body == escapingClosureFrameDecl.body)
 
 -- 5. The verified kernel contract is registered and its emitted certificate verifies:
-#guard LeanNative.Proofs.isRegisteredTheorem verifiedAsyncStateMachineContract.theoremRef == true
+#guard LeanNative.Proofs.isRegisteredTheoremName verifiedAsyncStateMachineContract.theoremRef == true
 #guard LeanNative.Proofs.isRegisteredTheorem "LeanNative.Proofs.asyncStateMachinePass_sound" == true
 #guard (LeanNative.Proofs.verifySingleCert
   { passName := "AsyncStateMachine", declName := "d5_unbox_frame",
     inputHash := "h1", outputHash := "h2", changed := true,
     assurance := .verifiedKernelProof,
-    theoremRef := "LeanNative.Proofs.unregistered_fake_theorem", notes := "" }).1 == false
+    theoremRef := `LeanNative.Proofs.unregistered_fake_theorem, notes := "" }).1 == false
 
 #guard (let (d', cert) := asyncStateMachinePass.runDecl nonEscapingFrameDecl
         let optCert : LeanNative.Proofs.OptimizationCert := {

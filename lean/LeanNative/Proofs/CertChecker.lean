@@ -1,20 +1,85 @@
-import LeanNative.IR.Types
+import Lean.Data.Json
+import LeanNative.Backend.FastCheck
 import LeanNative.IR.AST
-import LeanNative.Spec
-import LeanNative.Semantics.Value
+import LeanNative.IR.Types
+import LeanNative.Proofs.AsyncStateMachineProofs
+import LeanNative.Proofs.ClosureADTProofs
+import LeanNative.Proofs.CostAutotuneSoundness
+import LeanNative.Proofs.H3.AccelCertSoundness
+import LeanNative.Proofs.H3.AccelRuleSoundness
+import LeanNative.Proofs.H3.ArrayBridge
+import LeanNative.Proofs.H3.ArrayBridgeA2
+import LeanNative.Proofs.H3.BaSigBridge
+import LeanNative.Proofs.H3.BaStrBridge
+import LeanNative.Proofs.H3.BoxedStruct
+import LeanNative.Proofs.H3.ByteArrayBridge
+import LeanNative.Proofs.H3.ClosureBridge
+import LeanNative.Proofs.H3.ClosureBridgeC1b
+import LeanNative.Proofs.H3.ClosureSig
+import LeanNative.Proofs.H3.CodeRewriteCertSoundness
+import LeanNative.Proofs.H3.ConvBaEmptyBridge
+import LeanNative.Proofs.H3.DecObjBaSetTagBridge
+import LeanNative.Proofs.H3.ExprDataBridge
+import LeanNative.Proofs.H3.HeapRcEquiv
+import LeanNative.Proofs.H3.HostedAllocBridge
+import LeanNative.Proofs.H3.HostedIoFsBridge
+import LeanNative.Proofs.H3.IntBridge
+import LeanNative.Proofs.H3.IntSoundness
+import LeanNative.Proofs.H3.LibClosure
+import LeanNative.Proofs.H3.MixHashBridge
+import LeanNative.Proofs.H3.NatBridge
+import LeanNative.Proofs.H3.NatSoundness
+import LeanNative.Proofs.H3.PanicBridge
+import LeanNative.Proofs.H3.PanicDefaultsBridge
+import LeanNative.Proofs.H3.PapClosed
+import LeanNative.Proofs.H3.PapLibBridge
+import LeanNative.Proofs.H3.PropSigBridge
+import LeanNative.Proofs.H3.PtrEqBridge
+import LeanNative.Proofs.H3.RcPairCancelSoundness
+import LeanNative.Proofs.H3.ReprNameBridge
+import LeanNative.Proofs.H3.SigC12Bridge
+import LeanNative.Proofs.H3.SignedGate
+import LeanNative.Proofs.H3.StrBridge
+import LeanNative.Proofs.H3.StrExtBridge
+import LeanNative.Proofs.H3.StrLitBridge
+import LeanNative.Proofs.KernelFusionProofs
+import LeanNative.Proofs.LoopOptProofs
+import LeanNative.Proofs.PeepholeProofs
+import LeanNative.Proofs.ProofRetentionProofs
+import LeanNative.Proofs.RealLCNFBridge.ArrA2Step
+import LeanNative.Proofs.RealLCNFBridge.BoxedWrapper
+import LeanNative.Proofs.RealLCNFBridge.ClosureStep
+import LeanNative.Proofs.RealLCNFBridge.CtorScalarCall
+import LeanNative.Proofs.RealLCNFBridge.JpTag
+import LeanNative.Proofs.RealLCNFBridge.Scalar
+import LeanNative.Proofs.RealLCNFBridge.StateInv
+import LeanNative.Proofs.RealLCNFBridgeProofs
+import LeanNative.Proofs.RewriteCert
+import LeanNative.Proofs.SliceViewProofs
+import LeanNative.Proofs.StochasticCertSoundness
+import LeanNative.Proofs.SuperoptSoundness
+import LeanNative.Proofs.SymbolicTV
+import LeanNative.Proofs.SymbolicTVCodeSoundness
+import LeanNative.Proofs.SymbolicTVRefinesSoundness
+import LeanNative.Proofs.SymbolicTVSoundness
 import LeanNative.Semantics.Eval
 import LeanNative.Semantics.Refinement
-import LeanNative.Proofs.PeepholeProofs
-import LeanNative.Proofs.LoopOptProofs
-import LeanNative.Proofs.SymbolicTV
+import LeanNative.Semantics.Value
+import LeanNative.Spec
+import LeanNative.Transform.AccelCatalog
+import LeanNative.Transform.AsyncStateMachine
+import LeanNative.Transform.EqSat
+import LeanNative.Transform.LoopSchedule
+import LeanNative.Transform.OwnershipRC
 
 namespace LeanNative.Proofs
 
+open Lean (Name Json)
 open LeanNative.IR
 open LeanNative.Semantics
 
 /-- Single transformation certificate recording input/output IR structural hashes,
-    the referenced formal theorem or validation rule, and the assurance level. -/
+    the referenced formal theorem or validation rule (`Lean.Name`), and the assurance level. -/
 structure OptimizationCert where
   passName   : String
   declName   : String
@@ -22,7 +87,7 @@ structure OptimizationCert where
   outputHash : String
   changed    : Bool := false
   assurance  : AssuranceLevel := .verifiedKernelProof
-  theoremRef : String
+  theoremRef : Name
   notes      : String := ""
   deriving Repr, DecidableEq, Inhabited, BEq
 
@@ -48,504 +113,1308 @@ structure ModuleCertReport where
   errors           : List String := []
   deriving Repr, DecidableEq, Inhabited, BEq
 
-/-- Registry of kernel-checked soundness theorems in `LeanNative.Proofs` and `LeanNative.Semantics`. -/
-def verifiedTheoremRegistry : List String :=
-  let proofs := [
-    "rewriteBinOpStep_sound", "rewriteSelectStep_sound", "rewriteScalarPeepholeStep_sound",
-    "rewriteScalarPeephole_sound", "rewriteLNIRExpr_sound", "evalExpr_optimizeExpr_eq",
-    "evalCode_rewriteCodePeephole_eq", "rewriteCodePeephole_refines", "evalBinOp_u256_and_self",
-    "evalBinOp_u256_or_self", "evalBinOp_u256_xor_zero", "evalBinOp_u256_or_zero",
-    "storageStore_load_same_sound", "storageStore_load_ne_sound", "evalBinOp_const_fold_sound",
-    "rewriteConstFoldStep_sound", "rewriteScalarVerified_sound", "uint64_mul_sixteen",
-    "uint64_mul_thirtytwo", "uint64_two_mul", "uint64_four_mul", "uint64_eight_mul",
-    "uint64_div_two", "uint64_div_four", "uint64_div_eight", "uint64_add_self_shl_one",
-    "uint64_add_assoc_const", "uint64_and_mask_coalesce", "uint64_or_mask_coalesce",
-    "uint64_xor_mask_coalesce", "uint64_mul_add_distrib_const", "evalScalarExpr_add_self_u64",
-    "evalScalarExpr_add_assoc_const_u64", "evalScalarExpr_and_mask_coalesce_u64",
-    "evalScalarExpr_or_mask_coalesce_u64", "evalScalarExpr_xor_mask_coalesce_u64",
-    "evalScalarExpr_mul_add_distrib_const_u64", "uint64_shr_shl_mask_collapse",
-    "evalScalarExpr_shr_shl_mask_collapse_u64", "evalScalarExpr_fma_fusion_u64",
-    "uint64_rotl_comm_or", "unboxTupleProj_sound", "unboxTupleProj0_sound",
-    "unboxTupleProj1_sound", "eval_unboxTupleSROA_refines", "unboxTupleLetChain_refines",
-    "unboxTupleLetChain1_refines", "unboxTupleDeadElim_refines", "hoistExclusivity_sound",
-    "eval_hoistExclusivity_refines", "hoistExclusivityPreheader_refines",
-    "unboxedLoopStep_sound", "unboxedLoopAccumulator_sim", "normSymExpr_constU64",
-    "normSymExpr_constBool", "normSymExpr_const_sound", "checkSingleSample_of_codeRefines",
-    "checkConcreteSamples_of_codeRefines", "sound_of_checkSingleSample_eq_true",
-    "symbolicTV_refl_sound", "validateTranslationDeclSound_of_passed",
-    "symEvalScalarRes_pureU64_sound", "normSymExpr_pureU64_denotes",
-    "symExecCode_pureU64_denotes", "symExecCode_pureU64_eval_eq",
-    "symExecCode_pureU64_codeRefines_on_u64Env",
-    "symbolicCodeRefinesAux_sound", "symbolicCodeRefines_sound",
-    "symbolicValidatedDeclOpt_sound",
-    "checkSuperoptScalarVerified_sound", "superoptScalarExprCore_sound",
-    "superoptScalarExpr_sound", "superoptCodeCore_sound", "superoptCode_sound",
-    "superoptDeclCore_sound", "superoptDecl_sound", "superoptModuleCore_sound",
-    "superoptModule_sound", "superoptModuleWithProfile_sound",
-    "applyExprRules_sound", "applyRewriteTable_sound",
-    "replaySteps_sound", "replayCert_sound", "replaySteps_isSome_iff", "replayCert_isSome_iff",
-    "replayCert_eq_none_of_oob", "rewriteCertRule_sound", "applyRewriteCertCode_sound",
-    "certifyScalarPair_sound", "applyCertifiedScalarRewrite_sound", "stochasticProposerGate_sound",
-    "applyCertToScalar_sound", "foldCertifiedScalars_sound", "scalarRefines_eval",
-    "scalarRefines_of_eval", "applyCertsToScalar_sound",
-    "applyCertifiedBundleCode_sound", "CodeRefines.seqFor_congr", "stochasticCert_kills_unsound_mutant",
-    "stochasticCert_strict_cost_improvement", "stochasticCert_nonvacuous_pipeline",
-    "scheduleStructuredLoop_sound", "applyLoopScheduleAux_refines",
-    "elideAndMutateRC_sound", "rewriteCodeVerified_refines", "rewriteLNIRExprVerified_sound",
-    "contractKernelScalar_sound", "specializeKernelCode_refines", "fuseMapScaleAddPair_algebra",
-    "fuseMapScaleAdd_loop_sound", "fuseParForKernels_sound", "fuseCustomScalar1_elem_sound",
-    "fuseCustomScalar1_bool_coerced_elem_sound",
-    "ctorTag_obj_sound", "ctorTag_tuple_sound", "ctorGetObj_sound", "lowerClosureAlloc_sound",
-    "specializeKnownClosure_sound", "lowerClosureSeqFor_step1_sound", "adtMatchArm_taken",
-    "adtMatchArm_fallthrough", "defunctionalizeClosure_sound", "lowerAdtMatch_sound",
-    "checkedSubSlice_valid", "checkedSubSlice_oob_rejects", "subSliceBounds_no_oob",
-    "lowerSliceGet_sound", "lowerSliceRawLoad_sound", "sliceFoldStep_sound",
-    "sliceFoldLoop_sound", "lowerSliceFold_sound",
-    "lowerRealLCNFCode_sound", "lowerRealLCNFDecl_sound",
-    "lowerLetStrLit_sound",
-    "lowerAsyncPollStep_ready_sound", "lowerAsyncPollStep_sound",
-    "lowerAsyncPollStep_arm1_sound", "lowerAsyncPollStep_spec_sound",
-    "lowerAsyncEventLoop_sound", "lowerAsyncEventLoop_threeStep_sound",
-    "lowerAsyncAwaitChain_sound", "asyncStateMachinePass_sound",
-    "checkNonEscapingAsync_rejects_closure", "asyncStateMachine_zeroAlloc_nonvacuous",
-    "elideMarkMtAndZeroRc_sound", "optimizeThreadLocalOwnershipRC_sound",
-    "elideBorrowedAndThreadLocalRC_sound",
-    "dischargeLocalExclusivity_refines",
-    "calibrateHardwareProfile_preserves_target", "meetsOnePercentE2EGain_iff",
-    "meetsOnePercentE2EGain_rejects_subthreshold",
-    "meetsCorpusGeomeanOnePercentGain_iff",
-    "meetsCorpusGeomeanOnePercentGain_rejects_summed_false_positive",
-    "superoptModuleWithCalibratedProfile_sound",
-    "superoptCodeSelective_sound",
-    "foldl_decls_mem_acc", "foldl_decls_refines",
-    "superoptDeclSelective_sound",
-    "superoptModuleSelective_sound",
-    "autotuneCodeWithAmdahl_sound", "autotuneCodeWithAmdahl_uncalibrated_preserves",
-    "autotuneDeclWithAmdahl_sound",
-    "autotuneSuperoptModule_sound", "costAutotune_amdahl_gate_nonvacuous", "ablateSitesLeaveOneOut_sound"
-  ]
-  let xform := [
-    "optimizeEqSatCode_sound", "applyLoopScheduleAux_refines",
-    "scheduleStructuredLoop_sound", "elideAndMutateRC_sound",
-    "evalSeqLoop_async_refines", "optimizeAsyncStateMachine_refines",
-    "elideMarkMtAndZeroRc_sound", "optimizeThreadLocalOwnershipRC_sound",
-    "elideBorrowedAndThreadLocalRC_sound"
-  ]
-  let sem := [
-    "ScalarExprEquiv.refl", "ScalarExprEquiv.symm", "ScalarExprEquiv.trans",
-    "ExprRefines.refl", "ExprRefines.trans", "ExprRefines.of_scalar_equiv",
-    "ExprRefines.scalar_eval", "ExprRefines.scalar_of_eval",
-    "ExprRefines.scalar_unaryOp_congr", "ExprRefines.scalar_binOp_congr",
-    "ExprRefines.scalar_select_congr", "ExprRefines.scalar_fma_congr",
-    "ExprEquiv.refl", "ExprEquiv.symm", "ExprEquiv.trans", "ExprEquiv.toRefines",
-    "CodeRefines.refl", "CodeRefines.trans", "CodeRefines.letBind_congr",
-    "CodeRefines.rawStore_congr", "CodeRefines.incRef_congr", "CodeRefines.decRef_congr",
-    "CodeRefines.ite_congr", "CodeRefines.parFor_congr",
-    "StorageMapBuffer.lookupSlot_writeSlot_same", "StorageMapBuffer.lookupSlot_writeSlot_ne",
-    "HeapState.storageLoad_after_storageStore_same", "HeapState.storageLoad_after_storageStore_ne"
-  ]
-  let spec := [
-    "e2e_gain_gate_sound", "insufficient_gain_rejects_e2e",
-    "untrusted_opt_plugin_tv_gate_sound", "untrusted_opt_plugin_code_refines",
-    "untrusted_opt_plugin_timeout_fallback", "untrusted_opt_plugin_reject_fallback",
-    "opt_pipeline_two_step_refines", "opt_pipeline_chain_refines",
-    "fastcheck_rejects_vacuous_precondition", "fastcheck_non_vacuous_tightness_law",
-    "c_abi_box_zero_eq_one", "c_abi_unbox_box_zero", "c_abi_unbox_box_one",
-    "pr_spec_pinning_blocks_spec_tampering", "pr_spec_pinning_blocks_test_tampering",
-    "pr_spec_pinning_blocks_forbidden_axioms", "pr_spec_pinning_gate_sound",
-    "meta_verified_contract_compose_sound", "meta_validator_rejects_semantic_mutants",
-    "meta_limb256_mul_lo_homomorphism", "meta_unbox_tuple_full_elim_sound",
-    "meta_double_shift_mask_and_fma_sound", "small_trip_prefers_cpu_simd",
-    "matrix_contraction_prefers_tpu_mxu", "federated_node_effective_cost_monotone_in_queue",
-    "composeAffineBudget_eval", "affine_step_budget_monotone",
-    "bootstrap_shift_step_budget_sound", "empirical_high_water_refutes_loose_bound",
-    "evalLoopStepBudget_monotone", "riscv_div_by_zero_spec", "zisk_csr_atomic_step_budget",
-    "evalPassChainBudget_cons", "sptLookup_insert_same", "pass_chain_two_passes_eval",
-    "spt_rom_fetch_deterministic", "mulDivDown_le_mulDivUp", "mulDivDown_zero_denom",
-    "fpga_lsc2_256bit_routing_sound", "mathlib_cert_lowering_gate_sound",
-    "native_decide_rejects_mathlib_cert_lowering", "cabi_slice_io_gate_sound",
-    "overflow_out_len_rejects_cabi_slice_io", "wave15_to_18_structural_gate_sound",
-    "unguarded_entry_rejects_wave15_to_18_opt"
-  ]
-  let ir := ["bitAnd_self", "bitOr_self", "bitXor_zero", "zero_bitXor", "bitOr_zero", "zero_bitOr"]
-  let fc := ["certifyCounterexample_no_false_positive", "substScalarExpr_nil",
-    "substSingleConstraint_sound", "propagatePrecondition_letBind_sound"]
-  let accelCert := ["strictSteps_sound", "strictSteps_replaySteps", "checkClaim_replayCert",
-    "checkClaim_sound", "acceptClaim_sound", "checkClaim_code_sound", "applyCheckedClaimCode_sound",
-    "applyCheckedClaimCode_eq_none", "strictSteps_eq_none_of_oob", "checkClaim_false_of_oob",
-    "checkClaim_false_of_noFire", "checkClaim_false_of_tgt", "checkClaim_iff",
-    "gateProposal_sound", "gateProposal_changed", "runAccelCode_sound", "runAccelCode_rejected_id"]
-  let accelRule := ["deepRewrite_sound", "deep_sound"]
-  let accel := ["firstMatch_sound"]
-  let strLit :=
-    [ "lowerRealLCNFDecl_sound_str"
-    , "lowerRealLCNFDecl_sound_str_oracle"
-    , "lowerRealLCNFDecl_sound_str_empty"
-    ]
-  let natStep := ["lowerLetBigNatLit_sound", "allocConstWordsPure_rel"]
-  let natBridge := ["lowerRealLCNFDecl_sound_nat", "lowerRealLCNFDecl_sound_nat_rt", "funcsRel_nat"]
-  let natBitwise := ["rtNatBin_sound", "rtNatBin_spec", "natShiftrFast_eq", "rtNatShiftr_spec",
-    "rtNatShiftl_spec", "rtNatLand_spec", "rtNatLor_spec", "rtNatLxor_spec", "rtNat_preserves_existing_rc"]
-  let arrBridge := ["lowerRealLCNFDecl_sound_arr", "lowerRealLCNFDecl_sound_arr_rt", "funcsRel_arr",
-    "lowerRealLCNFDecl_sound_nat_arr", "lowerRealLCNFDecl_sound_nat_arr_rt", "funcsRel_nat_arr"]
-  let closureStep := ["lowerClosureApply_sound", "lowerPap_sound"]
-  let closureBridge := ["lowerRealLCNFDecl_sound_closure", "lowerRealLCNFDecl_sound_closure_rt",
-    "funcsRel_closure", "lowerRealLCNFDecl_sound_nat_arr_closure", "lowerRealLCNFDecl_sound_nat_arr_closure_rt",
-    "funcsRel_nat_arr_closure"]
-  let boxedWrapper := [
-    "decRefVars_wrapBorrowDec", "decRefVars_wrapUnbox", "boxedWrapperBody_decRefVars",
-    "idxWhere_ge", "idxWhere_nodup", "mem_idxWhere", "decBox_decAfter_disjoint",
-    "boxedWrapperBody_decRef_nodup", "boxedWrapperBody_decs_borrowed",
-    "boxedWrapperBody_owned_not_dec", "boxClsOf_i64", "boxClsOf_usize", "boxClsOf_f64",
-    "boxClsOf_f32", "boxClsOf_i8", "boxClsOf_i16", "boxClsOf_i32", "boxClsOf_i1",
-    "wide_result_heap_boxed", "narrow_result_tagged", "wide_param_box_released",
-    "narrow_param_no_release", "boxedWrapperBody_tail", "mkBoxedWrapperDecl_params_length",
-    "boxedWrapper_call_args_length", "mkBoxedWrapperDecl_name", "mkBoxedWrapperDecl_decode",
-    "mkBoxedWrapperDecl_direct", "mkBoxedWrapperDecl_name_ne", "mkBoxedWrapperDecl?_some",
-    "mkBoxedWrapperDecl?_nil", "papTargetBase?_boxed_local", "papTargetBase?_boxed_external",
-    "papTargetEntry?_boxed_external", "papTargetEntry?_eq", "papTargetEntry?_boxed_alias",
-    "papTargetBase?_mem", "papTargetEntry?_inv", "papTargetEntry?_funId",
-    "papTargetEntry?_funId_lt", "papTargetEntry?_arity"
-  ]
-  let closureC1b := [
-    "lowerPapPure_arity", "lowerPapPure_saturated_rejected", "lowerPapPure_zero_arity_rejected",
-    "lowerPapPure_empty_ok", "allocClosureRaw_empty_ok", "allocClosureRaw_saturated_rejected",
-    "allocClosureRaw_zero_arity_rejected", "boxed_alias_enters_wrapper",
-    "boxed_entry_ne_unboxed", "funId_injective", "external_boxed_rejected",
-    "uint64_ofNat_boxed_rejected", "lowerRealLCNFDecl_sound_closure_c1b"
-  ]
-  let mixHashBridge := [
-    "funcsRel_or", "mixHashShim_not_builtin", "funcsRel_mixHash",
-    "lowerRealLCNFDecl_sound_mixHash", "mixHashSem_u64", "mixHashExact_eq",
-    "mixHashSem_obj_rejected", "mixHashSem_arity_rejected", "mixHash_r48_mutant_killed",
-    "mixHash_swap_mutant_killed", "mixHashExact_vec00", "mixHashExact_vecMax",
-    "mixHashSig_scalar", "mixHashCalleeShim_only"
-  ]
-  let strBridge := [
-    "strSym_shim_not_builtin", "strSym_find_shim", "strBridgeFuncTable_sym", "funcsRel_str",
-    "lowerRealLCNFDecl_sound_str_callee", "strSym_shim_ne_mixHash", "strBridgeFuncTable_shim",
-    "funcsRel_str_mix", "lowerRealLCNFDecl_sound_str_mix", "strMixBridgeFuncTable_shim",
-    "natArrClosureBridgeFuncTable_none_of", "notOldShim_str", "notOldShim_mix",
-    "natArrClosureBridgeFuncTable_str_none", "natArrClosureBridgeFuncTable_mix_none",
-    "funcsRel_rt", "lowerRealLCNFDecl_sound_rt_all", "strCalleeRetTy_utf8ByteSize",
-    "strCalleeRetTy_length", "utf8ByteSize_i64_mutant_rejected", "strCalleeRetTy_decEq",
-    "strBoxNat_small", "strBoxNat_big_rejected", "strSigBorrows_append",
-    "append_owned_mutant_rejected", "append_admitted", "str_leanBody_reason_rejected",
-    "str_unknown_rejected", "strCalleeAdmit_shim"
-  ]
-  let libClosure := [
-    "libSymbol_head", "ne_of_head?", "libSymbol_ne_stock", "libSymbol_ne_lean",
-    "libSymbol_not_builtin", "stock_symbol_mutant_killed", "libCalleeAdmit_iff",
-    "implementedBy_not_admitted", "extern_not_admitted", "libCalleeAdmit_noForeign",
-    "libClosureAccepts_sound", "implementedBy_member_rejected", "unlowered_member_rejected",
-    "open_closure_rejected", "transitive_mutant_killed", "libCopyMetadata_fresh",
-    "closed_copy_not_global", "moduleCallees_lib", "lowerRealLCNFDecl_sound_lib",
-    "moduleFuncTableWith_isSome_name", "lowerRealLCNFModule_names", "funcsRel_libRec",
-    "lowerRealLCNFDecl_sound_lib_over", "shim_find_none", "rtPrefix_head",
-    "rtBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt"
-  ]
-  let ptrEqBridge := [
-    "ptrEqShim_not_builtin", "funcsRel_ptrEq", "lowerRealLCNFDecl_sound_ptrEq", "notOldShim_ptrEq",
-    "strSym_shim_ne_ptrEq", "mixHashShim_ne_ptrEq", "libSymbol_ne_ptrEq", "rtBridgeFuncTable_ptrEq_none",
-    "funcsRel_rt_ptrEq", "lowerRealLCNFDecl_sound_rt_ptrEq", "rtPtrBridgeFuncTable_lib_none",
-    "lowerRealLCNFDecl_sound_lib_rt_ptrEq", "ptrEqSem_same", "ptrEqSem_distinct", "ptrEqSem_u64",
-    "ptrEqSem_obj_scalar", "ptrEqSem_arity_rejected", "ptrEqSem_unit_rejected", "ptrEq_const_mutant_killed",
-    "ptrEqSig_borrowed", "ptrEqCalleeShim_only", "ptrAddrUnsafe_not_ptrEqCallee", "ptrAddrOf?_some",
-    "decEqOf?_some", "decEqOf?_non_decEq", "decEqOf?_arity", "fuseTriple?_some", "fuseTriple?_escape_left",
-    "fuseTriple?_escape_right", "fuseTriple?_non_decEq", "fuseTriple?_callee"]
-  let baBridge := [
-    "baSym_shim_not_builtin", "baSym_find_shim", "baBridgeFuncTable_sym", "baBridgeFuncTable_shim",
-    "funcsRel_ba", "lowerRealLCNFDecl_sound_ba", "natArrBridgeFuncTable_ba_none", "funcsRel_nat_arr_ba",
-    "lowerRealLCNFDecl_sound_nat_arr_ba", "rtPtrBridgeFuncTable_ba_none", "funcsRel_rt_ba",
-    "lowerRealLCNFDecl_sound_rt_ba", "rtBaBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_ba",
-    "ba_pure", "readBytes_byte", "readBytes_freed", "baSize_spec", "baUsize_spec", "baGet_spec", "baGet_oob",
-    "baGet_bigNat_rejected", "baUget_spec", "baSym_syms", "baSym_sigs", "baLCNF_closed",
-    "baCallArity_erased_rejected"]
-  let signedGate := [
-    "codeSignedLocal_let", "codeSignedLocal_let_type", "codeSignedLocal_let_callee",
-    "codeSignedLocal_cont", "codeSignedLocal_cases", "codeSignedLocal_alt", "codeSignedLocal_jp",
-    "codeSignedLocal_fun", "codeSignedLocal_unreach", "letDeclSignedLocal_mono", "codeSignedLocal_mono",
-    "letDeclSignedLocal_congr", "codeSignedLocal_callee_congr"]
-  let intSound := [
-    "intHalf_cases", "intHalf_pos", "intPayloadMod_le", "isSmallInt_iff",
-    "intPayload_lt", "intPayload_le_maxSmallNat", "intOfPayload_intPayload", "intPayload_ofNat",
-    "intPayload_injective", "intSmallWord_neg_one_lp64", "intSmallWord_neg_one_ilp32", "isTaggedScalarWord_intSmallWord",
-    "untagSmallWord_intSmallWord", "intMPZFields_nonneg", "intMPZFields_neg", "decodeMPZInt_limbs",
-    "decodeMPZInt_neg", "decodeMPZInt_intMPZFields", "encodeInt_small", "encodeInt_preserves_bounded",
-    "encodeInt_extends", "encodeInt_represents", "decodeInt_of_represents", "decodeInt_encodeInt",
-    "valRepresentsInt_unique", "valRepresentsInt_mono", "valRepresentsInt_wfField", "intSmallWord_ofNat",
-    "isSmallInt_ofNat", "ofNat_represents", "ofNat_bigNat_same_ptr", "ofNat_small_same_word",
-    "ofNat_allocates", "rtIntBin_sound", "rtIntAdd_sound", "rtIntSub_sound",
-    "rtIntCmp_sound", "rtIntDecEq_sound", "rtIntDecLt_sound", "rtIntDecLe_sound",
-    "intSmallWord_order_not_signed", "int_cmp_pure", "decodeNat_rejects_negInt", "int_small_rc_noop",
-    "intSym_all_sym_nodup", "intSym_all_shim_nodup", "intSym_disjoint_base", "intSym_disjoint_nat",
-    "intSym_sigs", "intSym_syms", "int_entries_no_unique"]
-  let intBridge := [
-    "intSym_shim_not_builtin", "intSym_find_shim", "intBridgeFuncTable_sym", "intBridgeFuncTable_shim",
-    "funcsRel_int", "lowerRealLCNFDecl_sound_int", "natArrBaBridgeFuncTable_int_none", "funcsRel_nat_arr_ba_int",
-    "lowerRealLCNFDecl_sound_nat_arr_ba_int", "rtBaBridgeFuncTable_int_none", "funcsRel_rt_int", "lowerRealLCNFDecl_sound_rt_int",
-    "rtIntBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_int", "intLCNF_closed", "intLCNF_shims",
-    "intCallArity_exact"]
-  let reprNameBridge := [
-    "rnSym_shim_not_builtin", "rnSym_find_shim", "rnBridgeFuncTable_sym", "rnBridgeFuncTable_shim",
-    "funcsRel_rn", "lowerRealLCNFDecl_sound_rn", "rtIntBridgeFuncTable_rn_none", "funcsRel_rt_rn",
-    "lowerRealLCNFDecl_sound_rt_rn", "rtRnBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_rn",
-    "rnLCNF_closed", "rnLCNF_shims", "rnCallArity_exact", "rn_ownership_mutant_rejected",
-    "rn_symbol_mutant_rejected", "rn_admit_exact", "nbits_ilp32", "nbits_lp64", "natPow_spec",
-    "natPow_small_pure", "natPow_huge_rejected", "nameEq_spec", "nameEq_pure", "nameEq_anonymous",
-    "stringOfUSize_spec"]
-  let convBaEmptyBridge := [
-    "cbSym_shim_not_builtin", "cbSym_find_shim", "cbBridgeFuncTable_sym", "cbBridgeFuncTable_shim",
-    "funcsRel_cb", "lowerRealLCNFDecl_sound_cb", "rtRnBridgeFuncTable_cb_none", "funcsRel_rt_cb",
-    "lowerRealLCNFDecl_sound_rt_cb", "rtCbBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_cb",
-    "cbLCNF_closed", "cbLCNF_shims", "cbCallArity_exact", "cb_ownership_mutant_rejected",
-    "cb_symbol_mutant_rejected", "cb_admit_exact", "uintToNat_spec", "uintToNat_small",
-    "uintToNat_range_rejected", "uint8ToNat_bounds", "uint32ToNat_max", "uintToNat_pure", "mkEmpty_spec",
-    "allocEmptySArray_buffer", "mkEmpty_nonscalar_rejected", "byteArrayEmpty_eq", "byteArrayEmpty_spec"]
-  let panicBridge := [
-    "panicSym_shim_not_builtin", "panicSym_find_shim", "panicBridgeFuncTable_sym",
-    "panicBridgeFuncTable_shim", "funcsRel_panic", "lowerRealLCNFDecl_sound_panic",
-    "rtCbBridgeFuncTable_panic_none", "funcsRel_rt_panic", "lowerRealLCNFDecl_sound_rt_panic",
-    "rtPanicBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_panic", "panic_localCallArgs_runtime",
-    "panic_localCallArgs_of_not_drop", "panicLCNF_closed", "panicLCNF_shim", "panicSig",
-    "panicCallArity_exact", "panic_ownership_mutant_rejected", "panic_symbol_mutant_rejected",
-    "panic_admit_exact", "panicRetTy_scalar_rejected", "panicFn_obj_spec", "panicFn_scalar_spec",
-    "panicFn_returns_default", "panicFn_inc_default", "panicFn_bad_default_rejected",
-    "panicFn_bad_msg_rejected", "panicFn_arity_rejected"]
-  let exprDataBridge := [
-    "exprDataSym_shim_not_builtin", "exprDataSym_find_shim", "exprDataBridgeFuncTable_sym",
-    "exprDataBridgeFuncTable_shim", "funcsRel_exprdata", "lowerRealLCNFDecl_sound_exprdata",
-    "rtPanicBridgeFuncTable_exprdata_none", "funcsRel_rt_exprdata", "lowerRealLCNFDecl_sound_rt_exprdata",
-    "rtExprDataBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_exprdata", "exprDataLCNF_closed",
-    "exprDataLCNF_shims", "exprDataSig", "exprDataCallArity_exact", "exprData_ownership_mutant_rejected",
-    "exprData_symbol_mutant_rejected", "exprData_admit_exact", "exprMkData_spec", "levelMkData_spec",
-    "exprMkAppData_spec", "exprData_pure", "edFlag_le_one", "ed_bit_hi", "ed_mask_bit", "ed_m32", "ed_m255",
-    "ed_m1", "ed_mflags", "ed_toNat_le_one", "exprMkData_fields", "levelMkData_fields", "ed_app_mid",
-    "exprMkAppData_depth", "exprMkData_range_rejected", "exprMkData_nonscalar_rejected",
-    "exprMkData_flag_rejected", "levelMkData_range_rejected", "levelMkData_nonscalar_rejected",
-    "exprData_arity_rejected"]
-  let baSigBridge := [
-    "baSlot_not_allowBoxed", "baSlot_embedded", "baSlot_ret", "baSlot_embedded_targets",
-    "baSlot_floatArray", "baSlot_hosted_param", "sigSlotClass_ba_branch_gated",
-    "slot_class_ba_only_deviation", "slot_class_loose_unchanged", "recover_ba_not_stage1D",
-    "recover_ba_embedded", "recover_ba_stage1D_hosted", "recover_floatArray", "recover_unboxed_kept",
-    "aux_ba_param_obj", "aux_ba_branch_needs_obj", "aux_ba_branch_not_ret",
-    "baParamAdmit_owned_rejected", "baParamAdmit_borrowed", "baParam_unboxed", "baParam_not_ba",
-    "baParam_none", "baBorrowOnly_dec_rejected", "baBorrowOnly_inc_rejected",
-    "baBorrowOnly_return_rejected", "baEscapes_ctor", "baEscapes_pap", "baEscapes_fvar",
-    "baEscapes_fap", "baTrackLet_fap", "baBorrowOnly_zero",
-    "baMay_zero", "baMay_byteArray", "baMay_lcAny", "baMay_lcErased", "baMay_bvar", "baMay_fvar",
-    "baMay_forall", "baMay_ground", "calleeRet_none", "baTrackLet_oproj", "baTrackLet_fvar_app"]
-  let propSigBridge := [
-    "propSlot_iff", "propSlot_not_allowBoxed", "propSlot_ret", "slot_prop_admit",
-    "slot_prop_never_heap", "slot_class_loose_prop", "slot_class_eq_s27_or_prop",
-    "slot_class_eq_s27_of_not_prop", "slot_class_boxed_off_s27", "slot_class_ret_s27",
-    "signature_class_boxed_off_s21", "declQualifies_eq_s21", "exported_unchanged", "propSlot_sort",
-    "propSlot_bvar_head", "returnsProp_succ", "propSlot_type_former"]
-  let papLibBridge := [
-    "papTargetFunId?_local_stable", "papTargetEntryWithExt?_local_eq",
-    "papTargetEntryWithExt?_nil_ext", "papTargetFunIdAt?_range", "papTargetFunId?_range",
-    "papTargetFunIdAt?_injective", "papTargetFunId?_injective",
-    "papTargetFunIdAt?_copy_eq_root", "papTargetEntryWithExtAt?_copy_eq_root",
-    "papTargetFunIdAt?_copy_ge_localBase", "papTargetFunIdAt?_shim_indep_lib",
-    "papTargetEntryWithExt?_inv", "papTargetEntryWithExt?_injective",
-    "papTargetEntryWithExt?_boxed_alias_lib", "papTargetEntryWithExt?_boxed_alias_shim",
-    "papZeroErasedShimTable_nodup", "papZeroErasedShim_excludes_ofNatLT",
-    "papZeroErasedShim_excludes_erasedDrop", "papZeroErasedShim_excludes_ptrEq_and_zero_unit",
-    "papZeroErasedShim_excludes_io_and_extern", "papZeroErasedShim_admits_nat_core",
-    "papShimParamTysOk_rejects_unit", "papShimParamTysOk_rejects_nil",
-    "isByteArrayParamExpr_zero", "isByteArrayParamExpr_byteArray",
-    "papTargetNoBaParam_none_none", "papTargetNoBaParam_mono_ba_rejected",
-    "papTargetNoBaParam_kernel_ba_rejected", "papTargetNoBaParam_arity_mismatch_rejected",
-    "collectLibRootCallees_closures_off", "stripBoxedSuffix_boxed",
-    "papTargetEntryWithExt?_arity_bounds", "papTargetEntryWithExt?_zero_arity_rejected",
-    "papTargetEntryWithExt?_over_max_arity_rejected", "papLib_saturated_rejected"]
-  let panicDefaultsBridge := [
-    "panicNullaryShim_not_builtin", "funcsRel_panicNullary", "lowerRealLCNFDecl_sound_panicNullary",
-    "rtExprDataBridgeFuncTable_panicNullary_none", "funcsRel_rt_panicNullary",
-    "lowerRealLCNFDecl_sound_rt_panicNullary", "libSymbol_ne_panicNullary",
-    "rtPanicNullaryBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_panicNullary",
-    "panicNullaryCallee_closed", "panicNullarySig_borrows", "panicNullary_symbol_mutant_rejected",
-    "panicNullary_ownership_mutant_rejected", "panicFnNullary_spec", "panicFnNullary_nonzero_rejected",
-    "panicFnNullary_obj_rejected", "panicFnNullary_bad_msg_rejected", "panicFnNullary_arity_rejected",
-    "panicFnNullary_returns_zero", "panicNullaryCtorOk_iff", "isNullaryZeroCtor_cidx_pos",
-    "isNullaryZeroCtor_args", "isNullaryZeroCtor_box", "isNullaryZeroCtor_fap", "isNullaryZeroCtor_fvar",
-    "fusePanicLet?_some", "fusePanicLet?_unrecorded", "fusePanicLet?_other_callee", "fusePanicLet?_arity",
-    "panicObjDefault_admits", "panicObjDefault_box_rejected", "panicObjDefault_nullary_rejected",
-    "panicObjDefault_nat_proj_rejected"]
-  let decObjBaSetTagBridge := [
-    "llvm_hosted_declares_dec_ref_cold", "llvm_hosted_dec_obj_checks_tag_243",
-    "llvm_hosted_dec_obj_restores_rc_one", "llvm_freestanding_no_dec_obj_or_cold",
-    "setActiveCtorOpt_none_clears_both", "lowerSetTag_crossType_clears_activeCtor",
-    "lowerSetTag_nonHeap_rejected", "baSlot_hosted_ret", "baSlot_embedded_ret_rejected",
-    "baSlot_allowBoxed_false_ret_rejected", "aux_ba_ret_obj", "aux_ba_ret_arm64_obj",
-    "aux_ba_param_still_false", "stage1DQualifies_ba_ret_vs_param"]
-  let baStrBridge := [
-    "baStrSym_shim_not_builtin", "baStrSym_find_shim", "baStrBridgeFuncTable_sym",
-    "baStrBridgeFuncTable_shim", "funcsRel_bastr", "lowerRealLCNFDecl_sound_bastr",
-    "rtPanicNullaryBridgeFuncTable_bastr_none", "funcsRel_rt_bastr",
-    "lowerRealLCNFDecl_sound_rt_bastr", "libSymbol_ne_baStr", "rtBaStrBridgeFuncTable_lib_none",
-    "lowerRealLCNFDecl_sound_lib_rt_bastr", "baStrLCNF_closed", "baStrLCNF_shims",
-    "baStr_copySlice_borrows_exact", "baStr_ownership_mutant_rejected",
-    "baStr_symbol_mutant_rejected", "baStr_trailing_proof_required", "baStr_admit_exact",
-    "baStr_posNext_retTy_tagged", "baStr_sliceGuard_needsBoxedBa", "baStr_readOnly_pure",
-    "baStr_byteArrayIsEmpty_spec", "baStr_byteArraySet_oob_unchanged",
-    "baStr_stringFromUtf8Unchecked_invalid_rejected", "baStr_stringUtf8NextFast_tagged",
-    "baStr_arity_rejected"]
-  let sigC12Bridge := [
-    "hiddenClosure_array_false", "isBoxedSigSlot_array_loose", "isBoxedSigSlot_floatArray_false",
-    "isPropTypeFormer_prop_vs_sortParam", "genericErased_sortParam_false",
-    "genericErased_propParam_true", "exprMentionsBVarInRange_earlier_field",
-    "hiddenClosure_singleField_bvar_rejected",
-    "hiddenClosure_singleField_unwrap_recurses", "decidable_i1_not_boxed_and_bareScalar",
-    "bareScalarSlot_unit_false", "bareScalarSlot_tuple_false", "looseScalarSlot_boxed_off",
-    "slot_loose_decidable_admit", "slot_loose_bareScalar_admit", "slot_boxed_off_unchanged_s34",
-    "declQualifies_unchanged_s34", "singleCtorBoxedAdmit_iff",
-    "singleCtorBoxedAdmit_zeroField_rejected", "singleCtorBoxedAdmit_multiCtor_rejected",
-    "singleCtorBoxedAdmit_guards_rejected", "layoutOprojFieldIndex_shifted",
-    "layoutOprojFieldIndex_empty_none", "arrayReadArgIndex_exact"]
-  let strExtBridge := [
-    "strExtSym_shim_not_builtin", "strExtSym_find_shim", "strExtBridgeFuncTable_sym",
-    "strExtBridgeFuncTable_shim", "funcsRel_strext", "lowerRealLCNFDecl_sound_strext",
-    "rtBaStrBridgeFuncTable_strext_none", "funcsRel_rt_strext",
-    "lowerRealLCNFDecl_sound_rt_strext", "libSymbol_ne_strExt", "rtStrExtBridgeFuncTable_lib_none",
-    "lowerRealLCNFDecl_sound_lib_rt_strext", "strExtLCNF_closed", "strExtLCNF_shims",
-    "strExt_ownership_mutant_rejected", "strExt_symbol_mutant_rejected",
-    "strExt_erased_shape_required", "strExt_admit_exact", "strExt_hosted_and_slice_guards",
-    "strExt_retTy_exact", "strExt_readOnly_pure", "strExt_byteArrayGet_oob_zero",
-    "strExt_arrayGet_bad_default_rejected", "strExt_ctorFieldTypeAt_rejects_loose",
-    "strExt_arrayReadArgIndex_arrayGet", "strExt_arity_rejected"]
-  let hostedAllocBridge := [
-    "hostedAlloc_extern_decls_exact", "allocRaw_checks_both_and_aborts_mismatch",
-    "freeObj_64_checks_both_and_aborts_mismatch", "freeObj_ilp32_uses_free_only",
-    "allocCtor_64_prio1_checks_free_object", "allocCtor_64_fallback_align8_zero_tail_and_cs_sz",
-    "allocCtor_ilp32_uses_malloc32", "rcAdtLLVMLeafExpr_allocCtor_iff",
-    "rcAdtLLVMLeafExpr_rejects_tag_244", "rcAdtLLVMLeafExpr_rejects_scalars_1024",
-    "rcAdtLLVMLeafExpr_accepts_max_boundary", "freestanding_no_hosted_alloc_decls"]
-  let hostedIoFsBridge := [
-    "hostedIoFsSym_shim_not_builtin", "hostedIoFsSym_find_shim", "hostedIoFsBridgeFuncTable_sym",
-    "hostedIoFsBridgeFuncTable_shim", "funcsRel_hostedIoFs", "lowerRealLCNFDecl_sound_hostedIoFs",
-    "rtStrExtBridgeFuncTable_hostedIoFs_none", "funcsRel_rt_hostedIoFs",
-    "lowerRealLCNFDecl_sound_rt_hostedIoFs", "libSymbol_ne_hostedIoFs",
-    "rtHostedIoFsBridgeFuncTable_lib_none", "lowerRealLCNFDecl_sound_lib_rt_hostedIoFs",
-    "hostedIoFsLCNF_closed", "hostedIoFsLCNF_shims", "hostedIoFs_freestanding_excluded",
-    "hostedIoFs_ownership_mutant_rejected", "hostedIoFs_symbol_mutant_rejected",
-    "hostedIoFs_erased_shape_required", "hostedIoFs_admit_exact", "hostedIoFs_retTy_exact",
-    "hostedIoFs_realPath_consumes_owned", "hostedIoFs_arity_rejected",
-    "stage1DExportForeignAllowed_spec", "boxedWrapper_dropUnitArgs_false_unchanged",
-    "boxedWrapper_dropUnitArgs_preserves_arity_and_guards",
-    "boxedWrapper_realPath_and_handleRead_exact", "papTargetFunIdWithHostedAt_tier3_disjoint"]
-  let boxedStruct := [
-    "boxed_not_trivial", "boxed_struct_safe", "boxed_struct_nonrec", "boxed_struct_index_free",
-    "boxed_struct_single_ctor", "boxed_struct_nonbuiltin", "loose_bvar_not_hidden_closure",
-    "loose_bvar_boxed", "one_field_still_closure", "one_field_loose_still_closure",
-    "prop_field_leaves_one_still_closure", "recursive_or_indexed_stays_closure",
-    "zero_ctor_stays_closure", "zero_field_stays_closure", "closed_unreadable_stays_closure",
-    "relevant_field_fuel_zero_false", "opaque_field_not_relevant", "axiom_field_not_relevant",
-    "defn_to_sort_not_relevant", "sort_alias_field_leaves_one_still_closure"]
-  let closureSig := [
-    "slot_class_eq_s21", "slot_class_closures_off", "slot_class_boxed_off",
-    "signature_class_eq_s21", "exported_never_stage1D", "fuel_zero_unknown", "known_slot_boxed",
-    "known_slot_unsigned", "signed_not_known", "non_boxed_not_known", "sort_not_known",
-    "erased_codomain_not_closure", "indexed_not_closure", "multi_or_zero_field_not_closure",
-    "opaque_unknown", "missing_unknown", "forall_known", "bvar_app_known",
-    "slot_admits_loose_known", "slot_admits_closed_known", "loose_slot_closures_off",
-    "loose_slot_boxed_off"]
-  let papClosed := [
-    "peelForallN_zero", "peelForallN_succ_forall", "peelForallN_succ_non_forall",
-    "peelForallN_curried_preserves_arrow", "impure_closure_obj_of_object",
-    "impure_closure_obj_of_tobject", "impure_non_obj_not_closure_obj",
-    "aux_slot_closure_rejected_when_closures_off",
-    "aux_slot_closure_rejected_when_impure_not_obj",
-    "aux_slot_closure_admitted_when_enabled", "aux_slot_slice_rejected",
-    "aux_slot_tuple_rejected", "aux_sig_arity_mismatch_none", "aux_sig_peel_none_rejects",
-    "aux_sig_closed_closure_admitted", "aux_sig_closed_closure_rejected_off",
-    "aux_sig_closed_closure_rejected_non_obj", "aux_sig_param_none_rejects",
-    "stage1DQualifies_none_false", "aux_slot_eq_s22_of_non_closure",
-    "aux_sig_eq_s22_of_non_closure"]
-  let sharedDefault := [
-    "getExcluded_filter_ne", "getExcluded_filter_self", "getExcluded_addExcluded", "getExcluded_congr",
-    "getExcluded_allocFresh", "defaultState_fields", "StMono_defaultState", "bridgeInv_addExcluded",
-    "ctorAltNo_env_inv", "default_env_inv", "funcsRel_ctorAltNo", "funcsRel_defaultEnv"]
-  let arrA2Step := ["lowerArrA2Call_sound", "localCallArgs_arr_length"]
-  let arrA2Bridge := ["lowerRealLCNFDecl_sound_nat_arr_a2", "arrA2_shim", "arrCalleesWF_of_shims"]
-  let arrA3Bridge := [
-    "arrA3_lcnf", "arrA3_shim", "arrA3_sigs", "arrA3_arity", "arrA3_erased_arity_rejected",
-    "rt_propagateMark_excl", "rt_propagateMark_shared_preserves", "rt_markLinear_excl",
-    "rt_markLinear_shared_cow",
-    "rt_toList_empty_excl", "rt_arrayMk_nil", "rt_isExclusiveObj_excl",
-    "rt_isExclusiveObj_shared", "rt_isExclusiveObj_uaf", "lowerRealLCNFDecl_sound_nat_arr_a3",
-    "mutantPropagateMarkConsumeSrc_killed", "mutantMarkLinearIdentity_killed",
-    "arrA3_toList_arrayMk_roundtrip", "arrA3_isExclusiveObj_witness"
-  ]
-  (proofs.map ("LeanNative.Proofs." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.PeepholeProofs." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.LoopOptProofs." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTV." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVUnarySoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVBinOpSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVCodeHelpers." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVCodeSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVRefinesCtxSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVRefinesDeadSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SymbolicTVRefinesSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SuperoptHelpersSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.SuperoptSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.StochasticCertSoundness." ++ ·)) ++
-  (proofs.map ("LeanNative.Proofs.CostAutotuneSoundness." ++ ·)) ++
-  (xform.map ("LeanNative.Transform." ++ ·)) ++
-  (sem.map ("LeanNative.Semantics." ++ ·)) ++
-  (spec.map ("LeanNative.Spec." ++ ·)) ++
-  (ir.map ("LeanNative.IR.UInt256." ++ ·)) ++
-  (fc.map ("LeanNative.Backend.FastCheck." ++ ·)) ++
-  (accelCert.map ("LeanNative.Proofs.H3.AccelCertSoundness." ++ ·)) ++
-  (accelRule.map ("LeanNative.Proofs.H3.AccelRuleSoundness." ++ ·)) ++
-  (accel.map ("LeanNative.Transform.Accel." ++ ·)) ++
-  (strLit.map ("LeanNative.Proofs.H3.StrLit." ++ ·)) ++
-  (natStep.map ("LeanNative.Proofs." ++ ·)) ++
-  (natBridge.map ("LeanNative.Proofs.H3.NatBridge." ++ ·)) ++
-  (natBitwise.map ("LeanNative.Proofs.H3.Nat." ++ ·)) ++
-  (arrBridge.map ("LeanNative.Proofs.H3.ArrayBridge." ++ ·)) ++
-  (closureStep.map ("LeanNative.Proofs." ++ ·)) ++
-  (closureBridge.map ("LeanNative.Proofs.H3.ClosureBridge." ++ ·)) ++
-  (arrA2Step.map ("LeanNative.Proofs." ++ ·)) ++
-  (arrA2Bridge.map ("LeanNative.Proofs.H3.ArrayBridgeA2." ++ ·)) ++
-  (arrA3Bridge.map ("LeanNative.Proofs.H3.ArrayBridge." ++ ·)) ++
-  (boxedWrapper.map ("LeanNative.Proofs.RealLCNFBridge.BoxedWrapper." ++ ·)) ++
-  (closureC1b.map ("LeanNative.Proofs.H3.ClosureBridgeC1b." ++ ·)) ++
-  (mixHashBridge.map ("LeanNative.Proofs.H3.MixHashBridge." ++ ·)) ++
-  (strBridge.map ("LeanNative.Proofs.H3.StrBridge." ++ ·)) ++
-  (libClosure.map ("LeanNative.Proofs.H3.LibClosure." ++ ·)) ++
-  (ptrEqBridge.map ("LeanNative.Proofs.H3.PtrEqBridge." ++ ·)) ++
-  (baBridge.map ("LeanNative.Proofs.H3.ByteArrayBridge." ++ ·)) ++
-  (signedGate.map ("LeanNative.Proofs.H3.SignedGate." ++ ·)) ++
-  (boxedStruct.map ("LeanNative.Proofs.H3.BoxedStruct." ++ ·)) ++
-  (closureSig.map ("LeanNative.Proofs.H3.ClosureSig." ++ ·)) ++
-  (papClosed.map ("LeanNative.Proofs.H3.PapClosed." ++ ·)) ++
-  (intSound.map ("LeanNative.Proofs.H3.Int." ++ ·)) ++
-  (intBridge.map ("LeanNative.Proofs.H3.IntBridge." ++ ·)) ++
-  (reprNameBridge.map ("LeanNative.Proofs.H3.ReprNameBridge." ++ ·)) ++
-  (convBaEmptyBridge.map ("LeanNative.Proofs.H3.ConvBaEmptyBridge." ++ ·)) ++
-  (panicBridge.map ("LeanNative.Proofs.H3.PanicBridge." ++ ·)) ++
-  (exprDataBridge.map ("LeanNative.Proofs.H3.ExprDataBridge." ++ ·)) ++
-  (baSigBridge.map ("LeanNative.Proofs.H3.BaSigBridge." ++ ·)) ++
-  (propSigBridge.map ("LeanNative.Proofs.H3.PropSigBridge." ++ ·)) ++
-  (papLibBridge.map ("LeanNative.Proofs.H3.PapLibBridge." ++ ·)) ++
-  (panicDefaultsBridge.map ("LeanNative.Proofs.H3.PanicDefaultsBridge." ++ ·)) ++
-  (decObjBaSetTagBridge.map ("LeanNative.Proofs.H3.DecObjBaSetTagBridge." ++ ·)) ++
-  (baStrBridge.map ("LeanNative.Proofs.H3.BaStrBridge." ++ ·)) ++
-  (sigC12Bridge.map ("LeanNative.Proofs.H3.SigC12Bridge." ++ ·)) ++
-  (strExtBridge.map ("LeanNative.Proofs.H3.StrExtBridge." ++ ·)) ++
-  (hostedAllocBridge.map ("LeanNative.Proofs.H3.HostedAllocBridge." ++ ·)) ++
-  (hostedIoFsBridge.map ("LeanNative.Proofs.H3.HostedIoFsBridge." ++ ·)) ++
-  (sharedDefault.map ("LeanNative.Proofs." ++ ·))
+/-! ## Elaboration-Checked Theorem & Validator Registries (`G4-T1`)
 
-/-- Check whether `thmName` is a registered kernel-checked theorem in `LeanNative.Proofs`. -/
-def isRegisteredTheorem (thmName : String) : Bool :=
+Every entry in `verifiedTheoremRegistry` is an elaboration-checked `Lean.Name` literal
+(double-backtick `` ``... ``), so typos or stale namespaces fail to compile at elaboration time.
+`Tests/TheoremRefResolveTests.lean` additionally verifies in-kernel that 100% of registered
+`Name`s resolve to `ConstantInfo.thmInfo` declarations (0 non-theorem `def`/`abbrev` aliases,
+0 dangling names) and are covered by `AxiomAudit.auditedTheoremNames` with 0 `sorryAx`. -/
+
+private def verifiedTheoremChunk00 : List Name :=
+  [ ``LeanNative.Proofs.rewriteBinOpStep_sound
+  , ``LeanNative.Proofs.rewriteSelectStep_sound
+  , ``LeanNative.Proofs.rewriteScalarPeepholeStep_sound
+  , ``LeanNative.Proofs.rewriteScalarPeephole_sound
+  , ``LeanNative.Proofs.rewriteLNIRExpr_sound
+  , ``LeanNative.Proofs.evalExpr_optimizeExpr_eq
+  , ``LeanNative.Proofs.evalCode_rewriteCodePeephole_eq
+  , ``LeanNative.Proofs.rewriteCodePeephole_refines
+  , ``LeanNative.Proofs.evalBinOp_u256_and_self
+  , ``LeanNative.Proofs.evalBinOp_u256_or_self
+  , ``LeanNative.Proofs.evalBinOp_u256_xor_zero
+  , ``LeanNative.Proofs.evalBinOp_u256_or_zero
+  , ``LeanNative.Proofs.storageStore_load_same_sound
+  , ``LeanNative.Proofs.storageStore_load_ne_sound
+  , ``LeanNative.Proofs.evalBinOp_const_fold_sound
+  , ``LeanNative.Proofs.rewriteConstFoldStep_sound
+  , ``LeanNative.Proofs.rewriteScalarVerified_sound
+  , ``LeanNative.Proofs.uint64_mul_sixteen
+  , ``LeanNative.Proofs.uint64_mul_thirtytwo
+  , ``LeanNative.Proofs.uint64_two_mul
+  , ``LeanNative.Proofs.uint64_four_mul
+  , ``LeanNative.Proofs.uint64_eight_mul
+  , ``LeanNative.Proofs.uint64_div_two
+  , ``LeanNative.Proofs.uint64_div_four
+  , ``LeanNative.Proofs.uint64_div_eight
+  , ``LeanNative.Proofs.uint64_add_self_shl_one
+  , ``LeanNative.Proofs.uint64_add_assoc_const
+  , ``LeanNative.Proofs.uint64_and_mask_coalesce
+  , ``LeanNative.Proofs.uint64_or_mask_coalesce
+  , ``LeanNative.Proofs.uint64_xor_mask_coalesce
+  , ``LeanNative.Proofs.uint64_mul_add_distrib_const
+  , ``LeanNative.Proofs.evalScalarExpr_add_self_u64
+  , ``LeanNative.Proofs.evalScalarExpr_add_assoc_const_u64
+  , ``LeanNative.Proofs.evalScalarExpr_and_mask_coalesce_u64
+  , ``LeanNative.Proofs.evalScalarExpr_or_mask_coalesce_u64
+  , ``LeanNative.Proofs.evalScalarExpr_xor_mask_coalesce_u64
+  , ``LeanNative.Proofs.evalScalarExpr_mul_add_distrib_const_u64
+  , ``LeanNative.Proofs.uint64_shr_shl_mask_collapse
+  , ``LeanNative.Proofs.evalScalarExpr_shr_shl_mask_collapse_u64
+  , ``LeanNative.Proofs.evalScalarExpr_fma_fusion_u64
+  ]
+
+private def verifiedTheoremChunk01 : List Name :=
+  [ ``LeanNative.Proofs.uint64_rotl_comm_or
+  , ``LeanNative.Proofs.unboxTupleProj_sound
+  , ``LeanNative.Proofs.unboxTupleProj0_sound
+  , ``LeanNative.Proofs.unboxTupleProj1_sound
+  , ``LeanNative.Proofs.eval_unboxTupleSROA_refines
+  , ``LeanNative.Proofs.unboxTupleLetChain_refines
+  , ``LeanNative.Proofs.unboxTupleLetChain1_refines
+  , ``LeanNative.Proofs.unboxTupleDeadElim_refines
+  , ``LeanNative.Proofs.hoistExclusivity_sound
+  , ``LeanNative.Proofs.eval_hoistExclusivity_refines
+  , ``LeanNative.Proofs.hoistExclusivityPreheader_refines
+  , ``LeanNative.Proofs.unboxedLoopStep_sound
+  , ``LeanNative.Proofs.unboxedLoopAccumulator_sim
+  , ``LeanNative.Proofs.normSymExpr_constU64
+  , ``LeanNative.Proofs.normSymExpr_constBool
+  , ``LeanNative.Proofs.normSymExpr_const_sound
+  , ``LeanNative.Proofs.checkSingleSample_of_codeRefines
+  , ``LeanNative.Proofs.checkConcreteSamples_of_codeRefines
+  , ``LeanNative.Proofs.sound_of_checkSingleSample_eq_true
+  , ``LeanNative.Proofs.symbolicTV_refl_sound
+  , ``LeanNative.Proofs.validateTranslationDeclSound_of_passed
+  , ``LeanNative.Proofs.symEvalScalarRes_pureU64_sound
+  , ``LeanNative.Proofs.normSymExpr_pureU64_denotes
+  , ``LeanNative.Proofs.symExecCode_pureU64_denotes
+  , ``LeanNative.Proofs.symExecCode_pureU64_eval_eq
+  , ``LeanNative.Proofs.symExecCode_pureU64_codeRefines_on_u64Env
+  , ``LeanNative.Proofs.symbolicCodeRefinesAux_sound
+  , ``LeanNative.Proofs.symbolicCodeRefines_sound
+  , ``LeanNative.Proofs.symbolicValidatedDeclOpt_sound
+  , ``LeanNative.Proofs.checkSuperoptScalarVerified_sound
+  , ``LeanNative.Proofs.superoptScalarExprCore_sound
+  , ``LeanNative.Proofs.superoptScalarExpr_sound
+  , ``LeanNative.Proofs.superoptCodeCore_sound
+  , ``LeanNative.Proofs.superoptCode_sound
+  , ``LeanNative.Proofs.superoptDeclCore_sound
+  , ``LeanNative.Proofs.superoptDecl_sound
+  , ``LeanNative.Proofs.superoptModuleCore_sound
+  , ``LeanNative.Proofs.superoptModule_sound
+  , ``LeanNative.Proofs.superoptModuleWithProfile_sound
+  , ``LeanNative.Proofs.applyExprRules_sound
+  ]
+
+private def verifiedTheoremChunk02 : List Name :=
+  [ ``LeanNative.Proofs.applyRewriteTable_sound
+  , ``LeanNative.Proofs.replaySteps_sound
+  , ``LeanNative.Proofs.replayCert_sound
+  , ``LeanNative.Proofs.replaySteps_isSome_iff
+  , ``LeanNative.Proofs.replayCert_isSome_iff
+  , ``LeanNative.Proofs.replayCert_eq_none_of_oob
+  , ``LeanNative.Proofs.rewriteCertRule_sound
+  , ``LeanNative.Proofs.applyRewriteCertCode_sound
+  , ``LeanNative.Proofs.certifyScalarPair_sound
+  , ``LeanNative.Proofs.applyCertifiedScalarRewrite_sound
+  , ``LeanNative.Proofs.stochasticProposerGate_sound
+  , ``LeanNative.Proofs.applyCertToScalar_sound
+  , ``LeanNative.Proofs.foldCertifiedScalars_sound
+  , ``LeanNative.Proofs.scalarRefines_eval
+  , ``LeanNative.Proofs.scalarRefines_of_eval
+  , ``LeanNative.Proofs.applyCertsToScalar_sound
+  , ``LeanNative.Proofs.applyCertifiedBundleCode_sound
+  , ``LeanNative.Proofs.CodeRefines.seqFor_congr
+  , ``LeanNative.Proofs.stochasticCert_kills_unsound_mutant
+  , ``LeanNative.Proofs.stochasticCert_strict_cost_improvement
+  , ``LeanNative.Proofs.stochasticCert_nonvacuous_pipeline
+  , ``LeanNative.Proofs.rewriteCodeVerified_refines
+  , ``LeanNative.Proofs.rewriteLNIRExprVerified_sound
+  , ``LeanNative.Proofs.contractKernelScalar_sound
+  , ``LeanNative.Proofs.specializeKernelCode_refines
+  , ``LeanNative.Proofs.fuseMapScaleAddPair_algebra
+  , ``LeanNative.Proofs.fuseMapScaleAdd_loop_sound
+  , ``LeanNative.Proofs.fuseParForKernels_sound
+  , ``LeanNative.Proofs.fuseCustomScalar1_elem_sound
+  , ``LeanNative.Proofs.fuseCustomScalar1_bool_coerced_elem_sound
+  , ``LeanNative.Proofs.ctorTag_obj_sound
+  , ``LeanNative.Proofs.ctorTag_tuple_sound
+  , ``LeanNative.Proofs.ctorGetObj_sound
+  , ``LeanNative.Proofs.lowerClosureAlloc_sound
+  , ``LeanNative.Proofs.specializeKnownClosure_sound
+  , ``LeanNative.Proofs.lowerClosureSeqFor_step1_sound
+  , ``LeanNative.Proofs.adtMatchArm_taken
+  , ``LeanNative.Proofs.adtMatchArm_fallthrough
+  , ``LeanNative.Proofs.defunctionalizeClosure_sound
+  , ``LeanNative.Proofs.lowerAdtMatch_sound
+  ]
+
+private def verifiedTheoremChunk03 : List Name :=
+  [ ``LeanNative.Proofs.checkedSubSlice_valid
+  , ``LeanNative.Proofs.checkedSubSlice_oob_rejects
+  , ``LeanNative.Proofs.subSliceBounds_no_oob
+  , ``LeanNative.Proofs.lowerSliceGet_sound
+  , ``LeanNative.Proofs.lowerSliceRawLoad_sound
+  , ``LeanNative.Proofs.sliceFoldStep_sound
+  , ``LeanNative.Proofs.sliceFoldLoop_sound
+  , ``LeanNative.Proofs.lowerSliceFold_sound
+  , ``LeanNative.Proofs.lowerRealLCNFCode_sound
+  , ``LeanNative.Proofs.lowerRealLCNFDecl_sound
+  , ``LeanNative.Proofs.lowerLetStrLit_sound
+  , ``LeanNative.Proofs.lowerAsyncPollStep_ready_sound
+  , ``LeanNative.Proofs.lowerAsyncPollStep_sound
+  , ``LeanNative.Proofs.lowerAsyncPollStep_arm1_sound
+  , ``LeanNative.Proofs.lowerAsyncPollStep_spec_sound
+  , ``LeanNative.Proofs.lowerAsyncEventLoop_sound
+  , ``LeanNative.Proofs.lowerAsyncEventLoop_threeStep_sound
+  , ``LeanNative.Proofs.lowerAsyncAwaitChain_sound
+  , ``LeanNative.Proofs.asyncStateMachinePass_sound
+  , ``LeanNative.Proofs.checkNonEscapingAsync_rejects_closure
+  , ``LeanNative.Proofs.asyncStateMachine_zeroAlloc_nonvacuous
+  , ``LeanNative.Proofs.dischargeLocalExclusivity_refines
+  , ``LeanNative.Proofs.calibrateHardwareProfile_preserves_target
+  , ``LeanNative.Proofs.meetsOnePercentE2EGain_iff
+  , ``LeanNative.Proofs.meetsOnePercentE2EGain_rejects_subthreshold
+  , ``LeanNative.Proofs.meetsCorpusGeomeanOnePercentGain_iff
+  , ``LeanNative.Proofs.meetsCorpusGeomeanOnePercentGain_rejects_summed_false_positive
+  , ``LeanNative.Proofs.superoptModuleWithCalibratedProfile_sound
+  , ``LeanNative.Proofs.superoptCodeSelective_sound
+  , ``LeanNative.Proofs.foldl_decls_mem_acc
+  , ``LeanNative.Proofs.foldl_decls_refines
+  , ``LeanNative.Proofs.superoptDeclSelective_sound
+  , ``LeanNative.Proofs.superoptModuleSelective_sound
+  , ``LeanNative.Proofs.autotuneCodeWithAmdahl_sound
+  , ``LeanNative.Proofs.autotuneCodeWithAmdahl_uncalibrated_preserves
+  , ``LeanNative.Proofs.autotuneDeclWithAmdahl_sound
+  , ``LeanNative.Proofs.autotuneSuperoptModule_sound
+  , ``LeanNative.Proofs.costAutotune_amdahl_gate_nonvacuous
+  , ``LeanNative.Proofs.ablateSitesLeaveOneOut_sound
+  , ``LeanNative.Transform.optimizeEqSatCode_sound
+  ]
+
+private def verifiedTheoremChunk04 : List Name :=
+  [ ``LeanNative.Transform.applyLoopScheduleAux_refines
+  , ``LeanNative.Transform.scheduleStructuredLoop_sound
+  , ``LeanNative.Transform.elideAndMutateRC_sound
+  , ``LeanNative.Transform.evalSeqLoop_async_refines
+  , ``LeanNative.Transform.optimizeAsyncStateMachine_refines
+  , ``LeanNative.Transform.elideMarkMtAndZeroRc_sound
+  , ``LeanNative.Transform.optimizeThreadLocalOwnershipRC_sound
+  , ``LeanNative.Transform.elideBorrowedAndThreadLocalRC_sound
+  , ``LeanNative.Semantics.ScalarExprEquiv.refl
+  , ``LeanNative.Semantics.ScalarExprEquiv.symm
+  , ``LeanNative.Semantics.ScalarExprEquiv.trans
+  , ``LeanNative.Semantics.ExprRefines.refl
+  , ``LeanNative.Semantics.ExprRefines.trans
+  , ``LeanNative.Semantics.ExprRefines.of_scalar_equiv
+  , ``LeanNative.Semantics.ExprRefines.scalar_eval
+  , ``LeanNative.Semantics.ExprRefines.scalar_of_eval
+  , ``LeanNative.Semantics.ExprRefines.scalar_unaryOp_congr
+  , ``LeanNative.Semantics.ExprRefines.scalar_binOp_congr
+  , ``LeanNative.Semantics.ExprRefines.scalar_select_congr
+  , ``LeanNative.Semantics.ExprRefines.scalar_fma_congr
+  , ``LeanNative.Semantics.ExprEquiv.refl
+  , ``LeanNative.Semantics.ExprEquiv.symm
+  , ``LeanNative.Semantics.ExprEquiv.trans
+  , ``LeanNative.Semantics.ExprEquiv.toRefines
+  , ``LeanNative.Semantics.CodeRefines.refl
+  , ``LeanNative.Semantics.CodeRefines.trans
+  , ``LeanNative.Semantics.CodeRefines.letBind_congr
+  , ``LeanNative.Semantics.CodeRefines.rawStore_congr
+  , ``LeanNative.Semantics.CodeRefines.incRef_congr
+  , ``LeanNative.Semantics.CodeRefines.decRef_congr
+  , ``LeanNative.Semantics.CodeRefines.ite_congr
+  , ``LeanNative.Semantics.CodeRefines.parFor_congr
+  , ``LeanNative.Semantics.StorageMapBuffer.lookupSlot_writeSlot_same
+  , ``LeanNative.Semantics.StorageMapBuffer.lookupSlot_writeSlot_ne
+  , ``LeanNative.Semantics.HeapState.storageLoad_after_storageStore_same
+  , ``LeanNative.Semantics.HeapState.storageLoad_after_storageStore_ne
+  , ``LeanNative.Spec.e2e_gain_gate_sound
+  , ``LeanNative.Spec.insufficient_gain_rejects_e2e
+  , ``LeanNative.Spec.untrusted_opt_plugin_tv_gate_sound
+  , ``LeanNative.Spec.untrusted_opt_plugin_code_refines
+  ]
+
+private def verifiedTheoremChunk05 : List Name :=
+  [ ``LeanNative.Spec.untrusted_opt_plugin_timeout_fallback
+  , ``LeanNative.Spec.untrusted_opt_plugin_reject_fallback
+  , ``LeanNative.Spec.opt_pipeline_two_step_refines
+  , ``LeanNative.Spec.opt_pipeline_chain_refines
+  , ``LeanNative.Spec.fastcheck_rejects_vacuous_precondition
+  , ``LeanNative.Spec.fastcheck_non_vacuous_tightness_law
+  , ``LeanNative.Spec.c_abi_box_zero_eq_one
+  , ``LeanNative.Spec.c_abi_unbox_box_zero
+  , ``LeanNative.Spec.c_abi_unbox_box_one
+  , ``LeanNative.Spec.pr_spec_pinning_blocks_spec_tampering
+  , ``LeanNative.Spec.pr_spec_pinning_blocks_test_tampering
+  , ``LeanNative.Spec.pr_spec_pinning_blocks_forbidden_axioms
+  , ``LeanNative.Spec.pr_spec_pinning_gate_sound
+  , ``LeanNative.Spec.meta_verified_contract_compose_sound
+  , ``LeanNative.Spec.meta_validator_rejects_semantic_mutants
+  , ``LeanNative.Spec.meta_limb256_mul_lo_homomorphism
+  , ``LeanNative.Spec.meta_unbox_tuple_full_elim_sound
+  , ``LeanNative.Spec.meta_double_shift_mask_and_fma_sound
+  , ``LeanNative.Spec.small_trip_prefers_cpu_simd
+  , ``LeanNative.Spec.matrix_contraction_prefers_tpu_mxu
+  , ``LeanNative.Spec.federated_node_effective_cost_monotone_in_queue
+  , ``LeanNative.Spec.composeAffineBudget_eval
+  , ``LeanNative.Spec.affine_step_budget_monotone
+  , ``LeanNative.Spec.bootstrap_shift_step_budget_sound
+  , ``LeanNative.Spec.empirical_high_water_refutes_loose_bound
+  , ``LeanNative.Spec.evalLoopStepBudget_monotone
+  , ``LeanNative.Spec.riscv_div_by_zero_spec
+  , ``LeanNative.Spec.zisk_csr_atomic_step_budget
+  , ``LeanNative.Spec.evalPassChainBudget_cons
+  , ``LeanNative.Spec.sptLookup_insert_same
+  , ``LeanNative.Spec.pass_chain_two_passes_eval
+  , ``LeanNative.Spec.spt_rom_fetch_deterministic
+  , ``LeanNative.Spec.mulDivDown_le_mulDivUp
+  , ``LeanNative.Spec.mulDivDown_zero_denom
+  , ``LeanNative.Spec.fpga_lsc2_256bit_routing_sound
+  , ``LeanNative.Spec.mathlib_cert_lowering_gate_sound
+  , ``LeanNative.Spec.native_decide_rejects_mathlib_cert_lowering
+  , ``LeanNative.Spec.cabi_slice_io_gate_sound
+  , ``LeanNative.Spec.overflow_out_len_rejects_cabi_slice_io
+  , ``LeanNative.Spec.wave15_to_18_structural_gate_sound
+  ]
+
+private def verifiedTheoremChunk06 : List Name :=
+  [ ``LeanNative.Spec.unguarded_entry_rejects_wave15_to_18_opt
+  , ``LeanNative.IR.UInt256.bitAnd_self
+  , ``LeanNative.IR.UInt256.bitOr_self
+  , ``LeanNative.IR.UInt256.bitXor_zero
+  , ``LeanNative.IR.UInt256.zero_bitXor
+  , ``LeanNative.IR.UInt256.bitOr_zero
+  , ``LeanNative.IR.UInt256.zero_bitOr
+  , ``LeanNative.Backend.FastCheck.certifyCounterexample_no_false_positive
+  , ``LeanNative.Backend.FastCheck.substScalarExpr_nil
+  , ``LeanNative.Backend.FastCheck.substSingleConstraint_sound
+  , ``LeanNative.Backend.FastCheck.propagatePrecondition_letBind_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_replaySteps
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_replayCert
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.acceptClaim_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_code_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.applyCheckedClaimCode_eq_none
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.strictSteps_eq_none_of_oob
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_oob
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_noFire
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_false_of_tgt
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.checkClaim_iff
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.gateProposal_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.gateProposal_changed
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_sound
+  , ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_rejected_id
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.deepRewrite_sound
+  , ``LeanNative.Proofs.H3.AccelRuleSoundness.deep_sound
+  , ``LeanNative.Transform.Accel.firstMatch_sound
+  , ``LeanNative.Proofs.lowerLetBigNatLit_sound
+  , ``LeanNative.Proofs.allocConstWordsPure_rel
+  , ``LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_nat
+  , ``LeanNative.Proofs.H3.NatBridge.lowerRealLCNFDecl_sound_nat_rt
+  , ``LeanNative.Proofs.H3.NatBridge.funcsRel_nat
+  , ``LeanNative.Proofs.H3.Nat.rtNatBin_sound
+  , ``LeanNative.Proofs.H3.Nat.rtNatBin_spec
+  , ``LeanNative.Proofs.H3.Nat.natShiftrFast_eq
+  , ``LeanNative.Proofs.H3.Nat.rtNatShiftr_spec
+  ]
+
+private def verifiedTheoremChunk07 : List Name :=
+  [ ``LeanNative.Proofs.H3.Nat.rtNatShiftl_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNatLand_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNatLor_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNatLxor_spec
+  , ``LeanNative.Proofs.H3.Nat.rtNat_preserves_existing_rc
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_arr_rt
+  , ``LeanNative.Proofs.H3.ArrayBridge.funcsRel_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr_rt
+  , ``LeanNative.Proofs.H3.ArrayBridge.funcsRel_nat_arr
+  , ``LeanNative.Proofs.lowerClosureApply_sound
+  , ``LeanNative.Proofs.lowerPap_sound
+  , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_closure
+  , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_closure_rt
+  , ``LeanNative.Proofs.H3.ClosureBridge.funcsRel_closure
+  , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_nat_arr_closure
+  , ``LeanNative.Proofs.H3.ClosureBridge.lowerRealLCNFDecl_sound_nat_arr_closure_rt
+  , ``LeanNative.Proofs.H3.ClosureBridge.funcsRel_nat_arr_closure
+  , ``LeanNative.Proofs.lowerArrA2Call_sound
+  , ``LeanNative.Proofs.localCallArgs_arr_length
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.lowerRealLCNFDecl_sound_nat_arr_a2
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrA2_shim
+  , ``LeanNative.Proofs.H3.ArrayBridgeA2.arrCalleesWF_of_shims
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_lcnf
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_shim
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_sigs
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_arity
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_erased_arity_rejected
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_propagateMark_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_propagateMark_shared_preserves
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_markLinear_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_markLinear_shared_cow
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_toList_empty_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_arrayMk_nil
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_isExclusiveObj_excl
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_isExclusiveObj_shared
+  , ``LeanNative.Proofs.H3.ArrayBridge.rt_isExclusiveObj_uaf
+  , ``LeanNative.Proofs.H3.ArrayBridge.lowerRealLCNFDecl_sound_nat_arr_a3
+  , ``LeanNative.Proofs.H3.ArrayBridge.mutantPropagateMarkConsumeSrc_killed
+  ]
+
+private def verifiedTheoremChunk08 : List Name :=
+  [ ``LeanNative.Proofs.H3.ArrayBridge.mutantMarkLinearIdentity_killed
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_toList_arrayMk_roundtrip
+  , ``LeanNative.Proofs.H3.ArrayBridge.arrA3_isExclusiveObj_witness
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decRefVars_wrapBorrowDec
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decRefVars_wrapUnbox
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decRefVars
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.idxWhere_ge
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.idxWhere_nodup
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mem_idxWhere
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.decBox_decAfter_disjoint
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decRef_nodup
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_decs_borrowed
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_owned_not_dec
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i64
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_usize
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_f64
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_f32
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i8
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i16
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i32
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxClsOf_i1
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.wide_result_heap_boxed
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.narrow_result_tagged
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.wide_param_box_released
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.narrow_param_no_release
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapperBody_tail
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_params_length
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.boxedWrapper_call_args_length
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_name
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_decode
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_direct
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl_name_ne
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl?_some
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.mkBoxedWrapperDecl?_nil
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetBase?_boxed_local
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetBase?_boxed_external
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_boxed_external
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_eq
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_boxed_alias
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetBase?_mem
+  ]
+
+private def verifiedTheoremChunk09 : List Name :=
+  [ ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_inv
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_funId
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_funId_lt
+  , ``LeanNative.Proofs.RealLCNFBridge.BoxedWrapper.papTargetEntry?_arity
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_arity
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_saturated_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerPapPure_empty_ok
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.allocClosureRaw_empty_ok
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.allocClosureRaw_saturated_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.allocClosureRaw_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.boxed_alias_enters_wrapper
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.boxed_entry_ne_unboxed
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.funId_injective
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.external_boxed_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.uint64_ofNat_boxed_rejected
+  , ``LeanNative.Proofs.H3.ClosureBridgeC1b.lowerRealLCNFDecl_sound_closure_c1b
+  , ``LeanNative.Proofs.H3.MixHashBridge.funcsRel_or
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashShim_not_builtin
+  , ``LeanNative.Proofs.H3.MixHashBridge.funcsRel_mixHash
+  , ``LeanNative.Proofs.H3.MixHashBridge.lowerRealLCNFDecl_sound_mixHash
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSem_u64
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashExact_eq
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSem_obj_rejected
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSem_arity_rejected
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHash_r48_mutant_killed
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHash_swap_mutant_killed
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashExact_vec00
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashExact_vecMax
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashSig_scalar
+  , ``LeanNative.Proofs.H3.MixHashBridge.mixHashCalleeShim_only
+  , ``LeanNative.Proofs.H3.StrBridge.strSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.StrBridge.strSym_find_shim
+  , ``LeanNative.Proofs.H3.StrBridge.strBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.StrBridge.funcsRel_str
+  , ``LeanNative.Proofs.H3.StrBridge.lowerRealLCNFDecl_sound_str_callee
+  , ``LeanNative.Proofs.H3.StrBridge.strSym_shim_ne_mixHash
+  , ``LeanNative.Proofs.H3.StrBridge.strBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.StrBridge.funcsRel_str_mix
+  , ``LeanNative.Proofs.H3.StrBridge.lowerRealLCNFDecl_sound_str_mix
+  ]
+
+private def verifiedTheoremChunk10 : List Name :=
+  [ ``LeanNative.Proofs.H3.StrBridge.strMixBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.StrBridge.natArrClosureBridgeFuncTable_none_of
+  , ``LeanNative.Proofs.H3.StrBridge.notOldShim_str
+  , ``LeanNative.Proofs.H3.StrBridge.notOldShim_mix
+  , ``LeanNative.Proofs.H3.StrBridge.natArrClosureBridgeFuncTable_str_none
+  , ``LeanNative.Proofs.H3.StrBridge.natArrClosureBridgeFuncTable_mix_none
+  , ``LeanNative.Proofs.H3.StrBridge.funcsRel_rt
+  , ``LeanNative.Proofs.H3.StrBridge.lowerRealLCNFDecl_sound_rt_all
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeRetTy_utf8ByteSize
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeRetTy_length
+  , ``LeanNative.Proofs.H3.StrBridge.utf8ByteSize_i64_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeRetTy_decEq
+  , ``LeanNative.Proofs.H3.StrBridge.strBoxNat_small
+  , ``LeanNative.Proofs.H3.StrBridge.strBoxNat_big_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.strSigBorrows_append
+  , ``LeanNative.Proofs.H3.StrBridge.append_owned_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.append_admitted
+  , ``LeanNative.Proofs.H3.StrBridge.str_leanBody_reason_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.str_unknown_rejected
+  , ``LeanNative.Proofs.H3.StrBridge.strCalleeAdmit_shim
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_head
+  , ``LeanNative.Proofs.H3.LibClosure.ne_of_head?
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_ne_stock
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_ne_lean
+  , ``LeanNative.Proofs.H3.LibClosure.libSymbol_not_builtin
+  , ``LeanNative.Proofs.H3.LibClosure.stock_symbol_mutant_killed
+  , ``LeanNative.Proofs.H3.LibClosure.libCalleeAdmit_iff
+  , ``LeanNative.Proofs.H3.LibClosure.implementedBy_not_admitted
+  , ``LeanNative.Proofs.H3.LibClosure.extern_not_admitted
+  , ``LeanNative.Proofs.H3.LibClosure.libCalleeAdmit_noForeign
+  , ``LeanNative.Proofs.H3.LibClosure.libClosureAccepts_sound
+  , ``LeanNative.Proofs.H3.LibClosure.implementedBy_member_rejected
+  , ``LeanNative.Proofs.H3.LibClosure.unlowered_member_rejected
+  , ``LeanNative.Proofs.H3.LibClosure.open_closure_rejected
+  , ``LeanNative.Proofs.H3.LibClosure.transitive_mutant_killed
+  , ``LeanNative.Proofs.H3.LibClosure.libCopyMetadata_fresh
+  , ``LeanNative.Proofs.H3.LibClosure.closed_copy_not_global
+  , ``LeanNative.Proofs.H3.LibClosure.moduleCallees_lib
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib
+  , ``LeanNative.Proofs.H3.LibClosure.moduleFuncTableWith_isSome_name
+  ]
+
+private def verifiedTheoremChunk11 : List Name :=
+  [ ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFModule_names
+  , ``LeanNative.Proofs.H3.LibClosure.funcsRel_libRec
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib_over
+  , ``LeanNative.Proofs.H3.LibClosure.shim_find_none
+  , ``LeanNative.Proofs.H3.LibClosure.rtPrefix_head
+  , ``LeanNative.Proofs.H3.LibClosure.rtBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.LibClosure.lowerRealLCNFDecl_sound_lib_rt
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqShim_not_builtin
+  , ``LeanNative.Proofs.H3.PtrEqBridge.funcsRel_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.lowerRealLCNFDecl_sound_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.notOldShim_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.strSym_shim_ne_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.mixHashShim_ne_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.libSymbol_ne_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.rtBridgeFuncTable_ptrEq_none
+  , ``LeanNative.Proofs.H3.PtrEqBridge.funcsRel_rt_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.lowerRealLCNFDecl_sound_rt_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.rtPtrBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PtrEqBridge.lowerRealLCNFDecl_sound_lib_rt_ptrEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_same
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_distinct
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_u64
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_obj_scalar
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_arity_rejected
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSem_unit_rejected
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEq_const_mutant_killed
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqSig_borrowed
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrEqCalleeShim_only
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrAddrUnsafe_not_ptrEqCallee
+  , ``LeanNative.Proofs.H3.PtrEqBridge.ptrAddrOf?_some
+  , ``LeanNative.Proofs.H3.PtrEqBridge.decEqOf?_some
+  , ``LeanNative.Proofs.H3.PtrEqBridge.decEqOf?_non_decEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.decEqOf?_arity
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_some
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_escape_left
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_escape_right
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_non_decEq
+  , ``LeanNative.Proofs.H3.PtrEqBridge.fuseTriple?_callee
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_find_shim
+  ]
+
+private def verifiedTheoremChunk12 : List Name :=
+  [ ``LeanNative.Proofs.H3.ByteArrayBridge.baBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.funcsRel_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.natArrBridgeFuncTable_ba_none
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.funcsRel_nat_arr_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_nat_arr_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.rtPtrBridgeFuncTable_ba_none
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.funcsRel_rt_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_rt_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.rtBaBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.lowerRealLCNFDecl_sound_lib_rt_ba
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.ba_pure
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.readBytes_byte
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.readBytes_freed
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSize_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baUsize_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baGet_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baGet_oob
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baGet_bigNat_rejected
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baUget_spec
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_syms
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baSym_sigs
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baLCNF_closed
+  , ``LeanNative.Proofs.H3.ByteArrayBridge.baCallArity_erased_rejected
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let_type
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_let_callee
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_cont
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_cases
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_alt
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_jp
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_fun
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_unreach
+  , ``LeanNative.Proofs.H3.SignedGate.letDeclSignedLocal_mono
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_mono
+  , ``LeanNative.Proofs.H3.SignedGate.letDeclSignedLocal_congr
+  , ``LeanNative.Proofs.H3.SignedGate.codeSignedLocal_callee_congr
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_not_trivial
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_safe
+  ]
+
+private def verifiedTheoremChunk13 : List Name :=
+  [ ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_nonrec
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_index_free
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_single_ctor
+  , ``LeanNative.Proofs.H3.BoxedStruct.boxed_struct_nonbuiltin
+  , ``LeanNative.Proofs.H3.BoxedStruct.loose_bvar_not_hidden_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.loose_bvar_boxed
+  , ``LeanNative.Proofs.H3.BoxedStruct.one_field_still_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.one_field_loose_still_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.prop_field_leaves_one_still_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.recursive_or_indexed_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.zero_ctor_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.zero_field_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.closed_unreadable_stays_closure
+  , ``LeanNative.Proofs.H3.BoxedStruct.relevant_field_fuel_zero_false
+  , ``LeanNative.Proofs.H3.BoxedStruct.opaque_field_not_relevant
+  , ``LeanNative.Proofs.H3.BoxedStruct.axiom_field_not_relevant
+  , ``LeanNative.Proofs.H3.BoxedStruct.defn_to_sort_not_relevant
+  , ``LeanNative.Proofs.H3.BoxedStruct.sort_alias_field_leaves_one_still_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_eq_s21
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_closures_off
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_class_boxed_off
+  , ``LeanNative.Proofs.H3.ClosureSig.signature_class_eq_s21
+  , ``LeanNative.Proofs.H3.ClosureSig.exported_never_stage1D
+  , ``LeanNative.Proofs.H3.ClosureSig.fuel_zero_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.known_slot_boxed
+  , ``LeanNative.Proofs.H3.ClosureSig.known_slot_unsigned
+  , ``LeanNative.Proofs.H3.ClosureSig.signed_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.non_boxed_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.sort_not_known
+  , ``LeanNative.Proofs.H3.ClosureSig.erased_codomain_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.indexed_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.multi_or_zero_field_not_closure
+  , ``LeanNative.Proofs.H3.ClosureSig.opaque_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.missing_unknown
+  , ``LeanNative.Proofs.H3.ClosureSig.forall_known
+  , ``LeanNative.Proofs.H3.ClosureSig.bvar_app_known
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_loose_known
+  , ``LeanNative.Proofs.H3.ClosureSig.slot_admits_closed_known
+  , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_closures_off
+  , ``LeanNative.Proofs.H3.ClosureSig.loose_slot_boxed_off
+  ]
+
+private def verifiedTheoremChunk14 : List Name :=
+  [ ``LeanNative.Proofs.H3.PapClosed.peelForallN_zero
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_succ_forall
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_succ_non_forall
+  , ``LeanNative.Proofs.H3.PapClosed.peelForallN_curried_preserves_arrow
+  , ``LeanNative.Proofs.H3.PapClosed.impure_closure_obj_of_object
+  , ``LeanNative.Proofs.H3.PapClosed.impure_closure_obj_of_tobject
+  , ``LeanNative.Proofs.H3.PapClosed.impure_non_obj_not_closure_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_rejected_when_closures_off
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_rejected_when_impure_not_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_closure_admitted_when_enabled
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_slice_rejected
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_tuple_rejected
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_arity_mismatch_none
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_peel_none_rejects
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_admitted
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_rejected_off
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_closed_closure_rejected_non_obj
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_param_none_rejects
+  , ``LeanNative.Proofs.H3.PapClosed.stage1DQualifies_none_false
+  , ``LeanNative.Proofs.H3.PapClosed.aux_slot_eq_s22_of_non_closure
+  , ``LeanNative.Proofs.H3.PapClosed.aux_sig_eq_s22_of_non_closure
+  , ``LeanNative.Proofs.H3.Int.intHalf_cases
+  , ``LeanNative.Proofs.H3.Int.intHalf_pos
+  , ``LeanNative.Proofs.H3.Int.intPayloadMod_le
+  , ``LeanNative.Proofs.H3.Int.isSmallInt_iff
+  , ``LeanNative.Proofs.H3.Int.intPayload_lt
+  , ``LeanNative.Proofs.H3.Int.intPayload_le_maxSmallNat
+  , ``LeanNative.Proofs.H3.Int.intOfPayload_intPayload
+  , ``LeanNative.Proofs.H3.Int.intPayload_ofNat
+  , ``LeanNative.Proofs.H3.Int.intPayload_injective
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_neg_one_lp64
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_neg_one_ilp32
+  , ``LeanNative.Proofs.H3.Int.isTaggedScalarWord_intSmallWord
+  , ``LeanNative.Proofs.H3.Int.untagSmallWord_intSmallWord
+  , ``LeanNative.Proofs.H3.Int.intMPZFields_nonneg
+  , ``LeanNative.Proofs.H3.Int.intMPZFields_neg
+  , ``LeanNative.Proofs.H3.Int.decodeMPZInt_limbs
+  , ``LeanNative.Proofs.H3.Int.decodeMPZInt_neg
+  , ``LeanNative.Proofs.H3.Int.decodeMPZInt_intMPZFields
+  , ``LeanNative.Proofs.H3.Int.encodeInt_small
+  ]
+
+private def verifiedTheoremChunk15 : List Name :=
+  [ ``LeanNative.Proofs.H3.Int.encodeInt_preserves_bounded
+  , ``LeanNative.Proofs.H3.Int.encodeInt_extends
+  , ``LeanNative.Proofs.H3.Int.encodeInt_represents
+  , ``LeanNative.Proofs.H3.Int.decodeInt_of_represents
+  , ``LeanNative.Proofs.H3.Int.decodeInt_encodeInt
+  , ``LeanNative.Proofs.H3.Int.valRepresentsInt_unique
+  , ``LeanNative.Proofs.H3.Int.valRepresentsInt_mono
+  , ``LeanNative.Proofs.H3.Int.valRepresentsInt_wfField
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_ofNat
+  , ``LeanNative.Proofs.H3.Int.isSmallInt_ofNat
+  , ``LeanNative.Proofs.H3.Int.ofNat_represents
+  , ``LeanNative.Proofs.H3.Int.ofNat_bigNat_same_ptr
+  , ``LeanNative.Proofs.H3.Int.ofNat_small_same_word
+  , ``LeanNative.Proofs.H3.Int.ofNat_allocates
+  , ``LeanNative.Proofs.H3.Int.rtIntBin_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntAdd_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntSub_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntCmp_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntDecEq_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntDecLt_sound
+  , ``LeanNative.Proofs.H3.Int.rtIntDecLe_sound
+  , ``LeanNative.Proofs.H3.Int.intSmallWord_order_not_signed
+  , ``LeanNative.Proofs.H3.Int.int_cmp_pure
+  , ``LeanNative.Proofs.H3.Int.decodeNat_rejects_negInt
+  , ``LeanNative.Proofs.H3.Int.int_small_rc_noop
+  , ``LeanNative.Proofs.H3.Int.intSym_all_sym_nodup
+  , ``LeanNative.Proofs.H3.Int.intSym_all_shim_nodup
+  , ``LeanNative.Proofs.H3.Int.intSym_disjoint_base
+  , ``LeanNative.Proofs.H3.Int.intSym_disjoint_nat
+  , ``LeanNative.Proofs.H3.Int.intSym_sigs
+  , ``LeanNative.Proofs.H3.Int.intSym_syms
+  , ``LeanNative.Proofs.H3.Int.int_entries_no_unique
+  , ``LeanNative.Proofs.H3.IntBridge.intSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.IntBridge.intSym_find_shim
+  , ``LeanNative.Proofs.H3.IntBridge.intBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.IntBridge.intBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.IntBridge.funcsRel_int
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_int
+  , ``LeanNative.Proofs.H3.IntBridge.natArrBaBridgeFuncTable_int_none
+  , ``LeanNative.Proofs.H3.IntBridge.funcsRel_nat_arr_ba_int
+  ]
+
+private def verifiedTheoremChunk16 : List Name :=
+  [ ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_nat_arr_ba_int
+  , ``LeanNative.Proofs.H3.IntBridge.rtBaBridgeFuncTable_int_none
+  , ``LeanNative.Proofs.H3.IntBridge.funcsRel_rt_int
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_rt_int
+  , ``LeanNative.Proofs.H3.IntBridge.rtIntBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.IntBridge.lowerRealLCNFDecl_sound_lib_rt_int
+  , ``LeanNative.Proofs.H3.IntBridge.intLCNF_closed
+  , ``LeanNative.Proofs.H3.IntBridge.intLCNF_shims
+  , ``LeanNative.Proofs.H3.IntBridge.intCallArity_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnSym_find_shim
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ReprNameBridge.funcsRel_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rtIntBridgeFuncTable_rn_none
+  , ``LeanNative.Proofs.H3.ReprNameBridge.funcsRel_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rtRnBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ReprNameBridge.lowerRealLCNFDecl_sound_lib_rt_rn
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnLCNF_closed
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnLCNF_shims
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rnCallArity_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.rn_admit_exact
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nbits_ilp32
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nbits_lp64
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_spec
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_small_pure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.natPow_huge_rejected
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_spec
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_pure
+  , ``LeanNative.Proofs.H3.ReprNameBridge.nameEq_anonymous
+  , ``LeanNative.Proofs.H3.ReprNameBridge.stringOfUSize_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbSym_find_shim
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.funcsRel_cb
+  ]
+
+private def verifiedTheoremChunk17 : List Name :=
+  [ ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.rtRnBridgeFuncTable_cb_none
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.funcsRel_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.rtCbBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.lowerRealLCNFDecl_sound_lib_rt_cb
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbLCNF_closed
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbLCNF_shims
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cbCallArity_exact
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.cb_admit_exact
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_small
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_range_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uint8ToNat_bounds
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uint32ToNat_max
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.uintToNat_pure
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_spec
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.allocEmptySArray_buffer
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.mkEmpty_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_eq
+  , ``LeanNative.Proofs.H3.ConvBaEmptyBridge.byteArrayEmpty_spec
+  , ``LeanNative.Proofs.H3.PanicBridge.panicSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.PanicBridge.panicSym_find_shim
+  , ``LeanNative.Proofs.H3.PanicBridge.panicBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.PanicBridge.panicBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.PanicBridge.funcsRel_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.lowerRealLCNFDecl_sound_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.rtCbBridgeFuncTable_panic_none
+  , ``LeanNative.Proofs.H3.PanicBridge.funcsRel_rt_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.lowerRealLCNFDecl_sound_rt_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.rtPanicBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PanicBridge.lowerRealLCNFDecl_sound_lib_rt_panic
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_localCallArgs_runtime
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_localCallArgs_of_not_drop
+  , ``LeanNative.Proofs.H3.PanicBridge.panicLCNF_closed
+  , ``LeanNative.Proofs.H3.PanicBridge.panicLCNF_shim
+  , ``LeanNative.Proofs.H3.PanicBridge.panicSig
+  , ``LeanNative.Proofs.H3.PanicBridge.panicCallArity_exact
+  ]
+
+private def verifiedTheoremChunk18 : List Name :=
+  [ ``LeanNative.Proofs.H3.PanicBridge.panic_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panic_admit_exact
+  , ``LeanNative.Proofs.H3.PanicBridge.panicRetTy_scalar_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_obj_spec
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_scalar_spec
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_returns_default
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_inc_default
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_default_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_bad_msg_rejected
+  , ``LeanNative.Proofs.H3.PanicBridge.panicFn_arity_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataSym_find_shim
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.ExprDataBridge.funcsRel_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.lowerRealLCNFDecl_sound_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.rtPanicBridgeFuncTable_exprdata_none
+  , ``LeanNative.Proofs.H3.ExprDataBridge.funcsRel_rt_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.lowerRealLCNFDecl_sound_rt_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.rtExprDataBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.ExprDataBridge.lowerRealLCNFDecl_sound_lib_rt_exprdata
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataLCNF_closed
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataLCNF_shims
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataSig
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprDataCallArity_exact
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_admit_exact
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_spec
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_spec
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkAppData_spec
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_pure
+  , ``LeanNative.Proofs.H3.ExprDataBridge.edFlag_le_one
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_bit_hi
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_mask_bit
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_m32
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_m255
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_m1
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_mflags
+  ]
+
+private def verifiedTheoremChunk19 : List Name :=
+  [ ``LeanNative.Proofs.H3.ExprDataBridge.ed_toNat_le_one
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_fields
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_fields
+  , ``LeanNative.Proofs.H3.ExprDataBridge.ed_app_mid
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkAppData_depth
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_range_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprMkData_flag_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_range_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.levelMkData_nonscalar_rejected
+  , ``LeanNative.Proofs.H3.ExprDataBridge.exprData_arity_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_not_allowBoxed
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_embedded
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_ret
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_embedded_targets
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_floatArray
+  , ``LeanNative.Proofs.H3.BaSigBridge.baSlot_hosted_param
+  , ``LeanNative.Proofs.H3.BaSigBridge.sigSlotClass_ba_branch_gated
+  , ``LeanNative.Proofs.H3.BaSigBridge.slot_class_ba_only_deviation
+  , ``LeanNative.Proofs.H3.BaSigBridge.slot_class_loose_unchanged
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_ba_not_stage1D
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_ba_embedded
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_ba_stage1D_hosted
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_floatArray
+  , ``LeanNative.Proofs.H3.BaSigBridge.recover_unboxed_kept
+  , ``LeanNative.Proofs.H3.BaSigBridge.aux_ba_param_obj
+  , ``LeanNative.Proofs.H3.BaSigBridge.aux_ba_branch_needs_obj
+  , ``LeanNative.Proofs.H3.BaSigBridge.aux_ba_branch_not_ret
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParamAdmit_owned_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParamAdmit_borrowed
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParam_unboxed
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParam_not_ba
+  , ``LeanNative.Proofs.H3.BaSigBridge.baParam_none
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_dec_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_inc_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_return_rejected
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_ctor
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_pap
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_fvar
+  , ``LeanNative.Proofs.H3.BaSigBridge.baEscapes_fap
+  ]
+
+private def verifiedTheoremChunk20 : List Name :=
+  [ ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_fap
+  , ``LeanNative.Proofs.H3.BaSigBridge.baBorrowOnly_zero
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_zero
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_byteArray
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_lcAny
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_lcErased
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_bvar
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_fvar
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_forall
+  , ``LeanNative.Proofs.H3.BaSigBridge.baMay_ground
+  , ``LeanNative.Proofs.H3.BaSigBridge.calleeRet_none
+  , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_oproj
+  , ``LeanNative.Proofs.H3.BaSigBridge.baTrackLet_fvar_app
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_iff
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_not_allowBoxed
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_ret
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_prop_admit
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_prop_never_heap
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_loose_prop
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_eq_s27_or_prop
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_eq_s27_of_not_prop
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_boxed_off_s27
+  , ``LeanNative.Proofs.H3.PropSigBridge.slot_class_ret_s27
+  , ``LeanNative.Proofs.H3.PropSigBridge.signature_class_boxed_off_s21
+  , ``LeanNative.Proofs.H3.PropSigBridge.declQualifies_eq_s21
+  , ``LeanNative.Proofs.H3.PropSigBridge.exported_unchanged
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_sort
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_bvar_head
+  , ``LeanNative.Proofs.H3.PropSigBridge.returnsProp_succ
+  , ``LeanNative.Proofs.H3.PropSigBridge.propSlot_type_former
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_local_stable
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_local_eq
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_nil_ext
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_range
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_range
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunId?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_copy_eq_root
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExtAt?_copy_eq_root
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_copy_ge_localBase
+  ]
+
+private def verifiedTheoremChunk21 : List Name :=
+  [ ``LeanNative.Proofs.H3.PapLibBridge.papTargetFunIdAt?_shim_indep_lib
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_inv
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_injective
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_boxed_alias_lib
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_boxed_alias_shim
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShimTable_nodup
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_ofNatLT
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_erasedDrop
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_ptrEq_and_zero_unit
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_excludes_io_and_extern
+  , ``LeanNative.Proofs.H3.PapLibBridge.papZeroErasedShim_admits_nat_core
+  , ``LeanNative.Proofs.H3.PapLibBridge.papShimParamTysOk_rejects_unit
+  , ``LeanNative.Proofs.H3.PapLibBridge.papShimParamTysOk_rejects_nil
+  , ``LeanNative.Proofs.H3.PapLibBridge.isByteArrayParamExpr_zero
+  , ``LeanNative.Proofs.H3.PapLibBridge.isByteArrayParamExpr_byteArray
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_none_none
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_mono_ba_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_kernel_ba_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetNoBaParam_arity_mismatch_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.collectLibRootCallees_closures_off
+  , ``LeanNative.Proofs.H3.PapLibBridge.stripBoxedSuffix_boxed
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_arity_bounds
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_zero_arity_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papTargetEntryWithExt?_over_max_arity_rejected
+  , ``LeanNative.Proofs.H3.PapLibBridge.papLib_saturated_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryShim_not_builtin
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.funcsRel_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.rtExprDataBridgeFuncTable_panicNullary_none
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.funcsRel_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.libSymbol_ne_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.rtPanicNullaryBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.lowerRealLCNFDecl_sound_lib_rt_panicNullary
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryCallee_closed
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullarySig_borrows
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullary_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullary_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_spec
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_nonzero_rejected
+  ]
+
+private def verifiedTheoremChunk22 : List Name :=
+  [ ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_obj_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_bad_msg_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_arity_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicFnNullary_returns_zero
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicNullaryCtorOk_iff
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_cidx_pos
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_args
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_box
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_fap
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.isNullaryZeroCtor_fvar
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_some
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_unrecorded
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_other_callee
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.fusePanicLet?_arity
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_admits
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_box_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nullary_rejected
+  , ``LeanNative.Proofs.H3.PanicDefaultsBridge.panicObjDefault_nat_proj_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_declares_dec_ref_cold
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_dec_obj_checks_tag_243
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_hosted_dec_obj_restores_rc_one
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.llvm_freestanding_no_dec_obj_or_cold
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.setActiveCtorOpt_none_clears_both
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.lowerSetTag_crossType_clears_activeCtor
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.lowerSetTag_nonHeap_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_hosted_ret
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_embedded_ret_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.baSlot_allowBoxed_false_ret_rejected
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_ret_obj
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_ret_arm64_obj
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.aux_ba_param_still_false
+  , ``LeanNative.Proofs.H3.DecObjBaSetTagBridge.stage1DQualifies_ba_ret_vs_param
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrSym_find_shim
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.BaStrBridge.funcsRel_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.lowerRealLCNFDecl_sound_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.rtPanicNullaryBridgeFuncTable_bastr_none
+  , ``LeanNative.Proofs.H3.BaStrBridge.funcsRel_rt_bastr
+  ]
+
+private def verifiedTheoremChunk23 : List Name :=
+  [ ``LeanNative.Proofs.H3.BaStrBridge.lowerRealLCNFDecl_sound_rt_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.libSymbol_ne_baStr
+  , ``LeanNative.Proofs.H3.BaStrBridge.rtBaStrBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.BaStrBridge.lowerRealLCNFDecl_sound_lib_rt_bastr
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrLCNF_closed
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStrLCNF_shims
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_copySlice_borrows_exact
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_trailing_proof_required
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_admit_exact
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_posNext_retTy_tagged
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_sliceGuard_needsBoxedBa
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_readOnly_pure
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_byteArrayIsEmpty_spec
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_byteArraySet_oob_unchanged
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_stringFromUtf8Unchecked_invalid_rejected
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_stringUtf8NextFast_tagged
+  , ``LeanNative.Proofs.H3.BaStrBridge.baStr_arity_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.hiddenClosure_array_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.isBoxedSigSlot_array_loose
+  , ``LeanNative.Proofs.H3.SigC12Bridge.isBoxedSigSlot_floatArray_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.isPropTypeFormer_prop_vs_sortParam
+  , ``LeanNative.Proofs.H3.SigC12Bridge.genericErased_sortParam_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.genericErased_propParam_true
+  , ``LeanNative.Proofs.H3.SigC12Bridge.exprMentionsBVarInRange_earlier_field
+  , ``LeanNative.Proofs.H3.SigC12Bridge.hiddenClosure_singleField_bvar_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.hiddenClosure_singleField_unwrap_recurses
+  , ``LeanNative.Proofs.H3.SigC12Bridge.decidable_i1_not_boxed_and_bareScalar
+  , ``LeanNative.Proofs.H3.SigC12Bridge.bareScalarSlot_unit_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.bareScalarSlot_tuple_false
+  , ``LeanNative.Proofs.H3.SigC12Bridge.looseScalarSlot_boxed_off
+  , ``LeanNative.Proofs.H3.SigC12Bridge.slot_loose_decidable_admit
+  , ``LeanNative.Proofs.H3.SigC12Bridge.slot_loose_bareScalar_admit
+  , ``LeanNative.Proofs.H3.SigC12Bridge.slot_boxed_off_unchanged_s34
+  , ``LeanNative.Proofs.H3.SigC12Bridge.declQualifies_unchanged_s34
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_iff
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_zeroField_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_multiCtor_rejected
+  , ``LeanNative.Proofs.H3.SigC12Bridge.singleCtorBoxedAdmit_guards_rejected
+  ]
+
+private def verifiedTheoremChunk24 : List Name :=
+  [ ``LeanNative.Proofs.H3.SigC12Bridge.layoutOprojFieldIndex_shifted
+  , ``LeanNative.Proofs.H3.SigC12Bridge.layoutOprojFieldIndex_empty_none
+  , ``LeanNative.Proofs.H3.SigC12Bridge.arrayReadArgIndex_exact
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtSym_find_shim
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.StrExtBridge.funcsRel_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.lowerRealLCNFDecl_sound_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.rtBaStrBridgeFuncTable_strext_none
+  , ``LeanNative.Proofs.H3.StrExtBridge.funcsRel_rt_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.lowerRealLCNFDecl_sound_rt_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.libSymbol_ne_strExt
+  , ``LeanNative.Proofs.H3.StrExtBridge.rtStrExtBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.StrExtBridge.lowerRealLCNFDecl_sound_lib_rt_strext
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtLCNF_closed
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExtLCNF_shims
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_erased_shape_required
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_admit_exact
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_hosted_and_slice_guards
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_retTy_exact
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_readOnly_pure
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_byteArrayGet_oob_zero
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arrayGet_bad_default_rejected
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_ctorFieldTypeAt_rejects_loose
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arrayReadArgIndex_arrayGet
+  , ``LeanNative.Proofs.H3.StrExtBridge.strExt_arity_rejected
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.hostedAlloc_extern_decls_exact
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocRaw_checks_both_and_aborts_mismatch
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.freeObj_64_checks_both_and_aborts_mismatch
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.freeObj_ilp32_uses_free_only
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocCtor_64_prio1_checks_free_object
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocCtor_64_fallback_align8_zero_tail_and_cs_sz
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.allocCtor_ilp32_uses_malloc32
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_allocCtor_iff
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_rejects_tag_244
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_rejects_scalars_1024
+  , ``LeanNative.Proofs.H3.HostedAllocBridge.rcAdtLLVMLeafExpr_accepts_max_boundary
+  ]
+
+private def verifiedTheoremChunk25 : List Name :=
+  [ ``LeanNative.Proofs.H3.HostedAllocBridge.freestanding_no_hosted_alloc_decls
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsSym_shim_not_builtin
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsSym_find_shim
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsBridgeFuncTable_sym
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsBridgeFuncTable_shim
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.funcsRel_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.lowerRealLCNFDecl_sound_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.rtStrExtBridgeFuncTable_hostedIoFs_none
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.funcsRel_rt_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.lowerRealLCNFDecl_sound_rt_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.libSymbol_ne_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.rtHostedIoFsBridgeFuncTable_lib_none
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.lowerRealLCNFDecl_sound_lib_rt_hostedIoFs
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsLCNF_closed
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFsLCNF_shims
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_freestanding_excluded
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_ownership_mutant_rejected
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_symbol_mutant_rejected
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_erased_shape_required
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_admit_exact
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_retTy_exact
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_realPath_consumes_owned
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.hostedIoFs_arity_rejected
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.stage1DExportForeignAllowed_spec
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_dropUnitArgs_false_unchanged
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_dropUnitArgs_preserves_arity_and_guards
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.boxedWrapper_realPath_and_handleRead_exact
+  , ``LeanNative.Proofs.H3.HostedIoFsBridge.papTargetFunIdWithHostedAt_tier3_disjoint
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.incMerge_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.immElide_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.ctorProjFwd_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.applyAtPath_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.replayCodeCert_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.replayCodeCert_eq_catalog
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.checkCodeProposal_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.codeRewriteCertPassWith_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.runCodeRewriteCertCatalog_sound
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.incMerge_nonvacuous_witness
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.immElide_nonvacuous_witness
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.ctorProjFwd_nonvacuous_witness
+  ]
+
+private def verifiedTheoremChunk26 : List Name :=
+  [ ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m1_oob_rule_and_bad_path_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m2_incMerge_diff_var_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m3_ctorProjFwd_oob_and_oset_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m4_immElide_boxScalar_u64_and_call_rejected
+  , ``LeanNative.Proofs.H3.CodeRewriteCertSoundness.m5_tampered_target_proposal_rejected
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_cons
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_cons_true_false
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_cons_false_true
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_filter_of_pred
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.lookupRc_filter_none_of_disjoint
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupRcKeys_filter
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.length_filter_dropKey_of_some
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupRcKeys_length_le_of_key_sub
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupRcKeys_length_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupBufIds_map_preserve_id
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.noDupBufIds_filter
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.heapIdsWF_empty
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.findBuffer_eq_of_mem
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.setBufferExclusive_setBufferExclusive_cancel
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getObjRefCount_eq_lookupRc
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getBufRefCount_eq_lookupRc
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getBufRefCount_shared_ge_two
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.getBufRefCount_pos
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapIdsWF.lookupRc_of_getBufRefCount_ge_three
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.refl_of_wf
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.trans
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.mk_of_lookup
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.symm
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.toSim
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.refCounts_length_le
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.refCounts_length_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.releaseFuelBound_le
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcEquiv.releaseFuelBound_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.getObjRefCount_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.findBuffer_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.findHeapObj_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.HeapRcRel.liveHeapObj_eq
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.setObjRc_wf
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.setObjRc_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefObj_rcRel_congr
+  ]
+
+private def verifiedTheoremChunk27 : List Name :=
+  [ ``LeanNative.Proofs.H3.HeapRcEquiv.incRefBuf_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefBuf_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefValsFuel_mono
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefValsFuel_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.decRefObj_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalIncRef_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalDecRef_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.allocHeapCtor_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.delObjShell_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.mutateHeapObjExclusive_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.ensureExclusive_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.writeElemExclusive_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalExpr_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalParFor_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalCode_rcRel_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalCode_rcSim_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.evalCode_rcEquiv_congr
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefObj_decRefObj_rcEquiv
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.CodeRefinesRc.refl
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.CodeRefinesRc.trans
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.codeRefines_to_codeRefinesRc
+  , ``LeanNative.Proofs.H3.HeapRcEquiv.incRefObj_decRefObj_multiObj_witness
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.pairCancel_sound_rc
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.applyAtPath_sound_rc
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.replayCodeCertRc_sound
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.replayCodeCertRc_eq_catalog
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.codeRewriteCertPassRcWith_sound
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.runCodeRewriteCertCatalogRc_sound
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.pairCancel_nonvacuous_multiObj_witness
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_isExclusive_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_ensureExclusive_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_other_decRef_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_call_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_mismatched_gt_rejected
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_partial_keeps_remainder
+  , ``LeanNative.Proofs.H3.RcPairCancelSoundness.mutant_pairCancel_rebind_rejected
+  , ``LeanNative.Proofs.getExcluded_filter_ne
+  , ``LeanNative.Proofs.getExcluded_filter_self
+  , ``LeanNative.Proofs.getExcluded_addExcluded
+  , ``LeanNative.Proofs.getExcluded_congr
+  ]
+
+private def verifiedTheoremChunk28 : List Name :=
+  [ ``LeanNative.Proofs.getExcluded_allocFresh
+  , ``LeanNative.Proofs.defaultState_fields
+  , ``LeanNative.Proofs.StMono_defaultState
+  , ``LeanNative.Proofs.bridgeInv_addExcluded
+  , ``LeanNative.Proofs.ctorAltNo_env_inv
+  , ``LeanNative.Proofs.default_env_inv
+  , ``LeanNative.Proofs.funcsRel_ctorAltNo
+  , ``LeanNative.Proofs.funcsRel_defaultEnv
+  , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str
+  , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_oracle
+  , ``LeanNative.Proofs.H3.StrLit.lowerRealLCNFDecl_sound_str_empty
+  ]
+
+/-- Registry of kernel-checked soundness theorems across `LeanNative` (1131 unique `thmInfo` `Name`s). -/
+def verifiedTheoremRegistry : List Name :=
+  verifiedTheoremChunk00 ++
+  verifiedTheoremChunk01 ++
+  verifiedTheoremChunk02 ++
+  verifiedTheoremChunk03 ++
+  verifiedTheoremChunk04 ++
+  verifiedTheoremChunk05 ++
+  verifiedTheoremChunk06 ++
+  verifiedTheoremChunk07 ++
+  verifiedTheoremChunk08 ++
+  verifiedTheoremChunk09 ++
+  verifiedTheoremChunk10 ++
+  verifiedTheoremChunk11 ++
+  verifiedTheoremChunk12 ++
+  verifiedTheoremChunk13 ++
+  verifiedTheoremChunk14 ++
+  verifiedTheoremChunk15 ++
+  verifiedTheoremChunk16 ++
+  verifiedTheoremChunk17 ++
+  verifiedTheoremChunk18 ++
+  verifiedTheoremChunk19 ++
+  verifiedTheoremChunk20 ++
+  verifiedTheoremChunk21 ++
+  verifiedTheoremChunk22 ++
+  verifiedTheoremChunk23 ++
+  verifiedTheoremChunk24 ++
+  verifiedTheoremChunk25 ++
+  verifiedTheoremChunk26 ++
+  verifiedTheoremChunk27 ++
+  verifiedTheoremChunk28
+
+/-- Elaboration-checked registry of translation-validation entrypoints accepted for `.translationValidated` steps. -/
+def verifiedValidatorRegistry : List Name :=
+  [ ``LeanNative.Proofs.validateTranslationDecl
+  , ``LeanNative.Proofs.symbolicCodeRefines
+  , ``LeanNative.Proofs.runSymbolicValidatedDecl
+  ]
+
+/-- Check whether a typed `Name` is a registered kernel-checked theorem in `verifiedTheoremRegistry`. -/
+def isRegisteredTheoremName (thmName : Name) : Bool :=
   verifiedTheoremRegistry.contains thmName
 
-/-- Verify a single `OptimizationCert` against its claimed `AssuranceLevel` and theorem reference. -/
+/-- Check whether a typed `Name` is a registered translation validator in `verifiedValidatorRegistry`. -/
+def isRegisteredValidatorName (valName : Name) : Bool :=
+  verifiedValidatorRegistry.contains valName
+
+/-- Fail-closed lookup of a serialized theorem reference string against `verifiedTheoremRegistry`.
+    Returns `none` for empty, anonymous, unregistered, or non-theorem strings. -/
+def parseVerifiedTheoremRef (s : String) : Option Name :=
+  if s.isEmpty then none
+  else
+    let n := s.toName
+    if n == .anonymous then none
+    else if isRegisteredTheoremName n then some n
+    else none
+
+/-- Fail-closed lookup of a serialized translation-validation reference string against
+    `verifiedValidatorRegistry` or `verifiedTheoremRegistry`. -/
+def parseVerifiedTVRef (s : String) : Option Name :=
+  if s.isEmpty then none
+  else
+    let n := s.toName
+    if n == .anonymous then none
+    else if isRegisteredValidatorName n || isRegisteredTheoremName n then some n
+    else none
+
+/-- String-facing check whether `thmName` resolves to a registered kernel-checked theorem. -/
+def isRegisteredTheorem (thmName : String) : Bool :=
+  (parseVerifiedTheoremRef thmName).isSome
+
+/-- String-facing check whether `valName` resolves to a registered validator or theorem for TV steps. -/
+def isRegisteredValidator (valName : String) : Bool :=
+  (parseVerifiedTVRef valName).isSome
+
+/-- Verify a single `OptimizationCert` against its claimed `AssuranceLevel` and typed theorem reference. -/
 def verifySingleCert (c : OptimizationCert) : Bool × List String :=
   let errs0 : List String :=
     if c.inputHash.isEmpty || c.outputHash.isEmpty then
@@ -558,17 +1427,19 @@ def verifySingleCert (c : OptimizationCert) : Bool × List String :=
   let errs2 : List String :=
     match c.assurance with
     | .verifiedKernelProof =>
-      if isRegisteredTheorem c.theoremRef then errs1
+      if isRegisteredTheoremName c.theoremRef then errs1
       else
         let msg := s!"[{c.declName}:{c.passName}] claims VerifiedKernelProof " ++
                    s!"but theorem '{c.theoremRef}' is not in verifiedTheoremRegistry"
         errs1 ++ [msg]
     | .translationValidated =>
-      if c.theoremRef.isEmpty then
-        errs1 ++ [s!"[{c.declName}:{c.passName}] TranslationValidated certificate missing rule/obligation reference"]
-      else errs1
+      if isRegisteredValidatorName c.theoremRef || isRegisteredTheoremName c.theoremRef then errs1
+      else
+        let msg := s!"[{c.declName}:{c.passName}] claims TranslationValidated " ++
+                   s!"but reference '{c.theoremRef}' is not in verifiedValidatorRegistry or verifiedTheoremRegistry"
+        errs1 ++ [msg]
     | .tested | .unverifiedFallback =>
-      if c.theoremRef.isEmpty then
+      if c.theoremRef == .anonymous then
         errs1 ++ [s!"[{c.declName}:{c.passName}] {c.assurance} certificate missing reference"]
       else errs1
     | .unsupported =>
@@ -615,7 +1486,8 @@ def verifyDeclCerts (declName : String) (steps : List OptimizationCert) : DeclCe
 /-- Independent certificate verifier for an entire `LNIRModule`'s optimization pipeline.
     Checks:
     1. Per-declaration hash-chain continuity (`inputHash -> outputHash`),
-    2. Every `VerifiedKernelProof` step references a theorem in `verifiedTheoremRegistry`,
+    2. Every `VerifiedKernelProof` step references a theorem in `verifiedTheoremRegistry`
+       and every `TranslationValidated` step references a registered validator or theorem,
     3. Conservative assurance level aggregation across all passes. -/
 def verifyModuleCerts (moduleName : String) (certs : List OptimizationCert) : ModuleCertReport :=
   let declNames := uniqueDeclNames certs
@@ -633,9 +1505,17 @@ def verifyModuleCerts (moduleName : String) (certs : List OptimizationCert) : Mo
     verified := allErrors.isEmpty
     errors := allErrors }
 
-/-! ## JSON Serialization -/
+/-! ## JSON Serialization & Fail-Closed Deserialization -/
 
 abbrev escapeJsonString := LeanNative.IR.jsonEscape
+
+def parseAssuranceLevel? : String → Option AssuranceLevel
+  | "VerifiedKernelProof"  => some .verifiedKernelProof
+  | "TranslationValidated" => some .translationValidated
+  | "Tested"               => some .tested
+  | "Assumed"              => some .unverifiedFallback
+  | "Unsupported"          => some .unsupported
+  | _                      => none
 
 def OptimizationCert.toJson (c : OptimizationCert) : String :=
   "{" ++
@@ -645,9 +1525,57 @@ def OptimizationCert.toJson (c : OptimizationCert) : String :=
   s!"\"outputHash\":\"{escapeJsonString c.outputHash}\"," ++
   s!"\"changed\":{if c.changed then "true" else "false"}," ++
   s!"\"assurance\":\"{c.assurance.toString}\"," ++
-  s!"\"theoremRef\":\"{escapeJsonString c.theoremRef}\"," ++
+  s!"\"theoremRef\":\"{escapeJsonString c.theoremRef.toString}\"," ++
   s!"\"notes\":\"{escapeJsonString c.notes}\"" ++
   "}"
+
+/-- Fail-closed JSON deserialization of an `OptimizationCert`.
+    Never silently accepts unverified `theoremRef` strings:
+    - `.verifiedKernelProof` must resolve via `parseVerifiedTheoremRef` against `verifiedTheoremRegistry`,
+    - `.translationValidated` must resolve via `parseVerifiedTVRef` against `verifiedValidatorRegistry` / `verifiedTheoremRegistry`,
+    - `.tested` / `.unverifiedFallback` must have a non-anonymous reference name,
+    - `.unsupported` is rejected fail-closed. -/
+def OptimizationCert.fromJson? (j : Json) : Except String OptimizationCert := do
+  let passName   ← j.getObjValAs? String "passName"
+  let declName   ← j.getObjValAs? String "declName"
+  let inputHash  ← j.getObjValAs? String "inputHash"
+  let outputHash ← j.getObjValAs? String "outputHash"
+  let changed    ← j.getObjValAs? Bool "changed"
+  let assurStr   ← j.getObjValAs? String "assurance"
+  let rawRef     ← j.getObjValAs? String "theoremRef"
+  let notes      ← j.getObjValAs? String "notes"
+  let some assurance := parseAssuranceLevel? assurStr
+    | throw s!"unknown assurance level '{assurStr}'"
+  let theoremRef ←
+    match assurance with
+    | .verifiedKernelProof =>
+      match parseVerifiedTheoremRef rawRef with
+      | some n => pure n
+      | none => throw s!"unregistered VerifiedKernelProof theoremRef '{rawRef}'"
+    | .translationValidated =>
+      match parseVerifiedTVRef rawRef with
+      | some n => pure n
+      | none => throw s!"unregistered TranslationValidated theoremRef '{rawRef}'"
+    | .tested | .unverifiedFallback =>
+      if rawRef.isEmpty || rawRef.toName == .anonymous then
+        throw s!"empty {assurance} theoremRef"
+      else pure rawRef.toName
+    | .unsupported =>
+      throw "Unsupported assurance level rejected fail-closed"
+  pure {
+    passName := passName
+    declName := declName
+    inputHash := inputHash
+    outputHash := outputHash
+    changed := changed
+    assurance := assurance
+    theoremRef := theoremRef
+    notes := notes
+  }
+
+/-- Parse a JSON string into an `OptimizationCert` fail-closed against the verified `Name` registry. -/
+def OptimizationCert.parseJson (raw : String) : Except String OptimizationCert :=
+  Json.parse raw >>= OptimizationCert.fromJson?
 
 def DeclCertSummary.toJson (s : DeclCertSummary) : String :=
   let stepsJson := String.intercalate "," (s.steps.map OptimizationCert.toJson)

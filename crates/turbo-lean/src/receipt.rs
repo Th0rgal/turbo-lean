@@ -34,6 +34,8 @@ pub struct VerificationReceipt {
     pub lean_toolchain: Option<String>,
     #[serde(default)]
     pub con_leche_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub con_leche_bin_digest: Option<String>,
     pub interface_hash: String,
     pub action_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,6 +75,8 @@ pub struct ReceiptVerificationReport {
     pub kernel_engine: Option<String>,
     pub lean_toolchain: Option<String>,
     pub con_leche_rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub con_leche_bin_digest: Option<String>,
     pub interface_hash: String,
     pub action_key: String,
     pub receipt_blake3: String,
@@ -351,6 +355,19 @@ fn bind_trust_pure_elab_metadata(
     h.finalize().to_hex().to_string()
 }
 
+fn bind_con_leche_bin_digest(base_hash: &str, bin_digest: Option<&str>) -> String {
+    let Some(digest) = bin_digest else {
+        return base_hash.to_owned();
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-con-leche-bin-digest-v1\n");
+    for value in [base_hash, digest] {
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 impl VerificationReceipt {
     fn base_receipt_hash_with_csimp(&self, active_csimp_digest: Option<&str>) -> String {
         match self.schema_version {
@@ -367,20 +384,23 @@ impl VerificationReceipt {
                 ),
                 active_csimp_digest,
             ),
-            _ => compute_receipt_blake3(
-                self.schema_version,
-                &self.mode,
-                self.kernel_engine.as_deref().unwrap_or_default(),
-                self.lean_toolchain.as_deref().unwrap_or_default(),
-                self.con_leche_rev.as_deref(),
-                active_csimp_digest,
-                &self.interface_hash,
-                &self.action_key,
-                self.files_audited,
-                self.theorem_shards,
-                self.forbidden_constructs_found,
-                &self.per_file_interfaces,
-            ),
+            _ => {
+                let base = compute_receipt_blake3(
+                    self.schema_version,
+                    &self.mode,
+                    self.kernel_engine.as_deref().unwrap_or_default(),
+                    self.lean_toolchain.as_deref().unwrap_or_default(),
+                    self.con_leche_rev.as_deref(),
+                    active_csimp_digest,
+                    &self.interface_hash,
+                    &self.action_key,
+                    self.files_audited,
+                    self.theorem_shards,
+                    self.forbidden_constructs_found,
+                    &self.per_file_interfaces,
+                );
+                bind_con_leche_bin_digest(&base, self.con_leche_bin_digest.as_deref())
+            }
         }
     }
 
@@ -574,12 +594,41 @@ pub fn build_verification_receipt_with_provenance(
     forbidden_constructs_found: usize,
     per_file_interfaces: BTreeMap<String, String>,
 ) -> VerificationReceipt {
+    build_verification_receipt_with_full_provenance(
+        mode,
+        kernel_engine,
+        lean_toolchain,
+        con_leche_rev,
+        None,
+        interface_hash,
+        action_key,
+        files_audited,
+        theorem_shards,
+        forbidden_constructs_found,
+        per_file_interfaces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_verification_receipt_with_full_provenance(
+    mode: &str,
+    kernel_engine: &str,
+    lean_toolchain: &str,
+    con_leche_rev: Option<&str>,
+    con_leche_bin_digest: Option<&str>,
+    interface_hash: &str,
+    action_key: &str,
+    files_audited: usize,
+    theorem_shards: usize,
+    forbidden_constructs_found: usize,
+    per_file_interfaces: BTreeMap<String, String>,
+) -> VerificationReceipt {
     let schema_version = CURRENT_RECEIPT_SCHEMA_VERSION;
     let normalized_tc = crate::kernel::normalize_lean_toolchain(lean_toolchain);
     let csimp_policy = crate::splitter::normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
     let active_csimp_digest =
         (!csimp_policy.is_empty()).then(|| compute_active_csimp_digest(&csimp_policy, &[]));
-    let receipt_blake3 = compute_receipt_blake3(
+    let base_blake3 = compute_receipt_blake3(
         schema_version,
         mode,
         kernel_engine,
@@ -593,12 +642,14 @@ pub fn build_verification_receipt_with_provenance(
         forbidden_constructs_found,
         &per_file_interfaces,
     );
+    let receipt_blake3 = bind_con_leche_bin_digest(&base_blake3, con_leche_bin_digest);
     let mut rec = VerificationReceipt {
         schema_version,
         mode: mode.to_string(),
         kernel_engine: Some(kernel_engine.to_string()),
         lean_toolchain: Some(normalized_tc),
         con_leche_rev: con_leche_rev.map(String::from),
+        con_leche_bin_digest: con_leche_bin_digest.map(String::from),
         interface_hash: interface_hash.to_string(),
         action_key: action_key.to_string(),
         active_csimp_digest,
@@ -756,6 +807,22 @@ fn verify_single_receipt_integrity_and_provenance(
     let (_, engine_kind) = classify_receipt_engine_kind(receipt.kernel_engine.as_deref());
     let toolchain_state = classify_receipt_str_field(receipt.lean_toolchain.as_deref());
     let rev_state = classify_receipt_str_field(receipt.con_leche_rev.as_deref());
+    let bin_digest_state = classify_receipt_str_field(receipt.con_leche_bin_digest.as_deref());
+    if receipt.schema_version == 1 && bin_digest_state != 0 {
+        anyhow::bail!(
+            "{label} receipt schema_version 1 cannot carry unauthenticated `con_leche_bin_digest`; use schema_version 2"
+        );
+    }
+    if bin_digest_state == 1 {
+        anyhow::bail!(
+            "{label} receipt kernel provenance check FAILED: `con_leche_bin_digest` cannot be blank"
+        );
+    }
+    if engine_kind == 1 && bin_digest_state != 0 {
+        anyhow::bail!(
+            "{label} receipt kernel provenance check FAILED: `kernel_engine` is `standard` but `con_leche_bin_digest` is set"
+        );
+    }
     let expected_blake3_opt = match receipt.schema_version {
         1 => Some(bind_active_csimp_digest(
             &compute_receipt_blake3_v1(
@@ -775,7 +842,7 @@ fn verify_single_receipt_integrity_and_provenance(
             .as_deref()
             .zip(receipt.lean_toolchain.as_deref())
             .map(|(ke, tc)| {
-                compute_receipt_blake3(
+                let base = compute_receipt_blake3(
                     receipt.schema_version,
                     &receipt.mode,
                     ke,
@@ -788,7 +855,8 @@ fn verify_single_receipt_integrity_and_provenance(
                     receipt.theorem_shards,
                     receipt.forbidden_constructs_found,
                     &receipt.per_file_interfaces,
-                )
+                );
+                bind_con_leche_bin_digest(&base, receipt.con_leche_bin_digest.as_deref())
             }),
         _ => None,
     }
@@ -984,6 +1052,7 @@ pub fn verify_receipt_file_with_policy(
         kernel_engine: parsed.kernel_engine,
         lean_toolchain: parsed.lean_toolchain,
         con_leche_rev: parsed.con_leche_rev,
+        con_leche_bin_digest: parsed.con_leche_bin_digest,
         interface_hash: parsed.interface_hash,
         action_key: parsed.action_key,
         receipt_blake3: parsed.receipt_blake3,
@@ -1019,26 +1088,32 @@ pub fn run_verify_receipt_command(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "status": report.status,
-                "schema_version": report.schema_version,
-                "mode": report.mode,
-                "kernel_engine": report.kernel_engine,
-                "lean_toolchain": report.lean_toolchain,
-                "con_leche_rev": report.con_leche_rev,
-                "interface_hash": report.interface_hash,
-                "action_key": report.action_key,
-                "receipt_blake3": report.receipt_blake3,
-                "files_audited": report.files_audited,
-                "theorem_shards": report.theorem_shards,
-                "forbidden_constructs_found": report.forbidden_constructs_found,
-                "altered_files": report.altered_files,
-                "signature_verified": report.signature_verified,
-                "elapsed_ms": (elapsed_ms * 1000.0).round() / 1000.0
-            }))?
-        );
+        let mut report_json = serde_json::json!({
+            "status": report.status,
+            "schema_version": report.schema_version,
+            "mode": report.mode,
+            "kernel_engine": report.kernel_engine,
+            "lean_toolchain": report.lean_toolchain,
+            "con_leche_rev": report.con_leche_rev,
+            "interface_hash": report.interface_hash,
+            "action_key": report.action_key,
+            "receipt_blake3": report.receipt_blake3,
+            "files_audited": report.files_audited,
+            "theorem_shards": report.theorem_shards,
+            "forbidden_constructs_found": report.forbidden_constructs_found,
+            "altered_files": report.altered_files,
+            "signature_verified": report.signature_verified,
+            "elapsed_ms": (elapsed_ms * 1000.0).round() / 1000.0
+        });
+        if let Some(ref digest) = report.con_leche_bin_digest {
+            if let Some(obj) = report_json.as_object_mut() {
+                obj.insert(
+                    "con_leche_bin_digest".to_string(),
+                    serde_json::json!(digest),
+                );
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&report_json)?);
     } else {
         println!(
             "[turbo-lean] RECEIPT VERIFIED (schema=v{}, kernel={}, toolchain={}, receipt_blake3={}.., interface_hash={}.., {} files, {:.3} ms)",
@@ -1919,5 +1994,54 @@ open Lean TurboLean.ZygoteWorker
         .unwrap_err()
         .to_string()
         .contains("BLAKE3 integrity check FAILED"));
+    }
+
+    #[test]
+    fn test_receipt_binds_con_leche_bin_digest_backward_compatibly() {
+        let mut files = BTreeMap::new();
+        files.insert("Main.lean".to_string(), "ih_main".to_string());
+        let dig_stock = "2e61dbeb29bb2ae412a8fd4432c39cb7b8ecbe10cb0758a1edaab9dfb721216c";
+        let dig_native = "ffc5826cee57d4adbe59f5b19ef5a1108a1f35bf92fd2784122c81eaf204163d";
+
+        let rec_stock = build_verification_receipt_with_full_provenance(
+            "trusted",
+            "con-leche",
+            "leanprover/lean4:v4.36.0",
+            Some(crate::kernel::PINNED_CON_LECHE_REV),
+            Some(dig_stock),
+            "proj_ih",
+            "act_cl",
+            1,
+            4,
+            0,
+            files.clone(),
+        );
+        assert_eq!(rec_stock.schema_version, 2);
+        assert_eq!(rec_stock.con_leche_bin_digest.as_deref(), Some(dig_stock));
+        assert!(verify_receipt_data(&rec_stock, Some("proj_ih"), None).is_ok());
+
+        // Tampering with con_leche_bin_digest fails BLAKE3 verification.
+        let mut tampered = rec_stock.clone();
+        tampered.con_leche_bin_digest = Some(dig_native.to_string());
+        assert!(verify_receipt_data(&tampered, Some("proj_ih"), None).is_err());
+
+        // Standard receipt with con_leche_bin_digest set fails closed.
+        let bad_std = build_verification_receipt_with_full_provenance(
+            "trusted",
+            "standard",
+            "leanprover/lean4:v4.36.0",
+            None,
+            Some(dig_stock),
+            "proj_ih",
+            "act_std",
+            1,
+            4,
+            0,
+            files,
+        );
+        assert!(verify_receipt_data(&bad_std, Some("proj_ih"), None)
+            .unwrap_err()
+            .to_string()
+            .contains("con_leche_bin_digest"));
     }
 }

@@ -2510,5 +2510,63 @@ is rejected by the receipt check. Receipt: `benchmarks/h3_con_leche_native_recei
   `INTERNAL PANIC: universe level depth is too big`), which prints and exits; the derived shims panic
   on the same inputs. A theorem about a lowered caller therefore covers only in-range runs. Probed by
   `h3_runtime_sig_check.py` (200,000-input differential against the exported symbols).
+- **T13 Certified Code-Level `CodeRewriteCert` (`H3.5-P1a`, Phase 3 Slice 1).**
+  - Introduces steps-only code-level rewrite certificates (`Transform/CodeRewriteCert.lean`,
+    `CodeRewriteCert := List (CodePath × Nat)` — never carrying a target program) with fail-closed
+    replay (`replayCodeCert`) over verified rules (`VerifiedCodeRule`):
+    1. `incMerge` (`ruleId = 0`): coalesces adjacent `incRef v c1 (incRef v c2 k)` → `incRef v (c1 + c2) k`.
+    2. `immElide` (`ruleId = 1`): elides unshadowed `incRef v`/`decRef v` inside statically immediate
+       bindings (`isStaticImmBinding`: fieldless `allocCtor tag [] []` or narrow immediate scalar
+       `i1`/`i8`/`i16`/`i32`/`unit` with pure immediate RHS; strictly excludes `boxScalar _ .i64`/`.f64`,
+       `objPtr` params, and `.call` results).
+    3. `ctorProjFwd` (`ruleId = 2`): forwards unshadowed `ctorGetObj`/`ctorGetScalar` from a dominating
+       `allocCtor` before any mutating call (`oset`/`sset`/`setTag`/`del_obj`/unknown `.call`), `decRef c`,
+       or rebind of `c`/field var.
+  - Soundness proved end-to-end in `Proofs/H3/CodeRewriteCertSoundness.lean` (`53/53` tight specs under
+    `audit-spec --policy strict-proofs`, `0` warnings, `17` registered theorems in `AxiomAudit` / `CertChecker`,
+    `0 sorryAx`) and tested with all 5 adversarial mutant kills (M1–M5) in `Tests/H3CodeRewriteCertTests.lean`.
+  - **Real `con-leche` Measurement & Keep/Delete Decision**: Measured across all 124 `con-leche` closure
+    modules (`1,470` emitted LNIR declarations = `1,179` native symbols + `291` private helpers, containing
+    `2,961` `inc`, `6,924` `dec`, and `396` `alloc_ctor` sites): `incMerge = 0`, `immElide = 0`,
+    `ctorProjFwd = 0` (`changed_decls = 0`, `cert_fail = 0`); `-O3` `objdump -d` confirms
+    `machine_code_identical = True` (`0` changed / `1,552` identical ELF symbols) because Lean 4's LCNF
+    impure passes already coalesce adjacent `inc`s, omit `inc`/`dec` on static immediates, and fold direct
+    `ctorGet (allocCtor ...)`. Per the strict Keep/Delete gate, `defaultPasses` (`LoopVectorizeOpt.lean`)
+    remains unmodified until `H3.5-P1b` adds `rc_pair_cancel` targeting the `2,961` `inc` / `6,924` `dec`
+    sites that survive LCNF lowering.
+- **T14 Certified `rc_pair_cancel` via `HeapState.RcEquiv` & Real `con-leche-native` Benchmark (`H3.5-P1b`, Phase 3 Slice 3).**
+  - Introduces finite-map reference-count equivalence `HeapState.RcEquiv` (`HeapRcEquiv`) and asymmetric
+    buffer-key simulation `HeapRcSim` (`Proofs/H3/HeapRcEquiv.lean`, `68/68` tight specs under
+    `audit-spec --policy strict-proofs`, `0` warnings, `57` registered theorems) with full congruence
+    `evalCode_rcEquiv_congr` / `evalCode_rcSim_congr` and `CodeRefinesRc` — without weakening `CodeRefines`.
+  - Extends `Transform/CodeRewriteCert.lean` with Rule 3 (`CodeRule.pairCancel`, `defaultCodeRuleCatalogRc`):
+    cancels balanced (`c1 == c2`) or partial (`0 < c2 < c1`) `incRef v c1 (W (decRef v c2 k))` across a
+    strictly RC-oblivious window `W` permitting only pure read-only / non-exclusivity-observing lets
+    (`isSafeRcPairWindowExpr`, plus `allocCtor` whose fresh `nextId + 1` is disjoint by `HeapIdsWF`) and
+    `incRef w c'` (`w ≠ v`). Explicitly rejects `isExclusive`, `sarrayEnsureExclusive`, `sarrayDataPtr`,
+    `sarraySet`, `storageStore`, ALL `.call`s, ANY other `decRef y` (aliasing hazard), control flow
+    (`ite`/`seqFor`/`parFor`), `rawStore`, `c2 > c1`, `c2 == 0`, and rebinds of `v`.
+  - Proved end-to-end under `CodeRefinesRc` in `Proofs/H3/RcPairCancelSoundness.lean` (`40/40` tight specs
+    under `audit-spec --policy strict-proofs`, `0` warnings, `14` registered theorems, concrete 3-object
+    non-vacuous witness + 7 mutant kills), tested in `Tests/H3CodeRewriteCertTests.lean`, and probed live
+    at `clang -O3` against `libleanshared.so` across 4 threads (MT linearizability + live `isExclusive`
+    mutant kill) in `scripts/h3_runtime_sig_check.py`.
+  - **Real `con-leche-native` Measurement & Keep/Delete Decision (`benchmarks/h3_5_code_rewrite.json`)**:
+    - Across all 124 `con-leche` modules (`1,470` emitted LNIR decls / `1,179` native symbols):
+      `incMerge = 0`, `immElide = 0`, `ctorProjFwd = 0`, **`pairCancel = 8`** across **7** hot kernel
+      functions (`defEqList...`, `prepareMajorI`, `mentionsFvarGo`, `nestOccGo`, `Level.byCases`,
+      `Level.isEquiv` ×2, `Level.isEquivList`).
+    - `-O3` `objdump -d` across `1,552` compiled ELF symbols: **`machine_code_identical = false`**,
+      **7/7** firing symbols shrank by **-197 x86_64 instructions** (`-32.5%` on `Level.isEquiv`: `200 → 135`)
+      and **-776 bytes** on the clean-linked binary (`26,133,080 → 26,132,304` bytes), `0` unintended diffs.
+    - Full 162-module `LeanNative/Proofs/**/*.lean` `--verified --jobs=8` differential parity: **`0` mismatches**
+      across `254,607` declarations (`accept`).
+    - Paired interleaved benchmark: `--jobs=1` (`3,122` decls, 4 interleaved A/B pairs vs 3 A/A noise pairs)
+      median `7.3712s → 7.3502s` (**`+0.285%`**, A/A band `3.072%`); `--jobs=8` (162 modules, `254,607` decls)
+      `98.3767s` (RSS `2.5723 GiB`) → `98.5515s` (RSS `2.5415 GiB`, **`-0.178%`**).
+    - **Keep/Delete verdict**: speedups are inside the A/A noise band (`< max(3.072%, 1.0%)`), so
+      `defaultPasses` (`LoopVectorizeOpt.lean`) remains untouched; the certified 4-rule `CodeRewriteCert` +
+      `HeapRcEquiv` + `RcPairCancelSoundness` pass stays opt-in as the formal foundation for future
+      alias-aware RC optimizations.
 - **Unchanged.** Lean's kernel, the LLVM printer and LLVM (`docs/TRUSTED_BASE.md` §1, §5, §6). H3.2 adds
   no dependence on Lean's code generator, because `stock_init_link` (§3.4) is excluded.

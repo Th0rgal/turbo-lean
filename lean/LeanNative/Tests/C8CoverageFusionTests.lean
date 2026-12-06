@@ -240,20 +240,20 @@ def parentFloatSlice : TypedSliceView := mkFloatArraySlice 1 6 2 3
 #guard isRegisteredTheorem "LeanNative.Proofs.lowerSliceFold_sound" == true
 #guard (let c := (kernelSpecializePass.runDecl unspecializedDecl).2
         c.changed == true && c.assurance == .verifiedKernelProof &&
-        c.theoremRef == "LeanNative.Proofs.specializeKernelCode_refines" &&
+        c.theoremRef == ``LeanNative.Proofs.specializeKernelCode_refines &&
         (verifySingleCert {
           passName := c.passName, declName := c.declName, inputHash := c.inputHash,
           outputHash := c.outputHash, changed := c.changed, assurance := c.assurance,
           theoremRef := c.theoremRef, notes := c.notes }).1)
 #guard (let c := (kernelFusionPass.runDecl { name := "twoStage", params := [], retTy := .sarray .i64, body := twoStageParFor }).2
-        c.changed == true && c.assurance == .tested && c.theoremRef == "LeanNative.Proofs.fuseParForKernels_sound" &&
+        c.changed == true && c.assurance == .tested && c.theoremRef == ``LeanNative.Proofs.fuseParForKernels_sound &&
         (verifySingleCert {
           passName := c.passName, declName := c.declName, inputHash := c.inputHash,
           outputHash := c.outputHash, changed := c.changed, assurance := c.assurance,
           theoremRef := c.theoremRef, notes := c.notes }).1)
 #guard (let c := (kernelFusionPass.runDecl { name := "threeStage", params := [], retTy := .sarray .i64, body := threeStageParFor }).2
-        c.changed == true && c.assurance == .tested && c.theoremRef == "KernelFusion.multi_stage_tested")
+        c.changed == true && c.assurance == .tested && c.theoremRef == `KernelFusion.multi_stage_tested)
 #guard (let c := (kernelFusionPass.runDecl { name := "noop", params := [], retTy := .sarray .i64, body := stencilHazardParFor }).2
-        c.changed == false && c.assurance == .verifiedKernelProof && c.theoremRef == "LeanNative.Semantics.CodeRefines.refl")
+        c.changed == false && c.assurance == .verifiedKernelProof && c.theoremRef == ``LeanNative.Semantics.CodeRefines.refl)
 
 end LeanNative.Tests.C8CoverageFusionTests

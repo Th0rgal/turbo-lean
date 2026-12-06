@@ -222,11 +222,12 @@ def autotuneCodeWithAmdahl (base : HardwareCostProfile) (samples : List OpTiming
 
 def verifiedCostAutotuneContract (base : HardwareCostProfile) (samples : List OpTimingSample)
     (corpus : List CorpusTimingSample) (ablations : List CandidateAblationSample := [])
+    (theoremRef : Lean.Name)
     (h : ∀ c : LNIRCode,
       LeanNative.Semantics.CodeRefines c (autotuneCodeWithAmdahl base samples corpus ablations c)) :
     VerifiedCodePassContract where
   name := "CostAutotune"
-  theoremRef := "LeanNative.Proofs.autotuneCodeWithAmdahl_sound"
+  theoremRef := theoremRef
   notes := "Hardware-calibrated superoptimization gated by exact >= 1% Amdahl & ablation pruning"
   runCode := autotuneCodeWithAmdahl base samples corpus ablations
   sound := h

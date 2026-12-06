@@ -1,19 +1,29 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::{Command, ExitStatus, Stdio};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 pub const KERNEL_ENGINE_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE";
 pub const KERNEL_ENGINE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_KERNEL_ENGINE_FROM_CONFIG";
 pub const CON_LECHE_BIN_ENV: &str = "TURBO_CON_LECHE_BIN";
+pub const CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV: &str = "TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256";
+pub const CON_LECHE_ALLOWLIST_SHA256_ENV: &str = "TURBO_CON_LECHE_ALLOWLIST_SHA256";
 pub const PINNED_CON_LECHE_REV: &str = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0";
 pub const PINNED_CON_LECHE_TOOLCHAIN: &str = "leanprover/lean4:v4.36.0";
 pub const BRIDGE_CON_LECHE_BIN_REL: &str =
     "verification/con-leche-bridge/.lake/packages/con-leche/.lake/build/bin/con-leche";
+pub const CON_LECHE_RECEIPT_REL: &str = "benchmarks/h3_con_leche_native_receipt.json";
+pub const CON_LECHE_PROBE_HELP_TIMEOUT: Duration = Duration::from_secs(2);
+pub const CON_LECHE_REQUIRED_HELP_FLAGS: [&str; 4] =
+    ["--olean", "--search-path", "--verified", "--jobs"];
+pub const CON_LECHE_SEMANTIC_FLAGS: &str = "--verified --olean";
 pub const DEFAULT_MAX_CON_LECHE_JOBS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +180,13 @@ pub struct KernelProvenance {
     pub lean_toolchain: String,
     pub con_leche_rev: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub con_leche_bin_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// Resolved `con-leche` executable path bound at resolution time (not serialized into JSON
+    /// receipts; paired with `con_leche_bin_digest` to prevent exec-time TOCTOU binary swapping).
+    #[serde(skip)]
+    pub con_leche_bin_path: Option<PathBuf>,
 }
 
 impl KernelProvenance {
@@ -192,29 +208,74 @@ impl KernelProvenance {
                 "con_leche_rev".to_string(),
                 serde_json::json!(self.con_leche_rev),
             );
+            if let Some(ref digest) = self.con_leche_bin_digest {
+                obj.insert(
+                    "con_leche_bin_digest".to_string(),
+                    serde_json::json!(digest),
+                );
+            } else {
+                obj.remove("con_leche_bin_digest");
+            }
+            if let Some(ref reason) = self.fallback_reason {
+                obj.insert("fallback_reason".to_string(), serde_json::json!(reason));
+            } else {
+                obj.remove("fallback_reason");
+            }
         }
     }
 
-    /// Kernel-audit digest bound into theorem-shard cache keys (roadmap G1a).
+    /// Kernel-audit digest bound into theorem-shard cache keys (roadmap G1a / G1c).
     ///
     /// `None` for the standard kernel, which is the domain Lake-seeded and replayed shards are
-    /// recorded under. Any other engine binds its name and pinned `con-leche` revision, so a
-    /// verdict checked by one kernel configuration is never served as a hit to another. The
-    /// `csimp`/`unsafe`/`implemented_by`/FFI allowlists are bound by the shard key itself.
+    /// recorded under. Any other engine binds its engine name, pinned `con-leche` revision,
+    /// resolved binary digest, semantic flags (excluding `--jobs`), and toolchain under
+    /// domain `"turbo-lean-kernel-audit-v2\n"`, so stock `con-leche` and `con-leche-native`
+    /// (same rev, different binary digest) never collide or poison each other.
     pub fn shard_cache_digest(&self) -> Option<String> {
         if self.kernel_engine == ResolvedKernelEngine::Standard {
             return None;
         }
         let mut h = blake3::Hasher::new();
-        h.update(b"turbo-lean-kernel-audit-v1\n");
+        h.update(b"turbo-lean-kernel-audit-v2\n");
         for field in [
             self.kernel_engine.as_str(),
             self.con_leche_rev.as_deref().unwrap_or(""),
+            self.con_leche_bin_digest.as_deref().unwrap_or(""),
+            CON_LECHE_SEMANTIC_FLAGS,
+            self.lean_toolchain.as_str(),
         ] {
             h.update(&(field.len() as u64).to_le_bytes());
             h.update(field.as_bytes());
         }
         Some(h.finalize().to_hex().to_string())
+    }
+
+    /// Canonical kernel provenance tag bound into CI action keys:
+    /// `:kernel:{engine}:{rev}:{bin_digest}`.
+    pub fn ci_action_kernel_tag(&self) -> String {
+        match self.kernel_engine {
+            ResolvedKernelEngine::Standard => ":kernel:standard:none:none".to_string(),
+            ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => format!(
+                ":kernel:{}:{}:{}",
+                self.kernel_engine.as_str(),
+                self.con_leche_rev.as_deref().unwrap_or("none"),
+                self.con_leche_bin_digest.as_deref().unwrap_or("none"),
+            ),
+        }
+    }
+
+    /// Downgrade provenance to `Standard` after a fail-closed `auto` fallback (e.g. `con-leche`
+    /// exited 2 / unsupported), clearing all `con-leche` fields so `shard_cache_digest() == None`.
+    pub fn downgrade_to_standard(&self, reason: String) -> Self {
+        Self {
+            requested_engine: self.requested_engine,
+            kernel_engine: ResolvedKernelEngine::Standard,
+            lean_toolchain: self.lean_toolchain.clone(),
+            con_leche_rev: None,
+            con_leche_bin_digest: None,
+            fallback_reason: Some(reason),
+            con_leche_bin_path: None,
+        }
     }
 }
 
@@ -227,8 +288,412 @@ pub fn normalize_lean_toolchain(raw_toolchain: &str) -> String {
     }
 }
 
+/// Resolved, capability-checked `con-leche` binary details pinned at resolution time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbedConLeche {
+    pub rev: String,
+    pub binary_path: PathBuf,
+    pub bin_digest: String,
+}
+
+/// Stream-hash a binary file with SHA-256 and return its 64-char lowercase hex digest.
+pub fn compute_file_sha256_hex(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path).with_context(|| {
+        format!(
+            "Failed to open `con-leche` binary `{}` for SHA-256 verification",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).with_context(|| {
+            format!(
+                "Failed to read `con-leche` binary `{}` for SHA-256 verification",
+                path.display()
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn env_flag_enabled(val: Option<&OsStr>) -> bool {
+    let Some(s) = val.and_then(OsStr::to_str) else {
+        return false;
+    };
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Checkout-boundary check: reject untrusted executables inside `workspace_root` or inside any
+/// `.git` checkout unless the executable is the pinned `BRIDGE_CON_LECHE_BIN_REL` of a `.git`
+/// checkout root (or the workspace root itself).
+fn check_con_leche_checkout_boundary(
+    bin: &Path,
+    workspace_root: Option<&Path>,
+) -> std::result::Result<(), String> {
+    let canon_bin = bin.canonicalize().unwrap_or_else(|_| bin.to_path_buf());
+    let git_ancestors: Vec<&Path> = canon_bin
+        .ancestors()
+        .filter(|p| p.join(".git").exists())
+        .collect();
+    if let Some(proj) = workspace_root {
+        let canon_proj = proj.canonicalize().map_err(|e| {
+            format!(
+                "failed to canonicalize workspace root `{}`: {e}",
+                proj.display()
+            )
+        })?;
+        let ws_checkout = canon_proj
+            .ancestors()
+            .find(|p| p.join(".git").exists())
+            .unwrap_or(&canon_proj);
+        if canon_bin.starts_with(ws_checkout) {
+            let expected = ws_checkout.join(BRIDGE_CON_LECHE_BIN_REL).canonicalize().ok();
+            if expected.as_ref() != Some(&canon_bin) {
+                return Err(format!(
+                    "con-leche binary `{}` is inside checkout `{}` outside `{BRIDGE_CON_LECHE_BIN_REL}`",
+                    canon_bin.display(),
+                    ws_checkout.display()
+                ));
+            }
+            return Ok(());
+        }
+    }
+    if !git_ancestors.is_empty() {
+        let allowed_in_git = git_ancestors.iter().any(|anc| {
+            anc.join(BRIDGE_CON_LECHE_BIN_REL)
+                .canonicalize()
+                .ok()
+                .as_ref()
+                == Some(&canon_bin)
+        });
+        if !allowed_in_git {
+            return Err(format!(
+                "con-leche binary `{}` is inside a `.git` checkout outside `{BRIDGE_CON_LECHE_BIN_REL}`",
+                canon_bin.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn find_receipt_path(workspace_root: Option<&Path>) -> Option<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(root) = workspace_root {
+        let canon = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        for anc in canon.ancestors() {
+            roots.push(anc.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for anc in cwd.ancestors() {
+            roots.push(anc.to_path_buf());
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            for anc in parent.ancestors() {
+                roots.push(anc.to_path_buf());
+            }
+        }
+    }
+    for root in roots {
+        let candidate = root.join(CON_LECHE_RECEIPT_REL);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn load_receipt_allowed_sha256s(
+    workspace_root: Option<&Path>,
+) -> std::result::Result<BTreeSet<String>, String> {
+    let receipt_path = find_receipt_path(workspace_root).ok_or_else(|| {
+        format!(
+            "`{CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV}=1` requires `{CON_LECHE_RECEIPT_REL}` but no receipt file was found"
+        )
+    })?;
+    let raw = std::fs::read_to_string(&receipt_path).map_err(|e| {
+        format!(
+            "failed to read `{}` for receipt SHA-256 pin: {e}",
+            receipt_path.display()
+        )
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "failed to parse `{}` as JSON for receipt SHA-256 pin: {e}",
+            receipt_path.display()
+        )
+    })?;
+    let mut allowed = BTreeSet::new();
+    for ptr in ["/con_leche/binary_sha256", "/native_build/binary_sha256"] {
+        if let Some(s) = val.pointer(ptr).and_then(|v| v.as_str()) {
+            let trimmed = s.trim().to_ascii_lowercase();
+            if is_valid_sha256_hex(&trimmed) {
+                allowed.insert(trimmed);
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return Err(format!(
+            "receipt `{}` contained no valid 64-hex `binary_sha256` entries",
+            receipt_path.display()
+        ));
+    }
+    Ok(allowed)
+}
+
+fn parse_allowlist_sha256s(raw: &str) -> std::result::Result<BTreeSet<String>, String> {
+    let mut allowed = BTreeSet::new();
+    for tok in raw.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let lower = t.to_ascii_lowercase();
+        if !is_valid_sha256_hex(&lower) {
+            return Err(format!(
+                "`{CON_LECHE_ALLOWLIST_SHA256_ENV}` contains invalid SHA-256 digest `{t}` (expected 64 hex chars)"
+            ));
+        }
+        allowed.insert(lower);
+    }
+    if allowed.is_empty() {
+        return Err(format!(
+            "`{CON_LECHE_ALLOWLIST_SHA256_ENV}` is set but contains no SHA-256 digests"
+        ));
+    }
+    Ok(allowed)
+}
+
+fn check_con_leche_digest_policy(
+    digest: &str,
+    workspace_root: Option<&Path>,
+    require_receipt_env: Option<&OsStr>,
+    allowlist_env: Option<&OsStr>,
+) -> std::result::Result<(), String> {
+    let mut allowed: Option<BTreeSet<String>> = None;
+    if let Some(raw) = allowlist_env.and_then(OsStr::to_str) {
+        if !raw.trim().is_empty() {
+            allowed = Some(parse_allowlist_sha256s(raw)?);
+        }
+    }
+    if env_flag_enabled(require_receipt_env) {
+        let receipt_set = load_receipt_allowed_sha256s(workspace_root)?;
+        allowed = match allowed {
+            Some(existing) => Some(existing.intersection(&receipt_set).cloned().collect()),
+            None => Some(receipt_set),
+        };
+    }
+    if let Some(pin_set) = allowed {
+        let lower = digest.to_ascii_lowercase();
+        if !pin_set.contains(&lower) {
+            return Err(format!(
+                "con-leche binary SHA-256 `{lower}` is not in the active allowlist/receipt pin"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Retry `Command::spawn` on transient Linux `ETXTBSY` (`errno 26`), which can occur when a
+/// freshly written script/executable is spawned while a sibling thread concurrently forks and
+/// momentarily inherits a write fd before its own `execve`.
+fn is_etxtbsy(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        err.raw_os_error() == Some(libc::ETXTBSY)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if is_etxtbsy(&e) && attempt + 1 < 12 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+fn output_with_etxtbsy_retry(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let mut last_err = None;
+    for attempt in 0..12 {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(e) if is_etxtbsy(&e) && attempt + 1 < 12 => {
+                last_err = Some(e);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap())
+}
+
+/// Run a bounded `--help` capability probe (`timeout`, cleared env, null stdin) and verify
+/// exit 0 plus presence of all 4 required CLI flags (`--olean`, `--search-path`, `--verified`,
+/// `--jobs`).
+pub fn check_con_leche_help_capabilities(
+    binary_path: &Path,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("--help")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = spawn_with_etxtbsy_retry(&mut cmd).map_err(|e| {
+        format!(
+            "failed to spawn `con-leche --help` at `{}`: {e}",
+            binary_path.display()
+        )
+    })?;
+
+    // Drain stdout & stderr concurrently on background threads so large output can never block exit.
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "`con-leche --help` probe timed out after {}ms for `{}`",
+                        timeout.as_millis(),
+                        binary_path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed while waiting on `con-leche --help` at `{}`: {e}",
+                    binary_path.display()
+                ));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+        return Err(format!(
+            "`con-leche --help` exited with non-zero status {:?} (stderr: {})",
+            status.code(),
+            stderr_str.trim()
+        ));
+    }
+    let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+    let missing: Vec<&str> = CON_LECHE_REQUIRED_HELP_FLAGS
+        .iter()
+        .copied()
+        .filter(|flag| !stdout_str.contains(flag))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "`con-leche --help` missing required flag(s): {}",
+            missing.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub fn probe_con_leche_support(_lean_toolchain: &str) -> Option<String> {
     None
+}
+
+fn probe_con_leche_details_with_policy_env(
+    requested: KernelEngineSelection,
+    lean_toolchain: &str,
+    workspace_root: Option<&Path>,
+    con_leche_bin_env: Option<&OsStr>,
+    require_receipt_env: Option<&OsStr>,
+    allowlist_env: Option<&OsStr>,
+) -> std::result::Result<ProbedConLeche, String> {
+    if !matches!(
+        requested,
+        KernelEngineSelection::Auto
+            | KernelEngineSelection::ConLeche
+            | KernelEngineSelection::Both
+    ) {
+        return Err("con-leche probing skipped for `standard` kernel selection".to_string());
+    }
+    let normalized_tc = normalize_lean_toolchain(lean_toolchain);
+    if normalized_tc != PINNED_CON_LECHE_TOOLCHAIN {
+        return Err(format!(
+            "toolchain `{normalized_tc}` does not exactly match pinned `{PINNED_CON_LECHE_TOOLCHAIN}`"
+        ));
+    }
+    let bin = discover_con_leche_binary_with_bin_env(workspace_root, con_leche_bin_env)
+        .map_err(|e| e.to_string())?;
+    check_con_leche_checkout_boundary(&bin, workspace_root)?;
+    let bin_digest = compute_file_sha256_hex(&bin).map_err(|e| e.to_string())?;
+    check_con_leche_digest_policy(&bin_digest, workspace_root, require_receipt_env, allowlist_env)?;
+    check_con_leche_help_capabilities(&bin, CON_LECHE_PROBE_HELP_TIMEOUT)?;
+    Ok(ProbedConLeche {
+        rev: PINNED_CON_LECHE_REV.to_string(),
+        binary_path: bin,
+        bin_digest,
+    })
 }
 
 pub fn probe_con_leche_support_for_selection(
@@ -253,32 +718,16 @@ pub fn probe_con_leche_support_for_selection_with_bin_env(
     workspace_root: Option<&Path>,
     con_leche_bin_env: Option<&OsStr>,
 ) -> Option<String> {
-    if !matches!(
+    probe_con_leche_details_with_policy_env(
         requested,
-        KernelEngineSelection::Auto
-            | KernelEngineSelection::ConLeche
-            | KernelEngineSelection::Both
-    ) {
-        return probe_con_leche_support(lean_toolchain);
-    }
-    if normalize_lean_toolchain(lean_toolchain) != PINNED_CON_LECHE_TOOLCHAIN {
-        return None;
-    }
-    let bin = discover_con_leche_binary_with_bin_env(workspace_root, con_leche_bin_env).ok()?;
-    if let Some(proj) = workspace_root {
-        let canon_proj = proj.canonicalize().ok()?;
-        let checkout = canon_proj
-            .ancestors()
-            .find(|p| p.join(".git").exists())
-            .unwrap_or(&canon_proj);
-        if bin.starts_with(checkout) || bin.ancestors().any(|p| p.join(".git").exists()) {
-            let expected_bridge_bin = checkout.join(BRIDGE_CON_LECHE_BIN_REL).canonicalize().ok();
-            if expected_bridge_bin.as_ref() != Some(&bin) {
-                return None;
-            }
-        }
-    }
-    Some(PINNED_CON_LECHE_REV.to_string())
+        lean_toolchain,
+        workspace_root,
+        con_leche_bin_env,
+        std::env::var_os(CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV).as_deref(),
+        std::env::var_os(CON_LECHE_ALLOWLIST_SHA256_ENV).as_deref(),
+    )
+    .ok()
+    .map(|p| p.rev)
 }
 
 pub fn resolve_kernel_selection(
@@ -341,52 +790,90 @@ pub fn resolve_kernel_engine_in_workspace_with_bin_env(
     workspace_root: Option<&Path>,
     con_leche_bin_env: Option<&OsStr>,
 ) -> Result<KernelProvenance> {
+    resolve_kernel_engine_in_workspace_with_policy_env(
+        requested,
+        lean_toolchain,
+        workspace_root,
+        con_leche_bin_env,
+        std::env::var_os(CON_LECHE_REQUIRE_RECEIPT_SHA256_ENV).as_deref(),
+        std::env::var_os(CON_LECHE_ALLOWLIST_SHA256_ENV).as_deref(),
+    )
+}
+
+/// Same as [`resolve_kernel_engine_in_workspace_with_bin_env`], with explicit receipt/allowlist
+/// policy env overrides so unit tests never mutate process-wide environment variables.
+pub fn resolve_kernel_engine_in_workspace_with_policy_env(
+    requested: KernelEngineSelection,
+    lean_toolchain: &str,
+    workspace_root: Option<&Path>,
+    con_leche_bin_env: Option<&OsStr>,
+    require_receipt_env: Option<&OsStr>,
+    allowlist_env: Option<&OsStr>,
+) -> Result<KernelProvenance> {
     let lean_toolchain = normalize_lean_toolchain(lean_toolchain);
-    let probed_con_leche_rev = workspace_root
-        .and_then(|root| {
-            probe_con_leche_support_for_selection_with_bin_env(
-                requested,
-                &lean_toolchain,
-                Some(root),
-                con_leche_bin_env,
-            )
-        })
-        .or_else(|| probe_con_leche_support(&lean_toolchain));
+    let probe_res: std::result::Result<ProbedConLeche, String> = match workspace_root {
+        Some(root) => probe_con_leche_details_with_policy_env(
+            requested,
+            &lean_toolchain,
+            Some(root),
+            con_leche_bin_env,
+            require_receipt_env,
+            allowlist_env,
+        ),
+        None => Err(format!(
+            "con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`"
+        )),
+    };
+    let con_leche_supported = probe_res.is_ok();
     let routed_tag =
-        crate::c_abi::route_kernel_engine(requested.to_c_abi_tag(), probed_con_leche_rev.is_some());
+        crate::c_abi::route_kernel_engine(requested.to_c_abi_tag(), con_leche_supported);
     let Some(kernel_engine) = ResolvedKernelEngine::from_c_abi_tag(routed_tag) else {
+        let probe_err = probe_res
+            .err()
+            .unwrap_or_else(|| "verified `con-leche` export/replay backend is not provisioned".to_string());
         anyhow::bail!(
-            "Requested kernel engine `{}` cannot verify target toolchain `{}`: verified `con-leche` export/replay backend is not provisioned (fail-closed kernel gate)",
+            "Requested kernel engine `{}` cannot verify target toolchain `{}`: {} (fail-closed kernel gate)",
             requested.as_str(),
-            lean_toolchain
+            lean_toolchain,
+            probe_err
         );
     };
-    let (con_leche_rev, fallback_reason) = match kernel_engine {
-        ResolvedKernelEngine::Standard => {
-            let fallback = (requested == KernelEngineSelection::Auto).then(|| {
-                format!(
-                    "con-leche backend is not provisioned or supported for toolchain `{}`; using standard Lean kernel",
-                    lean_toolchain
+    let (con_leche_rev, con_leche_bin_digest, con_leche_bin_path, fallback_reason) =
+        match kernel_engine {
+            ResolvedKernelEngine::Standard => {
+                let fallback = (requested == KernelEngineSelection::Auto).then(|| {
+                    let detail = probe_res.err().unwrap_or_else(|| {
+                        format!(
+                            "con-leche backend is not provisioned or supported for toolchain `{lean_toolchain}`"
+                        )
+                    });
+                    format!("{detail}; using standard Lean kernel")
+                });
+                (None, None, None, fallback)
+            }
+            ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => {
+                let probed = probe_res.map_err(|_| {
+                    anyhow::anyhow!(
+                        "Kernel routing invariant violated: `{}` resolved without probed `con-leche` binary",
+                        kernel_engine.as_str()
+                    )
+                })?;
+                (
+                    Some(probed.rev),
+                    Some(probed.bin_digest),
+                    Some(probed.binary_path),
+                    None,
                 )
-            });
-            (None, fallback)
-        }
-        ResolvedKernelEngine::ConLeche | ResolvedKernelEngine::Both => {
-            let rev = probed_con_leche_rev.ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Kernel routing invariant violated: `{}` resolved without `con_leche_rev`",
-                    kernel_engine.as_str()
-                )
-            })?;
-            (Some(rev), None)
-        }
-    };
+            }
+        };
     Ok(KernelProvenance {
         requested_engine: requested,
         kernel_engine,
         lean_toolchain,
         con_leche_rev,
+        con_leche_bin_digest,
         fallback_reason,
+        con_leche_bin_path,
     })
 }
 
@@ -655,7 +1142,7 @@ pub fn verify_olean_modules_with_con_leche(
         cmd.arg(m.trim());
     }
 
-    let out = cmd.output().with_context(|| {
+    let out = output_with_etxtbsy_retry(&mut cmd).with_context(|| {
         format!(
             "Failed to spawn `con-leche` binary `{}`",
             binary_path.display()
@@ -691,21 +1178,127 @@ pub fn verify_ndjson_with_con_leche(
     if let Some(ref td) = tmpdir {
         cmd.env("TMPDIR", td);
     }
-    let out = cmd
-        .arg("--verified")
+    cmd.arg("--verified")
         .arg(format!("--jobs={jobs}"))
         .arg("--")
-        .arg(ndjson_file)
-        .output()
-        .with_context(|| {
-            format!(
-                "Failed to spawn `con-leche` binary `{}`",
-                binary_path.display()
-            )
-        })?;
+        .arg(ndjson_file);
+    let out = output_with_etxtbsy_retry(&mut cmd).with_context(|| {
+        format!(
+            "Failed to spawn `con-leche` binary `{}`",
+            binary_path.display()
+        )
+    })?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     classify_con_leche_status(out.status, binary_path.to_path_buf(), jobs, stdout, stderr)
+}
+
+/// Fail-closed execution outcome of a `con-leche` run under a resolved [`KernelProvenance`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConLecheExecutionOutcome {
+    /// `con-leche` exited 0 and accepted the checked `.olean` closure.
+    Accepted(ConLecheRunReport),
+    /// Only possible when `requested_engine == Auto` and `con-leche` exited 2 (Declined /
+    /// Unsupported). Callers MUST downgrade provenance to `downgraded` (`Standard`,
+    /// `shard_cache_digest() == None`), NEVER write a `con-leche` key, and ONLY write a
+    /// `standard` key after standard Lean kernel verification actually ran.
+    FallbackToStandard {
+        report: ConLecheRunReport,
+        downgraded: KernelProvenance,
+    },
+}
+
+/// Re-verify a previously resolved `con-leche` binary's SHA-256 right before execution
+/// (TOCTOU guard against swapping the executable between resolution and exec).
+pub fn verify_resolved_con_leche_binary(path: &Path, expected_sha256: &str) -> Result<()> {
+    if !is_executable_file(path) {
+        anyhow::bail!(
+            "Resolved `con-leche` binary is no longer executable at `{}` (fail-closed TOCTOU guard)",
+            path.display()
+        );
+    }
+    let actual = compute_file_sha256_hex(path)?;
+    if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
+        anyhow::bail!(
+            "`con-leche` binary digest changed between resolution and execution at `{}` (expected {}, got {}; fail-closed TOCTOU guard)",
+            path.display(),
+            expected_sha256,
+            actual
+        );
+    }
+    Ok(())
+}
+
+/// Classify a `ConLecheRunReport` under `prov`:
+/// - `Accepted` (exit 0) -> `Ok(Accepted)`
+/// - `Rejected` (exit 1) -> ALWAYS `Err` (never falls back, even under `auto`!)
+/// - `Declined` (exit 2) -> `Ok(FallbackToStandard)` ONLY when `requested_engine == Auto`,
+///   otherwise hard `Err` (never `Accepted`).
+pub fn evaluate_con_leche_outcome(
+    prov: &KernelProvenance,
+    report: ConLecheRunReport,
+    context: &str,
+) -> Result<ConLecheExecutionOutcome> {
+    match report.verdict {
+        ConLecheVerdict::Accepted => Ok(ConLecheExecutionOutcome::Accepted(report)),
+        ConLecheVerdict::Rejected => anyhow::bail!(
+            "`con-leche --verified` rejected {} (exit 1): {}",
+            context,
+            report.stderr.trim()
+        ),
+        ConLecheVerdict::Declined => {
+            if prov.requested_engine == KernelEngineSelection::Auto {
+                let reason = format!(
+                    "con-leche declined {} (exit 2 / unsupported); falling back to standard Lean kernel: {}",
+                    context,
+                    report.stderr.trim()
+                );
+                let downgraded = prov.downgrade_to_standard(reason);
+                Ok(ConLecheExecutionOutcome::FallbackToStandard { report, downgraded })
+            } else {
+                anyhow::bail!(
+                    "`con-leche --verified` declined {} (exit 2): {}",
+                    context,
+                    report.stderr.trim()
+                )
+            }
+        }
+    }
+}
+
+/// Execute `con-leche --olean` using the binary path & SHA-256 pinned in `prov` (never
+/// re-discovering the binary at exec time), verifying the digest immediately prior to spawn.
+pub fn verify_and_run_con_leche_olean(
+    prov: &KernelProvenance,
+    search_paths: &[PathBuf],
+    root_modules: &[String],
+    constants: &[String],
+    requested_jobs: Option<usize>,
+    scratch_tmpdir: Option<&Path>,
+    context: &str,
+) -> Result<ConLecheExecutionOutcome> {
+    let bin_path = prov.con_leche_bin_path.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Kernel provenance invariant violated: `{}` resolved without `con_leche_bin_path` (fail-closed TOCTOU guard)",
+            prov.kernel_engine.as_str()
+        )
+    })?;
+    let expected_digest = prov.con_leche_bin_digest.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "Kernel provenance invariant violated: `{}` resolved without `con_leche_bin_digest` (fail-closed TOCTOU guard)",
+            prov.kernel_engine.as_str()
+        )
+    })?;
+    verify_resolved_con_leche_binary(bin_path, expected_digest)?;
+    let report = verify_olean_modules_with_con_leche(
+        bin_path,
+        search_paths,
+        root_modules,
+        constants,
+        requested_jobs,
+        scratch_tmpdir,
+    )?;
+    evaluate_con_leche_outcome(prov, report, context)
 }
 
 
@@ -1845,5 +2438,683 @@ mod tests {
             d1,
             compute_transitive_csimp_posture_digest("root", &reordered)
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3 Slice 2 (G1-KERNEL-AUTO-CON-LECHE): T1–T9 & Mutant Kills M1–M8
+    // -------------------------------------------------------------------------
+
+    #[cfg(unix)]
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+            // Explicitly flush and drop write handle before chmod + atomic rename.
+            drop(f);
+        }
+        let mut perms = std::fs::metadata(&tmp_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&tmp_path, perms).unwrap();
+        std::fs::rename(&tmp_path, path).unwrap();
+    }
+
+    fn unique_test_dir(tag: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-lean-g1-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    const VALID_FAKE_CON_LECHE_SCRIPT: &str = r#"#!/bin/sh
+if [ "$1" = "--help" ]; then
+  echo "Usage: con-leche [--olean] [--search-path=PATH] [--verified] [--jobs=N]"
+  exit 0
+fi
+echo "con-leche: accepted 42 declarations"
+exit 0
+"#;
+
+    #[test]
+    fn test_g1_t1_auto_no_binary_falls_back_to_standard() {
+        let ws = unique_test_dir("t1");
+        let prov = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(OsStr::new("/nonexistent/path/to/con-leche-missing")),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prov.requested_engine, KernelEngineSelection::Auto);
+        assert_eq!(prov.kernel_engine, ResolvedKernelEngine::Standard);
+        assert_eq!(prov.con_leche_rev, None);
+        assert_eq!(prov.con_leche_bin_digest, None);
+        assert_eq!(prov.con_leche_bin_path, None);
+        assert!(
+            prov.fallback_reason.is_some(),
+            "auto fallback must record fallback_reason"
+        );
+        assert_eq!(
+            prov.shard_cache_digest(),
+            None,
+            "Standard provenance must always yield shard_cache_digest() == None"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_g1_t2_toolchain_mismatch_and_checkout_boundary() {
+        let root = unique_test_dir("t2");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin = root.join("bin").join("con-leche");
+        write_exec_script(&bin, VALID_FAKE_CON_LECHE_SCRIPT);
+
+        // Positive: exact pinned toolchain selects ConLeche under Auto.
+        let ok_prov = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_prov.kernel_engine, ResolvedKernelEngine::ConLeche);
+        assert_eq!(ok_prov.con_leche_rev.as_deref(), Some(PINNED_CON_LECHE_REV));
+        assert!(ok_prov.con_leche_bin_digest.is_some());
+        assert!(ok_prov.con_leche_bin_path.is_some());
+        assert_eq!(ok_prov.fallback_reason, None);
+
+        // Negative toolchains: v4.35.1, -rc, empty -> Auto falls back to Standard, explicit fails.
+        for bad_tc in [
+            "leanprover/lean4:v4.35.1",
+            "leanprover/lean4:v4.35.0-rc1",
+            "",
+        ] {
+            let auto_prov = resolve_kernel_engine_in_workspace_with_policy_env(
+                KernelEngineSelection::Auto,
+                bad_tc,
+                Some(&ws),
+                Some(bin.as_os_str()),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(auto_prov.kernel_engine, ResolvedKernelEngine::Standard);
+            assert!(auto_prov.fallback_reason.is_some());
+            assert_eq!(auto_prov.shard_cache_digest(), None);
+
+            for req in [KernelEngineSelection::ConLeche, KernelEngineSelection::Both] {
+                assert!(
+                    resolve_kernel_engine_in_workspace_with_policy_env(
+                        req,
+                        bad_tc,
+                        Some(&ws),
+                        Some(bin.as_os_str()),
+                        None,
+                        None,
+                    )
+                    .is_err(),
+                    "explicit {req} must fail closed on toolchain `{bad_tc}`"
+                );
+            }
+        }
+
+        // Checkout-boundary check: untrusted executable inside a `.git` checkout outside
+        // `BRIDGE_CON_LECHE_BIN_REL` is rejected; exact `BRIDGE_CON_LECHE_BIN_REL` is accepted.
+        let repo = root.join("git_repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let rogue_bin = repo.join("evil-con-leche");
+        write_exec_script(&rogue_bin, VALID_FAKE_CON_LECHE_SCRIPT);
+        let auto_rogue = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&repo),
+            Some(rogue_bin.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_rogue.kernel_engine, ResolvedKernelEngine::Standard);
+        assert!(auto_rogue.fallback_reason.is_some());
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::ConLeche,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&repo),
+            Some(rogue_bin.as_os_str()),
+            None,
+            None,
+        )
+        .is_err());
+
+        let bridge_bin = repo.join(BRIDGE_CON_LECHE_BIN_REL);
+        write_exec_script(&bridge_bin, VALID_FAKE_CON_LECHE_SCRIPT);
+        let auto_bridge = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&repo),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_bridge.kernel_engine, ResolvedKernelEngine::ConLeche);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_g1_t3_m1_allowlist_pin_and_help_capability_gates() {
+        let root = unique_test_dir("t3");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin = root.join("bin").join("con-leche");
+        write_exec_script(&bin, VALID_FAKE_CON_LECHE_SCRIPT);
+        let real_digest = compute_file_sha256_hex(&bin).unwrap();
+        let wrong_digest = "0".repeat(64);
+
+        // M1a: Unallowlisted digest -> auto falls back to Standard, explicit con-leche hard-fails.
+        let auto_unlisted = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            None,
+            Some(OsStr::new(&wrong_digest)),
+        )
+        .unwrap();
+        assert_eq!(auto_unlisted.kernel_engine, ResolvedKernelEngine::Standard);
+        assert!(auto_unlisted
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("allowlist/receipt pin"));
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::ConLeche,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            None,
+            Some(OsStr::new(&wrong_digest)),
+        )
+        .is_err());
+
+        // Matching allowlist digest succeeds.
+        let auto_listed = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            None,
+            Some(OsStr::new(&real_digest)),
+        )
+        .unwrap();
+        assert_eq!(auto_listed.kernel_engine, ResolvedKernelEngine::ConLeche);
+        assert_eq!(
+            auto_listed.con_leche_bin_digest.as_deref(),
+            Some(real_digest.as_str())
+        );
+
+        // Receipt SHA-256 pin (`TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256=1`): rejects mismatch, accepts match.
+        let receipt_path = ws.join(CON_LECHE_RECEIPT_REL);
+        std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &receipt_path,
+            format!(r#"{{"con_leche":{{"binary_sha256":"{wrong_digest}"}}}}"#),
+        )
+        .unwrap();
+        let auto_bad_receipt = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            Some(OsStr::new("1")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_bad_receipt.kernel_engine, ResolvedKernelEngine::Standard);
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::ConLeche,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            Some(OsStr::new("1")),
+            None,
+        )
+        .is_err());
+
+        std::fs::write(
+            &receipt_path,
+            format!(r#"{{"native_build":{{"binary_sha256":"{real_digest}"}}}}"#),
+        )
+        .unwrap();
+        let auto_good_receipt = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            Some(OsStr::new("1")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_good_receipt.kernel_engine, ResolvedKernelEngine::ConLeche);
+
+        // M1b: `--help` missing `--verified` flag -> Auto falls back to Standard, explicit fails.
+        let missing_flag_bin = root.join("bin").join("con-leche-no-verified");
+        write_exec_script(
+            &missing_flag_bin,
+            "#!/bin/sh\necho 'Usage: --olean --search-path --jobs'\nexit 0\n",
+        );
+        let auto_missing = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(missing_flag_bin.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_missing.kernel_engine, ResolvedKernelEngine::Standard);
+        assert!(auto_missing
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("--verified"));
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::ConLeche,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(missing_flag_bin.as_os_str()),
+            None,
+            None,
+        )
+        .is_err());
+
+        // M1c: `--help` non-zero exit -> Auto falls back to Standard, explicit fails.
+        let bad_exit_bin = root.join("bin").join("con-leche-bad-help");
+        write_exec_script(
+            &bad_exit_bin,
+            "#!/bin/sh\necho '--olean --search-path --verified --jobs'\nexit 2\n",
+        );
+        let auto_bad_exit = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bad_exit_bin.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_bad_exit.kernel_engine, ResolvedKernelEngine::Standard);
+        assert!(resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Both,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bad_exit_bin.as_os_str()),
+            None,
+            None,
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_g1_t4_m2_shard_cache_digest_distinguishes_stock_vs_native_binary() {
+        let stock_prov = KernelProvenance {
+            requested_engine: KernelEngineSelection::Auto,
+            kernel_engine: ResolvedKernelEngine::ConLeche,
+            lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
+            con_leche_rev: Some(PINNED_CON_LECHE_REV.to_string()),
+            con_leche_bin_digest: Some(
+                "2e61dbeb29bb2ae412a8fd4432c39cb7b8ecbe10cb0758a1edaab9dfb721216c".to_string(),
+            ),
+            fallback_reason: None,
+            con_leche_bin_path: None,
+        };
+        let native_prov = KernelProvenance {
+            con_leche_bin_digest: Some(
+                "ffc5826cee57d4adbe59f5b19ef5a1108a1f35bf92fd2784122c81eaf204163d".to_string(),
+            ),
+            ..stock_prov.clone()
+        };
+        let stock_d = stock_prov.shard_cache_digest().unwrap();
+        let native_d = native_prov.shard_cache_digest().unwrap();
+        assert_ne!(
+            stock_d, native_d,
+            "stock con-leche and con-leche-native (same rev, different binary digest) must never collide"
+        );
+    }
+
+    #[test]
+    fn test_g1_t5_m3_m4_standard_none_and_con_leche_both_some() {
+        for req in [KernelEngineSelection::Standard, KernelEngineSelection::Auto] {
+            let std_prov = KernelProvenance {
+                requested_engine: req,
+                kernel_engine: ResolvedKernelEngine::Standard,
+                lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
+                con_leche_rev: None,
+                con_leche_bin_digest: None,
+                fallback_reason: None,
+                con_leche_bin_path: None,
+            };
+            assert_eq!(
+                std_prov.shard_cache_digest(),
+                None,
+                "Standard must always yield shard_cache_digest() == None"
+            );
+        }
+        for eng in [ResolvedKernelEngine::ConLeche, ResolvedKernelEngine::Both] {
+            let prov = KernelProvenance {
+                requested_engine: KernelEngineSelection::Auto,
+                kernel_engine: eng,
+                lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
+                con_leche_rev: Some(PINNED_CON_LECHE_REV.to_string()),
+                con_leche_bin_digest: Some("a".repeat(64)),
+                fallback_reason: None,
+                con_leche_bin_path: None,
+            };
+            assert!(
+                prov.shard_cache_digest().is_some(),
+                "{eng} must always yield Some(shard_cache_digest)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_g1_t6_m5_ci_action_keys_differ_across_engines_and_digests() {
+        let mk = |eng, rev: Option<&str>, digest: Option<&str>| KernelProvenance {
+            requested_engine: KernelEngineSelection::Auto,
+            kernel_engine: eng,
+            lean_toolchain: PINNED_CON_LECHE_TOOLCHAIN.to_string(),
+            con_leche_rev: rev.map(str::to_string),
+            con_leche_bin_digest: digest.map(str::to_string),
+            fallback_reason: None,
+            con_leche_bin_path: None,
+        };
+        let dig_a = "1".repeat(64);
+        let dig_b = "2".repeat(64);
+        let provs = [
+            mk(ResolvedKernelEngine::Standard, None, None),
+            mk(
+                ResolvedKernelEngine::ConLeche,
+                Some(PINNED_CON_LECHE_REV),
+                Some(&dig_a),
+            ),
+            mk(
+                ResolvedKernelEngine::ConLeche,
+                Some(PINNED_CON_LECHE_REV),
+                Some(&dig_b),
+            ),
+            mk(
+                ResolvedKernelEngine::Both,
+                Some(PINNED_CON_LECHE_REV),
+                Some(&dig_a),
+            ),
+        ];
+        let tags: BTreeSet<String> = provs.iter().map(|p| p.ci_action_kernel_tag()).collect();
+        assert_eq!(
+            tags.len(),
+            4,
+            "CI action kernel tags must be pairwise distinct across Standard, ConLeche(A), ConLeche(B), Both: {tags:?}"
+        );
+        assert!(tags.contains(":kernel:standard:none:none"));
+        assert!(tags.contains(&format!(
+            ":kernel:con-leche:{PINNED_CON_LECHE_REV}:{dig_a}"
+        )));
+        assert!(tags.contains(&format!(
+            ":kernel:con-leche:{PINNED_CON_LECHE_REV}:{dig_b}"
+        )));
+        assert!(tags.contains(&format!(":kernel:both:{PINNED_CON_LECHE_REV}:{dig_a}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_g1_t7_m6_m7_exit1_hard_fail_and_exit2_auto_fallback_not_accepted() {
+        let root = unique_test_dir("t7");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        // Exit 1 (Rejected): ALWAYS hard fail across Auto, ConLeche, Both (kills M6).
+        let reject_bin = root.join("bin").join("con-leche-reject");
+        write_exec_script(
+            &reject_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo '--olean --search-path --verified --jobs'; exit 0; fi\necho 'invalid proof' >&2\nexit 1\n",
+        );
+        for req in [
+            KernelEngineSelection::Auto,
+            KernelEngineSelection::ConLeche,
+            KernelEngineSelection::Both,
+        ] {
+            let prov = resolve_kernel_engine_in_workspace_with_policy_env(
+                req,
+                PINNED_CON_LECHE_TOOLCHAIN,
+                Some(&ws),
+                Some(reject_bin.as_os_str()),
+                None,
+                None,
+            )
+            .unwrap();
+            let err = verify_and_run_con_leche_olean(
+                &prov,
+                std::slice::from_ref(&ws),
+                &["TestMod".to_string()],
+                &[],
+                Some(1),
+                None,
+                "test closure",
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("exit 1"),
+                "exit 1 under {req} must hard-fail: {err}"
+            );
+        }
+
+        // Exit 2 (Declined / Unsupported):
+        // - Under Auto: returns FallbackToStandard (NEVER Accepted!), downgrades provenance to
+        //   Standard with shard_cache_digest() == None (kills M7).
+        // - Under ConLeche / Both: hard fail!
+        let decline_bin = root.join("bin").join("con-leche-decline");
+        write_exec_script(
+            &decline_bin,
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo '--olean --search-path --verified --jobs'; exit 0; fi\necho 'unsupported construct' >&2\nexit 2\n",
+        );
+        let auto_prov = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(decline_bin.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        let outcome = verify_and_run_con_leche_olean(
+            &auto_prov,
+            std::slice::from_ref(&ws),
+            &["TestMod".to_string()],
+            &[],
+            Some(1),
+            None,
+            "test closure",
+        )
+        .unwrap();
+        match outcome {
+            ConLecheExecutionOutcome::Accepted(_) => {
+                panic!("exit 2 under auto must NEVER be treated as Accepted")
+            }
+            ConLecheExecutionOutcome::FallbackToStandard { report, downgraded } => {
+                assert_eq!(report.verdict, ConLecheVerdict::Declined);
+                assert_eq!(report.exit_code, 2);
+                assert_eq!(downgraded.kernel_engine, ResolvedKernelEngine::Standard);
+                assert_eq!(downgraded.con_leche_rev, None);
+                assert_eq!(downgraded.con_leche_bin_digest, None);
+                assert_eq!(downgraded.con_leche_bin_path, None);
+                assert_eq!(downgraded.shard_cache_digest(), None);
+                assert!(downgraded.fallback_reason.is_some());
+            }
+        }
+
+        for req in [KernelEngineSelection::ConLeche, KernelEngineSelection::Both] {
+            let prov = resolve_kernel_engine_in_workspace_with_policy_env(
+                req,
+                PINNED_CON_LECHE_TOOLCHAIN,
+                Some(&ws),
+                Some(decline_bin.as_os_str()),
+                None,
+                None,
+            )
+            .unwrap();
+            let err = verify_and_run_con_leche_olean(
+                &prov,
+                std::slice::from_ref(&ws),
+                &["TestMod".to_string()],
+                &[],
+                Some(1),
+                None,
+                "test closure",
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("exit 2"),
+                "exit 2 under explicit {req} must hard-fail: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_g1_t8_m8_toctou_binary_swap_between_resolution_and_exec_rejected() {
+        let root = unique_test_dir("t8");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let bin = root.join("bin").join("con-leche");
+        write_exec_script(&bin, VALID_FAKE_CON_LECHE_SCRIPT);
+
+        let prov = resolve_kernel_engine_in_workspace_with_policy_env(
+            KernelEngineSelection::Auto,
+            PINNED_CON_LECHE_TOOLCHAIN,
+            Some(&ws),
+            Some(bin.as_os_str()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(prov.kernel_engine, ResolvedKernelEngine::ConLeche);
+
+        // Swap the binary on disk after resolution, before exec (M8 TOCTOU attack).
+        let marker = root.join("swapped-executed.marker");
+        write_exec_script(
+            &bin,
+            &format!(
+                "#!/bin/sh\ntouch '{}'\necho 'con-leche: accepted 999 declarations'\nexit 0\n",
+                marker.display()
+            ),
+        );
+
+        let err = verify_and_run_con_leche_olean(
+            &prov,
+            std::slice::from_ref(&ws),
+            &["TestMod".to_string()],
+            &[],
+            Some(1),
+            None,
+            "toctou test",
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TOCTOU") && msg.contains("digest changed"),
+            "swapped binary must fail TOCTOU digest verification: {msg}"
+        );
+        assert!(
+            !marker.exists(),
+            "swapped binary must NEVER be spawned after TOCTOU digest mismatch"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_g1_t9_routing_differential_matches_lean_policy_gates_4x2() {
+        let root = unique_test_dir("t9");
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let valid_bin = root.join("bin").join("con-leche");
+        write_exec_script(&valid_bin, VALID_FAKE_CON_LECHE_SCRIPT);
+        let missing_bin = root.join("bin").join("does-not-exist");
+
+        let selections = [
+            KernelEngineSelection::Auto,
+            KernelEngineSelection::Standard,
+            KernelEngineSelection::ConLeche,
+            KernelEngineSelection::Both,
+        ];
+        for req in selections {
+            for supported in [false, true] {
+                let expected_tag =
+                    crate::c_abi::route_kernel_engine(req.to_c_abi_tag(), supported);
+                let expected = ResolvedKernelEngine::from_c_abi_tag(expected_tag);
+                let bin_env = if supported {
+                    Some(valid_bin.as_os_str())
+                } else {
+                    Some(missing_bin.as_os_str())
+                };
+                let res = resolve_kernel_engine_in_workspace_with_policy_env(
+                    req,
+                    PINNED_CON_LECHE_TOOLCHAIN,
+                    Some(&ws),
+                    bin_env,
+                    None,
+                    None,
+                );
+                match (expected, res) {
+                    (Some(exp_eng), Ok(prov)) => {
+                        assert_eq!(
+                            prov.kernel_engine, exp_eng,
+                            "routing mismatch for req={req}, supported={supported}"
+                        );
+                    }
+                    (None, Err(_)) => {}
+                    (exp, got) => panic!(
+                        "routing differential mismatch for req={req}, supported={supported}: Lean PolicyGates={exp:?}, Rust={got:?}"
+                    ),
+                }
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

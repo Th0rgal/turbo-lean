@@ -163,6 +163,47 @@ pub(crate) fn external_host_effect_dependency_error(
     )
 }
 
+pub(crate) fn source_ineligible_for_stamp_reuse_from_analysis(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    module_name: &str,
+    src_path: &Path,
+    analysis: &CachedSourceAnalysis,
+) -> bool {
+    let Some(pkg_root_canon) = canonicalize_dir_cached(pkg_root) else {
+        return true;
+    };
+    let clean_pinned = pkg_root_is_clean_git_pinned_dep(cfg, &pkg_root_canon);
+    if clean_pinned && crate::splitter::host_effects_trusted(module_name) {
+        return false;
+    }
+    let reads_host = if clean_pinned {
+        analysis.pinned_reads_host_state
+    } else {
+        analysis.reads_host_state
+    };
+    if reads_host {
+        return true;
+    }
+    if !analysis.uses_include_str {
+        // When the source contains no `include_str` / `include_bytes`, `module_includes_all_covered_by_lake_inputs`
+        // returns `true` whenever `pkg_root` matches a package in `cfg`.
+        return !std::iter::once(&cfg.root_pkg)
+            .chain(cfg.dep_pkgs.iter())
+            .any(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon));
+    }
+    // Rare path: file actually uses `include_str!` — read source text to verify lake input coverage.
+    let Ok(src_raw) = fs::read_to_string(src_path) else {
+        return true;
+    };
+    !std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|r| r == pkg_root_canon))
+        .is_some_and(|pkg| {
+            module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, &src_raw)
+        })
+}
+
 pub(crate) fn source_ineligible_for_stamp_reuse(
     cfg: &ProjectConfig,
     pkg_root: &Path,
@@ -170,7 +211,7 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     src_path: &Path,
     src_raw: &str,
 ) -> bool {
-    let Ok(pkg_root) = fs::canonicalize(pkg_root) else {
+    let Some(pkg_root) = canonicalize_dir_cached(pkg_root) else {
         return true;
     };
     let clean_pinned = pkg_root_is_clean_git_pinned_dep(cfg, &pkg_root);
@@ -189,7 +230,7 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
     reads_host
         || !std::iter::once(&cfg.root_pkg)
             .chain(cfg.dep_pkgs.iter())
-            .find(|pkg| fs::canonicalize(&pkg.pkg_root).is_ok_and(|root| root == pkg_root))
+            .find(|pkg| canonicalize_dir_cached(&pkg.pkg_root).is_some_and(|root| root == pkg_root))
             .is_some_and(|pkg| {
                 module_includes_all_covered_by_lake_inputs(pkg, module_name, src_path, src_raw)
             })
@@ -198,13 +239,13 @@ pub(crate) fn source_ineligible_for_stamp_reuse(
 /// `canon_pkg_root` (already canonical) is a non-root dependency whose checkout is a clean Git
 /// checkout of the exact revision pinned in `lake-manifest.json`. Fails closed (`false`).
 pub(crate) fn pkg_root_is_clean_git_pinned_dep(cfg: &ProjectConfig, canon_pkg_root: &Path) -> bool {
-    if fs::canonicalize(&cfg.root_pkg.pkg_root).is_ok_and(|r| r == canon_pkg_root) {
+    if canonicalize_dir_cached(&cfg.root_pkg.pkg_root).is_some_and(|r| r == canon_pkg_root) {
         return false;
     }
     let Some(pkg) = cfg
         .dep_pkgs
         .iter()
-        .find(|p| fs::canonicalize(&p.pkg_root).is_ok_and(|r| r == canon_pkg_root))
+        .find(|p| canonicalize_dir_cached(&p.pkg_root).is_some_and(|r| r == canon_pkg_root))
     else {
         return false;
     };
@@ -216,13 +257,16 @@ pub(crate) fn pkg_root_is_clean_git_pinned_dep(cfg: &ProjectConfig, canon_pkg_ro
 /// external package `.olean`s belong to their (git-pinned) checkouts and are never touched.
 /// Fails closed (`false`) when either path cannot be canonicalized.
 pub(crate) fn path_in_project(root: &Path, path: &Path) -> bool {
-    let Ok(canon_root) = fs::canonicalize(root) else {
+    let Some(canon_root) = canonicalize_dir_cached(root) else {
         return false;
     };
     // The path may not exist yet (e.g. a build dir); canonicalize its nearest existing ancestor.
     let mut existing = path;
     let mut suffix = Vec::new();
     let canon_path = loop {
+        if let Some(c) = canonicalize_dir_cached(existing) {
+            break suffix.iter().rev().fold(c, |acc: PathBuf, s| acc.join(s));
+        }
         match fs::canonicalize(existing) {
             Ok(c) => break suffix.iter().rev().fold(c, |acc: PathBuf, s| acc.join(s)),
             Err(_) => match (existing.parent(), existing.file_name()) {
@@ -251,11 +295,68 @@ pub(crate) fn spec_in_project(cfg: &ProjectConfig, spec: &DiscoveredModuleSpec) 
     path_in_project(root, &spec.pkg_root)
         && path_in_project(root, &spec.build_lib_lean_dir)
         && !cfg.dep_pkgs.iter().any(|dp| {
-            fs::canonicalize(&dp.pkg_root)
-                .ok()
-                .zip(fs::canonicalize(&spec.pkg_root).ok())
+            canonicalize_dir_cached(&dp.pkg_root)
+                .zip(canonicalize_dir_cached(&spec.pkg_root))
                 .is_some_and(|(d, s)| d == s)
         })
+}
+
+pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
+    cfg: &ProjectConfig,
+    pkg_root: &Path,
+    is_root_pkg: bool,
+    is_git_pinned: bool,
+    module_name: &str,
+    src_path: &Path,
+    analysis: &CachedSourceAnalysis,
+) -> bool {
+    if source_ineligible_for_stamp_reuse_from_analysis(
+        cfg,
+        pkg_root,
+        module_name,
+        src_path,
+        analysis,
+    ) {
+        true
+    } else if is_root_pkg {
+        analysis.root_runtime_flags.is_disallowed_under_current_env()
+    } else if is_git_pinned {
+        false
+    } else {
+        analysis.elab_host_effects_allow_pure_macros
+    }
+}
+
+pub(crate) fn spec_source_has_disallowed_elab_host_effects_from_analysis(
+    cfg: &ProjectConfig,
+    spec: &DiscoveredModuleSpec,
+    analysis: &CachedSourceAnalysis,
+) -> bool {
+    source_has_disallowed_elab_host_effects_from_analysis(
+        cfg,
+        &spec.pkg_root,
+        spec.is_root_pkg,
+        !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, spec),
+        &spec.module_name,
+        &spec.src_path,
+        analysis,
+    )
+}
+
+pub(super) fn node_source_has_disallowed_elab_host_effects_from_analysis(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    analysis: &CachedSourceAnalysis,
+) -> bool {
+    source_has_disallowed_elab_host_effects_from_analysis(
+        cfg,
+        &node.pkg_root,
+        node.is_root_pkg,
+        !node.is_root_pkg && node_is_git_pinned_manifest_package(cfg, node),
+        &node.module_name,
+        &node.src_path,
+        analysis,
+    )
 }
 
 pub(super) fn source_has_disallowed_elab_host_effects_for_module(
@@ -465,6 +566,13 @@ pub(crate) fn run_command_with_timeout_pinned_fd(
     is_untrusted: bool,
     pinned_dir_raw_fd: Option<i32>,
 ) -> Result<std::process::Output> {
+    struct InvalidateGitMemoOnDrop;
+    impl Drop for InvalidateGitMemoOnDrop {
+        fn drop(&mut self) {
+            crate::trusted_tools::invalidate_git_filter_memo();
+        }
+    }
+    let _invalidate_git_memo = InvalidateGitMemoOnDrop;
     #[cfg(target_os = "linux")]
     let _inherited_dir_fd: Option<std::os::unix::io::OwnedFd> = if !is_untrusted {
         if let Some(src_fd) = pinned_dir_raw_fd {
@@ -1185,7 +1293,7 @@ pub(super) fn compile_single_module_staged(
     let setup_bytes = serde_json::to_vec(&setup_json)?;
     fs::write(&tmp_setup, &setup_bytes)?;
     if !preserve_lake {
-        write_file_atomic(&module_setup_json_path(node), &setup_bytes)?;
+        write_ephemeral_sidecar_atomic(&module_setup_json_path(node), &setup_bytes)?;
     }
     let mut cmd = build_module_compile_command(
         cfg,
@@ -1485,8 +1593,17 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
 ) -> Result<usize> {
     let mut worklist: Vec<String> = target_files
         .iter()
-        .filter_map(|f| fs::read_to_string(f).ok())
-        .flat_map(|s| parse_header_info(&s).imports)
+        .filter_map(|f| {
+            load_source_analysis_cached(f)
+                .ok()
+                .map(|a| a.header.imports.clone())
+                .or_else(|| {
+                    crate::lake_build::read_source_text_blake3_and_header_cached(f)
+                        .map(|(_, _, h)| h.imports)
+                })
+                .or_else(|| fs::read_to_string(f).ok().map(|s| parse_header_info(&s).imports))
+        })
+        .flatten()
         .chain(root_modules.iter().cloned())
         .collect();
     if worklist.is_empty() {
@@ -1538,6 +1655,7 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     let mut pending_replay = Vec::new();
     let (replay_lp, _) = build_lean_search_path(&cfg, false);
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &replay_lp);
+    replay_batch.set_batch_read_only(true);
     for (m, path) in &imported {
         let needs_audit =
             verify_imported_package_module_source_hygiene(&cfg, m, path, allowed_axioms)?;
@@ -1605,18 +1723,34 @@ pub(super) fn compute_tainted_elab_host_effect_modules(
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
-        let self_tainted = fs::read_to_string(&node.src_path)
-            .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
-            .unwrap_or(true);
+        let self_tainted = load_source_analysis_cached(&node.src_path)
+            .ok()
+            .map(|an| node_source_has_disallowed_elab_host_effects_from_analysis(cfg, node, &an))
+            .unwrap_or_else(|| {
+                fs::read_to_string(&node.src_path)
+                    .map(|s| node_source_has_disallowed_elab_host_effects(cfg, node, &s))
+                    .unwrap_or(true)
+            });
         let dag_dep_tainted = node.direct_dag_deps.iter().any(|d| tainted.contains(d));
         let ext_dep_tainted = node.external_olean_deps.iter().any(|(_, olean_path)| {
             *ext_tainted_memo
                 .entry(olean_path.clone())
                 .or_insert_with(|| {
                     resolve_source_spec_for_prebuilt_olean(cfg, olean_path).is_some_and(|spec| {
-                        fs::read_to_string(&spec.src_path)
-                            .map(|s| spec_source_has_disallowed_elab_host_effects(cfg, &spec, &s))
-                            .unwrap_or(true)
+                        load_source_analysis_cached(&spec.src_path)
+                            .ok()
+                            .map(|an| {
+                                spec_source_has_disallowed_elab_host_effects_from_analysis(
+                                    cfg, &spec, &an,
+                                )
+                            })
+                            .unwrap_or_else(|| {
+                                fs::read_to_string(&spec.src_path)
+                                    .map(|s| {
+                                        spec_source_has_disallowed_elab_host_effects(cfg, &spec, &s)
+                                    })
+                                    .unwrap_or(true)
+                            })
                     })
                 })
         });
@@ -2230,12 +2364,6 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&v| v > 0);
-    let audit_chunk_sz = match explicit_audit_batch {
-        Some(sz) => sz,
-        None if !is_untrusted => 128,
-        None => scheduler_audit_batch_size(),
-    };
-
     // One budget-derived hard cap for every audit/replay subprocess this batch worker
     // spawns: the per-worker share at the same worker count the replay fan-outs read
     // (`replay_jobs_env`, so a pre-clamped `TURBO_LEAN_REPLAY_JOBS` drives both). The
@@ -2302,10 +2430,12 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         all_ok
     };
 
-    for chunk in audit.chunks(audit_chunk_sz) {
+    let audit_chunk_worker = |chunk: &[String]| -> Result<AuditBatchWorkerOutcome> {
+        let mut chunk_outcomes: AuditBatchWorkerOutcome = HashMap::with_capacity(chunk.len());
         let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")?;
         let chunk_skip_replay = (is_untrusted && pre_replayed)
-            || (!is_untrusted && (pre_replayed || chunk.iter().all(|m| snap_replayed.contains(m))));
+            || (!is_untrusted
+                && (pre_replayed || chunk.iter().all(|m| snap_replayed.contains(m))));
         match run_audit_chunk_subprocess(
             store_root,
             cfg,
@@ -2320,7 +2450,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
             Ok(()) => {
                 let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
                 for m in chunk {
-                    record_snapshot_pass(&mut per_mod, m);
+                    record_snapshot_pass(&mut chunk_outcomes, m);
                 }
             }
             Err(chunk_err) => {
@@ -2350,13 +2480,65 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                     Ok(())
                 };
                 recover_failed_chunk(
-                    &mut per_mod,
+                    &mut chunk_outcomes,
                     chunk,
                     chunk_err,
                     &mut run_half,
                     &mut |per_mod, m| record_snapshot_pass(per_mod, m),
                     &mut |per_mod, mods| per_module_retry(per_mod, mods),
                 );
+            }
+        }
+        Ok(chunk_outcomes)
+    };
+
+    if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > 8 {
+        // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase).
+        let worker_budget =
+            crate::zygote::replay_worker_budget_with_jobs(crate::zygote::replay_jobs_env(), false)
+                .parallelism;
+        let parallelism = worker_budget.min(audit.len().div_ceil(4)).clamp(1, 8);
+        let chunk_sz = audit.len().div_ceil(parallelism).clamp(4, 32);
+        let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
+        if chunks.len() > 1 && parallelism > 1 {
+            let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    let worker = &audit_chunk_worker;
+                    handles.push(s.spawn(move || worker(chunk)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(anyhow::anyhow!(
+                                "Parallel audit chunk worker panicked: fail-closed"
+                            ))
+                        })
+                    })
+                    .collect()
+            });
+            for chunk_res in chunk_results {
+                for (m, outcome) in chunk_res? {
+                    per_mod.insert(m, outcome);
+                }
+            }
+        } else {
+            for chunk in chunks {
+                for (m, outcome) in audit_chunk_worker(chunk)? {
+                    per_mod.insert(m, outcome);
+                }
+            }
+        }
+    } else {
+        let audit_chunk_sz = match explicit_audit_batch {
+            Some(sz) => sz,
+            None if !is_untrusted => 128,
+            None => scheduler_audit_batch_size(),
+        };
+        for chunk in audit.chunks(audit_chunk_sz) {
+            for (m, outcome) in audit_chunk_worker(chunk)? {
+                per_mod.insert(m, outcome);
             }
         }
     }

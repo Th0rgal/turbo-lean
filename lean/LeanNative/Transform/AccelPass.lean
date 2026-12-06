@@ -17,7 +17,7 @@ open LeanNative.Transform.Accel LeanNative.Proofs.H3.AccelCertSoundness
 
 def accelPassContract (p : AccelProposer) : VerifiedCodePassContract where
   name := "AccelCert"
-  theoremRef := "LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_sound"
+  theoremRef := ``LeanNative.Proofs.H3.AccelCertSoundness.runAccelCode_sound
   notes := "Untrusted accelerator proposals gated per site by the proved RewriteCert checker"
   runCode := runAccelCode p
   sound := runAccelCode_sound p

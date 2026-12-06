@@ -14,14 +14,20 @@
 - The toolchain is pinned by `lean/lean-toolchain` (`cat lean/lean-toolchain` → `leanprover/lean4:v4.36.0`).
   The kernel that finally accepts proofs is the upstream Lean 4 v4.36.0 kernel shipped by that toolchain.
 - `turbo-lean` wraps kernel *selection*, not the kernel itself: `crates/turbo-lean/src/kernel.rs`
-  (`parse_selection`, `resolve_kernel_engine_in_workspace` at `kernel.rs:281`), with the routing rule
+  (`parse_selection`, `resolve_kernel_engine_in_workspace`), with the routing rule
   defined and proved in Lean: `routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`.
-- Production routing today: `auto` is routed by PolicyGates to con-leche when `conLecheSupported` is
-  true (`routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`), but the current Rust resolver
-  does not probe support for `auto` — `probe_con_leche_support_for_selection` probes only for explicit
-  `con-leche`/`both` selections and returns an unconditional `None` stub otherwise
-  (`crates/turbo-lean/src/kernel.rs:207-221`) — so production `auto` currently resolves to the
-  standard Lean kernel.
+- Production routing (`G1c`, landed): `auto` is routed by `PolicyGates.routeKernelEngine` to
+  `con-leche` when `probe_con_leche_support_for_selection` succeeds (exact `leanprover/lean4:v4.35.0`
+  toolchain match, checkout-boundary check, single-pass SHA-256 digest computation with optional
+  `TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256=1` / `TURBO_CON_LECHE_ALLOWLIST_SHA256` pin check, and
+  bounded 2 s `--help` capability probe verifying `--olean`, `--search-path`, `--verified`, and
+  `--jobs`), and falls back cleanly to `standard` otherwise (with `shard_cache_digest() == None`).
+  Exec sites (`check.rs`, `pr_verify.rs`) re-verify the pinned binary SHA-256 right before spawn
+  (killing TOCTOU swaps) and bind `con_leche_bin_digest` into `turbo-lean-kernel-audit-v2` CAS keys,
+  CI action keys (`:kernel:{engine}:{rev}:{bin_digest}`), and `schema_version = 2` receipts.
+  **Zero TCB expansion**: `con-leche` is an independent auditor (never widening the trusted base);
+  exit `1` (`Rejected`) always hard-fails, and exit `2` (`Declined`) under `auto` downgrades
+  provenance to `standard` without writing a `con-leche` cache key.
 - **Not yet inventoried**: end-to-end confirmation of the engine that executes for each CLI entrypoint
   on a built binary (needs a build; none were run for this docs pass).
 
@@ -60,14 +66,44 @@
   any theorem depends on `sorryAx`, `trustCompiler`, or non-standard axioms") — but running it
   requires a Lean build, which this docs pass did not do.
 
-## 5. The LLVM printer
+## 5. The LLVM & GPU printers
 
-- Typed-AST printer with proved properties: `lean/LeanNative/Backend/LLVMAst/`, e.g.
-  `theorem ppType_injective`, `lean/LeanNative/Backend/LLVMAst/RoundtripProofs.lean:212`.
-- Standalone string emitter (unverified, part of the trusted base): `lean/LeanNative/Backend/LLVM.lean`
-  — 2,661 LOC with 375 `s!` interpolation sites (`wc -l`; `grep -c 's!'`).
-- Which printer each production target uses is **not yet inventoried** (needs driver-level tracing;
-  the root `README.md:56` records `LLVM.lean` as separate from the optional `LLVMEmitVerify` path).
+- **LLVM production string emitter (unverified, part of the trusted base)**:
+  `lean/LeanNative/Backend/LLVM.lean` — **3,716 LOC** (`wc -l`), **397 lines containing `s!`**
+  (`grep -c 's!'`), **416 `s!"..."` string-interpolation sites** (417 total `s!` occurrences).
+  All production LLVM codegen entrypoints route through `Backend/LLVM.lean`:
+  `emitLLVMOptimized` / `emitLLVMBaseline` / `emitLLVMFreestanding?`
+  (`Driver/CoreCLI.lean:249-282,315,403`, `Driver/BuildExe.lean:163,207`,
+  `Driver/Worker.lean:182-184,402`, `Driver/CostAutotuneCLI.lean:548-581`) and
+  `emitDeclLLVMWithMeta` (`Driver/HybridFallback.lean:399`, used to emit `con-leche-native`).
+- **LLVM proved typed-AST path (verification & differential gates only, NOT yet wired into
+  production executable emission)**: `lean/LeanNative/Backend/LLVMAst/` +
+  `Backend/LLVMLower.lean` + `Proofs/LLVMLowerProofs.lean` + `Backend/LLVMEmitVerify.lean`
+  (e.g., `theorem ppType_injective` at `LLVMAst/RoundtripProofs.lean:212` and
+  `theorem emitDeclLLVMViaAST_matches_lowering` at `LLVMEmitVerify.lean:24`). Exercised by
+  `Driver/LLVMDiffCLI.lean` (Alive2 & `lli` differential checks), `Driver/TargetIRFuzzCLI.lean`,
+  and `LLVMEmitVerify.verifyLLVMEmitter` (`Driver/CoreCLI.lean:847`); the root `README.md:56`
+  records `LLVM.lean` as separate from `LLVMEmitVerify`.
+- **PTX, Metal & StableHLO GPU paths (mixed proved-AST per-declaration kernels + string-emitted
+  boilerplate/reductions)**:
+  - **PTX** (`Backend/MLIRGPU.lean`, `emitPTXModule` at `:499`, called by
+    `Driver/CoreCLI.lean:244,465`, `Driver/Worker.lean:185`): per-declaration `mapScaleAdd`,
+    `zipAdd`, `zipMul`, `saxpy`, `stencil1D3Pt`, and `customScalar` kernels route through the
+    proved AST printer `PTXAst.ppPTXKernel (PTXLower.lowerKind ...)` (`MLIRGPU.lean:491-495`,
+    proved in `Proofs/PTXLowerProofs.lean` & `Proofs/PTXDeclProofs.lean`), while module-level
+    generic templates and `dotProduct`/`matmul_tiled_u64` remain string emitters.
+  - **Metal** (`Backend/Metal.lean`, `emitMetalModule` at `:253`, called by
+    `Driver/CoreCLI.lean:245,471`, `Driver/Worker.lean:186`): per-declaration `saxpy`,
+    `mapScaleAdd`, `zipAdd`, `zipMul`, `stencil1D3Pt`, and scalar `i64` body kernels route through
+    the proved AST printer `MetalAst.ppMSLKernel` / `MetalLower.lowerKind` / `lowerMetalCodeBody`
+    (`Metal.lean:224-249`, proved in `Proofs/MetalLowerProofs.lean` & `Proofs/MetalDeclProofs.lean`),
+    while module-level templates, `UInt256` helpers, and `dot_product_u64`/`matmul_tiled_u64`
+    remain string emitters.
+  - **StableHLO** (`Backend/MLIRGPU.lean:633-659`, `emitStableHLOModule` at `:693`, called by
+    `Driver/CoreCLI.lean:458`): uses `StableHLOAst.ppBody` / `ppTensorType` (proved in
+    `Proofs/StableHLOLowerProofs.lean`) inside string-formatted `func.func` headers;
+    `Driver/GPUDiffCLI.lean` and `Driver/TargetIRFuzzCLI.lean` additionally exercise `PTXAst`,
+    `MetalAst`, and `StableHLOAst` directly.
 
 ## 6. LLVM — trusted, external
 
