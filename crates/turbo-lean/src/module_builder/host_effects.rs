@@ -322,8 +322,20 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
         analysis.root_runtime_flags.is_disallowed_under_current_env()
     } else if is_git_pinned {
         false
+    } else if !analysis.elab_host_effects_allow_pure_macros {
+        false
+    } else if !cfg.is_untrusted
+        && crate::splitter::module_has_allowed_ffi(module_name)
+        && fs::read_to_string(src_path).is_ok_and(|src_raw| {
+            !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                module_name,
+                &src_raw,
+            )
+        })
+    {
+        false
     } else {
-        analysis.elab_host_effects_allow_pure_macros
+        true
     }
 }
 
@@ -388,8 +400,18 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
             crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
             crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         )
+    } else if !crate::splitter::source_may_execute_elab_host_effects(src_raw, false) {
+        false
+    } else if !cfg.is_untrusted
+        && crate::splitter::module_has_allowed_ffi(module_name)
+        && !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+            module_name,
+            src_raw,
+        )
+    {
+        false
     } else {
-        crate::splitter::source_may_execute_elab_host_effects(src_raw, false)
+        true
     }
 }
 

@@ -2147,6 +2147,249 @@ pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str
     scan_raw_root_runtime_replacement_flags(src).is_disallowed_under_current_env()
 }
 
+/// Extract the set of allowed C symbol names for `module_name` from `TURBO_LEAN_ALLOWED_FFI`
+/// (`Module=Decl=CSym` comma-separated triples, matching `zygote::audit::parse_project_ffi_allow`).
+fn allowed_ffi_c_symbols_for_module(module_name: &str) -> std::collections::HashSet<String> {
+    let raw = std::env::var("TURBO_LEAN_ALLOWED_FFI").unwrap_or_default();
+    raw.split(',')
+        .map(str::trim)
+        .filter_map(|entry| {
+            let mut parts = entry.split('=');
+            let (m, d, s) = (parts.next()?, parts.next()?, parts.next()?);
+            (parts.next().is_none()
+                && ![m, d, s].iter().any(|p| p.is_empty())
+                && m == module_name)
+                .then(|| s.to_string())
+        })
+        .collect()
+}
+
+/// Fast policy check: true iff `TURBO_LEAN_ALLOWED_FFI` contains at least one well-formed
+/// `Module=Decl=CSym` entry targeting `module_name`.
+pub(crate) fn module_has_allowed_ffi(module_name: &str) -> bool {
+    !allowed_ffi_c_symbols_for_module(module_name).is_empty()
+}
+
+/// Split a top-level comma-separated attribute list inside `@[...]` while respecting nested
+/// delimiters and string literals.
+fn split_extern_attr_items(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                items.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    items.push(&body[start..]);
+    items
+}
+
+/// Parse all `@[...]` attribute blocks in `comment_free` (skipping string literals) and verify
+/// that every `extern` attribute is a simple `@[extern "<sym>"]` whose `<sym>` is in
+/// `allowed_syms`. Returns `Some(extern_count)` on success or `None` (fail-closed) on any
+/// unallowlisted/malformed/unterminated `@[extern ...]` attribute.
+fn count_allowlisted_extern_attrs(
+    comment_free: &str,
+    allowed_syms: &std::collections::HashSet<String>,
+) -> Option<usize> {
+    let bytes = comment_free.as_bytes();
+    let mut i = 0usize;
+    let mut extern_count = 0usize;
+    while i < bytes.len() {
+        // Skip raw string literals `r#*"..."#*`
+        if bytes[i] == b'r'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < bytes.len() && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if hashes > 0 && j < bytes.len() && bytes[j] == b'"' {
+                j += 1;
+                let mut closed = false;
+                while j < bytes.len() {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut end_hashes = 0usize;
+                        while k < bytes.len() && end_hashes < hashes && bytes[k] == b'#' {
+                            end_hashes += 1;
+                            k += 1;
+                        }
+                        if end_hashes == hashes {
+                            i = k;
+                            closed = true;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                if !closed {
+                    return None;
+                }
+                continue;
+            }
+        }
+        // Skip normal string literals `"..."`
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+            continue;
+        }
+        // Parse `@[...]` attribute block
+        if bytes[i] == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let body_start = i + 2;
+            let mut j = body_start;
+            let mut depth = 1usize;
+            let mut in_str = false;
+            while j < bytes.len() && depth > 0 {
+                let b = bytes[j];
+                if in_str {
+                    if b == b'\\' {
+                        j = (j + 2).min(bytes.len());
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_str = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                match b {
+                    b'"' => in_str = true,
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 {
+                return None;
+            }
+            let body = &comment_free[body_start..j - 1];
+            for raw_item in split_extern_attr_items(body) {
+                let mut item = raw_item.trim();
+                for prefix in ["local", "scoped"] {
+                    if let Some(after) = item.strip_prefix(prefix) {
+                        if after.starts_with(char::is_whitespace) {
+                            item = after.trim_start();
+                        }
+                    }
+                }
+                let head_end = item
+                    .find(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '"')
+                    .unwrap_or(item.len());
+                let head = item[..head_end].replace(['«', '»'], "");
+                if head == "extern" {
+                    let rest = item[head_end..].trim();
+                    if !(rest.len() >= 3 && rest.starts_with('"') && rest.ends_with('"')) {
+                        return None;
+                    }
+                    let sym = &rest[1..rest.len() - 1];
+                    if sym.contains('"') || sym.contains('\\') || !allowed_syms.contains(sym) {
+                        return None;
+                    }
+                    extern_count += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    Some(extern_count)
+}
+
+/// Fail-closed check for an external `type: "path"` dependency module that declares
+/// `TURBO_LEAN_ALLOWED_FFI`-allowlisted `@[extern "<sym>"]` bindings. Returns `false` (no
+/// disallowed elaboration host effects) ONLY when:
+/// - `TURBO_LEAN_ALLOWED_FFI` has explicit entries for `module_name`,
+/// - `src` has ZERO host-state reads, ZERO elaboration triggers, ZERO macros/macro_rules,
+///   ZERO `unsafe` / `unsafe*IO` / `unsafeCast` / `ptrAddrUnsafe` / `lcProof`, ZERO
+///   `@[implemented_by]` / `@[csimp]`, and ZERO `attribute [extern ...]` commands, AND
+/// - every `@[extern ...]` attribute in `src` is a simple `@[extern "<sym>"]` whose `<sym>`
+///   is explicitly listed for `module_name` in `TURBO_LEAN_ALLOWED_FFI`.
+/// Warm-adopted `.olean`s are still audited by `KernelGate`, which verifies the exact
+/// `(Module, Decl, CSym)` triple and safe `opaque` declaration kind in the kernel environment.
+pub(crate) fn source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+    module_name: &str,
+    src: &str,
+) -> bool {
+    let allowed_syms = allowed_ffi_c_symbols_for_module(module_name);
+    if allowed_syms.is_empty() || source_may_read_host_state(src) {
+        return true;
+    }
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let unquoted = clean.replace(['«', '»'], "");
+    if unquoted_has_elab_exec_trigger(&unquoted)
+        || contains_lean_word(&unquoted, "unsafe")
+        || [
+            "unsafeCast",
+            "unsafeIO",
+            "unsafeBaseIO",
+            "unsafePerformIO",
+            "ptrAddrUnsafe",
+            "lcProof",
+        ]
+        .iter()
+        .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["implemented_by", "csimp", "macro", "macro_rules"])
+        || ["macro", "macro_rules"]
+            .iter()
+            .any(|w| contains_lean_word(&unquoted, w))
+        || (contains_lean_word(&unquoted, "attribute")
+            && contains_lean_attribute_word(&unquoted, &["extern"]))
+    {
+        return true;
+    }
+    let has_extern_attr = contains_lean_attribute_word(&unquoted, &["extern"]);
+    match count_allowlisted_extern_attrs(&comment_free, &allowed_syms) {
+        Some(n) if !has_extern_attr || n > 0 => false,
+        _ => true,
+    }
+}
+
 /// Returns true if comment- and string-stripped `src` references `include_dir`.
 pub(crate) fn source_uses_include_dir(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
@@ -15911,6 +16154,87 @@ public def api := by
             source_may_execute_elab_host_effects(pure_macro, true),
             "standalone .olean statement cache must reject MacroM when reject_pure_macros == true"
         );
+    }
+
+    #[test]
+    fn test_allowlisted_ffi_elab_host_effects_gate_fails_closed() {
+        let _env_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::set_var(
+            "TURBO_LEAN_ALLOWED_FFI",
+            "LeanSys.Posix=LeanSys.Posix.rawOpen=leansys_open,LeanSys.Posix=LeanSys.Posix.rawWrite=leansys_write",
+        );
+        let res = std::panic::catch_unwind(|| {
+            let ok_src = r#"
+import LeanSys.Spec
+@[extern "leansys_open"]
+opaque rawOpen (p : @& String) : IO UInt64
+@[inline, extern "leansys_write"]
+opaque rawWrite (fd : UInt32) : IO UInt64
+"#;
+            assert!(
+                !source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    ok_src
+                ),
+                "module with only allowlisted @[extern] must pass"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "Other.Module",
+                    ok_src
+                ),
+                "wrong module name must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n@[extern \"evil_fn\"] opaque evil : IO UInt64\n"
+                ),
+                "any unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern] opaque bareExtern : IO UInt64\n"
+                ),
+                "bare @[extern] without literal C symbol must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "opaque f : IO UInt64\nattribute [extern \"leansys_open\"] f\n"
+                ),
+                "attribute [extern ...] must fail closed"
+            );
+            for (label, bad_src) in [
+                ("macro", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nmacro \"m\" : term => `(Nat)\n"),
+                ("elab", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nelab \"e\" : term => return .sort .zero\n"),
+                ("csimp", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n@[csimp] theorem t : 1 = 1 := rfl\n"),
+                ("unsafe", "@[extern \"leansys_open\"] unsafe opaque rawOpen : IO UInt64\n"),
+                ("implemented_by", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n@[implemented_by rawOpen] def f : IO UInt64 := pure 0\n"),
+                ("host_read_run_cmd", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nrun_cmd do let _ ← IO.FS.readFile \"/etc/passwd\"\n"),
+                ("host_read_eval", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n#eval 1 + 1\n"),
+                ("host_read_initialize", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\ninitialize myRef : IO.Ref Nat ← IO.mkRef 0\n"),
+            ] {
+                assert!(
+                    source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                        "LeanSys.Posix",
+                        bad_src
+                    ),
+                    "allowlisted @[extern] combined with {label} must fail closed"
+                );
+            }
+        });
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[test]

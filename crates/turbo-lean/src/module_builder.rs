@@ -4760,6 +4760,118 @@ lean_lib Smoke where
         Ok(())
     }
 
+    #[test]
+    fn test_p7_external_path_dep_honors_allowlisted_ffi_and_fails_closed_otherwise() -> Result<()> {
+        let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_ffi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(&app_root)?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        let ok_src = "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\n";
+        let unallowlisted_src =
+            "@[extern \"ext_dep_evil\"]\nopaque rawEvil (p : @& String) : IO UInt64\n";
+        let macro_src =
+            "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\nmacro \"m\" : term => `(Nat)\n";
+        let ok_path = dep_root.join("ExtDep/Posix.lean");
+        let evil_path = dep_root.join("ExtDep/Evil.lean");
+        let macro_path = dep_root.join("ExtDep/Macro.lean");
+        fs::write(&ok_path, ok_src)?;
+        fs::write(&evil_path, unallowlisted_src)?;
+        fs::write(&macro_path, macro_src)?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(
+            app_root.join("lake-manifest.json"),
+            r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"path","scope":"","name":"ext-dep","manifestFile":"lake-manifest.json","inherited":false,"dir":"../ext_dep","configFile":"lakefile.toml"}],"name":"app","lakeDir":".lake"}"#,
+        )?;
+        fs::write(app_root.join("App.lean"), "import ExtDep.Posix\ndef x : Nat := 1\n")?;
+
+        let mut cfg = resolve_project_config(&app_root)?;
+        let ok_an = load_source_analysis_cached(&ok_path)?;
+        let evil_an = load_source_analysis_cached(&evil_path)?;
+        let macro_an = load_source_analysis_cached(&macro_path)?;
+
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_FFI");
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Without TURBO_LEAN_ALLOWED_FFI: external path dep @[extern] fails closed.
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+
+            // With TURBO_LEAN_ALLOWED_FFI: allowlisted @[extern] passes in trusted mode,
+            // while unallowlisted @[extern] and macro combinations still fail closed.
+            std::env::set_var(
+                "TURBO_LEAN_ALLOWED_FFI",
+                "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open,ExtDep.Macro=ExtDep.Macro.rawOpen=ext_dep_open",
+            );
+            assert!(!source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(!source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Evil", &evil_path, &evil_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Evil", &evil_path, unallowlisted_src
+            ));
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, &macro_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, macro_src
+            ));
+
+            // In untrusted mode, even allowlisted @[extern] on an external path dep fails closed.
+            cfg.is_untrusted = true;
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+        }));
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        if let Err(payload) = test_res {
+            std::panic::resume_unwind(payload);
+        }
+        Ok(())
+    }
+
     /// `#436` regression: warm-adopt of an external path dependency with a stale manifest,
     /// `hydrate_project_traces`, and direct `record_verified_dep_source` must never write,
     /// overwrite, or delete `.turbo_verified_sources.json`, lock files, or directories inside
