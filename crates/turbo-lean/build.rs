@@ -253,10 +253,27 @@ fn emit_version_with_git_rev(repo_root: &Path) {
     if !own_git {
         return;
     }
-    // Watch HEAD (per worktree), the branch ref it names, packed-refs, and reftable/tables.list,
-    // filtered to paths that actually exist on disk: Cargo treats a missing `rerun-if-changed`
-    // path (such as `.git/packed-refs` in shallow CI checkouts or a packed loose ref after `git gc`)
-    // as perpetually dirty and would otherwise re-run `build.rs` on every `cargo` invocation.
+    // Watch HEAD (per worktree), the branch ref it names, packed-refs, and reftable/tables.list.
+    // Cargo treats a missing `rerun-if-changed` path (such as `.git/packed-refs` in shallow CI
+    // checkouts or a loose branch ref packed by `git gc`) as perpetually dirty and would re-run
+    // `build.rs` on every `cargo` invocation. For a missing `refs/...` path, watch its nearest
+    // existing ancestor directory inside `.git` (e.g. `.git/refs/heads`): creating a new loose ref
+    // on the next commit creates a direct child in that ancestor, updating its mtime so `build.rs`
+    // reruns once and switches back to watching the loose ref file directly.
+    let git_dirs_canon: Vec<PathBuf> = ["--git-common-dir", "--git-dir"]
+        .into_iter()
+        .filter_map(|flag| git_out(repo_root, &["rev-parse", flag]))
+        .filter(|s| !s.is_empty())
+        .filter_map(|raw| {
+            let p = Path::new(&raw);
+            let full = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                repo_root.join(p)
+            };
+            full.canonicalize().ok()
+        })
+        .collect();
     let mut watched = vec![
         "HEAD".to_string(),
         "packed-refs".to_string(),
@@ -267,19 +284,34 @@ fn emit_version_with_git_rev(repo_root: &Path) {
             watched.push(r);
         }
     }
+    let mut emitted = Vec::<PathBuf>::new();
     for w in watched {
         if let Some(raw) = git_out(repo_root, &["rev-parse", "--git-path", &w]) {
             if raw.is_empty() {
                 continue;
             }
             let p = Path::new(&raw);
-            let resolved = if p.is_absolute() {
+            let mut resolved = if p.is_absolute() {
                 p.to_path_buf()
             } else {
                 repo_root.join(p)
             };
-            if resolved.exists() {
+            if w.starts_with("refs/") && !resolved.exists() {
+                let mut q = resolved.clone();
+                while !q.exists() && q.pop() {}
+                let inside_git_subdir = match q.canonicalize().ok() {
+                    Some(qc) if !git_dirs_canon.is_empty() => git_dirs_canon
+                        .iter()
+                        .any(|gd| qc.starts_with(gd) && qc != *gd),
+                    _ => false,
+                };
+                if inside_git_subdir {
+                    resolved = q;
+                }
+            }
+            if resolved.exists() && !emitted.contains(&resolved) {
                 println!("cargo:rerun-if-changed={}", resolved.display());
+                emitted.push(resolved);
             }
         }
     }
@@ -480,15 +512,13 @@ fn main() {
         .unwrap_or_else(|e| panic!("failed to read LeanSys/Spec.c: {e}"));
     assert!(
         !c_text.lines().any(|l| {
-            l.starts_with("LEAN_EXPORT ")
-                && (l.contains("leansys_") || l.contains("lean_native_"))
+            l.starts_with("LEAN_EXPORT ") && (l.contains("leansys_") || l.contains("lean_native_"))
         }),
         "TurboLean/PolicyGates.lean must not redefine canonical `leansys_*` C-ABI exports"
     );
     assert!(
         !fastcheck_core_c_text.lines().any(|l| {
-            l.starts_with("LEAN_EXPORT ")
-                && (l.contains("leansys_") || l.contains("lean_native_"))
+            l.starts_with("LEAN_EXPORT ") && (l.contains("leansys_") || l.contains("lean_native_"))
         }),
         "TurboLean/FastCheckCore.lean must not redefine canonical `leansys_*` C-ABI exports"
     );
@@ -496,8 +526,7 @@ fn main() {
         let in_kernel = c_text.contains(sym);
         let in_fastcheck_core = fastcheck_core_c_text.contains(sym);
         let in_leansys = leansys_c_text.contains(sym);
-        let owner_count =
-            (in_kernel as u8) + (in_fastcheck_core as u8) + (in_leansys as u8);
+        let owner_count = (in_kernel as u8) + (in_fastcheck_core as u8) + (in_leansys as u8);
         assert_eq!(
             owner_count, 1,
             "C-ABI symbol `{sym}` must have a single canonical owner (in_kernel={in_kernel}, in_fastcheck_core={in_fastcheck_core}, in_leansys={in_leansys})"
@@ -564,8 +593,16 @@ fn main() {
         println!("cargo:rerun-if-env-changed={tool}_{target_underscored}");
     }
     for key in [
-        "TARGET_CC", "CC", "TARGET_AR", "AR", "TARGET_LD", "LD", "TARGET_STRIP", "STRIP",
-        "TARGET_NM", "NM",
+        "TARGET_CC",
+        "CC",
+        "TARGET_AR",
+        "AR",
+        "TARGET_LD",
+        "LD",
+        "TARGET_STRIP",
+        "STRIP",
+        "TARGET_NM",
+        "NM",
     ] {
         println!("cargo:rerun-if-env-changed={key}");
     }
