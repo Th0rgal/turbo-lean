@@ -19,9 +19,9 @@ Statistics follow the M1b check-loop bench: median, MAD, IQR, paired bootstrap C
 | `obligations.json` | The 60 pinned obligations. Order is canonical. |
 | `schema.json` | Field contract checked by `--validate-only`. |
 
-Obligations are 55 real `LeanNative` declarations (scalar, ADT/environment, kernel/refinement) plus five miniF2F-style arithmetic statements whose full text lives in the manifest, so validation never needs Mathlib or a network.
+Obligations are 55 real `TurboLean` declarations (`ConLeche`, `ElabAudit`, `KernelElabProofs`, `FastCheckCore`, `PolicyGates`, `Reflection`, and `Spec`) plus five miniF2F-style arithmetic statements whose full text lives in the manifest, so validation never needs Mathlib or a network.
 
-`source.commit` is the `origin/main` revision the line pins were taken from (`a96b1d90cf3f820c37e59a3246342b21123eccb9`). When `--validate-only` runs inside a git checkout, it checks each `repo_theorem` statement and enclosing `namespace` against `git show <source.commit>:<source.path>` at `source.line`. A later edit of a source file does not silently retarget the pin: the statement text pinned at `source.commit` is the contract.
+`source.commit` is the `origin/main` revision the line pins were taken from (`ed3131c0317dd788174ac92ce6deacb53370bcac`). When `--validate-only` runs inside a git checkout, it checks each `repo_theorem` statement and enclosing `namespace` against `git show <source.commit>:<source.path>` at `source.line`. A later edit of a source file does not silently retarget the pin: the statement text pinned at `source.commit` is the contract.
 
 ## Offline checks
 
@@ -40,7 +40,7 @@ All four are standard-library only, use no API key, and `--self-test` finishes i
 python3 scripts/bench_mcp_eval.py --auto-close-runner --portfolio default --fail-on-unsound --out /tmp/h2_mcp_4_eval.json
 ```
 
-Spawns a persistent `turbo-lean mcp` stdio session (direct, `TURBO_LEAN_NO_DAEMON=1`) and evaluates `turbo_auto_close` against temporary `sorry`-stubbed copies of all 60 pinned obligations without modifying any tracked file under `lean/LeanNative/**`, reporting `pass@1`, `p50_wall_ms`, `p95_wall_ms`, `auto_close_summary.winners_by_tactic`, and `unsound_accepts` (strictly gating `0 sorryAx`, `0 native_decide`, `0 ofReduceNat`, `0 trustCompiler`, and `0 custom_axioms`).
+Spawns a persistent `turbo-lean mcp` stdio session (direct, `TURBO_LEAN_NO_DAEMON=1`) and evaluates `turbo_auto_close` against temporary `sorry`-stubbed copies of all 60 pinned obligations without modifying any tracked file under `lean/TurboLean/**`, reporting `pass@1`, `p50_wall_ms`, `p95_wall_ms`, `auto_close_summary.winners_by_tactic`, and `unsound_accepts` (strictly gating `0 sorryAx`, `0 native_decide`, `0 ofReduceNat`, `0 trustCompiler`, and `0 custom_axioms`).
 
 ## Comparison
 

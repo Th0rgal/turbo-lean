@@ -124,7 +124,7 @@ Early feature waves accumulated substantial structural duplication across the re
 
 ### Target Architecture
 Even with machine-checked proofs, specification blind spots (e.g., mismatched FFI calling conventions, unmodeled runtime closures, or ABI alignment edge cases) can only be caught by executing real programs end-to-end.
-- Establish the automated **3-Way Differential Conformance Harness** defined in [`CONFORMANCE_SUITE.md`](./CONFORMANCE_SUITE.md), requiring **100% bitwise output parity and zero RC heap leaks** across:
+- Establish the automated **3-Way Differential Conformance Harness** defined in [`CONFORMANCE_SUITE.md`](https://github.com/Th0rgal/lean-native/blob/main/roadmap/CONFORMANCE_SUITE.md) *(maintained in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*, requiring **100% bitwise output parity and zero RC heap leaks** across:
   1. Stock Lean 4 C compiler (`lean -c`),
   2. Formal `LNIR` operational interpreter (`evalDecl`), and
   3. `LeanNative` compiled native/SIMD/GPU binaries

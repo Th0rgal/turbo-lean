@@ -250,15 +250,10 @@ fn pack_export_rejects_missing_bundle_and_report_schema() {
 
 #[test]
 fn real_bundle_json_raw_and_zstd_pack_consumption_and_rejection() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let core = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| p.is_file())
-        .or_else(|| {
-            let local = repo.join("lean/.lake/build/bin/lean-native-core");
-            local.is_file().then_some(local)
-        })
         .or_else(|| {
             std::env::var_os("PATH").and_then(|path_os| {
                 std::env::split_paths(&path_os)
