@@ -1,0 +1,911 @@
+{
+  "schema": "p4_cold_build_vs_lake_v2",
+  "schema_version": 2,
+  "provenance": {
+    "utc_date": "2026-12-05T21:53:49Z",
+    "host": "babylon",
+    "platform": "Linux-7.0.0-42-generic-x86_64-with-glibc2.43",
+    "cpus": 8,
+    "jobs": 8,
+    "toolchain": "leanprover/lean4:v4.35.0",
+    "turbo_lean_commit": "p4-h4 (parent ac9dc29ae4a1e65a6e9c1a2ae6351c9c5f9fc51b)",
+    "turbo_lean_bin": "/tmp/p4-h4/target/release/turbo-lean",
+    "turbo_lean_bin_sha256": "009c5c65c0621ed64c40a25c3e2921821f9ca3fc06bf41feb99c8e0568ceefcf",
+    "max_memory_mb": null,
+    "slice": "P4-H4 (H4a SCC-safe imported-axiom memo + H4b trusted speculative compile unlock, rollback, parallel audit.chunks + H4c ephemeral sidecars & LEAN_SYSROOT)",
+    "before_baseline_ref": {
+      "commit": "fa6393fa76eed3129ec44d12e8c5a5e20b7b9289",
+      "turbo_lean_bin_sha256": "7c308c623cffdac315d2f3348f26d63011a884d058d0d24e4b7f5bbedbc7936b",
+      "deltas": {
+        "cold_build": {
+          "before_wall_median_s": 91.8097,
+          "after_wall_median_s": 55.1912,
+          "wall_speedup_vs_before": 1.6635,
+          "before_cpu_median_s": 360.34,
+          "after_cpu_median_s": 351.12,
+          "cpu_speedup_vs_before": 1.0263,
+          "after_avg_cpu_util": 6.3619
+        },
+        "clean_worktree_warm_cas": {
+          "before_wall_median_s": 5.278,
+          "after_wall_median_s": 5.6776,
+          "wall_speedup_vs_before": 0.9296,
+          "before_cpu_median_s": 2.94,
+          "after_cpu_median_s": 3.45,
+          "cpu_speedup_vs_before": 0.8522,
+          "after_avg_cpu_util": 0.6077
+        },
+        "large_rebuild_touch_foundational": {
+          "before_wall_median_s": 22.945,
+          "after_wall_median_s": 9.4768,
+          "wall_speedup_vs_before": 2.4212,
+          "before_cpu_median_s": 35.84,
+          "after_cpu_median_s": 29.3,
+          "cpu_speedup_vs_before": 1.2232,
+          "after_avg_cpu_util": 3.0918
+        },
+        "large_rebuild_revert_warm_cas": {
+          "before_wall_median_s": 5.3422,
+          "after_wall_median_s": 1.61,
+          "wall_speedup_vs_before": 3.3181,
+          "before_cpu_median_s": 2.97,
+          "after_cpu_median_s": 1.59,
+          "cpu_speedup_vs_before": 1.8679,
+          "after_avg_cpu_util": 0.9876
+        }
+      }
+    }
+  },
+  "corpora": {
+    "batteries": {
+      "status": "measured",
+      "rev": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+      "toolchain": "leanprover/lean4:v4.35.0",
+      "target": "189 explicit modules",
+      "modules_in_scope": 189,
+      "excluded_modules": [
+        "Batteries.Control.Nondet.Basic",
+        "Batteries.Data.MLList",
+        "Batteries.Data.MLList.Basic",
+        "Batteries.Data.MLList.Heartbeats",
+        "Batteries.Data.MLList.IO"
+      ],
+      "excluded_reason": "5 MLList/Nondet modules excluded because `Batteries.Data.MLList.Basic` defines `private unsafe inductive MLListImpl` (nested inductive sea-monster risk) which `TurboLean.KernelGate` rejects unconditionally.",
+      "turbo_lean_policy": {
+        "axioms_allow": [
+          "lcProof"
+        ],
+        "unsafe_allow": [
+          "*"
+        ],
+        "implemented_by_allow": [
+          "*"
+        ],
+        "csimp_allow": [
+          "*"
+        ],
+        "note": "Required by TurboLean.KernelGate for Batteries v4.35.0 stdlib internals (e.g. ByteArray.mapMUnsafe `lcProof`, Batteries.Tactic.Lint.Basic `unsafe`/`implemented_by`, and List/Array `@[csimp]` tail-recursive replacements); sorryAx/trustCompiler remain forbidden."
+      },
+      "foundational_touch_file": "Batteries/Tactic/Lint/Basic.lean",
+      "upstream_packages_prebuilt": false,
+      "scenarios": {
+        "cold_build": {
+          "trials": 3,
+          "trial_orders": [
+            [
+              "lake_default",
+              "lake_artifact_cache",
+              "turbo_lean"
+            ],
+            [
+              "lake_artifact_cache",
+              "turbo_lean",
+              "lake_default"
+            ],
+            [
+              "turbo_lean",
+              "lake_default",
+              "lake_artifact_cache"
+            ]
+          ],
+          "arms": {
+            "lake_default": [
+              {
+                "wall_seconds": 39.8899,
+                "user_seconds": 243.04,
+                "sys_seconds": 23.13,
+                "cpu_seconds": 266.17,
+                "peak_rss_kib": 708556,
+                "peak_rss_mib": 691.95,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 40.3558,
+                "user_seconds": 244.72,
+                "sys_seconds": 22.97,
+                "cpu_seconds": 267.69,
+                "peak_rss_kib": 701768,
+                "peak_rss_mib": 685.32,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 40.9821,
+                "user_seconds": 246.08,
+                "sys_seconds": 22.99,
+                "cpu_seconds": 269.07,
+                "peak_rss_kib": 698348,
+                "peak_rss_mib": 681.98,
+                "exit_code": 0
+              }
+            ],
+            "lake_artifact_cache": [
+              {
+                "wall_seconds": 39.8073,
+                "user_seconds": 243.9,
+                "sys_seconds": 23.31,
+                "cpu_seconds": 267.21,
+                "peak_rss_kib": 705244,
+                "peak_rss_mib": 688.71,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 40.2545,
+                "user_seconds": 244.81,
+                "sys_seconds": 23.23,
+                "cpu_seconds": 268.04,
+                "peak_rss_kib": 705008,
+                "peak_rss_mib": 688.48,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 39.8859,
+                "user_seconds": 244.35,
+                "sys_seconds": 23.48,
+                "cpu_seconds": 267.83,
+                "peak_rss_kib": 710720,
+                "peak_rss_mib": 694.06,
+                "exit_code": 0
+              }
+            ],
+            "turbo_lean": [
+              {
+                "wall_seconds": 58.9593,
+                "user_seconds": 320.85,
+                "sys_seconds": 38.23,
+                "cpu_seconds": 359.08,
+                "peak_rss_kib": 814428,
+                "peak_rss_mib": 795.34,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "built",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 58871,
+                  "modules_total": 189,
+                  "modules_cached": 0,
+                  "modules_compiled": 189,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 0.0,
+                  "cas_hit_rate_total": 0.0
+                }
+              },
+              {
+                "wall_seconds": 55.1912,
+                "user_seconds": 314.66,
+                "sys_seconds": 36.46,
+                "cpu_seconds": 351.12,
+                "peak_rss_kib": 816036,
+                "peak_rss_mib": 796.91,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "built",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 55151,
+                  "modules_total": 189,
+                  "modules_cached": 0,
+                  "modules_compiled": 189,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 0.0,
+                  "cas_hit_rate_total": 0.0
+                }
+              },
+              {
+                "wall_seconds": 54.1395,
+                "user_seconds": 311.54,
+                "sys_seconds": 35.32,
+                "cpu_seconds": 346.86,
+                "peak_rss_kib": 816052,
+                "peak_rss_mib": 796.93,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "built",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 54109,
+                  "modules_total": 189,
+                  "modules_cached": 0,
+                  "modules_compiled": 189,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 0.0,
+                  "cas_hit_rate_total": 0.0
+                }
+              }
+            ]
+          },
+          "summary": {
+            "lake_default": {
+              "wall_seconds": {
+                "min": 39.8899,
+                "median": 40.3558,
+                "max": 40.9821
+              },
+              "cpu_seconds": {
+                "min": 266.17,
+                "median": 267.69,
+                "max": 269.07
+              },
+              "peak_rss_mib": {
+                "min": 681.98,
+                "median": 685.32,
+                "max": 691.95
+              }
+            },
+            "lake_artifact_cache": {
+              "wall_seconds": {
+                "min": 39.8073,
+                "median": 39.8859,
+                "max": 40.2545
+              },
+              "cpu_seconds": {
+                "min": 267.21,
+                "median": 267.83,
+                "max": 268.04
+              },
+              "peak_rss_mib": {
+                "min": 688.48,
+                "median": 688.71,
+                "max": 694.06
+              }
+            },
+            "turbo_lean": {
+              "wall_seconds": {
+                "min": 54.1395,
+                "median": 55.1912,
+                "max": 58.9593
+              },
+              "cpu_seconds": {
+                "min": 346.86,
+                "median": 351.12,
+                "max": 359.08
+              },
+              "peak_rss_mib": {
+                "min": 795.34,
+                "median": 796.91,
+                "max": 796.93
+              }
+            },
+            "turbo_wall_speedup_vs_lake_default": 0.7312,
+            "turbo_wall_speedup_vs_lake_artifact_cache": 0.7227,
+            "lake_artifact_cache_wall_speedup_vs_lake_default": 1.0118,
+            "turbo_cpu_speedup_vs_lake_default": 0.7624,
+            "turbo_cpu_speedup_vs_lake_artifact_cache": 0.7628,
+            "turbo_peak_rss_ratio_vs_lake_default": 1.1628,
+            "turbo_peak_rss_ratio_vs_lake_artifact_cache": 1.1571,
+            "turbo_median_cas_hit_rate_active": 0.0,
+            "turbo_median_cas_hit_rate_total": 0.0
+          }
+        },
+        "clean_worktree_warm_cas": {
+          "trials": 3,
+          "trial_orders": [
+            [
+              "lake_default",
+              "lake_artifact_cache",
+              "turbo_lean"
+            ],
+            [
+              "lake_artifact_cache",
+              "turbo_lean",
+              "lake_default"
+            ],
+            [
+              "turbo_lean",
+              "lake_default",
+              "lake_artifact_cache"
+            ]
+          ],
+          "arms": {
+            "lake_default": [
+              {
+                "wall_seconds": 39.779,
+                "user_seconds": 245.31,
+                "sys_seconds": 23.14,
+                "cpu_seconds": 268.45,
+                "peak_rss_kib": 701752,
+                "peak_rss_mib": 685.3,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 42.1455,
+                "user_seconds": 246.09,
+                "sys_seconds": 23.02,
+                "cpu_seconds": 269.11,
+                "peak_rss_kib": 718404,
+                "peak_rss_mib": 701.57,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 41.5717,
+                "user_seconds": 245.34,
+                "sys_seconds": 23.14,
+                "cpu_seconds": 268.48,
+                "peak_rss_kib": 705864,
+                "peak_rss_mib": 689.32,
+                "exit_code": 0
+              }
+            ],
+            "lake_artifact_cache": [
+              {
+                "wall_seconds": 0.1642,
+                "user_seconds": 0.1,
+                "sys_seconds": 0.07,
+                "cpu_seconds": 0.17,
+                "peak_rss_kib": 128440,
+                "peak_rss_mib": 125.43,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 0.1631,
+                "user_seconds": 0.09,
+                "sys_seconds": 0.06,
+                "cpu_seconds": 0.15,
+                "peak_rss_kib": 128416,
+                "peak_rss_mib": 125.41,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 0.1629,
+                "user_seconds": 0.1,
+                "sys_seconds": 0.06,
+                "cpu_seconds": 0.16,
+                "peak_rss_kib": 132648,
+                "peak_rss_mib": 129.54,
+                "exit_code": 0
+              }
+            ],
+            "turbo_lean": [
+              {
+                "wall_seconds": 5.8262,
+                "user_seconds": 2.04,
+                "sys_seconds": 1.42,
+                "cpu_seconds": 3.46,
+                "peak_rss_kib": 30876,
+                "peak_rss_mib": 30.15,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "cache_hit",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 5809,
+                  "modules_total": 189,
+                  "modules_cached": 189,
+                  "modules_compiled": 0,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 1.0,
+                  "cas_hit_rate_total": 1.0
+                }
+              },
+              {
+                "wall_seconds": 5.6776,
+                "user_seconds": 2.03,
+                "sys_seconds": 1.42,
+                "cpu_seconds": 3.45,
+                "peak_rss_kib": 30664,
+                "peak_rss_mib": 29.95,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "cache_hit",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 5661,
+                  "modules_total": 189,
+                  "modules_cached": 189,
+                  "modules_compiled": 0,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 1.0,
+                  "cas_hit_rate_total": 1.0
+                }
+              },
+              {
+                "wall_seconds": 5.6527,
+                "user_seconds": 2.02,
+                "sys_seconds": 1.41,
+                "cpu_seconds": 3.43,
+                "peak_rss_kib": 28924,
+                "peak_rss_mib": 28.25,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "cache_hit",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 5637,
+                  "modules_total": 189,
+                  "modules_cached": 189,
+                  "modules_compiled": 0,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 1.0,
+                  "cas_hit_rate_total": 1.0
+                }
+              }
+            ]
+          },
+          "summary": {
+            "lake_default": {
+              "wall_seconds": {
+                "min": 39.779,
+                "median": 41.5717,
+                "max": 42.1455
+              },
+              "cpu_seconds": {
+                "min": 268.45,
+                "median": 268.48,
+                "max": 269.11
+              },
+              "peak_rss_mib": {
+                "min": 685.3,
+                "median": 689.32,
+                "max": 701.57
+              }
+            },
+            "lake_artifact_cache": {
+              "wall_seconds": {
+                "min": 0.1629,
+                "median": 0.1631,
+                "max": 0.1642
+              },
+              "cpu_seconds": {
+                "min": 0.15,
+                "median": 0.16,
+                "max": 0.17
+              },
+              "peak_rss_mib": {
+                "min": 125.41,
+                "median": 125.43,
+                "max": 129.54
+              }
+            },
+            "turbo_lean": {
+              "wall_seconds": {
+                "min": 5.6527,
+                "median": 5.6776,
+                "max": 5.8262
+              },
+              "cpu_seconds": {
+                "min": 3.43,
+                "median": 3.45,
+                "max": 3.46
+              },
+              "peak_rss_mib": {
+                "min": 28.25,
+                "median": 29.95,
+                "max": 30.15
+              }
+            },
+            "turbo_wall_speedup_vs_lake_default": 7.3221,
+            "turbo_wall_speedup_vs_lake_artifact_cache": 0.0287,
+            "lake_artifact_cache_wall_speedup_vs_lake_default": 254.8847,
+            "turbo_cpu_speedup_vs_lake_default": 77.8203,
+            "turbo_cpu_speedup_vs_lake_artifact_cache": 0.0464,
+            "turbo_peak_rss_ratio_vs_lake_default": 0.0434,
+            "turbo_peak_rss_ratio_vs_lake_artifact_cache": 0.2388,
+            "turbo_median_cas_hit_rate_active": 1.0,
+            "turbo_median_cas_hit_rate_total": 1.0
+          }
+        },
+        "large_rebuild_touch_foundational": {
+          "trials": 3,
+          "trial_orders": [
+            [
+              "lake_default",
+              "lake_artifact_cache",
+              "turbo_lean"
+            ],
+            [
+              "lake_artifact_cache",
+              "turbo_lean",
+              "lake_default"
+            ],
+            [
+              "turbo_lean",
+              "lake_default",
+              "lake_artifact_cache"
+            ]
+          ],
+          "arms": {
+            "lake_default": [
+              {
+                "wall_seconds": 18.0099,
+                "user_seconds": 85.53,
+                "sys_seconds": 5.24,
+                "cpu_seconds": 90.77,
+                "peak_rss_kib": 633508,
+                "peak_rss_mib": 618.66,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 18.1029,
+                "user_seconds": 85.32,
+                "sys_seconds": 5.31,
+                "cpu_seconds": 90.63,
+                "peak_rss_kib": 638388,
+                "peak_rss_mib": 623.43,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 18.2292,
+                "user_seconds": 85.02,
+                "sys_seconds": 5.3,
+                "cpu_seconds": 90.32,
+                "peak_rss_kib": 633296,
+                "peak_rss_mib": 618.45,
+                "exit_code": 0
+              }
+            ],
+            "lake_artifact_cache": [
+              {
+                "wall_seconds": 18.164,
+                "user_seconds": 85.48,
+                "sys_seconds": 5.39,
+                "cpu_seconds": 90.87,
+                "peak_rss_kib": 642456,
+                "peak_rss_mib": 627.4,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 18.0539,
+                "user_seconds": 85.52,
+                "sys_seconds": 5.34,
+                "cpu_seconds": 90.86,
+                "peak_rss_kib": 639156,
+                "peak_rss_mib": 624.18,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 17.8491,
+                "user_seconds": 85.18,
+                "sys_seconds": 5.29,
+                "cpu_seconds": 90.47,
+                "peak_rss_kib": 643328,
+                "peak_rss_mib": 628.25,
+                "exit_code": 0
+              }
+            ],
+            "turbo_lean": [
+              {
+                "wall_seconds": 9.5364,
+                "user_seconds": 24.33,
+                "sys_seconds": 4.97,
+                "cpu_seconds": 29.3,
+                "peak_rss_kib": 797352,
+                "peak_rss_mib": 778.66,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "built",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 9511,
+                  "modules_total": 189,
+                  "modules_cached": 141,
+                  "modules_compiled": 6,
+                  "modules_up_to_date_reused": 42,
+                  "cas_hit_rate_active": 0.959184,
+                  "cas_hit_rate_total": 0.746032
+                }
+              },
+              {
+                "wall_seconds": 9.4768,
+                "user_seconds": 24.6,
+                "sys_seconds": 5.01,
+                "cpu_seconds": 29.61,
+                "peak_rss_kib": 790236,
+                "peak_rss_mib": 771.71,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "built",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 9451,
+                  "modules_total": 189,
+                  "modules_cached": 141,
+                  "modules_compiled": 6,
+                  "modules_up_to_date_reused": 42,
+                  "cas_hit_rate_active": 0.959184,
+                  "cas_hit_rate_total": 0.746032
+                }
+              },
+              {
+                "wall_seconds": 9.4445,
+                "user_seconds": 24.31,
+                "sys_seconds": 4.88,
+                "cpu_seconds": 29.19,
+                "peak_rss_kib": 799900,
+                "peak_rss_mib": 781.15,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "built",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 9419,
+                  "modules_total": 189,
+                  "modules_cached": 141,
+                  "modules_compiled": 6,
+                  "modules_up_to_date_reused": 42,
+                  "cas_hit_rate_active": 0.959184,
+                  "cas_hit_rate_total": 0.746032
+                }
+              }
+            ]
+          },
+          "summary": {
+            "lake_default": {
+              "wall_seconds": {
+                "min": 18.0099,
+                "median": 18.1029,
+                "max": 18.2292
+              },
+              "cpu_seconds": {
+                "min": 90.32,
+                "median": 90.63,
+                "max": 90.77
+              },
+              "peak_rss_mib": {
+                "min": 618.45,
+                "median": 618.66,
+                "max": 623.43
+              }
+            },
+            "lake_artifact_cache": {
+              "wall_seconds": {
+                "min": 17.8491,
+                "median": 18.0539,
+                "max": 18.164
+              },
+              "cpu_seconds": {
+                "min": 90.47,
+                "median": 90.86,
+                "max": 90.87
+              },
+              "peak_rss_mib": {
+                "min": 624.18,
+                "median": 627.4,
+                "max": 628.25
+              }
+            },
+            "turbo_lean": {
+              "wall_seconds": {
+                "min": 9.4445,
+                "median": 9.4768,
+                "max": 9.5364
+              },
+              "cpu_seconds": {
+                "min": 29.19,
+                "median": 29.3,
+                "max": 29.61
+              },
+              "peak_rss_mib": {
+                "min": 771.71,
+                "median": 778.66,
+                "max": 781.15
+              }
+            },
+            "turbo_wall_speedup_vs_lake_default": 1.9102,
+            "turbo_wall_speedup_vs_lake_artifact_cache": 1.9051,
+            "lake_artifact_cache_wall_speedup_vs_lake_default": 1.0027,
+            "turbo_cpu_speedup_vs_lake_default": 3.0932,
+            "turbo_cpu_speedup_vs_lake_artifact_cache": 3.101,
+            "turbo_peak_rss_ratio_vs_lake_default": 1.2586,
+            "turbo_peak_rss_ratio_vs_lake_artifact_cache": 1.2411,
+            "turbo_median_cas_hit_rate_active": 0.959184,
+            "turbo_median_cas_hit_rate_total": 0.746032
+          }
+        },
+        "large_rebuild_revert_warm_cas": {
+          "trials": 3,
+          "trial_orders": [
+            [
+              "lake_default",
+              "lake_artifact_cache",
+              "turbo_lean"
+            ],
+            [
+              "lake_artifact_cache",
+              "turbo_lean",
+              "lake_default"
+            ],
+            [
+              "turbo_lean",
+              "lake_default",
+              "lake_artifact_cache"
+            ]
+          ],
+          "arms": {
+            "lake_default": [
+              {
+                "wall_seconds": 18.1092,
+                "user_seconds": 85.29,
+                "sys_seconds": 5.35,
+                "cpu_seconds": 90.64,
+                "peak_rss_kib": 639804,
+                "peak_rss_mib": 624.81,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 18.1138,
+                "user_seconds": 85.32,
+                "sys_seconds": 5.38,
+                "cpu_seconds": 90.7,
+                "peak_rss_kib": 637644,
+                "peak_rss_mib": 622.7,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 18.4213,
+                "user_seconds": 86.26,
+                "sys_seconds": 5.33,
+                "cpu_seconds": 91.59,
+                "peak_rss_kib": 651644,
+                "peak_rss_mib": 636.37,
+                "exit_code": 0
+              }
+            ],
+            "lake_artifact_cache": [
+              {
+                "wall_seconds": 0.185,
+                "user_seconds": 0.1,
+                "sys_seconds": 0.06,
+                "cpu_seconds": 0.16,
+                "peak_rss_kib": 128504,
+                "peak_rss_mib": 125.49,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 0.1616,
+                "user_seconds": 0.09,
+                "sys_seconds": 0.05,
+                "cpu_seconds": 0.14,
+                "peak_rss_kib": 130544,
+                "peak_rss_mib": 127.48,
+                "exit_code": 0
+              },
+              {
+                "wall_seconds": 0.168,
+                "user_seconds": 0.1,
+                "sys_seconds": 0.04,
+                "cpu_seconds": 0.14,
+                "peak_rss_kib": 130616,
+                "peak_rss_mib": 127.55,
+                "exit_code": 0
+              }
+            ],
+            "turbo_lean": [
+              {
+                "wall_seconds": 1.6154,
+                "user_seconds": 1.04,
+                "sys_seconds": 0.55,
+                "cpu_seconds": 1.59,
+                "peak_rss_kib": 25224,
+                "peak_rss_mib": 24.63,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "cache_hit",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 1599,
+                  "modules_total": 189,
+                  "modules_cached": 189,
+                  "modules_compiled": 0,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 1.0,
+                  "cas_hit_rate_total": 1.0
+                }
+              },
+              {
+                "wall_seconds": 1.61,
+                "user_seconds": 1.02,
+                "sys_seconds": 0.57,
+                "cpu_seconds": 1.59,
+                "peak_rss_kib": 25312,
+                "peak_rss_mib": 24.72,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "cache_hit",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 1592,
+                  "modules_total": 189,
+                  "modules_cached": 189,
+                  "modules_compiled": 0,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 1.0,
+                  "cas_hit_rate_total": 1.0
+                }
+              },
+              {
+                "wall_seconds": 1.6067,
+                "user_seconds": 0.98,
+                "sys_seconds": 0.6,
+                "cpu_seconds": 1.58,
+                "peak_rss_kib": 25028,
+                "peak_rss_mib": 24.44,
+                "exit_code": 0,
+                "turbo_report": {
+                  "status": "cache_hit",
+                  "build_engine": "native_module_dag",
+                  "elapsed_ms": 1590,
+                  "modules_total": 189,
+                  "modules_cached": 189,
+                  "modules_compiled": 0,
+                  "modules_up_to_date_reused": 0,
+                  "cas_hit_rate_active": 1.0,
+                  "cas_hit_rate_total": 1.0
+                }
+              }
+            ]
+          },
+          "summary": {
+            "lake_default": {
+              "wall_seconds": {
+                "min": 18.1092,
+                "median": 18.1138,
+                "max": 18.4213
+              },
+              "cpu_seconds": {
+                "min": 90.64,
+                "median": 90.7,
+                "max": 91.59
+              },
+              "peak_rss_mib": {
+                "min": 622.7,
+                "median": 624.81,
+                "max": 636.37
+              }
+            },
+            "lake_artifact_cache": {
+              "wall_seconds": {
+                "min": 0.1616,
+                "median": 0.168,
+                "max": 0.185
+              },
+              "cpu_seconds": {
+                "min": 0.14,
+                "median": 0.14,
+                "max": 0.16
+              },
+              "peak_rss_mib": {
+                "min": 125.49,
+                "median": 127.48,
+                "max": 127.55
+              }
+            },
+            "turbo_lean": {
+              "wall_seconds": {
+                "min": 1.6067,
+                "median": 1.61,
+                "max": 1.6154
+              },
+              "cpu_seconds": {
+                "min": 1.58,
+                "median": 1.59,
+                "max": 1.59
+              },
+              "peak_rss_mib": {
+                "min": 24.44,
+                "median": 24.63,
+                "max": 24.72
+              }
+            },
+            "turbo_wall_speedup_vs_lake_default": 11.2508,
+            "turbo_wall_speedup_vs_lake_artifact_cache": 0.1043,
+            "lake_artifact_cache_wall_speedup_vs_lake_default": 107.8202,
+            "turbo_cpu_speedup_vs_lake_default": 57.044,
+            "turbo_cpu_speedup_vs_lake_artifact_cache": 0.0881,
+            "turbo_peak_rss_ratio_vs_lake_default": 0.0394,
+            "turbo_peak_rss_ratio_vs_lake_artifact_cache": 0.1932,
+            "turbo_median_cas_hit_rate_active": 1.0,
+            "turbo_median_cas_hit_rate_total": 1.0
+          }
+        }
+      }
+    }
+  }
+}

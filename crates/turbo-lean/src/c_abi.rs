@@ -349,10 +349,10 @@ extern "C" {
         selected_variant_id: u8,
         max_variant_id: u8,
     ) -> u8;
-    pub fn leannative_pack_slice_span_u64(start: u64, len: u64, kind: u64) -> u64;
-    pub fn leannative_eval_u64_binop(op: u8, lhs: u64, rhs: u64) -> u64;
-    pub fn leannative_has_domain_hazard_u64(op: u8, lhs: u64, rhs: u64) -> u8;
-    pub fn leannative_fastcheck_rewrite_step(
+    pub fn turbo_spec_pack_slice_span_u64(start: u64, len: u64, kind: u64) -> u64;
+    pub fn turbo_spec_fastcheck_eval_u64_binop(op: u8, lhs: u64, rhs: u64) -> u64;
+    pub fn turbo_spec_has_domain_hazard_u64(op: u8, lhs: u64, rhs: u64) -> u8;
+    pub fn turbo_spec_fastcheck_rewrite_step(
         lhs_val: u64,
         rhs_val: u64,
         op_lhs: u8,
@@ -361,53 +361,7 @@ extern "C" {
         b: u64,
         ref_disagrees: u8,
     ) -> u8;
-    pub fn leannative_certify_cex_witnesses(x1: u64, dm_a0: u64, dm_b0: u64) -> u8;
-    pub fn leannative_verify_parfor_chunk_partition(
-        chunk_start: u64,
-        chunk_end: u64,
-        total_len: u64,
-        min_grain: u64,
-        active_workers: u64,
-        max_workers: u64,
-    ) -> u8;
-    pub fn leannative_verify_rc_mode_safe(
-        rc_mode: u8,
-        has_heap_allocs: u8,
-        is_multi_threaded: u8,
-    ) -> u8;
-    pub fn leannative_verify_backend_choice(
-        trip_count: u64,
-        is_control_heavy: u8,
-        has_metal_gpu: u8,
-        is_page_aligned: u8,
-        chosen_backend: u8,
-    ) -> u8;
-    pub fn leannative_verify_e2e_gain_u64(baseline_ns: u64, candidate_ns: u64, hits: u64) -> u8;
-    pub fn leannative_verify_zero_copy_slice_io(
-        in_ptr: u64,
-        in_len: u64,
-        out_ptr: u64,
-        out_cap: u64,
-        written_len: u64,
-        is_32_bit: u8,
-    ) -> u8;
-    pub fn lean_native_ntt_butterfly_fused_2layer_slice(
-        a_lo: u64,
-        a_hi: u64,
-        b_lo: u64,
-        b_hi: u64,
-        c_lo: u64,
-        c_hi: u64,
-        d_lo: u64,
-        d_hi: u64,
-        to_lo: u64,
-        to_hi: u64,
-        tia_lo: u64,
-        tia_hi: u64,
-        tib_lo: u64,
-        tib_hi: u64,
-        out_word: u64,
-    ) -> u64;
+    pub fn turbo_spec_certify_cex_witnesses(x1: u64, dm_a0: u64, dm_b0: u64) -> u8;
     pub fn turbo_spec_combined_step(i: u64) -> u64;
 }
 
@@ -938,21 +892,21 @@ pub fn verify_http_route_match(
 
 #[inline(always)]
 pub fn pack_slice_span_u64(start: u64, len: u64, kind: u64) -> u64 {
-    unsafe { leannative_pack_slice_span_u64(start, len, kind) }
+    unsafe { turbo_spec_pack_slice_span_u64(start, len, kind) }
 }
 
 #[inline(always)]
-pub fn leannative_eval_u64_binop_safe(op: u8, lhs: u64, rhs: u64) -> u64 {
-    unsafe { leannative_eval_u64_binop(op, lhs, rhs) }
+pub fn fastcheck_eval_u64_binop(op: u8, lhs: u64, rhs: u64) -> u64 {
+    unsafe { turbo_spec_fastcheck_eval_u64_binop(op, lhs, rhs) }
 }
 
 #[inline(always)]
-pub fn leannative_has_domain_hazard_u64_safe(op: u8, lhs: u64, rhs: u64) -> bool {
-    unsafe { leannative_has_domain_hazard_u64(op, lhs, rhs) == 1 }
+pub fn fastcheck_has_domain_hazard_u64(op: u8, lhs: u64, rhs: u64) -> bool {
+    unsafe { turbo_spec_has_domain_hazard_u64(op, lhs, rhs) == 1 }
 }
 
 #[inline(always)]
-pub fn leannative_fastcheck_rewrite_step_safe(
+pub fn fastcheck_rewrite_step(
     lhs_val: u64,
     rhs_val: u64,
     op_lhs: u8,
@@ -962,7 +916,7 @@ pub fn leannative_fastcheck_rewrite_step_safe(
     ref_disagrees: bool,
 ) -> u8 {
     unsafe {
-        leannative_fastcheck_rewrite_step(
+        turbo_spec_fastcheck_rewrite_step(
             lhs_val,
             rhs_val,
             op_lhs,
@@ -975,8 +929,8 @@ pub fn leannative_fastcheck_rewrite_step_safe(
 }
 
 #[inline(always)]
-pub fn leannative_certify_cex_witnesses_safe(x1: u64, dm_a0: u64, dm_b0: u64) -> bool {
-    unsafe { leannative_certify_cex_witnesses(x1, dm_a0, dm_b0) == 1 }
+pub fn fastcheck_certify_cex_witnesses(x1: u64, dm_a0: u64, dm_b0: u64) -> bool {
+    unsafe { turbo_spec_certify_cex_witnesses(x1, dm_a0, dm_b0) == 1 }
 }
 
 #[inline(always)]
@@ -994,27 +948,6 @@ pub fn verify_dag_wave_step(
             wave_size,
             completed_tasks,
             total_tasks,
-            active_workers,
-            max_workers,
-        ) == 1
-    }
-}
-
-#[inline(always)]
-pub fn verify_parfor_chunk_partition(
-    chunk_start: u64,
-    chunk_end: u64,
-    total_len: u64,
-    min_grain: u64,
-    active_workers: u64,
-    max_workers: u64,
-) -> bool {
-    unsafe {
-        leannative_verify_parfor_chunk_partition(
-            chunk_start,
-            chunk_end,
-            total_len,
-            min_grain,
             active_workers,
             max_workers,
         ) == 1
@@ -1131,58 +1064,6 @@ pub fn verify_isa_selection(
     }
 }
 
-#[inline(always)]
-pub fn verify_rc_mode_safe(rc_mode: u8, has_heap_allocs: bool, is_multi_threaded: bool) -> bool {
-    unsafe {
-        leannative_verify_rc_mode_safe(rc_mode, has_heap_allocs as u8, is_multi_threaded as u8) == 1
-    }
-}
-
-#[inline(always)]
-pub fn verify_backend_choice(
-    trip_count: u64,
-    is_control_heavy: bool,
-    has_metal_gpu: bool,
-    is_page_aligned: bool,
-    chosen_backend: u8,
-) -> bool {
-    unsafe {
-        leannative_verify_backend_choice(
-            trip_count,
-            is_control_heavy as u8,
-            has_metal_gpu as u8,
-            is_page_aligned as u8,
-            chosen_backend,
-        ) == 1
-    }
-}
-
-#[inline(always)]
-pub fn verify_e2e_gain_u64(baseline_ns: u64, candidate_ns: u64, hits: u64) -> bool {
-    unsafe { leannative_verify_e2e_gain_u64(baseline_ns, candidate_ns, hits) == 1 }
-}
-
-#[inline(always)]
-pub fn verify_zero_copy_slice_io(
-    in_ptr: u64,
-    in_len: u64,
-    out_ptr: u64,
-    out_cap: u64,
-    written_len: u64,
-    is_32_bit: bool,
-) -> bool {
-    unsafe {
-        leannative_verify_zero_copy_slice_io(
-            in_ptr,
-            in_len,
-            out_ptr,
-            out_cap,
-            written_len,
-            is_32_bit as u8,
-        ) == 1
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub fn verify_audit_materialize_gate(
@@ -1224,53 +1105,6 @@ pub fn verify_audit_materialize_gate(
             audited_artifact_digest,
             kernel_audit_clean as u8,
         ) != 0
-    }
-}
-
-/// Evaluate one fused 2-layer Radix-4 $\mathbb{F}_{2^{128}}$ butterfly quad via the compiled
-/// `LeanNative.Spec` C-ABI export `lean_native_ntt_butterfly_fused_2layer_slice`.
-#[inline]
-pub fn ntt_butterfly_fused_2layer_lane(
-    a: (u64, u64),
-    b: (u64, u64),
-    c: (u64, u64),
-    d: (u64, u64),
-    to: (u64, u64),
-    tia: (u64, u64),
-    tib: (u64, u64),
-) -> [(u64, u64); 4] {
-    let word = |w: u64| unsafe {
-        lean_native_ntt_butterfly_fused_2layer_slice(
-            a.0, a.1, b.0, b.1, c.0, c.1, d.0, d.1, to.0, to.1, tia.0, tia.1, tib.0, tib.1, w,
-        )
-    };
-    [
-        (word(0), word(1)),
-        (word(2), word(3)),
-        (word(4), word(5)),
-        (word(6), word(7)),
-    ]
-}
-
-/// In-place slice driver over 128-bit $\mathbb{F}_{2^{128}}$ lanes (`[u64; 2]` per lane) delegating
-/// each lane exclusively to the verified `lean_native_ntt_butterfly_fused_2layer_slice` C-ABI symbol.
-pub fn ntt_butterfly_fused_2layer_slice_in_place(
-    a: &mut [(u64, u64)],
-    b: &mut [(u64, u64)],
-    c: &mut [(u64, u64)],
-    d: &mut [(u64, u64)],
-    to: (u64, u64),
-    tia: (u64, u64),
-    tib: (u64, u64),
-) {
-    let n = a.len().min(b.len()).min(c.len()).min(d.len());
-    for i in 0..n {
-        let [fa, fb, fc, fd] =
-            ntt_butterfly_fused_2layer_lane(a[i], b[i], c[i], d[i], to, tia, tib);
-        a[i] = fa;
-        b[i] = fb;
-        c[i] = fc;
-        d[i] = fd;
     }
 }
 
@@ -1588,7 +1422,7 @@ pub fn synthesize_farkas_nat_weights(
     None
 }
 
-/// Emit a self-contained Lean 4 snippet proving a linear bound via `LeanNative.Spec.checkFarkasNat_sound` and `by decide`.
+/// Emit a self-contained Lean 4 snippet proving a linear bound via `checkFarkasNat_sound` and `by decide`.
 pub fn format_farkas_lean4_certificate(
     weights: &[u64],
     matrix: &[Vec<u64>],
@@ -1701,39 +1535,37 @@ mod tests {
         assert!(!verify_http_route_match(false, true, 0, 2));
         assert!(!verify_http_route_match(true, true, 2, 2));
         assert_eq!(pack_slice_span_u64(10, 25, 3), 0x0000_000A_0000_1903);
-        assert_eq!(leannative_eval_u64_binop_safe(0, 1_000_000, 42), 1_000_042);
-        assert!(leannative_has_domain_hazard_u64_safe(3, 42, 0));
-        assert!(!leannative_has_domain_hazard_u64_safe(0, 10, 20));
+        assert_eq!(fastcheck_eval_u64_binop(0, 1_000_000, 42), 1_000_042);
+        assert_eq!(fastcheck_eval_u64_binop(1, 0, 1), u64::MAX);
+        assert!(fastcheck_has_domain_hazard_u64(3, 42, 0));
+        assert!(!fastcheck_has_domain_hazard_u64(0, 10, 20));
         assert_eq!(
-            leannative_fastcheck_rewrite_step_safe(0, 1, 3, 0, 1, 0, false),
+            fastcheck_rewrite_step(0, 1, 3, 0, 1, 0, false),
             1
         );
         assert_eq!(
-            leannative_fastcheck_rewrite_step_safe(4, 3, 0, 0, 1, 2, true),
+            fastcheck_rewrite_step(4, 3, 0, 0, 1, 2, true),
             2
         );
         assert_eq!(
-            leannative_fastcheck_rewrite_step_safe(4, 3, 0, 0, 1, 2, false),
+            fastcheck_rewrite_step(4, 3, 0, 0, 1, 2, false),
             3
         );
-        assert!(leannative_certify_cex_witnesses_safe(
+        assert!(fastcheck_certify_cex_witnesses(
             1_000_000,
             0,
             u64::MAX
         ));
-        assert!(!leannative_certify_cex_witnesses_safe(
+        assert!(!fastcheck_certify_cex_witnesses(
             1_000_000,
             u64::MAX,
             u64::MAX
         ));
-        assert!(!leannative_certify_cex_witnesses_safe(0, 0, u64::MAX));
-        assert!(!leannative_certify_cex_witnesses_safe(1_000_000, 0, 0));
+        assert!(!fastcheck_certify_cex_witnesses(0, 0, u64::MAX));
+        assert!(!fastcheck_certify_cex_witnesses(1_000_000, 0, 0));
         assert!(verify_dag_wave_step(0, 4, 8, 16, 4, 4));
         assert!(!verify_dag_wave_step(1, 4, 8, 16, 4, 4));
         assert!(!verify_dag_wave_step(0, 0, 8, 16, 4, 4));
-        assert!(verify_parfor_chunk_partition(0, 64, 256, 64, 4, 8));
-        assert!(!verify_parfor_chunk_partition(64, 64, 256, 64, 4, 8));
-        assert!(!verify_parfor_chunk_partition(0, 32, 256, 64, 4, 8));
         assert!(verify_ios_jetsam_budget(
             33_554_432,
             33_554_432,
@@ -1758,10 +1590,6 @@ mod tests {
         assert!(verify_ios_jetsam_budget(
             8_388_608, 8_388_608, 25_165_824, 16383, true
         ));
-        assert!(verify_rc_mode_safe(0, false, true));
-        assert!(!verify_rc_mode_safe(0, true, false));
-        assert!(!verify_rc_mode_safe(1, true, true));
-        assert!(verify_rc_mode_safe(2, true, true));
         assert!(verify_worker_budget(4, 6, 24, 1024, true));
         assert!(!verify_worker_budget(4, 8, 24, 1024, true));
         assert!(!verify_worker_budget(0, 6, 24, 1024, true));
@@ -1805,10 +1633,6 @@ mod tests {
         assert!(verify_isa_selection(0x37F, 0x37F, 3, 3));
         assert!(!verify_isa_selection(0x307, 0x37F, 3, 3));
         assert!(!verify_isa_selection(0x37F, 0, 3, 3));
-        assert!(verify_backend_choice(262_144, false, true, true, 1));
-        assert!(!verify_backend_choice(65_536, false, true, true, 1));
-        assert!(verify_backend_choice(65_536, false, true, true, 0));
-        assert!(!verify_backend_choice(262_144, false, true, false, 1));
         assert!(verify_audit_materialize_gate(
             true, 0, 4, 4, 4, 0x11, 0x11, 0x22, 0x22, 0x33, 0x33, true, 0x44, 0x44, 0x55, 0x22,
             true
@@ -1892,84 +1716,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ntt_butterfly_fused_2layer_slice_c_abi_matches_sequential_radix2() {
-        fn gf128_mul_ref(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
-            let x = (a.0 as u128) | ((a.1 as u128) << 64);
-            let y = (b.0 as u128) | ((b.1 as u128) << 64);
-            let mut cur = x;
-            let mut res: u128 = 0;
-            for bit in 0..128 {
-                if ((y >> bit) & 1) != 0 {
-                    res ^= cur;
-                }
-                let carry = (cur >> 127) & 1;
-                cur <<= 1;
-                if carry != 0 {
-                    cur ^= 0x87;
-                }
-            }
-            (res as u64, (res >> 64) as u64)
-        }
-        fn gf128_xor(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
-            (a.0 ^ b.0, a.1 ^ b.1)
-        }
-        fn radix2_ref(u: (u64, u64), v: (u64, u64), tw: (u64, u64)) -> ((u64, u64), (u64, u64)) {
-            let p = gf128_mul_ref(v, tw);
-            let u1 = gf128_xor(u, p);
-            let v1 = gf128_xor(u1, v);
-            (u1, v1)
-        }
-        fn seq_2layer_ref(
-            a: (u64, u64),
-            b: (u64, u64),
-            c: (u64, u64),
-            d: (u64, u64),
-            to: (u64, u64),
-            tia: (u64, u64),
-            tib: (u64, u64),
-        ) -> [(u64, u64); 4] {
-            let (na, nc) = radix2_ref(a, c, to);
-            let (nb, nd) = radix2_ref(b, d, to);
-            let (fa, fb) = radix2_ref(na, nb, tia);
-            let (fc, fd) = radix2_ref(nc, nd, tib);
-            [fa, fb, fc, fd]
-        }
-
-        let a = (0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210);
-        let b = (0xdead_beef_cafe_babe, 0x1357_9bdf_2468_ace0);
-        let c = (0x8000_0000_0000_0001, 0xc000_0000_0000_0087);
-        let d = (0xffff_ffff_ffff_ffff, 0x9999_5555_aaaa_3333);
-
-        // 1. Zero twiddles (`to = tia = tib = 0`)
-        let zero_tw = ntt_butterfly_fused_2layer_lane(a, b, c, d, (0, 0), (0, 0), (0, 0));
-        assert_eq!(zero_tw, seq_2layer_ref(a, b, c, d, (0, 0), (0, 0), (0, 0)));
-        assert_eq!(zero_tw[0], a);
-        assert_eq!(zero_tw[1], gf128_xor(a, b));
-
-        // 2. Multiplicative identity twiddles (`to = tia = tib = 1`)
-        let one_tw = ntt_butterfly_fused_2layer_lane(a, b, c, d, (1, 0), (1, 0), (1, 0));
-        assert_eq!(one_tw, seq_2layer_ref(a, b, c, d, (1, 0), (1, 0), (1, 0)));
-
-        // 3. Non-trivial full 128-bit GF(2^128) twiddles exercising high-bit 0x87 reduction
-        let to = (0x9e37_79b9_7f4a_7c15, 0xd1b5_4a32_d192_ed03);
-        let tia = (0xbf58_476d_1ce4_e5b9, 0x94d0_49bb_1331_11eb);
-        let tib = (0x8000_0000_0000_0087, 0x8000_0000_0000_0001);
-        let full_tw = ntt_butterfly_fused_2layer_lane(a, b, c, d, to, tia, tib);
-        assert_eq!(full_tw, seq_2layer_ref(a, b, c, d, to, tia, tib));
-
-        // 4. Multi-lane in-place slice helper
-        let mut sa = [a, d];
-        let mut sb = [b, c];
-        let mut sc = [c, b];
-        let mut sd = [d, a];
-        ntt_butterfly_fused_2layer_slice_in_place(&mut sa, &mut sb, &mut sc, &mut sd, to, tia, tib);
-        let exp0 = seq_2layer_ref(a, b, c, d, to, tia, tib);
-        let exp1 = seq_2layer_ref(d, c, b, a, to, tia, tib);
-        assert_eq!([sa[0], sb[0], sc[0], sd[0]], exp0);
-        assert_eq!([sa[1], sb[1], sc[1], sd[1]], exp1);
-    }
-
-    #[test]
     fn test_verify_pack_trust_admission_c_abi_gate() {
         // Valid signed pack with configured pubkey -> admitted to trusted
         assert!(verify_pack_trust_admission(false, true, true, true, false));
@@ -1989,91 +1735,6 @@ mod tests {
         assert!(!verify_pack_trust_admission(
             false, false, true, true, false
         ));
-    }
-
-    #[test]
-    fn test_verify_e2e_gain_u64_c_abi_gate() {
-        for baseline in [0, 1, 99, 100, 101, 1000, u64::MAX - 99, u64::MAX] {
-            let threshold = baseline - (baseline / 100 + u64::from(baseline % 100 != 0));
-            for candidate in [
-                0,
-                1,
-                threshold,
-                threshold.saturating_add(1),
-                baseline,
-                u64::MAX,
-            ] {
-                for hits in [0, 1, u64::MAX] {
-                    let expected = baseline > 0
-                        && candidate > 0
-                        && hits > 0
-                        && u128::from(candidate) * 100 <= u128::from(baseline) * 99;
-                    assert_eq!(
-                        verify_e2e_gain_u64(baseline, candidate, hits),
-                        expected,
-                        "baseline={baseline}, candidate={candidate}, hits={hits}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_verify_zero_copy_slice_io_c_abi_gate() {
-        // Valid disjoint LP64 and wasm32 spans
-        assert!(verify_zero_copy_slice_io(4096, 64, 8192, 128, 64, false));
-        assert!(verify_zero_copy_slice_io(4096, 64, 8192, 128, 64, true));
-        // Null pointers with empty spans are permitted; non-empty spans reject null
-        assert!(verify_zero_copy_slice_io(0, 0, 8192, 64, 16, false));
-        assert!(verify_zero_copy_slice_io(4096, 64, 0, 0, 0, false));
-        assert!(!verify_zero_copy_slice_io(0, 16, 8192, 64, 16, false));
-        assert!(!verify_zero_copy_slice_io(4096, 64, 0, 64, 0, false));
-        // Overlapping input/output slices are rejected
-        assert!(!verify_zero_copy_slice_io(4096, 64, 4128, 128, 32, false));
-        // Exact top-of-memory slices: [0xFFFFFFF0, 2^32) on wasm32 and [u64::MAX, 2^64) on LP64 admitted
-        assert!(verify_zero_copy_slice_io(
-            0xFFFF_FFF0,
-            16,
-            8192,
-            128,
-            16,
-            true
-        ));
-        assert!(verify_zero_copy_slice_io(
-            0xFFFF_FFFF,
-            1,
-            8192,
-            128,
-            1,
-            true
-        ));
-        assert!(verify_zero_copy_slice_io(u64::MAX, 1, 8192, 128, 1, false));
-        assert!(!verify_zero_copy_slice_io(u64::MAX, 2, 8192, 128, 1, false));
-        // 32-bit size_t overflow (len == 2^32) and 4 GiB ceiling overflow rejected in wasm32 mode
-        assert!(!verify_zero_copy_slice_io(0, 1 << 32, 8192, 128, 0, true));
-        assert!(!verify_zero_copy_slice_io(
-            4_294_967_280,
-            32,
-            8192,
-            128,
-            16,
-            true
-        ));
-        assert!(verify_zero_copy_slice_io(
-            4_294_967_280,
-            32,
-            8192,
-            128,
-            16,
-            false
-        ));
-        // Output write exceeding out_cap rejected
-        assert!(!verify_zero_copy_slice_io(4096, 64, 8192, 32, 64, false));
-        // Invalid width selector (> 1) rejected at raw FFI boundary
-        assert_eq!(
-            unsafe { leannative_verify_zero_copy_slice_io(4096, 64, 8192, 128, 64, 2) },
-            0
-        );
     }
 
     #[test]

@@ -1,14 +1,11 @@
 /-
   TurboLean/Orchestrator.lean — 100% Native Lean 4 Multi-Threaded DAG Wave, CAS/WAL & FastCheck Orchestrator
-  Zero `import Lean`, zero `sorryAx`, built directly on `LeanSys.{Par,Db,Os,Web,Scan,Gate}`,
-  `TurboLean.Spec`, and `LeanNative.Spec`.
+  Zero `import Lean`, zero `LeanNative` dependency, zero `sorryAx`, built directly on
+  `LeanSys.{Par,Db,Os,Web,Scan,Gate}`, `TurboLean.Spec`, and `TurboLean.FastCheckCore`.
 -/
 import LeanSys
 import TurboLean.Spec
-import LeanNative.Spec
-import LeanNative.Backend.Metal
-import LeanNative.Backend.Hybrid
-import LeanNative.Backend.GPUEmitVerify
+import TurboLean.FastCheckCore
 
 namespace TurboLean.Orchestrator
 
@@ -20,8 +17,7 @@ open LeanSys.Store
 open LeanSys.Lsm
 open LeanSys.Par
 open TurboLean.Spec
-open LeanNative.Spec
-open LeanNative.Backend.Hybrid
+open TurboLean.FastCheckCore
 
 /-- Descriptor for a module in a topological DAG compilation wave. -/
 structure WaveModuleNode where
@@ -44,7 +40,7 @@ structure WaveModuleResult where
   deriving Repr, DecidableEq, Inhabited
 
 /-- Execute a single module node inside a parallel worker task, checking `TurboLean.Spec` and
-    `LeanNative.Spec` gates without any subprocess spawn or shared mutable state. -/
+    `TurboLean.FastCheckCore` gates without any subprocess spawn or shared mutable state. -/
 def executeWaveModuleNode (totalNodes : UInt64) (visitedNodes : UInt64) (node : WaveModuleNode) : IO WaveModuleResult := do
   let dagOk := verifyDagScheduleStep node.inDegree node.completedDeps node.totalDeps visitedNodes totalNodes
   if !dagOk then
@@ -52,7 +48,7 @@ def executeWaveModuleNode (totalNodes : UInt64) (visitedNodes : UInt64) (node : 
   let cacheOk := verifyModuleCacheKey true true true true true
   let artOk := verifyModuleArtifactSet true true true true true true true
   let digest := splitMix64C (node.srcSeed ^^^ node.waveIdx.toUInt64)
-  let cexOk := certifyCexWitnessesC (1000000 + (digest &&& 0xFF)) 0 0xFFFFFFFFFFFFFFFF == 1
+  let cexOk := certifyCexWitnesses (1000000 + (digest &&& 0xFF)) 0 0xFFFFFFFFFFFFFFFF == 1
   return {
     name := node.name
     waveIdx := node.waveIdx
@@ -75,19 +71,17 @@ def runParallelDagWaves (maxWorkers : Nat) (waves : Array (Array WaveModuleNode)
   return allResults
 
 /-- Partition a buffer of `totalBytes` into parallel chunks (`minGrain`), certify every chunk via
-    `LeanNative.Spec.verifyParForChunkPartitionC`, and compute a parallel zero-copy `ByteSlice` reduction
+    `LeanSys.Spec.verifyParChunk`, and compute a parallel zero-copy `ByteSlice` reduction
     verified against sequential chunk folding. -/
 def verifyParallelShardReduction (totalBytes minGrain maxWorkers : Nat) : IO (Bool × Nat × UInt64) := do
   let mut raw := ByteArray.emptyWithCapacity totalBytes
   for i in [0:totalBytes] do
     raw := raw.push ((i * 131 + 17) % 251).toUInt8
   let chunks := partitionRange raw.size minGrain maxWorkers
-  let workersU64 := (Nat.max 1 (Nat.min maxWorkers chunks.size)).toUInt64
   let mut allGatesOk := true
   for c in chunks do
-    let g := verifyParForChunkPartitionC
+    let g := LeanSys.Spec.verifyParChunk
       c.startIdx.toUInt64 c.endIdx.toUInt64 raw.size.toUInt64 minGrain.toUInt64
-      1 workersU64
     if g != 1 then
       allGatesOk := false
   let parDigest := parReduceSlices raw minGrain maxWorkers 0 (· ^^^ ·)
@@ -198,92 +192,24 @@ def runSelfTest : IO UInt32 := do
   let (shardsOk, chunkCount, _shardDigest) ← verifyParallelShardReduction 16384 1024 4
   let storeOk ← verifyAtomicStorePersistence waveResults
   let parCexResults := parMapChunks 64 16 4 fun c =>
-    certifyCexWitnessesC (1000000 + c.startIdx.toUInt64) 0 0xFFFFFFFFFFFFFFFF == 1
+    certifyCexWitnesses (1000000 + c.startIdx.toUInt64) 0 0xFFFFFFFFFFFFFFFF == 1
   let microResults ← parMapMicroChunks 96 (WorkerBudget.ofTopology CoreTopology.appleA15 4) fun c =>
-    pure (certifyCexWitnessesC (1000000 + c.startIdx.toUInt64) 0 0xFFFFFFFFFFFFFFFF == 1)
+    pure (certifyCexWitnesses (1000000 + c.startIdx.toUInt64) 0 0xFFFFFFFFFFFFFFFF == 1)
   let tensorResults ← parMapMicroChunks 144 (WorkerBudget.ofTopology CoreTopology.tensorG3 4) fun c =>
-    pure (certifyCexWitnessesC (1000000 + c.startIdx.toUInt64) 0 0xFFFFFFFFFFFFFFFF == 1)
+    pure (certifyCexWitnesses (1000000 + c.startIdx.toUInt64) 0 0xFFFFFFFFFFFFFFFF == 1)
   let tsCache ← IO.monoNanosNow
   let cacheDir := s!"/tmp/turbo_lean_modcache_{tsCache}"
-  let cachePutOk ← putModuleCacheEntry cacheDir "LeanNative.Backend.Metal" true true true true true "cabi_digest=0x1337" true
-  let cacheRejectBad ← putModuleCacheEntry cacheDir "LeanNative.Bad" true true false true true "bad" true
-  let cacheGetHit ← getModuleCacheEntry? cacheDir "LeanNative.Backend.Metal"
-  let cacheGetMiss ← getModuleCacheEntry? cacheDir "LeanNative.NonExistent"
+  let cachePutOk ← putModuleCacheEntry cacheDir "TurboLean.FastCheckCore" true true true true true "cabi_digest=0x1337" true
+  let cacheRejectBad ← putModuleCacheEntry cacheDir "TurboLean.Bad" true true false true true "bad" true
+  let cacheGetHit ← getModuleCacheEntry? cacheDir "TurboLean.FastCheckCore"
+  let cacheGetMiss ← getModuleCacheEntry? cacheDir "TurboLean.NonExistent"
   if ← (System.FilePath.mk cacheDir).pathExists then
     IO.FS.removeDirAll cacheDir
   let modCacheOk := cachePutOk && !cacheRejectBad && cacheGetHit == some "cabi_digest=0x1337" && cacheGetMiss.isNone
-  let routeGpuOk := selectAppleA15Target 262144 false true true == .gpuMetal &&
-    selectAppleA15Target 262143 false true true == .cpuSimd &&
-    selectAppleA15Target 262144 false true false == .cpuSimd &&
-    selectAppleA15Target 262144 true true true == .cpuSimd
-  let unaryDecl : LeanNative.IR.LNIRDecl := {
-    name := "scale_u64"
-    params := [{ id := 0, name := "x", ty := .i64 }]
-    retTy := .i64
-    body := .parFor 1 0 [0] .i64 (.mapScaleAdd 3 0) (.ret 1)
-  }
-  let binaryDecl : LeanNative.IR.LNIRDecl := {
-    name := "zipadd_u64"
-    params := [{ id := 0, name := "a", ty := .i64 }, { id := 1, name := "b", ty := .i64 }]
-    retTy := .i64
-    body := .parFor 2 0 [0, 1] .i64 .zipAdd (.ret 2)
-  }
-  let saxpyDecl : LeanNative.IR.LNIRDecl := {
-    name := "saxpy_u64"
-    params := [{ id := 0, name := "x", ty := .i64 }, { id := 1, name := "y", ty := .i64 }]
-    retTy := .i64
-    body := .parFor 2 0 [0, 1] .i64 (.saxpy 5) (.ret 2)
-  }
-  let sampleMod : LeanNative.IR.LNIRModule := {
-    moduleName := "SelfTestMetal"
-    decls := [unaryDecl, binaryDecl, saxpyDecl]
-  }
-  let samplePlan : HybridPartitionPlan := {
-    (default : HybridPartitionPlan) with
-    moduleName := "SelfTestMetal"
-    gpuDecls := [unaryDecl, binaryDecl, saxpyDecl]
-    minGpuElements := 262144
-  }
-  let mslCode := LeanNative.Backend.Metal.emitMetalModule sampleMod
-  let glueCode := emitMetalZeroCopyHostGlue samplePlan
-  let unarySpec := declMetalBindingSpec unaryDecl
-  let binarySpec := declMetalBindingSpec binaryDecl
-  let saxpySpec := declMetalBindingSpec saxpyDecl
-  let badSaxpySpec : MetalKernelBindingSpec := { saxpyF16MetalBindingSpec with outputBufferName := "wrong_out" }
-  let swappedUnaryGlue := glueCode.replace "lean_native_metal_dispatch_1d(\"lean_native_metal_decl_scale_u64\"" "lean_native_metal_dispatch_binary_1d(\"lean_native_metal_decl_scale_u64\""
-  let swappedBinaryIdxGlue := glueCode.replace "[enc setBuffer:bufIn1 offset:0 atIndex:1]" "[enc setBuffer:bufIn1 offset:0 atIndex:0]"
-  let contractsOk :=
-    verifyMetalBindingContract saxpyF16MetalBindingSpec mslCode glueCode &&
-    verifyMetalBindingContract unarySpec mslCode glueCode &&
-    verifyMetalBindingContract binarySpec mslCode glueCode &&
-    verifyMetalBindingContract saxpySpec mslCode glueCode &&
-    !(verifyMetalBindingContract badSaxpySpec mslCode glueCode) &&
-    !(verifyMetalBindingContract unarySpec mslCode swappedUnaryGlue) &&
-    !(verifyMetalBindingContract binarySpec mslCode swappedBinaryIdxGlue) &&
-    verifyMetalBindingContract unarySpec mslCode swappedBinaryIdxGlue &&
-    saxpyF16MetalBindingSpec.outBufferIdx == 2 &&
-    saxpyF16MetalBindingSpec.scalarF16BufferIdx? == some 3 &&
-    saxpyF16MetalBindingSpec.nBufferIdx == 4 &&
-    unarySpec.outBufferIdx == 1 && unarySpec.nBufferIdx == 2 &&
-    binarySpec.outBufferIdx == 2 && binarySpec.nBufferIdx == 3 &&
-    saxpySpec.outBufferIdx == 2 && saxpySpec.nBufferIdx == 3
-  let glueHasObjcDispatch := (glueCode.splitOn "MTLCreateSystemDefaultDevice()").length > 1 &&
-    (glueCode.splitOn "newBufferWithBytesNoCopy:ptr length:aligned options:MTLResourceStorageModeShared").length > 1 &&
-    (glueCode.splitOn "out_capacity < aligned_bytes || in0_capacity < aligned_bytes").length > 1 &&
-    (glueCode.splitOn "[enc setBuffer:bufIn0 offset:0 atIndex:0]").length > 1 &&
-    (glueCode.splitOn "[enc setBuffer:bufOut offset:0 atIndex:1]").length > 1 &&
-    (glueCode.splitOn "[enc setBuffer:bufX offset:0 atIndex:0]").length > 1 &&
-    (glueCode.splitOn "[enc setBuffer:bufY offset:0 atIndex:1]").length > 1 &&
-    (glueCode.splitOn "[enc setBytes:&alpha_f16_bits length:sizeof(uint16_t) atIndex:3]").length > 1 &&
-    (glueCode.splitOn "[enc setBytes:&n_u64 length:sizeof(uint64_t) atIndex:4]").length > 1 &&
-    (glueCode.splitOn "dispatchThreads:MTLSizeMake(n, 1, 1)").length > 1 &&
-    (glueCode.splitOn "MTLCommandBufferStatusCompleted").length > 1 &&
-    (glueCode.splitOn "lean_native_metal_route_admissible").length > 1 &&
-    contractsOk
-  let parCexOk := parCexResults.size == 4 && parCexResults.all id && !microResults.isEmpty && microResults.all id &&
+  let parCexOk := parCexResults.size == 4 && parCexResults.all id &&
+    !microResults.isEmpty && microResults.all id &&
     !tensorResults.isEmpty && tensorResults.all id &&
-    modCacheOk && routeGpuOk && glueHasObjcDispatch &&
-    LeanNative.Backend.GPUEmitVerify.verifyGPUEmitters
+    modCacheOk
   if allModulesOk && shardsOk && storeOk && parCexOk then
     IO.println s!"TURBO_LEAN_NATIVE_SELF_TEST_OK waves={waves.size} modules={waveResults.size} chunks={chunkCount} cas_verified={storeOk} cex_certified={parCexOk}"
     return 0
@@ -295,7 +221,7 @@ end TurboLean.Orchestrator
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | [] | ["self-test"] => TurboLean.Orchestrator.runSelfTest
+  | [] | ["self-test"] | ["--self-test"] => TurboLean.Orchestrator.runSelfTest
   | "compile-wave" :: leanBin :: files =>
     let res ← TurboLean.Orchestrator.compileFilesWave leanBin 4 files.toArray
     let allOk := res.all id
@@ -308,5 +234,5 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"\{\"ok\":{ok},\"bytes\":{totalBytes},\"chunks\":{chunks},\"digest\":{digest}}"
     return if ok then 0 else 1
   | _ =>
-    IO.println "Usage: turbo-lean-native [self-test | verify-shards <bytes> <workers>]"
+    IO.println "Usage: turbo-lean-native [self-test | --self-test | verify-shards <bytes> <workers>]"
     return 0
