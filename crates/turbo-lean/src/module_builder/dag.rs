@@ -8234,6 +8234,141 @@ pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig)
         })
 }
 
+/// Fail-closed check that `rel_path` (relative to `pkg.pkg_root`) contains only `Normal`/`CurDir`
+/// components (no `..` or absolute segments), traverses no existing symlinks from `pkg.pkg_root`
+/// down to the leaf, and matches `is_excluded` on both its normalized lexical path and (when
+/// present on disk) its canonical path inside `pkg.pkg_root`.
+fn pkg_rel_path_strictly_excluded(
+    pkg: &PackageConfig,
+    rel_path: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let mut norm = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => norm.push(seg),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    if norm.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_str = norm.to_string_lossy().replace('\\', "/");
+    if !is_excluded(&norm_str) {
+        return false;
+    }
+    let mut cur = pkg.pkg_root.clone();
+    let mut all_exist = true;
+    for comp in norm.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_exist = false;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    if all_exist {
+        let Ok(canon_root) = fs::canonicalize(&pkg.pkg_root) else {
+            return false;
+        };
+        let Ok(canon_leaf) = fs::canonicalize(&cur) else {
+            return false;
+        };
+        let Ok(canon_rel) = canon_leaf.strip_prefix(&canon_root) else {
+            return false;
+        };
+        let canon_rel_str = canon_rel.to_string_lossy().replace('\\', "/");
+        if !is_excluded(&canon_rel_str) {
+            return false;
+        }
+        // For directory targets (`GlobSpec::Submodules` / `AndSubmodules`), also fail closed
+        // if any nested entry inside the directory is a symlink or unreadable.
+        if cur.is_dir() {
+            for entry in WalkDir::new(&cur).follow_links(false) {
+                let Ok(e) = entry else {
+                    return false;
+                };
+                if e.path_is_symlink() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
+/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, and fails
+/// closed on path traversal (`..`), absolute paths, or symlinks.
+pub(crate) fn lib_sources_all_excluded_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    if crate::splitter::cli_exclude_patterns().is_empty() {
+        return false;
+    }
+    let globs: Vec<GlobSpec> = if lib.globs.is_empty() {
+        lib.roots.iter().cloned().map(GlobSpec::One).collect()
+    } else {
+        lib.globs.clone()
+    };
+    if globs.is_empty() {
+        return false;
+    }
+    let mut lib_src = pkg.src_dir.clone();
+    if let Some(sd) = &lib.src_dir {
+        lib_src = lib_src.join(sd);
+    }
+    globs.iter().all(|g| match g {
+        GlobSpec::One(m) => pkg_rel_path_strictly_excluded(
+            pkg,
+            &lib_src.join(format!("{}.lean", module_name_to_rel_slash(m))),
+            &crate::splitter::rel_path_excluded_by_cli,
+        ),
+        GlobSpec::Submodules(p) => pkg_rel_path_strictly_excluded(
+            pkg,
+            &lib_src.join(module_name_to_rel_slash(p)),
+            &crate::splitter::rel_path_excluded_by_cli,
+        ),
+        GlobSpec::AndSubmodules(p) => {
+            pkg_rel_path_strictly_excluded(
+                pkg,
+                &lib_src.join(format!("{}.lean", module_name_to_rel_slash(p))),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) && pkg_rel_path_strictly_excluded(
+                pkg,
+                &lib_src.join(module_name_to_rel_slash(p)),
+                &crate::splitter::rel_path_excluded_by_cli,
+            )
+        }
+    })
+}
+
+/// Whether `exe`'s root module lies strictly under an operator CLI `--exclude` pattern
+/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, and fails
+/// closed on path traversal (`..`), absolute paths, or symlinks.
+pub(crate) fn exe_source_excluded_by_cli(pkg: &PackageConfig, exe: &LeanExeConfig) -> bool {
+    if crate::splitter::cli_exclude_patterns().is_empty() || exe.root.is_empty() {
+        return false;
+    }
+    let mut exe_src = pkg.src_dir.clone();
+    if let Some(sd) = &exe.src_dir {
+        exe_src = exe_src.join(sd);
+    }
+    pkg_rel_path_strictly_excluded(
+        pkg,
+        &exe_src.join(format!("{}.lean", module_name_to_rel_slash(&exe.root))),
+        &crate::splitter::rel_path_excluded_by_cli,
+    )
+}
+
 pub(crate) fn resolve_module_in_package(
     pkg: &PackageConfig,
     is_root_pkg: bool,

@@ -5115,3 +5115,248 @@ public def api := by
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
+
+    #[test]
+    fn test_untrusted_dependent_closure_honors_cli_excludes_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_exc = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_cfg = std::env::var_os(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_untrusted_cli_exclude_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Verity"))?;
+        fs::create_dir_all(dir.join("scripts/.assurance_fixtures/UnionAxiomsFixture"))?;
+
+        let lakefile = r#"import Lake
+open Lake DSL
+
+package demo
+
+@[default_target]
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+lean_lib «AssuranceFixtures» where
+  srcDir := "scripts/.assurance_fixtures"
+  roots := #[`UnionAxiomsFixture.NativeAndAttrs]
+
+@[default_target]
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`UnionAxiomsControls]
+
+lean_exe «audit-controls» where
+  srcDir := "scripts"
+  root := `AxiomAuditControls
+
+lean_lib «VerityUnionAxioms» where
+  srcDir := "scripts"
+  roots := #[`VerityUnionAxioms]
+
+lean_lib «PrintAxioms» where
+  globs := #[.one `PrintAxioms]
+"#;
+        fs::write(dir.join("lakefile.lean"), lakefile)?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("turbo-lean.toml"),
+            "[project]\nexclude = [\"scripts\", \"PrintAxioms.lean\"]\n",
+        )?;
+        fs::write(
+            dir.join("Verity/Core.lean"),
+            "theorem core_ok : 1 + 1 = 2 := rfl\n",
+        )?;
+        let native_fixture = "@[extern \"evil_unallowlisted\"] opaque bad : IO Unit\n";
+        fs::write(
+            dir.join("scripts/.assurance_fixtures/UnionAxiomsFixture/NativeAndAttrs.lean"),
+            native_fixture,
+        )?;
+        fs::write(
+            dir.join("scripts/UnionAxiomsControls.lean"),
+            "import UnionAxiomsFixture.NativeAndAttrs\ndef ctrl : Nat := 1\n",
+        )?;
+        fs::write(
+            dir.join("scripts/AxiomAuditControls.lean"),
+            "def main : IO Unit := pure ()\n",
+        )?;
+        let union_src = "import Verity.Core\ndef unionOk : Nat := 1\n";
+        let print_src =
+            "import Verity.Core\nimport UnionAxiomsControls\nimport VerityUnionAxioms\ndef pa : Nat := 1\n";
+        fs::write(dir.join("scripts/VerityUnionAxioms.lean"), union_src)?;
+        fs::write(dir.join("PrintAxioms.lean"), print_src)?;
+
+        let canon_dir = fs::canonicalize(&dir)?;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_dir);
+
+            // (a) Operator CLI `--exclude scripts --exclude PrintAxioms.lean` excludes
+            //     AssuranceFixtures, Assurance, audit-controls, VerityUnionAxioms, PrintAxioms
+            //     from `compute_project_dependent_closure` in untrusted mode.
+            std::env::set_var(
+                crate::splitter::CLI_EXCLUDE_ENV,
+                "scripts,PrintAxioms.lean",
+            );
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+
+            let closure_cli = compute_project_dependent_closure(
+                &canon_dir,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            assert_eq!(closure_cli.dag_seeds, vec!["@demo/Verity".to_string()]);
+            let dag_cli = closure_cli.dag.as_ref().expect("untrusted DAG built");
+            assert!(dag_cli.nodes.contains_key("Verity.Core"));
+            for excluded_mod in [
+                "UnionAxiomsFixture.NativeAndAttrs",
+                "UnionAxiomsControls",
+                "AxiomAuditControls",
+                "VerityUnionAxioms",
+                "PrintAxioms",
+            ] {
+                assert!(
+                    !dag_cli.nodes.contains_key(excluded_mod),
+                    "CLI-excluded module `{excluded_mod}` must not enter untrusted closure DAG"
+                );
+            }
+
+            // Also succeeds when generated CLI-excluded roots (`PrintAxioms.lean`,
+            // `scripts/VerityUnionAxioms.lean`) have not been generated yet.
+            fs::remove_file(canon_dir.join("PrintAxioms.lean"))?;
+            fs::remove_file(canon_dir.join("scripts/VerityUnionAxioms.lean"))?;
+            let closure_missing = compute_project_dependent_closure(
+                &canon_dir,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            assert_eq!(closure_missing.dag_seeds, vec!["@demo/Verity".to_string()]);
+            fs::write(canon_dir.join("scripts/VerityUnionAxioms.lean"), union_src)?;
+            fs::write(canon_dir.join("PrintAxioms.lean"), print_src)?;
+
+            // (b) `turbo-lean.toml` config excludes (`EXCLUDE_ENV` + `EXCLUDE_FROM_CONFIG_ENV=1`)
+            //     WITHOUT `CLI_EXCLUDE_ENV` must be IGNORED in untrusted closure seeding so a
+            //     malicious PR cannot exclude its own tampered libraries via `turbo-lean.toml`.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts,PrintAxioms.lean");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+
+            let closure_cfg_only = compute_project_dependent_closure(
+                &canon_dir,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            for must_seed in [
+                "@demo/Verity",
+                "@demo/AssuranceFixtures",
+                "@demo/Assurance",
+                "@demo/VerityUnionAxioms",
+                "@demo/PrintAxioms",
+                "@demo/audit-controls:default",
+            ] {
+                assert!(
+                    closure_cfg_only.dag_seeds.iter().any(|s| s == must_seed),
+                    "config-only exclude must NOT drop `{must_seed}` from untrusted dag_seeds: {:?}",
+                    closure_cfg_only.dag_seeds
+                );
+            }
+            let dag_cfg_only = closure_cfg_only.dag.as_ref().expect("untrusted DAG built");
+            assert!(
+                dag_cfg_only
+                    .nodes
+                    .contains_key("UnionAxiomsFixture.NativeAndAttrs"),
+                "config-only exclude must NOT drop UnionAxiomsFixture.NativeAndAttrs from untrusted DAG"
+            );
+
+            // (c) Path-traversal (`scripts/../Verity`) and symlink smuggling
+            //     (`scripts/link_verity -> ../Verity`) under CLI `--exclude scripts` must fail closed.
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            let mut traversal_lib = closure_cfg_only.cfg.root_pkg.libs[0].clone();
+            traversal_lib.name = "SneakyTraversal".to_string();
+            traversal_lib.src_dir = Some(PathBuf::from("scripts/../Verity"));
+            traversal_lib.globs = vec![crate::module_builder::GlobSpec::One("Core".to_string())];
+            assert!(
+                !crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure_cfg_only.cfg.root_pkg,
+                    &traversal_lib
+                ),
+                "path traversal `scripts/../Verity` must never be excluded by CLI --exclude scripts"
+            );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    "../Verity",
+                    canon_dir.join("scripts/link_verity"),
+                )?;
+                let mut sym_lib = traversal_lib.clone();
+                sym_lib.name = "SneakySymlink".to_string();
+                sym_lib.src_dir = Some(PathBuf::from("scripts/link_verity"));
+                assert!(
+                    !crate::module_builder::lib_sources_all_excluded_by_cli(
+                        &closure_cfg_only.cfg.root_pkg,
+                        &sym_lib
+                    ),
+                    "symlinked srcDir `scripts/link_verity -> ../Verity` must fail closed and not be excluded"
+                );
+                let mut sym_exe = closure_cfg_only.cfg.root_pkg.exes[0].clone();
+                sym_exe.src_dir = Some(PathBuf::from("scripts/link_verity"));
+                sym_exe.root = "Core".to_string();
+                assert!(
+                    !crate::module_builder::exe_source_excluded_by_cli(
+                        &closure_cfg_only.cfg.root_pkg,
+                        &sym_exe
+                    ),
+                    "symlinked exe srcDir `scripts/link_verity -> ../Verity` must fail closed and not be excluded"
+                );
+                // Nested symlink inside a `GlobSpec::Submodules` directory must also fail closed.
+                fs::create_dir_all(canon_dir.join("scripts/NestedSub"))?;
+                std::os::unix::fs::symlink(
+                    "../../Verity/Core.lean",
+                    canon_dir.join("scripts/NestedSub/Core.lean"),
+                )?;
+                let mut nested_sym_lib = traversal_lib.clone();
+                nested_sym_lib.name = "SneakyNestedSymlink".to_string();
+                nested_sym_lib.src_dir = Some(PathBuf::from("scripts"));
+                nested_sym_lib.globs = vec![crate::module_builder::GlobSpec::Submodules(
+                    "NestedSub".to_string(),
+                )];
+                assert!(
+                    !crate::module_builder::lib_sources_all_excluded_by_cli(
+                        &closure_cfg_only.cfg.root_pkg,
+                        &nested_sym_lib
+                    ),
+                    "nested symlink inside GlobSpec::Submodules directory must fail closed"
+                );
+            }
+            Ok(())
+        }));
+
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_exc {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_cfg {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }

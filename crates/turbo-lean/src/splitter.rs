@@ -108,6 +108,32 @@ pub fn active_exclude_patterns() -> Vec<String> {
     out
 }
 
+/// Exclude patterns supplied strictly via operator CLI `--exclude` (`CLI_EXCLUDE_ENV`).
+/// Never reads `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, so untrusted modes can
+/// honor trusted CI runner CLI excludes without allowing a PR's config to exclude targets.
+pub fn cli_exclude_patterns() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(raw) = std::env::var(CLI_EXCLUDE_ENV) {
+        for p in raw.split(',') {
+            let norm = p.trim().replace('\\', "/").trim_matches('/').to_string();
+            if !norm.is_empty() {
+                out.push(norm);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub(crate) fn rel_path_excluded_by_cli(rel: &str) -> bool {
+    let patterns = cli_exclude_patterns();
+    !patterns.is_empty()
+        && patterns
+            .iter()
+            .any(|p| exclude_pattern_matches_rel_path(p, rel))
+}
+
 pub(crate) fn exclude_pattern_matches_rel_path(pat: &str, rel: &str) -> bool {
     let pat = pat.trim().replace('\\', "/").trim_matches('/').to_string();
     let rel = rel.trim().replace('\\', "/").trim_matches('/').to_string();

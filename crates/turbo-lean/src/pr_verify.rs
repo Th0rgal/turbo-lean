@@ -13791,17 +13791,52 @@ pub fn run_pr_verify_command(
                     "Untrusted PR verification requires a static `lakefile.toml` or `lakefile.lean` to build project imports"
                 );
             }
-            crate::module_builder::build_project_modules_native(
-                store,
-                &canon_dir,
-                &[],
-                &trust_domain,
-                1,
-                true,
-                json,
-                None,
-            )
-            .context("Untrusted PR dependency build failed")?;
+            let mut excluded_any_default = false;
+            let mut build_targets: Vec<String> = Vec::new();
+            if !crate::splitter::cli_exclude_patterns().is_empty()
+                && !cfg.root_pkg.default_targets.is_empty()
+            {
+                let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
+                for dt in &cfg.root_pkg.default_targets {
+                    let name = crate::module_builder::clean_lake_ident(dt);
+                    if let Some(lib) = cfg.root_pkg.libs.iter().find(|l| l.name == name) {
+                        if crate::module_builder::lib_sources_all_excluded_by_cli(
+                            &cfg.root_pkg,
+                            lib,
+                        ) {
+                            excluded_any_default = true;
+                            continue;
+                        }
+                        build_targets.push(format!("@{}/{}", root_base, lib.name));
+                    } else if let Some(exe) = cfg.root_pkg.exes.iter().find(|e| e.name == name) {
+                        if crate::module_builder::exe_source_excluded_by_cli(&cfg.root_pkg, exe) {
+                            excluded_any_default = true;
+                            continue;
+                        }
+                        build_targets.push(format!("@{}/{}:default", root_base, exe.name));
+                    } else {
+                        build_targets.push(dt.clone());
+                    }
+                }
+            }
+            if !excluded_any_default || !build_targets.is_empty() {
+                let target_slice: &[String] = if excluded_any_default {
+                    &build_targets
+                } else {
+                    &[]
+                };
+                crate::module_builder::build_project_modules_native(
+                    store,
+                    &canon_dir,
+                    target_slice,
+                    &trust_domain,
+                    1,
+                    true,
+                    json,
+                    None,
+                )
+                .context("Untrusted PR dependency build failed")?;
+            }
         }
     }
 
@@ -18563,6 +18598,173 @@ lean_lib SolidityImportSmoke where
 
         let _ = fs::remove_dir_all(&tmp_dir);
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_filtered_input_dir_git_tree_matches_workspace_lake_inputs_digest() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_filtered_input_dir_parity_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&tmp_dir)?
+        else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Ok(());
+        };
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_git = std::env::var_os("TURBO_LEAN_GIT");
+        if prev_git.is_none() {
+            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+        }
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+            let repo = tmp_dir.join("repo");
+            fs::create_dir_all(repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v"))?;
+            fs::create_dir_all(repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other"))?;
+            fs::create_dir_all(repo.join("Compiler/SolidityImport/Lowering"))?;
+            fs::create_dir_all(repo.join(".github/workflows"))?;
+
+            let lf = r#"import Lake
+open Lake DSL
+
+package verity
+
+input_dir solidityImportSmokeSources where
+  path := "Contracts/SolidityImportSmoke"
+  filter := .extension "sol"
+  text := true
+
+input_dir solidityImportDotExtSources where
+  path := "Contracts/SolidityImportSmoke"
+  filter := .extension ".sol"
+  text := true
+
+input_dir solidityImporterMultiSources where
+  path := "Compiler/SolidityImport"
+  filter := .extension <| .mem #["sol", "lean"]
+  text := true
+
+@[default_target]
+lean_lib SolidityImportSmoke where
+  globs := #[.one `Compiler.SolidityImport.AbiByteLanes]
+  needs := #[solidityImportSmokeSources, solidityImportDotExtSources, solidityImporterMultiSources]
+"#;
+            fs::write(repo.join("lakefile.lean"), lf)?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/Alpha.sol"),
+                "contract Alpha {}\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/README.md"),
+                "# ignored by .sol filter\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v/Linked.sol"),
+                "contract Linked {}\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v/notes.txt"),
+                "ignored\n",
+            )?;
+            std::os::unix::fs::symlink(
+                "../../vendor/v",
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other/link"),
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/AbiByteLanes.lean"),
+                "theorem abi_ok : 1 = 1 := rfl\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/Lowering/Sub.lean"),
+                "def subOk : Nat := 1\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/Inline.sol"),
+                "contract Inline {}\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/README.md"),
+                "# ignored by mem filter\n",
+            )?;
+            fs::write(repo.join(".github/workflows/ci.yml"), "name: v1\n")?;
+
+            git_init_and_commit(&repo, "base with filtered input_dirs")?;
+            let canon = fs::canonicalize(&repo)?;
+            let base = resolve_git_commit_sha(&canon, "HEAD")?;
+
+            // Non-input edit (workflow only) must produce identical digests across base & cur.
+            fs::write(canon.join(".github/workflows/ci.yml"), "name: v2\n")?;
+            git_commit_all(&canon, "workflow only edit")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon)?;
+            let mut base_pkg = parse_staged_base_package_config(&store, &canon, lf, false, true)?;
+            assert!(
+                hash_package_inputs_from_git_tree(&canon, &base, &mut base_pkg).is_some(),
+                "hash_package_inputs_from_git_tree must succeed on filtered input_dir targets"
+            );
+            assert_eq!(base_pkg.inputs.len(), cur_cfg.root_pkg.inputs.len());
+            for (b_inp, c_inp) in base_pkg.inputs.iter().zip(cur_cfg.root_pkg.inputs.iter()) {
+                assert_eq!(b_inp.name, c_inp.name);
+                assert_eq!(
+                    b_inp.blake3, c_inp.blake3,
+                    "filtered input_dir `{}` blake3 mismatch between git tree and worktree",
+                    b_inp.name
+                );
+                assert_eq!(
+                    b_inp.lake_hash, c_inp.lake_hash,
+                    "filtered input_dir `{}` lake_hash mismatch between git tree and worktree",
+                    b_inp.name
+                );
+            }
+            let cur_digest = crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
+            let (base_tag, diag) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon,
+                &canon,
+                &base,
+                Some(&base_pkg),
+                Some(&cur_cfg),
+                true,
+            )?;
+            assert_eq!(
+                base_tag, cur_tag,
+                "filtered input_dir tags must match identically (diag={diag:?})"
+            );
+            assert!(
+                diag.is_none(),
+                "unchanged filtered input_dirs must not emit digest_mismatch diagnostic: {diag:?}"
+            );
+            assert!(
+                !lake_input_files_changed_since_base(
+                    &canon,
+                    "",
+                    &cur_cfg.root_pkg,
+                    &cur_cfg.dep_pkgs,
+                    &base,
+                ),
+                "unchanged filtered input_dirs must report lake_input_files_changed_since_base=false"
+            );
+            Ok(())
+        }));
+
+        match prev_git {
+            Some(v) => std::env::set_var("TURBO_LEAN_GIT", v),
+            None => std::env::remove_var("TURBO_LEAN_GIT"),
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     #[test]
