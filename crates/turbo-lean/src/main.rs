@@ -1078,7 +1078,7 @@ fn run(cli: Cli) -> Result<()> {
     let normalized_cli_excludes: Vec<String> = cli_excludes
         .iter()
         .flat_map(|s| s.split(','))
-        .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+        .map(splitter::normalize_exclude_pattern)
         .filter(|s| !s.is_empty())
         .collect();
     if normalized_cli_excludes.is_empty() {

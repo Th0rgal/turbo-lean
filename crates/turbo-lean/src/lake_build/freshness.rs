@@ -2600,7 +2600,7 @@ pub(super) fn compute_project_dependent_closure_inner(
             .any(|x| dep == x || x.ends_with(&format!(".{}", dep)))
     };
 
-    let dag_opt = if is_untrusted || strict_graph {
+    let mut dag_opt = if is_untrusted || strict_graph {
         Some(crate::module_builder::build_module_dag_with_trust(
             &cfg,
             &dag_seeds,
@@ -2620,6 +2620,39 @@ pub(super) fn compute_project_dependent_closure_inner(
     if !is_untrusted && !assurance.mod_names.is_empty() {
         standalone_all
             .retain(|m, s| !assurance.mod_names.contains(m) || edited.contains(&s.src_path));
+    }
+    // If any non-excluded standalone module imports a root-package module that was skipped from
+    // initial `dag_seeds` (e.g. a CLI-excluded library acting as a bridge between an edited root
+    // module and a non-excluded standalone file), seed `+<Mod>` into `dag_seeds` and rebuild the
+    // DAG so the full transitive dependency chain stays intact and audited.
+    if let Some(ref dag) = dag_opt {
+        let mut bridge_seeds: Vec<String> = Vec::new();
+        for spec in standalone_all.values() {
+            for imp in &spec.imports {
+                if !dag.nodes.contains_key(imp)
+                    && !standalone_all.contains_key(imp)
+                    && crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
+                        .is_some()
+                {
+                    let target = format!("+{imp}");
+                    if !dag_seeds.contains(&target) && !bridge_seeds.contains(&target) {
+                        bridge_seeds.push(target);
+                    }
+                }
+            }
+        }
+        if !bridge_seeds.is_empty() {
+            dag_seeds.extend(bridge_seeds);
+            dag_opt = if is_untrusted || strict_graph {
+                Some(crate::module_builder::build_module_dag_with_trust(
+                    &cfg,
+                    &dag_seeds,
+                    is_untrusted,
+                )?)
+            } else {
+                crate::module_builder::build_module_dag_with_trust(&cfg, &dag_seeds, false).ok()
+            };
+        }
     }
 
     if let Some(dag) = dag_opt {

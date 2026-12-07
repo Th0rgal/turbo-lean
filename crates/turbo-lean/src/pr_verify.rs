@@ -8382,26 +8382,36 @@ fn compute_stock_statement_lake_targets(
     // that the former separate `lake build` + `lake build <lake_targets>` pair built.
     if scope.is_none() && (is_untrusted || assurance_libs.is_empty()) {
         for dt in &pkg.default_targets {
-            if let Some(lib) = pkg.libs.iter().find(|l| &l.name == dt) {
-                if !assurance_libs.contains(&lib.name) {
+            let dt_clean = crate::module_builder::clean_lake_ident(dt);
+            if let Some(lib) = pkg.libs.iter().find(|l| l.name == dt_clean) {
+                if !assurance_libs.contains(&lib.name)
+                    && !crate::module_builder::lib_sources_all_excluded_by_cli(pkg, lib)
+                {
                     push_unique(&mut input_targets, lib.name.clone());
                 }
-            } else if let Some(exe) = pkg.exes.iter().find(|e| &e.name == dt) {
-                push_unique(
-                    &mut input_targets,
-                    format!("@{}/{}:exe", pkg_base, exe.name),
-                );
+            } else if let Some(exe) = pkg.exes.iter().find(|e| e.name == dt_clean) {
+                if !crate::module_builder::exe_source_excluded_by_cli(pkg, exe) {
+                    push_unique(
+                        &mut input_targets,
+                        format!("@{}/{}:exe", pkg_base, exe.name),
+                    );
+                }
             } else {
                 push_unique(&mut input_targets, dt.clone());
             }
         }
         for lib in &pkg.libs {
-            if lib.is_default_target && !assurance_libs.contains(&lib.name) {
+            if lib.is_default_target
+                && !assurance_libs.contains(&lib.name)
+                && !crate::module_builder::lib_sources_all_excluded_by_cli(pkg, lib)
+            {
                 push_unique(&mut input_targets, lib.name.clone());
             }
         }
         for exe in &pkg.exes {
-            if exe.is_default_target {
+            if exe.is_default_target
+                && !crate::module_builder::exe_source_excluded_by_cli(pkg, exe)
+            {
                 push_unique(
                     &mut input_targets,
                     format!("@{}/{}:exe", pkg_base, exe.name),
@@ -8512,9 +8522,21 @@ fn stock_statement_build_with_trust(
     );
     // Single `lake build` invocation: default & input-bearing targets come strictly before
     // `+<Mod>:olean`, preserving Lake's first-target memoization without running two separate
-    // 30-minute builds.
-    let run_bare_default =
-        lake_targets.is_empty() && scope.is_none() && (is_untrusted || assurance_libs.is_empty());
+    // 30-minute builds. Never fall back to bare `lake build` when CLI `--exclude` filtered out
+    // any library or executable target, or Lake would build excluded `@[default_target]`s.
+    let cli_excluded_any = !crate::splitter::cli_exclude_patterns().is_empty()
+        && (pkg
+            .libs
+            .iter()
+            .any(|l| crate::module_builder::lib_sources_all_excluded_by_cli(&pkg, l))
+            || pkg
+                .exes
+                .iter()
+                .any(|e| crate::module_builder::exe_source_excluded_by_cli(&pkg, e)));
+    let run_bare_default = lake_targets.is_empty()
+        && scope.is_none()
+        && !cli_excluded_any
+        && (is_untrusted || assurance_libs.is_empty());
     if !lake_targets.is_empty() || run_bare_default {
         let mut command = statement_lake_command(project, is_untrusted)?;
         command.arg("build");
@@ -13749,40 +13771,47 @@ pub fn run_pr_verify_command(
     // Identity elaboration needs the same compiled imports as shard checking,
     // including when the only verification results would otherwise be cache hits.
     if let Some(ref cfg) = untrusted_pr_cfg {
-        let needs_project_imports = shards_by_file.keys().any(|rel_path| {
+        let mut shard_project_imports: Vec<String> = Vec::new();
+        let mut needs_project_imports = false;
+        for rel_path in shards_by_file.keys() {
             let src = current_files
                 .get(rel_path)
                 .map(|s| s.as_str())
                 .unwrap_or("");
             let hdr = crate::module_builder::parse_header_info(src);
-            hdr.header_error.is_some()
-                || hdr.imports.iter().any(|m| {
-                    let rel_slash = crate::module_builder::module_name_to_rel_slash(m);
-                    let in_pkg_or_project =
-                        crate::module_builder::resolve_importable_module_in_package(
-                            &cfg.root_pkg,
-                            true,
-                            m,
-                        )
-                        .is_some()
-                            || cfg.dep_pkgs.iter().any(|dp| {
-                                crate::module_builder::resolve_importable_module_in_package(
-                                    dp, false, m,
-                                )
-                                .is_some()
-                            })
-                            || crate::lake_build::resolve_project_lean_source(
-                                &canon_dir, &rel_slash,
-                            )
-                            .is_some();
-                    in_pkg_or_project
-                        || !crate::module_builder::is_builtin_toolchain_module(
-                            &cfg.toolchain_lib_lean,
-                            Some(&cfg.lean_githash),
-                            m,
-                        )
-                })
-        });
+            if hdr.header_error.is_some() {
+                needs_project_imports = true;
+            }
+            for m in hdr.imports {
+                let rel_slash = crate::module_builder::module_name_to_rel_slash(&m);
+                let in_root_or_dep = crate::module_builder::resolve_importable_module_in_package(
+                    &cfg.root_pkg,
+                    true,
+                    &m,
+                )
+                .is_some()
+                    || cfg.dep_pkgs.iter().any(|dp| {
+                        crate::module_builder::resolve_importable_module_in_package(dp, false, &m)
+                            .is_some()
+                    });
+                if in_root_or_dep {
+                    let target = format!("+{m}");
+                    if !shard_project_imports.contains(&target) {
+                        shard_project_imports.push(target);
+                    }
+                    needs_project_imports = true;
+                } else if crate::lake_build::resolve_project_lean_source(&canon_dir, &rel_slash)
+                    .is_some()
+                    || !crate::module_builder::is_builtin_toolchain_module(
+                        &cfg.toolchain_lib_lean,
+                        Some(&cfg.lean_githash),
+                        &m,
+                    )
+                {
+                    needs_project_imports = true;
+                }
+            }
+        }
         if needs_project_imports && !untrusted_deps_built {
             if !canon_dir.join("lakefile.toml").is_file()
                 && !canon_dir.join("lakefile.lean").is_file()
@@ -13791,44 +13820,18 @@ pub fn run_pr_verify_command(
                     "Untrusted PR verification requires a static `lakefile.toml` or `lakefile.lean` to build project imports"
                 );
             }
-            let mut excluded_any_default = false;
-            let mut build_targets: Vec<String> = Vec::new();
-            if !crate::splitter::cli_exclude_patterns().is_empty()
-                && !cfg.root_pkg.default_targets.is_empty()
-            {
-                let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
-                for dt in &cfg.root_pkg.default_targets {
-                    let name = crate::module_builder::clean_lake_ident(dt);
-                    if let Some(lib) = cfg.root_pkg.libs.iter().find(|l| l.name == name) {
-                        if crate::module_builder::lib_sources_all_excluded_by_cli(
-                            &cfg.root_pkg,
-                            lib,
-                        ) {
-                            excluded_any_default = true;
-                            continue;
-                        }
-                        build_targets.push(format!("@{}/{}", root_base, lib.name));
-                    } else if let Some(exe) = cfg.root_pkg.exes.iter().find(|e| e.name == name) {
-                        if crate::module_builder::exe_source_excluded_by_cli(&cfg.root_pkg, exe) {
-                            excluded_any_default = true;
-                            continue;
-                        }
-                        build_targets.push(format!("@{}/{}:default", root_base, exe.name));
-                    } else {
-                        build_targets.push(dt.clone());
-                    }
+            let mut build_targets =
+                crate::module_builder::default_targets_excluding_cli(&cfg.root_pkg);
+            for imp_target in shard_project_imports {
+                if !build_targets.contains(&imp_target) {
+                    build_targets.push(imp_target);
                 }
             }
-            if !excluded_any_default || !build_targets.is_empty() {
-                let target_slice: &[String] = if excluded_any_default {
-                    &build_targets
-                } else {
-                    &[]
-                };
+            if !build_targets.is_empty() {
                 crate::module_builder::build_project_modules_native(
                     store,
                     &canon_dir,
-                    target_slice,
+                    &build_targets,
                     &trust_domain,
                     1,
                     true,
@@ -18761,6 +18764,128 @@ lean_lib SolidityImportSmoke where
             None => std::env::remove_var("TURBO_LEAN_GIT"),
         }
         let _ = fs::remove_dir_all(&tmp_dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[test]
+    fn test_stock_statement_lake_targets_honor_cli_excludes_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_exc = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_cfg = std::env::var_os(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_stock_stmt_cli_exclude_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Verity"))?;
+        fs::create_dir_all(dir.join("scripts"))?;
+        let lf = r#"import Lake
+open Lake DSL
+
+package demo
+
+@[default_target]
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+@[default_target]
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`UnionAxiomsControls]
+
+@[default_target]
+lean_exe «audit-controls» where
+  srcDir := "scripts"
+  root := `AxiomAuditControls
+"#;
+        fs::write(dir.join("lakefile.lean"), lf)?;
+        fs::write(dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+        fs::write(dir.join("scripts/UnionAxiomsControls.lean"), "def c : Nat := 1\n")?;
+        fs::write(dir.join("scripts/AxiomAuditControls.lean"), "def main : IO Unit := pure ()\n")?;
+        let canon = fs::canonicalize(&dir)?;
+        let pkg = crate::module_builder::resolve_package_config(&canon, true)?;
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon);
+            let mut modules = BTreeMap::new();
+            modules.insert(
+                "Verity.Core".to_string(),
+                (canon.join("Verity/Core.lean"), canon.clone()),
+            );
+            let empty_assurance = std::collections::HashSet::new();
+
+            // CLI `--exclude ./scripts` omits `Assurance` and `audit-controls` in untrusted mode.
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "./scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+            let (targets_cli, _) = compute_stock_statement_lake_targets(
+                &canon,
+                &pkg,
+                modules.clone(),
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(targets_cli.contains(&"Verity".to_string()));
+            assert!(targets_cli.contains(&"+Verity.Core:olean".to_string()));
+            assert!(
+                !targets_cli.contains(&"Assurance".to_string()),
+                "CLI-excluded @[default_target] Assurance must not enter stock lake targets: {targets_cli:?}"
+            );
+            assert!(
+                !targets_cli.iter().any(|t| t.contains("audit-controls")),
+                "CLI-excluded @[default_target] audit-controls must not enter stock lake targets: {targets_cli:?}"
+            );
+
+            // Config-only `EXCLUDE_ENV` without `CLI_EXCLUDE_ENV` must NOT drop default targets.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+            let (targets_cfg, _) = compute_stock_statement_lake_targets(
+                &canon,
+                &pkg,
+                modules,
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(
+                targets_cfg.contains(&"Assurance".to_string()),
+                "config-only exclude must not drop Assurance from untrusted stock lake targets: {targets_cfg:?}"
+            );
+            assert!(
+                targets_cfg.iter().any(|t| t.contains("audit-controls")),
+                "config-only exclude must not drop audit-controls from untrusted stock lake targets: {targets_cfg:?}"
+            );
+            Ok(())
+        }));
+
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_exc {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_cfg {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
         match res {
             Ok(inner) => inner,
             Err(payload) => std::panic::resume_unwind(payload),

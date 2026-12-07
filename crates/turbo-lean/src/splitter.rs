@@ -72,15 +72,32 @@ pub const EXCLUDE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_EXCLUDE_FROM_CONFIG";
 pub const CLI_EXCLUDE_ENV: &str = "TURBO_LEAN_CLI_EXCLUDE";
 pub const EXCLUDE_ROOT_ENV: &str = "TURBO_LEAN_EXCLUDE_ROOT";
 
+pub(crate) fn normalize_exclude_pattern(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    loop {
+        let trimmed = s.trim_start_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            s = rest.to_string();
+        } else {
+            s = trimmed.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    if s == "." {
+        return String::new();
+    }
+    s
+}
+
 pub fn configured_exclude_patterns(config_excludes: &[String]) -> Vec<String> {
     let mut out: Vec<String> = config_excludes
         .iter()
-        .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+        .map(|s| normalize_exclude_pattern(s))
         .filter(|s| !s.is_empty())
         .collect();
     if let Ok(cli_raw) = std::env::var(CLI_EXCLUDE_ENV) {
         for p in cli_raw.split(',') {
-            let norm = p.trim().replace('\\', "/").trim_matches('/').to_string();
+            let norm = normalize_exclude_pattern(p);
             if !norm.is_empty() {
                 out.push(norm);
             }
@@ -96,7 +113,7 @@ pub fn active_exclude_patterns() -> Vec<String> {
     for key in [EXCLUDE_ENV, CLI_EXCLUDE_ENV] {
         if let Ok(raw) = std::env::var(key) {
             for p in raw.split(',') {
-                let norm = p.trim().replace('\\', "/").trim_matches('/').to_string();
+                let norm = normalize_exclude_pattern(p);
                 if !norm.is_empty() {
                     out.push(norm);
                 }
@@ -115,7 +132,7 @@ pub fn cli_exclude_patterns() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     if let Ok(raw) = std::env::var(CLI_EXCLUDE_ENV) {
         for p in raw.split(',') {
-            let norm = p.trim().replace('\\', "/").trim_matches('/').to_string();
+            let norm = normalize_exclude_pattern(p);
             if !norm.is_empty() {
                 out.push(norm);
             }
@@ -135,8 +152,8 @@ pub(crate) fn rel_path_excluded_by_cli(rel: &str) -> bool {
 }
 
 pub(crate) fn exclude_pattern_matches_rel_path(pat: &str, rel: &str) -> bool {
-    let pat = pat.trim().replace('\\', "/").trim_matches('/').to_string();
-    let rel = rel.trim().replace('\\', "/").trim_matches('/').to_string();
+    let pat = normalize_exclude_pattern(pat);
+    let rel = normalize_exclude_pattern(rel);
     if pat.is_empty() || rel.is_empty() || rel == "lakefile.lean" {
         return false;
     }
