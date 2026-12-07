@@ -1623,10 +1623,15 @@ pub fn query_lean_native_core_worker(
             }
             "verify-certs" => {
                 res.and_then(|r| r.get("verified")).and_then(|v| v.as_bool()) == Some(true)
+                    && matches!(
+                        res.and_then(|r| r.get("overallAssurance"))
+                            .and_then(|v| v.as_str()),
+                        Some("VerifiedKernelProof" | "TranslationValidated" | "Tested")
+                    )
                     && res
-                        .and_then(|r| r.get("overallAssurance"))
-                        .and_then(|v| v.as_str())
-                        == Some("VerifiedKernelProof")
+                        .and_then(|r| r.get("errors"))
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|e| e.is_empty())
             }
             "eval-cex" => {
                 res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)

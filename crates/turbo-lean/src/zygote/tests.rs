@@ -4283,7 +4283,13 @@ for raw in sys.stdin:
         if req.get("spoof_canonical"):
             resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "VerifiedKernelProof"}}
         elif req.get("weak_assurance"):
-            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Heuristic"}}
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Heuristic", "errors": []}}
+        elif req.get("tv_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "TranslationValidated", "errors": []}}
+        elif req.get("tested_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Tested", "errors": []}}
+        elif req.get("nonempty_errors"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "VerifiedKernelProof", "errors": ["broken chain"]}}
         else:
             resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "verified": True, "overallAssurance": "VerifiedKernelProof", "declSummaries": [{"declName": "buggy_u64_add"}]}}
     elif m == "eval-cex":
@@ -4721,24 +4727,65 @@ for raw in sys.stdin:
             Some("FallbackUnverified")
         );
 
-        let weak_vc = query_lean_native_core_worker(
-            "verify-certs",
-            Some(r#"{"canonical_benchmark":true,"weak_assurance":true}"#),
-        )
-        .unwrap();
-        assert_eq!(
-            weak_vc["result"]["lean_native_certified"].as_bool(),
-            Some(false)
-        );
-        assert_eq!(
-            weak_vc["result"]["verified"].as_bool(),
-            Some(false),
-            "uncertified `verify-certs` must overwrite raw `verified: true`: {weak_vc}"
-        );
-        assert_eq!(
-            weak_vc["result"]["overallAssurance"].as_str(),
-            Some("FallbackUnverified")
-        );
+        for bad_flag in ["weak_assurance", "nonempty_errors"] {
+            let weak_vc = query_lean_native_core_worker(
+                "verify-certs",
+                Some(
+                    &serde_json::json!({
+                        "canonical_benchmark": true,
+                        bad_flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                weak_vc["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_flag}: {weak_vc}"
+            );
+            assert_eq!(
+                weak_vc["result"]["verified"].as_bool(),
+                Some(false),
+                "uncertified `verify-certs` ({bad_flag}) must overwrite raw `verified: true`: {weak_vc}"
+            );
+            assert_eq!(
+                weak_vc["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_flag}: {weak_vc}"
+            );
+        }
+        for (good_flag, expected_level) in [
+            ("tv_assurance", "TranslationValidated"),
+            ("tested_assurance", "Tested"),
+        ] {
+            let ok_vc = query_lean_native_core_worker(
+                "verify-certs",
+                Some(
+                    &serde_json::json!({
+                        "canonical_benchmark": true,
+                        good_flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                ok_vc["result"]["verified"].as_bool(),
+                Some(true),
+                "{good_flag}: {ok_vc}"
+            );
+            assert_eq!(
+                ok_vc["result"]["lean_native_certified"].as_bool(),
+                Some(true),
+                "{good_flag}: {ok_vc}"
+            );
+            assert_eq!(
+                ok_vc["result"]["overallAssurance"].as_str(),
+                Some(expected_level),
+                "{good_flag}: {ok_vc}"
+            );
+        }
 
         let metal_good = query_lean_native_core_worker("compile-metal", None).unwrap();
         assert_eq!(
