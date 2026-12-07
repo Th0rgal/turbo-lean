@@ -4081,7 +4081,10 @@ done
             .as_str()
             .is_some_and(|r| r.contains("unknown_method")));
 
-        clear_zygote_pool();
+        // Reap only this test's pooled mock worker (its binary lives in `tmp_dir`); the
+        // wholesale `clear_zygote_pool()` is reserved for `run_in_isolated_child` bodies,
+        // since it drops concurrent tests' pooled workers and masters mid-eval.
+        super::worker::drop_lean_native_core_worker_for_test();
         let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -4818,7 +4821,10 @@ for raw in sys.stdin:
             );
         }
 
-        clear_zygote_pool();
+        // Reap only this test's pooled mock worker (its binary lives in `tmp_dir`); the
+        // wholesale `clear_zygote_pool()` is reserved for `run_in_isolated_child` bodies,
+        // since it drops concurrent tests' pooled workers and masters mid-eval.
+        super::worker::drop_lean_native_core_worker_for_test();
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
@@ -11028,13 +11034,20 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             crate::lake_build::resolve_lean_bin(Path::new(".")).expect("lean binary"),
         );
         // Set a bogus ambient LEAN_SYSROOT and prove derive_lean_sysroot_from_bin ignores it.
-        let prev = std::env::var_os("LEAN_SYSROOT");
-        std::env::set_var("LEAN_SYSROOT", "/nonexistent/ambient/poison/sysroot");
-        let derived = derive_lean_sysroot_from_bin(&lean_bin);
-        match prev {
-            Some(v) => std::env::set_var("LEAN_SYSROOT", v),
-            None => std::env::remove_var("LEAN_SYSROOT"),
-        }
+        // Lock order: env_test_lock first, then BWRAP_TEST_ENV_LOCK, like every other
+        // dual-lock site; `EnvVarGuard` restores the prior value on every exit path, a
+        // failed assert included, and the block keeps the restore ahead of the asserts.
+        let derived = {
+            let _env_guard = crate::pack::tests::env_test_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _sysroot_guard =
+                EnvVarGuard::set("LEAN_SYSROOT", "/nonexistent/ambient/poison/sysroot");
+            derive_lean_sysroot_from_bin(&lean_bin)
+        };
         let sysroot = derived.expect("valid toolchain lean_bin must yield sysroot");
         assert!(sysroot.is_absolute());
         assert_ne!(sysroot, Path::new("/"));
