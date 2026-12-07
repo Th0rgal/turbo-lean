@@ -977,6 +977,12 @@ pub(crate) fn run_check_command_inner(
                             build_rep.modules_cached > 0 && build_rep.modules_compiled == 0
                         ),
                     );
+                    if let Some(ref posture) = build_rep.transitive_csimp_posture_digest {
+                        obj.insert(
+                            "transitive_csimp_posture_digest".to_string(),
+                            serde_json::json!(posture),
+                        );
+                    }
                     obj.insert("elapsed_ms".to_string(), serde_json::json!(total_ms));
                 }
                 phase_timer.record_span_since("emit_olean", emit_olean_started);

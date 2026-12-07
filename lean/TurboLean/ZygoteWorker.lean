@@ -2316,6 +2316,103 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
       violations := violations ++ (← checkCSimpEntry entry ownerModIdx?)
   return (violations, sorryDecls, activeCSimpEntries)
 
+def jsonStrListMap (entries : List (String × List String)) : String :=
+  String.intercalate "," (entries.map fun (k, vs) =>
+    s!"\"{jsonEscape k}\":[{jsonStrList vs}]")
+
+def mergeModuleCSimpMaps (a b : List (String × List String)) : List (String × List String) := Id.run do
+  let mut acc : Std.HashMap String (List String) := {}
+  let mut order : Array String := #[]
+  for (k, vs) in a ++ b do
+    match acc[k]? with
+    | some prev =>
+      let mut merged := prev
+      for v in vs do
+        if !merged.contains v then
+          merged := merged ++ [v]
+      acc := acc.insert k merged
+    | none =>
+      order := order.push k
+      acc := acc.insert k vs
+  let mut out : List (String × List String) := []
+  for k in order do
+    if let some vs := acc[k]? then
+      out := out ++ [(k, vs)]
+  return out
+
+def collectEnvModuleCSimp (env : Environment) : IO (List (String × List String) × List (String × List String) × List String) := do
+  let sysrootLibPrefix? : Option String ← try
+    let libDir ← IO.FS.realPath ((← Lean.findSysroot) / "lib" / "lean")
+    let s := libDir.toString
+    pure (some (if s.endsWith "/" then s else s ++ "/"))
+  catch _ =>
+    pure none
+  let sysrootCache ← IO.mkRef ({} : Std.HashMap Name Bool)
+  let isSysrootMod (moduleName : Name) : IO Bool := do
+    if let some ok := (← sysrootCache.get)[moduleName]? then return ok
+    let ok ← match sysrootLibPrefix? with
+      | none => pure false
+      | some pfx =>
+        try
+          let p ← IO.FS.realPath (← Lean.findOLean moduleName)
+          pure (p.toString.startsWith pfx)
+        catch _ =>
+          pure false
+    sysrootCache.modify (·.insert moduleName ok)
+    return ok
+  let mut moduleCSimp : List (String × List String) := []
+  let mut moduleImports : List (String × List String) := []
+  let mut nonSysrootMods : List String := []
+  for i in [:env.header.moduleData.size] do
+    let mIdx : ModuleIdx := i
+    if let some modNm := env.header.moduleNames[i]? then
+      if !(← isSysrootMod modNm) then
+        let modStr := modNm.toString
+        nonSysrootMods := nonSysrootMods ++ [modStr]
+        let mut imps : List String := []
+        if h : i < env.header.moduleData.size then
+          for imp in env.header.moduleData[i].imports do
+            if !(← isSysrootMod imp.module) then
+              let impStr := imp.module.toString
+              if !imps.contains impStr then
+                imps := imps ++ [impStr]
+        moduleImports := moduleImports ++ [(modStr, imps)]
+        let rawEntries := Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx
+        if !rawEntries.isEmpty then
+          let mut toks : List String := []
+          for scEntry in rawEntries do
+            let tok := match scEntry with
+              | .global e =>
+                  s!"global:{canonicalName e.fromDeclName}->{canonicalName e.toDeclName}:{canonicalName e.thmName}"
+              | .scoped ns e =>
+                  s!"scoped:{canonicalName ns}:{canonicalName e.fromDeclName}->{canonicalName e.toDeclName}:{canonicalName e.thmName}"
+            if !toks.contains tok then
+              toks := toks ++ [tok]
+          if !toks.isEmpty then
+            moduleCSimp := moduleCSimp ++ [(modStr, toks)]
+  return (moduleCSimp, moduleImports, nonSysrootMods)
+
+def dumpModuleCSimpJson (modNames : List String) : IO (Bool × String) := do
+  let mut parsed : Array (String × Name) := #[]
+  for raw in modNames do
+    let trimmed := raw.trimAscii.toString
+    if !trimmed.isEmpty then
+      let nm := parseModuleName trimmed
+      if nm.isAnonymous then
+        return (false, s!"\{\"ok\":false,\"error\":\"invalid module name `{jsonEscape raw}`\"}")
+      parsed := parsed.push (trimmed, nm)
+  if parsed.isEmpty then
+    return (true, "{\"ok\":true,\"modules\":[],\"non_sysroot_modules\":[],\"module_csimp\":{},\"module_imports\":{}}")
+  let imports : Array Import := parsed.map fun (_, nm) =>
+    ({ module := nm, importAll := true } : Import)
+  try
+    let env ← Lean.importModules imports {} 0 #[] true false .private
+    let (moduleCSimp, moduleImports, nonSysrootMods) ← collectEnvModuleCSimp env
+    let reqList := parsed.toList.map (·.1)
+    return (true, s!"\{\"ok\":true,\"modules\":[{jsonStrList reqList}],\"non_sysroot_modules\":[{jsonStrList nonSysrootMods}],\"module_csimp\":\{{jsonStrListMap moduleCSimp}},\"module_imports\":\{{jsonStrListMap moduleImports}}}")
+  catch e =>
+    return (false, s!"\{\"ok\":false,\"error\":\"{jsonEscape (toString e)}\"}")
+
 /-- Audit a single compiled shard module: like `auditModuleSlice`, but exempts validated prefix
     stubs named in `stubOk` and also returns the module's non-stub theorems (plus their canonical
     `statement-v1` kernel type hashes), read from the kernel environment (never from elaboration
@@ -2324,7 +2421,7 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
 def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name × String))
     (stubOk : Array String) (fastMap : List (String × String) := [])
     (allowSorry : Bool := false) :
-    IO (List String × Array String × List (String × String) × List String × List (String × String × String)) := do
+    IO (List String × Array String × List (String × String) × List String × List (String × String × String) × List (String × List String)) := do
   let patterns ← readAllowedAxiomPatterns
   let csimpPatterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_CSIMP").getD "").splitOn ",").filterMap fun p =>
     let t := p.trimAscii.toString
@@ -2367,15 +2464,16 @@ def auditShardModule (target : String × Name) (ffiAllow : Array (Name × Name �
           seen := seen.insert rawNm true
           declTypes := declTypes ++ [(rawNm, h)]
     let (impViolations, impSorryDecls, impCSimpEntries) ← auditImportedModulesInEnv env #[target] ffiAllow patterns csimpPatterns stubs unsafePatterns implByPatterns false allowSorry
-    return (stubViolations ++ fastViolations ++ impViolations, decls, declTypes, impSorryDecls, impCSimpEntries)
+    let (modCSimp, _, _) ← collectEnvModuleCSimp env
+    return (stubViolations ++ fastViolations ++ impViolations, decls, declTypes, impSorryDecls, impCSimpEntries, modCSimp)
   catch e =>
-    return ([s!"[TurboLean.KernelGate] failed to import `{target.1}` for audit: {e}"], #[], [], [], [])
+    return ([s!"[TurboLean.KernelGate] failed to import `{target.1}` for audit: {e}"], #[], [], [], [], [])
 
 def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name × Name × String) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
-    (isImportAudit : Bool := false) : IO (List String × List (String × String × String)) := do
+    (isImportAudit : Bool := false) : IO (List String × List (String × String × String) × List (String × List String)) := do
   if slice.isEmpty then
-    return ([], [])
+    return ([], [], [])
   let patterns ← readAllowedAxiomPatterns
   let csimpPatterns := (((← IO.getEnv "TURBO_LEAN_ALLOWED_CSIMP").getD "").splitOn ",").filterMap fun p =>
     let t := p.trimAscii.toString
@@ -2396,15 +2494,16 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
   match batchRes with
   | .ok env =>
     let (vs, sorryDecls, csimpEntries) ← auditImportedModulesInEnv env slice ffiAllow patterns csimpPatterns {} unsafePatterns implByPatterns skipChildReplay allowSorry isImportAudit
+    let (modCSimp, _, _) ← collectEnvModuleCSimp env
     let vs := if !allowSorry && !sorryDecls.isEmpty then
       vs ++ [s!"[TurboLean.KernelGate] disallowed sorry declarations: {sorryDecls}"]
     else
       vs
-    return (vs, csimpEntries)
+    return (vs, csimpEntries, modCSimp)
   | .error errMsg =>
     if slice.size == 1 then
       let (rawStr, _) := slice[0]!
-      return ([s!"[TurboLean.KernelGate] failed to import `{rawStr}` for audit: {errMsg}"], [])
+      return ([s!"[TurboLean.KernelGate] failed to import `{rawStr}` for audit: {errMsg}"], [], [])
     -- Compacted `.olean` import regions are never unmapped within a single OS process; bisecting
     -- `Lean.importModules` in-process would accumulate mappings across retries and exhaust the
     -- untrusted 8 GiB `RLIMIT_DATA` cap. Spawn fresh OS child processes for each half instead.
@@ -2414,7 +2513,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
     let replayFlags : Array String := if skipChildReplay then #["--skip-child-replay"] else #[]
     let sorryFlags : Array String := if allowSorry then #["--allow-sorry"] else #[]
     let importFlags : Array String := if isImportAudit then #["--audit-imports"] else #[]
-    let runSubSlice (sub : Array (String × Name)) : IO (List String × List (String × String × String)) := do
+    let runSubSlice (sub : Array (String × Name)) : IO (List String × List (String × String × String) × List (String × List String)) := do
       let modFlags := sub.map (·.1)
       let child ← IO.Process.output {
         cmd := app
@@ -2424,7 +2523,7 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
         let t := l.trimAscii.toString
         if t.isEmpty then none else some t
       if child.exitCode == 0 then
-        let parsedOk : Except String (List (String × String × String)) := Id.run do
+        let parsedOk : Except String (List (String × String × String) × List (String × List String)) := Id.run do
           let [jl] := nonEmptyLines | return .error s!"expected single JSON line on stdout, got {nonEmptyLines.length} lines"
           if !(jl.startsWith "{" && jl.endsWith "}") then
             return .error "stdout line is not a JSON object"
@@ -2442,27 +2541,55 @@ def auditModuleSlice (slice : Array (String × Name)) (ffiAllow : Array (Name ×
             if let .ok sds := j.getObjValAs? (Array String) "sorry_decls" then
               if !sds.isEmpty then
                 return .error s!"reply reported non-empty sorry_decls: {sds.toList}"
-          let subCSimp := match j.getObjValAs? (Array (String × String × String)) "csimp_entries" with
-            | .ok arr => arr.toList
-            | .error _ => []
-          return .ok subCSimp
+          let .obj rootKvs := j | return .error "reply is not a JSON object"
+          let subCSimp : List (String × String × String) ←
+            match rootKvs.toList.lookup "csimp_entries" with
+            | none => pure []
+            | some (.arr items) =>
+              let mut acc : List (String × String × String) := []
+              for item in items do
+                match Lean.FromJson.fromJson? (α := Array String) item with
+                | .ok arr =>
+                  if h : arr.size = 3 then
+                    acc := (arr[0], arr[1], arr[2]) :: acc
+                  else
+                    return .error s!"malformed `csimp_entries` item (expected 3-string array, got length {arr.size})"
+                | .error err =>
+                  return .error s!"malformed `csimp_entries` item in sub-batch reply: {err}"
+              pure acc.reverse
+            | some _ =>
+              return .error "malformed `csimp_entries` field in sub-batch reply (expected JSON array)"
+          let subModCSimp : List (String × List String) ←
+            match rootKvs.toList.lookup "module_csimp" with
+            | none => pure []
+            | some (.obj kvs) =>
+              let mut acc : List (String × List String) := []
+              for (k, v) in kvs.toList do
+                match Lean.FromJson.fromJson? (α := Array String) v with
+                | .ok arr => acc := (k, arr.toList) :: acc
+                | .error err =>
+                  return .error s!"malformed `module_csimp` entry for `{k}`: {err}"
+              pure acc.reverse
+            | some _ =>
+              return .error "malformed `module_csimp` field in sub-batch reply (expected JSON object)"
+          return .ok (subCSimp, subModCSimp)
         match parsedOk with
-        | .ok subCSimp => return ([], subCSimp)
+        | .ok (subCSimp, subModCSimp) => return ([], subCSimp, subModCSimp)
         | .error reason =>
-          return ([s!"[TurboLean.KernelGate] sub-batch audit gave invalid exit-0 reply on {modFlags.toList}: {reason}"], [])
+          return ([s!"[TurboLean.KernelGate] sub-batch audit gave invalid exit-0 reply on {modFlags.toList}: {reason}"], [], [])
       let lastJson? := nonEmptyLines.reverse.find? fun t => t.startsWith "{" && t.endsWith "}"
       let detail := (lastJson?.getD child.stdout).trimAscii.toString
       let errTail := child.stderr.trimAscii.toString
       let summary := if detail.isEmpty then errTail else if errTail.isEmpty then detail else s!"{detail} ({errTail})"
-      return ([s!"[TurboLean.KernelGate] sub-batch audit failed (exit {child.exitCode}) on {modFlags.toList}: {summary}"], [])
+      return ([s!"[TurboLean.KernelGate] sub-batch audit failed (exit {child.exitCode}) on {modFlags.toList}: {summary}"], [], [])
     let mid := slice.size / 2
-    let (v1, c1) ← runSubSlice (slice.extract 0 mid)
-    let (v2, c2) ← runSubSlice (slice.extract mid slice.size)
-    return (v1 ++ v2, c1 ++ c2)
+    let (v1, c1, m1) ← runSubSlice (slice.extract 0 mid)
+    let (v2, c2, m2) ← runSubSlice (slice.extract mid slice.size)
+    return (v1 ++ v2, c1 ++ c2, mergeModuleCSimpMaps m1 m2)
 
 def auditCompiledModules (modNames : List String) (ffiAllow : Array (Name × Name × String) := #[])
     (skipChildReplay : Bool := false) (allowSorry : Bool := false)
-    (isImportAudit : Bool := false) : IO (Bool × List String × List (String × String × String)) := do
+    (isImportAudit : Bool := false) : IO (Bool × List String × List (String × String × String) × List (String × List String)) := do
   let mut parsed : Array (String × Name) := #[]
   let mut initViolations : List String := []
   for raw in modNames do
@@ -2474,10 +2601,10 @@ def auditCompiledModules (modNames : List String) (ffiAllow : Array (Name × Nam
       else
         parsed := parsed.push (trimmed, nm)
   if parsed.isEmpty then
-    return (initViolations.isEmpty, initViolations, [])
-  let (sliceViolations, csimpEntries) ← auditModuleSlice parsed ffiAllow skipChildReplay allowSorry isImportAudit
+    return (initViolations.isEmpty, initViolations, [], [])
+  let (sliceViolations, csimpEntries, modCSimp) ← auditModuleSlice parsed ffiAllow skipChildReplay allowSorry isImportAudit
   let allViolations := initViolations ++ sliceViolations
-  return (allViolations.isEmpty, allViolations, csimpEntries)
+  return (allViolations.isEmpty, allViolations, csimpEntries, modCSimp)
 
 private def formatInlineAttr (i : Option Compiler.InlineAttributeKind) : String :=
   match i with
@@ -3310,23 +3437,23 @@ def main (args : List String) : IO Unit := do
     let audited := mods.filter (!·.trimAscii.isEmpty)
     -- `--shard` audits exactly one compiled shard module, exempting validated `--stub-ok=` prefix
     -- stubs and reporting its theorems; stubs are never exempt in whole-module audits.
-    let (ok, violations, decls, declTypes, sorryDecls, csimpEntries) ← match shardFlag.isEmpty, audited, fastMapOpt with
+    let (ok, violations, decls, declTypes, sorryDecls, csimpEntries, moduleCSimp) ← match shardFlag.isEmpty, audited, fastMapOpt with
       | true, _, _ =>
         if stubArgs.isEmpty && fastMapArgs.isEmpty then
-          let (ok, vs, cs) ← TurboLean.ZygoteWorker.auditCompiledModules mods ffiAllow (!skipReplayFlags.isEmpty) allowSorry isImportAudit
-          pure (ok, vs, none, none, [], cs)
-        else pure (false, ["[TurboLean.KernelGate] --stub-ok / --fast-map requires --shard"], none, none, [], [])
+          let (ok, vs, cs, mcs) ← TurboLean.ZygoteWorker.auditCompiledModules mods ffiAllow (!skipReplayFlags.isEmpty) allowSorry isImportAudit
+          pure (ok, vs, none, none, [], cs, mcs)
+        else pure (false, ["[TurboLean.KernelGate] --stub-ok / --fast-map requires --shard"], none, none, [], [], [])
       | false, _, none =>
-        pure (false, ["[TurboLean.KernelGate] malformed --fast-map argument"], none, none, [], [])
+        pure (false, ["[TurboLean.KernelGate] malformed --fast-map argument"], none, none, [], [], [])
       | false, [m], some fmap =>
         if !skipReplayFlags.isEmpty then
-          pure (false, ["[TurboLean.KernelGate] --skip-child-replay forbidden with --shard"], none, none, [], [])
+          pure (false, ["[TurboLean.KernelGate] --skip-child-replay forbidden with --shard"], none, none, [], [], [])
         else
           let nm := TurboLean.ZygoteWorker.parseModuleName m.trimAscii.toString
-          let (vs, ds, dts, sds, cs) ← TurboLean.ZygoteWorker.auditShardModule (m.trimAscii.toString, nm) ffiAllow
+          let (vs, ds, dts, sds, cs, mcs) ← TurboLean.ZygoteWorker.auditShardModule (m.trimAscii.toString, nm) ffiAllow
             (stubArgs.toArray.map fun a => (a.drop 10).toString) fmap allowSorry
-          pure (vs.isEmpty && !nm.isAnonymous, vs, some ds, some dts, sds, cs)
-      | false, _, _ => pure (false, ["[TurboLean.KernelGate] --shard audits exactly one module"], none, none, [], [])
+          pure (vs.isEmpty && !nm.isAnonymous, vs, some ds, some dts, sds, cs, mcs)
+      | false, _, _ => pure (false, ["[TurboLean.KernelGate] --shard audits exactly one module"], none, none, [], [], [])
     let ok := ok && ffiAllow.size == ffiArgs.length
     let declsJson := match decls with
       | some ds => s!",\"decls\":[{TurboLean.ZygoteWorker.jsonStrList ds.toList}]"
@@ -3341,8 +3468,16 @@ def main (args : List String) : IO Unit := do
         let items := csimpEntries.map fun (t, f, r) =>
           s!"[\"{TurboLean.ZygoteWorker.jsonEscape t}\",\"{TurboLean.ZygoteWorker.jsonEscape f}\",\"{TurboLean.ZygoteWorker.jsonEscape r}\"]"
         s!",\"csimp_entries\":[{String.intercalate "," items}]"
-    stdout.putStrLn s!"\{\"ok\":{ok},\"audited\":[{TurboLean.ZygoteWorker.jsonStrList audited}],\"violations\":[{TurboLean.ZygoteWorker.jsonStrList violations}]{declsJson}{declTypesJson}{sorryJson}{csimpJson}}"
+    let moduleCSimpJson := if moduleCSimp.isEmpty then ""
+      else s!",\"module_csimp\":\{{TurboLean.ZygoteWorker.jsonStrListMap moduleCSimp}}"
+    stdout.putStrLn s!"\{\"ok\":{ok},\"audited\":[{TurboLean.ZygoteWorker.jsonStrList audited}],\"violations\":[{TurboLean.ZygoteWorker.jsonStrList violations}]{declsJson}{declTypesJson}{sorryJson}{csimpJson}{moduleCSimpJson}}"
     stdout.flush
+    if !ok then
+      IO.Process.exit 1
+    return
+  | "--dump-module-csimp" :: mods =>
+    let (ok, payload) ← TurboLean.ZygoteWorker.dumpModuleCSimpJson mods
+    IO.println payload
     if !ok then
       IO.Process.exit 1
     return
