@@ -99,9 +99,9 @@ Typed Target IRs Grounded in Official External Semantics (G3.3):
 
 ### Historical Motivation & Ratchet Baseline
 Early feature waves accumulated substantial structural duplication across the repository (subsequently ratcheted down by CI gates `Bridge.lean <= 350 LOC` and `CoreCLI.lean <= 1000 LOC`, with backend string-emitter unification continuing below):
-- `lean/LeanNative/Driver/CoreCLI.lean` had grown to **~7,500 LOC** of embedded C/SIMD/Metal source strings (now gated at `<= 1,000 LOC`).
-- `lean/LeanNative/IR/Bridge.lean` had grown to **~2,000 LOC** of ad-hoc Wave 15–32 AST matchers (now gated at `<= 350 LOC`).
-- `lean/LeanNative/Spec.lean` and `lean/TurboLean/Spec.lean` accumulated repetitive 4-field boolean `MetaGateSpec` blocks suitable for higher-order combinator factoring.
+- `lean/LeanNative/Driver/CoreCLI.lean` *(now in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* had grown to **~7,500 LOC** of embedded C/SIMD/Metal source strings (now gated at `<= 1,000 LOC`).
+- `lean/LeanNative/IR/Bridge.lean` *(now in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* had grown to **~2,000 LOC** of ad-hoc Wave 15–32 AST matchers (now gated at `<= 350 LOC`).
+- `lean/LeanNative/Spec.lean` *(now in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* and `lean/TurboLean/Spec.lean` accumulated repetitive 4-field boolean `MetaGateSpec` blocks suitable for higher-order combinator factoring.
 
 ### Target Architecture (Compress Maintained LOC by $\ge 50\%$ While Increasing Coverage)
 1. **Replace 32 Ad-Hoc Optimization Waves with 3 Compositional Verified Engines**:

@@ -76,8 +76,8 @@ impl Drop for TempBundleGuard {
 
 pub fn normalize_superopt_target(raw: &str) -> Result<&'static str> {
     match raw.trim() {
-        // `aarch64` / `amd64` are accepted as aliases, matching the Lean-side
-        // `parseSuperoptTarget?` spellings.
+        // `aarch64` / `amd64` are accepted as aliases for the canonical
+        // `arm64` / `x86_64` target names this function normalizes to.
         "x86_64" | "amd64" => Ok("x86_64"),
         "arm64" | "aarch64" => Ok("arm64"),
         "cuda_ptx" => Ok("cuda_ptx"),
