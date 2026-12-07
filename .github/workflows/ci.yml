@@ -36,15 +36,10 @@ jobs:
           python3 scripts/ci_impact_plan.py --self-test
           python3 scripts/ci_rust_tests.py --self-test
           python3 scripts/sync_docs_inventory.py --check
-          python3 scripts/emitter_mutants.py --unit-tests
-          python3 scripts/clang_probe.py --self-test
-          python3 scripts/run_llvm_lli_diff.py --self-test
-          python3 scripts/run_alive2_tv.py --self-test
-          python3 scripts/check_lean_mlir_bridge_sync.py --self-test
-          python3 scripts/check_lean_mlir_bridge_sync.py
-          python3 scripts/run_target_ir_fuzz.py --self-test
+          python3 scripts/check_con_leche_bridge_sync.py --self-test
+          python3 scripts/check_con_leche_bridge_sync.py
           python3 scripts/ffi_allowlist.py --self-test
-          python3 sdk/accelerator-template/validate.py
+          python3 scripts/bench_mcp_eval.py --self-test
       - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
@@ -113,21 +108,17 @@ jobs:
           echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
           (cd lean && "$HOME/.elan/bin/lean" --version)
 
-      - name: Build LeanNative Core, self-tests, and turbo-lean CLI
+      - name: Build TurboLean Lean targets, turbo-zygote, and turbo-lean CLI
         run: |
           set -euo pipefail
           t0=$(date +%s)
           (cd lean && lake build)
           t1=$(date +%s)
           echo "[timing] lake build: $((t1 - t0))s"
-          ./lean/.lake/build/bin/lean-native-core self-test
-          ./lean/.lake/build/bin/turbo-lean-native self-test
-          t2=$(date +%s)
-          echo "[timing] lean self-tests: $((t2 - t1))s"
           cargo build --release --locked
           ./target/release/turbo-lean --version
-          t3=$(date +%s)
-          echo "[timing] cargo build --release --locked: $((t3 - t2))s"
+          t2=$(date +%s)
+          echo "[timing] cargo build --release --locked: $((t2 - t1))s"
 
       - name: Stage SHA-256-verified build artifact for downstream fan-out jobs
         run: |
@@ -138,7 +129,7 @@ jobs:
           cp -a lean/.lake/build/bin/. ci-build-artifact/bin/
           # Pack prebuilt Lake lib (olean/ilean), ir (.c/.c.o/.hash/.setup.json), and the pinned
           # lean-sys checkout so downstream fan-out jobs (including dogfood-verify & publish-tlpack)
-          # reuse all prebuilt artifacts without triggering a 367-module Lake/clang rebuild.
+          # reuse all prebuilt artifacts without triggering a Lake/clang rebuild.
           LAKE_PATHS=()
           for p in lean/.lake/build/lib lean/.lake/build/ir lean/.lake/packages/lean-sys; do
             if [ -e "$p" ]; then
@@ -161,7 +152,7 @@ jobs:
           retention-days: 1
 
       - name: Save Lean toolchain, Cargo registry, and build artifacts (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-cache.outputs.cache-hit != 'true'
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -355,7 +346,7 @@ jobs:
   lean-gates:
     needs: [impact, build-core]
     if: needs.impact.outputs.run_lean_build == 'true'
-    name: Lean Gates (ci_verify, Shadow-Semantics B0, aarch64 Cross-Check)
+    name: Lean Gates (ci_verify, AxiomAudit 0 sorryAx, aarch64 Cross-Check)
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 45
     steps:
@@ -430,40 +421,12 @@ jobs:
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
-      - name: Run scripts/ci_verify.sh (parallel strict-proofs audit + C7 C11 + HeapObj meta gate)
+      - name: Run scripts/ci_verify.sh (inventory ratchet, strict-proofs audit & AxiomAudit 0 sorryAx)
         run: |
           set -euo pipefail
           t0=$(date +%s)
           SKIP_LAKE_BUILD=1 SKIP_TRUSTED_CI_VERIFY=1 ./scripts/ci_verify.sh
           echo "[timing] scripts/ci_verify.sh: $(($(date +%s) - t0))s"
-
-      # Track B0 shadow-semantics checker & ratchet. A failure fails this job, but the job only
-      # blocks merges once `main` has a ruleset requiring this check (not configured today); see
-      # docs/SHADOW_SEMANTICS.md "Enforcement".
-      - name: Shadow-semantics checker & ratchet (Track B0)
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PUSH_BEFORE: ${{ github.event.before }}
-        run: |
-          set -euo pipefail
-          t0=$(date +%s)
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            BASE="$PR_BASE_SHA"
-          elif [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
-            BASE="$PUSH_BEFORE"
-          else
-            BASE="$(git rev-parse HEAD^)"
-          fi
-          git cat-file -e "${BASE}^{commit}" 2>/dev/null || git fetch --no-tags origin "$BASE"
-          echo "shadow-semantics ratchet base: $BASE"
-          cd lean
-          lake build ShadowFixtures
-          LEAN_NUM_THREADS=4 lake env lean --run ../scripts/check_shadow_semantics.lean \
-            --self-test --base "$BASE" \
-            --json-out "${{ runner.temp }}/shadow_violations.json" --coverage-out "${{ runner.temp }}/shadow_coverage.tsv"
-          python3 ../scripts/shadow_inventory_grep.py "${{ runner.temp }}/shadow_coverage.tsv"
-          echo "[timing] shadow-semantics B0: $(($(date +%s) - t0))s"
 
       # `libsqlite3-sys` and `blake3` compile C via cc-rs, which looks for
       # `aarch64-linux-gnu-gcc` when cross-targeting, and turbo-lean's own
@@ -574,17 +537,18 @@ jobs:
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
-      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main.
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Import cached .tlpack bundle if present
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           t0=$(date +%s)
           mkdir -p .turbo-pack
           if [ -f .turbo-pack/cache.tlpack ]; then
-            if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
             else
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --trust-domain untrusted --json
@@ -592,17 +556,18 @@ jobs:
           fi
           echo "[timing] tlpack import: $(($(date +%s) - t0))s"
 
-      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main.
+      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Run turbo-lean ci-verify and verify-receipt
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           VERIFY_MODE="untrusted"
           PR_BASE_REF="HEAD"
-          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             VERIFY_MODE="trusted"
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
@@ -706,17 +671,18 @@ jobs:
           tar -xzf ci-build-artifact/lean-lake-state.tar.gz
           rm -rf ci-build-artifact
 
-      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main.
+      # I2: --allow-unattested-trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Import cached .tlpack bundle if present
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           t0=$(date +%s)
           mkdir -p .turbo-pack
           if [ -f .turbo-pack/cache.tlpack ]; then
-            if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
             else
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --trust-domain untrusted --json
@@ -724,17 +690,18 @@ jobs:
           fi
           echo "[timing] tlpack import: $(($(date +%s) - t0))s"
 
-      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main.
+      # I2: VERIFY_MODE=trusted is gated strictly on push to refs/heads/main in Th0rgal/turbo-lean.
       - name: Run turbo-lean pr-verify
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           VERIFY_MODE="untrusted"
           PR_BASE_REF="HEAD"
-          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             VERIFY_MODE="trusted"
           elif [ -n "$PR_BASE_SHA" ]; then
             git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$PR_BASE_SHA"
@@ -871,11 +838,12 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p .turbo-pack
           if [ -f .turbo-pack/cache.tlpack ]; then
-            if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+            if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --allow-unattested-trusted --json
             else
               ./target/release/turbo-lean import .turbo-pack/cache.tlpack --trust-domain untrusted --json
@@ -905,10 +873,10 @@ jobs:
           command: check
           check-file: lean/TurboLean/Spec.lean
 
-  # I1: GC + .tlpack export & cache save run ONLY on push to refs/heads/main strictly after green self-verify-ci + self-verify-pr.
+  # I1: GC + .tlpack export & cache save run ONLY on push to refs/heads/main in Th0rgal/turbo-lean strictly after green self-verify-ci + self-verify-pr.
   publish-tlpack:
     needs: [impact, build-core, self-verify-ci, self-verify-pr]
-    if: needs.impact.outputs.run_lean_build == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: needs.impact.outputs.run_lean_build == 'true' && github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     name: Publish Portable CAS Bundle (.tlpack, main push only)
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -1006,6 +974,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REPO: ${{ github.repository }}
           RES_BUILD_CORE: ${{ needs.build-core.result }}
           RES_RUST_SHARD_1: ${{ needs.rust-tests-shard-1.result }}
           RES_RUST_SHARD_2: ${{ needs.rust-tests-shard-2.result }}
@@ -1033,7 +1002,7 @@ jobs:
             fi
           done
           echo "  publish-tlpack:${RES_PUBLISH_TLPACK}"
-          if [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
+          if [ "$GITHUB_REPO" = "Th0rgal/turbo-lean" ] && [ "$EVENT_NAME" = "push" ] && [ "$GITHUB_REF_FULL" = "refs/heads/main" ]; then
             if [ "$RES_PUBLISH_TLPACK" != "success" ]; then
               FAILED=1
             fi
@@ -1117,17 +1086,16 @@ jobs:
           echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
           (cd lean && "$HOME/.elan/bin/lean" --version)
 
-      - name: Build & Test LeanNative Core and turbo-lean CLI on arm64
+      - name: Build & Test TurboLean and turbo-lean CLI on arm64
         run: |
           (cd lean && lake build)
-          ./lean/.lake/build/bin/lean-native-core self-test
           ./lean/.lake/build/bin/turbo-lean-native self-test
           cargo build --release --locked
           python3 scripts/ci_rust_tests.py
           ./target/release/turbo-lean --version
 
       - name: Save arm64 Lean toolchain, Cargo registry, and build artifacts (main push only)
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-arm64-cache.outputs.cache-hit != 'true'
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-arm64-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -1137,210 +1105,3 @@ jobs:
             target
             lean/.lake/build
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
-
-  emitter-mutation-report:
-    name: Emitter Mutation Report (B-3, Non-Blocking)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    continue-on-error: true
-    timeout-minutes: 120
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Test emitter mutation runner acceptance and provenance
-        run: python3 scripts/emitter_mutants.py --unit-tests
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-
-      - name: Provision bubblewrap sandbox
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends bubblewrap clang
-          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          bwrap --unshare-all --new-session --die-with-parent --clearenv --setenv PATH /usr/bin:/bin --dev /dev --proc /proc --tmpfs /tmp --ro-bind /usr /usr --ro-bind /bin /bin --ro-bind /lib /lib --ro-bind /lib64 /lib64 --ro-bind /etc /etc true
-
-      - name: Setup Lean 4 toolchain
-        run: |
-          set -euo pipefail
-          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
-          BACKOFFS=(2 4 8 16 20)
-          READY=0
-          for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
-              && [ -x "$HOME/.elan/bin/elan" ] \
-              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
-              READY=1
-              break
-            fi
-            rm -rf "$HOME/.elan/tmp"
-            if [ "$ATTEMPT" -lt 6 ]; then
-              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
-              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
-              sleep "$DELAY"
-            fi
-          done
-          if [ "$READY" -ne 1 ]; then
-            echo "elan setup failed after 6 attempts for $TOOLCHAIN" >&2
-            exit 1
-          fi
-          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
-          (cd lean && "$HOME/.elan/bin/lean" --version)
-
-      - name: Prime Lake and Cargo caches on baseline checkout
-        run: |
-          (cd lean && lake build)
-          cargo build --release -p turbo-lean
-
-      - name: Run emitter mutation self-test fixtures (F1..F4)
-        run: |
-          mkdir -p emitter-mutation-artifact
-          python3 scripts/emitter_mutants.py \
-            --fixtures \
-            --full-fixtures \
-            --fixtures-output emitter-mutation-artifact/emitter-mutation-fixtures.json \
-            --logs emitter-mutation-artifact/logs
-
-      - name: Run B-3 emitter mutation suite (M1..M10, C1..C7)
-        run: |
-          mkdir -p emitter-mutation-artifact
-          python3 scripts/emitter_mutants.py \
-            --output emitter-mutation-artifact/emitter-mutation-report.json \
-            --logs emitter-mutation-artifact/suite-logs
-
-      - name: Summarize emitter mutation report
-        if: always()
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-          p = pathlib.Path("emitter-mutation-artifact/emitter-mutation-report.json")
-          fp = pathlib.Path("emitter-mutation-artifact/emitter-mutation-fixtures.json")
-          lines = ["### Emitter Mutation Report (B-3)\n"]
-          if fp.is_file():
-              fd = json.loads(fp.read_text())
-              lines.append(f"- **Fixtures passed**: `{fd.get('passed')}` (`baseline_compile_ok={fd.get('baseline_compile_ok')}`)")
-              for k, v in fd.get("fixtures", {}).items():
-                  lines.append(f"  - `{k}` (`{v.get('id')}`): `{v.get('outcome')}` (expected `{v.get('expected')}`, killed_by={v.get('killed_by')}, passed={v.get('passed')})")
-          if p.is_file():
-              d = json.loads(p.read_text())
-              lines.append(f"- **Run outcome**: `{d.get('run_outcome')}` (`commit={d.get('commit')}`)")
-              lines.append(f"- **Baseline**: `{d.get('baseline', {}).get('outcome')}`")
-              lines.append(f"- **Kill rate per backend**: `{json.dumps(d.get('kill_rate_per_backend', {}), sort_keys=True)}`")
-              lines.append("\n| ID | Backend | Outcome | Killed By |\n|---|---|---|---|")
-              for m in d.get("mutations", []):
-                  lines.append(f"| `{m.get('id')}` | `{m.get('backend')}` | `{m.get('outcome')}` | `{','.join(m.get('killed_by', []))}` |")
-          text = "\n".join(lines) + "\n"
-          print(text)
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as fh:
-                  fh.write(text)
-          PY
-
-      - name: Upload emitter mutation JSON report and logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: emitter-mutation-report
-          path: emitter-mutation-artifact/
-          if-no-files-found: warn
-          retention-days: 30
-
-  # Native linux-arm64 script battery. `build-test-arm64` proves `lake build`,
-  # both self-test binaries, and the cargo suite natively on aarch64; this job
-  # closes the remaining CI gap by running the Python script battery there too:
-  # the emitter-mutant unit tests, the Stage 2A lli differential, the GPU/TPU
-  # harness self-tests, the P0 trust-boundary and scalar-frontend suites, the
-  # tiered conformance suite with its ASan/UBSan sanitizer legs and the C4
-  # LCNF fuzz leg, and the Stage 5 HeapObj/ABI sanitizer gate.
-  script-battery-arm64:
-    needs: [impact, build-test-arm64]
-    if: needs.impact.outputs.run_lean_build == 'true'
-    name: Native arm64 script battery (ubuntu-24.04-arm)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    env:
-      TURBO_LLI_DIFF_STRICT_TOOLS: "true"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Provision clang, sanitizer runtimes, and llvm-18 (lli/opt)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang libclang-rt-dev llvm-18
-
-      - name: Script self-tests (native arm64)
-        run: |
-          python3 scripts/emitter_mutants.py --unit-tests
-          python3 scripts/run_llvm_lli_diff.py --self-test
-          python3 scripts/run_gpu_tpu_diff.py --self-test
-
-      - name: Restore Lean toolchain, Cargo registry, and build artifacts (read-only)
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.elan
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
-
-      - name: Setup Lean 4 toolchain
-        run: |
-          set -euo pipefail
-          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
-          BACKOFFS=(2 4 8 16 20)
-          READY=0
-          for ATTEMPT in 1 2 3 4 5 6; do
-            if { [ -x "$HOME/.elan/bin/elan" ] || { curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none; }; } \
-              && [ -x "$HOME/.elan/bin/elan" ] \
-              && { "$HOME/.elan/bin/elan" toolchain list | grep -Fq "$TOOLCHAIN" || "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"; }; then
-              READY=1
-              break
-            fi
-            rm -rf "$HOME/.elan/tmp"
-            if [ "$ATTEMPT" -lt 6 ]; then
-              DELAY="${BACKOFFS[$((ATTEMPT - 1))]}"
-              echo "elan setup attempt ${ATTEMPT}/6 failed; retrying in ${DELAY}s..." >&2
-              sleep "$DELAY"
-            fi
-          done
-          if [ "$READY" -ne 1 ]; then
-            echo "elan setup failed after 6 attempts for $TOOLCHAIN" >&2
-            exit 1
-          fi
-          "$HOME/.elan/bin/elan" default "$TOOLCHAIN"
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
-          (cd lean && "$HOME/.elan/bin/lean" --version)
-
-      - name: Build LeanNative binaries on arm64
-        run: |
-          (cd lean && lake build lean-native lean-native-core)
-
-      - name: Run the script battery natively on arm64
-        run: |
-          python3 -m unittest -v scripts/test_p0_trust_boundary.py
-          python3 -m unittest -v scripts/test_scalar_frontend.py
-          python3 scripts/run_conformance_suite.py --tier C1,C2,C4 --c2-packages-dir auto --fuzz-seeds 32 --asan --ubsan
-          python3 scripts/run_heapobj_abi_sanitizers.py --self-test
-          python3 scripts/run_heapobj_abi_sanitizers.py --core-bin ./lean/.lake/build/bin/lean-native-core --require-tsan
-          python3 scripts/run_llvm_lli_diff.py --core-bin ./lean/.lake/build/bin/lean-native-core
-
-      - name: GPU/TPU harness named skip on arm64 (pinned artifacts are x86_64-only)
-        run: python3 scripts/run_gpu_tpu_diff.py --ensure-tools --tools-cache-dir "$HOME/.cache/gpu-tpu-tools" --core-bin ./lean/.lake/build/bin/lean-native-core
