@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[path = "build_support/leansys_pin.rs"]
@@ -179,43 +179,120 @@ fn hash_epoch_file(
     hasher.update(&bytes);
 }
 
-/// Runs `git` in the crate directory; `None` outside a git checkout or when `git` fails.
-fn git_out(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
+/// Runs `git --no-optional-locks` inside `repo_root` with inherited `GIT_*` repo-redirection
+/// variables scrubbed and a ceiling preventing upward walk into an enclosing monorepo; returns
+/// `None` outside a git checkout or when `git` fails.
+fn git_out(repo_root: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--no-optional-locks")
+        .args(args)
+        .current_dir(repo_root);
+    for k in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        cmd.env_remove(k);
+    }
+    if let Some(parent) = repo_root.parent() {
+        cmd.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    let out = cmd.output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Verify that `repo_root` itself is the top-level directory of the git checkout (not a tarball
+/// unpacked inside an unrelated enclosing repository).
+fn is_own_git_checkout(repo_root: &Path) -> bool {
+    let Ok(expected) = repo_root.canonicalize() else {
+        return false;
+    };
+    let Some(top) = git_out(repo_root, &["rev-parse", "--show-toplevel"]) else {
+        return false;
+    };
+    Path::new(&top).canonicalize().ok().as_ref() == Some(&expected)
+}
+
 /// `TURBO_LEAN_VERSION` = `<crate version> (<short commit>[-dirty])`, or `(unknown)` outside a
-/// checkout, so `--version` names the commit a binary was built from. The dirty flag covers tracked
-/// files only, and is recomputed whenever HEAD moves or build.rs reruns for its other inputs.
-fn emit_version_with_git_rev() {
+/// checkout, so `--version` names the commit a binary was built from. `TURBO_LEAN_GIT_REV`
+/// overrides git probing when explicitly set. The best-effort `-dirty` flag covers tracked files
+/// (and is also set conservatively if `git status` fails), recomputed whenever `HEAD` moves or
+/// `build.rs` reruns for its watched source inputs.
+fn emit_version_with_git_rev(repo_root: &Path) {
+    println!("cargo:rerun-if-env-changed=TURBO_LEAN_GIT_REV");
     let pkg = env::var("CARGO_PKG_VERSION").unwrap_or_default();
-    let rev = git_out(&["rev-parse", "--short=8", "HEAD"]);
-    let suffix = match &rev {
-        Some(rev) => {
-            let dirty = git_out(&["status", "--porcelain", "--untracked-files=no"])
-                .is_some_and(|s| !s.is_empty());
-            format!("{rev}{}", if dirty { "-dirty" } else { "" })
+    let env_override = env::var("TURBO_LEAN_GIT_REV")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let own_git = is_own_git_checkout(repo_root);
+    let suffix = if let Some(ov) = env_override {
+        ov
+    } else if own_git {
+        match git_out(repo_root, &["rev-parse", "--short=8", "HEAD"]) {
+            Some(rev) if !rev.is_empty() => {
+                // Fail-safe: only omit `-dirty` when `git status` succeeds with empty output.
+                let proven_clean = git_out(
+                    repo_root,
+                    &["status", "--porcelain", "--untracked-files=no"],
+                )
+                .is_some_and(|s| s.is_empty());
+                format!("{rev}{}", if proven_clean { "" } else { "-dirty" })
+            }
+            _ => "unknown".to_string(),
         }
-        None => "unknown".to_string(),
+    } else {
+        "unknown".to_string()
     };
     println!("cargo:rustc-env=TURBO_LEAN_VERSION={pkg} ({suffix})");
-    // HEAD (per worktree), the branch ref it names, and packed-refs: a commit or checkout reruns this.
-    let mut watched = vec!["HEAD".to_string(), "packed-refs".to_string()];
-    if let Some(r) = git_out(&["symbolic-ref", "-q", "HEAD"]) {
-        watched.push(r);
+    if !own_git {
+        return;
+    }
+    // Watch HEAD (per worktree), the branch ref it names, packed-refs, and reftable/tables.list,
+    // filtered to paths that actually exist on disk: Cargo treats a missing `rerun-if-changed`
+    // path (such as `.git/packed-refs` in shallow CI checkouts or a packed loose ref after `git gc`)
+    // as perpetually dirty and would otherwise re-run `build.rs` on every `cargo` invocation.
+    let mut watched = vec![
+        "HEAD".to_string(),
+        "packed-refs".to_string(),
+        "reftable/tables.list".to_string(),
+    ];
+    if let Some(r) = git_out(repo_root, &["symbolic-ref", "-q", "HEAD"]) {
+        if !r.is_empty() {
+            watched.push(r);
+        }
     }
     for w in watched {
-        if let Some(p) = git_out(&["rev-parse", "--path-format=absolute", "--git-path", &w]) {
-            println!("cargo:rerun-if-changed={p}");
+        if let Some(raw) = git_out(repo_root, &["rev-parse", "--git-path", &w]) {
+            if raw.is_empty() {
+                continue;
+            }
+            let p = Path::new(&raw);
+            let resolved = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                repo_root.join(p)
+            };
+            if resolved.exists() {
+                println!("cargo:rerun-if-changed={}", resolved.display());
+            }
         }
     }
 }
 
 fn main() {
-    emit_version_with_git_rev();
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let repo_root = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .unwrap_or(&manifest_dir);
+    emit_version_with_git_rev(repo_root);
     println!("cargo:rerun-if-changed=../../lean/TurboLean/PolicyGates.lean");
     println!("cargo:rerun-if-changed=../../lean/TurboLean/Kernel.lean");
     println!("cargo:rerun-if-changed=../../lean/TurboLean/Spec.lean");
@@ -229,13 +306,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=../../lean/TurboLean");
-
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or(&manifest_dir);
     let lean_dir = repo_root.join("lean");
     let policy_gates_lean = lean_dir.join("TurboLean/PolicyGates.lean");
     let kernel_lean = lean_dir.join("TurboLean/Kernel.lean");
