@@ -222,6 +222,7 @@ fn normalize_mcp_workspace(
 ) -> Option<std::path::PathBuf> {
     let explicit = request
         .pointer("/params/arguments/project_dir")
+        .or_else(|| request.pointer("/params/arguments/worktree"))
         .and_then(|v| v.as_str())
         .map(std::path::PathBuf::from)
         .or_else(|| project_dir.map(Path::to_path_buf))
@@ -233,19 +234,57 @@ fn normalize_mcp_workspace(
             }
         });
     let base = explicit.as_deref().unwrap_or(caller_cwd);
+    let is_pool_evict =
+        request.pointer("/params/name").and_then(|v| v.as_str()) == Some("pool.evict");
     if let Some(args) = request
         .pointer_mut("/params/arguments")
         .and_then(|v| v.as_object_mut())
     {
+        let has_worktree = args.contains_key("worktree");
+        if let Some(wt) = args.get("worktree").and_then(|v| v.as_str()) {
+            if !wt.is_empty() && Path::new(wt).is_relative() {
+                let joined = caller_cwd.join(wt);
+                let norm = fs::canonicalize(&joined).unwrap_or(joined);
+                args.insert("worktree".into(), serde_json::json!(norm));
+            }
+        }
+        if is_pool_evict {
+            if let Some(lbl) = args.get("label").and_then(|v| v.as_str()) {
+                if !lbl.is_empty() && lbl != "*" && !lbl.eq_ignore_ascii_case("all") {
+                    let cand = if Path::new(lbl).is_relative() {
+                        caller_cwd.join(lbl)
+                    } else {
+                        std::path::PathBuf::from(lbl)
+                    };
+                    if cand.exists() {
+                        let norm = fs::canonicalize(&cand).unwrap_or(cand);
+                        args.insert("label".into(), serde_json::json!(norm));
+                    }
+                }
+            }
+        }
+        let file_base = args
+            .get("worktree")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| base.to_path_buf());
         for key in ["file", "cache_dir"] {
             if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
                 if !path.is_empty() && Path::new(path).is_relative() {
-                    args.insert(key.into(), serde_json::json!(base.join(path)));
+                    let root = if key == "file" {
+                        file_base.as_path()
+                    } else {
+                        base
+                    };
+                    args.insert(key.into(), serde_json::json!(root.join(path)));
                 }
             }
         }
         if let Some(project) = &explicit {
-            args.insert("project_dir".into(), serde_json::json!(project));
+            if !has_worktree {
+                args.insert("project_dir".into(), serde_json::json!(project));
+            }
         }
     }
     explicit
@@ -472,7 +511,7 @@ mod tests {
         crate::zygote::set_inbound_policy(policy);
         for domain in ["trusted", "untrusted"] {
             let (_, env, _) = super::HttpShardReceiptContext::resolve_base(
-                &store, "leanprover/lean4:v4.35.0", "", "import Init\n", None, &[], "", domain)?;
+                &store, "leanprover/lean4:v4.36.0", "", "import Init\n", None, &[], "", domain)?;
             for key in crate::zygote::REQUEST_POLICY_KEYS.into_iter().skip(1) {
                 assert_eq!(env.get(key).map(String::as_str), Some(if domain == "trusted" { "Policy.explicit" } else { "" }));
             }
@@ -679,10 +718,8 @@ pub fn serve_cas_http_with_auth(
     }).transpose()?;
     if let Ok(state_path) = std::env::var("TURBO_LEAN_DAEMON_STATE_FILE") {
         if let Ok(current_exe) = std::env::current_exe() {
-            let (exe_mtime_sec, exe_mtime_nsec, _) = fs::metadata(&current_exe)
-                .ok()
-                .map(|m| TurboStore::extract_file_stat_tuple(&m))
-                .unwrap_or((0, 0, 0));
+            let (exe_mtime_sec, exe_mtime_nsec) =
+                crate::zygote::current_exe_identity_stamp(&current_exe).unwrap_or((0, 0));
             let info = LocalZygoteDaemonInfo {
                 addr: listen_addr.to_string(),
                 pid: std::process::id(),
@@ -727,7 +764,7 @@ pub fn serve_cas_http_with_auth(
                     .unwrap_or_default();
                 let (env_vars, lean_bin) = match resolve_server_lean_env_and_bin(
                     &bg_store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     &lp,
                 ) {
                     Ok(resolved) => resolved,
@@ -749,11 +786,11 @@ pub fn serve_cas_http_with_auth(
                             if let Ok(st1) = TurboStore::open(root_ref) {
                                 let _ = crate::zygote::eval_with_zygote_pool(
                                     &st1,
-                                    "leanprover/lean4:v4.35.0",
+                                    "leanprover/lean4:v4.36.0",
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
-                                    "import LeanNative.Backend.FastCheck\nimport TurboLean.FastCheck\nnamespace TurboLean.FastCheck\nopen LeanNative.Backend.FastCheck\ntheorem _turbo_prewarm_fc_w1 (a : Word256) : (Word256.addWithCarry a Word256.zero).2 = false := addWithCarry_zero_right a\nend TurboLean.FastCheck",
+                                    "import TurboLean.FastCheck\nnamespace TurboLean.FastCheck\ntheorem _turbo_prewarm_fc_w1 (a : Word256) : (Word256.addWithCarry a Word256.zero).2 = false := addWithCarry_zero_right a\nend TurboLean.FastCheck",
                                     true,
                                 );
                             }
@@ -762,11 +799,11 @@ pub fn serve_cas_http_with_auth(
                             if let Ok(st2) = TurboStore::open(root_ref) {
                                 let _ = crate::zygote::eval_with_zygote_pool(
                                     &st2,
-                                    "leanprover/lean4:v4.35.0",
+                                    "leanprover/lean4:v4.36.0",
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
-                                    "import LeanNative.Backend.FastCheck\nimport TurboLean.FastCheck\nnamespace TurboLean.FastCheck\nopen LeanNative.Backend.FastCheck\ntheorem _turbo_prewarm_fc_w2 (a b : Word256) : (Word256.addWithCarry a b).1.w0 = (Word256.addWithCarry b a).1.w0 := addWithCarry_comm_low a b\nend TurboLean.FastCheck",
+                                    "import TurboLean.FastCheck\nnamespace TurboLean.FastCheck\ntheorem _turbo_prewarm_fc_w2 (a b : Word256) : (Word256.addWithCarry a b).1.w0 = (Word256.addWithCarry b a).1.w0 := addWithCarry_comm_low a b\nend TurboLean.FastCheck",
                                     true,
                                 );
                             }
@@ -850,7 +887,7 @@ pub fn serve_cas_http_with_auth(
                     break;
                 }
                 drop(state);
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             }
             Err(e) => return Err(e.into()),
@@ -1400,7 +1437,7 @@ pub fn serve_cas_http_with_auth(
                         req.code.as_str()
                     };
                     let tc = if req.toolchain.is_empty() || req.toolchain == "unknown" {
-                        "leanprover/lean4:v4.35.0"
+                        "leanprover/lean4:v4.36.0"
                     } else {
                         req.toolchain.as_str()
                     };
@@ -2245,7 +2282,7 @@ fn execute_check_shard_payload_deferred_with_domain(
     }
 
     let toolchain = if req.toolchain.is_empty() || req.toolchain == "unknown" {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         req.toolchain.as_str()
     };
@@ -2539,7 +2576,7 @@ fn execute_check_shards_batch_payload_deferred(
         req.trust_domain.as_str()
     };
     let toolchain = if req.toolchain.is_empty() || req.toolchain == "unknown" {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         req.toolchain.as_str()
     };
@@ -3095,7 +3132,7 @@ fn execute_fastcheck_payload_deferred(
                 )?;
 
                 let (env_vars, lean_bin) =
-                    resolve_server_lean_env_and_bin(store, "leanprover/lean4:v4.35.0", "")?;
+                    resolve_server_lean_env_and_bin(store, "leanprover/lean4:v4.36.0", "")?;
 
                 let mut out1_ok = false;
                 if let Some(ref fast_src) = cgen_fast_src {
@@ -3303,6 +3340,18 @@ mod bind_auth_tests {
         (tc, domain)
     }
 
+    /// The repo's pinned toolchain (`lean/lean-toolchain`), so fixtures that
+    /// invoke `lean` directly compile with the same toolchain the pinned
+    /// readers expect regardless of the host's elan default.
+    fn repo_pinned_toolchain() -> String {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lean/lean-toolchain");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {}", path.display(), e))
+            .trim()
+            .to_string()
+    }
+
     #[test]
     fn http_cache_identity_tracks_effective_options_single_and_batch() -> Result<()> {
         let _guard = crate::pack::tests::env_test_lock()
@@ -3456,12 +3505,12 @@ mod bind_auth_tests {
             planted.push((key.to_string(), "uses_bad".to_string(), stale.to_vec(), 1));
             planted.push((v1_key(key), "uses_bad".to_string(), stale.to_vec(), 1));
         }
-        store.batch_publish_theorem_shards("leanprover/lean4:v4.35.0", "trusted", &planted)?;
+        store.batch_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &planted)?;
         let single = CheckShardHttpRequest {
             decl: "uses_bad".into(),
             shard_key: "forge-single".into(),
             shard_source: source.into(),
-            toolchain: "leanprover/lean4:v4.35.0".into(),
+            toolchain: "leanprover/lean4:v4.36.0".into(),
             ..Default::default()
         };
         match execute_check_shard_payload(&mut store, &single) {
@@ -3475,7 +3524,7 @@ mod bind_auth_tests {
                 ..Default::default()
             }],
             coalesced_shard_source: source.into(),
-            toolchain: "leanprover/lean4:v4.35.0".into(),
+            toolchain: "leanprover/lean4:v4.36.0".into(),
             ..Default::default()
         };
         let (reply, publication, hits) =
@@ -3753,9 +3802,20 @@ mod bind_auth_tests {
         // Mutating an imported `.olean` in place on the SAME lean_path must miss warm cache.
         let dep_lean = lp_a.join("DepMod.lean");
         let dep_olean = lp_a.join("DepMod.olean");
+        // Pin the fixture's direct `lean` invocation the same way the request
+        // paths pin theirs: under an elan proxy with no ELAN_TOOLCHAIN set, a
+        // bare `lean` resolves the host's default toolchain, and an olean
+        // emitted by a newer default is refused by the pinned shard compile
+        // below ("incompatible header").
+        let repo_toolchain = repo_pinned_toolchain();
         let compile_dep = |body: &str| -> Result<()> {
             std::fs::write(&dep_lean, body)?;
+            let mut dep_env: std::collections::HashMap<String, String> =
+                std::env::vars().collect();
+            set_elan_toolchain(&mut dep_env, &repo_toolchain);
             let status = std::process::Command::new("lean")
+                .env_clear()
+                .envs(&dep_env)
                 .current_dir(&lp_a)
                 .arg(&dep_lean)
                 .arg("-o")
@@ -3771,6 +3831,7 @@ mod bind_auth_tests {
             shard_key: "same-dep-olean-key".into(),
             shard_source: dep_src.into(),
             lean_path: lp_a.display().to_string(),
+            toolchain: repo_toolchain.clone(),
             ..Default::default()
         };
         assert_eq!(
@@ -3789,6 +3850,7 @@ mod bind_auth_tests {
             }],
             coalesced_shard_source: dep_src.into(),
             lean_path: lp_a.display().to_string(),
+            toolchain: repo_toolchain.clone(),
             ..Default::default()
         };
         let (dep_first, pub_dep, _) =
@@ -4397,7 +4459,7 @@ mod bind_auth_tests {
         };
         let unattested = context_bound_receipt(serde_json::json!({"decl": "Foo.thm"}), &ctx)?;
         store.batch_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &[("shard-k1".to_string(), "Foo.thm".to_string(), unattested, 1)],
         )?;
@@ -4417,7 +4479,7 @@ mod bind_auth_tests {
             &ctx,
         )?;
         store.batch_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &[("shard-k2".to_string(), "Foo.thm".to_string(), attested, 1)],
         )?;

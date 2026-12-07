@@ -36,7 +36,7 @@ mod regression_tests {
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_implicit")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         for (prefix, target, retained) in [
             (
@@ -111,7 +111,7 @@ mod regression_tests {
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "clean_cone")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             scratch.path.join("lakefile.toml"),
@@ -247,7 +247,7 @@ mod regression_tests {
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "dirty_implicit")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             scratch.path.join("lakefile.toml"),
@@ -340,7 +340,7 @@ theorem good : Witness.value = 7 := rfl
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "imported_implicit")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let target = "theorem good : ∃ n : Nat, n = n := ⟨default, rfl⟩\n";
         let source = format!("instance : Inhabited Nat := ⟨sorry⟩\n{target}");
@@ -444,7 +444,7 @@ theorem good : Witness.value = 7 := rfl
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "round15_policies")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let file = scratch.path.join("Cone.lean");
         let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
@@ -558,7 +558,7 @@ theorem good : Witness.value = 7 := rfl
             .unwrap_or_else(|e| e.into_inner());
         let scratch =
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "mutual_cache")?;
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         fs::write(
             scratch.path.join("lean-toolchain"),
             format!("{toolchain}\n"),
@@ -650,7 +650,7 @@ theorem good : Witness.value = 7 := rfl
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "rewrite_triggers")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let mut store = TurboStore::open(Some(&scratch.path.join("store")))?;
         let file = scratch.path.join("Cone.lean");
@@ -712,7 +712,7 @@ theorem good : Witness.value = 7 := rfl
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "alias_implicit")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let target = "theorem good : ∃ n : Nat, n = n := ⟨default, rfl⟩\n";
         let file = scratch.path.join("Cone.lean");
@@ -877,7 +877,7 @@ theorem good : Witness.value = 7 := rfl
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_names")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         for prefix in [
             "@[inline] unsafe def forbidden : Nat := 0\n",
@@ -980,7 +980,7 @@ theorem good : Witness.value = 7 := rfl
             PrivateScratchDir::create(&verified_private_temp_scratch_base()?, "cone_early")?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             scratch.path.join("lakefile.toml"),
@@ -1073,7 +1073,7 @@ theorem good : Witness.value = 7 := rfl
         fs::create_dir_all(scratch.path.join("P"))?;
         fs::write(
             scratch.path.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             scratch.path.join("lakefile.toml"),
@@ -1149,7 +1149,7 @@ theorem good : Witness.value = 7 := rfl
         );
         let dir = std::env::temp_dir().join(format!("check_policy_{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"fixture\"\n[[lean_lib]]\nname = \"Policy\"\n",
@@ -1224,7 +1224,7 @@ theorem good : Witness.value = 7 := rfl
             .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("decl_sibling_{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"fixture\"\n[[lean_lib]]\nname = \"Poison\"\n",
@@ -1307,7 +1307,7 @@ theorem good : Witness.value = 7 := rfl
                             .find(|s| s.decl_name() == "N.good")
                             .unwrap();
                         let key =
-                            compute_shard_key_with_args("leanprover/lean4:v4.35.0", target, &[], None);
+                            compute_shard_key_with_args("leanprover/lean4:v4.36.0", target, &[], None);
                         assert!(
                             store
                                 .batch_get_theorem_shards(&[key], "trusted")?
@@ -1383,7 +1383,7 @@ theorem good : Witness.value = 7 := rfl
         let dir =
             std::env::temp_dir().join(format!("decl_blocker1_cas_{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"fixture\"\n[[lean_lib]]\nname = \"Poison\"\n",
@@ -1470,7 +1470,7 @@ theorem good : Witness.value = 7 := rfl
                 .iter()
                 .find(|s| s.decl_name() == "z_proof_final")
                 .unwrap();
-            let key = compute_shard_key_with_args("leanprover/lean4:v4.35.0", target, &[], None);
+            let key = compute_shard_key_with_args("leanprover/lean4:v4.36.0", target, &[], None);
             assert!(
                 store
                     .batch_get_theorem_shards(&[key], "trusted")?
@@ -1509,7 +1509,7 @@ theorem good : Witness.value = 7 := rfl
         let dir =
             std::env::temp_dir().join(format!("decl_blocker2_deps_{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"fixture\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -1627,7 +1627,7 @@ theorem good : Witness.value = 7 := rfl
             &big_store,
             &canon_dir,
             std::slice::from_ref(&canon_big),
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
         );
         let modified_big = big_src.replacen(
@@ -1699,7 +1699,7 @@ theorem good : Witness.value = 7 := rfl
             &big_store,
             &canon_dir,
             std::slice::from_ref(&canon_big),
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
         );
         let modified_unsafe_big = unsafe_big_src.replacen(
@@ -1731,7 +1731,7 @@ theorem good : Witness.value = 7 := rfl
         let dir =
             std::env::temp_dir().join(format!("decl_blocker3_sub_{}", crate::pack::next_tmp_id()));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"fixture\"\n[[lean_lib]]\nname = \"P\"\n",

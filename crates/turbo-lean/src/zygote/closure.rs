@@ -356,7 +356,7 @@ pub(super) fn olean_companion_paths(olean_path: &Path) -> [(&'static str, PathBu
 /// Canonical digest bytes of one `.olean` and its companions, the stat tuples they were read
 /// under, and its parsed direct imports (`None` when unreadable, unparseable or modified while
 /// read, so the closure cannot be proven complete).
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct OleanEntryDigest {
     pub(super) bytes: Vec<u8>,
     pub(super) stats: [Option<OleanFileStatSig>; 6],
@@ -461,17 +461,25 @@ pub(crate) fn is_toolchain_dir_match(dir: &Path, toolchain_lib: Option<&Path>) -
     }
 }
 
-pub(crate) fn is_resolved_toolchain_builtin(
+pub(crate) fn is_resolved_toolchain_builtin_with_githash(
     search_dirs: &[&Path],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
+    toolchain_githash: Option<&str>,
 ) -> bool {
     if !is_toolchain_builtin_prefix(mod_name) {
         return false;
     }
     if let Some(tc) = toolchain_lib.filter(|p| !p.as_os_str().is_empty()) {
-        let gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(tc);
-        return crate::module_builder::is_builtin_toolchain_module(tc, gh.as_deref(), mod_name);
+        let owned_gh;
+        let gh = match toolchain_githash.filter(|s| !s.trim().is_empty()) {
+            Some(g) => Some(g),
+            None => {
+                owned_gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(tc);
+                owned_gh.as_deref()
+            }
+        };
+        return crate::module_builder::is_builtin_toolchain_module(tc, gh, mod_name);
     }
     if !search_dirs.iter().copied().any(is_sysroot_lib_lean_dir) {
         return true;
@@ -481,9 +489,24 @@ pub(crate) fn is_resolved_toolchain_builtin(
         .copied()
         .filter(|d| is_sysroot_lib_lean_dir(d))
         .any(|d| {
-            let gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(d);
-            crate::module_builder::is_builtin_toolchain_module(d, gh.as_deref(), mod_name)
+            let owned_gh;
+            let gh = match toolchain_githash.filter(|s| !s.trim().is_empty()) {
+                Some(g) => Some(g),
+                None => {
+                    owned_gh = crate::module_builder::lean_githash_for_sysroot_lib_lean(d);
+                    owned_gh.as_deref()
+                }
+            };
+            crate::module_builder::is_builtin_toolchain_module(d, gh, mod_name)
         })
+}
+
+pub(crate) fn is_resolved_toolchain_builtin(
+    search_dirs: &[&Path],
+    mod_name: &str,
+    toolchain_lib: Option<&Path>,
+) -> bool {
+    is_resolved_toolchain_builtin_with_githash(search_dirs, mod_name, toolchain_lib, None)
 }
 
 /// Resolve `mod_name` along `search_dirs` the way Lean's `findOLean` (`findWithExt`) does:
@@ -491,10 +514,11 @@ pub(crate) fn is_resolved_toolchain_builtin(
 /// so a closure snapshot with one search root resolves every module exactly as the live
 /// search path did. `None` for a toolchain builtin no other directory shadows, or for a
 /// missing module.
-pub(crate) fn resolve_closure_module(
+pub(crate) fn resolve_closure_module_with_githash(
     search_dirs: &[&Path],
     mod_name: &str,
     toolchain_lib: Option<&Path>,
+    toolchain_githash: Option<&str>,
 ) -> Option<PathBuf> {
     let resolved = crate::module_builder::resolve_olean_along_search_dirs(search_dirs, mod_name);
     let rel = crate::module_builder::module_name_to_rel_slash(mod_name);
@@ -502,12 +526,24 @@ pub(crate) fn resolve_closure_module(
     let root = search_dirs
         .iter()
         .find(|d| d.join(pkg).is_dir() || d.join(format!("{pkg}.olean")).exists());
-    if is_resolved_toolchain_builtin(search_dirs, mod_name, toolchain_lib)
-        && root.is_none_or(|d| is_toolchain_dir_match(d, toolchain_lib))
+    if is_resolved_toolchain_builtin_with_githash(
+        search_dirs,
+        mod_name,
+        toolchain_lib,
+        toolchain_githash,
+    ) && root.is_none_or(|d| is_toolchain_dir_match(d, toolchain_lib))
     {
         return None;
     }
     resolved
+}
+
+pub(crate) fn resolve_closure_module(
+    search_dirs: &[&Path],
+    mod_name: &str,
+    toolchain_lib: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_closure_module_with_githash(search_dirs, mod_name, toolchain_lib, None)
 }
 
 pub(super) fn split_lean_path(lean_path: &str) -> Vec<&Path> {
@@ -759,27 +795,118 @@ pub(crate) fn wall_clock_ns() -> i128 {
         .unwrap_or(0)
 }
 
+/// Build-epoch-scoped memo for incremental audit closures.
+///
+/// Owned by a single build's audit worker thread and dropped when the build finishes.
+/// Reused live module digests and content-addressed blobs are re-validated via `symlink_metadata`
+/// (regular non-symlink file, exact stat tuple, `ctime_ns < epoch_fence`). Newly materialized
+/// snapshots still get independent read-only inodes (`FICLONE` or single-pass copy+hash+`fstat`)
+/// so sibling snapshots never perturb one another's `st_ctime` and `MaterializedClosure::binding()`
+/// invariants remain intact.
+#[derive(Default)]
+pub(crate) struct EpochAuditClosure {
+    verified_entries: std::collections::HashMap<(String, PathBuf), (OleanEntryDigest, i128)>,
+    verified_blobs: std::collections::HashMap<String, (PathBuf, OleanFileStatSig, i128)>,
+    blob_dir_fence: Option<i128>,
+}
+
+fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: i128) -> bool {
+    let check_slot = |path: &Path, expected: Option<OleanFileStatSig>| -> bool {
+        match expected {
+            Some(sig) => {
+                if sig.ctime_ns() >= fence {
+                    return false;
+                }
+                match fs::symlink_metadata(path) {
+                    Ok(meta) => {
+                        !meta.file_type().is_symlink()
+                            && meta.is_file()
+                            && OleanFileStatSig::from_meta(&meta) == sig
+                    }
+                    Err(_) => false,
+                }
+            }
+            None => match fs::symlink_metadata(path) {
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Ok(_) => false,
+            },
+        }
+    };
+    if !check_slot(olean_path, entry.stats[0]) {
+        return false;
+    }
+    for (idx, (_, comp)) in olean_companion_paths(olean_path).iter().enumerate() {
+        if !check_slot(comp, entry.stats[idx + 1]) {
+            return false;
+        }
+    }
+    true
+}
+
 impl ClosureSnapshot {
     /// Single pass: each module's entry is read once, and those same bytes feed both import
     /// discovery and the digest. Every entry is then re-read; if any changed meanwhile the
     /// closure was not stable and `complete` is `false`.
     pub(super) fn take(imports_csv: &str, lean_path: &str, toolchain_lib: Option<&Path>) -> Self {
+        Self::take_inner(imports_csv, lean_path, toolchain_lib, None)
+    }
+
+    /// Epoch-incremental variant of `ClosureSnapshot::take` for sequential build audit batches.
+    /// Modules already verified in `epoch` whose live `.olean` + companion stat tuples are
+    /// unchanged and strictly ordered before the epoch fence skip redundant pass-1/pass-2 reads.
+    pub(super) fn take_with_epoch(
+        imports_csv: &str,
+        lean_path: &str,
+        toolchain_lib: Option<&Path>,
+        epoch: &mut EpochAuditClosure,
+    ) -> Self {
+        Self::take_inner(imports_csv, lean_path, toolchain_lib, Some(epoch))
+    }
+
+    fn take_inner(
+        imports_csv: &str,
+        lean_path: &str,
+        toolchain_lib: Option<&Path>,
+        mut epoch: Option<&mut EpochAuditClosure>,
+    ) -> Self {
         let taken_at_ns = wall_clock_ns();
         let canon_tc = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
         let tc_ref = canon_tc.as_deref().or(toolchain_lib);
         let search_dirs = split_lean_path(lean_path);
+        let use_epoch = epoch.is_some() && !has_active_digest_test_hook();
         let mut worklist: Vec<String> = imports_csv
             .split(',')
             .filter_map(|m| parse_zygote_import_entry(m).map(|e| e.0))
             .collect();
         let mut entries = std::collections::BTreeMap::new();
+        let mut reused_mods: std::collections::HashMap<String, i128> =
+            std::collections::HashMap::new();
         let mut complete = true;
         while let Some(mod_name) = worklist.pop() {
             if entries.contains_key(&mod_name) {
                 continue;
             }
             let entry = resolve_closure_module(&search_dirs, &mod_name, tc_ref).map(|olean_path| {
-                let e = digest_olean_path_entry(&olean_path);
+                let cached = if use_epoch {
+                    epoch.as_deref().and_then(|ep| {
+                        ep.verified_entries
+                            .get(&(mod_name.clone(), olean_path.clone()))
+                            .and_then(|(cached_entry, fence)| {
+                                (cached_entry.deps.is_some()
+                                    && stat_olean_entry_matches(&olean_path, cached_entry, *fence))
+                                .then(|| (cached_entry.clone(), *fence))
+                            })
+                    })
+                } else {
+                    None
+                };
+                let e = match cached {
+                    Some((cached_entry, fence)) => {
+                        reused_mods.insert(mod_name.clone(), fence);
+                        cached_entry
+                    }
+                    None => digest_olean_path_entry(&olean_path),
+                };
                 match &e.deps {
                     Some(sub) => worklist.extend(sub.iter().cloned()),
                     None => complete = false,
@@ -838,13 +965,56 @@ impl ClosureSnapshot {
             match entry {
                 Some((olean_path, e)) => {
                     hasher.update(&e.bytes);
-                    complete &= digest_olean_path_entry(olean_path) == *e;
+                    let still_same = if let Some(&cached_fence) = reused_mods.get(mod_name) {
+                        stat_olean_entry_matches(olean_path, e, cached_fence)
+                    } else {
+                        digest_olean_path_entry(olean_path) == *e
+                    };
+                    complete &= still_same;
                 }
                 None if is_resolved_toolchain_builtin(&search_dirs, mod_name, tc_ref) => {
                     hasher.update(b"toolchain-builtin;");
                 }
                 None => {
                     hasher.update(b"missing;");
+                }
+            }
+        }
+        if complete && use_epoch {
+            if let Some(ep) = epoch.as_deref_mut() {
+                for (mod_name, entry) in &entries {
+                    if reused_mods.contains_key(mod_name) {
+                        continue;
+                    }
+                    if let Some((olean_path, e)) = entry {
+                        if e.deps.is_none() {
+                            continue;
+                        }
+                        let Some(main_sig) = e.stats[0] else {
+                            continue;
+                        };
+                        let Some(&dev_fence) = fences.get(&main_sig.dev) else {
+                            continue;
+                        };
+                        let all_ordered = e.stats.iter().flatten().all(|s| {
+                            fences
+                                .get(&s.dev)
+                                .is_some_and(|&f| s.ctime_ns() < f)
+                        });
+                        if all_ordered {
+                            let min_fence = e
+                                .stats
+                                .iter()
+                                .flatten()
+                                .filter_map(|s| fences.get(&s.dev).copied())
+                                .min()
+                                .unwrap_or(dev_fence);
+                            ep.verified_entries.insert(
+                                (mod_name.clone(), olean_path.clone()),
+                                (e.clone(), min_fence),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -869,6 +1039,23 @@ impl ClosureSnapshot {
         }
         run_digest_test_hook("closure_materialize");
         match materialize_closure(&self.entries, toolchain_lib) {
+            Ok(m) => self.materialized = Some(m),
+            Err(SnapshotError::Changed) => self.materialize_changed = true,
+            Err(SnapshotError::Io) => {}
+        }
+    }
+
+    /// Epoch-incremental variant of `ClosureSnapshot::materialize`.
+    pub(super) fn materialize_with_epoch(
+        &mut self,
+        toolchain_lib: Option<&Path>,
+        epoch: &mut EpochAuditClosure,
+    ) {
+        if !self.complete {
+            return;
+        }
+        run_digest_test_hook("closure_materialize");
+        match materialize_closure_with_epoch(&self.entries, toolchain_lib, epoch) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
             Err(SnapshotError::Io) => {}
@@ -1267,6 +1454,17 @@ pub(super) fn stat_snapshot_ancestors(
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn snapshot_ancestors_still_match(
+    before: &[SnapshotAncestorSig],
+    after: &[SnapshotAncestorSig],
+) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after.iter()).all(|(b, a)| {
+            b.0 == a.0 && b.1 == a.1 && b.2 == a.2 && b.5 == a.5 && (!b.5 || b.3 == a.3)
+        })
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn open_pinned_snapshot_dir(
     dir: &Path,
     expected_root_sig: &OleanFileStatSig,
@@ -1386,6 +1584,22 @@ pub(crate) fn purge_snapshot_dir(dir: &Path) {
 pub(super) fn materialize_closure(
     entries: &std::collections::BTreeMap<String, Option<(PathBuf, OleanEntryDigest)>>,
     toolchain_lib: Option<&Path>,
+) -> Result<MaterializedClosure, SnapshotError> {
+    materialize_closure_inner(entries, toolchain_lib, None)
+}
+
+pub(super) fn materialize_closure_with_epoch(
+    entries: &std::collections::BTreeMap<String, Option<(PathBuf, OleanEntryDigest)>>,
+    toolchain_lib: Option<&Path>,
+    epoch: &mut EpochAuditClosure,
+) -> Result<MaterializedClosure, SnapshotError> {
+    materialize_closure_inner(entries, toolchain_lib, Some(epoch))
+}
+
+fn materialize_closure_inner(
+    entries: &std::collections::BTreeMap<String, Option<(PathBuf, OleanEntryDigest)>>,
+    toolchain_lib: Option<&Path>,
+    mut epoch: Option<&mut EpochAuditClosure>,
 ) -> Result<MaterializedClosure, SnapshotError> {
     let toolchain_lib = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
     // (relative name, expected hash or absent, source path)
@@ -1509,7 +1723,10 @@ pub(super) fn materialize_closure(
         let (dir_fd, dir_dev_ino) = {
             let (_, root_sig) = verified_dirs.last().ok_or(SnapshotError::Changed)?;
             let (fd, dev_ino) = open_pinned_snapshot_dir(&dir, root_sig)?;
-            if stat_snapshot_ancestors(&dir, canon_cache_base)? != ancestors {
+            if !snapshot_ancestors_still_match(
+                &ancestors,
+                &stat_snapshot_ancestors(&dir, canon_cache_base)?,
+            ) {
                 return Err(SnapshotError::Changed);
             }
             (fd, dev_ino)
@@ -1565,7 +1782,9 @@ pub(super) fn materialize_closure(
         purge_snapshot_dir(&dir);
     }
     let blobs = ensure_private_dir(&root.join(CLOSURE_BLOB_DIR))?;
+    let use_epoch_fastpath = epoch.is_some() && !has_active_digest_test_hook();
     let tmp = root.join(format!(".tmp-{}-{}", std::process::id(), next_tmp_id()));
+    let mut preverified_sigs: Option<std::collections::HashMap<PathBuf, OleanFileStatSig>> = None;
     let built = (|| -> Result<(), SnapshotError> {
         #[cfg(unix)]
         {
@@ -1599,6 +1818,123 @@ pub(super) fn materialize_closure(
             }
             #[cfg(not(unix))]
             fs::create_dir_all(&parent)?;
+        }
+        if use_epoch_fastpath {
+            // Resolve/populate epoch-verified blobs first so the parallel copy+hash stage
+            // never re-reads already-verified blobs or takes locks.
+            let ep = epoch.as_deref_mut().expect("use_epoch_fastpath requires epoch");
+            let mut resolved_blobs: Vec<(PathBuf, Option<OleanFileStatSig>)> =
+                Vec::with_capacity(copy_jobs.len());
+            let mut newly_verified: Vec<(String, PathBuf, OleanFileStatSig)> = Vec::new();
+            for &(_, hash, src, _) in &copy_jobs {
+                let hit = ep.verified_blobs.get(hash).and_then(|(p, sig, fence)| {
+                    if sig.ctime_ns() >= *fence {
+                        return None;
+                    }
+                    let meta = fs::symlink_metadata(p).ok()?;
+                    (!meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && meta.permissions().readonly()
+                        && OleanFileStatSig::from_meta(&meta) == *sig)
+                    .then(|| (p.clone(), Some(*sig)))
+                });
+                if let Some(found) = hit {
+                    resolved_blobs.push(found);
+                } else {
+                    let blob = ensure_closure_blob(&blobs, hash, src)?;
+                    let sig_opt = fs::symlink_metadata(&blob).ok().and_then(|meta| {
+                        (!meta.file_type().is_symlink()
+                            && meta.is_file()
+                            && meta.permissions().readonly())
+                        .then(|| OleanFileStatSig::from_meta(&meta))
+                    });
+                    if let Some(sig) = sig_opt {
+                        newly_verified.push((hash.to_string(), blob.clone(), sig));
+                    }
+                    resolved_blobs.push((blob, None));
+                }
+            }
+            if !newly_verified.is_empty() {
+                let newest_blob_ctime = newly_verified
+                    .iter()
+                    .map(|(_, _, s)| s.ctime_ns())
+                    .max()
+                    .unwrap_or(i128::MIN);
+                let fence = match ep.blob_dir_fence {
+                    Some(f) if f > newest_blob_ctime => Some(f),
+                    _ => fence_after_in(&blobs, newest_blob_ctime),
+                };
+                if let Some(f) = fence {
+                    ep.blob_dir_fence = Some(f);
+                    for (h, p, s) in newly_verified {
+                        if s.ctime_ns() < f {
+                            ep.verified_blobs.insert(h, (p, s, f));
+                        }
+                    }
+                }
+            }
+            let par_workers = if copy_jobs.len() >= 16 {
+                std::thread::available_parallelism()
+                    .map(|n| n.get().min(8))
+                    .unwrap_or(4)
+                    .min(copy_jobs.len())
+            } else {
+                1
+            };
+            let slots: Vec<std::sync::Mutex<Option<Result<OleanFileStatSig, SnapshotError>>>> =
+                (0..copy_jobs.len())
+                    .map(|_| std::sync::Mutex::new(None))
+                    .collect();
+            if par_workers <= 1 {
+                for (idx, (_, hash, _, dst)) in copy_jobs.iter().enumerate() {
+                    let (ref blob, blob_sig) = resolved_blobs[idx];
+                    let res = copy_and_verify_snapshot_blob(blob, blob_sig, hash, dst);
+                    if let Err(e) = res {
+                        return Err(e);
+                    }
+                    if let Ok(mut g) = slots[idx].lock() {
+                        *g = Some(res);
+                    }
+                }
+            } else {
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let aborted = std::sync::atomic::AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    for _ in 0..par_workers {
+                        s.spawn(|| loop {
+                            if aborted.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            let idx =
+                                next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= copy_jobs.len() {
+                                break;
+                            }
+                            let (_, hash, _, ref dst) = copy_jobs[idx];
+                            let (ref blob, blob_sig) = resolved_blobs[idx];
+                            let res = copy_and_verify_snapshot_blob(blob, blob_sig, hash, dst);
+                            if res.is_err() {
+                                aborted.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Ok(mut g) = slots[idx].lock() {
+                                *g = Some(res);
+                            }
+                        });
+                    }
+                });
+            }
+            let mut sig_map = std::collections::HashMap::with_capacity(copy_jobs.len());
+            for (idx, (rel, _, _, _)) in copy_jobs.iter().enumerate() {
+                match slots[idx].lock().ok().and_then(|mut g| g.take()) {
+                    Some(Ok(sig)) => {
+                        sig_map.insert((*rel).to_path_buf(), sig);
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(SnapshotError::Changed),
+                }
+            }
+            preverified_sigs = Some(sig_map);
+            return Ok(());
         }
         let par_workers = if copy_jobs.len() >= 32 && !has_active_digest_test_hook() {
             std::thread::available_parallelism()
@@ -1649,23 +1985,73 @@ pub(super) fn materialize_closure(
         purge_snapshot_dir(&tmp);
         return Err(e);
     }
-    let verified_files = match fs::rename(&tmp, &dir) {
-        Ok(()) => verify(&dir),
+    let verify_preverified = |dir: &Path,
+                              sigs: &std::collections::HashMap<PathBuf, OleanFileStatSig>|
+     -> Result<Vec<(PathBuf, OleanFileStatSig)>, SnapshotError> {
+        let mut verified = Vec::with_capacity(files.len());
+        for (rel, hash, _) in &files {
+            let path = dir.join(rel);
+            match hash {
+                Some(_) => {
+                    let Some(&expected_sig) = sigs.get(rel) else {
+                        return Err(SnapshotError::Changed);
+                    };
+                    let meta = fs::symlink_metadata(&path).map_err(|_| SnapshotError::Changed)?;
+                    if meta.file_type().is_symlink()
+                        || !meta.is_file()
+                        || !meta.permissions().readonly()
+                        || OleanFileStatSig::from_meta(&meta) != expected_sig
+                    {
+                        return Err(SnapshotError::Changed);
+                    }
+                    verified.push((path, expected_sig));
+                }
+                None => match fs::symlink_metadata(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return Err(SnapshotError::Changed),
+                },
+            }
+        }
+        Ok(verified)
+    };
+    let (verified_dirs, verified_files) = match fs::rename(&tmp, &dir) {
+        Ok(()) => {
+            if let Some(ref sigs) = preverified_sigs {
+                let res = seal_and_stat_snapshot_dirs(&dir)
+                    .and_then(|vd| verify_preverified(&dir, sigs).map(|vf| (vd, vf)));
+                match res {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        purge_snapshot_dir(&dir);
+                        return Err(e);
+                    }
+                }
+            } else {
+                match verify(&dir)
+                    .and_then(|vf| seal_and_stat_snapshot_dirs(&dir).map(|vd| (vd, vf)))
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        purge_snapshot_dir(&dir);
+                        return Err(e);
+                    }
+                }
+            }
+        }
         Err(_) => {
             // Published concurrently by another request: use that one if it verifies.
             purge_snapshot_dir(&tmp);
-            verify(&dir)
+            match verify(&dir)
+                .and_then(|vf| seal_and_stat_snapshot_dirs(&dir).map(|vd| (vd, vf)))
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    purge_snapshot_dir(&dir);
+                    return Err(e);
+                }
+            }
         }
     };
-    let (verified_dirs, verified_files) =
-        match verified_files.and_then(|vf| seal_and_stat_snapshot_dirs(&dir).map(|vd| (vd, vf))) {
-            Ok(pair) => pair,
-            Err(e) => {
-                // A source changed between the scan and the link/copy: this name is not ours.
-                purge_snapshot_dir(&dir);
-                return Err(e);
-            }
-        };
     mark_closure_snapshot_used_in(&root, &label)?;
     collect_closure_snapshots(&root, &label);
     finish(verified_dirs, verified_files)
@@ -1785,6 +2171,78 @@ pub(super) fn ensure_closure_blob(blobs: &Path, hash: &str, src: &Path) -> Resul
         let _ = fs::remove_file(&tmp);
     }
     res.map(|()| blob)
+}
+
+/// Single-pass copy+verify from a content-addressed `blob` into snapshot file `dst`.
+///
+/// On CoW Linux filesystems when `blob_epoch_sig` proves `blob` was already verified and sealed
+/// in this epoch, uses `FICLONE` with pre/post `fstat` invariance (zero byte read/write).
+/// Otherwise streams `blob` -> `dst` while computing BLAKE3 over the exact written bytes,
+/// verifies `expected_hash`, seals `dst` read-only through its open fd, and returns `dst`'s
+/// `fstat` tuple so post-rename verification only needs `lstat`.
+fn copy_and_verify_snapshot_blob(
+    blob: &Path,
+    blob_epoch_sig: Option<OleanFileStatSig>,
+    expected_hash: &str,
+    dst: &Path,
+) -> Result<OleanFileStatSig, SnapshotError> {
+    use std::io::{Read, Write};
+    let mut from = fs::File::open(blob).map_err(|_| SnapshotError::Changed)?;
+    let from_pre_meta = from.metadata().map_err(|_| SnapshotError::Changed)?;
+    if !from_pre_meta.is_file() {
+        return Err(SnapshotError::Changed);
+    }
+    let from_pre = OleanFileStatSig::from_meta(&from_pre_meta);
+    let mut to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
+    let mut cloned = false;
+    #[cfg(target_os = "linux")]
+    if blob_epoch_sig.is_some_and(|expected| expected == from_pre)
+        && from_pre_meta.permissions().readonly()
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::ioctl(to.as_raw_fd(), libc::FICLONE, from.as_raw_fd()) } == 0 {
+            let from_post_meta = from.metadata().map_err(|_| SnapshotError::Changed)?;
+            if OleanFileStatSig::from_meta(&from_post_meta) == from_pre {
+                cloned = true;
+            } else {
+                let _ = fs::remove_file(dst);
+                return Err(SnapshotError::Changed);
+            }
+        }
+    }
+    if !cloned {
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = from.read(&mut buf).map_err(|_| SnapshotError::Changed)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            to.write_all(&buf[..n])?;
+        }
+        if hasher.finalize().to_hex().as_str() != expected_hash {
+            drop(to);
+            let _ = fs::remove_file(dst);
+            return Err(SnapshotError::Changed);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        to.set_permissions(fs::Permissions::from_mode(0o400))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut perms = to.metadata()?.permissions();
+        perms.set_readonly(true);
+        to.set_permissions(perms)?;
+    }
+    let dst_sig = OleanFileStatSig::from_meta(&to.metadata()?);
+    Ok(dst_sig)
 }
 
 /// Copy `src` to a new file `dst`: a reflink (`FICLONE`) when the filesystem supports it,
@@ -2006,8 +2464,23 @@ pub(super) fn compute_lean_path_lake_inputs_digest(
             for part in effective_lean_path.split(':').filter(|p| !p.is_empty()) {
                 // Walk every ancestor without an arbitrary depth cap so deeply nested custom
                 // `buildDir` / `leanLibDir` layouts still resolve their enclosing package root.
+                // Skip Lake-managed dependencies under `<workspace>/.lake/packages/<dep>` when
+                // `<workspace>` itself has a Lake config: Lake builds dependencies under the
+                // enclosing workspace's toolchain (and `resolve_project_config(<workspace>)`
+                // already covers every `dep_pkg`), whereas treating `<dep>` as a standalone root
+                // evaluates `<dep>`'s own potentially-older `lean-toolchain` and custom targets.
                 for anc in Path::new(part).ancestors() {
                     if !crate::lake_build::has_lake_config(anc) {
+                        continue;
+                    }
+                    let is_managed_dep = anc
+                        .parent()
+                        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("packages"))
+                        .and_then(|p| p.parent())
+                        .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some(".lake"))
+                        .and_then(|p| p.parent())
+                        .is_some_and(crate::lake_build::has_lake_config);
+                    if is_managed_dep {
                         continue;
                     }
                     record_workspace(anc);
@@ -2235,7 +2708,7 @@ mod snapshot_tests {
             let dir = base.join(name);
             fs::create_dir_all(dir.join(".lake/build/lib/lean")).unwrap();
             fs::create_dir_all(dir.join("Data")).unwrap();
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
             fs::write(dir.join("lakefile.lean"), lakefile).unwrap();
             fs::write(dir.join("Data/a.sol"), sol).unwrap();
         }
@@ -2283,6 +2756,56 @@ mod snapshot_tests {
         assert_eq!(cwd_only, proj_only, "caller cwd fallback matches project dir");
         let (empty_lp, _) = digest("", &env_proj);
         assert_eq!(empty_lp, proj_only, "empty LEAN_PATH still names the project inputs");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lake_inputs_digest_skips_dot_lake_packages_dep_as_standalone_root() {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "turbo_zcl_managed_dep_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let root = base.join("root");
+        let dep = root.join(".lake/packages/old-dep");
+        fs::create_dir_all(root.join(".lake/build/lib/lean")).unwrap();
+        fs::create_dir_all(dep.join(".lake/build/lib/lean")).unwrap();
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
+        fs::write(
+            root.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage demo\ninput_dir smokeSources where\n  path := \"Data\"\n  filter := .extension \"sol\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.submodules `Smoke]\n  needs := #[smokeSources]\n",
+        )
+        .unwrap();
+        fs::write(root.join("Data/a.sol"), "contract Root {}").unwrap();
+        // Dependency inside `.lake/packages/` has an older/missing toolchain and an unmaterialized
+        // custom target that would fail closed if treated as a standalone root workspace.
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v0.0.0-nonexistent\n").unwrap();
+        fs::write(
+            dep.join("lakefile.lean"),
+            "import Lake\nopen Lake DSL\npackage olddep\ntarget shim_o pkg : System.FilePath := do\n  return pkg.buildDir / \"c\" / \"shim.o\"\n",
+        )
+        .unwrap();
+        let lp = format!(
+            "{}:{}",
+            root.join(".lake/build/lib/lean").display(),
+            dep.join(".lake/build/lib/lean").display()
+        );
+        crate::module_builder::reset_lake_inputs_tag_memo();
+        let (combined, uncacheable) =
+            compute_lean_path_lake_inputs_digest(&lp, &std::collections::HashMap::new());
+        assert!(
+            !uncacheable,
+            "Lake-managed dep under `.lake/packages/` must resolve to enclosing root: {combined}"
+        );
+        assert_eq!(
+            combined.split(',').filter(|s| !s.is_empty()).count(),
+            1,
+            "only enclosing root workspace tag should be recorded: {combined}"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2541,5 +3064,32 @@ mod snapshot_tests {
             "evicted snapshot's lock file must be unlinked before LOCK_EX release"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_ancestors_still_match_honors_check_ctime_flag() {
+        let base = vec![
+            (PathBuf::from("/tmp/cache/closure-realm/closure-snapshots"), 1, 10, 1000, true, false),
+            (PathBuf::from("/tmp/cache/closure-realm"), 1, 20, 2000, true, true),
+            (PathBuf::from("/tmp"), 1, 30, 3000, false, false),
+        ];
+        // Sibling snapshot publish in `closure-snapshots` or temp churn in `/tmp` advances their
+        // `ctime_ns` (and may toggle `has_subsec`) while keeping `(path, dev, ino)` intact.
+        let mut benign = base.clone();
+        benign[0].3 = 1500;
+        benign[2].3 = 3500;
+        benign[2].4 = true;
+        assert!(snapshot_ancestors_still_match(&base, &benign));
+
+        // Any `ctime_ns` advance on a `check_ctime == true` realm ancestor must still fail.
+        let mut realm_mutated = base.clone();
+        realm_mutated[1].3 = 2500;
+        assert!(!snapshot_ancestors_still_match(&base, &realm_mutated));
+
+        // Any inode swap on even a `check_ctime == false` ancestor must still fail.
+        let mut ino_swapped = base.clone();
+        ino_swapped[0].2 = 11;
+        assert!(!snapshot_ancestors_still_match(&base, &ino_swapped));
     }
 }

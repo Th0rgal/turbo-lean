@@ -134,7 +134,7 @@ fn real_binary_rejects_weakening_options_and_kernel_bypass_fixture() {
 fn stock_lake_sorry_options_keep_downstream_imports_fresh() {
     let project = std::env::temp_dir().join(format!("turbo_stock_sorry_{}", std::process::id()));
     fs::create_dir_all(project.join("Bad")).unwrap();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(project.join("Bad/Base.lean"), "theorem base : True := True.intro\n").unwrap();
     fs::write(project.join("Bad.lean"), "import Bad.Base\ntheorem good : True := base\n").unwrap();
     for key in ["warn.sorry", "weak.warn.sorry"] {
@@ -161,7 +161,7 @@ fn static_sorry_warnings_cannot_hide_sorry_from_verification() {
     let dir = std::env::temp_dir().join(format!("turbo_static_sorry_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let project = dir.as_path();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(project.join("Bad.lean"), "theorem bad : False := sorry\n").unwrap();
     fs::write(project.join("Main.lean"), "def main : IO Unit := pure ()\n").unwrap();
     for args in [vec!["init", "-q"], vec!["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "base"]] {
@@ -185,7 +185,7 @@ fn static_sorry_warnings_cannot_hide_sorry_from_verification() {
 fn verification_entrypoints_reject_options_on_unchanged_projects() {
     let project = std::env::temp_dir().join(format!("turbo_option_verify_{}", std::process::id()));
     fs::create_dir_all(&project).unwrap();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
         project.join("Bad.lean"),
         "theorem good : True := True.intro\n",
@@ -369,7 +369,7 @@ fn http_lean_args_fail_closed_on_every_endpoint() {
                 "shard_source": source, "coalesced_shard_source": source,
                 "decl": "uses_bad", "shard_key": "option-test",
                 "items": [{"decl_name": "uses_bad", "shard_key": "option-test"}],
-                "toolchain": "leanprover/lean4:v4.35.0", "lean_args": ["-DmaxHeartbeats=400000"]
+                "toolchain": "leanprover/lean4:v4.36.0", "lean_args": ["-DmaxHeartbeats=400000"]
             });
             let result = agent
                 .post(&format!("http://{addr}/{endpoint}"))
@@ -418,7 +418,7 @@ fn source_bypasses() -> [(&'static str, String); 2] {
 fn source_bypasses_never_certify_with_daemon_disabled() {
     let project = std::env::temp_dir().join(format!("turbo_source_options_{}", std::process::id()));
     fs::create_dir_all(&project).unwrap();
-    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    fs::write(project.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
     fs::write(
         project.join("lakefile.toml"),
         "name = \"source-options\"\ndefaultTargets = [\"Bad\"]\n[[lean_lib]]\nname = \"Bad\"\n",
@@ -560,7 +560,7 @@ fn http_stock_lean_fallback_rejects_source_bypasses() {
             .send_string(
                 &serde_json::json!({
                     "shard_source": source, "decl": decl, "shard_key": key,
-                    "toolchain": "leanprover/lean4:v4.35.0", "timeout_ms": 120000
+                    "toolchain": "leanprover/lean4:v4.36.0", "timeout_ms": 120000
                 })
                 .to_string(),
             );

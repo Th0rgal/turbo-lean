@@ -219,7 +219,7 @@ fn test_export_pack_filtered_zero_redundancy_delta() -> Result<()> {
 
     let b1 = store1.store_immutable_blob(b"olean-payload-1", "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease) =
-        store1.acquire_singleflight("act-1", "v4.35.0", "module_full", "trusted")?
+        store1.acquire_singleflight("act-1", "v4.36.0", "module_full", "trusted")?
     {
         store1.publish_action(
             &lease,
@@ -264,7 +264,7 @@ fn test_export_pack_filtered_zero_redundancy_delta() -> Result<()> {
 
     let b2 = store1.store_immutable_blob(b"shard-payload-222", "expr_shard", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease2) =
-        store1.acquire_singleflight("act-2", "v4.35.0", "theorem_shard", "trusted")?
+        store1.acquire_singleflight("act-2", "v4.36.0", "theorem_shard", "trusted")?
     {
         store1.publish_action(
             &lease2,
@@ -414,7 +414,7 @@ fn test_batch_pack_import_and_zero_copy_existing_blob_skip() -> Result<()> {
         blob_hashes.push((bh.clone(), payload.len() as u64));
         if let SingleflightOutcome::Leader(lease) = store_src.acquire_singleflight(
             &format!("batch-act-{}", i),
-            "v4.35.0",
+            "v4.36.0",
             "theorem_shard",
             "trusted",
         )? {
@@ -523,7 +523,7 @@ fn test_sync_push_http_zero_redundancy_delta_push() -> Result<()> {
         let bh = store_client.store_immutable_blob(&payload, "expr_shard", "trusted", 0)?;
         if let SingleflightOutcome::Leader(lease) = store_client.acquire_singleflight(
             &format!("push-act-{}", i),
-            "v4.35.0",
+            "v4.36.0",
             "theorem_shard",
             "trusted",
         )? {
@@ -586,7 +586,7 @@ fn test_check_shard_http_offload_and_cache_hit() -> Result<()> {
         stmt_hash: "stmt_1".into(),
         proof_hash: "proof_1".into(),
         expected_kernel_type_hash: None,
-        toolchain: "leanprover/lean4:v4.35.0".into(),
+        toolchain: "leanprover/lean4:v4.36.0".into(),
         lean_path: String::new(),
         skip_cas_lock: false,
         allowed_axioms: None,
@@ -620,7 +620,7 @@ fn test_check_shard_http_offload_and_cache_hit() -> Result<()> {
         stmt_hash: "stmt_bv".into(),
         proof_hash: "proof_bv".into(),
         expected_kernel_type_hash: None,
-        toolchain: "leanprover/lean4:v4.35.0".into(),
+        toolchain: "leanprover/lean4:v4.36.0".into(),
         lean_path: String::new(),
         skip_cas_lock: false,
         allowed_axioms: Some(Vec::new()),
@@ -702,7 +702,7 @@ fn test_check_shards_batch_http_offload() -> Result<()> {
         &items,
         coalesced_src,
         "trusted",
-        "leanprover/lean4:v4.35.0",
+        "leanprover/lean4:v4.36.0",
         "",
         &[],
     )?;
@@ -747,7 +747,7 @@ fn test_check_shards_batch_http_offload() -> Result<()> {
         &items,
         coalesced_src,
         "trusted",
-        "leanprover/lean4:v4.35.0",
+        "leanprover/lean4:v4.36.0",
         "",
         &[],
     )?;
@@ -777,7 +777,7 @@ fn test_check_shards_batch_http_offload() -> Result<()> {
         &partial_items,
         partial_fast_src,
         "trusted",
-        "leanprover/lean4:v4.35.0",
+        "leanprover/lean4:v4.36.0",
         "",
         &[],
     )?;
@@ -1027,7 +1027,7 @@ fn test_zygote_worker_in_memory_env_reuse() -> Result<()> {
         stmt_hash: stmt.into(),
         proof_hash: proof.into(),
         expected_kernel_type_hash: None,
-        toolchain: "leanprover/lean4:v4.35.0".into(),
+        toolchain: "leanprover/lean4:v4.36.0".into(),
         lean_path: iso_lp_str.clone(),
         skip_cas_lock: false,
         allowed_axioms: None,
@@ -1156,7 +1156,7 @@ fn test_local_daemon_request_rejects_named_sorry_target() -> Result<()> {
         stmt_hash: String::new(),
         proof_hash: String::new(),
         expected_kernel_type_hash: None,
-        toolchain: "leanprover/lean4:v4.35.0".into(),
+        toolchain: "leanprover/lean4:v4.36.0".into(),
         lean_path: String::new(),
         skip_cas_lock: true,
         allowed_axioms: None,
@@ -1191,7 +1191,7 @@ fn test_zygote_parallel_cross_file_shard_eval() -> Result<()> {
             stmt_hash: String::new(),
             proof_hash: String::new(),
             expected_kernel_type_hash: None,
-            toolchain: "leanprover/lean4:v4.35.0".into(),
+            toolchain: "leanprover/lean4:v4.36.0".into(),
             lean_path: iso_lp.to_string_lossy().to_string(),
             skip_cas_lock: true,
             allowed_axioms: None,
@@ -1389,7 +1389,7 @@ fn test_ed25519_signed_pack_trust_domain_isolation_and_non_downgrade() -> Result
     let payload = b"verified-shard-payload";
     let bh = store_src.store_immutable_blob(payload, "expr_shard", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease) =
-        store_src.acquire_singleflight("sig-act-1", "v4.35.0", "theorem_shard", "trusted")?
+        store_src.acquire_singleflight("sig-act-1", "v4.36.0", "theorem_shard", "trusted")?
     {
         store_src.publish_action(
             &lease,
@@ -1496,7 +1496,7 @@ fn test_configured_pubkey_honored_over_allow_unattested_and_trusted_promotion_re
     let good_bh = store_ut.store_immutable_blob(good_payload, "olean", "trusted", 0)?;
     let evil_bh = store_ut.store_immutable_blob(evil_payload, "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease) =
-        store_ut.acquire_singleflight("mod-act-promo", "v4.35.0", "module_unit", "trusted")?
+        store_ut.acquire_singleflight("mod-act-promo", "v4.36.0", "module_unit", "trusted")?
     {
         store_ut.publish_action(
             &lease,
@@ -1526,7 +1526,7 @@ fn test_configured_pubkey_honored_over_allow_unattested_and_trusted_promotion_re
     let good_bh_tr = store_tr.store_immutable_blob(good_payload, "olean", "trusted", 0)?;
     assert_eq!(good_bh, good_bh_tr);
     if let SingleflightOutcome::Leader(lease) =
-        store_tr.acquire_singleflight("mod-act-promo", "v4.35.0", "module_unit", "trusted")?
+        store_tr.acquire_singleflight("mod-act-promo", "v4.36.0", "module_unit", "trusted")?
     {
         store_tr.publish_action(
             &lease,
@@ -1730,7 +1730,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
     let bh_a = store_a.store_immutable_blob(pay_a, "olean", "trusted", 0)?;
     let bh_b = store_b.store_immutable_blob(pay_b, "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(l) =
-        store_a.acquire_singleflight("def-act-alpha", "v4.35.0", "module_unit", "trusted")?
+        store_a.acquire_singleflight("def-act-alpha", "v4.36.0", "module_unit", "trusted")?
     {
         store_a.publish_action(
             &l,
@@ -1747,7 +1747,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
         )?;
     }
     if let SingleflightOutcome::Leader(l) =
-        store_b.acquire_singleflight("def-act-bravo", "v4.35.0", "module_unit", "trusted")?
+        store_b.acquire_singleflight("def-act-bravo", "v4.36.0", "module_unit", "trusted")?
     {
         store_b.publish_action(
             &l,
@@ -1813,6 +1813,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
         ed25519_pubkey: None,
         ed25519_signature: None,
         replayed_oleans: Vec::new(),
+        base_attestation: None,
         blobs: vec![PackedBlob {
             blob_hash: missing_bh.clone(),
             kind: "olean".into(),
@@ -1822,7 +1823,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
         }],
         actions: vec![ActionRecord {
             action_key: "def-act-crashed-claim".into(),
-            toolchain_githash: "v4.35.0".into(),
+            toolchain_githash: "v4.36.0".into(),
             kind: "module_unit".into(),
             status: "completed".into(),
             fencing_token: 1,
@@ -2068,7 +2069,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
     let good_payload = b"verified-pack-export-olean-payload-".repeat(24);
     let bh = store_src.store_immutable_blob(&good_payload, "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(l) =
-        store_src.acquire_singleflight("exp-int-act-1", "v4.35.0", "module_unit", "trusted")?
+        store_src.acquire_singleflight("exp-int-act-1", "v4.36.0", "module_unit", "trusted")?
     {
         store_src.publish_action(
             &l,
@@ -2234,6 +2235,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         let staged = prestage_blobs_from_shared_cas(&iso_root, &iso_manifest);
         crate::db::clear_after_blob_verify_before_rename_hook();
@@ -2317,7 +2319,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
             created_at: 1,
             actions: vec![ActionRecord {
                 action_key: "act_post_restart_v3".to_string(),
-                toolchain_githash: "leanprover/lean4:v4.35.0".to_string(),
+                toolchain_githash: "leanprover/lean4:v4.36.0".to_string(),
                 kind: "check_shard".to_string(),
                 status: "completed".to_string(),
                 fencing_token: 1,
@@ -2362,6 +2364,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         let hdr_bytes = serde_json::to_vec(&restart_manifest)?;
         let mut v3_pack = Vec::with_capacity(16 + hdr_bytes.len());
@@ -2432,7 +2435,7 @@ fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() ->
         ed25519_signature: None,
         actions: vec![ActionRecord {
             action_key: "speed3-v1-act".into(),
-            toolchain_githash: "v4.35.0".into(),
+            toolchain_githash: "v4.36.0".into(),
             kind: "module_unit".into(),
             status: "done".into(),
             fencing_token: 1,
@@ -2456,6 +2459,7 @@ fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() ->
             data_hex_or_base64: Vec::new(),
         }],
         replayed_oleans: Vec::new(),
+        base_attestation: None,
     };
     {
         use ed25519_dalek::{Signer, SigningKey};
@@ -2503,7 +2507,7 @@ fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() ->
     let mut src_v2 = TurboStore::open(Some(&dir.join("src_v2")))?;
     let bh2 = src_v2.store_immutable_blob(payload, "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease) =
-        src_v2.acquire_singleflight("speed3-v2-act", "v4.35.0", "module_unit", "trusted")?
+        src_v2.acquire_singleflight("speed3-v2-act", "v4.36.0", "module_unit", "trusted")?
     {
         src_v2.publish_action(
             &lease,
@@ -2607,7 +2611,7 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
         ed25519_signature: None,
         actions: vec![ActionRecord {
             action_key: "speed3-mismatch-act".into(),
-            toolchain_githash: "v4.35.0".into(),
+            toolchain_githash: "v4.36.0".into(),
             kind: "module_unit".into(),
             status: "done".into(),
             fencing_token: 1,
@@ -2646,6 +2650,7 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
                 module_name: "Dep.WrongVer".into(),
             },
         ],
+        base_attestation: None,
     };
     sign_pack_manifest_ed25519(&mut manifest, sk_hex)?;
     let hdr = serde_json::to_vec(&manifest)?;
@@ -2712,7 +2717,7 @@ fn test_speed3_import_names_the_replay_attestations_it_skips() -> Result<()> {
         ed25519_signature: None,
         actions: vec![ActionRecord {
             action_key: "speed3-skip-note-act".into(),
-            toolchain_githash: "v4.35.0".into(),
+            toolchain_githash: "v4.36.0".into(),
             kind: "module_unit".into(),
             status: "done".into(),
             fencing_token: 1,
@@ -2758,6 +2763,7 @@ fn test_speed3_import_names_the_replay_attestations_it_skips() -> Result<()> {
                 module_name: "Dep.NewerVer".into(),
             },
         ],
+        base_attestation: None,
     };
     sign_pack_manifest_ed25519(&mut manifest, sk_hex)?;
     let hdr = serde_json::to_vec(&manifest)?;
@@ -2838,7 +2844,7 @@ fn test_uver7_migration_purges_locks_sidecars_and_pending_deferred_spools() -> R
     let bh = src_store.store_immutable_blob(payload, "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease) = src_store.acquire_singleflight(
         "pre-epoch-v7-action",
-        "v4.35.0",
+        "v4.36.0",
         "module_unit",
         "trusted",
     )? {
@@ -2974,7 +2980,7 @@ fn test_epoch_mismatch_and_same_epoch_locks_sidecars_and_spools() -> Result<()> 
     let payload = b"epoch-sidecar-blob";
     let bh = src.store_immutable_blob(payload, "olean", "trusted", 0)?;
     if let SingleflightOutcome::Leader(lease) =
-        src.acquire_singleflight("epoch-sidecar-act", "v4.35.0", "module_unit", "trusted")?
+        src.acquire_singleflight("epoch-sidecar-act", "v4.36.0", "module_unit", "trusted")?
     {
         src.publish_action(
             &lease,
@@ -3176,7 +3182,7 @@ fn test_cli_prefetched_prestage_import_refuses_cross_arch_nonportable() -> Resul
             created_at: 1,
             actions: vec![ActionRecord {
                 action_key: format!("cli_arch_guard_{label}"),
-                toolchain_githash: "leanprover/lean4:v4.35.0".into(),
+                toolchain_githash: "leanprover/lean4:v4.36.0".into(),
                 kind: "module_unit".into(),
                 status: "completed".into(),
                 fencing_token: 1,
@@ -3202,6 +3208,7 @@ fn test_cli_prefetched_prestage_import_refuses_cross_arch_nonportable() -> Resul
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         // v3 header-only pack: the payload is expected to already sit in CAS.
         let hdr = serde_json::to_vec(&manifest)?;
@@ -3313,7 +3320,7 @@ fn test_import_refuses_nonportable_blobs_from_other_arch() -> Result<()> {
         created_at: 1,
         actions: vec![ActionRecord {
             action_key: format!("arch_guard_act_{kind}_{host_arch}_{portable}"),
-            toolchain_githash: "leanprover/lean4:v4.35.0".into(),
+            toolchain_githash: "leanprover/lean4:v4.36.0".into(),
             kind: "module_unit".into(),
             status: "completed".into(),
             fencing_token: 1,
@@ -3339,6 +3346,7 @@ fn test_import_refuses_nonportable_blobs_from_other_arch() -> Result<()> {
         ed25519_pubkey: None,
         ed25519_signature: None,
         replayed_oleans: Vec::new(),
+        base_attestation: None,
     };
     let mk_stream = |m: &PackManifest| -> Vec<u8> {
         let hdr = serde_json::to_vec(m).unwrap();

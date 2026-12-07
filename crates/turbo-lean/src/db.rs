@@ -2297,6 +2297,7 @@ impl TurboStore {
             params![action_key],
         )?;
         tx.commit()?;
+        crate::pack::invalidate_imported_pack_attestations_durable(&self.root)?;
         Ok(())
     }
 
@@ -4774,6 +4775,9 @@ impl TurboStore {
             }
             Self::unlock_singleflights(guards);
         }
+        if evicted_actions > 0 || unlinked_blobs > 0 || superseded_evicted > 0 {
+            crate::pack::invalidate_imported_pack_attestations_durable(&self.root)?;
+        }
         drop(gc_guard);
 
         let reaped_zygote_workers = if cfg!(test) || max_reclaimable_bytes > 0 {
@@ -6138,6 +6142,29 @@ pub(crate) fn read_cas_blob_verified(
 /// uncompressed length (`expected_len`) and its BLAKE3 digest (`expected_hash`), transparently
 /// decompressing cold `TLZ1` blobs.
 pub(crate) fn probe_blob_digest(path: &Path, expected_hash: &str, expected_len: u64) -> BlobDisk {
+    // Fast path for immutable read-only (`0444`) uncompressed CAS blobs via the unified
+    // stat+sample_key per-file hash cache (`file_hash_v1`). Symlinks, writable files, torn sizes,
+    // and compressed `TLZ1` blobs always fall through to full open+verify below.
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
+    if let Ok(sym_meta) = fs::symlink_metadata(path) {
+        if !sym_meta.file_type().is_symlink() && sym_meta.file_type().is_file() {
+            #[cfg(unix)]
+            let ro_ok = (sym_meta.permissions().mode() & 0o222) == 0;
+            #[cfg(not(unix))]
+            let ro_ok = true;
+            if ro_ok && sym_meta.len() == expected_len {
+                let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&sym_meta);
+                if let Some(hit) = crate::module_builder::lookup_cached_artifact_file_hash(
+                    path, cur_sig, false, allow_shm,
+                ) {
+                    if blake3::Hash::from(hit.blake3).to_hex().as_str() == expected_hash {
+                        return BlobDisk::Intact;
+                    }
+                }
+            }
+        }
+    }
+    let read_started_ns = crate::zygote::wall_clock_ns();
     let (mut f, meta) = match open_regular_nofollow(path) {
         Ok(pair) => pair,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BlobDisk::Missing,
@@ -6147,12 +6174,43 @@ pub(crate) fn probe_blob_digest(path: &Path, expected_hash: &str, expected_len: 
     if (meta.permissions().mode() & 0o222) != 0 {
         return BlobDisk::Torn;
     }
+    let fd_pre = crate::zygote::OleanFileStatSig::from_meta(&meta);
     let mut buf = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
     if f.read_to_end(&mut buf).is_err() {
         return BlobDisk::Torn;
     }
-    if buf.len() as u64 == expected_len && blake3::hash(&buf).to_hex().as_str() == expected_hash {
-        return BlobDisk::Intact;
+    if buf.len() as u64 == expected_len {
+        let digest = blake3::hash(&buf);
+        if digest.to_hex().as_str() == expected_hash {
+            if let Ok(post_meta) = f.metadata() {
+                let fd_post = crate::zygote::OleanFileStatSig::from_meta(&post_meta);
+                if fd_pre == fd_post {
+                    if let Some(canon_bytes) = crate::module_builder::canon_artifact_path_bytes(path)
+                    {
+                        crate::module_builder::store_cached_artifact_file_hash(
+                            path,
+                            crate::module_builder::CachedArtifactFileHash {
+                                canon_path_bytes: canon_bytes,
+                                stat: fd_post,
+                                blake3: *digest.as_bytes(),
+                                lake_hash: 0,
+                                olean_magic_ok: buf.len() >= 32 && buf.starts_with(b"olean"),
+                                olean_imports: None,
+                                sample_key: Some(
+                                    crate::module_builder::compute_single_file_sample_key_bytes(
+                                        &buf,
+                                    ),
+                                ),
+                                epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                            },
+                            read_started_ns,
+                            allow_shm,
+                        );
+                    }
+                }
+            }
+            return BlobDisk::Intact;
+        }
     }
     if buf.len() >= 12 && &buf[..4] == b"TLZ1" {
         let hdr_len = u64::from_le_bytes(buf[4..12].try_into().unwrap());
@@ -7011,7 +7069,7 @@ mod tests {
         fs::create_dir_all(&proj_dir)?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(proj_dir.join("lakefile.lean"), "import Lake\n")?;
         fs::write(proj_dir.join("lake-manifest.json"), "{}\n")?;
@@ -7058,7 +7116,7 @@ mod tests {
                 15i64,
             ),
         ];
-        store.batch_publish_theorem_shards("leanprover/lean4:v4.35.0", "trusted", &items)?;
+        store.batch_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &items)?;
 
         let query_keys = vec![
             "shard_key_alpha".to_string(),
@@ -7146,7 +7204,7 @@ mod tests {
                 (k.clone(), format!("thm_{k}"), receipt.into_bytes(), 1i64)
             })
             .collect();
-        store.batch_publish_theorem_shards("leanprover/lean4:v4.35.0", "trusted", &items)?;
+        store.batch_publish_theorem_shards("leanprover/lean4:v4.36.0", "trusted", &items)?;
         let counts = || -> rusqlite::Result<Vec<i64>> {
             keys.iter()
                 .map(|k| {
@@ -7342,7 +7400,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp_dir);
         let mut store_leader = TurboStore::open(Some(&tmp_dir))?;
         let action_key = "thm_singleflight_key_1";
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lease =
             match store_leader.acquire_singleflight(action_key, tc, "theorem_shard", "trusted")? {
                 SingleflightOutcome::Leader(l) => l,
@@ -7666,7 +7724,7 @@ mod tests {
         )];
         client_store.prestage_theorem_shard_blobs(&inflight_items)?;
         client_store.begin_inflight_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &inflight_items,
         )?;
@@ -7681,7 +7739,7 @@ mod tests {
             3i64,
         )];
         concurrent_writer.batch_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &writer_items,
         )?;
@@ -7697,7 +7755,7 @@ mod tests {
             2i64,
         )];
         rollback_store.begin_inflight_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &rollback_items,
         )?;
@@ -7723,7 +7781,7 @@ mod tests {
             5i64,
         )];
         client_store.begin_inflight_publish_theorem_shards(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "trusted",
             &auto_rollback_items,
         )?;
@@ -8239,6 +8297,7 @@ mod tests {
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         DURABILITY_HOOK.with(|h| {
             *h.borrow_mut() = Some(std::sync::Arc::new(|f| {
@@ -8342,7 +8401,7 @@ mod tests {
         let isolated_fast_staging = dir.join("isolated_fast_staging");
         let _staging_guard = StagingEnvGuard(std::env::var_os("TURBO_LEAN_STAGING_DIR"));
         std::env::set_var("TURBO_LEAN_STAGING_DIR", &isolated_fast_staging);
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         // 1. Completed action whose singleflight lock is currently held by a peer (e.g. follower
         // upgrading or publisher re-running): GC must skip evicting both the row and its blobs,
@@ -8744,7 +8803,7 @@ mod tests {
     fn test_action_and_shard_cache_hits_verify_blob_digest_and_reject_mismatched_writes(
     ) -> Result<()> {
         let (dir, mut store) = tmp_store("digest_gate_and_checked_write")?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         // 1. `write_blob_atomic` and `ensure_blob_file` reject payloads whose BLAKE3 digest
         //    does not match `hash`, without leaving a file at `dest`.
@@ -8896,7 +8955,7 @@ mod tests {
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let (dir, mut store) = tmp_store("cross_dev_and_fd_bound_install")?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         let valid_bytes = b"cross-device-and-fd-bound-olean-payload-".repeat(32);
         let bh = store.store_immutable_blob(&valid_bytes, "olean", "trusted", 0)?;

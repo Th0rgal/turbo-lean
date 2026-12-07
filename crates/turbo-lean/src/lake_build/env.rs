@@ -50,7 +50,7 @@ pub(crate) fn detect_toolchain(project_dir: &Path) -> String {
     if let Ok(s) = fs::read_to_string(&root_tc) {
         return s.trim().to_string();
     }
-    "leanprover/lean4:v4.35.0".to_string()
+    "leanprover/lean4:v4.36.0".to_string()
 }
 
 pub(crate) fn spawn_lake_env(project_dir: &Path) -> Result<HashMap<String, String>> {
@@ -817,6 +817,7 @@ pub(crate) fn compute_shard_key_with_args(
         ("impl_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         ("ffi", "TURBO_LEAN_ALLOWED_FFI"),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+        ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();

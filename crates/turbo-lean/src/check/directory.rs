@@ -175,6 +175,7 @@ pub(super) fn check_directory(
             true,
             remote_http,
             true,
+            None,
         );
         if sf_res.is_err() && allow_sorry {
             crate::lake_build::purge_sorry_artifacts_after_allow_sorry_failure(
