@@ -953,6 +953,7 @@ pub fn run_build_command(
                         "modules_cached": build_report.modules_cached,
                         "shards_seeded": seeded_shards,
                         "config_digest": build_report.config_digest,
+                        "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest,
                         "elapsed_ms": dur_ms
                     }))?
                 );
@@ -1293,6 +1294,7 @@ pub fn run_build_command(
                         "modules_compiled": build_report.modules_compiled,
                         "modules_cached": build_report.modules_cached,
                         "config_digest": build_report.config_digest,
+                        "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest,
                         "elapsed_ms": dur_ms
                     }))?
                 );

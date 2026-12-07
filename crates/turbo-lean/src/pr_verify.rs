@@ -5129,7 +5129,7 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt) = if let Some(outputs) = cached_outputs {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(outputs) = cached_outputs {
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
@@ -5150,7 +5150,7 @@ pub fn run_ci_verify_command(
         } else {
             None
         };
-        ("cache_hit(coalesced=false)".to_string(), resolved_env)
+        ("cache_hit(coalesced=false)".to_string(), resolved_env, None)
     } else {
         let oleans_up_to_date = !is_untrusted
             && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
@@ -5195,8 +5195,9 @@ pub fn run_ci_verify_command(
             }
         };
 
+        let mut ci_transitive_csimp_posture: Option<String> = None;
         if let Some(hit_status) = singleflight_hit_status {
-            (hit_status, None)
+            (hit_status, None, None)
         } else {
             if !oleans_up_to_date {
                 let build_rep = crate::module_builder::build_project_modules_native(
@@ -5211,6 +5212,7 @@ pub fn run_ci_verify_command(
                 )
                 .context("CI native module build failed")?;
                 bwrap_used = Some(build_rep.bwrap_used);
+                ci_transitive_csimp_posture = build_rep.transitive_csimp_posture_digest;
             }
             if !is_untrusted {
                 ensure_project_and_imported_oleans_replayed_in_store(
@@ -5271,7 +5273,7 @@ pub fn run_ci_verify_command(
                 )?;
                 drop(_pub_guard);
             }
-            ("built_and_verified".to_string(), resolved_env)
+            ("built_and_verified".to_string(), resolved_env, ci_transitive_csimp_posture)
         }
     };
 
@@ -5316,6 +5318,17 @@ pub fn run_ci_verify_command(
         0,
         per_file_interfaces,
     );
+    let resolved_ci_csimp_posture = match ci_build_csimp_posture {
+        Some(p) => Some(p),
+        None => crate::zygote::compute_project_transitive_csimp_posture_digest(
+            store,
+            &canon_dir,
+            is_untrusted,
+        )?,
+    };
+    if let Some(ref posture) = resolved_ci_csimp_posture {
+        ver_receipt.bind_transitive_csimp_posture(posture)?;
+    }
     if csimp_policy_nonempty {
         let csimp_policy = crate::splitter::normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
         let stmt_rep = built_kernel_statement_report_bound(
@@ -5333,6 +5346,9 @@ pub fn run_ci_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
+    let ci_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+        ver_receipt.transitive_csimp_posture_digest.as_deref(),
+    );
 
     let elapsed_ms = t0.elapsed().as_millis();
     let mut telemetry_json = serde_json::json!({
@@ -5380,6 +5396,8 @@ pub fn run_ci_verify_command(
             "interface_hash": interface_hash,
             "receipt_blake3": ver_receipt.receipt_blake3,
             "receipt_path": receipt.as_ref().map(|p| p.display().to_string()),
+            "transitive_csimp_posture_digest": ver_receipt.transitive_csimp_posture_digest,
+            "kernel_policy_digest": ci_kernel_policy_digest,
             "files_audited": total_files,
             "files_checked": total_files,
             "theorem_shards": total_shards,
@@ -15135,6 +15153,13 @@ pub fn run_pr_verify_command(
 
     let mut ver_receipt =
         build_pr_verification_receipt(&mode, &kernel_prov, &base, &classification);
+    if let Some(ref posture) = crate::zygote::compute_project_transitive_csimp_posture_digest(
+        store,
+        &canon_dir,
+        is_untrusted,
+    )? {
+        ver_receipt.bind_transitive_csimp_posture(posture)?;
+    }
     if !base_policy.csimp.is_empty() {
         ver_receipt.bind_active_csimp(&base_policy.csimp, &active_csimp_entries)?;
     }
@@ -15154,6 +15179,9 @@ pub fn run_pr_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
+    let pr_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+        ver_receipt.transitive_csimp_posture_digest.as_deref(),
+    );
 
     let dirty_cone_theorems =
         classification.proof_edited_theorems.len() + classification.statement_edited_theorems.len();
@@ -15218,6 +15246,8 @@ pub fn run_pr_verify_command(
             "interface_hash": classification.current_interface_hash,
             "receipt_blake3": ver_receipt.receipt_blake3,
             "receipt_path": receipt.as_ref().map(|p| p.display().to_string()),
+            "transitive_csimp_posture_digest": ver_receipt.transitive_csimp_posture_digest,
+            "kernel_policy_digest": pr_kernel_policy_digest,
             "total_files": classification.total_files,
             "modified_files": classification.modified_files,
             "altered_interface_files": classification.altered_interface_files,

@@ -40,6 +40,10 @@ pub struct VerificationReceipt {
     pub action_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_csimp_digest: Option<String>,
+    /// Canonical BLAKE3 digest of the transitive compiled-import `@[csimp]` / `local csimp`
+    /// posture (`G1` Stage B), bound into `receipt_blake3` when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transitive_csimp_posture_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_diff: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +284,19 @@ fn bind_active_csimp_digest(legacy_hash: &str, digest: Option<&str>) -> String {
     h.finalize().to_hex().to_string()
 }
 
+fn bind_transitive_csimp_posture_digest(base_hash: &str, posture_digest: Option<&str>) -> String {
+    let Some(posture_digest) = posture_digest else {
+        return base_hash.to_owned();
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-receipt-transitive-csimp-posture-v1\n");
+    for value in [base_hash, posture_digest] {
+        h.update(&(value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
 fn bind_statement_diff_metadata(
     base_hash: &str,
     statement_diff: Option<&str>,
@@ -369,8 +386,12 @@ fn bind_con_leche_bin_digest(base_hash: &str, bin_digest: Option<&str>) -> Strin
 }
 
 impl VerificationReceipt {
-    fn base_receipt_hash_with_csimp(&self, active_csimp_digest: Option<&str>) -> String {
-        match self.schema_version {
+    fn base_receipt_hash_with_csimp(
+        &self,
+        active_csimp_digest: Option<&str>,
+        transitive_csimp_posture_digest: Option<&str>,
+    ) -> String {
+        let with_active = match self.schema_version {
             1 => bind_active_csimp_digest(
                 &compute_receipt_blake3_v1(
                     self.schema_version,
@@ -401,7 +422,8 @@ impl VerificationReceipt {
                 );
                 bind_con_leche_bin_digest(&base, self.con_leche_bin_digest.as_deref())
             }
-        }
+        };
+        bind_transitive_csimp_posture_digest(&with_active, transitive_csimp_posture_digest)
     }
 
     /// Bind observed entries before signing. A changed digest invalidates any old
@@ -411,9 +433,25 @@ impl VerificationReceipt {
         policy: &[String],
         entries: &[(String, String, String)],
     ) -> Result<()> {
+        let posture = self.transitive_csimp_posture_digest.clone();
+        self.bind_active_csimp_with_posture(policy, entries, posture.as_deref())
+    }
+
+    /// Bind both active allowlist/entries and a transitive compiled-import `csimp` posture digest
+    /// (`G1` Stage B) into `receipt_blake3` before signing.
+    pub fn bind_active_csimp_with_posture(
+        &mut self,
+        policy: &[String],
+        entries: &[(String, String, String)],
+        transitive_posture_digest: Option<&str>,
+    ) -> Result<()> {
         verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
+        let norm_posture = match transitive_posture_digest {
+            Some(raw) => Some(crate::kernel::validate_transitive_csimp_posture_digest(raw)?.to_string()),
+            None => None,
+        };
         let digest = compute_active_csimp_digest(policy, entries);
-        let csimp_bound = self.base_receipt_hash_with_csimp(Some(&digest));
+        let csimp_bound = self.base_receipt_hash_with_csimp(Some(&digest), norm_posture.as_deref());
         let stmt_bound = bind_statement_diff_metadata(
             &csimp_bound,
             self.statement_diff.as_deref(),
@@ -426,6 +464,35 @@ impl VerificationReceipt {
             self.trust_pure_elab_attestation.as_deref(),
         );
         self.active_csimp_digest = Some(digest);
+        self.transitive_csimp_posture_digest = norm_posture;
+        self.signature_alg = None;
+        self.ed25519_pubkey = None;
+        self.ed25519_signature = None;
+        Ok(())
+    }
+
+    /// Bind a transitive compiled-import `csimp` posture digest (`G1` Stage B) into `receipt_blake3`
+    /// before signing.
+    pub fn bind_transitive_csimp_posture(&mut self, posture_digest: &str) -> Result<()> {
+        verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
+        let norm_posture =
+            crate::kernel::validate_transitive_csimp_posture_digest(posture_digest)?.to_string();
+        let csimp_bound = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            Some(norm_posture.as_str()),
+        );
+        let stmt_bound = bind_statement_diff_metadata(
+            &csimp_bound,
+            self.statement_diff.as_deref(),
+            self.statement_diff_base_tree.as_deref(),
+            self.statement_diff_head_tree.as_deref(),
+        );
+        self.receipt_blake3 = bind_trust_pure_elab_metadata(
+            &stmt_bound,
+            self.trust_pure_elab.as_deref(),
+            self.trust_pure_elab_attestation.as_deref(),
+        );
+        self.transitive_csimp_posture_digest = Some(norm_posture);
         self.signature_alg = None;
         self.ed25519_pubkey = None;
         self.ed25519_signature = None;
@@ -440,7 +507,10 @@ impl VerificationReceipt {
         head_tree: Option<String>,
     ) -> Result<()> {
         verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
-        let base_hash = self.base_receipt_hash_with_csimp(self.active_csimp_digest.as_deref());
+        let base_hash = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            self.transitive_csimp_posture_digest.as_deref(),
+        );
         let stmt_bound = bind_statement_diff_metadata(
             &base_hash,
             Some(statement_diff.as_str()),
@@ -475,7 +545,10 @@ impl VerificationReceipt {
             return Ok(());
         }
         verify_single_receipt_integrity_and_provenance(self, "Cryptographic")?;
-        let base_hash = self.base_receipt_hash_with_csimp(self.active_csimp_digest.as_deref());
+        let base_hash = self.base_receipt_hash_with_csimp(
+            self.active_csimp_digest.as_deref(),
+            self.transitive_csimp_posture_digest.as_deref(),
+        );
         let stmt_bound = bind_statement_diff_metadata(
             &base_hash,
             self.statement_diff.as_deref(),
@@ -628,6 +701,12 @@ pub fn build_verification_receipt_with_full_provenance(
     let csimp_policy = crate::splitter::normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
     let active_csimp_digest =
         (!csimp_policy.is_empty()).then(|| compute_active_csimp_digest(&csimp_policy, &[]));
+    let transitive_csimp_posture_digest = crate::splitter::active_transitive_csimp_posture_digest()
+        .and_then(|d| {
+            crate::kernel::validate_transitive_csimp_posture_digest(&d)
+                .ok()
+                .map(str::to_string)
+        });
     let base_blake3 = compute_receipt_blake3(
         schema_version,
         mode,
@@ -642,7 +721,9 @@ pub fn build_verification_receipt_with_full_provenance(
         forbidden_constructs_found,
         &per_file_interfaces,
     );
-    let receipt_blake3 = bind_con_leche_bin_digest(&base_blake3, con_leche_bin_digest);
+    let with_bin = bind_con_leche_bin_digest(&base_blake3, con_leche_bin_digest);
+    let receipt_blake3 =
+        bind_transitive_csimp_posture_digest(&with_bin, transitive_csimp_posture_digest.as_deref());
     let mut rec = VerificationReceipt {
         schema_version,
         mode: mode.to_string(),
@@ -653,6 +734,7 @@ pub fn build_verification_receipt_with_full_provenance(
         interface_hash: interface_hash.to_string(),
         action_key: action_key.to_string(),
         active_csimp_digest,
+        transitive_csimp_posture_digest,
         statement_diff: None,
         statement_diff_base_tree: None,
         statement_diff_head_tree: None,
@@ -823,6 +905,11 @@ fn verify_single_receipt_integrity_and_provenance(
             "{label} receipt kernel provenance check FAILED: `kernel_engine` is `standard` but `con_leche_bin_digest` is set"
         );
     }
+    if let Some(ref posture) = receipt.transitive_csimp_posture_digest {
+        crate::kernel::validate_transitive_csimp_posture_digest(posture).with_context(|| {
+            format!("{label} receipt kernel provenance check FAILED: invalid `transitive_csimp_posture_digest`")
+        })?;
+    }
     let expected_blake3_opt = match receipt.schema_version {
         1 => Some(bind_active_csimp_digest(
             &compute_receipt_blake3_v1(
@@ -861,8 +948,12 @@ fn verify_single_receipt_integrity_and_provenance(
         _ => None,
     }
     .map(|base_hash| {
-        let stmt_bound = bind_statement_diff_metadata(
+        let posture_bound = bind_transitive_csimp_posture_digest(
             &base_hash,
+            receipt.transitive_csimp_posture_digest.as_deref(),
+        );
+        let stmt_bound = bind_statement_diff_metadata(
+            &posture_bound,
             receipt.statement_diff.as_deref(),
             receipt.statement_diff_base_tree.as_deref(),
             receipt.statement_diff_head_tree.as_deref(),
