@@ -786,6 +786,11 @@ fn compact_package_git_objects(pkg_dir: &Path) -> (u64, u64) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
+    // Delete symbolic refs such as `refs/remotes/origin/HEAD` explicitly (`--no-deref`) so
+    // `git fsck` never observes a dangling symref after non-HEAD remote branches are pruned.
+    if sym_head.as_deref() != Some("refs/remotes/origin/HEAD") {
+        let _ = run_git(&["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    }
     if let Some(refs_out) = run_git(&["for-each-ref", "--format=%(refname)"]) {
         if refs_out.status.success() {
             for r in String::from_utf8_lossy(&refs_out.stdout).lines() {
@@ -793,7 +798,7 @@ fn compact_package_git_objects(pkg_dir: &Path) -> (u64, u64) {
                 if r.is_empty() || sym_head.as_deref() == Some(r) {
                     continue;
                 }
-                let _ = run_git(&["update-ref", "-d", r]);
+                let _ = run_git(&["update-ref", "--no-deref", "-d", r]);
             }
         }
     }

@@ -10392,7 +10392,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         assert!(crate::zygote::verifier_provenance_ok(5, 3));
         assert!(!crate::zygote::PINNED_FFI_PACKAGES.is_empty());
         assert_eq!(crate::zygote::REQUEST_POLICY_KEYS.len(), 5);
-        assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 5);
+        assert_eq!(crate::zygote::MCP_RUNTIME_POLICY_KEYS.len(), 6);
         assert_eq!(crate::zygote::MAX_WIRE_LINE_BYTES, 16 * 1024);
         assert_eq!(crate::zygote::IMPORT_UNAVAILABLE_CODE, "zygote_import_unavailable");
 

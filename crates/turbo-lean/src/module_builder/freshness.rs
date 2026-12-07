@@ -8014,6 +8014,9 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
                 update_lp(&mut h, b"pure_elab_trust", pat.as_bytes());
             }
         }
+        if !cfg.is_untrusted && crate::splitter::allow_macro_cmd_enabled() {
+            update_lp(&mut h, b"allow_macro_cmd", b"1");
+        }
         // G1 Stage B: bind the transitive compiled-import `csimp` posture digest when active so
         // an upstream dependency gaining/changing `@[csimp]` invalidates downstream module CAS
         // entries even when the downstream `.lean` source is byte-identical.

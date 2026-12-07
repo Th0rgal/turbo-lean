@@ -351,6 +351,87 @@ def collectNewTheoremTypeHashes
           out := out ++ [(origNm, h)]
   return out
 
+/-- Detect unquoted `run_cmd` / `run_elab` / `run_meta` commands inside parsed or macro-expanded
+    `Syntax` before elaboration executes any host `IO`. Syntax quotations (`s.isQuot`) mask their
+    interior except inside `$(...)` / `$[...]` antiquotations. -/
+partial def stxHasUnquotedCheckingWeakeningCmd (inQuot : Bool) (s : Syntax) : Bool :=
+  match s with
+  | .atom _ v =>
+      let t := v.trimAscii.toString
+      !inQuot && (t == "run_cmd" || t == "run_elab" || t == "run_meta")
+  | .node _ k args =>
+      if !inQuot && (k == `Lean.runCmd || k == `Lean.Parser.Command.runCmd || k == `Lean.Parser.Command.runElab || k == `Lean.Parser.Command.runMeta) then
+        true
+      else if s.isAntiquot || s.isAntiquotSplice || k == `antiquotNestedExpr then
+        args.any (stxHasUnquotedCheckingWeakeningCmd false)
+      else if s.isQuot || k == `Lean.Parser.Term.quot || k == `Lean.Parser.Term.dynamicQuot then
+        args.any (stxHasUnquotedCheckingWeakeningCmd true)
+      else
+        args.any (stxHasUnquotedCheckingWeakeningCmd inQuot)
+  | _ => false
+
+def processCommandChecked (savedMsgs : IO.Ref MessageLog) : Frontend.FrontendM Bool := do
+  Frontend.updateCmdPos
+  let cmdState ← Frontend.getCommandState
+  let ictx ← Frontend.getInputContext
+  let pstate ← Frontend.getParserState
+  let scope := cmdState.scopes.head!
+  let pmctx : Parser.ParserModuleContext := {
+    env := cmdState.env
+    options := scope.opts
+    currNamespace := scope.currNamespace
+    openDecls := scope.openDecls
+  }
+  let (cmd, ps, messages) := Parser.parseCommand ictx pmctx pstate {}
+  modify fun s => { s with commands := s.commands.push cmd }
+  Frontend.setParserState ps
+  savedMsgs.modify (· ++ messages)
+  Frontend.setMessages {}
+  let rawBad := stxHasUnquotedCheckingWeakeningCmd false cmd
+  let expBad ← if rawBad then pure true else
+    Frontend.runCommandElabM do
+      try
+        let exp ← liftMacroM (expandMacros cmd)
+        pure (stxHasUnquotedCheckingWeakeningCmd false exp)
+      catch _ =>
+        pure false
+  if rawBad || expBad then
+    let errPos := ictx.fileMap.toPosition (cmd.getPos?.getD pstate.pos)
+    let errMsg : Message := {
+      fileName := ictx.fileName
+      pos := errPos
+      data := "[TurboLean.KernelGate] top-level checking-weakening command is forbidden"
+      severity := .error
+    }
+    savedMsgs.modify (·.add errMsg)
+  else
+    Frontend.elabCommandAtFrontend cmd
+    let postMsgs := (← Frontend.getCommandState).messages
+    savedMsgs.modify (· ++ postMsgs)
+    Frontend.setMessages {}
+  pure (Parser.isTerminalCommand cmd)
+
+partial def loopCommandsChecked (savedMsgs : IO.Ref MessageLog) : Frontend.FrontendM Unit := do
+  let done ← processCommandChecked savedMsgs
+  if !done then loopCommandsChecked savedMsgs
+
+def processCommandsChecked (inputCtx : Parser.InputContext) (initState : Command.State) : IO Frontend.State := do
+  let savedMsgs ← IO.mkRef ({} : MessageLog)
+  let (_, st) ← (loopCommandsChecked savedMsgs { inputCtx }).run {
+    commandState := initState
+    parserState := {}
+    cmdPos := 0
+  }
+  let allMsgs ← savedMsgs.get
+  pure { st with commandState := { st.commandState with messages := allMsgs ++ st.commandState.messages } }
+
+def allowMacroCmdGateEnabled : IO Bool := do
+  match (← IO.getEnv "TURBO_LEAN_ALLOW_MACRO_CMD") with
+  | some v =>
+      let norm := v.trimAscii.toString.toLower
+      pure (norm == "1" || norm == "true")
+  | none => pure false
+
 /-- Elaborate and kernel-typecheck `code` starting from an immutable `baseState : Command.State`
     without mutating `baseState`. With `allowStub`, host-listed `sorry` stubs are exempt from the `sorryAx`
     gate (in a `finalRun`, only the kernel names `stubExemptSet` resolves the host `stubs` to, never a
@@ -377,7 +458,11 @@ def runCommandsFromState
   -- so the checkpoint keeps the file's and the command line's warning policy for the target.
   let inputCtx := Parser.mkInputContext code fileName
   let initState : Command.State := { baseState with messages := {} }
-  let (capturedStdout, s) ← IO.FS.withIsolatedStreams (IO.processCommands inputCtx {} initState) (isolateStderr := false)
+  let macroCmdGate ← if evalMode then pure false else allowMacroCmdGateEnabled
+  let runFrontend : IO Frontend.State :=
+    if !macroCmdGate then IO.processCommands inputCtx {} initState
+    else processCommandsChecked inputCtx initState
+  let (capturedStdout, s) ← IO.FS.withIsolatedStreams runFrontend (isolateStderr := false)
   let hb1 ← IO.getNumHeartbeats
   let heartbeats := hb1 - hb0
   let forbiddenToken := "sor" ++ "ry"

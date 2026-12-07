@@ -201,7 +201,7 @@ enum Commands {
         /// Path to a `.lean` fast-check file or harness
         file: PathBuf,
         /// Optional declaration name (`auto` selects the first extractable theorem/lemma)
-        #[arg(long)]
+        #[arg(long, alias = "transpile-lean")]
         decl: Option<String>,
         /// Compute backend (`cpu` or `auto`)
         #[arg(long, default_value = "cpu")]

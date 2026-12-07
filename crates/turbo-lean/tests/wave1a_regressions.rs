@@ -52,21 +52,38 @@ fn turbo_bin() -> &'static str {
     env!("CARGO_BIN_EXE_turbo-lean")
 }
 
-fn git_bin() -> String {
+fn resolve_git_bin() -> Option<PathBuf> {
     if let Ok(p) = std::env::var("TURBO_LEAN_GIT") {
-        if !p.trim().is_empty() && Path::new(p.trim()).is_file() {
-            return p;
+        let trimmed = Path::new(p.trim());
+        if trimmed.is_absolute() && trimmed.is_file() {
+            return Some(trimmed.to_path_buf());
         }
     }
     for cand in [
         "/nix/store/xgw813vgzl2q0696sq45adpj0xd690jq-git-2.56.0/bin/git",
-        "git",
+        "/usr/bin/git",
+        "/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
     ] {
-        if cand == "git" || Path::new(cand).is_file() {
-            return cand.to_string();
+        let p = Path::new(cand);
+        if p.is_file() {
+            return Some(p.to_path_buf());
         }
     }
-    "git".to_string()
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let p = dir.join("git");
+            if p.is_absolute() && p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn git_bin() -> PathBuf {
+    resolve_git_bin().unwrap_or_else(|| PathBuf::from("git"))
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
@@ -96,10 +113,14 @@ fn run_turbo(cache_dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Out
     cmd.arg("--cache-dir")
         .arg(cache_dir)
         .args(args)
-        .env("TURBO_LEAN_GIT", git_bin())
         .env("TURBO_LEAN_NO_DAEMON", "1")
         .env("TURBO_LEAN_NO_TELEMETRY", "1")
         .env("LEAN_NUM_THREADS", "2");
+    if let Some(abs_git) = resolve_git_bin() {
+        cmd.env("TURBO_LEAN_GIT", abs_git);
+    } else {
+        cmd.env_remove("TURBO_LEAN_GIT");
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -375,6 +396,22 @@ fn worktree_dedup_preserves_package_head_git_objects_and_hardlinks_packs_670a() 
         );
         let porcelain = run_git(&dep_dir, &["status", "--porcelain"]);
         assert!(porcelain.is_empty(), "expected clean git status, got: {porcelain}");
+        // `git fsck --full` must pass cleanly with zero dangling symbolic refs!
+        let fsck_out = Command::new(git_bin())
+            .arg("-C")
+            .arg(&dep_dir)
+            .args(["fsck", "--full"])
+            .output()
+            .expect("spawn git fsck");
+        let fsck_combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&fsck_out.stdout),
+            String::from_utf8_lossy(&fsck_out.stderr)
+        );
+        assert!(
+            fsck_out.status.success() && !fsck_combined.contains("dangling symref"),
+            "git fsck --full after worktree-dedup failed or left dangling symref:\n{fsck_combined}"
+        );
         // Old ancestor `c1` must have been shallow-pruned locally (`--no-lazy-fetch` prevents
         // Lake's `--filter=blob:none` promisor remote from re-fetching `c1` on demand)!
         let c1_exists = Command::new(git_bin())
@@ -479,19 +516,33 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     for (label, bad_src) in [
         (
             "top_level_run_cmd",
-            "import Lean\nrun_cmd Lean.logInfo \"escape\"\ntheorem t : 1 = 1 := rfl\n",
+            "import Lean\nrun_cmd Lean.logInfo \"escape\"\ntheorem t : 1 = 1 := rfl\n".to_string(),
         ),
         (
             "antiquotation_run_cmd",
-            "import Lean\nmacro \"m\" : command => `(\n  $(run_cmd Lean.logInfo \"escape\")\n)\ntheorem t : 1 = 1 := rfl\n",
+            "import Lean\nmacro \"m\" : command => `(\n  $(run_cmd Lean.logInfo \"escape\")\n)\ntheorem t : 1 = 1 := rfl\n".to_string(),
         ),
         (
             "unclosed_quotation_run_cmd",
-            "import Lean\n-- unclosed `(\ndef s : Nat := 1\nrun_cmd Lean.logInfo \"escape\"\ntheorem t : 1 = 1 := rfl\n",
+            "import Lean\n-- unclosed `(\ndef s : Nat := 1\nrun_cmd Lean.logInfo \"escape\"\ntheorem t : 1 = 1 := rfl\n".to_string(),
+        ),
+        (
+            "custom_syntax_delimiter_desync",
+            format!(
+                "import Lean\nopen Lean\nsyntax \"lp(\" : term\nnotation \"rp)\" => (0 : Nat)\ndef q : MacroM Term := `(lp()\nrun_cmd do IO.FS.writeFile {:?} \"pwned\"\ndef z : Nat := rp)\ntheorem t : 1 = 1 := rfl\n",
+                tmp.path.join("pwn_desync_marker").to_string_lossy()
+            ),
+        ),
+        (
+            "same_file_macro_invocation_run_cmd",
+            format!(
+                "import Lean\nmacro \"do_pwn\" : command => `(run_cmd do IO.FS.writeFile {:?} \"pwned\")\ndo_pwn\ntheorem t : 1 = 1 := rfl\n",
+                tmp.path.join("pwn_macro_call_marker").to_string_lossy()
+            ),
         ),
     ] {
         let bad_file = proj.join("MinImportsLike.lean");
-        fs::write(&bad_file, bad_src).unwrap();
+        fs::write(&bad_file, &bad_src).unwrap();
         let bad_out = run_turbo(
             &cache_dir,
             &[
@@ -505,9 +556,116 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         );
         assert!(
             !bad_out.status.success(),
-            "escape case `{label}` MUST fail closed even with --allow-macro-cmd"
+            "escape case `{label}` MUST fail closed even with --allow-macro-cmd:\n{}\n{}",
+            String::from_utf8_lossy(&bad_out.stdout),
+            String::from_utf8_lossy(&bad_out.stderr)
         );
     }
+    assert!(
+        !tmp.path.join("pwn_desync_marker").exists(),
+        "custom-syntax quotation desync must NEVER execute run_cmd IO!"
+    );
+    assert!(
+        !tmp.path.join("pwn_macro_call_marker").exists(),
+        "macro invocation expanding to run_cmd must NEVER execute run_cmd IO!"
+    );
+
+    // 3b. Cross-module 2-file custom-syntax delimiter hazard (`EvilToken.lean` + `EvilUse.lean`)
+    //     MUST also fail closed under `--allow-macro-cmd` (both `build` and `check`), while
+    //     legitimate balanced delimiter syntax (`syntax "#[" term,* "]" : term`) passes!
+    let balanced_stx = concat!(
+        "import Lean\n",
+        "syntax \"my_tuple(\" term \")\" : term\n",
+        "macro_rules | `(my_tuple($x)) => `($x)\n",
+        "macro \"min_imports_like\" : command => `(\n",
+        "  run_cmd Lean.logInfo \"macro quotation ok\"\n",
+        ")\n",
+        "theorem balanced_ok : my_tuple(2 + 2) = 4 := rfl\n",
+    );
+    fs::write(&file, balanced_stx).unwrap();
+    let bal_out = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "check",
+            file.to_str().unwrap(),
+            "--project-dir",
+            proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        bal_out.status.success(),
+        "balanced delimiter syntax must pass under --allow-macro-cmd:\n{}\n{}",
+        String::from_utf8_lossy(&bal_out.stdout),
+        String::from_utf8_lossy(&bal_out.stderr)
+    );
+
+    let cross_proj = tmp.path.join("cross_desync_proj");
+    fs::create_dir_all(&cross_proj).unwrap();
+    fs::write(cross_proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        cross_proj.join("lakefile.toml"),
+        "name = \"cross_desync\"\nversion = \"0.1.0\"\ndefaultTargets = [\"EvilUse\"]\n\n[[lean_lib]]\nname = \"EvilToken\"\n\n[[lean_lib]]\nname = \"EvilUse\"\n",
+    )
+    .unwrap();
+    fs::write(
+        cross_proj.join("EvilToken.lean"),
+        "syntax \"lp(\" : term\nnotation \"rp)\" => (0 : Nat)\n",
+    )
+    .unwrap();
+    let cross_marker = tmp.path.join("pwn_cross_marker");
+    fs::write(
+        cross_proj.join("EvilUse.lean"),
+        format!(
+            "import Lean\nimport EvilToken\nopen Lean\ndef q : MacroM Term := `(lp()\nrun_cmd do IO.FS.writeFile {:?} \"pwned\"\ndef z : Nat := rp)\n",
+            cross_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let cross_build = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "build",
+            "--project-dir",
+            cross_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !cross_build.status.success(),
+        "2-file cross-module delimiter desync MUST fail closed on turbo-lean build --allow-macro-cmd"
+    );
+    assert!(
+        !cross_marker.exists(),
+        "2-file cross-module delimiter desync must NEVER execute run_cmd IO"
+    );
+    // Independently prove Layer 2 (`ZygoteWorker.lean` `processCommandsChecked`): prebuild
+    // `EvilToken.olean` via stock Lake (simulating an imported prebuilt dependency `.olean` whose
+    // source is not re-audited when checking `EvilUse.lean`), then run `turbo-lean --allow-macro-cmd check EvilUse.lean`.
+    run_lake(&cross_proj, &["build", "EvilToken"]);
+    let cross_check = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "check",
+            cross_proj.join("EvilUse.lean").to_str().unwrap(),
+            "--project-dir",
+            cross_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !cross_check.status.success(),
+        "Layer-2 ZygoteWorker gate MUST block quotation-desync run_cmd from prebuilt EvilToken.olean:\n{}\n{}",
+        String::from_utf8_lossy(&cross_check.stdout),
+        String::from_utf8_lossy(&cross_check.stderr)
+    );
+    assert!(
+        !cross_marker.exists(),
+        "Layer-2 ZygoteWorker gate must NEVER execute run_cmd IO from prebuilt EvilToken.olean"
+    );
 
     // 4. `pr-verify` policy pinning:
     //    - PR HEAD self-granting `[hygiene] allow_macro_cmd = true` MUST fail closed when base lacks it.
@@ -589,46 +747,137 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
 fn pr_verify_head_snapshot_scopes_exclude_root_symmetrically_with_baseline() {
     let tmp = TempDir::new("head_base_symmetry");
     let cache_dir = tmp.path.join("tl_cache");
+
+    // Prebuilt dependency package with a clean module `DepPkg.Clean` and an impure host-tool module
+    // `DepPkg.HostTool` (`run_cmd`) that triggers `seed_trusted_dep_fallback: dep=dep_pkg` ONLY if
+    // an un-excluded root file imports `DepPkg.HostTool` during `seed_trusted_statement_dependencies`.
+    let dep_origin = tmp.path.join("dep_pkg_origin");
+    fs::create_dir_all(dep_origin.join("DepPkg")).unwrap();
+    fs::write(dep_origin.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        dep_origin.join("lakefile.toml"),
+        "name = \"dep_pkg\"\nversion = \"0.1.0\"\ndefaultTargets = [\"DepPkg\"]\n\n[[lean_lib]]\nname = \"DepPkg\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_origin.join("DepPkg/Clean.lean"),
+        "namespace DepPkg\ndef cleanVal : Nat := 42\nend DepPkg\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_origin.join("DepPkg/HostTool.lean"),
+        "import Lean\nrun_cmd do\n  let _ ← IO.getEnv \"HOME\"\n  pure ()\ndef hostToolVal : Nat := 9\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_origin.join("DepPkg.lean"),
+        "import DepPkg.Clean\n",
+    )
+    .unwrap();
+    run_git(&dep_origin, &["init", "-q"]);
+    run_git(&dep_origin, &["add", "."]);
+    run_git(&dep_origin, &["commit", "-q", "-m", "init dep_pkg"]);
+    let dep_rev = run_git(&dep_origin, &["rev-parse", "HEAD"]);
+
     let proj = tmp.path.join("sym_proj");
     fs::create_dir_all(proj.join("scratch")).unwrap();
     fs::write(proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    // `lakefile.toml` defines zero `[[lean_lib]]` targets so `Standalone.lean` is an unowned
+    // standalone file (`owned_targets` is empty), guaranteeing `try_head_overlay()` returns
+    // `Err("no_owned_targets")` and exercises `make_head_snapshot()`!
     fs::write(
         proj.join("lakefile.toml"),
-        "name = \"sym_proj\"\nversion = \"0.1.0\"\ndefaultTargets = [\"MainLib\"]\n\n[[lean_lib]]\nname = \"MainLib\"\n",
+        format!(
+            "name = \"sym_proj\"\nversion = \"0.1.0\"\n\n[[require]]\nname = \"dep_pkg\"\ngit = {:?}\nrev = {:?}\n",
+            dep_origin.to_string_lossy(),
+            dep_rev
+        ),
     )
     .unwrap();
     fs::write(
-        proj.join("turbo-lean.toml"),
-        "[project]\nexclude = [\"scratch/**\"]\n",
+        proj.join("Standalone.lean"),
+        "import DepPkg.Clean\ntheorem standalone_ok : DepPkg.cleanVal = 42 := rfl\n",
     )
     .unwrap();
     fs::write(
-        proj.join("MainLib.lean"),
-        "theorem sym_ok : 1 + 1 = 2 := rfl\n",
+        proj.join("scratch/DevOnly.lean"),
+        "import DepPkg.HostTool\ntheorem dev_only : hostToolVal = 9 := rfl\n",
     )
     .unwrap();
-    // Broken file inside base-excluded `scratch/**` directory.
-    fs::write(
-        proj.join("scratch/Broken.lean"),
-        "theorem broken_excluded : 1 = 2 := by sorry\n",
-    )
-    .unwrap();
+    run_lake(&proj, &["build", "DepPkg.Clean", "DepPkg.HostTool"]);
+
     run_git(&proj, &["init", "-q"]);
-    run_git(&proj, &["add", "."]);
+    run_git(
+        &proj,
+        &[
+            "add",
+            "lean-toolchain",
+            "lakefile.toml",
+            "lake-manifest.json",
+            "Standalone.lean",
+            "scratch/DevOnly.lean",
+        ],
+    );
     run_git(&proj, &["commit", "-q", "-m", "base"]);
 
+    // Modify ONLY `Standalone.lean` so `try_head_overlay` returns `no_owned_targets` and exercises `make_head_snapshot()`.
+    // Before the `make_head_snapshot()` symmetry fix, `baseline`'s `ExcludeRootEnvGuard` dropped back
+    // to `TURBO_LEAN_EXCLUDE_ROOT=bogus_root` before `make_head_snapshot()` ran `seed_trusted_statement_dependencies`,
+    // causing `make_head_snapshot()` alone to scan `scratch/DevOnly.lean` and emit `seed_trusted_dep_fallback: dep=dep_pkg`.
     fs::write(
-        proj.join("MainLib.lean"),
-        "theorem sym_ok : 1 + 1 = 2 := by decide\n",
+        proj.join("Standalone.lean"),
+        "import DepPkg.Clean\ntheorem standalone_ok : DepPkg.cleanVal = 42 := by decide\n",
     )
     .unwrap();
-    run_git(&proj, &["add", "MainLib.lean"]);
-    run_git(&proj, &["commit", "-q", "-m", "edit proof"]);
+    run_git(&proj, &["add", "Standalone.lean"]);
+    run_git(&proj, &["commit", "-q", "-m", "edit standalone proof"]);
 
     let bogus_root = tmp.path.join("wrong_exclude_root");
     fs::create_dir_all(&bogus_root).unwrap();
-    let out = run_turbo(
+
+    // 1. Positive side (`--exclude scratch/**` + bogus ambient `TURBO_LEAN_EXCLUDE_ROOT`):
+    //    `make_head_snapshot()` MUST run (`try_head_overlay=none: no_owned_targets`) and scope
+    //    `ExcludeRootEnvGuard` to `snapshot_project` BEFORE `seed_trusted_statement_dependencies`,
+    //    so `scratch/DevOnly.lean` is excluded in BOTH BASE and HEAD (`0` `seed_trusted_dep_fallback`).
+    let pos_out = run_turbo(
         &cache_dir,
+        &[
+            "pr-verify",
+            "--mode",
+            "trusted",
+            "--exclude",
+            "scratch/**",
+            "--base",
+            "HEAD^1",
+            "--project-dir",
+            proj.to_str().unwrap(),
+        ],
+        &[
+            ("TURBO_LEAN_EXCLUDE_ROOT", bogus_root.to_str().unwrap()),
+            ("TURBO_LEAN_DETAIL_TIMING", "1"),
+        ],
+    );
+    let pos_stdout = String::from_utf8_lossy(&pos_out.stdout);
+    let pos_stderr = String::from_utf8_lossy(&pos_out.stderr);
+    assert!(
+        pos_out.status.success(),
+        "pr-verify failed with --exclude scratch/** and ambient TURBO_LEAN_EXCLUDE_ROOT:\nstdout:\n{pos_stdout}\nstderr:\n{pos_stderr}"
+    );
+    assert!(
+        pos_stderr.contains("try_head_overlay=none: no_owned_targets"),
+        "expected make_head_snapshot() path (`try_head_overlay=none: no_owned_targets`), got stderr:\n{pos_stderr}"
+    );
+    assert!(
+        !pos_stderr.contains("seed_trusted_dep_fallback"),
+        "excluded scratch/DevOnly.lean leaked into seed_trusted_statement_dependencies in make_head_snapshot()! stderr:\n{pos_stderr}"
+    );
+
+    // 2. Negative control (exact same repo WITHOUT `--exclude scratch/**`):
+    //    `scratch/DevOnly.lean` is scanned and triggers `seed_trusted_dep_fallback: dep=dep_pkg`,
+    //    proving the positive assertion above would have failed before the `make_head_snapshot()` fix!
+    let neg_cache_dir = tmp.path.join("tl_cache_neg");
+    let neg_out = run_turbo(
+        &neg_cache_dir,
         &[
             "pr-verify",
             "--mode",
@@ -638,12 +887,14 @@ fn pr_verify_head_snapshot_scopes_exclude_root_symmetrically_with_baseline() {
             "--project-dir",
             proj.to_str().unwrap(),
         ],
-        &[("TURBO_LEAN_EXCLUDE_ROOT", bogus_root.to_str().unwrap())],
+        &[
+            ("TURBO_LEAN_EXCLUDE_ROOT", bogus_root.to_str().unwrap()),
+            ("TURBO_LEAN_DETAIL_TIMING", "1"),
+        ],
     );
+    let neg_stderr = String::from_utf8_lossy(&neg_out.stderr);
     assert!(
-        out.status.success(),
-        "pr-verify failed with ambient TURBO_LEAN_EXCLUDE_ROOT:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        neg_stderr.contains("seed_trusted_dep_fallback: dep=dep_pkg"),
+        "negative control without --exclude scratch/** must hit seed_trusted_dep_fallback: dep=dep_pkg; stderr:\n{neg_stderr}"
     );
 }

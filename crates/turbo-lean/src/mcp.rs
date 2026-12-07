@@ -1847,9 +1847,13 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
         return Ok(true);
     }
 
-    let macro_cmd_from_cfg =
-        std::env::var(crate::splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV).as_deref() == Ok("1");
-    if macro_cmd_from_cfg || std::env::var_os(crate::splitter::ALLOW_MACRO_CMD_ENV).is_none() {
+    let caller_unset_macro_cmd = if crate::zygote::has_inbound_mcp_policy() {
+        crate::zygote::inbound_setting(crate::splitter::ALLOW_MACRO_CMD_ENV).is_none()
+    } else {
+        std::env::var(crate::splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV).as_deref() == Ok("1")
+            || std::env::var_os(crate::splitter::ALLOW_MACRO_CMD_ENV).is_none()
+    };
+    if caller_unset_macro_cmd {
         let cfg_allow_macro =
             crate::shm_cache::toml_value(&config, "hygiene", "allow_macro_cmd")
                 .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
@@ -4227,7 +4231,7 @@ fn mcp_tool_schema(
     serde_json::json!({ "name": name, "description": desc, "inputSchema": schema })
 }
 
-/// Return the MCP `"tools/list"` definitions for the 14 universal `turbo-lean` tools.
+/// Return the MCP `"tools/list"` definitions for the 13 universal `turbo-lean` tools.
 pub fn mcp_tools_list_value() -> serde_json::Value {
     use serde_json::json;
     json!({
@@ -5056,7 +5060,7 @@ mod tests {
         assert_eq!(response["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let response = handle_mcp_jsonrpc_request(&list, None, None).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 13);
     }
 
     #[test]
@@ -5076,7 +5080,7 @@ mod tests {
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         assert_eq!(init_resp["result"]["serverInfo"]["version"], "0.5.0");
 
-        // 2. Test `tools/list` returns the 14 universal MCP tools
+        // 2. Test `tools/list` returns the 13 universal MCP tools
         let list_req =
             serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
         let list_resp = handle_mcp_jsonrpc_request(&list_req, None, None)

@@ -61,6 +61,8 @@ pub struct HygieneReport {
     pub has_unquoted_checking_weakening_cmd: bool,
     #[serde(default)]
     pub has_quoted_checking_weakening_cmd: bool,
+    #[serde(default)]
+    pub has_delimiter_syntax_atom: bool,
     pub flagged_items: Vec<String>,
 }
 
@@ -632,8 +634,12 @@ const BV_DECIDE_PROBE_AXIOMS: [&str; 1] = ["Pkg.thm._native.bv_decide.ax_1_1"];
 /// Route hygiene item admission through the shared Lean C-ABI gate (`turbo_spec_verify_hygiene_item_admitted`)
 /// using the exact same `glob_match` axiom policy as the kernel gate (`ZygoteWorker.isAllowedAxiom`).
 fn item_allowed(item: &str, allowed: &[String], allow_interactive_sorry: bool) -> bool {
+    let kind = item_kind(item);
+    if kind == "custom syntax delimiter token (quotation-boundary hazard)" {
+        return !allow_macro_cmd_enabled();
+    }
     if allow_macro_cmd_enabled()
-        && item_kind(item).starts_with("macro-quoted checking-weakening command ")
+        && kind.starts_with("macro-quoted checking-weakening command ")
     {
         return true;
     }
@@ -712,8 +718,7 @@ pub const ALLOW_MACRO_CMD_FROM_CONFIG_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD_FR
 pub const CLI_ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_CLI_ALLOW_MACRO_CMD";
 
 pub fn allow_macro_cmd_enabled() -> bool {
-    std::env::var(ALLOW_MACRO_CMD_ENV)
-        .ok()
+    crate::zygote::inbound_setting(ALLOW_MACRO_CMD_ENV)
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
@@ -858,6 +863,11 @@ impl HygieneReport {
     /// even when evaluated on a cached `HygieneReport` from SHM / source-analysis memos.
     pub fn effective_has_checking_weakening(&self) -> bool {
         if self.has_checking_weakening_option || self.has_unquoted_checking_weakening_cmd {
+            return true;
+        }
+        if self.has_delimiter_syntax_atom
+            && (self.has_quoted_checking_weakening_cmd || allow_macro_cmd_enabled())
+        {
             return true;
         }
         if self.has_quoted_checking_weakening_cmd {
@@ -1992,10 +2002,263 @@ fn mask_syntax_quotations_preserving_antiquotes(clean_no_strings: &str) -> Strin
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
+/// Decode the unquoted payload of a Lean string literal (`"..."` or `r#"..."#`) starting at `start`
+/// (`end` is the exclusive end offset returned by `scan_lean_string_lit_end` / `scan_lean_raw_string_end`).
+fn decode_lean_string_token_payload(lit: &str) -> String {
+    if let Some(rest) = lit.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let open_len = 1 + hashes + 1;
+        let close_len = 1 + hashes;
+        if lit.len() >= open_len + close_len {
+            return lit[open_len..lit.len() - close_len].to_string();
+        }
+        return lit.to_string();
+    }
+    let inner = lit
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(lit);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Detect custom syntax / notation / macro / elaborator / parser definitions whose token string
+/// atoms introduce unbalanced or optional delimiters (`"lp("`, `"rp)"`, `"("` without matching `")"`)
+/// or quotation/comment meta-characters (`` ` ``, `$`, `"`, `'`, `«`, `»`, `--`, `/-`, `-/`) capable
+/// of desynchronizing lexical syntax-quotation boundary scanning from Lean's dynamic Pratt parser.
+/// Also returns leading keyword tokens of any `macro` / `elab` / `syntax` rules declared in the file
+/// so same-file invocations of a macro containing quoted `run_cmd` are caught statically.
+fn detect_syntax_quotation_hazards(
+    src_no_comments: &str,
+    clean_no_strings: &str,
+) -> (Vec<usize>, Vec<String>) {
+    if (!src_no_comments.contains('"') && !src_no_comments.contains("r#"))
+        || src_no_comments.len() != clean_no_strings.len()
+    {
+        return (Vec::new(), Vec::new());
+    }
+    const SYNTAX_RULE_KWS: &[&str] = &[
+        "syntax",
+        "notation",
+        "macro",
+        "elab",
+        "infix",
+        "infixl",
+        "infixr",
+        "prefix",
+        "postfix",
+    ];
+    const PARSER_DEF_KWS: &[&str] = &[
+        "term_parser",
+        "command_parser",
+        "tactic_parser",
+        "leading_parser",
+        "trailing_parser",
+        "addParserCategory",
+        "registerParserAttribute",
+    ];
+    if !SYNTAX_RULE_KWS
+        .iter()
+        .chain(PARSER_DEF_KWS.iter())
+        .any(|kw| clean_no_strings.contains(kw))
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut hazard_lines: Vec<usize> = Vec::new();
+    let mut declared_macro_heads: Vec<String> = Vec::new();
+
+    for span in parse_command_spans(src_no_comments, clean_no_strings) {
+        let stripped_clean = strip_decl_prefixes(span.clean_text.trim_start());
+        let first_word = stripped_clean
+            .split(|c: char| !is_lean_id_rest(c))
+            .next()
+            .unwrap_or("");
+        let rule_kw = SYNTAX_RULE_KWS.iter().copied().find(|&kw| kw == first_word);
+        let is_parser_def = PARSER_DEF_KWS
+            .iter()
+            .any(|kw| contains_lean_ident_segment(span.clean_text, kw));
+        if rule_kw.is_none() && !is_parser_def {
+            continue;
+        }
+
+        // Start scanning at the syntax-rule keyword (skipping leading `@[deprecated "..."]` attributes)
+        // when this is a syntax/notation/macro/elab command; otherwise scan the full parser definition.
+        let scan_start = if let Some(kw) = rule_kw {
+            let prefix_offset =
+                span.clean_text.len() - stripped_clean.len();
+            prefix_offset.min(span.orig_text.len()) + kw.len().min(span.orig_text.len().saturating_sub(prefix_offset))
+        } else {
+            0
+        };
+        let stop_at_fat_arrow = rule_kw.is_some_and(|kw| kw != "syntax");
+        let collect_macro_head = matches!(rule_kw, Some("macro" | "elab" | "syntax"));
+
+        let orig = &span.orig_text[scan_start..];
+        let clean = &span.clean_text[scan_start..];
+        let bytes = orig.as_bytes();
+        let mut i = 0usize;
+        let mut outer_depth = 0usize;
+        let mut delim_stack: Vec<u8> = Vec::new();
+        let mut span_hazard = false;
+        let mut recorded_head = false;
+
+        while i < bytes.len() {
+            if let Some(end) = scan_lean_guillemet_ident_end(orig, i) {
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                let at_char_start = !orig[..i].chars().next_back().is_some_and(|c| {
+                    (is_lean_id_rest(c) && !ends_with_closed_char_lit(orig, i)) || c == '»'
+                });
+                if at_char_start {
+                    if let Some(end) = scan_lean_char_lit_end(orig, i) {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            let str_end = if bytes[i] == b'r' {
+                scan_lean_raw_string_end(orig, i)
+            } else if bytes[i] == b'"' {
+                scan_lean_interpolated_string_end(orig, i)
+                    .or_else(|| scan_lean_string_lit_end(orig, i))
+            } else {
+                None
+            };
+            if let Some(end) = str_end {
+                let payload = decode_lean_string_token_payload(&orig[i..end]);
+                if collect_macro_head && !recorded_head {
+                    if let Some(tok) = payload.split_whitespace().next() {
+                        if !tok.is_empty() {
+                            declared_macro_heads.push(tok.to_string());
+                            recorded_head = true;
+                        }
+                    }
+                }
+                if payload.contains('`')
+                    || payload.contains('$')
+                    || payload.contains('"')
+                    || payload.contains('\'')
+                    || payload.contains('«')
+                    || payload.contains('»')
+                    || payload.contains("--")
+                    || payload.contains("/-")
+                    || payload.contains("-/")
+                {
+                    span_hazard = true;
+                }
+                for ch in payload.chars() {
+                    match ch {
+                        '(' | '[' | '{' => {
+                            if outer_depth > 0 {
+                                span_hazard = true;
+                            } else {
+                                delim_stack.push(match ch {
+                                    '(' => b')',
+                                    '[' => b']',
+                                    _ => b'}',
+                                });
+                            }
+                        }
+                        ')' | ']' | '}' => {
+                            if outer_depth > 0 || delim_stack.pop() != Some(ch as u8) {
+                                span_hazard = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            if outer_depth == 0 {
+                if stop_at_fat_arrow && i + 1 < bytes.len() && &bytes[i..i + 2] == b"=>" {
+                    break;
+                }
+                if bytes[i] == b';' {
+                    if !delim_stack.is_empty() {
+                        span_hazard = true;
+                        delim_stack.clear();
+                    }
+                    recorded_head = false;
+                }
+                // Guard against multiple syntax/notation commands grouped into one span (e.g. inside `section`):
+                if i > 0
+                    && !clean[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| is_lean_id_rest(c) || c == '.')
+                {
+                    let rem = &clean[i..];
+                    let word = rem.split(|c: char| !is_lean_id_rest(c)).next().unwrap_or("");
+                    if SYNTAX_RULE_KWS.contains(&word) {
+                        if !delim_stack.is_empty() {
+                            span_hazard = true;
+                            delim_stack.clear();
+                        }
+                        recorded_head = false;
+                    }
+                }
+            }
+
+            match bytes[i] {
+                b'(' | b'[' | b'{' => outer_depth += 1,
+                b')' | b']' | b'}' => outer_depth = outer_depth.saturating_sub(1),
+                _ => {}
+            }
+            i += orig[i..].chars().next().map_or(1, char::len_utf8);
+        }
+
+        if !delim_stack.is_empty() {
+            span_hazard = true;
+        }
+        if span_hazard {
+            hazard_lines.push(span.start_line);
+        }
+    }
+
+    declared_macro_heads.sort();
+    declared_macro_heads.dedup();
+    (hazard_lines, declared_macro_heads)
+}
+
 pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
     let mut report = HygieneReport::default();
-    let clean_no_strings = strip_string_literals(clean_src);
+    let comment_stripped: std::borrow::Cow<'_, str> =
+        if clean_src.contains("--") || clean_src.contains("/-") {
+            std::borrow::Cow::Owned(strip_lean_comments(clean_src))
+        } else {
+            std::borrow::Cow::Borrowed(clean_src)
+        };
+    let clean_no_strings = strip_string_literals_inner(comment_stripped.as_ref(), true);
     let clean_src = clean_no_strings.as_ref();
+    let (syntax_hazard_lines, declared_macro_heads) =
+        detect_syntax_quotation_hazards(comment_stripped.as_ref(), clean_src);
+    if !syntax_hazard_lines.is_empty() {
+        report.has_delimiter_syntax_atom = true;
+        for ln in syntax_hazard_lines {
+            report.flagged_items.push(format!(
+                "L{ln}: custom syntax delimiter token (quotation-boundary hazard)"
+            ));
+        }
+    }
     if ![
         "sorry",
         "admit",
@@ -2049,9 +2312,10 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         }
     }
 
-    let unquoted_src = if clean_src.contains("run_cmd")
-        || clean_src.contains("run_elab")
-        || clean_src.contains("run_meta")
+    let unquoted_src = if !report.has_delimiter_syntax_atom
+        && (clean_src.contains("run_cmd")
+            || clean_src.contains("run_elab")
+            || clean_src.contains("run_meta"))
     {
         Some(mask_syntax_quotations_preserving_antiquotes(clean_src))
     } else {
@@ -2163,6 +2427,34 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
                 ln,
                 trimmed.split_whitespace().next().unwrap_or("")
             ));
+        }
+    }
+
+    if report.has_quoted_checking_weakening_cmd
+        && !report.has_unquoted_checking_weakening_cmd
+        && !declared_macro_heads.is_empty()
+    {
+        for (idx, line) in unquoted_lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            for head in &declared_macro_heads {
+                let matched = if head.chars().all(is_lean_id_rest) {
+                    contains_word(trimmed, head)
+                } else {
+                    trimmed.split_whitespace().any(|tok| tok == head)
+                        || trimmed.starts_with(head.as_str())
+                };
+                if matched {
+                    let ln = idx + 1;
+                    report.has_unquoted_checking_weakening_cmd = true;
+                    report.has_checking_weakening = true;
+                    report.flagged_items.push(format!(
+                        "L{ln}: checking-weakening macro invocation `{head}`"
+                    ));
+                }
+            }
         }
     }
 
