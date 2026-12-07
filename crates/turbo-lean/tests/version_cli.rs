@@ -166,9 +166,10 @@ fn build_rs_updates_version_after_git_gc_and_new_commit_without_endless_reruns()
     let probe_target_dir = proj.join("target");
     let run_probe = || -> (String, String) {
         let out = Command::new(&cargo_bin)
-            .args(["run", "-v"])
+            .args(["run", "-v", "--color", "never"])
             .current_dir(&proj)
             .env("CARGO_TARGET_DIR", &probe_target_dir)
+            .env("CARGO_TERM_COLOR", "never")
             .env_remove("TURBO_LEAN_GIT_REV")
             .output()
             .expect("run cargo probe");
