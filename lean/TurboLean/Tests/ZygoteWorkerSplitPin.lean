@@ -5,6 +5,20 @@ namespace TurboLean.Tests.ZygoteWorkerSplitPin
 
 open Lean
 
+/-- Toolchain-generated structure/recursor/deriving machinery, by name shape (ported
+from the `BridgeHelpersSplitPin` checker). These names come from Lean's `structure` and
+`deriving` elaborators, so a toolchain bump can rename or re-shape them with no change to
+the worker modules; the deriving sub-definitions (`.repr`/`.default`/`.decEq`/`.beq`) are
+filtered only under an `inst*` parent, so a hand-written `Foo.default` stays pinned. -/
+def isToolchainGeneratedName : Name → Bool
+  | .str p s =>
+    s == "casesOn" || s == "rec" || s == "recOn" || s == "brecOn" || s == "binductionOn" ||
+    s == "noConfusion" || s == "noConfusionType" || s == "ctorIdx" ||
+    s == "sizeOf_spec" || s == "injEq" || s == "inj" ||
+    ((s == "repr" || s == "default" || s == "decEq" || s == "beq") &&
+      (match p with | .str _ ps => ps.startsWith "inst" | _ => false))
+  | _ => false
+
 /-- The instance is the first baseline declaration (its `Env`-resident position); the six shim publics follow the shim invocation. The walk below pins baseline source order by owning-module index. -/
 def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.instMonadEnvReaderTEnvironmentId_turboLean,
@@ -109,7 +123,7 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.runRaceCandidatesSubs,
   `TurboLean.ZygoteWorker.isWhitelistedInitExecUnsafe,
   `TurboLean.ZygoteWorker.isWhitelistedInitExecBridge,
-  `TurboLean.ZygoteWorker.collectForbiddenAxiomsByDecl,
+  `TurboLean.ZygoteWorker.collectForbiddenAxiomsByDeclWithMemo,
   `TurboLean.ZygoteWorker.nestedContainerAllowlist,
   `TurboLean.ZygoteWorker.nestedOccurrencesAllowed,
   `TurboLean.ZygoteWorker.nestedInductiveAllowed,
@@ -150,6 +164,69 @@ def expectedPublicDecls : List Name := [
   `TurboLean.ZygoteWorker.SimpHotspotEntry,
   `TurboLean.ZygoteWorker.diagnoseShardHotspots,
   `main
+]
+
+/-- Worker-module public declarations outside the ordered baseline list above: structure
+machinery (`mk`, projections, instance names) and nested helper definitions. Regenerated,
+not hand-merged: derive with the same walk `checkZygoteWorkerSplitPin` runs (constants
+owned by the worker modules, minus private names, `Name.isInternalDetail` names and
+`isToolchainGeneratedName` names), then subtract `expectedPublicDecls`. Kept separate so
+the order walk below stays over the baseline list. -/
+def expectedPublicMachineryDecls : List Name := [
+  `TurboLean.ZygoteWorker.extractGoalCountAndTarget,
+  `TurboLean.ZygoteWorker.runDiagnoseBatchSubs,
+  `TurboLean.ZygoteWorker.buildCandidateFailuresSuffix,
+  `TurboLean.ZygoteWorker.TimeoutHotspotEntry.mk,
+  `TurboLean.ZygoteWorker.formatCandidateFailureJson,
+  `TurboLean.ZygoteWorker.truncateCompactChars,
+  `TurboLean.ZygoteWorker.targetAxiomsJsonSuffix,
+  `TurboLean.ZygoteWorker.checkShardWithEnvForkedAndAudit,
+  `TurboLean.ZygoteWorker.collectDeclAxiomsWithState,
+  `TurboLean.ZygoteWorker.hasNearMissTrigger,
+  `TurboLean.ZygoteWorker.formatBatchDiagJson,
+  `TurboLean.ZygoteWorker.SimpHotspotEntry.mk,
+  `TurboLean.ZygoteWorker.collectTargetTransitiveAxioms,
+  `TurboLean.ZygoteWorker.TimeoutHotspotEntry.elapsedMs,
+  `TurboLean.ZygoteWorker.isDerivedCtorIdxImplDecl,
+  `TurboLean.ZygoteWorker.TimeoutHotspotEntry.heartbeats,
+  `TurboLean.ZygoteWorker.collectEnvModuleCSimp,
+  `TurboLean.ZygoteWorker.collectAxiomsTarjan,
+  `TurboLean.ZygoteWorker.extractFirstErrorLine,
+  `TurboLean.ZygoteWorker.isDerivedCtorIdxImplPair,
+  `TurboLean.ZygoteWorker.checkShardWithEnvAndAudit,
+  `TurboLean.ZygoteWorker.constAxiomEdges,
+  `TurboLean.ZygoteWorker.readAllowedAxiomPatterns,
+  `TurboLean.ZygoteWorker.boundedEditDistance,
+  `TurboLean.ZygoteWorker.mergeModuleCSimpMaps,
+  `TurboLean.ZygoteWorker.ImportedAxiomMemo,
+  `TurboLean.ZygoteWorker.extractNearMissQueries,
+  `TurboLean.ZygoteWorker.checkShardWithEnvAndNearMiss,
+  `TurboLean.ZygoteWorker.isDerivedCtorIdxCore,
+  `TurboLean.ZygoteWorker.collectImportedAxiomsTarjan,
+  `TurboLean.ZygoteWorker.decodeTargetAxiomsField,
+  `TurboLean.ZygoteWorker.ppConstantTypeCompact,
+  `TurboLean.ZygoteWorker.scanEnvNearMisses,
+  `TurboLean.ZygoteWorker.parseRaceForkCapHex?,
+  `TurboLean.ZygoteWorker.deserializeForkCandResultExt,
+  `TurboLean.ZygoteWorker.computeNearMissLemmas,
+  `TurboLean.ZygoteWorker.nearMissJsonSuffix,
+  `TurboLean.ZygoteWorker.TimeoutHotspotEntry.kind,
+  `TurboLean.ZygoteWorker.TimeoutHotspotEntry.line,
+  `TurboLean.ZygoteWorker.SimpHotspotEntry.attempts,
+  `TurboLean.ZygoteWorker.SimpHotspotEntry.succeeded,
+  `TurboLean.ZygoteWorker.containsSubstr,
+  `TurboLean.ZygoteWorker.nearMissJsonArrayBody,
+  `TurboLean.ZygoteWorker.deserializeForkCandResultWithAudit,
+  `TurboLean.ZygoteWorker.dumpModuleCSimpJson,
+  `TurboLean.ZygoteWorker.jsonStrListMap,
+  `TurboLean.ZygoteWorker.collectDeclAxiomsIO,
+  `TurboLean.ZygoteWorker.TimeoutHotspotEntry.label,
+  `TurboLean.ZygoteWorker.ImportedAxiomMemo.mk,
+  `TurboLean.ZygoteWorker.SimpHotspotEntry.lemmaName,
+  `TurboLean.ZygoteWorker.auditImportedModulesInEnv.findKernelOwner,
+  `TurboLean.ZygoteWorker.checkShardWithEnvForkedAndNearMiss,
+  `TurboLean.ZygoteWorker.buildBatchDiagnosticsSuffix,
+  `TurboLean.ZygoteWorker.ImportedAxiomMemo.memo
 ]
 
 def expectedPrivateDecls : List Name := [
@@ -358,6 +435,39 @@ def checkZygoteWorkerSplitPin : CoreM Unit := do
   for m in removedSplitModules do
     if (env.getModuleIdx? m).isSome then
       throwError s!"[ZygoteWorkerSplitPin] removed split module still present: {m}"
+  -- Two-way inventory comparison (ported from the BridgeHelpersSplitPin checker): derive
+  -- the ACTUAL public and private inventory of the worker modules and compare both
+  -- directions, so a new or leftover public declaration fails the pin (not only a deleted
+  -- listed one) and a deleted private fails it (not only a leaked one).
+  let workerModules := `TurboLean.ZygoteWorker :: expectedSplitModules
+  let workerIdxs ← workerModules.mapM fun m => do
+    let some idx := env.getModuleIdx? m
+      | throwError s!"[ZygoteWorkerSplitPin] worker module missing from the environment: {m}"
+    pure idx.toNat
+  let mut actualPub : Array Name := #[]
+  let mut privUser : Std.HashSet Name := {}
+  for (n, _) in env.constants.toList do
+    if let some i := env.getModuleIdxFor? n then
+      if workerIdxs.contains i.toNat then
+        match privateToUserName? n with
+        | some u => privUser := privUser.insert u
+        | none =>
+          if !n.isInternalDetail && !isToolchainGeneratedName n then
+            actualPub := actualPub.push n
+  let expectedSet : Std.HashSet Name :=
+    (expectedPublicDecls ++ expectedPublicMachineryDecls).foldl (fun s n => s.insert n) {}
+  let actualSet : Std.HashSet Name := actualPub.foldl (fun s n => s.insert n) {}
+  let missingFromModules := (expectedPublicDecls ++ expectedPublicMachineryDecls).filter
+    fun n => !actualSet.contains n
+  unless missingFromModules.isEmpty do
+    throwError s!"[ZygoteWorkerSplitPin] pinned public declarations missing from the worker modules (deleted or renamed): {missingFromModules}"
+  let extraPublic := (actualPub.filter fun n => !expectedSet.contains n).qsort
+    fun a b => a.quickCmp b == .lt
+  unless extraPublic.isEmpty do
+    throwError s!"[ZygoteWorkerSplitPin] worker-module public declarations not in the pin (new or leftover): {extraPublic.toList}"
+  let missingPrivate := expectedPrivateDecls.filter fun n => !privUser.contains n
+  unless missingPrivate.isEmpty do
+    throwError s!"[ZygoteWorkerSplitPin] pinned private declarations missing (deleted or renamed): {missingPrivate}"
   let mut lastIdx : Option ModuleIdx := none
   for n in expectedPublicDecls do
     let some idx := env.getModuleIdxFor? n |
@@ -384,6 +494,7 @@ def checkZygoteWorkerSplitPin : CoreM Unit := do
     fun n => (`TurboLean.ZygoteWorker.TurboLean).isPrefixOf n
   if !doubledNamespace.isEmpty then
     throwError s!"[ZygoteWorkerSplitPin] doubled-namespace drift (baseline instance must keep single prefix): {doubledNamespace}"
+  IO.println s!"[ZygoteWorkerSplitPin] two-way inventory: {actualPub.size} public declarations and {privUser.size} resolved private names; extraPublic=0 missingPrivate=0"
 
 #eval checkZygoteWorkerSplitPin
 
