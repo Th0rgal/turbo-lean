@@ -1711,6 +1711,7 @@ pub fn query_lean_native_core_worker(
 
 /// Drop pooled children before returning from a CLI invocation or shutting down a server.
 pub(crate) fn clear_zygote_pool() {
+    clear_cow_zygote_pool();
     if let Some(pool) = ZYGOTE_POOL.get() {
         pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
@@ -1941,6 +1942,14 @@ impl ZygoteWorkerProcess {
                 }
             }
         });
+        #[cfg(target_os = "linux")]
+        if let Some(proc) = LifecycleProcess::open(pid, None, Some(self.pid())) {
+            let map = CLONE_LIFECYCLES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut g) = map.lock() {
+                g.insert(pid, proc);
+            }
+        }
         Ok(Self {
             child: None, clone_pid: Some(pid), _owner: self._owner.clone(),
             stdin: std::fs::File::from(OwnedFd::from(stream.try_clone()?)),
@@ -1954,6 +1963,11 @@ impl ZygoteWorkerProcess {
         })
     }
 }
+
+#[cfg(target_os = "linux")]
+static CLONE_LIFECYCLES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, LifecycleProcess>>,
+> = std::sync::OnceLock::new();
 
 #[allow(dead_code)]
 extern "C" {
@@ -1977,7 +1991,51 @@ impl Drop for ZygoteWorkerProcess {
         }
         #[cfg(unix)]
         if let Some(pid) = self.clone_pid {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+            #[cfg(target_os = "linux")]
+            let proc_guard = CLONE_LIFECYCLES
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|mut g| g.remove(&pid))
+                .or_else(|| {
+                    let parent = self._master.as_ref().map(|m| m.pid);
+                    LifecycleProcess::open(pid, None, parent)
+                });
+            let _ = self.stdin.write_all(b"shutdown\n");
+            let _ = self.stdin.flush();
+            #[cfg(target_os = "linux")]
+            if let Some(proc) = proc_guard {
+                // Linux `pidfd` `POLLIN` only fires once the ENTIRE thread group exits (not when
+                // only the leader enters `'Z'` while Lean's `TaskManager` threads stay parked in
+                // `'S'`). If the whole thread group does not exit promptly after `"shutdown\n"`,
+                // send `SIGKILL` directly via the verified `pidfd` and wait for `POLLIN` so
+                // `master`'s subsequent `waitpid(WNOHANG)` reaps `pid` immediately.
+                if !proc.wait_exited(std::time::Duration::from_millis(50)) {
+                    proc.signal_verified_pidfd(libc::SIGKILL);
+                    let _ = proc.wait_exited(std::time::Duration::from_millis(500));
+                }
+            } else {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                while owned_process_alive(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                while owned_process_alive(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if owned_process_alive(pid) {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                    let kill_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(80);
+                    while owned_process_alive(pid) && std::time::Instant::now() < kill_deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
         }
     }
 }
@@ -2046,6 +2104,306 @@ pub(super) fn rss_watchdog(pid: u32, ceiling_mb: u64, stop: &std::sync::mpsc::Re
 pub(super) static ZYGOTE_MASTERS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String, String), std::sync::Arc<ZygoteMasterEntry>>>,
 > = std::sync::OnceLock::new();
+
+/// Linux `/proc/<pid>/smaps_rollup` memory breakdown in bytes for CoW RSS accounting.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct ProcSmapsRollup {
+    pub rss_bytes: u64,
+    pub pss_bytes: u64,
+    pub shared_clean_bytes: u64,
+    pub shared_dirty_bytes: u64,
+    pub private_clean_bytes: u64,
+    pub private_dirty_bytes: u64,
+}
+
+/// Read `/proc/<pid>/smaps_rollup` on Linux and parse `Rss`, `Pss`, `Shared_Clean`,
+/// `Shared_Dirty`, `Private_Clean`, and `Private_Dirty` into bytes.
+pub fn read_proc_smaps_rollup(pid: u32) -> Option<ProcSmapsRollup> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        let mut out = ProcSmapsRollup::default();
+        let mut found_any = false;
+        for line in text.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let bytes = kb.saturating_mul(1024);
+            match key.trim() {
+                "Rss" => {
+                    out.rss_bytes = bytes;
+                    found_any = true;
+                }
+                "Pss" => {
+                    out.pss_bytes = bytes;
+                    found_any = true;
+                }
+                "Shared_Clean" => {
+                    out.shared_clean_bytes = bytes;
+                    found_any = true;
+                }
+                "Shared_Dirty" => {
+                    out.shared_dirty_bytes = bytes;
+                    found_any = true;
+                }
+                "Private_Clean" => {
+                    out.private_clean_bytes = bytes;
+                    found_any = true;
+                }
+                "Private_Dirty" => {
+                    out.private_dirty_bytes = bytes;
+                    found_any = true;
+                }
+                _ => {}
+            }
+        }
+        found_any.then_some(out)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Fast stat memo key `(path, dev, ino, size, mtime_ns, ctime_ns)` used to skip redundant
+/// closure re-scans and compiler re-hashing on warm worktree requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FastFileStatKey {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
+pub(crate) fn fast_file_stat_key(path: &Path) -> Option<FastFileStatKey> {
+    let meta = fs::metadata(path).ok()?;
+    let sig = OleanFileStatSig::from_meta(&meta);
+    let mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
+    Some(FastFileStatKey {
+        path: path.to_path_buf(),
+        dev: sig.dev,
+        ino: sig.ino,
+        size: sig.size,
+        mtime_ns,
+        ctime_ns: sig.ctime_ns(),
+    })
+}
+
+/// Worktree-local delta module outside the shared immutable `base_closure_prefix`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct DeltaModuleInfo {
+    pub module: String,
+    pub olean_path: PathBuf,
+    pub olean_hash: String,
+    pub lean_source_path: Option<PathBuf>,
+    pub deps: Vec<String>,
+}
+
+/// A single warmed shared base Zygote master importing `base_closure_prefix`, keyed by
+/// `(toolchain_policy, base_label)`. Holds `_closure_lease` so `MaterializedClosure.lease_fd`
+/// (`LOCK_SH`) remains pinned against GC for the entire lifetime of this base entry.
+#[allow(dead_code)]
+pub(super) struct CowBaseEntry {
+    pub base_label: String,
+    pub toolchain_policy: String,
+    pub base_imports_csv: String,
+    pub base_module_hashes: std::collections::BTreeMap<String, String>,
+    pub snapshot_dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub snapshot_dir_dev_ino: (u64, u64),
+    pub _closure_lease: ClosureSnapshot,
+    /// Optional 1-slot live untouched CoW standby clone of `master`. Declared BEFORE `master`
+    /// so it drops before `master` shuts down; also lets `cow_pool_evict` wake `master`'s
+    /// `reapClones` immediately after dropping an evicted fork so zero `'Z'` zombies remain.
+    pub standby_fork: std::sync::Mutex<Option<ZygoteWorkerProcess>>,
+    pub master: std::sync::Arc<ZygoteMasterEntry>,
+    pub fork_count: std::sync::atomic::AtomicU64,
+}
+
+/// Per-worktree CoW-forked child worker slot derived from a shared `CowBaseEntry`.
+pub(crate) struct WorktreeForkSlot {
+    pub worker: ZygoteWorkerProcess,
+    pub base_label: String,
+    pub toolchain_policy: String,
+    pub pid: u32,
+}
+
+/// An attached worktree bound to a shared `base_label` + isolated `delta_label`.
+pub(crate) struct AttachedWorktree {
+    pub worktree: PathBuf,
+    pub lean_path: String,
+    pub lean_path_override: Option<String>,
+    pub src_roots: Vec<PathBuf>,
+    pub toolchain: String,
+    pub toolchain_policy: String,
+    pub base_label: String,
+    pub attach_delta_label: String,
+    pub delta_label: String,
+    pub checked_delta_labels: std::collections::HashSet<String>,
+    pub delta_modules_digest: String,
+    pub base_imports_csv: String,
+    pub base_module_hashes: std::collections::BTreeMap<String, String>,
+    pub delta_modules: std::collections::BTreeMap<String, DeltaModuleInfo>,
+    pub watched_stats: Vec<FastFileStatKey>,
+    pub warm: bool,
+    /// Lock-free atomic mirror of the live CoW fork PID (`0` when no fork is active), so
+    /// `pool.stats` and `count_active_cow_forks` never contend on `fork_worker` during checks.
+    pub active_fork_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub fork_worker: std::sync::Arc<std::sync::Mutex<Option<WorktreeForkSlot>>>,
+}
+
+/// Full verdict cache key binding worktree, toolchain, base closure, transitive delta closure,
+/// effective policy, Lake `lean_args`, target declaration, and shard content.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct CowPoolVerdictKey {
+    pub worktree: PathBuf,
+    pub toolchain: String,
+    pub base_label: String,
+    pub delta_label: String,
+    pub policy_digest: String,
+    pub lean_args_digest: String,
+    pub decl_key: String,
+    pub shard_blake3: String,
+}
+
+#[derive(Default)]
+pub(crate) struct CowPoolMetrics {
+    pub total_forks: std::sync::atomic::AtomicU64,
+    pub check_latencies_us: std::sync::Mutex<Vec<u64>>,
+}
+
+impl CowPoolMetrics {
+    pub(crate) fn record_check_latency_us(&self, us: u64) {
+        if let Ok(mut guard) = self.check_latencies_us.lock() {
+            if guard.len() >= 4096 {
+                guard.drain(..1024);
+            }
+            guard.push(us);
+        }
+    }
+
+    pub(crate) fn latency_percentiles_ms(&self) -> (f64, f64) {
+        let mut samples = self
+            .check_latencies_us
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if samples.is_empty() {
+            return (0.0, 0.0);
+        }
+        samples.sort_unstable();
+        let n = samples.len();
+        let idx_p50 = ((n - 1) * 50) / 100;
+        let idx_p95 = ((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1);
+        let to_ms = |us: u64| ((us as f64) / 1000.0 * 1000.0).round() / 1000.0;
+        (to_ms(samples[idx_p50]), to_ms(samples[idx_p95]))
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) static COW_POOL_BASES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), std::sync::Arc<CowBaseEntry>>>,
+> = std::sync::OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+pub(super) static COW_BASE_INFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String), std::sync::Arc<std::sync::Mutex<()>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+pub(super) static COW_POOL_WORKTREES: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(PathBuf, String), std::sync::Arc<std::sync::Mutex<AttachedWorktree>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Verdict cache bound to the FULL `(worktree, toolchain, base_label, delta_label, policy_digest,
+/// lean_args_digest, decl_key, shard_blake3)` closure so worktree edits stay 100% isolated.
+#[allow(clippy::type_complexity)]
+pub(super) static COW_POOL_VERDICT_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<CowPoolVerdictKey, serde_json::Value>>,
+> = std::sync::OnceLock::new();
+
+/// Memo of `(closure_label, effective_policy_digest)` pairs that have already passed full
+/// kernel replay + source hygiene audit in this daemon process.
+pub(super) static COW_POOL_AUDITED_CLOSURES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// Per-`(closure_label, policy_digest)` singleflight lock so N concurrent `pool.attach` calls
+/// on the same shared base run `--audit-modules` ONCE instead of thundering-herding N auditors.
+#[allow(clippy::type_complexity)]
+pub(super) static COW_AUDIT_INFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String), std::sync::Arc<std::sync::Mutex<()>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Memo of stock-`lean` declaration identity attestations keyed by the full elaboration context
+/// `(worktree, toolchain, base_label, delta_modules_digest, lean_args_digest, policy_digest,
+/// expected_decl, coarse_stmt_blake3)`. Safe across proof-body edits (invariant prefix + stmt)
+/// and skipped whenever the prefix may read host state or `include_str`.
+#[allow(clippy::type_complexity)]
+pub(super) static COW_DECL_IDENTITY_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (PathBuf, String, String, String, String, String, String, String),
+            (String, String),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+pub(super) static COW_POOL_METRICS: std::sync::OnceLock<CowPoolMetrics> =
+    std::sync::OnceLock::new();
+
+pub(super) static COMPILER_DIGEST_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<FastFileStatKey, String>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn clear_cow_zygote_pool() {
+    // Drop worktree CoW forks before shutting down their base masters.
+    if let Some(wts) = COW_POOL_WORKTREES.get() {
+        let drained: Vec<_> = {
+            let mut g = wts.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain().map(|(_, v)| v).collect()
+        };
+        for wt in drained {
+            let fork_parts = wt
+                .lock()
+                .ok()
+                .map(|att| (att.active_fork_pid.clone(), att.fork_worker.clone()));
+            if let Some((pid_atom, fw)) = fork_parts {
+                pid_atom.store(0, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut slot) = fw.lock() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    if let Some(bases) = COW_POOL_BASES.get() {
+        bases.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(vcache) = COW_POOL_VERDICT_CACHE.get() {
+        vcache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(audited) = COW_POOL_AUDITED_CLOSURES.get() {
+        audited.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(id_memo) = COW_DECL_IDENTITY_MEMO.get() {
+        id_memo.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 /// H2.3: what a bounded queue run left one pooled worker as, deciding whether it may go
 /// back to `ZYGOTE_POOL`: `Unused` = never ran a request (exactly as acquired); `Healthy`
