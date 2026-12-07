@@ -21,6 +21,13 @@ pub struct AttestedOleanReplay {
     pub module_name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseAttestation {
+    pub base_pack_digest: String,
+    pub base_attestation_digest: String,
+    pub base_trust_domain: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackManifest {
     pub format_version: u32,
@@ -34,6 +41,8 @@ pub struct PackManifest {
     pub ed25519_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replayed_oleans: Vec<AttestedOleanReplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_attestation: Option<BaseAttestation>,
 }
 
 pub fn decode_hex_fixed<const N: usize>(hex: &str) -> Result<[u8; N]> {
@@ -62,16 +71,123 @@ pub fn encode_hex_bytes(bytes: &[u8]) -> String {
     s
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackAttestationVersion {
+    V1Legacy,
+    V2Legacy,
+    V3Canonical,
+}
+
+fn hash_lp(h: &mut blake3::Hasher, bytes: &[u8]) {
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    h.update(bytes);
+}
+
 fn compute_pack_attestation_digest_with_version(
     manifest: &PackManifest,
-    include_replayed_oleans_v2: bool,
+    version: PackAttestationVersion,
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
-    if include_replayed_oleans_v2 {
-        h.update(b"turbo-lean:pack-attestation:v2\n");
-    } else {
-        h.update(b"turbo-lean:pack-attestation:v1\n");
+    match version {
+        PackAttestationVersion::V1Legacy => {
+            h.update(b"turbo-lean:pack-attestation:v1\n");
+        }
+        PackAttestationVersion::V2Legacy => {
+            h.update(b"turbo-lean:pack-attestation:v2\n");
+        }
+        PackAttestationVersion::V3Canonical => {
+            h.update(b"turbo-lean:pack-attestation:v3\n");
+        }
     }
+    if version == PackAttestationVersion::V3Canonical {
+        h.update(&manifest.format_version.to_le_bytes());
+        hash_lp(&mut h, manifest.host_arch.as_bytes());
+        h.update(&manifest.created_at.to_le_bytes());
+        let mut acts: Vec<&ActionRecord> = manifest.actions.iter().collect();
+        acts.sort_by(|a, b| {
+            a.action_key
+                .cmp(&b.action_key)
+                .then_with(|| a.toolchain_githash.cmp(&b.toolchain_githash))
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.status.cmp(&b.status))
+                .then_with(|| a.trust_domain.cmp(&b.trust_domain))
+                .then_with(|| a.output_manifest_hash.cmp(&b.output_manifest_hash))
+        });
+        h.update(&(acts.len() as u64).to_le_bytes());
+        for a in acts {
+            h.update(b"act:");
+            hash_lp(&mut h, a.action_key.as_bytes());
+            hash_lp(&mut h, a.toolchain_githash.as_bytes());
+            hash_lp(&mut h, a.kind.as_bytes());
+            hash_lp(&mut h, a.status.as_bytes());
+            hash_lp(&mut h, a.trust_domain.as_bytes());
+            hash_lp(&mut h, a.output_manifest_hash.as_bytes());
+            let mut outs: Vec<&BlobEntry> = a.outputs.iter().collect();
+            outs.sort_by(|x, y| {
+                x.rel_path
+                    .cmp(&y.rel_path)
+                    .then_with(|| x.blob_hash.cmp(&y.blob_hash))
+                    .then_with(|| x.kind.cmp(&y.kind))
+                    .then_with(|| x.size_bytes.cmp(&y.size_bytes))
+            });
+            h.update(&(outs.len() as u64).to_le_bytes());
+            for o in outs {
+                h.update(b"out:");
+                hash_lp(&mut h, o.rel_path.as_bytes());
+                hash_lp(&mut h, o.blob_hash.as_bytes());
+                hash_lp(&mut h, o.kind.as_bytes());
+                h.update(&o.size_bytes.to_le_bytes());
+            }
+        }
+        let mut blobs: Vec<&PackedBlob> = manifest.blobs.iter().collect();
+        blobs.sort_by(|a, b| {
+            a.blob_hash
+                .cmp(&b.blob_hash)
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| a.portable.cmp(&b.portable))
+                .then_with(|| a.size_bytes.cmp(&b.size_bytes))
+        });
+        h.update(&(blobs.len() as u64).to_le_bytes());
+        for b in blobs {
+            h.update(b"blob:");
+            hash_lp(&mut h, b.blob_hash.as_bytes());
+            hash_lp(&mut h, b.kind.as_bytes());
+            h.update(&[u8::from(b.portable)]);
+            h.update(&b.size_bytes.to_le_bytes());
+        }
+        let mut replayed: Vec<&AttestedOleanReplay> = manifest.replayed_oleans.iter().collect();
+        replayed.sort_by(|a, b| {
+            a.artifact_digest
+                .cmp(&b.artifact_digest)
+                .then_with(|| a.environment_digest.cmp(&b.environment_digest))
+                .then_with(|| a.replay_version.cmp(&b.replay_version))
+                .then_with(|| a.toolchain_hash.cmp(&b.toolchain_hash))
+                .then_with(|| a.module_name.cmp(&b.module_name))
+        });
+        h.update(&(replayed.len() as u64).to_le_bytes());
+        for r in replayed {
+            h.update(b"replayed:");
+            hash_lp(&mut h, r.artifact_digest.as_bytes());
+            hash_lp(&mut h, r.environment_digest.as_bytes());
+            hash_lp(&mut h, r.toolchain_hash.as_bytes());
+            hash_lp(&mut h, r.module_name.as_bytes());
+            h.update(&r.replay_version.to_le_bytes());
+        }
+        match manifest.base_attestation {
+            Some(ref base) => {
+                h.update(&[1u8]);
+                h.update(b"base_attestation:v1:");
+                hash_lp(&mut h, base.base_pack_digest.as_bytes());
+                hash_lp(&mut h, base.base_attestation_digest.as_bytes());
+                hash_lp(&mut h, base.base_trust_domain.as_bytes());
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        return *h.finalize().as_bytes();
+    }
+
     h.update(&manifest.format_version.to_le_bytes());
     h.update(manifest.host_arch.as_bytes());
     h.update(b"\n");
@@ -111,7 +227,7 @@ fn compute_pack_attestation_digest_with_version(
         h.update(&b.size_bytes.to_le_bytes());
         h.update(b"\n");
     }
-    if include_replayed_oleans_v2 {
+    if version == PackAttestationVersion::V2Legacy {
         let mut replayed: Vec<&AttestedOleanReplay> = manifest.replayed_oleans.iter().collect();
         replayed.sort_by(|a, b| {
             a.artifact_digest
@@ -143,13 +259,12 @@ fn compute_pack_attestation_digest_with_version(
 }
 
 pub fn compute_pack_attestation_digest(manifest: &PackManifest) -> [u8; 32] {
-    compute_pack_attestation_digest_with_version(manifest, true)
+    compute_pack_attestation_digest_with_version(manifest, PackAttestationVersion::V3Canonical)
 }
 
 #[cfg(test)]
-#[cfg(test)]
 pub(crate) fn compute_pack_attestation_digest_v1_legacy(manifest: &PackManifest) -> [u8; 32] {
-    compute_pack_attestation_digest_with_version(manifest, false)
+    compute_pack_attestation_digest_with_version(manifest, PackAttestationVersion::V1Legacy)
 }
 
 pub fn sign_pack_manifest_ed25519(
@@ -186,14 +301,27 @@ pub fn verify_pack_manifest_ed25519(
         .ok_or_else(|| anyhow::anyhow!("Pack manifest is missing Ed25519 attestation signature"))?;
     let sig_bytes = decode_hex_fixed::<64>(sig_hex)?;
     let sig = Signature::from_bytes(&sig_bytes);
-    let digest_v2 = compute_pack_attestation_digest_with_version(manifest, true);
-    if vk.verify(&digest_v2, &sig).is_ok() {
+    let digest_v3 =
+        compute_pack_attestation_digest_with_version(manifest, PackAttestationVersion::V3Canonical);
+    if vk.verify(&digest_v3, &sig).is_ok() {
         return Ok(());
     }
-    if manifest.replayed_oleans.is_empty() {
-        let digest_v1 = compute_pack_attestation_digest_with_version(manifest, false);
-        if vk.verify(&digest_v1, &sig).is_ok() {
+    if manifest.base_attestation.is_none() {
+        let digest_v2 = compute_pack_attestation_digest_with_version(
+            manifest,
+            PackAttestationVersion::V2Legacy,
+        );
+        if vk.verify(&digest_v2, &sig).is_ok() {
             return Ok(());
+        }
+        if manifest.replayed_oleans.is_empty() {
+            let digest_v1 = compute_pack_attestation_digest_with_version(
+                manifest,
+                PackAttestationVersion::V1Legacy,
+            );
+            if vk.verify(&digest_v1, &sig).is_ok() {
+                return Ok(());
+            }
         }
     }
     anyhow::bail!("Pack Ed25519 attestation signature verification failed")
@@ -290,6 +418,212 @@ pub struct PackedBlob {
 pub struct DeltaManifest {
     pub action_keys: Vec<String>,
     pub blob_hashes: Vec<String>,
+}
+
+pub type ReplayedOleanTuple = (String, String, u32, String, String);
+
+pub fn replayed_olean_tuple(r: &AttestedOleanReplay) -> ReplayedOleanTuple {
+    (
+        r.artifact_digest.clone(),
+        r.environment_digest.clone(),
+        r.replay_version,
+        r.toolchain_hash.clone(),
+        r.module_name.clone(),
+    )
+}
+
+pub fn compute_delta_manifest_attestation_digest(dm: &DeltaManifest) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean:delta-manifest-attestation:v1\n");
+    let mut acts: Vec<&str> = dm.action_keys.iter().map(String::as_str).collect();
+    acts.sort_unstable();
+    acts.dedup();
+    h.update(b"actions:");
+    h.update(&(acts.len() as u64).to_le_bytes());
+    h.update(b"\n");
+    for a in acts {
+        h.update(&(a.len() as u64).to_le_bytes());
+        h.update(a.as_bytes());
+    }
+    let mut blobs: Vec<&str> = dm.blob_hashes.iter().map(String::as_str).collect();
+    blobs.sort_unstable();
+    blobs.dedup();
+    h.update(b"blobs:");
+    h.update(&(blobs.len() as u64).to_le_bytes());
+    h.update(b"\n");
+    for b in blobs {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedDeltaBase {
+    pub exclude_actions: HashSet<String>,
+    pub exclude_blobs: HashSet<String>,
+    pub exclude_replayed_oleans: HashSet<ReplayedOleanTuple>,
+    pub base_attestation: BaseAttestation,
+}
+
+fn infer_pack_manifest_trust_domain(manifest: &PackManifest) -> String {
+    if manifest
+        .base_attestation
+        .as_ref()
+        .is_some_and(|ba| ba.base_trust_domain != "trusted")
+    {
+        return "untrusted".to_string();
+    }
+    if manifest
+        .actions
+        .iter()
+        .any(|a| !a.trust_domain.is_empty() && a.trust_domain != "trusted")
+    {
+        return "untrusted".to_string();
+    }
+    "trusted".to_string()
+}
+
+pub fn load_delta_base_from_path(base_path: &Path) -> Result<LoadedDeltaBase> {
+    let raw_bytes = fs::read(base_path)
+        .with_context(|| format!("Failed to read `--delta-from` base {}", base_path.display()))?;
+    anyhow::ensure!(
+        !raw_bytes.is_empty(),
+        "`--delta-from` base {} is empty",
+        base_path.display()
+    );
+    let base_pack_digest = blake3::hash(&raw_bytes).to_hex().to_string();
+    let is_uncompressed = raw_bytes.starts_with(b"TLPK\x00\x00\x00\x02")
+        || raw_bytes.starts_with(b"TLPK\x00\x00\x00\x03")
+        || raw_bytes
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            == Some(b'{');
+    let owned_decomp: Option<Vec<u8>> = if is_uncompressed {
+        None
+    } else {
+        let tmp_in = crate::shm_cache::StagedTempFile::write(
+            std::env::temp_dir().join(format!(
+                "turbo_lean_delta_base_{}_{}.tlpack.zst",
+                std::process::id(),
+                super::archive::next_tmp_id()
+            )),
+            &raw_bytes,
+        )?;
+        let decomp = crate::trusted_tools::system_command("zstd").and_then(|mut command| {
+            command
+                .args(["-q", "-d", "-c", tmp_in.to_str().unwrap_or("")])
+                .output()
+                .map_err(Into::into)
+        });
+        drop(tmp_in);
+        match decomp {
+            Ok(out) if out.status.success() && !out.stdout.is_empty() => Some(out.stdout),
+            _ => None,
+        }
+    };
+    let stream: &[u8] = owned_decomp.as_deref().unwrap_or(&raw_bytes);
+
+    let parse_pack_manifest = |m: PackManifest| -> LoadedDeltaBase {
+        let mut exclude_actions = HashSet::with_capacity(m.actions.len());
+        let mut exclude_blobs = HashSet::with_capacity(m.blobs.len());
+        for a in &m.actions {
+            exclude_actions.insert(a.action_key.clone());
+            for o in &a.outputs {
+                exclude_blobs.insert(o.blob_hash.clone());
+            }
+        }
+        for b in &m.blobs {
+            exclude_blobs.insert(b.blob_hash.clone());
+        }
+        let exclude_replayed_oleans: HashSet<ReplayedOleanTuple> =
+            m.replayed_oleans.iter().map(replayed_olean_tuple).collect();
+        let base_attestation_digest = encode_hex_bytes(&compute_pack_attestation_digest(&m));
+        let base_trust_domain = infer_pack_manifest_trust_domain(&m);
+        LoadedDeltaBase {
+            exclude_actions,
+            exclude_blobs,
+            exclude_replayed_oleans,
+            base_attestation: BaseAttestation {
+                base_pack_digest: base_pack_digest.clone(),
+                base_attestation_digest,
+                base_trust_domain,
+            },
+        }
+    };
+
+    if (stream.starts_with(b"TLPK\x00\x00\x00\x02") || stream.starts_with(b"TLPK\x00\x00\x00\x03"))
+        && stream.len() >= 16
+    {
+        let header_len = read_u64_le_at(stream, 8) as usize;
+        anyhow::ensure!(
+            16 + header_len <= stream.len(),
+            "Truncated TLPK header in `--delta-from` base {}",
+            base_path.display()
+        );
+        let m: PackManifest = serde_json::from_slice(&stream[16..16 + header_len])
+            .with_context(|| format!("Failed to parse PackManifest from {}", base_path.display()))?;
+        return Ok(parse_pack_manifest(m));
+    }
+
+    let val: serde_json::Value = serde_json::from_slice(stream).with_context(|| {
+        format!(
+            "Failed to parse `--delta-from` base {} as .tlpack archive or manifest JSON",
+            base_path.display()
+        )
+    })?;
+    if val.get("format_version").is_some() {
+        let m: PackManifest = serde_json::from_value(val).with_context(|| {
+            format!(
+                "Failed to parse PackManifest JSON from {}",
+                base_path.display()
+            )
+        })?;
+        return Ok(parse_pack_manifest(m));
+    }
+    if val.get("action_keys").is_some() || val.get("blob_hashes").is_some() {
+        let dm: DeltaManifest = serde_json::from_value(val).with_context(|| {
+            format!(
+                "Failed to parse DeltaManifest JSON from {}",
+                base_path.display()
+            )
+        })?;
+        let base_attestation_digest = compute_delta_manifest_attestation_digest(&dm);
+        return Ok(LoadedDeltaBase {
+            exclude_actions: dm.action_keys.into_iter().collect(),
+            exclude_blobs: dm.blob_hashes.into_iter().collect(),
+            exclude_replayed_oleans: HashSet::new(),
+            base_attestation: BaseAttestation {
+                base_pack_digest,
+                base_attestation_digest,
+                base_trust_domain: "trusted".to_string(),
+            },
+        });
+    }
+    if let Some(inner) = val.get("manifest") {
+        let dm: DeltaManifest = serde_json::from_value(inner.clone()).with_context(|| {
+            format!(
+                "Failed to parse envelope DeltaManifest JSON from {}",
+                base_path.display()
+            )
+        })?;
+        let base_attestation_digest = compute_delta_manifest_attestation_digest(&dm);
+        return Ok(LoadedDeltaBase {
+            exclude_actions: dm.action_keys.into_iter().collect(),
+            exclude_blobs: dm.blob_hashes.into_iter().collect(),
+            exclude_replayed_oleans: HashSet::new(),
+            base_attestation: BaseAttestation {
+                base_pack_digest,
+                base_attestation_digest,
+                base_trust_domain: "trusted".to_string(),
+            },
+        });
+    }
+    anyhow::bail!(
+        "Unrecognized `--delta-from` base {}: expected .tlpack archive, PackManifest JSON, or DeltaManifest JSON",
+        base_path.display()
+    );
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -447,7 +781,7 @@ pub fn is_portable_artifact(kind: &str, rel_path: &str) -> bool {
     }
     matches!(
         kind,
-        "olean" | "ilean" | "c" | "expr_shard" | "lean4export" | "receipt"
+        "olean" | "ilean" | "c" | "expr_shard" | "lean4export" | "receipt" | "trace_log"
     )
 }
 

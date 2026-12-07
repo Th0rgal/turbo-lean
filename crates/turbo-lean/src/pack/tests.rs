@@ -1813,6 +1813,7 @@ fn test_deferred_pack_spool_multi_pack_crash_claim_and_failed_replay_preservatio
         ed25519_pubkey: None,
         ed25519_signature: None,
         replayed_oleans: Vec::new(),
+        base_attestation: None,
         blobs: vec![PackedBlob {
             blob_hash: missing_bh.clone(),
             kind: "olean".into(),
@@ -2234,6 +2235,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         let staged = prestage_blobs_from_shared_cas(&iso_root, &iso_manifest);
         crate::db::clear_after_blob_verify_before_rename_hook();
@@ -2362,6 +2364,7 @@ fn test_pack_export_and_shared_cas_fail_closed_on_corrupt_or_symlinked_blobs() -
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         let hdr_bytes = serde_json::to_vec(&restart_manifest)?;
         let mut v3_pack = Vec::with_capacity(16 + hdr_bytes.len());
@@ -2456,6 +2459,7 @@ fn test_speed3_v1_signed_pack_backward_compat_and_v2_replay_tamper_rejected() ->
             data_hex_or_base64: Vec::new(),
         }],
         replayed_oleans: Vec::new(),
+        base_attestation: None,
     };
     {
         use ed25519_dalek::{Signer, SigningKey};
@@ -2646,6 +2650,7 @@ fn test_speed3_mismatched_toolchain_githash_or_replay_version_never_installs_hma
                 module_name: "Dep.WrongVer".into(),
             },
         ],
+        base_attestation: None,
     };
     sign_pack_manifest_ed25519(&mut manifest, sk_hex)?;
     let hdr = serde_json::to_vec(&manifest)?;
@@ -2758,6 +2763,7 @@ fn test_speed3_import_names_the_replay_attestations_it_skips() -> Result<()> {
                 module_name: "Dep.NewerVer".into(),
             },
         ],
+        base_attestation: None,
     };
     sign_pack_manifest_ed25519(&mut manifest, sk_hex)?;
     let hdr = serde_json::to_vec(&manifest)?;
@@ -3202,6 +3208,7 @@ fn test_cli_prefetched_prestage_import_refuses_cross_arch_nonportable() -> Resul
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         // v3 header-only pack: the payload is expected to already sit in CAS.
         let hdr = serde_json::to_vec(&manifest)?;
@@ -3339,6 +3346,7 @@ fn test_import_refuses_nonportable_blobs_from_other_arch() -> Result<()> {
         ed25519_pubkey: None,
         ed25519_signature: None,
         replayed_oleans: Vec::new(),
+        base_attestation: None,
     };
     let mk_stream = |m: &PackManifest| -> Vec<u8> {
         let hdr = serde_json::to_vec(m).unwrap();
