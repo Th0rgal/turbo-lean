@@ -765,7 +765,7 @@ pub fn check_pack_arch_import(manifest: &PackManifest, local_arch: &str) -> Resu
         anyhow::bail!(
             "Refusing to import non-portable artifact '{blob_hash}' (kind '{kind}'{path_note}) \
              from a pack built on host_arch '{}' onto host_arch '{local_arch}'; only portable \
-             artifact kinds (olean/ilean/c/expr_shard/lean4export/receipt) may cross \
+             artifact kinds (olean/ilean/c/expr_shard/lean4export/receipt/csimp_posture) may cross \
              architectures. Re-export the pack with --portable-only or import it on a matching host.",
             manifest.host_arch
         );
@@ -774,14 +774,21 @@ pub fn check_pack_arch_import(manifest: &PackManifest, local_arch: &str) -> Resu
 }
 
 pub fn is_portable_artifact(kind: &str, rel_path: &str) -> bool {
-    // .olean, .ilean, .c, .lean4export, and theorem expr shards are portable across 64-bit x86_64 and aarch64
-    // whereas native compiled .o / .so / binaries are architecture-specific.
+    // .olean, .ilean, .c, .lean4export, theorem expr shards, receipts, and csimp_posture metadata
+    // are portable across 64-bit x86_64 and aarch64 whereas native .o / .so / binaries are not.
     if rel_path.ends_with(".o") || rel_path.ends_with(".so") || rel_path.ends_with(".dylib") {
         return false;
     }
     matches!(
         kind,
-        "olean" | "ilean" | "c" | "expr_shard" | "lean4export" | "receipt" | "trace_log"
+        "olean"
+            | "ilean"
+            | "c"
+            | "expr_shard"
+            | "lean4export"
+            | "receipt"
+            | "trace_log"
+            | "csimp_posture"
     )
 }
 

@@ -1706,6 +1706,114 @@ pub fn parse_public_signature_csimp_entries(
         .collect()
 }
 
+/// Validate a 64-hex BLAKE3 transitive `csimp` posture digest fail-closed.
+pub fn validate_transitive_csimp_posture_digest(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+        "[TurboLean.KernelGate] malformed transitive csimp posture digest `{raw}`: expected 64 hex chars (fail-closed)"
+    );
+    Ok(trimmed)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CachedCsimpObservationWire {
+    schema: u32,
+    imports: Vec<String>,
+    csimp_entries: Vec<String>,
+}
+
+/// Canonical JSON serialization of a module's compiled `csimp` observation (`schema = 1`),
+/// validating every import and `csimp_entries` token fail-closed before serialization.
+pub fn serialize_compiled_csimp_observation_json(
+    imports: &[String],
+    raw_csimp_entries: &[String],
+) -> Result<Vec<u8>> {
+    let mut norm_imports = Vec::with_capacity(imports.len());
+    for imp in imports {
+        let canon = canonical_exported_import_module(imp)?;
+        norm_imports.push(canon.to_string());
+    }
+    norm_imports.sort();
+    norm_imports.dedup();
+    let _ = parse_public_signature_csimp_entries(raw_csimp_entries)?;
+    let mut norm_entries = raw_csimp_entries.to_vec();
+    norm_entries.sort();
+    norm_entries.dedup();
+    let wire = CachedCsimpObservationWire {
+        schema: 1,
+        imports: norm_imports,
+        csimp_entries: norm_entries,
+    };
+    serde_json::to_vec(&wire)
+        .context("Failed to serialize compiled module csimp observation metadata")
+}
+
+/// Strictly parse and validate a cached `csimp_entries` metadata JSON blob.
+///
+/// Any truncated JSON, unknown field, wrong schema version, invalid import token, or malformed
+/// `csimp_entries` entry fails closed so tampered CAS metadata can never masquerade as a clean
+/// `csimp` posture.
+pub fn parse_compiled_csimp_observation_json(
+    bytes: &[u8],
+) -> Result<CompiledModuleCsimpObservation> {
+    let wire: CachedCsimpObservationWire = serde_json::from_slice(bytes).with_context(|| {
+        "[TurboLean.KernelGate] failed to parse cached compiled csimp observation metadata (fail-closed)"
+    })?;
+    anyhow::ensure!(
+        wire.schema == 1,
+        "[TurboLean.KernelGate] unsupported cached csimp observation schema {} (fail-closed)",
+        wire.schema
+    );
+    let mut imports = Vec::with_capacity(wire.imports.len());
+    for imp in &wire.imports {
+        let canon = canonical_exported_import_module(imp)?;
+        imports.push(canon.to_string());
+    }
+    let mut entries = parse_public_signature_csimp_entries(&wire.csimp_entries)?;
+    entries.sort();
+    entries.dedup();
+    Ok(CompiledModuleCsimpObservation { imports, entries })
+}
+
+/// Compute a canonical workspace-level transitive `csimp` posture digest across a set of root
+/// modules, failing closed if any root or transitively imported module is missing from
+/// `observations`.
+pub fn compute_workspace_transitive_csimp_posture_digest(
+    root_modules: &[String],
+    observations: &BTreeMap<String, CompiledModuleCsimpObservation>,
+) -> Result<String> {
+    let mut roots: Vec<&str> = root_modules
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    roots.sort();
+    roots.dedup();
+    anyhow::ensure!(
+        !roots.is_empty(),
+        "[TurboLean.KernelGate] cannot compute workspace transitive csimp posture for empty root set"
+    );
+    let mut merged: BTreeMap<String, Vec<CompiledCsimpObservation>> = BTreeMap::new();
+    for root in &roots {
+        let posture = scan_transitive_csimp_posture(root, |m| Ok(observations.get(m).cloned()))?;
+        for (m, entries) in posture.modules {
+            let slot = merged.entry(m).or_default();
+            slot.extend(entries);
+            slot.sort();
+            slot.dedup();
+        }
+    }
+    // Bind the exact reachable module closure (`merged`, canonically sorted by module name)
+    // under a fixed workspace domain label so the digest is invariant to whether a transitive
+    // dependency was expanded in `dag.nodes` or pruned as a fresh external `.olean`.
+    Ok(compute_transitive_csimp_posture_digest(
+        "<workspace>",
+        &merged,
+    ))
+}
+
 /// Split a public-signature `csimp_entries` field on top-level `:` separators, ignoring separators
 /// inside a guillemet-quoted identifier (`«...»`). An unclosed `«` fails closed.
 fn split_lean_csimp_fields(raw: &str) -> Result<Vec<&str>> {

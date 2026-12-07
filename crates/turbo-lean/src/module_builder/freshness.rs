@@ -5892,6 +5892,63 @@ pub(super) fn compute_module_artifact_tier_digests_locked(
     Ok(res)
 }
 
+/// Compute `ModuleArtifactTierDigests` directly from already-read, lock-consistent staged CAS
+/// blob items (`read_consistent_module_cas_blobs_locked`) while pre-populating each hashed
+/// blob's BLAKE3 hex string in `raw_items[i].0` so the background `CasHashJob` skips re-hashing
+/// already-digested blobs. Returns `None` if `.olean` is missing from `raw_items`.
+pub(super) fn compute_module_artifact_tier_digests_from_staged_blobs(
+    olean_path: &Path,
+    raw_items: &mut [(String, Vec<u8>, String, String, u64)],
+) -> Option<ModuleArtifactTierDigests> {
+    let art_paths = olean_artifact_paths(olean_path);
+    let mut hashes: [Option<[u8; 32]>; 6] = [None; 6];
+    let mut has_olean = false;
+    for item in raw_items.iter_mut() {
+        let slot_idx = match item.2.as_str() {
+            "olean" => Some(0),
+            "olean_server" => Some(1),
+            "olean_private" => Some(2),
+            "ilean" => Some(3),
+            "ir" => Some(4),
+            "ir_sig" => Some(5),
+            _ => None,
+        };
+        if let Some(idx) = slot_idx {
+            let h = blake3::hash(&item.1);
+            if item.0.is_empty() {
+                item.0 = h.to_hex().to_string();
+            }
+            if idx == 0 {
+                has_olean = true;
+            }
+            hashes[idx] = Some(*h.as_bytes());
+        }
+    }
+    if !has_olean {
+        return None;
+    }
+    Some(ModuleArtifactTierDigests {
+        full: compose_tagged_artifact_digest(
+            b"olean-art-v2\n",
+            &art_paths,
+            &hashes,
+            &[0, 1, 2, 3, 4, 5],
+        ),
+        dep_export: compose_tagged_artifact_digest(
+            b"olean-export-v2\n",
+            &art_paths,
+            &hashes,
+            &[0, 4, 5],
+        ),
+        dep_meta: compose_tagged_artifact_digest(
+            b"olean-meta-v1\n",
+            &art_paths,
+            &hashes,
+            &[0, 4, 5],
+        ),
+    })
+}
+
 pub(crate) fn compute_olean_artifact_set_digest_locked(
     olean_path: &Path,
     guard: Option<&crate::shm_cache::PublishFlockGuard>,
@@ -7681,6 +7738,41 @@ pub fn compute_module_cas_key(
     compute_module_cas_key_with_dynlibs(cfg, node, dep_olean_digests, needs_c_override, &[])
 }
 
+type LeanBinDigestMemoKey = (PathBuf, u64, u64, i64, i64, i64, i64, u64);
+
+fn cached_lean_bin_digest(lean_bin: &Path) -> Result<[u8; 32]> {
+    static LEAN_BIN_DIGEST_CACHE: std::sync::OnceLock<Mutex<HashMap<LeanBinDigestMemoKey, [u8; 32]>>> =
+        std::sync::OnceLock::new();
+    let canon = fs::canonicalize(lean_bin).unwrap_or_else(|_| lean_bin.to_path_buf());
+    let meta = fs::metadata(&canon).context("Cannot stat Lean compiler")?;
+    let sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+    let key = (
+        canon.clone(),
+        sig.dev,
+        sig.ino,
+        sig.mtime_sec,
+        sig.mtime_nsec,
+        sig.ctime_sec,
+        sig.ctime_nsec,
+        sig.size,
+    );
+    let cache = LEAN_BIN_DIGEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&digest) = guard.get(&key) {
+            return Ok(digest);
+        }
+    }
+    let bytes = fs::read(&canon).context("Cannot hash Lean compiler")?;
+    let digest = *blake3::hash(&bytes).as_bytes();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, digest);
+    }
+    Ok(digest)
+}
+
 pub fn compute_module_cas_key_with_dynlibs(
     cfg: &ProjectConfig,
     node: &ModuleNode,
@@ -7688,6 +7780,54 @@ pub fn compute_module_cas_key_with_dynlibs(
     needs_c_override: bool,
     import_dynlib_digests: &[(String, String)],
 ) -> Result<String> {
+    let active_posture = crate::splitter::active_transitive_csimp_posture_digest();
+    compute_module_cas_key_with_dynlibs_and_csimp(
+        cfg,
+        node,
+        dep_olean_digests,
+        needs_c_override,
+        import_dynlib_digests,
+        active_posture.as_deref(),
+    )
+}
+
+/// Compute a single module CAS action key, additionally binding an optional validated 64-hex
+/// `transitive_csimp_posture_digest` (`G1` Stage B) fail-closed.
+pub fn compute_module_cas_key_with_dynlibs_and_csimp(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    dep_olean_digests: &[(String, String)],
+    needs_c_override: bool,
+    import_dynlib_digests: &[(String, String)],
+    transitive_csimp_posture_digest: Option<&str>,
+) -> Result<String> {
+    let (primary, _) = compute_module_cas_key_pair_with_dynlibs_and_csimp(
+        cfg,
+        node,
+        dep_olean_digests,
+        needs_c_override,
+        false,
+        import_dynlib_digests,
+        transitive_csimp_posture_digest,
+    )?;
+    Ok(primary)
+}
+
+/// Compute `(primary_key, optional_fallback_c_key)` in a single pass so `!node.needs_c` modules
+/// validate inputs, hash `lean_bin`, and hash the common prefix/suffix only once.
+pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    dep_olean_digests: &[(String, String)],
+    needs_c_override: bool,
+    also_compute_needs_c_true: bool,
+    import_dynlib_digests: &[(String, String)],
+    transitive_csimp_posture_digest: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let validated_csimp_posture = match transitive_csimp_posture_digest {
+        Some(raw) => Some(crate::kernel::validate_transitive_csimp_posture_digest(raw)?),
+        None => None,
+    };
     let toolchain_valid =
         !cfg.toolchain.is_empty() && !cfg.lean_githash.is_empty() && cfg.lean_bin.is_file();
     let args_valid = node
@@ -7760,90 +7900,106 @@ pub fn compute_module_cas_key_with_dynlibs(
         );
     }
     validate_materialized_artifacts(cfg)?;
-    let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-module-cas-v8\n");
+    let lean_bin_digest = cached_lean_bin_digest(&cfg.lean_bin)?;
+    let mut prefix = blake3::Hasher::new();
+    prefix.update(b"turbo-lean-module-cas-v8\n");
     update_lp(
-        &mut h,
+        &mut prefix,
         b"build_epoch",
         crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(),
     );
-    update_lp(&mut h, b"toolchain", cfg.toolchain.as_bytes());
-    update_lp(&mut h, b"githash", cfg.lean_githash.as_bytes());
-    update_lp(
-        &mut h,
-        b"lean_bin_digest",
-        blake3::hash(&fs::read(&cfg.lean_bin).context("Cannot hash Lean compiler")?).as_bytes(),
-    );
-    update_lp(&mut h, b"os", std::env::consts::OS.as_bytes());
-    update_lp(&mut h, b"arch", std::env::consts::ARCH.as_bytes());
-    update_lp(&mut h, b"pkg_cfg", node.pkg_config_digest.as_bytes());
-    update_lp(&mut h, b"pkg_name", node.pkg_name.as_bytes());
-    update_lp(&mut h, b"pkg_base_name", node.pkg_base_name.as_bytes());
-    update_lp(&mut h, b"target", node.target_name.as_bytes());
-    update_lp(&mut h, b"module", node.module_name.as_bytes());
+    update_lp(&mut prefix, b"toolchain", cfg.toolchain.as_bytes());
+    update_lp(&mut prefix, b"githash", cfg.lean_githash.as_bytes());
+    update_lp(&mut prefix, b"lean_bin_digest", &lean_bin_digest);
+    update_lp(&mut prefix, b"os", std::env::consts::OS.as_bytes());
+    update_lp(&mut prefix, b"arch", std::env::consts::ARCH.as_bytes());
+    update_lp(&mut prefix, b"pkg_cfg", node.pkg_config_digest.as_bytes());
+    update_lp(&mut prefix, b"pkg_name", node.pkg_name.as_bytes());
+    update_lp(&mut prefix, b"pkg_base_name", node.pkg_base_name.as_bytes());
+    update_lp(&mut prefix, b"target", node.target_name.as_bytes());
+    update_lp(&mut prefix, b"module", node.module_name.as_bytes());
+
     let pi_byte = match node.platform_independent {
         None => b'n',
         Some(false) => b'f',
         Some(true) => b't',
     };
-    let flags_bytes = [
-        if node.is_module { b'M' } else { b'm' },
-        if node.has_prelude { b'P' } else { b'p' },
-        if node.precompile_modules { b'C' } else { b'c' },
-        if needs_c_override { b'E' } else { b'e' },
-        pi_byte,
-    ];
-    update_lp(&mut h, b"flags", &flags_bytes);
-    update_hasher_lean_options(&mut h, &node.lean_options);
-    h.update(&(node.strong_args.len() as u64).to_le_bytes());
-    for a in &node.strong_args {
-        update_lp(&mut h, b"sarg", a.as_bytes());
-    }
-    h.update(&(node.weak_args.len() as u64).to_le_bytes());
-    for a in &node.weak_args {
-        update_lp(&mut h, b"warg", a.as_bytes());
-    }
-    update_lp(&mut h, b"src", node.src_blake3.as_bytes());
-    // Declarative Lake file inputs the module may read during elaboration (`needs`).
     let lake_inputs = module_lake_input_digest(cfg, node)?;
-    if !lake_inputs.is_empty() {
-        update_lp(&mut h, b"lake_inputs", lake_inputs.as_bytes());
-    }
-    h.update(&(dep_olean_digests.len() as u64).to_le_bytes());
-    for (dep_mod, dep_hash) in dep_olean_digests {
-        update_lp(&mut h, b"dep_mod", dep_mod.as_bytes());
-        update_lp(&mut h, b"dep_hash", dep_hash.as_bytes());
-    }
-    h.update(&(node.extern_lib_digests.len() as u64).to_le_bytes());
-    for ext in &node.extern_lib_digests {
-        update_lp(&mut h, b"ext_lib", ext.as_bytes());
-    }
-    if !import_dynlib_digests.is_empty() {
-        h.update(&(import_dynlib_digests.len() as u64).to_le_bytes());
-        for (dyn_tag, dyn_hash) in import_dynlib_digests {
-            update_lp(&mut h, b"imp_dynlib_tag", dyn_tag.as_bytes());
-            update_lp(&mut h, b"imp_dynlib_hash", dyn_hash.as_bytes());
-        }
-    }
     let allowed = crate::splitter::allowed_axioms();
-    if allowed.len() > crate::splitter::STANDARD_AXIOMS.len() {
-        update_lp(&mut h, b"axioms", allowed.join(",").as_bytes());
-    }
-    // C4: bind ONLY the active sorted/deduped `trust_pure_elab` allowlist (empty when
-    // untrusted/unset) into every module CAS key so an entry built under
-    // `[host_effects] trust_pure_elab` can never collide with or poison a run under a different
-    // pure-elab allowlist, while leaving audit-only policy knobs (e.g. `TURBO_LEAN_ALLOWED_CSIMP`)
-    // free to hit CAS + re-audit.
-    if !cfg.is_untrusted {
-        let pure_elab_trust = crate::splitter::active_pure_elab_trust_patterns();
+    let pure_elab_trust = if !cfg.is_untrusted {
+        crate::splitter::active_pure_elab_trust_patterns()
+    } else {
+        Vec::new()
+    };
+
+    let finalize_with_needs_c = |mut h: blake3::Hasher, needs_c_flag: bool| -> String {
+        let flags_bytes = [
+            if node.is_module { b'M' } else { b'm' },
+            if node.has_prelude { b'P' } else { b'p' },
+            if node.precompile_modules { b'C' } else { b'c' },
+            if needs_c_flag { b'E' } else { b'e' },
+            pi_byte,
+        ];
+        update_lp(&mut h, b"flags", &flags_bytes);
+        update_hasher_lean_options(&mut h, &node.lean_options);
+        h.update(&(node.strong_args.len() as u64).to_le_bytes());
+        for a in &node.strong_args {
+            update_lp(&mut h, b"sarg", a.as_bytes());
+        }
+        h.update(&(node.weak_args.len() as u64).to_le_bytes());
+        for a in &node.weak_args {
+            update_lp(&mut h, b"warg", a.as_bytes());
+        }
+        update_lp(&mut h, b"src", node.src_blake3.as_bytes());
+        // Declarative Lake file inputs the module may read during elaboration (`needs`).
+        if !lake_inputs.is_empty() {
+            update_lp(&mut h, b"lake_inputs", lake_inputs.as_bytes());
+        }
+        h.update(&(dep_olean_digests.len() as u64).to_le_bytes());
+        for (dep_mod, dep_hash) in dep_olean_digests {
+            update_lp(&mut h, b"dep_mod", dep_mod.as_bytes());
+            update_lp(&mut h, b"dep_hash", dep_hash.as_bytes());
+        }
+        h.update(&(node.extern_lib_digests.len() as u64).to_le_bytes());
+        for ext in &node.extern_lib_digests {
+            update_lp(&mut h, b"ext_lib", ext.as_bytes());
+        }
+        if !import_dynlib_digests.is_empty() {
+            h.update(&(import_dynlib_digests.len() as u64).to_le_bytes());
+            for (dyn_tag, dyn_hash) in import_dynlib_digests {
+                update_lp(&mut h, b"imp_dynlib_tag", dyn_tag.as_bytes());
+                update_lp(&mut h, b"imp_dynlib_hash", dyn_hash.as_bytes());
+            }
+        }
+        if allowed.len() > crate::splitter::STANDARD_AXIOMS.len() {
+            update_lp(&mut h, b"axioms", allowed.join(",").as_bytes());
+        }
+        // C4: bind ONLY the active sorted/deduped `trust_pure_elab` allowlist (empty when
+        // untrusted/unset) into every module CAS key so an entry built under
+        // `[host_effects] trust_pure_elab` can never collide with or poison a run under a different
+        // pure-elab allowlist.
         if !pure_elab_trust.is_empty() {
             h.update(&(pure_elab_trust.len() as u64).to_le_bytes());
             for pat in &pure_elab_trust {
                 update_lp(&mut h, b"pure_elab_trust", pat.as_bytes());
             }
         }
-    }
-    Ok(h.finalize().to_hex().to_string())
+        // G1 Stage B: bind the transitive compiled-import `csimp` posture digest when active so
+        // an upstream dependency gaining/changing `@[csimp]` invalidates downstream module CAS
+        // entries even when the downstream `.lean` source is byte-identical.
+        if let Some(posture_dig) = validated_csimp_posture {
+            update_lp(&mut h, b"transitive_csimp_posture", posture_dig.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    };
+
+    let fallback = if also_compute_needs_c_true && !needs_c_override {
+        Some(finalize_with_needs_c(prefix.clone(), true))
+    } else {
+        None
+    };
+    let primary = finalize_with_needs_c(prefix, needs_c_override);
+    Ok((primary, fallback))
 }
 pub(crate) fn record_verified_dep_source(
     cfg: &ProjectConfig,

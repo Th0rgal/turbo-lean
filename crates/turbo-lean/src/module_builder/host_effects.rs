@@ -1106,6 +1106,47 @@ pub(crate) fn per_worker_lean_num_threads(
     }
 }
 
+/// Fair-share per-worker `LEAN_NUM_THREADS` / `-j` budget with critical-path slack.
+///
+/// Prevents `pool * 4` thread oversubscription on both trusted and untrusted (`bwrap`) builds:
+/// - Base share is `max(1, cores / active_workers)`.
+/// - When `is_critical_path` is true and slack cores exist, grants the module up to
+///   `fair_share + slack` (capped at `<= 4` when `is_untrusted` so 256 MiB per-thread stacks
+///   + `.olean` mappings stay inside the 12 GiB `RLIMIT_DATA` cap).
+pub(crate) fn per_worker_lean_num_threads_with_slack(
+    raw_env: Option<&str>,
+    host_cores: usize,
+    active_workers: usize,
+    is_critical_path: bool,
+    is_untrusted: bool,
+) -> usize {
+    let pool = active_workers.max(1);
+    let cores = host_cores.max(1);
+    let fair_share = (cores / pool).max(1);
+    let budget = if pool <= 1 {
+        cores
+    } else if is_critical_path {
+        let slack = cores.saturating_sub(fair_share.saturating_mul(pool));
+        (fair_share + slack.max(usize::from(cores > pool))).min(cores)
+    } else {
+        fair_share
+    };
+    let capped = if is_untrusted {
+        budget.min(4)
+    } else {
+        let configured = raw_env
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        match configured {
+            Some(c) if pool <= 1 => c,
+            Some(c) => c.min(budget),
+            None => budget,
+        }
+    };
+    capped.max(1)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_module_compile_command(
     cfg: &ProjectConfig,
@@ -1121,11 +1162,60 @@ pub(super) fn build_module_compile_command(
     bwrap_bin: Option<&Path>,
     compile_pool_size: usize,
 ) -> Result<Command> {
+    build_module_compile_command_with_priority(
+        cfg,
+        node,
+        tmp_dir,
+        tmp_olean,
+        tmp_ilean,
+        tmp_c,
+        tmp_setup,
+        lean_path_env,
+        ld_library_path_env,
+        is_untrusted,
+        bwrap_bin,
+        compile_pool_size,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_module_compile_command_with_priority(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    tmp_dir: &Path,
+    tmp_olean: &Path,
+    tmp_ilean: &Path,
+    tmp_c: &Path,
+    tmp_setup: &Path,
+    lean_path_env: &str,
+    ld_library_path_env: &str,
+    is_untrusted: bool,
+    bwrap_bin: Option<&Path>,
+    active_workers: usize,
+    is_critical_path: bool,
+) -> Result<Command> {
     let stack_kb = if is_untrusted {
         "262144".to_string()
     } else {
         std::env::var("LEAN_STACK_SIZE_KB").unwrap_or_else(|_| "262144".to_string())
     };
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let lean_threads = per_worker_lean_num_threads_with_slack(
+        if is_untrusted {
+            None
+        } else {
+            std::env::var("LEAN_NUM_THREADS").ok()
+        }
+        .as_deref(),
+        host_cores,
+        active_workers,
+        is_critical_path,
+        is_untrusted,
+    );
+    let lean_threads_str = lean_threads.to_string();
     let mut cmd = if is_untrusted {
         let bwrap_path = bwrap_bin.ok_or_else(|| {
             anyhow::anyhow!(
@@ -1162,7 +1252,7 @@ pub(super) fn build_module_compile_command(
             lean_path_env,
             "--setenv",
             "LEAN_NUM_THREADS",
-            "4",
+            &lean_threads_str,
             "--setenv",
             "LEAN_STACK_SIZE_KB",
             &stack_kb,
@@ -1198,29 +1288,21 @@ pub(super) fn build_module_compile_command(
         scrub_untrusted_env(&mut c);
         c
     } else {
-        let host_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let lean_threads = per_worker_lean_num_threads(
-            std::env::var("LEAN_NUM_THREADS").ok().as_deref(),
-            host_cores,
-            compile_pool_size,
-        );
         let mut c = Command::new(&cfg.lean_bin);
         c.current_dir(&node.pkg_root)
             .env("PATH", verifier_path(&cfg.lean_bin))
             .env("LEAN_PATH", lean_path_env)
             .env("LD_LIBRARY_PATH", ld_library_path_env)
             .env("LEAN_STACK_SIZE_KB", &stack_kb)
-            .env("LEAN_NUM_THREADS", lean_threads.to_string());
+            .env("LEAN_NUM_THREADS", &lean_threads_str);
         c
     };
-    // When `is_untrusted`, pass Lean's `-M 4096 -j 4` (4096 MB internal allocator limit and 4
-    // task threads so 256 MB per-thread stacks + imported `.olean` mappings fit inside the 12 GiB
-    // `RLIMIT_DATA` cap on ≥8-core hosts)
+    // When `is_untrusted`, pass Lean's `-M 4096 -j <lean_threads>` (4096 MB internal allocator
+    // limit and fair-share task threads capped at `<= 4` so 256 MB per-thread stacks + imported
+    // `.olean` mappings fit inside the 12 GiB `RLIMIT_DATA` cap without oversubscribing cores)
     // after `cfg.lean_bin` in addition to the OS-level `RLIMIT_DATA` enforced in `run_command_with_timeout`.
     if is_untrusted {
-        cmd.args(["-M", "4096", "-j", "4"]);
+        cmd.args(["-M", "4096", "-j", &lean_threads_str]);
     }
     // Lake passes `weakLeanArgs` before `moreLeanArgs`.
     for arg in &node.weak_args {
@@ -1285,6 +1367,33 @@ pub(super) fn compile_single_module_staged(
     preserve_lake: bool,
     compile_pool_size: usize,
 ) -> Result<StagedModuleCompileOutput> {
+    compile_single_module_staged_with_priority(
+        cfg,
+        dag,
+        node,
+        lean_path_env,
+        ld_library_path_env,
+        is_untrusted,
+        bwrap_bin,
+        preserve_lake,
+        compile_pool_size,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compile_single_module_staged_with_priority(
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    node: &ModuleNode,
+    lean_path_env: &str,
+    ld_library_path_env: &str,
+    is_untrusted: bool,
+    bwrap_bin: Option<&Path>,
+    preserve_lake: bool,
+    active_workers: usize,
+    is_critical_path: bool,
+) -> Result<StagedModuleCompileOutput> {
     let t0 = Instant::now();
     record_scheduler_test_event(
         "compile_subprocess_start",
@@ -1317,7 +1426,7 @@ pub(super) fn compile_single_module_staged(
     if !preserve_lake {
         write_ephemeral_sidecar_atomic(&module_setup_json_path(node), &setup_bytes)?;
     }
-    let mut cmd = build_module_compile_command(
+    let mut cmd = build_module_compile_command_with_priority(
         cfg,
         node,
         &tmp_dir,
@@ -1329,7 +1438,8 @@ pub(super) fn compile_single_module_staged(
         ld_library_path_env,
         is_untrusted,
         bwrap_bin,
-        compile_pool_size,
+        active_workers,
+        is_critical_path,
     )?;
     let timeout_secs = module_compile_timeout_secs(is_untrusted);
     let output = run_command_with_timeout(
@@ -1719,7 +1829,7 @@ pub(crate) fn node_is_git_pinned_manifest_package(cfg: &ProjectConfig, node: &Mo
     )
 }
 
-pub(super) fn node_source_has_disallowed_elab_host_effects(
+pub(crate) fn node_source_has_disallowed_elab_host_effects(
     cfg: &ProjectConfig,
     node: &ModuleNode,
     src_raw: &str,
@@ -1790,9 +1900,24 @@ pub(super) struct WorkerZygoteAuditReply {
     pub(super) audited: Option<Vec<String>>,
     #[serde(default)]
     pub(super) violations: Vec<String>,
+    #[serde(default)]
+    pub(super) csimp_entries: Vec<(String, String, String)>,
+    #[serde(default)]
+    pub(super) module_csimp: BTreeMap<String, Vec<String>>,
 }
 
-pub(super) fn parse_worker_audit_reply(out: &std::process::Output, mod_names: &[String]) -> Result<()> {
+#[allow(dead_code)]
+pub(super) fn parse_worker_audit_reply(
+    out: &std::process::Output,
+    mod_names: &[String],
+) -> Result<()> {
+    parse_worker_audit_reply_with_csimp(out, mod_names).map(|_| ())
+}
+
+pub(super) fn parse_worker_audit_reply_with_csimp(
+    out: &std::process::Output,
+    mod_names: &[String],
+) -> Result<BTreeMap<String, Vec<String>>> {
     let stdout_str = String::from_utf8_lossy(&out.stdout);
     let stderr_str = String::from_utf8_lossy(&out.stderr);
     let json_line = stdout_str
@@ -1803,13 +1928,23 @@ pub(super) fn parse_worker_audit_reply(out: &std::process::Output, mod_names: &[
         .unwrap_or("");
     let parsed: Option<WorkerZygoteAuditReply> = serde_json::from_str(json_line).ok();
     match parsed {
-        Some(reply)
+        Some(mut reply)
             if out.status.success()
                 && reply.ok
                 && reply.violations.is_empty()
                 && reply.audited.as_deref() == Some(mod_names) =>
         {
-            Ok(())
+            // Backwards-compatible fallback if an older stub worker emitted only `csimp_entries`
+            // without `module_csimp` for a single module.
+            if reply.module_csimp.is_empty() && !reply.csimp_entries.is_empty() && mod_names.len() == 1 {
+                let toks: Vec<String> = reply
+                    .csimp_entries
+                    .into_iter()
+                    .map(|(thm, from, to)| format!("global:{from}->{to}:{thm}"))
+                    .collect();
+                reply.module_csimp.insert(mod_names[0].clone(), toks);
+            }
+            Ok(reply.module_csimp)
         }
         Some(reply) => {
             let details = if reply.violations.is_empty() {
@@ -1846,6 +1981,39 @@ pub(super) fn scheduler_audit_batch_size() -> usize {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(8)
+}
+
+/// Queue-depth-aware audit batch size: flushes smaller batches when the compile queue is
+/// draining so downstream modules are unblocked promptly, and batches larger chunks when
+/// compile workers are saturated to amortize closure snapshot materialization and union replay.
+pub(crate) fn adaptive_scheduler_audit_batch_size(
+    pending_audits: usize,
+    ready_compiles: usize,
+    in_flight_compiles: usize,
+    compile_pool_size: usize,
+    is_untrusted: bool,
+) -> usize {
+    if let Some(explicit) = std::env::var("TURBO_LEAN_AUDIT_BATCH_SIZE")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+    {
+        return explicit;
+    }
+    if in_flight_compiles == 0 && ready_compiles == 0 {
+        return pending_audits.max(1);
+    }
+    if ready_compiles == 0 && in_flight_compiles <= compile_pool_size / 2 {
+        return pending_audits.clamp(1, 16);
+    }
+    if is_untrusted {
+        8
+    } else {
+        // In trusted mode, allow large overlapped batches (matching `coalesce_snapshot`)
+        // so snapshot materialization + union kernel replay amortize across waves without
+        // stalling audit dispatch behind a smaller cap.
+        128
+    }
 }
 
 /// Exit information attached to the error of an `--audit-modules` chunk whose own
@@ -1911,6 +2079,7 @@ fn carry_failed_chunk_child_status(
     e.context(ChunkChildCrash(vec![st]))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_audit_chunk_subprocess(
     store_root: &Path,
@@ -1923,6 +2092,32 @@ pub(super) fn run_audit_chunk_subprocess(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
 ) -> Result<()> {
+    run_audit_chunk_subprocess_with_csimp(
+        store_root,
+        cfg,
+        mod_names,
+        lean_path_env,
+        extra_ro_binds,
+        is_untrusted,
+        skip_child_replay,
+        pinned_dir_raw_fd,
+        per_worker_rlimit_mb,
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_audit_chunk_subprocess_with_csimp(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+    skip_child_replay: bool,
+    pinned_dir_raw_fd: Option<i32>,
+    per_worker_rlimit_mb: Option<u64>,
+) -> Result<BTreeMap<String, Vec<String>>> {
     run_audit_chunk_subprocess_inner(
         store_root,
         cfg,
@@ -1949,7 +2144,7 @@ fn run_audit_chunk_subprocess_inner(
     pinned_dir_raw_fd: Option<i32>,
     per_worker_rlimit_mb: Option<u64>,
     top_level: bool,
-) -> Result<()> {
+) -> Result<BTreeMap<String, Vec<String>>> {
     if mod_names.is_empty() || mod_names.iter().any(|m| m.trim().is_empty()) {
         anyhow::bail!("In-kernel `.olean` audit received an empty module name: fail-closed");
     }
@@ -1992,7 +2187,7 @@ fn run_audit_chunk_subprocess_inner(
     // message itself, so `error_names_memory_cap` can classify it and a `{}` display
     // keeps the exit status, module list and stderr beside the attribution.
     let attempt = out.and_then(|o| {
-        parse_worker_audit_reply(&o, mod_names).map_err(|e| {
+        parse_worker_audit_reply_with_csimp(&o, mod_names).map_err(|e| {
             crate::zygote::append_memory_kill_note(
                 e,
                 &o.status,
@@ -2002,7 +2197,7 @@ fn run_audit_chunk_subprocess_inner(
         })
     });
     match attempt {
-        Ok(()) => Ok(()),
+        Ok(csimp) => Ok(csimp),
         // The top-level chunk itself provably died under the cap: its whole closure
         // union was over the share, so bisecting here would redo full-closure loads
         // under the same cap level by level. Hand the error back marked; the scheduler
@@ -2035,8 +2230,8 @@ fn run_audit_chunk_subprocess_inner(
                 per_worker_rlimit_mb,
                 false,
             )
-            .and_then(|()| {
-                run_audit_chunk_subprocess_inner(
+            .and_then(|mut left| {
+                let right = run_audit_chunk_subprocess_inner(
                     store_root,
                     cfg,
                     &mod_names[mid..],
@@ -2047,16 +2242,23 @@ fn run_audit_chunk_subprocess_inner(
                     pinned_dir_raw_fd,
                     per_worker_rlimit_mb,
                     false,
-                )
+                )?;
+                for (k, vs) in right {
+                    let slot = left.entry(k).or_default();
+                    slot.extend(vs);
+                    slot.sort();
+                    slot.dedup();
+                }
+                Ok(left)
             });
             match halves {
-                Ok(()) => {
+                Ok(combined_csimp) => {
                     // Both halves audited cleanly: the batch child's failure was
                     // recovered.
                     if let Some(st) = chunk_status {
                         crate::shm_cache::forgive_child_exit_status(&st);
                     }
-                    Ok(())
+                    Ok(combined_csimp)
                 }
                 // The bisection did not recover every module, so this level's child
                 // crash stays recorded. Every failing level pushes its own status
@@ -2073,6 +2275,12 @@ fn run_audit_chunk_subprocess_inner(
         Err(e) if !top_level => Err(carry_failed_chunk_child_status(e, chunk_status)),
         Err(e) => Err(e),
     }
+}
+
+pub(super) struct AuditBatchWorkerResult {
+    pub(super) outcomes: AuditBatchWorkerOutcome,
+    pub(super) csimp_observations:
+        HashMap<String, (crate::kernel::CompiledModuleCsimpObservation, Vec<String>)>,
 }
 
 pub(super) type ModuleSnapshotAuthority = (std::sync::Arc<crate::zygote::ClosureSnapshot>, bool, bool);
@@ -2223,6 +2431,7 @@ pub(super) fn attach_union_replay_diag(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn run_audit_or_replay_batch_worker_bound(
     store_root: &Path,
     cfg: &ProjectConfig,
@@ -2232,6 +2441,27 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
     live_lean_path_env: &str,
     is_untrusted: bool,
 ) -> Result<AuditBatchWorkerOutcome> {
+    run_audit_or_replay_batch_worker_bound_with_csimp(
+        store_root,
+        cfg,
+        dag,
+        mod_names,
+        snap,
+        live_lean_path_env,
+        is_untrusted,
+    )
+    .map(|r| r.outcomes)
+}
+
+pub(super) fn run_audit_or_replay_batch_worker_bound_with_csimp(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    mod_names: &[String],
+    snap: &std::sync::Arc<crate::zygote::ClosureSnapshot>,
+    live_lean_path_env: &str,
+    is_untrusted: bool,
+) -> Result<AuditBatchWorkerResult> {
     let (snap_lp, snap_dir) =
         crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_replay")?;
     let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(snap);
@@ -2253,9 +2483,27 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         });
     audit.sort();
     audit.dedup();
+    let audited_set: HashSet<String> = audit.iter().cloned().collect();
     let mut replay_sorted = replay;
     replay_sorted.sort();
     replay_sorted.dedup();
+    // Exact per-module scoped `@[csimp]` entries returned directly by `ZygoteWorker.lean`
+    // from `Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx` (zero bisection, zero
+    // sibling/ancestor masking, preserves `global:` vs `scoped:<ns>:`).
+    let merged_module_csimp = std::sync::Mutex::new(BTreeMap::<String, Vec<String>>::new());
+    let record_mod_csimp = |map: BTreeMap<String, Vec<String>>| {
+        if map.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = merged_module_csimp.lock() {
+            for (k, vs) in map {
+                let slot = g.entry(k).or_default();
+                slot.extend(vs);
+                slot.sort();
+                slot.dedup();
+            }
+        }
+    };
 
     let mut per_mod: AuditBatchWorkerOutcome = HashMap::with_capacity(mod_names.len());
     let mut snap_replayed: HashSet<String> = HashSet::new();
@@ -2428,7 +2676,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
             let single_res =
                 crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_before_chunk")
                     .and_then(|_| {
-                        run_audit_chunk_subprocess(
+                        let mod_csimp = run_audit_chunk_subprocess_with_csimp(
                             store_root,
                             cfg,
                             std::slice::from_ref(m),
@@ -2439,6 +2687,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                             pinned_fd,
                             audit_rlimit_mb,
                         )?;
+                        record_mod_csimp(mod_csimp);
                         let _ = crate::zygote::ensure_bound_audit_closure(
                             snap,
                             "sched_audit_after_chunk",
@@ -2462,7 +2711,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         let chunk_skip_replay = (is_untrusted && pre_replayed)
             || (!is_untrusted
                 && (pre_replayed || chunk.iter().all(|m| snap_replayed.contains(m))));
-        match run_audit_chunk_subprocess(
+        match run_audit_chunk_subprocess_with_csimp(
             store_root,
             cfg,
             chunk,
@@ -2473,7 +2722,8 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
             pinned_fd,
             audit_rlimit_mb,
         ) {
-            Ok(()) => {
+            Ok(mod_csimp) => {
+                record_mod_csimp(mod_csimp);
                 let _ = crate::zygote::ensure_bound_audit_closure(snap, "sched_audit_after_chunk")?;
                 for m in chunk {
                     record_snapshot_pass(&mut chunk_outcomes, m);
@@ -2488,7 +2738,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                         snap,
                         "sched_audit_before_chunk",
                     )?;
-                    run_audit_chunk_subprocess(
+                    let mod_csimp = run_audit_chunk_subprocess_with_csimp(
                         store_root,
                         cfg,
                         half,
@@ -2499,6 +2749,7 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
                         pinned_fd,
                         audit_rlimit_mb,
                     )?;
+                    record_mod_csimp(mod_csimp);
                     let _ = crate::zygote::ensure_bound_audit_closure(
                         snap,
                         "sched_audit_after_chunk",
@@ -2519,12 +2770,22 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
     };
 
     if !is_untrusted && explicit_audit_batch.is_none() && audit.len() > 8 {
-        // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase).
+        // Trusted-mode memory-bounded parallel audit.chunks (strictly after replay phase),
+        // also bounded by `TURBO_LEAN_JOBS` so overlapped audit workers never oversubscribe
+        // CPU cores alongside active compile workers.
         let worker_budget =
             crate::zygote::replay_worker_budget_with_jobs(crate::zygote::replay_jobs_env(), false)
                 .parallelism;
-        let parallelism = worker_budget.min(audit.len().div_ceil(4)).clamp(1, 8);
-        let chunk_sz = audit.len().div_ceil(parallelism).clamp(4, 32);
+        let jobs_cap = std::env::var("TURBO_LEAN_JOBS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(8);
+        let parallelism = worker_budget
+            .min(jobs_cap)
+            .min(audit.len().div_ceil(8))
+            .clamp(1, 4);
+        let chunk_sz = audit.len().div_ceil(parallelism).clamp(8, 64);
         let chunks: Vec<&[String]> = audit.chunks(chunk_sz).collect();
         if chunks.len() > 1 && parallelism > 1 {
             let chunk_results: Vec<Result<AuditBatchWorkerOutcome>> = std::thread::scope(|s| {
@@ -2657,9 +2918,127 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
         }
     }
 
-    Ok(per_mod)
+    // G1: Direct per-module scoped `@[csimp]` / `@[scoped csimp]` attribution from
+    // `ZygoteWorker.lean` (`Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx`).
+    // - Zero extra bisection subprocesses;
+    // - 100% immune to sibling/ancestor retroactive `attribute [csimp]` masking;
+    // - Preserves exact `global:` vs `scoped:<ns>:` scope tokens;
+    // - Covers non-audited dependency modules via one batched `--dump-module-csimp` call.
+    let mut mod_csimp_map = merged_module_csimp.into_inner().unwrap_or_default();
+    let passing_replay_only: Vec<String> = mod_names
+        .iter()
+        .filter(|m| !audited_set.contains(*m) && per_mod.get(*m).is_some_and(|(r, _)| r.is_ok()))
+        .cloned()
+        .collect();
+    let mut replay_dump_imports: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !passing_replay_only.is_empty() {
+        match crate::zygote::ensure_bound_audit_closure(snap, "sched_csimp_replay_dump").and_then(
+            |_| {
+                crate::zygote::dump_module_csimp_with_zygote(
+                    store_root,
+                    cfg,
+                    &passing_replay_only,
+                    &snap_lp,
+                    &snap_binds,
+                    is_untrusted,
+                    pinned_fd,
+                )
+            },
+        ) {
+            Ok(reply) => {
+                for (k, vs) in reply.module_csimp {
+                    let slot = mod_csimp_map.entry(k).or_default();
+                    slot.extend(vs);
+                    slot.sort();
+                    slot.dedup();
+                }
+                replay_dump_imports = reply.module_imports;
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                for m in &passing_replay_only {
+                    per_mod.insert(
+                        m.clone(),
+                        (
+                            Err(anyhow::anyhow!(
+                                "G1 fail-closed: failed to read compiled `@[csimp]` posture for dependency `{m}`: {msg}"
+                            )),
+                            None,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    let mut csimp_observations: HashMap<
+        String,
+        (crate::kernel::CompiledModuleCsimpObservation, Vec<String>),
+    > = HashMap::with_capacity(mod_names.len() + mod_csimp_map.len());
+    let parse_one_mod = |m: &str,
+                         imps: Vec<String>,
+                         mut raw: Vec<String>|
+     -> Result<(crate::kernel::CompiledModuleCsimpObservation, Vec<String>)> {
+        raw.sort();
+        raw.dedup();
+        let mut entries = crate::kernel::parse_public_signature_csimp_entries(&raw)
+            .with_context(|| format!("G1 fail-closed: invalid `@[csimp]` posture token for `{m}`"))?;
+        entries.sort();
+        entries.dedup();
+        Ok((
+            crate::kernel::CompiledModuleCsimpObservation {
+                imports: imps,
+                entries,
+            },
+            raw,
+        ))
+    };
+    for m in mod_names {
+        let passed = per_mod.get(m).is_some_and(|(r, _)| r.is_ok());
+        if !passed {
+            continue;
+        }
+        let mut imps = dag
+            .nodes
+            .get(m)
+            .map(|n| {
+                let mut v: Vec<String> = n.direct_dag_deps.iter().cloned().collect();
+                v.extend(n.external_olean_deps.iter().map(|(em, _)| em.clone()));
+                v
+            })
+            .or_else(|| replay_dump_imports.get(m).cloned())
+            .unwrap_or_default();
+        imps.sort();
+        imps.dedup();
+        let raw = mod_csimp_map.get(m).cloned().unwrap_or_default();
+        match parse_one_mod(m, imps, raw) {
+            Ok(pair) => {
+                csimp_observations.insert(m.clone(), pair);
+            }
+            Err(e) => {
+                per_mod.insert(m.clone(), (Err(e), None));
+            }
+        }
+    }
+    // Also surface any external/imported non-sysroot module entries seen in the loaded audit env
+    // so downstream `compute_dep_csimp_posture` and workspace posture capture them automatically.
+    for (ext_m, raw) in mod_csimp_map {
+        if csimp_observations.contains_key(&ext_m) {
+            continue;
+        }
+        let imps = replay_dump_imports.remove(&ext_m).unwrap_or_default();
+        if let Ok(pair) = parse_one_mod(&ext_m, imps, raw) {
+            csimp_observations.insert(ext_m, pair);
+        }
+    }
+
+    Ok(AuditBatchWorkerResult {
+        outcomes: per_mod,
+        csimp_observations,
+    })
 }
 
+#[allow(dead_code)]
 pub(super) fn run_audit_or_replay_batch_worker(
     store_root: &Path,
     cfg: &ProjectConfig,
@@ -2668,16 +3047,47 @@ pub(super) fn run_audit_or_replay_batch_worker(
     lean_path_env: &str,
     is_untrusted: bool,
 ) -> Result<AuditBatchWorkerOutcome> {
+    let mut epoch = crate::zygote::EpochAuditClosure::default();
+    run_audit_or_replay_batch_worker_with_epoch(
+        store_root,
+        cfg,
+        dag,
+        mod_names,
+        lean_path_env,
+        is_untrusted,
+        &mut epoch,
+    )
+    .map(|r| r.outcomes)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_audit_or_replay_batch_worker_with_epoch(
+    store_root: &Path,
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    mod_names: &[String],
+    lean_path_env: &str,
+    is_untrusted: bool,
+    epoch: &mut crate::zygote::EpochAuditClosure,
+) -> Result<AuditBatchWorkerResult> {
     if mod_names.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(AuditBatchWorkerResult {
+            outcomes: HashMap::new(),
+            csimp_observations: HashMap::new(),
+        });
     }
     if is_untrusted {
         crate::zygote::validate_untrusted_audit_caller_paths(cfg, lean_path_env, &[])?;
     }
-    match crate::zygote::materialize_bound_audit_closure(cfg, mod_names, lean_path_env) {
+    match crate::zygote::materialize_bound_audit_closure_in_epoch(
+        cfg,
+        mod_names,
+        lean_path_env,
+        epoch,
+    ) {
         Ok(snap) => {
             let snap = std::sync::Arc::new(snap);
-            run_audit_or_replay_batch_worker_bound(
+            run_audit_or_replay_batch_worker_bound_with_csimp(
                 store_root,
                 cfg,
                 dag,
@@ -2690,20 +3100,25 @@ pub(super) fn run_audit_or_replay_batch_worker(
         Err(batch_err) if mod_names.len() == 1 => {
             let mut per_mod = HashMap::with_capacity(1);
             per_mod.insert(mod_names[0].clone(), (Err(batch_err), None));
-            Ok(per_mod)
+            Ok(AuditBatchWorkerResult {
+                outcomes: per_mod,
+                csimp_observations: HashMap::new(),
+            })
         }
         Err(_) => {
             let mut per_mod = HashMap::with_capacity(mod_names.len());
+            let mut csimp_observations = HashMap::with_capacity(mod_names.len());
             for m in mod_names {
                 let single_slice = std::slice::from_ref(m);
-                match crate::zygote::materialize_bound_audit_closure(
+                match crate::zygote::materialize_bound_audit_closure_in_epoch(
                     cfg,
                     single_slice,
                     lean_path_env,
+                    epoch,
                 ) {
                     Ok(snap) => {
                         let snap = std::sync::Arc::new(snap);
-                        match run_audit_or_replay_batch_worker_bound(
+                        match run_audit_or_replay_batch_worker_bound_with_csimp(
                             store_root,
                             cfg,
                             dag,
@@ -2713,8 +3128,11 @@ pub(super) fn run_audit_or_replay_batch_worker(
                             is_untrusted,
                         ) {
                             Ok(mut sub) => {
-                                if let Some(v) = sub.remove(m) {
+                                if let Some(v) = sub.outcomes.remove(m) {
                                     per_mod.insert(m.clone(), v);
+                                }
+                                if let Some(obs) = sub.csimp_observations.remove(m) {
+                                    csimp_observations.insert(m.clone(), obs);
                                 }
                             }
                             Err(e) => {
@@ -2727,7 +3145,10 @@ pub(super) fn run_audit_or_replay_batch_worker(
                     }
                 }
             }
-            Ok(per_mod)
+            Ok(AuditBatchWorkerResult {
+                outcomes: per_mod,
+                csimp_observations,
+            })
         }
     }
 }

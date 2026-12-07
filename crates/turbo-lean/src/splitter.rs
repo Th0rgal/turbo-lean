@@ -721,12 +721,41 @@ pub(crate) fn pure_elab_trusted(module: &str) -> bool {
         .any(|p| glob_match(p, module))
 }
 
+/// Transitive compiled-import `csimp` posture digest (`G1` Stage B) exported when an observed
+/// compiled dependency closure carries active `@[csimp]` / `local csimp` posture.
+pub(crate) const TRANSITIVE_CSIMP_POSTURE_DIGEST_ENV: &str =
+    "TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST";
+
+/// Active transitive compiled-import `csimp` posture digest from the environment, if set and
+/// non-empty.
+pub(crate) fn active_transitive_csimp_posture_digest() -> Option<String> {
+    std::env::var(TRANSITIVE_CSIMP_POSTURE_DIGEST_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub(crate) fn current_kernel_policy_digest() -> String {
+    let env_posture = active_transitive_csimp_posture_digest();
+    current_kernel_policy_digest_with_posture(env_posture.as_deref())
+}
+
+/// Canonical kernel-policy digest binding active allowlists plus an optional explicit
+/// `transitive_csimp_posture_digest` (`G1` Stage B). When `posture_override` is `None`,
+/// falls back to `TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST` if set.
+pub(crate) fn current_kernel_policy_digest_with_posture(
+    posture_override: Option<&str>,
+) -> String {
     let mut axioms = extra_allowed_axiom_patterns();
     axioms.retain(|a| !STANDARD_AXIOMS.contains(&a.as_str()));
     axioms.sort();
     axioms.dedup();
     let csimp = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
+    let transitive_csimp = posture_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(active_transitive_csimp_posture_digest);
     let unsafe_decls = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_UNSAFE");
     let impl_by = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
@@ -735,6 +764,7 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     let excludes = active_exclude_patterns();
     if axioms.is_empty()
         && csimp.is_empty()
+        && transitive_csimp.is_none()
         && unsafe_decls.is_empty()
         && impl_by.is_empty()
         && ffi.is_empty()
@@ -759,6 +789,12 @@ pub(crate) fn current_kernel_policy_digest() -> String {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
+        h.update(b"\n");
+    }
+    if let Some(ref posture_digest) = transitive_csimp {
+        h.update(b"transitive_csimp_posture:");
+        h.update(&(posture_digest.len() as u64).to_le_bytes());
+        h.update(posture_digest.as_bytes());
         h.update(b"\n");
     }
     if !excludes.is_empty() {

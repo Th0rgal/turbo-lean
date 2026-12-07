@@ -17,6 +17,8 @@ pub(crate) struct ZygoteAuditModulesReply {
     pub violations: Vec<String>,
     #[serde(default)]
     pub csimp_entries: Vec<(String, String, String)>,
+    #[serde(default)]
+    pub module_csimp: std::collections::BTreeMap<String, Vec<String>>,
     /// `--shard` mode: the module's non-stub theorems, read from the kernel environment.
     #[serde(default)]
     pub decls: Option<Vec<String>>,
@@ -27,6 +29,21 @@ pub(crate) struct ZygoteAuditModulesReply {
     pub used_sorry: bool,
     #[serde(default)]
     pub sorry_decls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct DumpModuleCsimpReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub modules: Vec<String>,
+    #[serde(default)]
+    pub non_sysroot_modules: Vec<String>,
+    #[serde(default)]
+    pub module_csimp: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub module_imports: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// Verify that every expected `(decl_name, expected_kernel_type_hash)` pair was elaborated in the
@@ -227,6 +244,26 @@ pub(crate) fn materialize_bound_audit_closure(
     let csv = mod_names.join(",");
     let mut snap = ClosureSnapshot::take(&csv, lean_path_env, tc_opt);
     snap.materialize(tc_opt);
+    anyhow::ensure!(
+        snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
+        "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
+    );
+    Ok(snap)
+}
+
+/// Epoch-incremental variant of `materialize_bound_audit_closure`: reuses epoch-verified live
+/// `.olean` digests and content-addressed blobs across sequential audit batches within one build.
+pub(crate) fn materialize_bound_audit_closure_in_epoch(
+    cfg: &crate::module_builder::ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    epoch: &mut EpochAuditClosure,
+) -> Result<ClosureSnapshot> {
+    let tc_opt = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
+        .then_some(cfg.toolchain_lib_lean.as_path());
+    let csv = mod_names.join(",");
+    let mut snap = ClosureSnapshot::take_with_epoch(&csv, lean_path_env, tc_opt, epoch);
+    snap.materialize_with_epoch(tc_opt, epoch);
     anyhow::ensure!(
         snap.materialized.is_some() && snap.binding() == ClosureBinding::Bound,
         "Failed to bind immutable `.olean` closure snapshot across kernel replay/audit phases (concurrent artifact mutation or incomplete closure): fail-closed"
@@ -1292,7 +1329,7 @@ pub(crate) fn kernel_replay_modules_exec_pinned(
     } else {
         let base_cap = replay_closure_batch_size();
         if worker_budget > 1 && mod_names.len() > worker_budget {
-            (mod_names.len() / (worker_budget * 2)).clamp(8, base_cap)
+            mod_names.len().div_ceil(worker_budget).clamp(16, base_cap)
         } else {
             base_cap
         }
@@ -1928,6 +1965,870 @@ pub(crate) fn read_module_public_signature_with_zygote(
         stderr_str.trim()
     );
     Ok(parsed)
+}
+
+/// Strictly parse a [`crate::kernel::CompiledModuleCsimpObservation`] from a `--public-sig` reply,
+/// failing closed on any malformed `csimp_entries` token.
+#[allow(dead_code)]
+pub(crate) fn parse_csimp_observation_from_public_sig(
+    reply: &OleanPublicSignatureReply,
+) -> Result<crate::kernel::CompiledModuleCsimpObservation> {
+    let mut entries = crate::kernel::parse_public_signature_csimp_entries(&reply.csimp_entries)?;
+    entries.sort();
+    entries.dedup();
+    Ok(crate::kernel::CompiledModuleCsimpObservation {
+        imports: reply.exported_imports.clone(),
+        entries,
+    })
+}
+
+/// Read and strictly parse a compiled module's `@[csimp]` / `local csimp` observation from its
+/// `.olean` public signature (`--public-sig`), returning both the parsed observation and the raw
+/// validated `csimp_entries` tokens.
+#[allow(dead_code)]
+pub(crate) fn read_compiled_module_csimp_observation(
+    store_root: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    mod_name: &str,
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+) -> Result<(crate::kernel::CompiledModuleCsimpObservation, Vec<String>)> {
+    let reply = read_module_public_signature_with_zygote(
+        store_root,
+        cfg,
+        mod_name,
+        lean_path_env,
+        extra_ro_binds,
+        is_untrusted,
+    )?;
+    let obs = parse_csimp_observation_from_public_sig(&reply)?;
+    Ok((obs, reply.csimp_entries))
+}
+
+/// Canonical CAS action key for a module's compiled `csimp` observation metadata, keyed strictly
+/// by its `.olean` artifact-set BLAKE3 digest.
+pub(crate) fn csimp_observation_cache_action_key(olean_digest: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-csimp-obs-v1\n");
+    h.update(&(olean_digest.len() as u64).to_le_bytes());
+    h.update(olean_digest.as_bytes());
+    format!("csimp_obs:{}", h.finalize().to_hex())
+}
+
+/// Read and strictly validate a cached `thm:csimp_posture` metadata blob from a CAS `BlobEntry`
+/// list. Returns `Ok(None)` when no `thm:csimp_posture` blob is present, `Ok(Some(obs))` when
+/// valid, and `Err(...)` fail-closed if the blob is missing/corrupt/hash-mismatched or fails
+/// `parse_compiled_csimp_observation_json`.
+pub(crate) fn read_cached_csimp_posture_blob(
+    store: &TurboStore,
+    outputs: &[crate::db::BlobEntry],
+) -> Result<Option<crate::kernel::CompiledModuleCsimpObservation>> {
+    let mut found: Option<crate::kernel::CompiledModuleCsimpObservation> = None;
+    for entry in outputs.iter().filter(|e| e.rel_path == "thm:csimp_posture") {
+        let blob_path = store
+            .ensure_blob_uncompressed(&entry.blob_hash)
+            .with_context(|| {
+                format!(
+                    "[TurboLean.KernelGate] missing cached `thm:csimp_posture` blob `{}` (fail-closed)",
+                    entry.blob_hash
+                )
+            })?;
+        let bytes = fs::read(&blob_path).with_context(|| {
+            format!(
+                "[TurboLean.KernelGate] unreadable cached `thm:csimp_posture` blob `{}` (fail-closed)",
+                entry.blob_hash
+            )
+        })?;
+        anyhow::ensure!(
+            bytes.len() as u64 == entry.size_bytes
+                && blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash,
+            "[TurboLean.KernelGate] tampered `thm:csimp_posture` blob `{}` (size/hash mismatch, fail-closed)",
+            entry.blob_hash
+        );
+        let obs = crate::kernel::parse_compiled_csimp_observation_json(&bytes)?;
+        found = Some(obs);
+    }
+    Ok(found)
+}
+
+/// Persist a validated compiled `csimp` observation into CAS keyed by `olean_digest`.
+pub(crate) fn store_compiled_module_csimp_observation(
+    store: &mut TurboStore,
+    toolchain: &str,
+    olean_digest: &str,
+    imports: &[String],
+    raw_csimp_entries: &[String],
+    trust_domain: &str,
+) -> Result<crate::kernel::CompiledModuleCsimpObservation> {
+    let bytes = crate::kernel::serialize_compiled_csimp_observation_json(imports, raw_csimp_entries)?;
+    let obs = crate::kernel::parse_compiled_csimp_observation_json(&bytes)?;
+    let action_key = csimp_observation_cache_action_key(olean_digest);
+    let blob_hash = blake3::hash(&bytes).to_hex().to_string();
+    let sz = bytes.len() as u64;
+    let items = vec![(
+        blob_hash,
+        bytes,
+        "csimp_posture".to_string(),
+        "thm:csimp_posture".to_string(),
+        sz,
+    )];
+    if let crate::db::SingleflightOutcome::Leader(lease) =
+        store.acquire_singleflight(&action_key, toolchain, "csimp_obs", trust_domain)?
+    {
+        let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
+        let entries = store.batch_store_immutable_blobs(&items, trust_domain, 0)?;
+        if let Err(e) = store.publish_action(&lease, &entries, 0, 0, 0, trust_domain) {
+            store.remove_singleflight_done(&lease.action_key);
+            drop(lease);
+            return Err(e);
+        }
+    }
+    Ok(obs)
+}
+
+/// Load a module's compiled `csimp` observation from CAS by `olean_digest` (failing closed on
+/// tampered/malformed metadata!), or read it live via `--public-sig` and cache it when absent.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_or_read_compiled_module_csimp_observation(
+    store: &mut TurboStore,
+    cfg: &crate::module_builder::ProjectConfig,
+    mod_name: &str,
+    olean_digest: &str,
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    trust_domain: &str,
+    is_untrusted: bool,
+) -> Result<crate::kernel::CompiledModuleCsimpObservation> {
+    let action_key = csimp_observation_cache_action_key(olean_digest);
+    if let Some(outputs) = store.get_cached_action(&action_key, trust_domain)? {
+        let Some(obs) = read_cached_csimp_posture_blob(store, &outputs)? else {
+            anyhow::bail!(
+                "[TurboLean.KernelGate] cached csimp observation for `{mod_name}` missing `thm:csimp_posture` blob (fail-closed)"
+            );
+        };
+        return Ok(obs);
+    }
+    let (obs, raw_entries) = read_compiled_module_csimp_observation(
+        &store.root,
+        cfg,
+        mod_name,
+        lean_path_env,
+        extra_ro_binds,
+        is_untrusted,
+    )?;
+    let _ = store_compiled_module_csimp_observation(
+        store,
+        &cfg.toolchain,
+        olean_digest,
+        &obs.imports,
+        &raw_entries,
+        trust_domain,
+    );
+    Ok(obs)
+}
+
+fn merge_dump_module_csimp_replies(
+    mut left: DumpModuleCsimpReply,
+    right: DumpModuleCsimpReply,
+) -> DumpModuleCsimpReply {
+    left.ok = left.ok && right.ok;
+    left.modules.extend(right.modules);
+    left.modules.sort();
+    left.modules.dedup();
+    left.non_sysroot_modules.extend(right.non_sysroot_modules);
+    left.non_sysroot_modules.sort();
+    left.non_sysroot_modules.dedup();
+    for (m, mut entries) in right.module_csimp {
+        let slot = left.module_csimp.entry(m).or_default();
+        slot.append(&mut entries);
+        slot.sort();
+        slot.dedup();
+    }
+    for (m, mut imps) in right.module_imports {
+        let slot = left.module_imports.entry(m).or_default();
+        slot.append(&mut imps);
+        slot.sort();
+        slot.dedup();
+    }
+    left
+}
+
+/// Read exact per-module scoped `@[csimp]` / `@[scoped csimp]` entries and non-sysroot import
+/// graph across `mod_names` (and all their transitive non-sysroot imports, including external
+/// `.lake/packages/*` modules) in ONE `--dump-module-csimp` subprocess, bisecting automatically if
+/// sibling root modules collide on a shared declaration (e.g. multiple `lean_exe` `main` roots).
+/// Works for both `module` and non-`module` Lean 4 files.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dump_module_csimp_with_zygote(
+    store_root: &Path,
+    cfg: &crate::module_builder::ProjectConfig,
+    mod_names: &[String],
+    lean_path_env: &str,
+    extra_ro_binds: &[PathBuf],
+    is_untrusted: bool,
+    pinned_dir_raw_fd: Option<i32>,
+) -> Result<DumpModuleCsimpReply> {
+    if mod_names.is_empty() {
+        return Ok(DumpModuleCsimpReply {
+            ok: true,
+            ..Default::default()
+        });
+    }
+    let (mut cmd, timeout) =
+        kernel_reader_command(store_root, cfg, lean_path_env, extra_ro_binds, is_untrusted)?;
+    cmd.arg("--dump-module-csimp");
+    for m in mod_names {
+        let trimmed = m.trim();
+        anyhow::ensure!(
+            !trimmed.is_empty(),
+            "`--dump-module-csimp` received an empty module name: fail-closed"
+        );
+        cmd.arg(trimmed);
+    }
+    let out = crate::module_builder::run_command_with_timeout_pinned_fd(
+        &mut cmd,
+        timeout,
+        is_untrusted,
+        pinned_dir_raw_fd,
+    )
+    .with_context(|| format!("Failed to run `--dump-module-csimp` for {:?}", mod_names))?;
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| l.starts_with('{') && l.ends_with('}'))
+        .unwrap_or("");
+    let parsed: DumpModuleCsimpReply = serde_json::from_str(json_line).with_context(|| {
+        format!(
+            "`--dump-module-csimp` failed closed (exit={}, modules={:?}):\nstdout: {}\nstderr: {}",
+            out.status,
+            mod_names,
+            stdout_str.trim(),
+            stderr_str.trim()
+        )
+    })?;
+    if !(out.status.success() && parsed.ok) {
+        let err_detail = parsed.error.as_deref().unwrap_or(stderr_str.trim());
+        if mod_names.len() > 1 && err_detail.contains("environment already contains") {
+            let mid = mod_names.len() / 2;
+            let left = dump_module_csimp_with_zygote(
+                store_root,
+                cfg,
+                &mod_names[..mid],
+                lean_path_env,
+                extra_ro_binds,
+                is_untrusted,
+                pinned_dir_raw_fd,
+            )?;
+            let right = dump_module_csimp_with_zygote(
+                store_root,
+                cfg,
+                &mod_names[mid..],
+                lean_path_env,
+                extra_ro_binds,
+                is_untrusted,
+                pinned_dir_raw_fd,
+            )?;
+            return Ok(merge_dump_module_csimp_replies(left, right));
+        }
+        anyhow::bail!(
+            "`--dump-module-csimp` rejected {:?} (exit={}): {}",
+            mod_names,
+            out.status,
+            err_detail
+        );
+    }
+    Ok(parsed)
+}
+
+/// Convert a [`DumpModuleCsimpReply`] into validated per-module
+/// `(CompiledModuleCsimpObservation, raw_tokens)` entries (failing closed on malformed entries).
+pub(crate) fn parse_dump_module_csimp_reply(
+    reply: &DumpModuleCsimpReply,
+) -> Result<
+    std::collections::BTreeMap<
+        String,
+        (crate::kernel::CompiledModuleCsimpObservation, Vec<String>),
+    >,
+> {
+    let mut all_mods: std::collections::BTreeSet<String> =
+        reply.non_sysroot_modules.iter().cloned().collect();
+    for m in reply.module_csimp.keys() {
+        all_mods.insert(m.clone());
+    }
+    for m in reply.module_imports.keys() {
+        all_mods.insert(m.clone());
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for m in all_mods {
+        let mut raw = reply.module_csimp.get(&m).cloned().unwrap_or_default();
+        raw.sort();
+        raw.dedup();
+        let mut entries = crate::kernel::parse_public_signature_csimp_entries(&raw)?;
+        entries.sort();
+        entries.dedup();
+        let mut imports = reply.module_imports.get(&m).cloned().unwrap_or_default();
+        imports.sort();
+        imports.dedup();
+        out.insert(
+            m,
+            (
+                crate::kernel::CompiledModuleCsimpObservation { imports, entries },
+                raw,
+            ),
+        );
+    }
+    Ok(out)
+}
+
+/// Return `true` when `canon_dir` lies inside a Git repository that tracks ANY file under `.lake`
+/// or a package's configured `build_dir` (e.g. an attacker PR running `git add -f .lake/build` to
+/// smuggle forged `.olean` / `.trace` artifacts). Fails closed (`true`) if `canon_dir` is inside a
+/// Git repository and `git ls-files` cannot be executed cleanly.
+fn repo_tracks_lake_build_artifacts(
+    cfg: &crate::module_builder::ProjectConfig,
+    canon_dir: &Path,
+) -> bool {
+    let mut cur = Some(canon_dir);
+    let mut in_git_repo = false;
+    while let Some(dir) = cur {
+        if dir.join(".git").exists() {
+            in_git_repo = true;
+            break;
+        }
+        cur = dir.parent();
+    }
+    if !in_git_repo {
+        return false;
+    }
+    let mut pathspecs: Vec<PathBuf> = vec![PathBuf::from(".lake")];
+    if !cfg.root_pkg.build_dir.as_os_str().is_empty()
+        && !pathspecs.contains(&cfg.root_pkg.build_dir)
+    {
+        pathspecs.push(cfg.root_pkg.build_dir.clone());
+    }
+    for dp in &cfg.dep_pkgs {
+        if let Ok(rel_pkg) = dp.pkg_root.strip_prefix(canon_dir) {
+            if !rel_pkg.as_os_str().is_empty() {
+                let dp_lake = rel_pkg.join(".lake");
+                if !pathspecs.contains(&dp_lake) {
+                    pathspecs.push(dp_lake);
+                }
+                if !dp.build_dir.as_os_str().is_empty() {
+                    let dp_build = rel_pkg.join(&dp.build_dir);
+                    if !pathspecs.contains(&dp_build) {
+                        pathspecs.push(dp_build);
+                    }
+                }
+            }
+        }
+    }
+    let Ok(mut cmd) = crate::trusted_tools::git(canon_dir) else {
+        return true;
+    };
+    cmd.arg("-C").arg(canon_dir).args(["ls-files", "-z", "--"]);
+    for ps in &pathspecs {
+        cmd.arg(ps);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => !out.stdout.is_empty(),
+        _ => true,
+    }
+}
+
+/// Return `true` only if `olean_path`'s sibling `.trace` file is a real (non-synthetic) Lake trace
+/// containing an `"inputs"` field. Path-independent synthetic traces (`"synthetic": true` or
+/// missing `"inputs"`) are rejected for posture freshness unless both `.turbo_verified_sources.json`
+/// and `TurboStore` independently vouch for the artifact.
+fn trace_is_non_synthetic_with_inputs(olean_path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(olean_path.with_extension("trace")) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    if val.get("synthetic").and_then(|v| v.as_bool()) == Some(true) {
+        return false;
+    }
+    crate::module_builder::lake_trace_inputs(&val).is_some()
+}
+
+/// Determine which DAG modules (in topological wave order) are missing, stale relative to their
+/// current `.lean` source / Lake inputs / upstream imports, tainted by disallowed elab host
+/// effects, backed only by a synthetic `.trace`, or living in a repo with git-tracked `.lake`/build
+/// artifacts — so `compute_project_transitive_csimp_posture_digest` never attests stale, partial,
+/// or forged `.olean`s on disk.
+fn find_stale_or_missing_posture_modules(
+    cfg: &crate::module_builder::ProjectConfig,
+    dag: &crate::module_builder::ModuleDag,
+    canon_dir: &Path,
+    store: &TurboStore,
+    lean_path_env: &str,
+) -> Vec<String> {
+    // Defense in depth: never trust on-disk `.olean`/`.trace` files when Git tracks any file under
+    // `.lake` or `build_dir` (`git add -f .lake/build` smuggling vector).
+    if repo_tracks_lake_build_artifacts(cfg, canon_dir) {
+        return dag.topological_order.clone();
+    }
+
+    let mut manifest_and_store_fresh: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut manifest_mismatched: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    if !crate::lake_build::lake_inputs_changed_since_manifest(canon_dir) {
+        if let Some(manifest) = crate::lake_build::load_verified_project_manifest(canon_dir) {
+            let mut closure_cache = crate::module_builder::LakeClosureCache::for_project(cfg);
+            let mut replay_batch =
+                crate::module_builder::ReplayLookupBatchCache::new(store, cfg, lean_path_env);
+            for mod_name in &dag.topological_order {
+                let Some(node) = dag.nodes.get(mod_name) else {
+                    continue;
+                };
+                if !node.is_root_pkg {
+                    continue;
+                }
+                let upstream_bad = node
+                    .direct_dag_deps
+                    .iter()
+                    .any(|imp| !manifest_and_store_fresh.contains(imp));
+                let rel_src = node
+                    .src_path
+                    .strip_prefix(canon_dir)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"));
+                let Some(rel_src) = rel_src else {
+                    continue;
+                };
+                let Some(entry) = manifest.modules.get(&rel_src) else {
+                    continue;
+                };
+                let entry_fresh = !upstream_bad
+                    && entry.kernel_audited
+                    && entry.src_blake3 == node.src_blake3
+                    && entry.lake_inputs_digest == manifest.lake_inputs_digest
+                    && node.olean_path.is_file()
+                    && crate::module_builder::compute_olean_artifact_set_digest_with_policy(
+                        &node.olean_path,
+                        true,
+                    )
+                    .ok()
+                    .as_deref()
+                        == Some(entry.olean_artifact_digest.as_str())
+                    && std::fs::read_to_string(&node.src_path)
+                        .ok()
+                        .is_some_and(|src_raw| {
+                            if blake3::hash(src_raw.as_bytes()).to_hex().as_str()
+                                != node.src_blake3
+                                || crate::module_builder::node_source_has_disallowed_elab_host_effects(
+                                    cfg, node, &src_raw,
+                                )
+                            {
+                                return false;
+                            }
+                            let hdr = crate::module_builder::parse_header_info(&src_raw);
+                            hdr.header_error.is_none()
+                                && crate::module_builder::verified_entry_imports_current_for_header(
+                                    entry,
+                                    &hdr,
+                                    |imp, pin_spec| {
+                                        crate::module_builder::import_pin_current_with_policy(
+                                            cfg,
+                                            &manifest.dep_import_memo,
+                                            &mut closure_cache,
+                                            imp,
+                                            pin_spec,
+                                            true,
+                                        )
+                                    },
+                                )
+                        });
+                if entry_fresh {
+                    // Require independent HMAC-verified `TurboStore` audit authority alongside
+                    // `.turbo_verified_sources.json` so forged checkout manifests cannot bypass
+                    // posture recompilation.
+                    let in_store = replay_batch.is_audited_in_store(
+                        store,
+                        cfg,
+                        lean_path_env,
+                        mod_name,
+                        &node.olean_path,
+                    );
+                    if in_store {
+                        manifest_and_store_fresh.insert(mod_name.clone());
+                    }
+                } else {
+                    manifest_mismatched.insert(mod_name.clone());
+                }
+            }
+        }
+    }
+    if manifest_and_store_fresh.len() == dag.nodes.len() {
+        return Vec::new();
+    }
+
+    let empty_proof_only: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let trace_dirty_set: std::collections::HashSet<String> =
+        match crate::module_builder::find_dirty_modules_in_otherwise_fresh_dag_with_diag(
+            cfg,
+            dag,
+            usize::MAX,
+            &empty_proof_only,
+        ) {
+            Ok(d) => d.into_iter().collect(),
+            Err(_) => dag
+                .topological_order
+                .iter()
+                .filter(|m| !manifest_and_store_fresh.contains(*m))
+                .cloned()
+                .collect(),
+        };
+
+    // Cascade dirtiness strictly in topological order so no module with a dirty/missing ancestor
+    // or a synthetic (inputs-less) `.trace` is ever accepted as posture-fresh.
+    let mut dirty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dirty_ordered: Vec<String> = Vec::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            continue;
+        };
+        let upstream_dirty = node
+            .direct_dag_deps
+            .iter()
+            .any(|imp| dirty_set.contains(imp));
+        let trace_fresh = !trace_dirty_set.contains(mod_name)
+            && trace_is_non_synthetic_with_inputs(&node.olean_path);
+        let self_dirty = !node.olean_path.is_file()
+            || manifest_mismatched.contains(mod_name)
+            || (!manifest_and_store_fresh.contains(mod_name) && !trace_fresh);
+        if upstream_dirty || self_dirty {
+            dirty_set.insert(mod_name.clone());
+            dirty_ordered.push(mod_name.clone());
+        }
+    }
+    dirty_ordered
+}
+
+/// Normalize `observations` to the closed non-sysroot import graph and compute the canonical
+/// workspace-level `transitive_csimp_posture_digest`.
+fn finalize_workspace_csimp_posture_digest(
+    root_mods: &[String],
+    observations: &std::collections::BTreeMap<
+        String,
+        crate::kernel::CompiledModuleCsimpObservation,
+    >,
+) -> Result<Option<String>> {
+    if observations.is_empty() {
+        return Ok(None);
+    }
+    let known_mods: std::collections::HashSet<&str> =
+        observations.keys().map(String::as_str).collect();
+    let closed_obs: std::collections::BTreeMap<
+        String,
+        crate::kernel::CompiledModuleCsimpObservation,
+    > = observations
+        .iter()
+        .map(|(m, obs)| {
+            let imps = obs
+                .imports
+                .iter()
+                .filter(|i| known_mods.contains(i.as_str()))
+                .cloned()
+                .collect();
+            (
+                m.clone(),
+                crate::kernel::CompiledModuleCsimpObservation {
+                    imports: imps,
+                    entries: obs.entries.clone(),
+                },
+            )
+        })
+        .collect();
+    let present_roots: Vec<String> = root_mods
+        .iter()
+        .filter(|r| closed_obs.contains_key(r.as_str()))
+        .cloned()
+        .collect();
+    if present_roots.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        crate::kernel::compute_workspace_transitive_csimp_posture_digest(
+            &present_roots,
+            &closed_obs,
+        )?,
+    ))
+}
+
+/// Compute the canonical workspace-level `transitive_csimp_posture_digest` directly from a
+/// project's verified compiled `.olean` closure (covering root, dependency, and external
+/// `.lake/packages/*` modules) on an immutable bound closure snapshot, without requiring any
+/// caller env var.
+///
+/// Guarantees:
+/// - In untrusted mode (`is_untrusted == true`), NEVER trusts on-disk worktree `.olean`/`.trace`
+///   files: unconditionally builds/restores via `build_project_modules_native` inside `bwrap` with
+///   full `KernelGate` `--audit-modules` and returns the verified build report's posture digest.
+/// - In trusted mode (`is_untrusted == false`), refuses stale, partial, synthetic-`.trace`, or
+///   git-tracked `.lake/build` `.olean`s: any unverified/stale/missing project module (and its
+///   descendants) is freshly compiled into a private ephemeral overlay without mutating `.lake/build`.
+/// - Always includes reachable external `.lake/packages/*` `.olean`s even when `proj/.lake/build`
+///   is absent.
+/// - Never writes unverified/overlay observations into `"trusted"` CAS (`csimp_obs:*` is written
+///   to `"trusted"` ONLY when `!is_untrusted` and `ReplayLookupBatchCache` confirms the on-disk
+///   `.olean` is kernel-audited/replayed in `TurboStore`).
+pub(crate) fn compute_project_transitive_csimp_posture_digest(
+    store: &mut TurboStore,
+    canon_dir: &Path,
+    is_untrusted: bool,
+) -> Result<Option<String>> {
+    if !canon_dir.join("lakefile.lean").is_file() && !canon_dir.join("lakefile.toml").is_file() {
+        return Ok(None);
+    }
+    let cfg = crate::module_builder::resolve_project_config_with_trust(canon_dir, is_untrusted)?;
+    if !cfg.lean_bin.is_file() {
+        return Ok(None);
+    }
+    let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &[], is_untrusted)?;
+    let mut ext_oleans: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for node in dag.nodes.values() {
+        for (ext_mod, ext_path) in &node.external_olean_deps {
+            if ext_path.is_file() {
+                ext_oleans
+                    .entry(ext_mod.clone())
+                    .or_insert_with(|| ext_path.clone());
+            }
+        }
+    }
+    if dag.nodes.is_empty() && ext_oleans.is_empty() {
+        return Ok(None);
+    }
+    // Layer 1 (untrusted fail-closed): NEVER trust on-disk worktree `.olean`/`.trace` files in
+    // `--mode untrusted` (matching `ci-verify`). Always resolve through `build_project_modules_native`
+    // (`bwrap` + `KernelGate` `--audit-modules` + `"untrusted:ci"` CAS).
+    if is_untrusted {
+        let build_rep = crate::module_builder::build_project_modules_native(
+            store,
+            canon_dir,
+            &[],
+            "untrusted:ci",
+            1,
+            true,
+            true,
+            None,
+        )
+        .context("Untrusted transitive csimp posture build failed")?;
+        return Ok(build_rep.transitive_csimp_posture_digest);
+    }
+
+    let mut all_roots: Vec<String> = dag
+        .nodes
+        .keys()
+        .chain(ext_oleans.keys())
+        .cloned()
+        .collect();
+    all_roots.sort();
+    all_roots.dedup();
+
+    let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+    let dirty_mods =
+        find_stale_or_missing_posture_modules(&cfg, &dag, canon_dir, store, &lean_path_env);
+
+    // When any project module is missing, stale, synthetic-traced, or in a repo with git-tracked
+    // `.lake/build` artifacts, compile stale/missing modules into a private temporary overlay
+    // (leaving `canon_dir/.lake` untouched) and dump the fresh closure without writing unaudited
+    // overlay observations into `"trusted"` CAS.
+    if !dirty_mods.is_empty() {
+        let scratch_base = crate::check::verified_private_temp_scratch_base()?;
+        let ov_guard =
+            crate::check::PrivateScratchDir::create(&scratch_base, "turbo_csimp_posture_ov")?;
+        let ov_lib = crate::module_builder::compile_overlay_modules_direct(
+            &cfg,
+            &dag,
+            &dirty_mods,
+            &ov_guard.path,
+        )?;
+        let (base_lp, _) = crate::module_builder::build_lean_search_path(&cfg, true);
+        let overlay_lp = format!("{}:{}", ov_lib.display(), base_lp);
+        let snap = materialize_bound_audit_closure(&cfg, &all_roots, &overlay_lp)?;
+        let (snap_lp, _) = ensure_bound_audit_closure(&snap, "csimp_posture_overlay_dump")?;
+        let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
+        let reply = dump_module_csimp_with_zygote(
+            &store.root,
+            &cfg,
+            &all_roots,
+            &snap_lp,
+            &[],
+            false,
+            pinned_fd,
+        )?;
+        let _ = ensure_bound_audit_closure(&snap, "csimp_posture_overlay_dump_after")?;
+        let parsed = parse_dump_module_csimp_reply(&reply)?;
+        let observations: std::collections::BTreeMap<
+            String,
+            crate::kernel::CompiledModuleCsimpObservation,
+        > = parsed
+            .into_iter()
+            .map(|(m, (obs, _))| (m, obs))
+            .collect();
+        return finalize_workspace_csimp_posture_digest(&all_roots, &observations);
+    }
+
+    // All DAG modules are fresh on disk (trusted mode). Verify which on-disk modules are
+    // kernel-audited/replayed in `TurboStore` and pin their exact verified artifact digest so
+    // `"trusted"` `csimp_obs:*` CAS writes are TOCTOU-free.
+    let mut verified_in_store: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    {
+        let mut replay_batch =
+            crate::module_builder::ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
+        let mut cached_obs: std::collections::BTreeMap<
+            String,
+            crate::kernel::CompiledModuleCsimpObservation,
+        > = std::collections::BTreeMap::new();
+        let mut all_cached_verified = !all_roots.is_empty();
+        for (mod_name, node) in &dag.nodes {
+            let is_ver = if node.is_root_pkg {
+                replay_batch.is_audited_in_store(
+                    store,
+                    &cfg,
+                    &lean_path_env,
+                    mod_name,
+                    &node.olean_path,
+                )
+            } else {
+                replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, &node.olean_path)
+            };
+            if is_ver {
+                if let Ok(td) =
+                    crate::module_builder::compute_module_artifact_tier_digests_with_policy(
+                        &node.olean_path,
+                        true,
+                    )
+                {
+                    let still_ver = if node.is_root_pkg {
+                        replay_batch.is_audited_in_store(
+                            store,
+                            &cfg,
+                            &lean_path_env,
+                            mod_name,
+                            &node.olean_path,
+                        )
+                    } else {
+                        replay_batch.is_replayed_in_store(
+                            store,
+                            &cfg,
+                            &lean_path_env,
+                            &node.olean_path,
+                        )
+                    };
+                    if still_ver {
+                        verified_in_store.insert(mod_name.clone(), td.full.clone());
+                        let ck = csimp_observation_cache_action_key(&td.full);
+                        if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {
+                            if let Ok(Some(obs)) = read_cached_csimp_posture_blob(store, &outs) {
+                                cached_obs.insert(mod_name.clone(), obs);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            all_cached_verified = false;
+        }
+        for (ext_mod, ext_path) in &ext_oleans {
+            let is_ver = replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path);
+            if is_ver {
+                if let Ok(td) =
+                    crate::module_builder::compute_module_artifact_tier_digests_with_policy(
+                        ext_path, true,
+                    )
+                {
+                    if replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path) {
+                        verified_in_store.insert(ext_mod.clone(), td.full.clone());
+                        let ck = csimp_observation_cache_action_key(&td.full);
+                        if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {
+                            if let Ok(Some(obs)) = read_cached_csimp_posture_blob(store, &outs) {
+                                cached_obs.insert(ext_mod.clone(), obs);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            all_cached_verified = false;
+        }
+        if all_cached_verified {
+            let closure_complete = cached_obs.values().all(|obs| {
+                obs.imports.iter().all(|imp| {
+                    cached_obs.contains_key(imp)
+                        || crate::module_builder::is_builtin_toolchain_module(
+                            &cfg.toolchain_lib_lean,
+                            Some(&cfg.lean_githash),
+                            imp,
+                        )
+                })
+            });
+            if closure_complete {
+                if let Some(digest) =
+                    finalize_workspace_csimp_posture_digest(&all_roots, &cached_obs)?
+                {
+                    return Ok(Some(digest));
+                }
+            }
+        }
+    }
+
+    let snap = materialize_bound_audit_closure(&cfg, &all_roots, &lean_path_env)?;
+    let (snap_lp, _) = ensure_bound_audit_closure(&snap, "csimp_posture_project_dump")?;
+    let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
+    let reply = dump_module_csimp_with_zygote(
+        &store.root,
+        &cfg,
+        &all_roots,
+        &snap_lp,
+        &[],
+        false,
+        pinned_fd,
+    )?;
+    let _ = ensure_bound_audit_closure(&snap, "csimp_posture_project_dump_after")?;
+    let parsed = parse_dump_module_csimp_reply(&reply)?;
+    let observations: std::collections::BTreeMap<
+        String,
+        crate::kernel::CompiledModuleCsimpObservation,
+    > = parsed
+        .iter()
+        .map(|(m, (obs, _))| (m.clone(), obs.clone()))
+        .collect();
+    if observations.is_empty() {
+        return Ok(None);
+    }
+    // NEVER write unverified on-disk `.olean` dumps into `"trusted"` CAS!
+    // Require exact digest match between `verified_in_store` and the bound closure snapshot.
+    let trust_domain = "trusted";
+    for (m, (obs, raw)) in &parsed {
+        let Some(expected_dig) = verified_in_store.get(m) else {
+            continue;
+        };
+        if let Some(dig) = snapshot_module_artifact_set_digest(&snap, m) {
+            if dig == *expected_dig {
+                let _ = store_compiled_module_csimp_observation(
+                    store,
+                    &cfg.toolchain,
+                    &dig,
+                    &obs.imports,
+                    raw,
+                    trust_domain,
+                );
+            }
+        }
+    }
+    finalize_workspace_csimp_posture_digest(&all_roots, &observations)
 }
 
 /// The auditor's verdict on `mod_names`: its JSON reply when every module passed, else an error.
