@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Synchronize or verify `<!-- inventory:KEY -->...<!-- /inventory:KEY -->` markers
-in `AGENTS.md` against the live `TurboLean/Spec.lean`, `LeanNative/Spec.lean`, and
-C-ABI export inventory in `crates/turbo-lean/build.rs`.
+in `AGENTS.md` against the live `TurboLean/Spec.lean` and C-ABI export inventory
+in `crates/turbo-lean/build.rs`.
 """
 import argparse
 import json
@@ -22,14 +22,10 @@ def compute_inventory() -> dict[str, str]:
     cabi_exports = len(exports)
     turbo_exports = sum(name.startswith("turbo_spec_") for name in exports)
     leansys_exports = sum(name.startswith("leansys_") for name in exports)
-    leannative_exports = sum(name.startswith(("leannative_", "lean_native_")) for name in exports)
-    assert cabi_exports == turbo_exports + leansys_exports + leannative_exports, "Unknown C-ABI export family"
+    assert cabi_exports == turbo_exports + leansys_exports, "Unknown C-ABI export family"
 
     spec_src = (ROOT / "lean" / "TurboLean" / "Spec.lean").read_text(encoding="utf-8")
     spec_theorems = len(re.findall(r"^(?:private\s+|protected\s+)?(?:theorem|lemma)\s+[A-Za-z0-9_'.]+", spec_src, flags=re.M))
-
-    ln_spec_src = (ROOT / "lean" / "LeanNative" / "Spec.lean").read_text(encoding="utf-8")
-    ln_spec_theorems = len(re.findall(r"^(?:private\s+|protected\s+)?(?:theorem|lemma)\s+[A-Za-z0-9_'.]+", ln_spec_src, flags=re.M))
 
     turbo_bin = ROOT / "target" / "release" / "turbo-lean"
     if turbo_bin.exists():
@@ -43,31 +39,14 @@ def compute_inventory() -> dict[str, str]:
         tight = int(rep["tight_specs"])
         total = int(rep["total_specs_audited"])
         assert rep["ok"] and rep["vacuous_specs"] == 0 and rep["trivial_specs"] == 0, rep
-
-        res_ln = subprocess.run(
-            [str(turbo_bin), "--json", "audit-spec", str(ROOT / "lean" / "LeanNative" / "Spec.lean")],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        rep_ln = json.loads(res_ln.stdout)
-        ln_tight = int(rep_ln["tight_specs"])
-        ln_total = int(rep_ln["total_specs_audited"])
-        assert rep_ln["ok"] and rep_ln["vacuous_specs"] == 0 and rep_ln["trivial_specs"] == 0, rep_ln
     else:
         tight = spec_theorems
         total = spec_theorems
-        ln_tight = ln_spec_theorems
-        ln_total = ln_spec_theorems
 
     return {
         "turbo_tight_specs": f"{tight}/{total}",
-        "leannative_tight_specs": f"{ln_tight}/{ln_total}",
         "turbo_cabi_exports": str(cabi_exports),
-        "turbo_cabi_breakdown": (
-            f"`{turbo_exports} turbo_spec_*` + `{leansys_exports} leansys_*` + "
-            f"`{leannative_exports} leannative_*`/`lean_native_*`"
-        ),
+        "turbo_cabi_breakdown": f"`{turbo_exports} turbo_spec_*` + `{leansys_exports} leansys_*`",
     }
 
 

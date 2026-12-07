@@ -868,6 +868,7 @@ pub fn run_build_command(
         );
     };
     let is_untrusted = trust_domain.starts_with("untrusted");
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let mut resolved_exe_targets: Vec<crate::module_builder::ResolvedExeLinkTarget> = Vec::new();
     let mut module_prep_targets: Vec<String> = targets.clone();
     if has_lake_config(&canon_dir) {
@@ -952,6 +953,7 @@ pub fn run_build_command(
                         "modules_cached": build_report.modules_cached,
                         "shards_seeded": seeded_shards,
                         "config_digest": build_report.config_digest,
+                        "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest,
                         "elapsed_ms": dur_ms
                     }))?
                 );
@@ -1292,6 +1294,7 @@ pub fn run_build_command(
                         "modules_compiled": build_report.modules_compiled,
                         "modules_cached": build_report.modules_cached,
                         "config_digest": build_report.config_digest,
+                        "transitive_csimp_posture_digest": build_report.transitive_csimp_posture_digest,
                         "elapsed_ms": dur_ms
                     }))?
                 );
@@ -1309,8 +1312,507 @@ pub fn run_build_command(
     Ok(())
 }
 
+fn compose_cas_attested_olean_artifact_digest(outputs: &[BlobEntry]) -> Option<String> {
+    let find_hash = |suffix: &str| -> Option<&str> {
+        outputs
+            .iter()
+            .find(|e| {
+                e.rel_path == suffix.trim_start_matches('/')
+                    || e.rel_path.ends_with(suffix)
+                    || e.rel_path.ends_with(&suffix.replace('/', "\\"))
+            })
+            .map(|e| e.blob_hash.as_str())
+    };
+    let olean_hex = find_hash(".olean")?;
+    let srv_hex = find_hash(".olean.server");
+    let priv_hex = find_hash(".olean.private");
+    let ilean_hex = find_hash(".ilean");
+    let ir_hex = find_hash(".ir");
+    let ir_sig_hex = find_hash(".ir.sig");
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"olean-art-v2\n");
+    for (tag, hex_opt) in [
+        ("olean", Some(olean_hex)),
+        ("srv", srv_hex),
+        ("priv", priv_hex),
+        ("ilean", ilean_hex),
+        ("ir", ir_hex),
+        ("ir_sig", ir_sig_hex),
+    ] {
+        let present = hex_opt.is_some();
+        if tag != "olean" {
+            h.update(&[u8::from(present)]);
+        }
+        let val_bytes: Vec<u8> = match hex_opt {
+            Some(hex_str) => crate::pack::decode_hex_fixed::<32>(hex_str).ok()?.to_vec(),
+            None => Vec::new(),
+        };
+        h.update(&(tag.len() as u64).to_le_bytes());
+        h.update(tag.as_bytes());
+        h.update(&(val_bytes.len() as u64).to_le_bytes());
+        h.update(&val_bytes);
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+fn verify_disk_file_matches_cas_entry(path: &Path, entry: &BlobEntry) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    bytes.len() as u64 == entry.size_bytes
+        && blake3::hash(&bytes).to_hex().as_str() == entry.blob_hash
+}
+
+fn hydrate_missing_lake_traces_for_verified_modules(
+    project_dir: &Path,
+    store_opt: Option<&TurboStore>,
+) -> usize {
+    let canon_dir = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    if worktree_auto_link_disabled(&canon_dir) {
+        return 0;
+    }
+    let Ok(cfg) = crate::module_builder::resolve_project_config(&canon_dir) else {
+        return 0;
+    };
+    if cfg.lean_bin.as_os_str().is_empty() || cfg.lean_githash == "lean-not-installed" {
+        return 0;
+    }
+    // Fail closed if any on-disk `.olean` does not match the project's Lean toolchain githash.
+    if crate::module_builder::enforce_project_olean_githash_gate(
+        &canon_dir,
+        &cfg.toolchain,
+        &cfg.lean_bin,
+        &cfg.lean_githash,
+        &[],
+    )
+    .is_err()
+    {
+        return 0;
+    }
+    let Ok(expected_lake_inputs) = crate::module_builder::workspace_lake_inputs_digest(&cfg) else {
+        return 0;
+    };
+    let is_read_only_pkg = |pkg_root: &Path| -> bool {
+        !pkg_root.starts_with(&canon_dir) || worktree_auto_link_disabled(pkg_root)
+    };
+    let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
+    let mut targets: Vec<String> = cfg
+        .root_pkg
+        .libs
+        .iter()
+        .map(|l| format!("@{}/{}", root_base, l.name))
+        .collect();
+    for exe in &cfg.root_pkg.exes {
+        let t = format!("@{}/{}:default", root_base, exe.name);
+        if !targets.contains(&t) {
+            targets.push(t);
+        }
+    }
+    let dag = match crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false) {
+        Ok(d) => d,
+        Err(_) => match crate::module_builder::build_module_dag(&cfg, &[]) {
+            Ok(d) => d,
+            Err(_) => return 0,
+        },
+    };
+
+    let any_missing_trace = dag.topological_order.iter().any(|m| {
+        dag.nodes.get(m).is_some_and(|n| {
+            !is_read_only_pkg(&n.pkg_root)
+                && n.olean_path.is_file()
+                && n.ilean_path.is_file()
+                && (!n.olean_path.with_extension("trace").is_file()
+                    || !PathBuf::from(format!("{}.hash", n.olean_path.display())).is_file())
+        })
+    });
+    if !any_missing_trace {
+        return 0;
+    }
+
+    // Conservatively taint modules whose source (or transitive DAG dependency) may execute
+    // elaboration-time host effects; those modules must never be blessed via trace synthesis.
+    let mut tainted_mods: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            continue;
+        };
+        let self_tainted = fs::read_to_string(&node.src_path)
+            .map(|src| crate::splitter::source_may_execute_elab_host_effects(&src, false))
+            .unwrap_or(true);
+        let dep_tainted = node
+            .direct_dag_deps
+            .iter()
+            .any(|d| tainted_mods.contains(d));
+        if self_tainted || dep_tainted {
+            tainted_mods.insert(mod_name.clone());
+        }
+    }
+
+    let allowed_axioms = crate::splitter::allowed_axioms();
+    let kernel_policy_digest = crate::splitter::current_kernel_policy_digest();
+    let mut verified_manifests: std::collections::HashMap<PathBuf, serde_json::Value> =
+        std::collections::HashMap::new();
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        if is_read_only_pkg(&pkg.pkg_root) {
+            continue;
+        }
+        let mpath = pkg
+            .pkg_root
+            .join(".lake")
+            .join("build")
+            .join(".turbo_verified_sources.json");
+        if let Ok(bytes) = fs::read(&mpath) {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let meta_ok = val.get("toolchain").and_then(|v| v.as_str())
+                    == Some(cfg.toolchain.as_str())
+                    && val.get("lean_githash").and_then(|v| v.as_str())
+                        == Some(cfg.lean_githash.as_str())
+                    && val.get("pkg_config_digest").and_then(|v| v.as_str())
+                        == Some(pkg.config_digest.as_str())
+                    && val.get("lake_inputs_digest").and_then(|v| v.as_str())
+                        == Some(expected_lake_inputs.as_str())
+                    && val.get("workspace_config_digest").and_then(|v| v.as_str())
+                        == Some(cfg.canonical_config_digest.as_str())
+                    && val.get("kernel_policy_digest").and_then(|v| v.as_str())
+                        == Some(kernel_policy_digest.as_str())
+                    && val
+                        .get("allowed_axioms")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.len() == allowed_axioms.len()
+                                && arr
+                                    .iter()
+                                    .zip(allowed_axioms.iter())
+                                    .all(|(a, b)| a.as_str() == Some(b.as_str()))
+                        });
+                if meta_ok {
+                    verified_manifests.insert(pkg.pkg_root.clone(), val);
+                }
+            }
+        }
+    }
+
+    let mut hydrated = 0usize;
+    let mut dep_full_digests: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut dep_export_digests: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut dep_meta_digests: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+
+    for mod_name in &dag.topological_order {
+        let Some(node) = dag.nodes.get(mod_name) else {
+            continue;
+        };
+        if !node.olean_path.is_file() || !node.ilean_path.is_file() {
+            continue;
+        }
+        let Ok(actual_digest) =
+            crate::module_builder::compute_olean_artifact_set_digest(&node.olean_path)
+        else {
+            continue;
+        };
+        let trace_path = node.olean_path.with_extension("trace");
+        let olean_hash_path = PathBuf::from(format!("{}.hash", node.olean_path.display()));
+
+        if !is_read_only_pkg(&node.pkg_root)
+            && !tainted_mods.contains(mod_name)
+            && (!trace_path.is_file() || !olean_hash_path.is_file())
+        {
+            let mut attested_digest: Option<String> = None;
+
+            // Path 1: `.turbo_verified_sources.json` (only when no `.c` artifact is required or
+            // present on disk, because `.turbo_verified_sources.json` does not pin `.c` digests).
+            if !node.needs_c && !node.c_path.is_file() {
+                if let Some(mval) = verified_manifests.get(&node.pkg_root) {
+                    let rel_src = node
+                        .src_path
+                        .strip_prefix(&node.pkg_root)
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    if let Some(entry) = mval
+                        .get("modules")
+                        .and_then(|m| m.get(&rel_src))
+                        .filter(|e| e.get("kernel_audited").and_then(|v| v.as_bool()) == Some(true))
+                    {
+                        let entry_ok = entry.get("src_blake3").and_then(|v| v.as_str())
+                            == Some(node.src_blake3.as_str())
+                            && entry.get("olean_artifact_digest").and_then(|v| v.as_str())
+                                == Some(actual_digest.as_str())
+                            && entry.get("lake_inputs_digest").and_then(|v| v.as_str())
+                                == Some(expected_lake_inputs.as_str());
+                        if entry_ok {
+                            // Verify direct imports match `import_olean_digests` (matching
+                            // `record_verified_dep_source_cached` and `hydrate_project_traces`,
+                            // which pin direct `header.imports` rather than transitive external deps).
+                            if let Some(pins) = entry
+                                .get("import_olean_digests")
+                                .and_then(|v| v.as_object())
+                            {
+                                let header_imports_opt = fs::read_to_string(&node.src_path)
+                                    .ok()
+                                    .filter(|s| {
+                                        blake3::hash(s.as_bytes()).to_hex().as_str()
+                                            == node.src_blake3
+                                    })
+                                    .map(|s| {
+                                        crate::module_builder::parse_header_info(&s).imports
+                                    });
+                                let ext_map: std::collections::HashMap<&str, &Path> = node
+                                    .external_olean_deps
+                                    .iter()
+                                    .map(|(m, p)| (m.as_str(), p.as_path()))
+                                    .collect();
+                                let mut expected_pins: std::collections::BTreeMap<String, String> =
+                                    std::collections::BTreeMap::new();
+                                let mut all_imports_resolved = header_imports_opt.is_some();
+                                let header_imports = header_imports_opt.unwrap_or_default();
+                                if all_imports_resolved {
+                                    for d in &node.direct_dag_deps {
+                                        if let Some(dig) = dep_full_digests.get(d) {
+                                            expected_pins.insert(d.clone(), dig.clone());
+                                        } else {
+                                            all_imports_resolved = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_imports_resolved {
+                                    for (ext_m, ext_p) in &ext_map {
+                                        if !header_imports.iter().any(|h| h == ext_m) {
+                                            continue;
+                                        }
+                                        if let Ok(dig) =
+                                            crate::module_builder::compute_olean_artifact_set_digest(
+                                                ext_p,
+                                            )
+                                        {
+                                            expected_pins.insert((*ext_m).to_string(), dig);
+                                        } else {
+                                            all_imports_resolved = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                let pins_exact = all_imports_resolved
+                                    && pins.len() == expected_pins.len()
+                                    && expected_pins.iter().all(|(k, v)| {
+                                        pins.get(k).and_then(|pv| pv.as_str()) == Some(v.as_str())
+                                    });
+                                if pins_exact {
+                                    attested_digest = entry
+                                        .get("olean_artifact_digest")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Path 2: Trusted `TurboStore` `module_unit` CAS lookup with full dynlib + artifact
+            // verification (strictly honoring `node.needs_c` and verifying every output blob).
+            if attested_digest.is_none() {
+                if let Some(ref store) = store_opt {
+                    let (vis_map, is_mod_map) =
+                        crate::module_builder::compute_node_dep_visibility_map(&cfg, &dag, node);
+                    let ext_map: std::collections::HashMap<&str, &Path> = node
+                        .external_olean_deps
+                        .iter()
+                        .map(|(m, p)| (m.as_str(), p.as_path()))
+                        .collect();
+                    let mut dep_pairs: Vec<(String, String)> = Vec::new();
+                    let mut all_deps_ok = true;
+                    for d in &node.expected_all_deps {
+                        let vis = vis_map
+                            .get(d)
+                            .copied()
+                            .unwrap_or(crate::module_builder::DepImportVisibility::All);
+                        let dep_is_mod = is_mod_map.get(d).copied().unwrap_or(false);
+                        let use_tiered = node.is_module && dep_is_mod;
+                        let dig_opt = if dag.nodes.contains_key(d) {
+                            match (use_tiered, vis) {
+                                (true, crate::module_builder::DepImportVisibility::PublicExport) => {
+                                    dep_export_digests.get(d).cloned()
+                                }
+                                (true, crate::module_builder::DepImportVisibility::MetaExport) => {
+                                    dep_meta_digests.get(d).cloned()
+                                }
+                                _ => dep_full_digests.get(d).cloned(),
+                            }
+                        } else if let Some(&ext_p) = ext_map.get(d.as_str()) {
+                            match (use_tiered, vis) {
+                                (true, crate::module_builder::DepImportVisibility::PublicExport) => {
+                                    crate::module_builder::compute_dep_export_olean_digest(ext_p)
+                                        .ok()
+                                }
+                                (true, crate::module_builder::DepImportVisibility::MetaExport) => {
+                                    crate::module_builder::compute_dep_meta_olean_digest(ext_p).ok()
+                                }
+                                _ => {
+                                    crate::module_builder::compute_olean_artifact_set_digest(ext_p)
+                                        .ok()
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(dig) = dig_opt {
+                            dep_pairs.push((d.clone(), dig));
+                        } else {
+                            all_deps_ok = false;
+                            break;
+                        }
+                    }
+                    let raw_imp_dynlibs =
+                        crate::module_builder::compute_module_raw_import_dynlibs(&dag, node);
+                    let mut dynlib_digests: Vec<(String, String)> =
+                        Vec::with_capacity(raw_imp_dynlibs.len());
+                    if all_deps_ok {
+                        for dp in &raw_imp_dynlibs {
+                            let Ok(bytes) = fs::read(dp) else {
+                                all_deps_ok = false;
+                                break;
+                            };
+                            let tag = dp
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("dynlib")
+                                .to_string();
+                            dynlib_digests.push((tag, blake3::hash(&bytes).to_hex().to_string()));
+                        }
+                    }
+                    if all_deps_ok {
+                        dep_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                        dep_pairs.dedup_by(|a, b| a.0 == b.0);
+                        if let Ok(cas_key) = crate::module_builder::compute_module_cas_key_with_dynlibs(
+                            &cfg,
+                            node,
+                            &dep_pairs,
+                            node.needs_c,
+                            &dynlib_digests,
+                        ) {
+                            if let Ok(Some(outputs)) = store.get_cached_action(&cas_key, "trusted")
+                            {
+                                let find_out = |suffix: &str| -> Option<&BlobEntry> {
+                                    outputs.iter().find(|e| {
+                                        e.rel_path == suffix.trim_start_matches('/')
+                                            || e.rel_path.ends_with(suffix)
+                                            || e.rel_path.ends_with(&suffix.replace('/', "\\"))
+                                    })
+                                };
+                                let srv_path =
+                                    PathBuf::from(format!("{}.server", node.olean_path.display()));
+                                let priv_path =
+                                    PathBuf::from(format!("{}.private", node.olean_path.display()));
+                                let ir_path = node.olean_path.with_extension("ir");
+                                let ir_sig_path =
+                                    PathBuf::from(format!("{}.sig", ir_path.display()));
+
+                                let check_artifact =
+                                    |path: &Path, suffix: &str, required: bool| -> bool {
+                                        match find_out(suffix) {
+                                            Some(entry) => {
+                                                verify_disk_file_matches_cas_entry(path, entry)
+                                            }
+                                            None => !required && !path.exists(),
+                                        }
+                                    };
+
+                                let olean_ok = check_artifact(&node.olean_path, ".olean", true);
+                                let ilean_ok = check_artifact(&node.ilean_path, ".ilean", true);
+                                let c_ok = check_artifact(&node.c_path, ".c", node.needs_c);
+                                let srv_ok =
+                                    check_artifact(&srv_path, ".olean.server", node.is_module);
+                                let priv_ok =
+                                    check_artifact(&priv_path, ".olean.private", node.is_module);
+                                let ir_ok = check_artifact(&ir_path, ".ir", node.is_module);
+                                let ir_sig_ok = check_artifact(&ir_sig_path, ".ir.sig", false);
+
+                                if olean_ok
+                                    && ilean_ok
+                                    && c_ok
+                                    && srv_ok
+                                    && priv_ok
+                                    && ir_ok
+                                    && ir_sig_ok
+                                {
+                                    if let Some(cas_dig) =
+                                        compose_cas_attested_olean_artifact_digest(&outputs)
+                                    {
+                                        attested_digest = Some(cas_dig);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref exp_dig) = attested_digest {
+                if crate::module_builder::write_lake_module_hashes_and_trace(
+                    &cfg,
+                    &dag,
+                    node,
+                    exp_dig,
+                    Some(exp_dig.as_str()),
+                    true,
+                )
+                .is_ok()
+                {
+                    hydrated += 1;
+                }
+            }
+        }
+
+        dep_full_digests.insert(mod_name.clone(), actual_digest);
+        if let Ok(exp_dig) =
+            crate::module_builder::compute_dep_export_olean_digest(&node.olean_path)
+        {
+            dep_export_digests.insert(mod_name.clone(), exp_dig);
+        }
+        if let Ok(meta_dig) = crate::module_builder::compute_dep_meta_olean_digest(&node.olean_path)
+        {
+            dep_meta_digests.insert(mod_name.clone(), meta_dig);
+        }
+    }
+    hydrated
+}
+
 pub fn run_hydrate_traces_command(json_output: bool, project_dir: PathBuf) -> Result<()> {
-    let rep = crate::module_builder::hydrate_project_traces(&project_dir)?;
+    run_hydrate_traces_command_with_cache_root(json_output, project_dir, None)
+}
+
+pub fn run_hydrate_traces_command_with_cache_root(
+    json_output: bool,
+    project_dir: PathBuf,
+    cache_root: Option<&Path>,
+) -> Result<()> {
+    // Open `TurboStore` once when `state.db` exists OR cold deferred pack spools are pending
+    // replay in `locks/` (never creating a fresh empty `state.db` when neither exists), and
+    // forward it to both Lake `.trace` hydration and `hydrate_project_traces_with_store`.
+    let resolved_root = cache_root
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::shm_cache::cache_root);
+    let has_pending_deferred =
+        crate::pack::list_pending_deferred_pack_files(&resolved_root.join("locks"))
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+    let store_opt = if resolved_root.join("state.db").is_file() || has_pending_deferred {
+        TurboStore::open(Some(&resolved_root)).ok()
+    } else {
+        None
+    };
+    let lake_traces_hydrated =
+        hydrate_missing_lake_traces_for_verified_modules(&project_dir, store_opt.as_ref());
+    let rep = crate::module_builder::hydrate_project_traces_with_store(
+        &project_dir,
+        store_opt.as_ref(),
+    )?;
     if json_output {
         println!(
             "{}",
@@ -1321,14 +1823,16 @@ pub fn run_hydrate_traces_command(json_output: bool, project_dir: PathBuf) -> Re
                 "modules_scanned": rep.modules_scanned,
                 "modules_verified": rep.modules_verified,
                 "entries_written": rep.entries_written,
+                "lake_traces_hydrated": lake_traces_hydrated,
                 "modules_stale_or_unverified": rep.modules_stale_or_unverified,
                 "elapsed_ms": rep.elapsed_ms,
             }))?
         );
     } else {
         println!(
-            "[turbo-lean] HYDRATED {} verified module traces across {}/{} packages ({} stale/skipped, {} ms)",
+            "[turbo-lean] HYDRATED {} verified module traces ({} Lake .trace files restored) across {}/{} packages ({} stale/skipped, {} ms)",
             rep.entries_written,
+            lake_traces_hydrated,
             rep.packages_updated,
             rep.packages_scanned,
             rep.modules_stale_or_unverified,

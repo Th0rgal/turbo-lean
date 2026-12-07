@@ -18,43 +18,43 @@ universe w
 /-! ## Core Declaration Fold & Stream Soundness -/
 
 theorem checkDecls_verified_model_exists (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (ds : Array Declaration) (env : Env)
-    (hacc : Cached.checkDecls .verified pins ds = .ok env) :
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (ds : Array Declaration) (env : Env)
+    (hacc : Cached.checkDecls .verified pins maxNatSize ds = .ok env) :
     Nonempty (Model V env) :=
-  ConLeche.model_exists V pins ds env hacc
+  ConLeche.model_exists V pins maxNatSize ds env hacc
 
 theorem checkDecls_empty_stream_accepts_with_model (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) :
-    Cached.checkDecls .verified pins #[] = .ok Env.empty ∧
+    (pins : List NatOpPinSet) (maxNatSize : Nat) :
+    Cached.checkDecls .verified pins maxNatSize #[] = .ok Env.empty ∧
       Nonempty (Model V Env.empty) := by
-  have hacc : Cached.checkDecls .verified pins #[] = .ok Env.empty := rfl
-  exact ⟨hacc, ConLeche.model_exists V pins #[] Env.empty hacc⟩
+  have hacc : Cached.checkDecls .verified pins maxNatSize #[] = .ok Env.empty := rfl
+  exact ⟨hacc, ConLeche.model_exists V pins maxNatSize #[] Env.empty hacc⟩
 
 theorem checkDecls_jobs_accepts_streamEnv_with_model (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (ds : Array Declaration)
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (ds : Array Declaration)
     (hjobs : ∀ k (hk : k < ds.size),
-      Cached.recordJob .verified pins (Cached.buildIndex ds) k ds[k] = .ok ()) :
-    Cached.checkDecls .verified pins ds = .ok (Cached.streamEnv ds.toList) ∧
+      Cached.recordJob .verified pins maxNatSize (Cached.buildIndex ds).freeze k ds[k] = .ok ()) :
+    Cached.checkDecls .verified pins maxNatSize ds = .ok (Cached.streamEnv ds.toList) ∧
       Nonempty (Model V (Cached.streamEnv ds.toList)) := by
-  have hacc := Cached.checkDecls_of_jobs (mode := .verified) (pins := pins) hjobs
-  exact ⟨hacc, ConLeche.model_exists V pins ds _ hacc⟩
+  have hacc := Cached.checkDecls_of_jobs (mode := .verified) (pins := pins) (maxNatSize := maxNatSize) hjobs
+  exact ⟨hacc, ConLeche.model_exists V pins maxNatSize ds _ hacc⟩
 
 theorem checkDecls_verified_no_Empty_constant (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (ds : Array Declaration) (env : Env)
-    (hacc : Cached.checkDecls .verified pins ds = .ok env) :
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (ds : Array Declaration) (env : Env)
+    (hacc : Cached.checkDecls .verified pins maxNatSize ds = .ok env) :
     ∀ c ∈ env.consts, c.toConstantVal.type = .const emptyName [] → False :=
   Cached.no_proof_of_Empty_cached V hacc
 
 theorem checkDecls_verified_no_False_constant (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (ds : Array Declaration) (env : Env)
-    (hacc : Cached.checkDecls .verified pins ds = .ok env) :
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (ds : Array Declaration) (env : Env)
+    (hacc : Cached.checkDecls .verified pins maxNatSize ds = .ok env) :
     ∀ c ∈ env.consts, c.toConstantVal.type = .const falseName [] → False :=
   Cached.no_proof_of_False_cached V hacc
 
 theorem checkDecls_verified_no_Empty_theorem_accepted (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (ds : Array Declaration) (cv : ConstantVal) (v : Expr)
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (ds : Array Declaration) (cv : ConstantVal) (v : Expr)
     (hmem : Declaration.thmDecl cv v ∈ ds) (hty : cv.type = .const emptyName []) :
-    ∀ env, Cached.checkDecls .verified pins ds ≠ .ok env := by
+    ∀ env, Cached.checkDecls .verified pins maxNatSize ds ≠ .ok env := by
   intro env hacc
   obtain ⟨c, hc, hcty⟩ := Cached.checkDecls_thmDecl_const hty hmem hacc
   exact Cached.no_proof_of_Empty_cached V hacc c hc hcty
@@ -62,11 +62,11 @@ theorem checkDecls_verified_no_Empty_theorem_accepted (V : Type w) [SetTheory V]
 /-! ## Set-Model & Denotation Soundness -/
 
 theorem checkDecls_thmDecl_const_inhabited_in_model (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (ds : Array Declaration) (env : Env)
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (ds : Array Declaration) (env : Env)
     (cv : ConstantVal) (value : Expr) (n : Name) (ls : List Level)
     (hty : cv.type = .const n ls)
     (hmem : Declaration.thmDecl cv value ∈ ds)
-    (hacc : Cached.checkDecls .verified pins ds = .ok env)
+    (hacc : Cached.checkDecls .verified pins maxNatSize ds = .ok env)
     (M : Model V env) (φ : LevelParam → Nat) (ρ : BVarIdx → V) :
     ∃ c ∈ env.consts, ∃ T : V,
       c.toConstantVal.type = .const n ls ∧
@@ -111,14 +111,14 @@ theorem prepareD_preserves_and_extends_with_prelude (pre : PreludeIx)
   ⟨fun _ h => mem_prepareD h, prepareD_perm pre ds used⟩
 
 theorem ndjson_false_declaration_rejected (V : Type w) [SetTheory V]
-    (pins : List NatOpPinSet) (chunks : List ByteArray)
+    (pins : List NatOpPinSet) (maxNatSize : Nat) (chunks : List ByteArray)
     (hfalse : jsonWithTheoremFalse chunks) :
     ∃ e, (do
       let pre ← builtinPreludeE
       let r ← parseChunks chunks
       let ds := preparePrelude pre r.decls
-      Cached.checkDecls .verified pins ds) = .error e :=
-  ConLeche.no_False_declaration V pins chunks hfalse
+      Cached.checkDecls .verified pins maxNatSize ds) = .error e :=
+  ConLeche.no_False_declaration V pins maxNatSize chunks hfalse
 
 /-! ## Arena Exit-Code & Verdict Contract -/
 
@@ -210,49 +210,49 @@ theorem readOleans_closure_thm_in_prepared_filled_stream
 
 theorem checkOleansG_verified_accept_model_exists (V : Type w) [SetTheory V]
     {sp : Olean.SearchPath} {fs : FS} {values : Array Olean.ModRef}
-    {pace : Pace} {t0 tIndex tParse jobs : Nat}
+    {maxNatSize : Nat} {pace : Pace} {t0 tIndex tParse jobs : Nat}
     {ds : Array Declaration} {J : Driver.Jobs ds}
     (hgood : ∀ md ∈ values, ∃ f r a,
       ModelIO.CanGive (Olean.readFiles sp md.name .private) fs (.ok f) ∧
         f.viewRegion .private = some (r, a) ∧ md.frontier.Good r)
     {hs hs' : HS}
-    (h : (Driver.checkOleansG .verified pace t0 tIndex tParse jobs sp values J : ModelIO _)
+    (h : (Driver.checkOleansG .verified maxNatSize pace t0 tIndex tParse jobs sp values J : ModelIO _)
       fs hs (.ok (.ok ())) hs') :
     ∃ env,
-      Cached.checkDecls .verified natOpPinSets
+      Cached.checkDecls .verified natOpPinSets maxNatSize
         (ds.map (Cached.fillDecl (Driver.fillOf sp fs values))) = .ok env ∧
       Nonempty (Model V env) := by
   obtain ⟨env, hchk⟩ := Driver.checkOleansG_accept hgood h
-  exact ⟨env, hchk, ConLeche.model_exists V natOpPinSets _ env hchk⟩
+  exact ⟨env, hchk, ConLeche.model_exists V natOpPinSets maxNatSize _ env hchk⟩
 
 /-! ## Generic `checkMainG` Driver Soundness -/
 
 theorem checkMainG_ndjson_verified_exit_zero_model_exists (V : Type w) [SetTheory V]
-    {file : String} {pace : Pace} {jobs : Nat} {fs : FS} {hs hs' : HS}
-    (h : (Driver.checkMainG (.ndjson file) .verified pace jobs : ModelIO _) fs hs (.ok 0) hs') :
+    {file : String} {maxNatSize : Nat} {pace : Pace} {jobs : Nat} {fs : FS} {hs hs' : HS}
+    (h : (Driver.checkMainG (.ndjson file) .verified maxNatSize pace jobs : ModelIO _) fs hs (.ok 0) hs') :
     ∃ pre b r env,
       builtinPreludeE = .ok pre ∧
       fs.file file = some b ∧
       parseChunks [b] = .ok r ∧
-      Cached.checkDecls .verified natOpPinSets (preparePrelude pre r.decls) = .ok env ∧
+      Cached.checkDecls .verified natOpPinSets maxNatSize (preparePrelude pre r.decls) = .ok env ∧
       Nonempty (Model V env) := by
   obtain ⟨pre, b, r, env, hpre, hfs, hparse, hchk⟩ := Driver.checkMainG_ndjson_accept h
-  exact ⟨pre, b, r, env, hpre, hfs, hparse, hchk, ConLeche.model_exists V natOpPinSets _ env hchk⟩
+  exact ⟨pre, b, r, env, hpre, hfs, hparse, hchk, ConLeche.model_exists V natOpPinSets maxNatSize _ env hchk⟩
 
 theorem checkMainG_oleans_verified_exit_zero_model_exists (V : Type w) [SetTheory V]
     {sp : Olean.SearchPath} {roots : Array Name} {cs : Option (Array Name)}
-    {pace : Pace} {jobs : Nat} {fs : FS} {hs hs' : HS}
-    (h : (Driver.checkMainG (.oleans sp roots cs) .verified pace jobs : ModelIO _)
+    {maxNatSize : Nat} {pace : Pace} {jobs : Nat} {fs : FS} {hs hs' : HS}
+    (h : (Driver.checkMainG (.oleans sp roots cs) .verified maxNatSize pace jobs : ModelIO _)
       fs hs (.ok 0) hs') :
     ∃ pre rd env,
       builtinPreludeE = .ok pre ∧
       ModelIO.CanGive (Olean.readOleans sp roots cs) fs (.ok rd) ∧
-      Cached.checkDecls .verified natOpPinSets
+      Cached.checkDecls .verified natOpPinSets maxNatSize
         ((prepareD pre rd.decls (Driver.usedOf (some (sp, rd)))).decls.map
           (Cached.fillDecl (Driver.fillOf sp fs rd.values))) = .ok env ∧
       Nonempty (Model V env) := by
   obtain ⟨pre, rd, env, hpre, hrd, hchk⟩ := Driver.checkMainG_oleans_accept h
-  exact ⟨pre, rd, env, hpre, hrd, hchk, ConLeche.model_exists V natOpPinSets _ env hchk⟩
+  exact ⟨pre, rd, env, hpre, hrd, hchk, ConLeche.model_exists V natOpPinSets maxNatSize _ env hchk⟩
 
 /-! ## `turbo-lean` CLI Invocation Parsing & End-to-End `runArgs` Soundness -/
 
@@ -272,6 +272,10 @@ private theorem flagValue_progress_jobs (d : String) :
     Driver.flagValue "--progress=" ("--jobs=" ++ d) = none := by
   simp [Driver.flagValue]
 
+private theorem flagValue_natMax_constant (c : String) :
+    Driver.flagValue "--max-nat-size=" ("--constant=" ++ c) = none := by
+  simp [Driver.flagValue, String.toList_append]
+
 private theorem parseArgs_constants_loop (cs : List String) (rest : List String)
     (a : Driver.Args) :
     Driver.parseArgs (cs.map ("--constant=" ++ ·) ++ rest) a =
@@ -290,6 +294,7 @@ private theorem parseArgs_constants_loop (cs : List String) (rest : List String)
         (Driver.append_ne _ (by decide)),
       Driver.flagValue_other c (by decide) (by decide),
       Driver.flagValue_other c (by decide) (by decide),
+      flagValue_natMax_constant c,
       Driver.flagValue_append]
     have hj : (("--constant=" ++ c) == "--jobs") = false := by
       simp only [beq_eq_false_iff_ne]
@@ -413,6 +418,7 @@ theorem parseArgs_turbo_olean_invocation (jobsStr dirs : String) (jobs : Nat)
         (Driver.append_ne _ (by decide)),
       Driver.flagValue_other dirs (by decide) (by decide),
       Driver.flagValue_other dirs (by decide) (by decide),
+      Driver.flagValue_natMax_searchPath dirs,
       Driver.flagValue_other dirs (by decide) (by decide),
       Driver.flagValue_append]
     have hj : (("--search-path=" ++ dirs) == "--jobs") = false := by
@@ -446,10 +452,10 @@ theorem driver_ndjson_exit_zero_model_exists (V : Type w) [SetTheory V]
       builtinPreludeE = .ok pre ∧
       fs.file file = some b ∧
       parseChunks [b] = .ok r ∧
-      Cached.checkDecls .verified natOpPinSets (preparePrelude pre r.decls) = .ok env ∧
+      Cached.checkDecls .verified natOpPinSets Cached.maxNatSizeDefault (preparePrelude pre r.decls) = .ok env ∧
       Nonempty (Model V env) := by
   obtain ⟨pre, b, r, env, hpre, hfs, hparse, hchk⟩ := Driver.runArgs_accept h
-  exact ⟨pre, b, r, env, hpre, hfs, hparse, hchk, ConLeche.model_exists V natOpPinSets _ env hchk⟩
+  exact ⟨pre, b, r, env, hpre, hfs, hparse, hchk, ConLeche.model_exists V natOpPinSets Cached.maxNatSizeDefault _ env hchk⟩
 
 theorem driver_olean_exit_zero_model_exists (V : Type w) [SetTheory V]
     {dirs root : String} {fs : FS} {hs hs' : HS}
@@ -459,12 +465,12 @@ theorem driver_olean_exit_zero_model_exists (V : Type w) [SetTheory V]
       ModelIO.CanGive
         (Olean.readOleans (Driver.searchPathOf dirs) (#[root].filterMap Olean.parseModName) none)
         fs (.ok rd) ∧
-      Cached.checkDecls .verified natOpPinSets
+      Cached.checkDecls .verified natOpPinSets Cached.maxNatSizeDefault
         ((prepareD pre rd.decls (Driver.usedOf (some (Driver.searchPathOf dirs, rd)))).decls.map
           (Cached.fillDecl (Driver.fillOf (Driver.searchPathOf dirs) fs rd.values))) = .ok env ∧
       Nonempty (Model V env) := by
   obtain ⟨pre, rd, env, hpre, hrd, hchk⟩ := Driver.runArgs_olean_accept h
-  exact ⟨pre, rd, env, hpre, hrd, hchk, ConLeche.model_exists V natOpPinSets _ env hchk⟩
+  exact ⟨pre, rd, env, hpre, hrd, hchk, ConLeche.model_exists V natOpPinSets Cached.maxNatSizeDefault _ env hchk⟩
 
 theorem driver_turbo_ndjson_exit_zero_model_exists (V : Type w) [SetTheory V]
     {jobsStr file : String} {jobs : Nat} {fs : FS} {hs hs' : HS}
@@ -475,7 +481,7 @@ theorem driver_turbo_ndjson_exit_zero_model_exists (V : Type w) [SetTheory V]
       builtinPreludeE = .ok pre ∧
       fs.file file = some b ∧
       parseChunks [b] = .ok r ∧
-      Cached.checkDecls .verified natOpPinSets (preparePrelude pre r.decls) = .ok env ∧
+      Cached.checkDecls .verified natOpPinSets Cached.maxNatSizeDefault (preparePrelude pre r.decls) = .ok env ∧
       Nonempty (Model V env) := by
   obtain ⟨hh, hp⟩ := parseArgs_turbo_ndjson_invocation jobsStr file jobs hjobs
   suffices H : ModelIO.AllOk
@@ -484,7 +490,7 @@ theorem driver_turbo_ndjson_exit_zero_model_exists (V : Type w) [SetTheory V]
         builtinPreludeE = .ok pre ∧
         fs.file file = some b ∧
         parseChunks [b] = .ok r ∧
-        Cached.checkDecls .verified natOpPinSets (preparePrelude pre r.decls) = .ok env ∧
+        Cached.checkDecls .verified natOpPinSets Cached.maxNatSizeDefault (preparePrelude pre r.decls) = .ok env ∧
         Nonempty (Model V env)) from
     H 0 hs' h rfl
   refine ModelIO.allOk_tryCatch ?_ fun _ _ _ => ?_
@@ -512,7 +518,7 @@ theorem driver_turbo_olean_exit_zero_model_exists (V : Type w) [SetTheory V]
         (Olean.readOleans (Driver.searchPathOf dirs)
           (roots.toArray.filterMap Olean.parseModName) rootConsts)
         fs (.ok rd) ∧
-      Cached.checkDecls .verified natOpPinSets
+      Cached.checkDecls .verified natOpPinSets Cached.maxNatSizeDefault
         ((prepareD pre rd.decls (Driver.usedOf (some (Driver.searchPathOf dirs, rd)))).decls.map
           (Cached.fillDecl (Driver.fillOf (Driver.searchPathOf dirs) fs rd.values))) = .ok env ∧
       Nonempty (Model V env) := by
@@ -521,7 +527,7 @@ theorem driver_turbo_olean_exit_zero_model_exists (V : Type w) [SetTheory V]
     Driver.runArgs_oleans_accept hh (by rw [hp]) (by rw [hp]) h
   rw [hp] at hrd hchk
   simp only [Driver.Args.rootConstants] at hrd
-  exact ⟨pre, rd, env, hpre, hrd, hchk, ConLeche.model_exists V natOpPinSets _ env hchk⟩
+  exact ⟨pre, rd, env, hpre, hrd, hchk, ConLeche.model_exists V natOpPinSets Cached.maxNatSizeDefault _ env hchk⟩
 
 theorem driver_turbo_olean_false_never_exits_zero (V : Type w) [SetTheory V]
     {jobsStr dirs : String} {jobs : Nat} {roots : List String}

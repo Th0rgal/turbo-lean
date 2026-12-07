@@ -582,11 +582,33 @@ fn pr_and_ci_verify_base_policy_isolation_and_receipt_verification() {
 
 #[cfg(unix)]
 fn write_executable_script(path: &Path, body: &str) {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("script");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .unwrap();
+        f.write_all(body.as_bytes()).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+    }
+    let mut perms = fs::metadata(&tmp_path).unwrap().permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    fs::set_permissions(&tmp_path, perms).unwrap();
+    fs::rename(&tmp_path, path).unwrap();
 }
 
 #[cfg(unix)]
@@ -760,7 +782,7 @@ fn ci_verify_executes_con_leche_on_olean_closure_and_rejects_checkout_binary() {
     write_executable_script(
         &mock_bin,
         &format!(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"{}\"\ncase \"${{CI_CON_LECHE_CODE:-0}}\" in\n  0)\n    echo 'con-leche: accepted 7 declarations (--verified)'\n    exit 0\n    ;;\n  1)\n    echo 'con-leche: rejected: adversarial olean' >&2\n    exit 1\n    ;;\n  2)\n    echo 'con-leche: declined: unsupported feature' >&2\n    exit 2\n    ;;\nesac\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo 'Usage: con-leche [--olean] [--search-path=DIRS] [--verified] [--jobs=N]'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"{}\"\ncase \"${{CI_CON_LECHE_CODE:-0}}\" in\n  0)\n    echo 'con-leche: accepted 7 declarations (--verified)'\n    exit 0\n    ;;\n  1)\n    echo 'con-leche: rejected: adversarial olean' >&2\n    exit 1\n    ;;\n  2)\n    echo 'con-leche: declined: unsupported feature' >&2\n    exit 2\n    ;;\nesac\n",
             args_log.display()
         ),
     );
@@ -810,7 +832,7 @@ fn ci_verify_executes_con_leche_on_olean_closure_and_rejects_checkout_binary() {
         assert_eq!(vr_json["con_leche_rev"], kernel::PINNED_CON_LECHE_REV);
     }
 
-    // 2. Exit 1 (Rejected) and Exit 2 (Declined) from `con-leche` fail closed and do NOT emit receipts.
+    // 2. Exit 1 (Rejected) and Exit 2 (Declined) from explicit `con-leche` fail closed and do NOT emit receipts.
     for code in ["1", "2"] {
         let bad_receipt = f.root.join(format!("bad-receipt-{code}.json"));
         let bad_out = f
@@ -834,6 +856,67 @@ fn ci_verify_executes_con_leche_on_olean_closure_and_rejects_checkout_binary() {
         assert_err(&bad_out, &format!("ci-verify con-leche exit {code}"));
         assert!(!bad_receipt.exists());
     }
+
+    // 2b. Under `--kernel auto`: exit 1 (Rejected) still hard-fails (never fallback), while exit 2
+    //     (Declined / Unsupported) downgrades cleanly to `standard` (emitting a valid `standard`
+    //     receipt with `fallback_reason` set and never caching under a `con-leche` action key).
+    let auto_reject_receipt = f.root.join("auto-reject-receipt.json");
+    let auto_reject_out = f
+        .cli("cl_auto_fail_1")
+        .env(kernel::CON_LECHE_BIN_ENV, &mock_bin)
+        .env("CI_CON_LECHE_CODE", "1")
+        .args([
+            "--json",
+            "ci-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--mode",
+            "trusted",
+            "--kernel",
+            "auto",
+            "--receipt",
+            auto_reject_receipt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_err(&auto_reject_out, "ci-verify --kernel auto exit 1 must hard-fail");
+    assert!(!auto_reject_receipt.exists());
+
+    let auto_decline_receipt = f.root.join("auto-decline-receipt.json");
+    let auto_decline_out = f
+        .cli("cl_auto_decline_2")
+        .env(kernel::CON_LECHE_BIN_ENV, &mock_bin)
+        .env("CI_CON_LECHE_CODE", "2")
+        .args([
+            "--json",
+            "ci-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--mode",
+            "trusted",
+            "--kernel",
+            "auto",
+            "--receipt",
+            auto_decline_receipt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&auto_decline_out, "ci-verify --kernel auto exit 2 falls back to standard");
+    let auto_v: Value = serde_json::from_slice(&auto_decline_out.stdout).unwrap();
+    assert_eq!(auto_v["kernel_engine"], "standard");
+    assert_eq!(auto_v["kernel_requested"], "auto");
+    assert!(auto_v["con_leche_rev"].is_null());
+    assert!(auto_v.get("con_leche_bin_digest").is_none());
+    assert!(auto_v["fallback_reason"].as_str().is_some());
+    let vr_auto = f
+        .cli("cl_auto_decline_2")
+        .args(["--json", "verify-receipt", auto_decline_receipt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_ok(&vr_auto, "verify-receipt for auto exit 2 fallback to standard");
+    let vr_auto_json: Value = serde_json::from_slice(&vr_auto.stdout).unwrap();
+    assert_eq!(vr_auto_json["kernel_engine"], "standard");
+    assert!(vr_auto_json["con_leche_rev"].is_null());
 
     // 3. A `TURBO_CON_LECHE_BIN` placed inside the project/checkout (outside the pinned bridge path)
     //    is rejected fail-closed so an untrusted checkout cannot supply its own verifier binary.
@@ -1180,7 +1263,7 @@ fn auto_kernel_routes_to_con_leche_when_pinned_toolchain_binary_is_provisioned()
     let fake_bin = f.root.join("external-con-leche.sh");
     write_executable_script(
         &fake_bin,
-        "#!/usr/bin/env bash\nif [ \"${1:-}\" = \"--version\" ]; then echo 'con-leche 0.1.0'; exit 0; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then echo 'Usage: con-leche [--olean] [--search-path=DIRS] [--verified] [--jobs=N]'; exit 0; fi\nif [ \"$1\" = \"--version\" ]; then echo 'con-leche 0.1.0'; exit 0; fi\nexit 0\n",
     );
 
     // Inject the `TURBO_CON_LECHE_BIN` value explicitly instead of mutating the process-wide
@@ -1243,4 +1326,260 @@ fn auto_kernel_routes_to_con_leche_when_pinned_toolchain_binary_is_provisioned()
         kernel::ResolvedKernelEngine::Standard
     );
     assert_eq!(explicit_std.con_leche_rev, None);
+}
+
+#[cfg(unix)]
+fn query_completed_theorem_shard_keys(cache_dir: &Path) -> Vec<String> {
+    let db_path = cache_dir.join("state.db");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT action_key FROM actions WHERE kind = 'theorem_shard' AND status = 'completed' ORDER BY action_key")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap();
+    rows.map(|r| r.unwrap()).collect()
+}
+
+#[cfg(unix)]
+fn mock_con_leche_script(exit_code: i32) -> String {
+    let msg = match exit_code {
+        0 => "echo 'con-leche: accepted 1 declarations (--verified)'",
+        1 => "echo 'con-leche: rejected: invalid declaration' >&2",
+        2 => "echo 'con-leche: declined: unsupported feature' >&2",
+        _ => "echo 'con-leche: internal error' >&2",
+    };
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo 'Usage: con-leche [--olean] [--search-path=DIRS] [--verified] [--jobs=N]'\n  exit 0\nfi\n{msg}\nexit {exit_code}\n"
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn b1_pr_verify_auto_exit2_publishes_standard_shards_and_receipt() {
+    let f = KernelTestFixture::new("b1_pr_verify_exit2");
+    let proj = f.root.join("repo");
+    fs::create_dir_all(proj.join("B1Pkg")).unwrap();
+    fs::write(
+        proj.join("lean-toolchain"),
+        format!("{}\n", kernel::PINNED_CON_LECHE_TOOLCHAIN),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"B1Pkg\"\n\n[[lean_lib]]\nname = \"B1Pkg\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("B1Pkg.lean"),
+        "import B1Pkg.Basic\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("B1Pkg/Basic.lean"),
+        "theorem b1_thm : 1 + 1 = 2 := rfl\n",
+    )
+    .unwrap();
+
+    f.run_git(&proj, &["init", "-b", "main"]);
+    f.run_git(&proj, &["add", "."]);
+    f.run_git(&proj, &["commit", "-m", "base"]);
+
+    // Proof-only edit so `b1_thm` is an uncached theorem shard in `pr-verify`.
+    fs::write(
+        proj.join("B1Pkg/Basic.lean"),
+        "theorem b1_thm : 1 + 1 = 2 := by decide\n",
+    )
+    .unwrap();
+
+    // Place mock con-leche scripts OUTSIDE the git checkout so checkout-boundary check passes.
+    let mock_exit2 = f.root.join("mock-con-leche-exit2.sh");
+    write_executable_script(&mock_exit2, &mock_con_leche_script(2));
+
+    let receipt_path = f.root.join("pr_exit2_receipt.json");
+    let auto_out = f
+        .cli("b1_auto_exit2")
+        .current_dir(&proj)
+        .env(kernel::CON_LECHE_BIN_ENV, &mock_exit2)
+        .args([
+            "--json",
+            "pr-verify",
+            "--base",
+            "main",
+            "--mode",
+            "trusted",
+            "--kernel",
+            "auto",
+            "--receipt",
+            receipt_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&auto_out, "pr-verify --kernel auto on exit 2 fallback");
+
+    let cli_json: Value =
+        serde_json::from_slice(&auto_out.stdout).expect("pr-verify JSON stdout");
+    assert_eq!(
+        cli_json["kernel_engine"].as_str(),
+        Some("standard"),
+        "pr-verify JSON must downgrade kernel_engine to standard on exit 2: {cli_json}"
+    );
+    assert!(
+        cli_json["con_leche_bin_digest"].is_null(),
+        "pr-verify JSON must clear con_leche_bin_digest on exit 2: {cli_json}"
+    );
+
+    let receipt_json: Value =
+        serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    assert_eq!(
+        receipt_json["kernel_engine"].as_str(),
+        Some("standard"),
+        "pr-verify receipt must record kernel_engine=standard on exit 2: {receipt_json}"
+    );
+    assert!(
+        receipt_json["con_leche_bin_digest"].is_null(),
+        "pr-verify receipt must omit con_leche_bin_digest on exit 2: {receipt_json}"
+    );
+    assert!(
+        receipt_json["con_leche_rev"].is_null(),
+        "pr-verify receipt must omit con_leche_rev on exit 2: {receipt_json}"
+    );
+
+    // Compare CAS shard keys published by `--kernel auto` (exit 2) against a pure `--kernel standard` run:
+    // they MUST be identical (zero `con-leche`-keyed shards published!).
+    let auto_keys = query_completed_theorem_shard_keys(&f.root.join("cache-b1_auto_exit2"));
+    assert!(
+        !auto_keys.is_empty(),
+        "expected Standard theorem shards to be published after exit-2 fallback"
+    );
+
+    let std_out = f
+        .cli("b1_std_ref")
+        .current_dir(&proj)
+        .args([
+            "--json",
+            "pr-verify",
+            "--base",
+            "main",
+            "--mode",
+            "trusted",
+            "--kernel",
+            "standard",
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&std_out, "reference pr-verify --kernel standard");
+    let std_keys = query_completed_theorem_shard_keys(&f.root.join("cache-b1_std_ref"));
+    assert_eq!(
+        auto_keys, std_keys,
+        "pr-verify --kernel auto exit-2 fallback must publish ONLY Standard shard keys (never con-leche keys)"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn b2_check_emit_olean_auto_exit2_and_exit1_no_poisoned_cas_shards() {
+    let f = KernelTestFixture::new("b2_check_emit_olean");
+    let proj = f.root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join("lean-toolchain"),
+        format!("{}\n", kernel::PINNED_CON_LECHE_TOOLCHAIN),
+    )
+    .unwrap();
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"B2Pkg\"\n\n[[lean_lib]]\nname = \"B2Pkg\"\n",
+    )
+    .unwrap();
+    let lean_file = proj.join("B2Pkg.lean");
+    fs::write(&lean_file, "theorem b2_thm : 2 + 2 = 4 := rfl\n").unwrap();
+
+    let mock_exit2 = f.root.join("mock-con-leche-exit2.sh");
+    write_executable_script(&mock_exit2, &mock_con_leche_script(2));
+    let mock_exit1 = f.root.join("mock-con-leche-exit1.sh");
+    write_executable_script(&mock_exit1, &mock_con_leche_script(1));
+
+    // Reference `--kernel standard` keys on a clean CAS store.
+    let std_out = f
+        .cli("b2_std_ref")
+        .current_dir(&proj)
+        .args([
+            "--json",
+            "check",
+            "--emit-olean",
+            "--kernel",
+            "standard",
+            lean_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&std_out, "reference check --emit-olean --kernel standard");
+    let std_keys = query_completed_theorem_shard_keys(&f.root.join("cache-b2_std_ref"));
+    assert!(
+        !std_keys.is_empty(),
+        "expected Standard theorem shard keys in reference CAS"
+    );
+
+    // Subtest A: exit 2 under `--kernel auto` must downgrade to Standard and publish ONLY
+    // Standard shard keys (ZERO con-leche-keyed shards in CAS!).
+    let exit2_out = f
+        .cli("b2_exit2")
+        .current_dir(&proj)
+        .env(kernel::CON_LECHE_BIN_ENV, &mock_exit2)
+        .args([
+            "--json",
+            "check",
+            "--emit-olean",
+            "--kernel",
+            "auto",
+            lean_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ok(&exit2_out, "check --emit-olean --kernel auto on exit 2");
+    let exit2_json: Value =
+        serde_json::from_slice(&exit2_out.stdout).expect("check --emit-olean JSON");
+    assert_eq!(
+        exit2_json["kernel_engine"].as_str(),
+        Some("standard"),
+        "check --emit-olean JSON must downgrade kernel_engine to standard on exit 2: {exit2_json}"
+    );
+    assert!(
+        exit2_json["con_leche_bin_digest"].is_null(),
+        "check --emit-olean JSON must clear con_leche_bin_digest on exit 2: {exit2_json}"
+    );
+    let exit2_keys = query_completed_theorem_shard_keys(&f.root.join("cache-b2_exit2"));
+    assert_eq!(
+        exit2_keys, std_keys,
+        "check --emit-olean --kernel auto on exit 2 must leave ZERO con-leche-keyed shards in CAS"
+    );
+
+    // Subtest B: exit 1 under `--kernel auto` MUST fail closed and leave ZERO shards in CAS!
+    let exit1_out = f
+        .cli("b2_exit1")
+        .current_dir(&proj)
+        .env(kernel::CON_LECHE_BIN_ENV, &mock_exit1)
+        .args([
+            "--json",
+            "check",
+            "--emit-olean",
+            "--kernel",
+            "auto",
+            lean_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_err(
+        &exit1_out,
+        "check --emit-olean --kernel auto on exit 1 must fail closed",
+    );
+    let exit1_keys = query_completed_theorem_shard_keys(&f.root.join("cache-b2_exit1"));
+    assert!(
+        exit1_keys.is_empty(),
+        "check --emit-olean --kernel auto on exit 1 must leave ZERO shards in CAS, found: {exit1_keys:?}"
+    );
 }

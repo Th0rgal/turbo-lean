@@ -16,10 +16,183 @@ use super::manifest::{
 };
 
 const DEFERRED_PACK_V5_MAGIC: &[u8; 8] = b"TLDP\x00\x00\x00\x05";
+const DEFERRED_PACK_V6_MAGIC: &[u8; 8] = b"TLDP\x00\x00\x00\x06";
 const DEFERRED_PACK_SPOOL_PREFIX: &str = "deferred_pack_v4.";
 const CACHED_MANIFEST_ENVELOPE_VERSION: u32 = 2;
 const LAST_FULL_EXPORT_MAGIC: &[u8; 8] = b"TLFE\x00\x00\x00\x02";
 const LAST_IMPORT_STAMP_VERSION: &str = "v2";
+const IMPORTED_PACK_ATTESTATIONS_FILE: &str = "imported_pack_attestations.json";
+const IMPORTED_PACK_ATTESTATIONS_LOCK: &str = "imported_pack_attestations.lock";
+const IMPORTED_PACK_ATTESTATIONS_VERSION: u32 = 1;
+const MAX_IMPORTED_PACK_ATTESTATIONS: usize = 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ImportedPackAttestationRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_digest: Option<String>,
+    pub attestation_digest: String,
+    pub trust_domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ImportedPackAttestationsLedger {
+    version: u32,
+    build_epoch: String,
+    records: Vec<ImportedPackAttestationRecord>,
+}
+
+struct AttestationsLockGuard {
+    file: fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for AttestationsLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+fn acquire_imported_pack_attestations_lock(store_root: &Path) -> Result<AttestationsLockGuard> {
+    let locks_dir = crate::db::ensure_store_locks_dir_durable(store_root)?;
+    let lock_path = locks_dir.join(IMPORTED_PACK_ATTESTATIONS_LOCK);
+    let created_lock = !lock_path.exists();
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)?;
+    if created_lock {
+        crate::db::sync_dir(&locks_dir)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("flock(LOCK_EX) imported_pack_attestations.lock");
+        }
+    }
+    Ok(AttestationsLockGuard { file })
+}
+
+fn load_imported_pack_attestations_unlocked(
+    store_root: &Path,
+    expected_epoch: &str,
+) -> Vec<ImportedPackAttestationRecord> {
+    let locks_dir = store_root.join("locks");
+    let ledger_path = locks_dir.join(IMPORTED_PACK_ATTESTATIONS_FILE);
+    let Some((bytes, _)) = crate::db::read_regular_nofollow(&ledger_path) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<ImportedPackAttestationsLedger>(&bytes) {
+        Ok(ledger)
+            if ledger.version == IMPORTED_PACK_ATTESTATIONS_VERSION
+                && ledger.build_epoch == expected_epoch =>
+        {
+            ledger.records
+        }
+        _ => {
+            if fs::remove_file(&ledger_path).is_ok() {
+                let _ = crate::db::sync_dir(&locks_dir);
+            }
+            Vec::new()
+        }
+    }
+}
+
+pub(crate) fn load_imported_pack_attestations_with_epoch(
+    store_root: &Path,
+    expected_epoch: &str,
+) -> Vec<ImportedPackAttestationRecord> {
+    if !store_root
+        .join("locks")
+        .join(IMPORTED_PACK_ATTESTATIONS_FILE)
+        .exists()
+    {
+        return Vec::new();
+    }
+    let Ok(_lock) = acquire_imported_pack_attestations_lock(store_root) else {
+        return Vec::new();
+    };
+    load_imported_pack_attestations_unlocked(store_root, expected_epoch)
+}
+
+pub(crate) fn record_imported_pack_attestation_with_epoch(
+    store_root: &Path,
+    pack_digest: Option<&str>,
+    attestation_digest: &str,
+    trust_domain: &str,
+    expected_epoch: &str,
+) -> Result<()> {
+    let td = if trust_domain == "trusted" {
+        "trusted"
+    } else {
+        "untrusted"
+    };
+    let locks_dir = store_root.join("locks");
+    let created = crate::db::ensure_dir_tracking(&locks_dir, store_root)?;
+    let _lock = acquire_imported_pack_attestations_lock(store_root)?;
+    let mut records = load_imported_pack_attestations_unlocked(store_root, expected_epoch);
+    let mut updated = false;
+    for rec in &mut records {
+        if rec.attestation_digest == attestation_digest && rec.pack_digest.as_deref() == pack_digest
+        {
+            // Only upgrade trust_domain when explicitly re-imported as trusted; never downgrade
+            // or mutate a different `(attestation_digest, pack_digest)` entry.
+            if td == "trusted" {
+                rec.trust_domain = "trusted".to_string();
+            }
+            updated = true;
+            break;
+        }
+    }
+    if !updated {
+        records.push(ImportedPackAttestationRecord {
+            pack_digest: pack_digest.map(|s| s.to_string()),
+            attestation_digest: attestation_digest.to_string(),
+            trust_domain: td.to_string(),
+        });
+        if records.len() > MAX_IMPORTED_PACK_ATTESTATIONS {
+            let drain_count = records.len() - MAX_IMPORTED_PACK_ATTESTATIONS;
+            records.drain(0..drain_count);
+        }
+    }
+    let ledger = ImportedPackAttestationsLedger {
+        version: IMPORTED_PACK_ATTESTATIONS_VERSION,
+        build_epoch: expected_epoch.to_string(),
+        records,
+    };
+    let bytes = serde_json::to_vec(&ledger)?;
+    crate::db::write_bytes_durable(
+        &locks_dir.join(IMPORTED_PACK_ATTESTATIONS_FILE),
+        &bytes,
+        &created,
+    )?;
+    Ok(())
+}
+
+/// Durably invalidate `locks/imported_pack_attestations.json` when GC evicts actions or blobs so
+/// an evicted base pack can never satisfy a subsequent delta import.
+pub(crate) fn invalidate_imported_pack_attestations_durable(store_root: &Path) -> Result<()> {
+    let locks_dir = store_root.join("locks");
+    let ledger_path = locks_dir.join(IMPORTED_PACK_ATTESTATIONS_FILE);
+    if !ledger_path.exists() {
+        return Ok(());
+    }
+    let _lock = acquire_imported_pack_attestations_lock(store_root)?;
+    match fs::remove_file(&ledger_path) {
+        Ok(()) => {
+            crate::db::sync_dir(&locks_dir)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct CachedPortableManifestEnvelope {
@@ -199,6 +372,7 @@ pub(crate) fn purge_orphan_locks_sidecars_on_cold_db_durable(store_root: &Path) 
         "last_import_stamp",
         "last_full_export_0.bin",
         "last_full_export_1.bin",
+        IMPORTED_PACK_ATTESTATIONS_FILE,
     ] {
         match fs::remove_file(locks_dir.join(fixed)) {
             Ok(()) => removed_any = true,
@@ -238,6 +412,7 @@ pub(crate) fn purge_pre_epoch_locks_sidecars_durable(store_root: &Path) -> Resul
         "last_full_export_1.bin",
         "deferred_pack_v3.domain",
         "deferred_pack_v3.bin",
+        IMPORTED_PACK_ATTESTATIONS_FILE,
     ] {
         match fs::remove_file(locks_dir.join(fixed)) {
             Ok(()) => removed_any = true,
@@ -262,6 +437,7 @@ pub(crate) fn purge_pre_epoch_locks_sidecars_durable(store_root: &Path) -> Resul
                 || name.starts_with(".deferred_pack")
                 || name.starts_with(".last_import_stamp.")
                 || name.starts_with(".cached_portable_manifest.json.")
+                || name.starts_with(".imported_pack_attestations.json.")
                 || name.starts_with(".last_full_export_");
             if is_deferred_spool {
                 match fs::remove_file(entry.path()) {
@@ -398,8 +574,8 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
                 break;
             }
         };
-        let Some((deferred_td, manifest)) =
-            decode_deferred_pack_record_with_epoch(&pack_bytes, expected_epoch)
+        let Some((deferred_td, manifest, deferred_pack_digest)) =
+            decode_deferred_pack_record_with_epoch_and_digest(&pack_bytes, expected_epoch)
         else {
             if fs::remove_file(&spool_path).is_ok() {
                 removed_any = true;
@@ -420,6 +596,7 @@ pub(crate) fn replay_pending_deferred_packs_inner_with_epoch(
             deferred_td,
             None,
             true,
+            deferred_pack_digest.as_deref(),
         ) {
             Ok(_) => match fs::remove_file(&spool_path) {
                 Ok(()) => removed_any = true,
@@ -468,11 +645,34 @@ pub(crate) fn encode_deferred_pack_record_with_epoch(
     rec
 }
 
+fn encode_deferred_pack_record_with_epoch_and_digest(
+    td: &str,
+    v3_bytes: &[u8],
+    epoch: &str,
+    pack_digest_hex: Option<&str>,
+) -> Vec<u8> {
+    let Some(dig_bytes) = pack_digest_hex.and_then(|s| super::manifest::decode_hex_fixed::<32>(s).ok()) else {
+        return encode_deferred_pack_record_with_epoch(td, v3_bytes, epoch);
+    };
+    let td_byte: u8 = if td == "trusted" { 1 } else { 0 };
+    let epoch_bytes = epoch.as_bytes();
+    let mut rec = Vec::with_capacity(8 + 1 + 2 + epoch_bytes.len() + 1 + 32 + v3_bytes.len());
+    rec.extend_from_slice(DEFERRED_PACK_V6_MAGIC);
+    rec.push(td_byte);
+    rec.extend_from_slice(&(epoch_bytes.len() as u16).to_le_bytes());
+    rec.extend_from_slice(epoch_bytes);
+    rec.push(1u8);
+    rec.extend_from_slice(&dig_bytes);
+    rec.extend_from_slice(v3_bytes);
+    rec
+}
+
 fn stage_deferred_pack_record_locked_with_epoch(
     store_root: &Path,
     td: &str,
     v3_bytes: &[u8],
     epoch: &str,
+    pack_digest_hex: Option<&str>,
 ) -> bool {
     let Ok(locks_dir) = crate::db::ensure_store_locks_dir_durable(store_root) else {
         return false;
@@ -500,7 +700,8 @@ fn stage_deferred_pack_record_locked_with_epoch(
         std::process::id(),
         seq
     );
-    let rec = encode_deferred_pack_record_with_epoch(td, v3_bytes, epoch);
+    let rec =
+        encode_deferred_pack_record_with_epoch_and_digest(td, v3_bytes, epoch, pack_digest_hex);
     if crate::db::write_bytes_durable(&locks_dir.join(spool_name), &rec, &created).is_err() {
         return false;
     }
@@ -518,6 +719,22 @@ pub(super) fn stage_deferred_pack_record_locked(
         td,
         v3_bytes,
         crate::TURBO_LEAN_BUILD_EPOCH,
+        None,
+    )
+}
+
+pub(super) fn stage_deferred_pack_record_locked_with_digest(
+    store_root: &Path,
+    td: &str,
+    v3_bytes: &[u8],
+    pack_digest_hex: Option<&str>,
+) -> bool {
+    stage_deferred_pack_record_locked_with_epoch(
+        store_root,
+        td,
+        v3_bytes,
+        crate::TURBO_LEAN_BUILD_EPOCH,
+        pack_digest_hex,
     )
 }
 
@@ -532,7 +749,7 @@ pub(crate) fn stage_deferred_pack_record_with_epoch(
     let Ok(_pub_guard) = crate::db::acquire_cas_publication_guard(store_root) else {
         return false;
     };
-    stage_deferred_pack_record_locked_with_epoch(store_root, td, v3_bytes, epoch)
+    stage_deferred_pack_record_locked_with_epoch(store_root, td, v3_bytes, epoch, None)
 }
 
 #[cfg(test)]
@@ -540,11 +757,16 @@ pub(crate) fn stage_deferred_pack_record(store_root: &Path, td: &str, v3_bytes: 
     stage_deferred_pack_record_with_epoch(store_root, td, v3_bytes, crate::TURBO_LEAN_BUILD_EPOCH)
 }
 
-pub(crate) fn decode_deferred_pack_record_with_epoch(
+pub(crate) fn decode_deferred_pack_record_with_epoch_and_digest(
     buf: &[u8],
     expected_epoch: &str,
-) -> Option<(&'static str, PackManifest)> {
-    if buf.len() < 11 + 16 || &buf[..8] != DEFERRED_PACK_V5_MAGIC {
+) -> Option<(&'static str, PackManifest, Option<String>)> {
+    if buf.len() < 11 + 16 {
+        return None;
+    }
+    let is_v5 = &buf[..8] == DEFERRED_PACK_V5_MAGIC;
+    let is_v6 = &buf[..8] == DEFERRED_PACK_V6_MAGIC;
+    if !is_v5 && !is_v6 {
         return None;
     }
     let td = match buf[8] {
@@ -553,12 +775,43 @@ pub(crate) fn decode_deferred_pack_record_with_epoch(
         _ => return None,
     };
     let ep_len = u16::from_le_bytes([buf[9], buf[10]]) as usize;
-    let hdr_off = 11usize.checked_add(ep_len)?;
-    if hdr_off + 16 > buf.len() || &buf[11..hdr_off] != expected_epoch.as_bytes() {
+    let after_ep = 11usize.checked_add(ep_len)?;
+    if after_ep > buf.len() || &buf[11..after_ep] != expected_epoch.as_bytes() {
+        return None;
+    }
+    let (pack_digest, hdr_off) = if is_v6 {
+        if after_ep + 1 > buf.len() {
+            return None;
+        }
+        match buf[after_ep] {
+            0 => (None, after_ep + 1),
+            1 => {
+                let end = after_ep.checked_add(33)?;
+                if end > buf.len() {
+                    return None;
+                }
+                let hex = super::manifest::encode_hex_bytes(&buf[after_ep + 1..end]);
+                (Some(hex), end)
+            }
+            _ => return None,
+        }
+    } else {
+        (None, after_ep)
+    };
+    if hdr_off + 16 > buf.len() {
         return None;
     }
     let manifest = try_parse_v3_header(&buf[hdr_off..])?;
-    Some((td, manifest))
+    Some((td, manifest, pack_digest))
+}
+
+#[cfg(test)]
+pub(crate) fn decode_deferred_pack_record_with_epoch(
+    buf: &[u8],
+    expected_epoch: &str,
+) -> Option<(&'static str, PackManifest)> {
+    decode_deferred_pack_record_with_epoch_and_digest(buf, expected_epoch)
+        .map(|(td, m, _)| (td, m))
 }
 
 #[cfg(test)]
@@ -620,6 +873,9 @@ pub fn try_stateless_cold_pull_sync_with_domain(
         return Some(((0, 0), 0));
     }
     let manifest = try_parse_v3_header(&pack_bytes)?;
+    if manifest.base_attestation.is_some() {
+        return None;
+    }
     let td = resolve_pack_import_trust_domain(
         &manifest,
         requested_domain,

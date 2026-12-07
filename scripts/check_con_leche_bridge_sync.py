@@ -2,9 +2,9 @@
 """Upstream Pin, Rust Constant Sync & Zero-Nonstandard-Axiom Gate for `verification/con-leche-bridge/`.
 
 Verifies:
-1. `verification/con-leche-bridge/lean-toolchain` pins `leanprover/lean4:v4.35.0`, and both
+1. `verification/con-leche-bridge/lean-toolchain` pins `leanprover/lean4:v4.36.0`, and both
    `lakefile.toml` and `lake-manifest.json` pin `leanprover/con-leche` at commit
-   `501589f5680d9599dee1bcef30a420bc8924c490` with zero unexpected transitive packages.
+   `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0` with zero unexpected transitive packages.
 2. `crates/turbo-lean/src/kernel.rs` pins the exact same `PINNED_CON_LECHE_REV` and
    `PINNED_CON_LECHE_TOOLCHAIN` constants so Rust binary invocation and Lean formal bridge
    pins cannot drift apart.
@@ -28,9 +28,9 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BRIDGE_DIR = ROOT_DIR / "verification" / "con-leche-bridge"
 
-PINNED_TOOLCHAIN = "leanprover/lean4:v4.35.0"
+PINNED_TOOLCHAIN = "leanprover/lean4:v4.36.0"
 PINNED_CON_LECHE_URL = "https://github.com/leanprover/con-leche.git"
-PINNED_CON_LECHE_REV = "501589f5680d9599dee1bcef30a420bc8924c490"
+PINNED_CON_LECHE_REV = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
 KERNEL_RS_REL = "crates/turbo-lean/src/kernel.rs"
 MIN_AUDITED_THEOREMS = 31
 

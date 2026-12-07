@@ -1,20 +1,20 @@
 /-
-  TurboLean.FastCheck: 256-Bit Algebraic Specification Suite over `LeanNative.Backend.FastCheck.Word256`
-  Imports the unified `Word256` domain from `LeanNative.Backend.FastCheck`.
+  TurboLean.FastCheck: 256-Bit Algebraic Specification Suite over `TurboLean.FastCheckCore.Word256`
+  Imports the unified `Word256` domain from `TurboLean.FastCheckCore`.
 -/
-import LeanNative.Backend.FastCheck
+import TurboLean.FastCheckCore
 
 namespace TurboLean.FastCheck
 
-open LeanNative.Backend.FastCheck
-abbrev Word256 := LeanNative.Backend.FastCheck.Word256
+open TurboLean.FastCheckCore
+abbrev Word256 := TurboLean.FastCheckCore.Word256
 
-@[inline] def _root_.LeanNative.Backend.FastCheck.Word256.add (a b : Word256) : Word256 :=
-  (Word256.addWithCarry a b).1
-@[inline] def _root_.LeanNative.Backend.FastCheck.Word256.sub (a b : Word256) : Word256 :=
-  (Word256.subWithBorrow a b).1
-@[inline] def Word256.add (a b : Word256) : Word256 := (Word256.addWithCarry a b).1
-@[inline] def Word256.sub (a b : Word256) : Word256 := (Word256.subWithBorrow a b).1
+namespace Word256
+export TurboLean.FastCheckCore.Word256 (
+  zero one max addWithCarry subWithBorrow add sub
+  bitAnd bitOr bitXor bitNot bitMux bitMaj bitParity ext
+)
+end Word256
 
 theorem addWithCarry_zero_right (a : Word256) :
     (Word256.addWithCarry a Word256.zero).2 = false := by
