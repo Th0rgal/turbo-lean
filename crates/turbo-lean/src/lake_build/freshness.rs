@@ -2542,7 +2542,9 @@ pub(super) fn compute_project_dependent_closure_inner(
             .libs
             .iter()
             .filter(|l| {
-                !assurance.lib_names.contains(&l.name)
+                let excluded = assurance.lib_names.contains(&l.name)
+                    || crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l);
+                !excluded
                     || crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l)
                         .is_ok_and(|pairs| {
                             pairs.iter().any(|(_, p)| {
@@ -2560,7 +2562,9 @@ pub(super) fn compute_project_dependent_closure_inner(
         .map(|l| l.name.clone())
         .collect();
     for exe in &cfg.root_pkg.exes {
-        if assurance.exe_names.contains(&exe.name) {
+        if assurance.exe_names.contains(&exe.name)
+            || crate::module_builder::exe_source_excluded_by_cli(&cfg.root_pkg, exe)
+        {
             let exe_edited =
                 crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &exe.root)
                     .is_some_and(|spec| {
@@ -2596,7 +2600,7 @@ pub(super) fn compute_project_dependent_closure_inner(
             .any(|x| dep == x || x.ends_with(&format!(".{}", dep)))
     };
 
-    let dag_opt = if is_untrusted || strict_graph {
+    let mut dag_opt = if is_untrusted || strict_graph {
         Some(crate::module_builder::build_module_dag_with_trust(
             &cfg,
             &dag_seeds,
@@ -2616,6 +2620,39 @@ pub(super) fn compute_project_dependent_closure_inner(
     if !is_untrusted && !assurance.mod_names.is_empty() {
         standalone_all
             .retain(|m, s| !assurance.mod_names.contains(m) || edited.contains(&s.src_path));
+    }
+    // If any non-excluded standalone module imports a root-package module that was skipped from
+    // initial `dag_seeds` (e.g. a CLI-excluded library acting as a bridge between an edited root
+    // module and a non-excluded standalone file), seed `+<Mod>` into `dag_seeds` and rebuild the
+    // DAG so the full transitive dependency chain stays intact and audited.
+    if let Some(ref dag) = dag_opt {
+        let mut bridge_seeds: Vec<String> = Vec::new();
+        for spec in standalone_all.values() {
+            for imp in &spec.imports {
+                if !dag.nodes.contains_key(imp)
+                    && !standalone_all.contains_key(imp)
+                    && crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, imp)
+                        .is_some()
+                {
+                    let target = format!("+{imp}");
+                    if !dag_seeds.contains(&target) && !bridge_seeds.contains(&target) {
+                        bridge_seeds.push(target);
+                    }
+                }
+            }
+        }
+        if !bridge_seeds.is_empty() {
+            dag_seeds.extend(bridge_seeds);
+            dag_opt = if is_untrusted || strict_graph {
+                Some(crate::module_builder::build_module_dag_with_trust(
+                    &cfg,
+                    &dag_seeds,
+                    is_untrusted,
+                )?)
+            } else {
+                crate::module_builder::build_module_dag_with_trust(&cfg, &dag_seeds, false).ok()
+            };
+        }
     }
 
     if let Some(dag) = dag_opt {
@@ -6067,14 +6104,31 @@ pub(crate) fn build_imported_standalone_modules_overlay(
             Err(_) if !is_untrusted => return Ok(None),
             Err(e) => return Err(e),
         };
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let target_canon_set: HashSet<PathBuf> = target_files.iter().map(|f| canon(f)).collect();
     let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
     let mut seeds: Vec<String> = cfg
         .root_pkg
         .libs
         .iter()
+        .filter(|l| {
+            !crate::module_builder::lib_sources_all_excluded_by_cli(&cfg.root_pkg, l)
+                || crate::module_builder::expand_lib_configured_modules(&cfg.root_pkg, l)
+                    .is_ok_and(|pairs| {
+                        pairs.iter().any(|(_, p)| target_canon_set.contains(&canon(p)))
+                    })
+        })
         .map(|l| format!("@{}/{}", root_base, l.name))
         .collect();
     for exe in &cfg.root_pkg.exes {
+        if crate::module_builder::exe_source_excluded_by_cli(&cfg.root_pkg, exe) {
+            let exe_targeted =
+                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &exe.root)
+                    .is_some_and(|spec| target_canon_set.contains(&canon(&spec.src_path)));
+            if !exe_targeted {
+                continue;
+            }
+        }
         let target = format!("@{}/{}:default", root_base, exe.name);
         if !seeds.contains(&target) {
             seeds.push(target);
@@ -6099,8 +6153,6 @@ pub(crate) fn build_imported_standalone_modules_overlay(
     if standalone_all.is_empty() {
         return Ok(None);
     }
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let target_canon_set: HashSet<PathBuf> = target_files.iter().map(|f| canon(f)).collect();
     let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut worklist: Vec<String> = target_files
         .iter()

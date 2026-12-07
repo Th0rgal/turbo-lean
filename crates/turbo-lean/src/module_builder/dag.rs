@@ -3960,10 +3960,20 @@ pub(super) fn parse_lakefile_toml_inner(
                     "packagesDir" => pkg.packages_dir = toml_path_field()?,
                     "binDir" => pkg.bin_dir = toml_path_field()?,
                     "defaultTargets" => {
-                        pkg.default_targets = parse_toml_string_array(&val_accum)?
-                            .into_iter()
-                            .map(|s| clean_lake_ident(&s))
-                            .collect();
+                        let raw_targets = parse_toml_string_array(&val_accum)?;
+                        let mut validated = Vec::with_capacity(raw_targets.len());
+                        for raw in raw_targets {
+                            let t = raw.trim();
+                            if !is_valid_lake_target_name(t) {
+                                anyhow::bail!(
+                                    "Unsupported `defaultTargets` entry `{}` in {}: fail-closed static Lake config gate",
+                                    t,
+                                    location()
+                                );
+                            }
+                            validated.push(clean_lake_ident(t));
+                        }
+                        pkg.default_targets = validated;
                     }
                     "moreLeanArgs" => pkg.more_lean_args = parse_toml_string_array(&val_accum)?,
                     "weakLeanArgs" => pkg.weak_lean_args = parse_toml_string_array(&val_accum)?,
@@ -4319,25 +4329,31 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     Ok(out)
 }
 
+/// Plain dotted Lake target/module name (matching `lake_name_literal` without the leading `` ` ``).
+/// Rejects CLI flags (`-K...`), `@pkg/...`, `+Mod`, `:facet`, path separators, and empty segments.
+pub(super) fn is_valid_lake_target_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|c| {
+            let c = c
+                .strip_prefix('«')
+                .and_then(|c| c.strip_suffix('»'))
+                .unwrap_or(c);
+            c.chars()
+                .next()
+                .is_some_and(|f| f.is_alphanumeric() || f == '_')
+                && c.chars().all(|ch| {
+                    ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
+                })
+        })
+}
+
 /// A backtick name literal of plain dotted identifiers (or a `«...»` component of the
 /// target-name alphabet), as its name string.
 pub(super) fn lake_name_literal(item: &str, context: &str) -> Result<String> {
     let t = item.trim();
-    let ok = t.strip_prefix('`').is_some_and(|name| {
-        !name.starts_with('`')
-            && name.split('.').all(|c| {
-                let c = c
-                    .strip_prefix('«')
-                    .and_then(|c| c.strip_suffix('»'))
-                    .unwrap_or(c);
-                c.chars()
-                    .next()
-                    .is_some_and(|f| f.is_alphanumeric() || f == '_')
-                    && c.chars().all(|ch| {
-                        ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
-                    })
-            })
-    });
+    let ok = t
+        .strip_prefix('`')
+        .is_some_and(|name| !name.starts_with('`') && is_valid_lake_target_name(name));
     if !ok {
         anyhow::bail!(
             "Unsupported non-literal name `{}` in `{}` in lakefile.lean",
@@ -8206,32 +8222,436 @@ pub(crate) fn lib_can_build_module(lib: &LeanLibConfig, mod_name: &str) -> bool 
             .any(|r| (mod_name == r || under(mod_name, r)) && matches(r))
 }
 
-/// Whether every source `lib` can build lies under a `[project] exclude` pattern (root file and,
-/// for `.submodules` / `.andSubmodules` globs, the submodule directory). Such a lib is outside
-/// the project's verification scope, like the files `collect_project_lean_files` skips.
-pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+/// Prefix under which `collect_project_lean_files(pkg_root, _, None)` matches exclude patterns,
+/// or `None` when excludes do not apply to `pkg_root` (e.g. inside `.lake` / `packages`, or
+/// when `EXCLUDE_ROOT_ENV` is set to a directory that is not an ancestor of `pkg_root`).
+fn exclude_prefix_for_pkg(pkg_root: &Path, has_patterns: bool) -> Option<PathBuf> {
+    if !has_patterns {
+        return None;
+    }
+    let canon_root = pkg_root
+        .canonicalize()
+        .unwrap_or_else(|_| pkg_root.to_path_buf());
+    if canon_root
+        .components()
+        .any(|c| c.as_os_str() == "packages" || c.as_os_str() == ".lake")
+    {
+        return None;
+    }
+    match std::env::var(crate::splitter::EXCLUDE_ROOT_ENV) {
+        Ok(er) if !er.trim().is_empty() => {
+            let canon_er = Path::new(er.trim())
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(er.trim()));
+            canon_root
+                .strip_prefix(&canon_er)
+                .ok()
+                .map(Path::to_path_buf)
+        }
+        _ => Some(PathBuf::new()),
+    }
+}
+
+fn join_exclude_prefix(prefix: &Path, rel: &Path) -> String {
+    if prefix.as_os_str().is_empty() {
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        prefix.join(rel).to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// Fail-closed check that `rel_path` (relative to `pkg.pkg_root`) contains only `Normal`/`CurDir`
+/// components (no `..` or absolute segments), traverses no existing symlinks from `pkg.pkg_root`
+/// down to the leaf, and matches `is_excluded` (under `prefix`) on both its normalized lexical
+/// path and (when present on disk) its canonical path inside `pkg.pkg_root`.
+fn pkg_file_rel_path_strictly_excluded(
+    pkg: &PackageConfig,
+    prefix: &Path,
+    rel_path: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let mut norm = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => norm.push(seg),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    if norm.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_full = join_exclude_prefix(prefix, &norm);
+    if !is_excluded(&norm_full) {
+        return false;
+    }
+    let mut cur = pkg.pkg_root.clone();
+    let mut all_exist = true;
+    for comp in norm.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_exist = false;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    if all_exist {
+        let Ok(canon_root) = fs::canonicalize(&pkg.pkg_root) else {
+            return false;
+        };
+        let Ok(canon_leaf) = fs::canonicalize(&cur) else {
+            return false;
+        };
+        let Ok(canon_rel) = canon_leaf.strip_prefix(&canon_root) else {
+            return false;
+        };
+        let canon_full = join_exclude_prefix(prefix, canon_rel);
+        if !is_excluded(&canon_full) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fail-closed check for a `GlobSpec::Submodules` / `AndSubmodules` directory `dir_rel` (relative
+/// to `pkg.pkg_root`). Evaluates actual `.lean` files on disk (rejecting any ancestor, leaf, or
+/// nested symlinks), rather than matching bare directory names against wildcard file globs (e.g.
+/// `*Tests` must not falsely exclude `Tests/Soundness.lean`, while `scripts/*.lean` excludes
+/// `scripts/Sub/Fixture.lean`). When the directory is absent or has no `.lean` files yet, checks
+/// synthetic child `.lean` probes at depth 1 and depth 2.
+fn pkg_submodules_dir_strictly_excluded(
+    pkg: &PackageConfig,
+    prefix: &Path,
+    dir_rel: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let mut norm = PathBuf::new();
+    for comp in dir_rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => norm.push(seg),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    if norm.as_os_str().is_empty() {
+        return false;
+    }
+    let mut cur = pkg.pkg_root.clone();
+    let mut all_exist = true;
+    for comp in norm.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_exist = false;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    if all_exist {
+        if !cur.is_dir() {
+            return false;
+        }
+        let Ok(canon_root) = fs::canonicalize(&pkg.pkg_root) else {
+            return false;
+        };
+        let Ok(canon_dir) = fs::canonicalize(&cur) else {
+            return false;
+        };
+        if !canon_dir.starts_with(&canon_root) {
+            return false;
+        }
+        let mut lean_count = 0usize;
+        for entry in WalkDir::new(&cur).follow_links(false) {
+            let Ok(e) = entry else {
+                return false;
+            };
+            if e.path_is_symlink() {
+                return false;
+            }
+            if e.file_type().is_file()
+                && e.path().extension() == Some(std::ffi::OsStr::new("lean"))
+            {
+                let Ok(rel_in_pkg) = e.path().strip_prefix(&pkg.pkg_root) else {
+                    return false;
+                };
+                let lex_full = join_exclude_prefix(prefix, rel_in_pkg);
+                if !is_excluded(&lex_full) {
+                    return false;
+                }
+                let Ok(canon_entry) = fs::canonicalize(e.path()) else {
+                    return false;
+                };
+                let Ok(canon_rel) = canon_entry.strip_prefix(&canon_root) else {
+                    return false;
+                };
+                let canon_full = join_exclude_prefix(prefix, canon_rel);
+                if !is_excluded(&canon_full) {
+                    return false;
+                }
+                lean_count += 1;
+            }
+        }
+        if lean_count > 0 {
+            return true;
+        }
+    }
+    let probe1 = join_exclude_prefix(prefix, &norm.join("__turbo_lean_probe__.lean"));
+    let probe2 = join_exclude_prefix(
+        prefix,
+        &norm.join("__turbo_lean_sub__/__turbo_lean_probe__.lean"),
+    );
+    is_excluded(&probe1) && is_excluded(&probe2)
+}
+
+fn lib_sources_all_excluded_with(
+    pkg: &PackageConfig,
+    lib: &LeanLibConfig,
+    prefix: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let globs: Vec<GlobSpec> = if lib.globs.is_empty() {
+        lib.roots.iter().cloned().map(GlobSpec::One).collect()
+    } else {
+        lib.globs.clone()
+    };
+    if globs.is_empty() {
+        return false;
+    }
     let mut lib_src = pkg.src_dir.clone();
     if let Some(sd) = &lib.src_dir {
         lib_src = lib_src.join(sd);
     }
-    let rel = |m: &str, ext: &str| {
-        lib_src
-            .join(format!("{}{ext}", module_name_to_rel_slash(m)))
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect::<PathBuf>()
-            .to_string_lossy()
-            .replace('\\', "/")
+    globs.iter().all(|g| match g {
+        GlobSpec::One(m) => pkg_file_rel_path_strictly_excluded(
+            pkg,
+            prefix,
+            &lib_src.join(format!("{}.lean", module_name_to_rel_slash(m))),
+            is_excluded,
+        ),
+        GlobSpec::Submodules(p) => pkg_submodules_dir_strictly_excluded(
+            pkg,
+            prefix,
+            &lib_src.join(module_name_to_rel_slash(p)),
+            is_excluded,
+        ),
+        GlobSpec::AndSubmodules(p) => {
+            pkg_file_rel_path_strictly_excluded(
+                pkg,
+                prefix,
+                &lib_src.join(format!("{}.lean", module_name_to_rel_slash(p))),
+                is_excluded,
+            ) && pkg_submodules_dir_strictly_excluded(
+                pkg,
+                prefix,
+                &lib_src.join(module_name_to_rel_slash(p)),
+                is_excluded,
+            )
+        }
+    })
+}
+
+/// Whether every source `lib` can build lies under a `[project] exclude` pattern (root file and,
+/// for `.submodules` / `.andSubmodules` globs, the submodule directory). Such a lib is outside
+/// the project's verification scope, like the files `collect_project_lean_files` skips.
+pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::active_exclude_patterns().is_empty(),
+    ) else {
+        return false;
     };
-    !lib.globs.is_empty()
-        && lib.globs.iter().all(|g| match g {
-            GlobSpec::One(m) => crate::splitter::rel_path_excluded(&rel(m, ".lean")),
-            GlobSpec::Submodules(p) => crate::splitter::rel_path_excluded(&rel(p, "")),
-            GlobSpec::AndSubmodules(p) => {
-                crate::splitter::rel_path_excluded(&rel(p, ".lean"))
-                    && crate::splitter::rel_path_excluded(&rel(p, ""))
+    lib_sources_all_excluded_with(pkg, lib, &prefix, &crate::splitter::rel_path_excluded)
+}
+
+/// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
+/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, respects
+/// `EXCLUDE_ROOT_ENV`, and fails closed on path traversal (`..`), absolute paths, or symlinks.
+pub(crate) fn lib_sources_all_excluded_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    lib_sources_all_excluded_with(pkg, lib, &prefix, &crate::splitter::rel_path_excluded_by_cli)
+}
+
+/// Whether `exe`'s root module lies strictly under an operator CLI `--exclude` pattern
+/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, respects
+/// `EXCLUDE_ROOT_ENV`, and fails closed on path traversal (`..`), absolute paths, or symlinks.
+pub(crate) fn exe_source_excluded_by_cli(pkg: &PackageConfig, exe: &LeanExeConfig) -> bool {
+    if exe.root.is_empty() {
+        return false;
+    }
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    let mut exe_src = pkg.src_dir.clone();
+    if let Some(sd) = &exe.src_dir {
+        exe_src = exe_src.join(sd);
+    }
+    pkg_file_rel_path_strictly_excluded(
+        pkg,
+        &prefix,
+        &exe_src.join(format!("{}.lean", module_name_to_rel_slash(&exe.root))),
+        &crate::splitter::rel_path_excluded_by_cli,
+    )
+}
+
+/// Whether a `default_targets` entry `dt` names a target or module excluded strictly by operator
+/// CLI `--exclude` (`CLI_EXCLUDE_ENV`). Handles library names, executable names, module-named
+/// `defaultTargets` (e.g. `defaultTargets := #[Verity, Evil]`), and defense-in-depth forms
+/// (`@<pkg>/Target`, `+Mod`, `:facet`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config
+/// excludes, respects `EXCLUDE_ROOT_ENV`, and fails closed on symlinks / path traversal.
+pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    let mut s = dt.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return false;
+    }
+    if let Some(after_at) = s.strip_prefix('@') {
+        let Some((pkg_part, rest)) = after_at.split_once('/') else {
+            return false;
+        };
+        let clean_pkg = clean_lake_ident(pkg_part);
+        let pkg_base = pkg_target_base_name(pkg);
+        if clean_pkg != pkg.name
+            && clean_pkg != pkg_base
+            && clean_pkg != clean_lake_ident(&pkg.name)
+        {
+            return false;
+        }
+        s = rest.trim();
+    }
+    let had_plus = s.starts_with('+');
+    if let Some(after_plus) = s.strip_prefix('+') {
+        s = after_plus.trim();
+    }
+    if let Some((base, _facet)) = s.split_once(':') {
+        s = base.trim();
+    }
+    let bare = clean_lake_ident(s);
+    if bare.is_empty() {
+        return false;
+    }
+    if !had_plus {
+        if let Some(lib) = pkg.libs.iter().find(|l| l.name == bare) {
+            return lib_sources_all_excluded_by_cli(pkg, lib);
+        }
+        if let Some(exe) = pkg.exes.iter().find(|e| e.name == bare) {
+            return exe_source_excluded_by_cli(pkg, exe);
+        }
+    }
+    let mod_rel_file = format!("{}.lean", module_name_to_rel_slash(&bare));
+    let mut matched_any_owner = false;
+    for lib in &pkg.libs {
+        if lib_can_build_module(lib, &bare) {
+            matched_any_owner = true;
+            let mut lib_src = pkg.src_dir.clone();
+            if let Some(sd) = &lib.src_dir {
+                lib_src = lib_src.join(sd);
             }
-        })
+            if !pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                &lib_src.join(&mod_rel_file),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) {
+                return false;
+            }
+        }
+    }
+    for exe in &pkg.exes {
+        if exe.root == bare {
+            matched_any_owner = true;
+            let mut exe_src = pkg.src_dir.clone();
+            if let Some(sd) = &exe.src_dir {
+                exe_src = exe_src.join(sd);
+            }
+            if !pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                &exe_src.join(&mod_rel_file),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) {
+                return false;
+            }
+        }
+    }
+    if matched_any_owner {
+        return true;
+    }
+    if let Some(spec) = resolve_module_in_package(pkg, true, &bare) {
+        if let Ok(rel) = spec.src_path.strip_prefix(&pkg.pkg_root) {
+            return pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                rel,
+                &crate::splitter::rel_path_excluded_by_cli,
+            );
+        }
+        return false;
+    }
+    pkg_file_rel_path_strictly_excluded(
+        pkg,
+        &prefix,
+        &pkg.src_dir.join(&mod_rel_file),
+        &crate::splitter::rel_path_excluded_by_cli,
+    )
+}
+
+/// Default root-package build targets (or all root `libs` + `exes` when `default_targets` is
+/// empty), filtering out any library, executable, or module target excluded strictly by operator
+/// CLI `--exclude` (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config
+/// excludes.
+pub(crate) fn default_targets_excluding_cli(root_pkg: &PackageConfig) -> Vec<String> {
+    let filter_cli = !crate::splitter::cli_exclude_patterns().is_empty();
+    if !root_pkg.default_targets.is_empty() {
+        root_pkg
+            .default_targets
+            .iter()
+            .filter(|dt| !filter_cli || !default_target_entry_excluded_by_cli(root_pkg, dt))
+            .cloned()
+            .collect()
+    } else {
+        let mut all = Vec::new();
+        for l in &root_pkg.libs {
+            if !filter_cli || !lib_sources_all_excluded_by_cli(root_pkg, l) {
+                all.push(l.name.clone());
+            }
+        }
+        for e in &root_pkg.exes {
+            if !filter_cli || !exe_source_excluded_by_cli(root_pkg, e) {
+                all.push(e.name.clone());
+            }
+        }
+        all
+    }
 }
 
 pub(crate) fn resolve_module_in_package(
@@ -9145,7 +9565,12 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         };
     if normalized.is_empty() {
-        push_default_pkg_exes(root_pkg, &mut push_exe);
+        let mut push_non_excluded = |pkg: &PackageConfig, exe: &LeanExeConfig| {
+            if !exe_source_excluded_by_cli(pkg, exe) {
+                push_exe(pkg, exe);
+            }
+        };
+        push_default_pkg_exes(root_pkg, &mut push_non_excluded);
         return (exe_targets, Vec::new());
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
@@ -10423,18 +10848,7 @@ pub(super) fn build_module_dag_inner(
     let mut exe_cone_roots: HashSet<String> = HashSet::new();
     let global_emit_c = global_emit_c_enabled();
     let mut effective_targets: Vec<String> = if targets.is_empty() {
-        if !root_pkg.default_targets.is_empty() {
-            root_pkg.default_targets.clone()
-        } else {
-            let mut all = Vec::new();
-            for l in &root_pkg.libs {
-                all.push(l.name.clone());
-            }
-            for e in &root_pkg.exes {
-                all.push(e.name.clone());
-            }
-            all
-        }
+        default_targets_excluding_cli(root_pkg)
     } else {
         normalize_build_targets(cfg, targets)
     };
