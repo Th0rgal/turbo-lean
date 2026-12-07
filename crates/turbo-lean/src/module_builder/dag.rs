@@ -3960,10 +3960,20 @@ pub(super) fn parse_lakefile_toml_inner(
                     "packagesDir" => pkg.packages_dir = toml_path_field()?,
                     "binDir" => pkg.bin_dir = toml_path_field()?,
                     "defaultTargets" => {
-                        pkg.default_targets = parse_toml_string_array(&val_accum)?
-                            .into_iter()
-                            .map(|s| clean_lake_ident(&s))
-                            .collect();
+                        let raw_targets = parse_toml_string_array(&val_accum)?;
+                        let mut validated = Vec::with_capacity(raw_targets.len());
+                        for raw in raw_targets {
+                            let t = raw.trim();
+                            if !is_valid_lake_target_name(t) {
+                                anyhow::bail!(
+                                    "Unsupported `defaultTargets` entry `{}` in {}: fail-closed static Lake config gate",
+                                    t,
+                                    location()
+                                );
+                            }
+                            validated.push(clean_lake_ident(t));
+                        }
+                        pkg.default_targets = validated;
                     }
                     "moreLeanArgs" => pkg.more_lean_args = parse_toml_string_array(&val_accum)?,
                     "weakLeanArgs" => pkg.weak_lean_args = parse_toml_string_array(&val_accum)?,
@@ -4319,25 +4329,31 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     Ok(out)
 }
 
+/// Plain dotted Lake target/module name (matching `lake_name_literal` without the leading `` ` ``).
+/// Rejects CLI flags (`-K...`), `@pkg/...`, `+Mod`, `:facet`, path separators, and empty segments.
+pub(super) fn is_valid_lake_target_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|c| {
+            let c = c
+                .strip_prefix('«')
+                .and_then(|c| c.strip_suffix('»'))
+                .unwrap_or(c);
+            c.chars()
+                .next()
+                .is_some_and(|f| f.is_alphanumeric() || f == '_')
+                && c.chars().all(|ch| {
+                    ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
+                })
+        })
+}
+
 /// A backtick name literal of plain dotted identifiers (or a `«...»` component of the
 /// target-name alphabet), as its name string.
 pub(super) fn lake_name_literal(item: &str, context: &str) -> Result<String> {
     let t = item.trim();
-    let ok = t.strip_prefix('`').is_some_and(|name| {
-        !name.starts_with('`')
-            && name.split('.').all(|c| {
-                let c = c
-                    .strip_prefix('«')
-                    .and_then(|c| c.strip_suffix('»'))
-                    .unwrap_or(c);
-                c.chars()
-                    .next()
-                    .is_some_and(|f| f.is_alphanumeric() || f == '_')
-                    && c.chars().all(|ch| {
-                        ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
-                    })
-            })
-    });
+    let ok = t
+        .strip_prefix('`')
+        .is_some_and(|name| !name.starts_with('`') && is_valid_lake_target_name(name));
     if !ok {
         anyhow::bail!(
             "Unsupported non-literal name `{}` in `{}` in lakefile.lean",
@@ -8502,28 +8518,124 @@ pub(crate) fn exe_source_excluded_by_cli(pkg: &PackageConfig, exe: &LeanExeConfi
     )
 }
 
+/// Whether a `default_targets` entry `dt` names a target or module excluded strictly by operator
+/// CLI `--exclude` (`CLI_EXCLUDE_ENV`). Handles library names, executable names, module-named
+/// `defaultTargets` (e.g. `defaultTargets := #[Verity, Evil]`), and defense-in-depth forms
+/// (`@<pkg>/Target`, `+Mod`, `:facet`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config
+/// excludes, respects `EXCLUDE_ROOT_ENV`, and fails closed on symlinks / path traversal.
+pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    let mut s = dt.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return false;
+    }
+    if let Some(after_at) = s.strip_prefix('@') {
+        let Some((pkg_part, rest)) = after_at.split_once('/') else {
+            return false;
+        };
+        let clean_pkg = clean_lake_ident(pkg_part);
+        let pkg_base = pkg_target_base_name(pkg);
+        if clean_pkg != pkg.name
+            && clean_pkg != pkg_base
+            && clean_pkg != clean_lake_ident(&pkg.name)
+        {
+            return false;
+        }
+        s = rest.trim();
+    }
+    let had_plus = s.starts_with('+');
+    if let Some(after_plus) = s.strip_prefix('+') {
+        s = after_plus.trim();
+    }
+    if let Some((base, _facet)) = s.split_once(':') {
+        s = base.trim();
+    }
+    let bare = clean_lake_ident(s);
+    if bare.is_empty() {
+        return false;
+    }
+    if !had_plus {
+        if let Some(lib) = pkg.libs.iter().find(|l| l.name == bare) {
+            return lib_sources_all_excluded_by_cli(pkg, lib);
+        }
+        if let Some(exe) = pkg.exes.iter().find(|e| e.name == bare) {
+            return exe_source_excluded_by_cli(pkg, exe);
+        }
+    }
+    let mod_rel_file = format!("{}.lean", module_name_to_rel_slash(&bare));
+    let mut matched_any_owner = false;
+    for lib in &pkg.libs {
+        if lib_can_build_module(lib, &bare) {
+            matched_any_owner = true;
+            let mut lib_src = pkg.src_dir.clone();
+            if let Some(sd) = &lib.src_dir {
+                lib_src = lib_src.join(sd);
+            }
+            if !pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                &lib_src.join(&mod_rel_file),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) {
+                return false;
+            }
+        }
+    }
+    for exe in &pkg.exes {
+        if exe.root == bare {
+            matched_any_owner = true;
+            let mut exe_src = pkg.src_dir.clone();
+            if let Some(sd) = &exe.src_dir {
+                exe_src = exe_src.join(sd);
+            }
+            if !pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                &exe_src.join(&mod_rel_file),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) {
+                return false;
+            }
+        }
+    }
+    if matched_any_owner {
+        return true;
+    }
+    if let Some(spec) = resolve_module_in_package(pkg, true, &bare) {
+        if let Ok(rel) = spec.src_path.strip_prefix(&pkg.pkg_root) {
+            return pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                rel,
+                &crate::splitter::rel_path_excluded_by_cli,
+            );
+        }
+        return false;
+    }
+    pkg_file_rel_path_strictly_excluded(
+        pkg,
+        &prefix,
+        &pkg.src_dir.join(&mod_rel_file),
+        &crate::splitter::rel_path_excluded_by_cli,
+    )
+}
+
 /// Default root-package build targets (or all root `libs` + `exes` when `default_targets` is
-/// empty), filtering out any library or executable excluded strictly by operator CLI `--exclude`
-/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes.
+/// empty), filtering out any library, executable, or module target excluded strictly by operator
+/// CLI `--exclude` (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config
+/// excludes.
 pub(crate) fn default_targets_excluding_cli(root_pkg: &PackageConfig) -> Vec<String> {
     let filter_cli = !crate::splitter::cli_exclude_patterns().is_empty();
     if !root_pkg.default_targets.is_empty() {
         root_pkg
             .default_targets
             .iter()
-            .filter(|dt| {
-                if !filter_cli {
-                    return true;
-                }
-                let name = clean_lake_ident(dt);
-                if let Some(lib) = root_pkg.libs.iter().find(|l| l.name == name) {
-                    return !lib_sources_all_excluded_by_cli(root_pkg, lib);
-                }
-                if let Some(exe) = root_pkg.exes.iter().find(|e| e.name == name) {
-                    return !exe_source_excluded_by_cli(root_pkg, exe);
-                }
-                true
-            })
+            .filter(|dt| !filter_cli || !default_target_entry_excluded_by_cli(root_pkg, dt))
             .cloned()
             .collect()
     } else {
@@ -9453,7 +9565,12 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         };
     if normalized.is_empty() {
-        push_default_pkg_exes(root_pkg, &mut push_exe);
+        let mut push_non_excluded = |pkg: &PackageConfig, exe: &LeanExeConfig| {
+            if !exe_source_excluded_by_cli(pkg, exe) {
+                push_exe(pkg, exe);
+            }
+        };
+        push_default_pkg_exes(root_pkg, &mut push_non_excluded);
         return (exe_targets, Vec::new());
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
