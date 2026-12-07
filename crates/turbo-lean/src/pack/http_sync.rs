@@ -6,14 +6,15 @@ use std::io::{BufRead, BufReader, Read, Write};
 
 use super::archive::{
     export_pack_filtered_bytes, export_pack_filtered_with_mode,
-    export_pack_with_filter_and_signing_key, export_pack_with_filter_mode_and_signing_key,
-    finish_import_from_prestaged_shared_cas_inner, import_pack_bytes_with_policy,
-    import_pack_with_policy, ExportInclusionFilter, PrefetchedPackPrestage,
+    export_pack_with_delta_and_signing_key, export_pack_with_filter_mode_and_signing_key,
+    finish_import_from_prestaged_shared_cas_inner, hash_file_blake3_hex,
+    import_pack_bytes_with_policy, import_pack_with_policy, ExportInclusionFilter,
+    PrefetchedPackPrestage,
 };
 use super::manifest::{
-    encode_hex_bytes, get_store_manifest, is_loopback_http_url, resolve_pack_import_trust_domain,
-    CheckShardBatchItem, CheckShardsBatchRequest, CheckShardsBatchResponse, DeltaManifest,
-    ExportDeltaRequest,
+    encode_hex_bytes, get_store_manifest, is_loopback_http_url, load_delta_base_from_path,
+    resolve_pack_import_trust_domain, CheckShardBatchItem, CheckShardsBatchRequest,
+    CheckShardsBatchResponse, DeltaManifest, ExportDeltaRequest,
 };
 
 fn parse_http_url(url: &str) -> Result<(String, String)> {
@@ -546,7 +547,7 @@ pub fn offload_check_shards_batch_http(
         lean_args: filtered_args,
     };
     let tc = if toolchain.is_empty() {
-        "leanprover/lean4:v4.35.0"
+        "leanprover/lean4:v4.36.0"
     } else {
         toolchain
     };
@@ -819,6 +820,7 @@ pub fn try_push_remote_module_action(
 }
 
 /// Execute `turbo-lean export`.
+#[allow(dead_code)]
 pub fn run_export_command(
     store: &TurboStore,
     json: bool,
@@ -828,6 +830,30 @@ pub fn run_export_command(
     cone: Option<String>,
     project_dir: Option<std::path::PathBuf>,
 ) -> Result<()> {
+    run_export_command_with_delta(
+        store,
+        json,
+        output,
+        portable_only,
+        signing_key,
+        cone,
+        project_dir,
+        None,
+    )
+}
+
+/// Execute `turbo-lean export` with optional `--delta-from <base.tlpack | base-manifest-json>`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_export_command_with_delta(
+    store: &TurboStore,
+    json: bool,
+    output: std::path::PathBuf,
+    portable_only: bool,
+    signing_key: Option<String>,
+    cone: Option<String>,
+    project_dir: Option<std::path::PathBuf>,
+    delta_from: Option<std::path::PathBuf>,
+) -> Result<()> {
     let cone_filter = if let Some(ref cone_target) = cone {
         let proj = match project_dir {
             Some(p) => p,
@@ -835,28 +861,79 @@ pub fn run_export_command(
                 std::env::current_dir().context("Failed to resolve current working directory")?
             }
         };
-        Some(crate::module_builder::build_cone_export_filter(
-            store,
-            &proj,
-            cone_target,
-        )?)
+        let targets: Vec<&str> = cone_target
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        anyhow::ensure!(
+            !targets.is_empty(),
+            "`--cone` target must be a non-empty module or library name"
+        );
+        if targets.len() == 1 {
+            Some(crate::module_builder::build_cone_export_filter(
+                store, &proj, targets[0],
+            )?)
+        } else {
+            let mut merged_actions = HashSet::new();
+            let mut merged_mods = HashSet::new();
+            let mut merged_digs = HashSet::new();
+            for target in targets {
+                let f = crate::module_builder::build_cone_export_filter(store, &proj, target)?;
+                if let Some(acts) = f.allowed_actions {
+                    merged_actions.extend(acts);
+                }
+                if let Some(mods) = f.allowed_replay_modules {
+                    merged_mods.extend(mods);
+                }
+                if let Some(digs) = f.allowed_replay_artifact_digests {
+                    merged_digs.extend(digs);
+                }
+            }
+            Some(ExportInclusionFilter {
+                allowed_actions: Some(merged_actions),
+                allowed_replay_modules: Some(merged_mods),
+                allowed_replay_artifact_digests: Some(merged_digs),
+            })
+        }
     } else {
         None
     };
-    let (acts, blobs, bytes) = export_pack_with_filter_and_signing_key(
+    let loaded_delta = match delta_from.as_deref() {
+        Some(base_path) => Some(load_delta_base_from_path(base_path)?),
+        None => None,
+    };
+    let empty_set = HashSet::new();
+    let exclude_actions = loaded_delta
+        .as_ref()
+        .map(|d| &d.exclude_actions)
+        .unwrap_or(&empty_set);
+    let exclude_blobs = loaded_delta
+        .as_ref()
+        .map(|d| &d.exclude_blobs)
+        .unwrap_or(&empty_set);
+    let exclude_replayed = loaded_delta.as_ref().map(|d| &d.exclude_replayed_oleans);
+    let base_attestation = loaded_delta.as_ref().map(|d| &d.base_attestation);
+
+    let (acts, blobs, bytes, attestation_digest) = export_pack_with_delta_and_signing_key(
         store,
         &output,
         portable_only,
-        &HashSet::new(),
-        &HashSet::new(),
+        exclude_actions,
+        exclude_blobs,
+        exclude_replayed,
         cone_filter.as_ref(),
+        base_attestation,
         signing_key.as_deref(),
     )?;
+    let archive_bytes = fs::metadata(&output).map(|m| m.len()).unwrap_or(0);
     if json {
         let mut obj = serde_json::json!({
             "exported_actions": acts,
             "exported_blobs": blobs,
             "raw_bytes": bytes,
+            "archive_bytes": archive_bytes,
+            "attestation_digest": attestation_digest,
             "archive": output.display().to_string()
         });
         if let Some(ref c) = cone {
@@ -864,7 +941,29 @@ pub fn run_export_command(
                 map.insert("cone".to_string(), serde_json::Value::String(c.clone()));
             }
         }
+        if let Some(ref df) = delta_from {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert(
+                    "delta_from".to_string(),
+                    serde_json::Value::String(df.display().to_string()),
+                );
+            }
+        }
+        if let Some(ba) = base_attestation {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("base_attestation".to_string(), serde_json::to_value(ba)?);
+            }
+        }
         println!("{}", serde_json::to_string_pretty(&obj)?);
+    } else if delta_from.is_some() {
+        println!(
+            "[turbo-lean] Exported delta pack ({} actions, {} portable blobs, {:.2} MiB raw, {} bytes archive) to {}",
+            acts,
+            blobs,
+            bytes as f64 / (1024.0 * 1024.0),
+            archive_bytes,
+            output.display()
+        );
     } else {
         println!(
             "[turbo-lean] Exported {} actions and {} portable blobs ({:.2} MiB raw) to {}",
@@ -913,6 +1012,7 @@ pub fn run_import_command(
     {
         let td =
             resolve_pack_import_trust_domain(&manifest, req_td, pk_opt, allow_unattested_trusted)?;
+        let pack_dig = hash_file_blake3_hex(&input)?;
         let res = finish_import_from_prestaged_shared_cas_inner(
             store,
             &manifest,
@@ -921,6 +1021,7 @@ pub fn run_import_command(
             td,
             pk_opt,
             false,
+            Some(&pack_dig),
         )?;
         drop(pub_guard);
         res
@@ -1031,6 +1132,7 @@ pub fn run_sync_command(
                                 pk_opt,
                                 allow_unattested_trusted,
                             )?;
+                            let pack_dig = blake3::hash(&pack_bytes).to_hex().to_string();
                             let res = finish_import_from_prestaged_shared_cas_inner(
                                 store,
                                 &manifest,
@@ -1039,6 +1141,7 @@ pub fn run_sync_command(
                                 td,
                                 pk_opt,
                                 false,
+                                Some(&pack_dig),
                             )?;
                             drop(pub_guard);
                             res

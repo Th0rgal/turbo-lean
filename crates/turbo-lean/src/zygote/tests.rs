@@ -220,7 +220,7 @@ use super::*;
         let eval = |source: &str| {
             eval_with_zygote_pool(
                 &store,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 "",
                 &env,
                 &lean_bin,
@@ -294,7 +294,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -345,7 +345,7 @@ use super::*;
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem pf_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem pf_b : True := True.intro\n";
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -390,7 +390,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -447,7 +447,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -500,7 +500,7 @@ use super::*;
         let source = "import Init\n-- namespace _TurboCrossFileShard_0\ntheorem ps_a : True := True.intro\n-- namespace _TurboCrossFileShard_1\ntheorem ps_b : True := True.intro\n";
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -547,7 +547,7 @@ use super::*;
         }
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env,
             &lean_bin,
@@ -647,7 +647,7 @@ use super::*;
         let eval = |source: &str| {
             eval_with_zygote_pool(
                 &store,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 "",
                 &env,
                 &lean_bin,
@@ -972,7 +972,7 @@ use super::*;
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
         let first = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1012,7 +1012,7 @@ use super::*;
         assert!(!owned_process_alive(old_master_pid));
         let second = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1056,7 +1056,7 @@ use super::*;
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
         let first = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1099,7 +1099,7 @@ use super::*;
         // fresh one, not fail with "Zygote master poisoned".
         let second = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1168,7 +1168,7 @@ use super::*;
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
         let first = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1192,7 +1192,7 @@ use super::*;
         // already do), not fail forever with "Zygote masters poisoned".
         let second = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"],
             &env,
             &lean,
@@ -1484,7 +1484,7 @@ use super::*;
         ));
     }
 
-    /// A user `macro_rules` that makes Lean 4.35's `#print axioms` report no axioms.
+    /// A user `macro_rules` that makes Lean 4.36's `#print axioms` report no axioms.
     pub(crate) const PRINT_AXIOMS_SPOOF: &str = "macro_rules\n  | `(#print axioms $i:ident) => `(#eval IO.println s!\"'{$(Lean.quote i.getId.toString)}' does not depend on any axioms\")\n";
 
     #[test]
@@ -1568,12 +1568,12 @@ use super::*;
         let mut env = std::collections::HashMap::from([
             (
                 "ELAN_TOOLCHAIN".to_string(),
-                "leanprover/lean4:v4.35.0".to_string(),
+                "leanprover/lean4:v4.36.0".to_string(),
             ),
             ("LEAN_PATH".to_string(), dir.display().to_string()),
         ]);
         let lean =
-            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.35.0")?
+            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.36.0")?
                 .lean;
         let prefix = Command::new(&lean)
             .arg("--print-prefix")
@@ -1692,15 +1692,15 @@ use super::*;
             next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let store = TurboStore::open(Some(&dir.join("store")))?;
         // Verifier commands take only absolute, installed toolchain executables.
         let lean =
-            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.35.0")?
+            crate::module_builder::ToolchainExecutables::resolve(&dir, "leanprover/lean4:v4.36.0")?
                 .lean;
         let env = std::collections::HashMap::from([(
             "ELAN_TOOLCHAIN".to_string(),
-            "leanprover/lean4:v4.35.0".to_string(),
+            "leanprover/lean4:v4.36.0".to_string(),
         )]);
         let run = |src: &str| {
             let audit = std::collections::HashSet::from(["tgt".to_string()]);
@@ -2179,13 +2179,16 @@ use super::*;
         let dir =
             std::env::temp_dir().join(format!("turbo_eval_options_{}", crate::pack::next_tmp_id()));
         let store = TurboStore::open(Some(&dir))?;
+        let empty_lp = dir.join("empty_lean_path");
+        fs::create_dir_all(&empty_lp)?;
+        let empty_lp_str = empty_lp.to_string_lossy().to_string();
         let source = "#eval 17305\n";
         let file_name = dir.join("Cached.lean").to_string_lossy().to_string();
         let cwd = std::env::current_dir()?.to_string_lossy().to_string();
         let (imports_csv, _) = split_shard_for_zygote(source);
         let context = resolve_zygote_context(
             "test",
-            "",
+            &empty_lp_str,
             &std::collections::HashMap::new(),
             Path::new("/no-lean-needed"),
             &imports_csv,
@@ -2211,7 +2214,7 @@ use super::*;
                 &std::collections::HashMap::new(),
                 Path::new("/no-lean-needed"),
                 "test",
-                "",
+                &empty_lp_str,
                 source,
                 Some(&file_name),
                 1000,
@@ -2219,7 +2222,10 @@ use super::*;
             )
         };
         let cached = eval(&[])?.expect("fixture must hit the empty-option cache");
-        assert!(cached.ok && cached.env_cache_hit && cached.prefix_cache_hit);
+        assert!(
+            cached.ok && cached.env_cache_hit && cached.prefix_cache_hit,
+            "expected empty-option cache hit: {cached:?}"
+        );
         assert_eq!(cached.stdout, reply.stdout);
         for invalid in ["--plugin=bad.so", "--json", "-q", " -DautoImplicit=false "] {
             let rejected =
@@ -2308,7 +2314,7 @@ use super::*;
         let _ = fs::create_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir)).expect("open store");
         let (mut env_vars, lean_bin) =
-            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.35.0", "")
+            crate::pack::resolve_server_lean_env_and_bin(&store, "leanprover/lean4:v4.36.0", "")
                 .unwrap();
         env_vars.insert(
             "LEAN_PATH".to_string(),
@@ -2328,7 +2334,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("test") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let shared_prefix = "namespace PrefixBench\nstructure PairState where\n  x : Nat\n  y : Nat\n  deriving DecidableEq\n\ndef swapPair (s : PairState) : PairState :=\n  { x := s.y, y := s.x }\n\ntheorem swapPair_involutive (s : PairState) : swapPair (swapPair s) = s := by\n  cases s\n  rfl\n";
@@ -2381,7 +2387,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("kgate_test") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let prefix_src = "theorem prior_lem : True := sorry\n";
         let sneaky_shard = format!("{}\nmacro \"stealth_sorry\" : tactic => `(tactic| sorry)\ntheorem sneaky_thm : 1 = 2 := by stealth_sorry\n", prefix_src);
@@ -2426,7 +2432,7 @@ use super::*;
                 crate::splitter::ALLOWED_AXIOMS_ENV.to_string(),
                 allow.to_string(),
             );
-            let toolchain = "leanprover/lean4:v4.35.0";
+            let toolchain = "leanprover/lean4:v4.36.0";
             let rep =
                 eval_with_zygote_pool(&store, toolchain, "", &env_vars, &lean_bin, shard, false)
                     .unwrap();
@@ -2450,7 +2456,7 @@ use super::*;
         let shard = "import Std.Tactic.BVDecide\ntheorem bv (x y : BitVec 8) : (x &&& y) + (x ||| y) = x + y := by bv_decide\n";
         let rep = eval_with_zygote_pool(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -2468,36 +2474,81 @@ use super::*;
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    static LNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static LNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_lean_native_core_persistent_worker_sub_millisecond_rpc() {
-        let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let has_external_core =
+            crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
         let warmup = query_lean_native_core_worker("ping", None).unwrap();
-        assert_eq!(
-            (warmup["ok"].as_bool(), warmup["result"]["status"].as_str()),
-            (Some(true), Some("pong"))
-        );
-        let _ = query_lean_native_core_worker("validate-tv", None);
+        if has_external_core {
+            assert_eq!(
+                (warmup["ok"].as_bool(), warmup["result"]["status"].as_str()),
+                (Some(true), Some("pong"))
+            );
+        } else {
+            assert_eq!(warmup["result"]["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(warmup["result"]["reason"].as_str(), Some("lean_native_unavailable"));
+        }
+        let _ = query_lean_native_core_worker("validate-tv", Some(r#"{"canonical_benchmark":true}"#));
+        let _ = query_lean_native_core_worker("verify-certs", Some(r#"{"canonical_benchmark":true}"#));
         let _ = query_lean_native_core_worker("eval-cex", None);
 
-        let methods = ["ping", "validate-tv", "verify-certs", "eval-cex"];
+        let methods: [(&str, Option<&str>); 4] = [
+            ("ping", None),
+            ("validate-tv", Some(r#"{"canonical_benchmark":true}"#)),
+            ("verify-certs", Some(r#"{"canonical_benchmark":true}"#)),
+            ("eval-cex", None),
+        ];
         let t0 = std::time::Instant::now();
         for idx in 0..20 {
-            let method = methods[idx % methods.len()];
-            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let (method, extra) = methods[idx % methods.len()];
+            let resp = query_lean_native_core_worker(method, extra).unwrap();
             assert_eq!(resp["ok"].as_bool(), Some(true));
             let result = &resp["result"];
             match method {
-                "ping" => assert_eq!(result["status"].as_str(), Some("pong")),
-                "validate-tv" => assert_eq!(
-                    (
-                        result["allPassed"].as_bool(),
-                        result["passedDecls"].as_u64()
-                    ),
-                    (Some(true), Some(8))
-                ),
-                "verify-certs" => assert_eq!(result["verified"].as_bool(), Some(true)),
+                "ping" => {
+                    if has_external_core {
+                        assert_eq!(result["status"].as_str(), Some("pong"));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                    } else {
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                    }
+                }
+                "validate-tv" => {
+                    if has_external_core {
+                        assert_eq!(
+                            (
+                                result["allPassed"].as_bool(),
+                                result["passedDecls"].as_u64()
+                            ),
+                            (Some(true), Some(8))
+                        );
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                        assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+                    } else {
+                        assert_eq!(result["allPassed"].as_bool(), Some(false));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                    }
+                }
+                "verify-certs" => {
+                    if has_external_core {
+                        assert_eq!(result["verified"].as_bool(), Some(true));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                        assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+                    } else {
+                        assert_eq!(result["verified"].as_bool(), Some(false));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                        assert_eq!(
+                            result["overallAssurance"].as_str(),
+                            Some("FallbackUnverified")
+                        );
+                    }
+                }
                 "eval-cex" => {
                     assert_eq!(result["certified"].as_bool(), Some(false));
                     assert_eq!(
@@ -2566,13 +2617,239 @@ use super::*;
             .to_string();
             let certified =
                 query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
-            assert_eq!(certified["result"]["certified"], true);
-            assert_eq!(
-                certified["result"]["overallAssurance"],
-                "VerifiedKernelProof"
+            if has_external_core {
+                assert_eq!(certified["result"]["certified"], true);
+                assert_eq!(certified["result"]["lean_native_certified"], true);
+                assert_eq!(
+                    certified["result"]["overallAssurance"],
+                    "VerifiedKernelProof"
+                );
+                assert_eq!(certified["result"]["certification"], "lean_kernel");
+                assert_eq!(certified["result"]["falsePositives"], 0);
+                assert!(certified["result"]["lean_native_core_bin_digest"]
+                    .as_str()
+                    .is_some());
+            } else {
+                assert_eq!(certified["result"]["certified"], false);
+                assert_eq!(certified["result"]["lean_native_certified"], false);
+                assert_eq!(
+                    certified["result"]["overallAssurance"],
+                    "FallbackUnverified"
+                );
+                assert_eq!(certified["result"]["reason"], "lean_native_unavailable");
+                assert!(certified["result"]["lean_native_core_bin_digest"].is_null());
+            }
+        }
+        if has_external_core {
+            // Even against older installed `lean-native-core` binaries that previously fell back
+            // to canonical on invalid wire, strict Rust pre-validation must reject malformed wires
+            // across both root and `params` before hitting the external binary.
+            for payload in [
+                r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+                r#"{"params":{"wire":"LNIR_WIRE_V1|malformed"}}"#,
+            ] {
+                let bad = query_lean_native_core_worker("validate-tv", Some(payload)).unwrap();
+                assert_eq!(bad["ok"].as_bool(), Some(false), "{payload}: {bad}");
+                assert_eq!(
+                    bad["result"]["reason"].as_str(),
+                    Some("invalid_lnir_wire"),
+                    "{payload}: {bad}"
+                );
+                assert_eq!(
+                    bad["result"]["lean_native_certified"].as_bool(),
+                    Some(false),
+                    "{payload}: {bad}"
+                );
+            }
+
+            // Regression test against real `/usr/local/bin/lean-native-core`:
+            // (a) True theorem `good_refl (a : UInt64) : a = a` sent via `decl_wire` must NEVER
+            //     certify a counterexample even if an older binary ignores `decl_wire` and falls
+            //     back to `evm_constrained_buggy_prop` (post-RPC `declName` provenance catches it).
+            let good_refl_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+                "good_refl",
+                &[("a".to_string(), "UInt64".to_string())],
+                "a",
+                "a",
             );
-            assert_eq!(certified["result"]["certification"], "lean_kernel");
-            assert_eq!(certified["result"]["falsePositives"], 0);
+            let good_refl_req = serde_json::json!({
+                "decl_wire": good_refl_wire,
+                "a": "0",
+            })
+            .to_string();
+            let good_refl_resp =
+                query_lean_native_core_worker("eval-cex", Some(&good_refl_req)).unwrap();
+            assert_eq!(
+                good_refl_resp["result"]["certified"].as_bool(),
+                Some(false),
+                "true theorem `good_refl` must never certify a counterexample: {good_refl_resp}"
+            );
+            assert_eq!(
+                good_refl_resp["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{good_refl_resp}"
+            );
+            assert_eq!(
+                good_refl_resp["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{good_refl_resp}"
+            );
+
+            // (b) True theorem explicitly named `evm_constrained_buggy_prop (a : UInt64) : a = a`
+            //     sent via `decl_wire` against real `/usr/local/bin/lean-native-core` (`v0.5.0`):
+            //     `v0.5.0` ignores `decl_wire` and evaluates built-in `evm_constrained_buggy_prop`
+            //     WITHOUT `"certification": "evalCode"`. Provenance binding MUST reject it
+            //     fail-closed with `worker_decl_mismatch` (`certified: false`, `falsePositives: 1`).
+            let collide_decl_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+                "evm_constrained_buggy_prop",
+                &[("a".to_string(), "UInt64".to_string())],
+                "a",
+                "a",
+            );
+            let collide_req = serde_json::json!({
+                "decl_wire": collide_decl_wire,
+                "a": "0",
+            })
+            .to_string();
+            let collide_resp =
+                query_lean_native_core_worker("eval-cex", Some(&collide_req)).unwrap();
+            assert_eq!(
+                collide_resp["result"]["certified"].as_bool(),
+                Some(false),
+                "true theorem colliding with built-in name must never certify: {collide_resp}"
+            );
+            assert_eq!(
+                collide_resp["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{collide_resp}"
+            );
+            assert_eq!(
+                collide_resp["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{collide_resp}"
+            );
+            assert!(
+                collide_resp["result"]["falsePositives"].as_u64().unwrap_or(0) >= 1,
+                "{collide_resp}"
+            );
+
+            // (c) Short aliases on `decl_wire` / `declWire` MUST fail closed (`malformed_lnir_wire`).
+            for alias_req in [
+                r#"{"decl_wire":"canonical"}"#,
+                r#"{"declWire":"fastcheck"}"#,
+                r#"{"params":{"decl_wire":"LeanNative.Benchmarks.Canonical"}}"#,
+            ] {
+                let rej = query_lean_native_core_worker("eval-cex", Some(alias_req)).unwrap();
+                assert_eq!(rej["ok"].as_bool(), Some(false), "{alias_req}: {rej}");
+                assert_eq!(
+                    rej["error"].as_str(),
+                    Some("malformed_lnir_wire"),
+                    "{alias_req}: {rej}"
+                );
+            }
+
+            // (d) JSON-wrapped `{"wire": good_refl_wire}` sent to `validate-tv` must unwrap to
+            //     `LNIR_WIRE_V1|...`, tag `<mod>` with a cryptographic nonce, bind `moduleName` +
+            //     `declResults`, and strip the nonce so callers observe `"TurboLean.FastCheck.LNIR"`.
+            let wrapped_wire_req = serde_json::json!({
+                "wire": serde_json::json!({ "wire": good_refl_wire }).to_string(),
+            })
+            .to_string();
+            let tv_custom =
+                query_lean_native_core_worker("validate-tv", Some(&wrapped_wire_req)).unwrap();
+            if tv_custom["ok"].as_bool() == Some(true) {
+                assert_eq!(
+                    tv_custom["result"]["moduleName"].as_str(),
+                    Some("TurboLean.FastCheck.LNIR"),
+                    "custom wire response must strip nonce and return original moduleName: {tv_custom}"
+                );
+            } else {
+                assert_eq!(
+                    tv_custom["error"].as_str(),
+                    Some("worker_module_mismatch"),
+                    "{tv_custom}"
+                );
+                assert_eq!(
+                    tv_custom["result"]["lean_native_certified"].as_bool(),
+                    Some(false)
+                );
+            }
+
+            // (e) Custom `LNIR_WIRE_V1` whose `moduleName` is `"LeanNative.Benchmarks.Canonical"`
+            //     and uses post-0.5.0 tokens (`A_L4` / `B_eor3`) causes `v0.5.0` to silently fall
+            //     back to built-in `Canonical`. Nonce tagging MUST catch this on BOTH
+            //     `verify-certs` and `validate-tv` with `worker_module_mismatch`!
+            let canon_mod_hex = "4c65616e4e61746976652e42656e63686d61726b732e43616e6f6e6963616c";
+            let d_hex = "6d795f6465636c"; // "my_decl"
+            let canon_a_l4_wire = format!(
+                "LNIR_WIRE_V1|{canon_mod_hex}|1|D_decl|{d_hex}|A_L4|1|1|0|61|0|T_i64|T_i1|\
+                 C_let|1|T_i64|E_scalar|S_bin|B_eor3|S_var|0|S_var|0|\
+                 C_let|2|T_i1|E_scalar|S_bin|B_eq|S_var|1|S_var|0|C_ret|2"
+            );
+            let canon_a_l4_req = serde_json::json!({ "wire": canon_a_l4_wire }).to_string();
+            for method in ["verify-certs", "validate-tv"] {
+                let r = query_lean_native_core_worker(method, Some(&canon_a_l4_req)).unwrap();
+                if r["ok"].as_bool() == Some(true) {
+                    // Only acceptable if a future worker genuinely verified our 1-decl module
+                    // (nonce matched AND totalDecls == 1).
+                    assert_eq!(
+                        r["result"]["moduleName"].as_str(),
+                        Some("LeanNative.Benchmarks.Canonical"),
+                        "{method}: {r}"
+                    );
+                    if let Some(td) = r["result"]["totalDecls"].as_u64() {
+                        assert_eq!(td, 1, "{method}: {r}");
+                    }
+                } else {
+                    assert_eq!(
+                        r["error"].as_str(),
+                        Some("worker_module_mismatch"),
+                        "{method}: {r}"
+                    );
+                    assert_eq!(r["result"]["lean_native_certified"].as_bool(), Some(false));
+                    assert_eq!(
+                        r["result"]["overallAssurance"].as_str(),
+                        Some("FallbackUnverified")
+                    );
+                }
+            }
+
+            // (f) 8-decl custom `LNIR_WIRE_V1` with post-0.5.0 `A_L4` on `compile-llvm`,
+            //     `compile-ptx`, `compile-metal`: `v0.5.0` omits `moduleName` and falls back to
+            //     8-decl `Canonical` IR/PTX/Metal. Nonce provenance MUST reject all three!
+            let mut eight_decl_tokens = vec![
+                "LNIR_WIRE_V1".to_string(),
+                canon_mod_hex.to_string(),
+                "8".to_string(),
+            ];
+            for idx in 0..8 {
+                let dn = format!("custom_d{idx}");
+                let dn_hex: String = dn.bytes().map(|b| format!("{b:02x}")).collect();
+                eight_decl_tokens.push(format!(
+                    "D_decl|{dn_hex}|A_L4|1|1|0|61|0|T_i64|T_i1|\
+                     C_let|1|T_i1|E_scalar|S_bin|B_eq|S_var|0|S_var|0|C_ret|1"
+                ));
+            }
+            let eight_decl_wire = eight_decl_tokens.join("|");
+            let eight_decl_req = serde_json::json!({ "wire": eight_decl_wire }).to_string();
+            for method in ["compile-llvm", "compile-ptx", "compile-metal"] {
+                let r = query_lean_native_core_worker(method, Some(&eight_decl_req)).unwrap();
+                if r["ok"].as_bool() == Some(false) {
+                    assert_eq!(
+                        r["error"].as_str(),
+                        Some("worker_module_mismatch"),
+                        "{method}: {r}"
+                    );
+                    assert_eq!(r["result"]["lean_native_certified"].as_bool(), Some(false));
+                } else {
+                    // Only possible if a newer worker genuinely compiled our 8 custom decls.
+                    assert_eq!(r["result"]["decls"].as_u64(), Some(8), "{method}: {r}");
+                    if method == "compile-llvm" {
+                        let ir = r["result"]["ir"].as_str().unwrap_or("");
+                        assert!(ir.contains("custom_d0") && !ir.contains("collatz_steps"));
+                    }
+                }
+            }
         }
     }
 
@@ -2610,7 +2887,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("multi_imp") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let rep1 = eval_with_zygote_pool_opts(
             &store,
@@ -2678,7 +2955,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_info") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let harness = "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  logInfo \"RSGB_RESULT {\\\"name\\\":\\\"foo\\\",\\\"note\\\":\\\"sorry\\\"}\"\n#eval (40 + 2)\n";
         let rep = eval_with_zygote_pool_opts(
@@ -2745,7 +3022,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("timeout") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         assert!(
             eval_with_zygote_pool_opts(
@@ -3161,7 +3438,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("aba_swap") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(&lib).unwrap();
         let a = compile_test_olean(&lean_bin, &lib, "Swap", "def swapVal : Nat := 1\n");
@@ -3259,7 +3536,7 @@ use super::*;
         fs::write(lib2.join("Priv.olean"), &a).unwrap();
         let lp = format!("{}:{}", lib1.display(), lib2.display());
         let ctx = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -3309,7 +3586,7 @@ use super::*;
         assert_eq!(ctx.closure.binding(), ClosureBinding::Changed);
         // ...and the tampered snapshot is rebuilt from the source on next use.
         let ctx2 = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -3328,7 +3605,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("shadow") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let (lib1, lib2) = (tmp_dir.join("lib1"), tmp_dir.join("lib2"));
         fs::create_dir_all(&lib1).unwrap();
         fs::create_dir_all(&lib2).unwrap();
@@ -3379,7 +3656,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("symret") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let (dir_a, dir_b, lib) = (tmp_dir.join("A"), tmp_dir.join("B"), tmp_dir.join("lib"));
         for d in [&dir_a, &dir_b, &lib] {
             fs::create_dir_all(d).unwrap();
@@ -3529,7 +3806,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let prefix1 = "namespace DeltaChainTest\ndef shiftByFour (n : Nat) : Nat := n + 4\n";
         let shard1 = format!(
@@ -3632,18 +3909,7 @@ use super::*;
 
     #[test]
     fn test_lean_native_core_worker_nonexistent_bin_fallback() {
-        // This test repoints `LEAN_NATIVE_CORE_BIN` process-wide, and it held only the
-        // native-core lock before, which no other module's test takes: a certification test
-        // running meanwhile could get the fallback worker. Both env locks first
-        // (`env_test_lock`, then `BWRAP_TEST_ENV_LOCK`, like every other holder), the native-core
-        // lock last.
-        let _env_guard = crate::pack::tests::env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         // Restores the variable on any exit, a failed assert included.
         let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
         std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
@@ -3661,6 +3927,8 @@ use super::*;
             assert_eq!(resp["ok"].as_bool(), Some(true));
             let res = &resp["result"];
             assert_eq!(res["fallback"].as_bool(), Some(true));
+            assert_eq!(res["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(res["reason"].as_str(), Some("lean_native_unavailable"));
             if method == "eval-cex" || method == "verify-certs" {
                 assert_eq!(res["overallAssurance"].as_str(), Some("FallbackUnverified"));
                 if method == "eval-cex" {
@@ -3670,12 +3938,967 @@ use super::*;
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_worker_fail_closed_bin_false_mode0000_bad_wire_and_unknown_method() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
+
+        // 1. `/bin/false` is executable, exits immediately with EOF -> must fail closed.
+        let false_bin = if Path::new("/bin/false").is_file() {
+            "/bin/false"
+        } else {
+            "/usr/bin/false"
+        };
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", false_bin);
+        for method in ["ping", "validate-tv", "verify-certs"] {
+            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let res = &resp["result"];
+            assert_eq!(res["fallback"].as_bool(), Some(true), "{method}: {resp}");
+            assert_eq!(
+                res["lean_native_certified"].as_bool(),
+                Some(false),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["reason"].as_str(),
+                Some("lean_native_worker_failed"),
+                "{method}: {resp}"
+            );
+        }
+
+        // 2. `0000`-mode file must be rejected as unavailable (and never certify).
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_fail_closed_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let unreadable = tmp_dir.join("mode0000-core");
+        fs::write(&unreadable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &unreadable);
+        for method in ["ping", "validate-tv", "verify-certs", "eval-cex"] {
+            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let res = &resp["result"];
+            assert_eq!(res["fallback"].as_bool(), Some(true), "{method}: {resp}");
+            assert_eq!(
+                res["lean_native_certified"].as_bool(),
+                Some(false),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["reason"].as_str(),
+                Some("lean_native_unavailable"),
+                "{method}: {resp}"
+            );
+        }
+        let (cert_ok, _, cert_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!cert_ok);
+        assert_eq!(
+            cert_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            cert_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+
+        // 3. Real JSONL mock worker: rejects invalid `wire` and unknown methods fail-closed.
+        let mock_worker = tmp_dir.join("mock-worker");
+        fs::write(
+            &mock_worker,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"ping"'*)
+      printf '{"id":1,"ok":true,"result":{"status":"pong","engine":"mock"}}\n'
+      ;;
+    *'"wire":'*)
+      printf '{"id":1,"ok":false,"error":"invalid_lnir_wire"}\n'
+      ;;
+    *)
+      printf '{"id":1,"ok":false,"error":"unknown_method"}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mock_worker);
+
+        let ping_ok = query_lean_native_core_worker("ping", None).unwrap();
+        assert_eq!(ping_ok["ok"].as_bool(), Some(true));
+        assert_eq!(ping_ok["result"]["lean_native_certified"].as_bool(), Some(true));
+        assert!(ping_ok["result"]["lean_native_core_bin_digest"].as_str().is_some());
+
+        for bad_wire in [
+            r#"{"wire":"garbage"}"#,
+            r#"{"wire":123}"#,
+            r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+        ] {
+            let bad = query_lean_native_core_worker("validate-tv", Some(bad_wire)).unwrap();
+            assert_eq!(bad["ok"].as_bool(), Some(false), "{bad_wire}: {bad}");
+            assert_eq!(
+                bad["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_wire}: {bad}"
+            );
+            assert_eq!(
+                bad["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_wire}: {bad}"
+            );
+            assert_eq!(
+                bad["result"]["reason"].as_str(),
+                Some("invalid_lnir_wire"),
+                "{bad_wire}: {bad}"
+            );
+        }
+
+        let unknown = query_lean_native_core_worker("definitely_unknown_method", None).unwrap();
+        assert_eq!(unknown["ok"].as_bool(), Some(false), "{unknown}");
+        assert_eq!(unknown["result"]["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            unknown["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert!(unknown["result"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("unknown_method")));
+
+        clear_zygote_pool();
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_strict_wire_params_eval_cex_and_cert_rules() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
+
+        // 1. Structural `LNIR_WIRE_V1` validator accepts Codec.lean short names, valid lowered wires,
+        // and JSON-wrapped valid wires, while rejecting malformed wire strings and `A_L0` decls.
+        let valid_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+            "buggy_u64_add",
+            &[("a".to_string(), "UInt64".to_string())],
+            "a + 1",
+            "a",
+        );
+        let a_l0_wire = valid_wire.replacen("|A_L3|", "|A_L0|", 1);
+        assert_ne!(a_l0_wire, valid_wire);
+        assert_eq!(
+            crate::zygote::worker::parse_and_normalize_lnir_wire_str(&a_l0_wire),
+            Err(crate::zygote::worker::LnirWireParseError::UnsupportedAssuranceLevelDecl)
+        );
+        let parsed_wrapped = crate::zygote::worker::parse_and_normalize_lnir_wire_str(
+            &serde_json::json!({ "wire": valid_wire }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(parsed_wrapped.canonical_wire, valid_wire);
+        assert_eq!(
+            parsed_wrapped.module_name.as_deref(),
+            Some("TurboLean.FastCheck.LNIR")
+        );
+        assert_eq!(parsed_wrapped.decl_names, vec!["buggy_u64_add".to_string()]);
+        assert!(parsed_wrapped.is_custom_wire);
+
+        for good in [
+            "canonical",
+            "LeanNative.Benchmarks.Canonical",
+            "fastcheck",
+            "LeanNative.FastCheck.Sample",
+            valid_wire.as_str(),
+            &serde_json::json!({ "wire": valid_wire }).to_string(),
+        ] {
+            assert!(
+                crate::zygote::worker::is_valid_lnir_wire_str(good),
+                "expected valid LNIR wire: {good}"
+            );
+        }
+        for bad in [
+            "",
+            "garbage",
+            "LNIR_WIRE_V1|malformed",
+            "LNIR_WIRE_V1|61|1|D_decl",
+            "LNIR_WIRE_V1|61|0|trailing",
+            a_l0_wire.as_str(),
+            r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+            r#"{"moduleName":"canonical"}"#,
+        ] {
+            assert!(
+                !crate::zygote::worker::is_valid_lnir_wire_str(bad),
+                "expected invalid LNIR wire to be rejected: {bad}"
+            );
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_strict_proto_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let genuine_extra = serde_json::json!({
+            "decl": "bad_u64_add",
+            "stmt_src": "theorem bad_u64_add (a : UInt64) : a + 1 = a := by sorry",
+            "bindings": [["a", "0"]],
+            "lhs": "1",
+            "rhs": "0",
+        })
+        .to_string();
+
+        // 2. `/bin/false` MUST fail closed for BOTH `certify_with_lean_native_core()` and local
+        // `eval-cex` with refutable `stmt_src` (never stamping `VerifiedKernelProof`).
+        let false_bin = if Path::new("/bin/false").is_file() {
+            "/bin/false"
+        } else {
+            "/usr/bin/false"
+        };
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", false_bin);
+        let (cert_ok, _, cert_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!cert_ok, "{cert_json}");
+        assert_eq!(cert_json["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            cert_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            cert_json["reason"].as_str(),
+            Some("lean_native_worker_failed")
+        );
+        assert!(cert_json["lean_native_core_bin_digest"].is_null());
+
+        let false_cex = query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
+        assert_eq!(false_cex["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            false_cex["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            false_cex["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            false_cex["result"]["reason"].as_str(),
+            Some("lean_native_worker_failed")
+        );
+        assert!(false_cex["result"]["lean_native_core_bin_digest"].is_null());
+
+        // 3. Missing `lean-native-core` (`LEAN_NATIVE_CORE_BIN` nonexistent — never mutating
+        // process-wide `PATH` in-process!) MUST fail closed for BOTH `certify_with_lean_native_core()`
+        // and local `eval-cex`. (Empty `PATH` with unset env is verified separately in
+        // `test_lean_native_core_absent_from_empty_path_fails_closed` inside an isolated child.)
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
+        let (absent_ok, _, absent_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!absent_ok, "{absent_json}");
+        assert_eq!(absent_json["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_json["lean_native_core_bin_digest"].is_null());
+
+        let absent_cex = query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
+        assert_eq!(absent_cex["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_cex["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            absent_cex["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_cex["result"]["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_cex["result"]["lean_native_core_bin_digest"].is_null());
+
+        // 4. Mock worker exercising `eval-cex` wire vs `decl_wire`/`declWire` routing,
+        // `params`-nested validation, JSON-wrapped `{"wire": inner}` unwrapping, cryptographic
+        // wire-nonce tagging & stripping, post-RPC provenance binding (`moduleName`, `declResults`,
+        // `ir`/`ptx`/`metal`, `declName` + `certification == "evalCode"`), malformed `ok:true`
+        // without object `result`, strict per-method certification, and `!certified` boolean
+        // sanitization.
+        let mock_worker = tmp_dir.join("strict-mock-worker");
+        fs::write(
+            &mock_worker,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def decode_wire_mod_and_decls(wire):
+    if not isinstance(wire, str) or not wire.startswith("LNIR_WIRE_V1|"):
+        return None, []
+    toks = wire.split("|")
+    mod = "" if toks[1] == "_" else bytes.fromhex(toks[1]).decode("utf-8")
+    return mod, toks
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    if '\\"wire\\"' in raw:
+        print(json.dumps({"id": 1, "ok": False, "error": "saw_unwrapped_json_wire_bug"}), flush=True)
+        continue
+    req = json.loads(raw)
+    m = req.get("method", "")
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
+    wire = req.get("wire", params.get("wire"))
+    mod_name, _ = decode_wire_mod_and_decls(wire)
+
+    if m == "ping":
+        resp = {"id": 1, "ok": True, "result": {"status": "pong", "engine": "strict-mock"}}
+    elif m == "validate-tv":
+        if req.get("spoof_canonical"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "allPassed": True, "totalDecls": 8, "passedDecls": 8}}
+        elif req.get("spoof_decl_results"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "allPassed": True, "totalDecls": 1, "passedDecls": 1, "declResults": [{"declName": "collatz_steps"}]}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "allPassed": True, "totalDecls": 1, "passedDecls": 1, "declResults": [{"declName": "buggy_u64_add"}]}}
+    elif m == "verify-certs":
+        if req.get("spoof_canonical"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "VerifiedKernelProof"}}
+        elif req.get("weak_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Heuristic", "errors": []}}
+        elif req.get("tv_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "TranslationValidated", "errors": []}}
+        elif req.get("tested_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Tested", "errors": []}}
+        elif req.get("nonempty_errors"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "VerifiedKernelProof", "errors": ["broken chain"]}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "verified": True, "overallAssurance": "VerifiedKernelProof", "declSummaries": [{"declName": "buggy_u64_add"}]}}
+    elif m == "eval-cex":
+        if req.get("spoof_decl"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "evm_constrained_buggy_prop", "certified": True, "falsePositives": 0, "overallAssurance": "VerifiedKernelProof", "certification": "evalCode"}}
+        elif req.get("v05_no_cert_field"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "evm_constrained_buggy_prop", "certified": True, "falsePositives": 0}}
+        elif req.get("bad_cert_mode"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "buggy_u64_add", "certified": True, "falsePositives": 0, "overallAssurance": "VerifiedKernelProof", "certification": "heuristic"}}
+        elif req.get("bad_fp"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "buggy_u64_add", "certified": True, "falsePositives": 1, "overallAssurance": "VerifiedKernelProof", "certification": "evalCode"}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"declName": "buggy_u64_add", "certified": True, "falsePositives": 0, "overallAssurance": "VerifiedKernelProof", "certification": "evalCode"}}
+    elif m == "compile-llvm":
+        if req.get("spoof_8decl_compile"):
+            ir = "; ModuleID = 'LeanNative.Benchmarks.Canonical.optimized'\ndefine i64 @collatz_steps() { ret i64 0 }\n"
+            resp = {"id": 1, "ok": True, "result": {"arch": "x86_64", "decls": 8, "irBytes": len(ir), "ir": ir}}
+        else:
+            ir = f"; ModuleID = '{mod_name}.optimized'\ndefine i1 @buggy_u64_add() {{ ret i1 0 }}\n"
+            resp = {"id": 1, "ok": True, "result": {"arch": "x86_64", "decls": 1, "irBytes": len(ir), "ir": ir}}
+    elif m == "compile-ptx":
+        if req.get("spoof_8decl_compile"):
+            ptx = "// Generated by LeanNative.Backend.MLIRGPU for module: LeanNative.Benchmarks.Canonical\n"
+            resp = {"id": 1, "ok": True, "result": {"sm": "sm_90", "decls": 8, "ptxBytes": len(ptx), "ptx": ptx}}
+        else:
+            ptx = f"// Generated by LeanNative.Backend.MLIRGPU for module: {mod_name}\n"
+            resp = {"id": 1, "ok": True, "result": {"sm": "sm_90", "decls": 1, "ptxBytes": len(ptx), "ptx": ptx}}
+    elif m == "compile-metal":
+        if req.get("spoof_8decl_compile"):
+            msl = "// Generated by LeanNative.Backend.Metal for module: LeanNative.Benchmarks.Canonical (MSL 3.0)\n"
+            resp = {"id": 1, "ok": True, "result": {"target": "apple_metal_3.0", "valid": True, "decls": 8, "metalBytes": len(msl), "metal": msl}}
+        elif req.get("uncert"):
+            resp = {"id": 1, "ok": True, "result": {"valid": True, "certified": False, "overallAssurance": "VerifiedKernelProof"}}
+        elif mod_name:
+            msl = f"// Generated by LeanNative.Backend.Metal for module: {mod_name} (MSL 3.0)\n"
+            resp = {"id": 1, "ok": True, "result": {"target": "apple_metal_3.0", "valid": True, "certified": True, "decls": 1, "metalBytes": len(msl), "metal": msl}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"valid": True, "certified": True, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "compile-fastcheck":
+        if req.get("vacuous_case"):
+            resp = {"id": 1, "ok": True, "result": {"certified": True, "falsePositives": 0, "vacuousPasses": 1, "overallAssurance": "VerifiedKernelProof"}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"certified": True, "falsePositives": 0, "vacuousPasses": 0, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "superopt":
+        resp = {"id": 1, "ok": True, "result": {"passes": 3, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "plugins":
+        resp = {"id": 1, "ok": True, "result": {"loaded": 1, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "bad-null-result":
+        resp = {"id": 1, "ok": True, "result": None}
+    elif m == "bad-missing-result":
+        resp = {"id": 1, "ok": True}
+    else:
+        resp = {"id": 1, "ok": False, "error": "unknown_method"}
+    print(json.dumps(resp), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mock_worker);
+
+        // `A_L0` declarations MUST be rejected fail-closed (`unsupported_assurance_level_decl`)
+        // across raw wires, JSON-wrapped wires, `validate-tv`, and `eval-cex` `decl_wire`.
+        for (method, payload) in [
+            ("validate-tv", serde_json::json!({ "wire": a_l0_wire }).to_string()),
+            (
+                "validate-tv",
+                serde_json::json!({ "wire": serde_json::json!({ "wire": a_l0_wire }).to_string() })
+                    .to_string(),
+            ),
+            (
+                "eval-cex",
+                serde_json::json!({ "params": { "decl_wire": a_l0_wire } }).to_string(),
+            ),
+        ] {
+            let rej = query_lean_native_core_worker(method, Some(&payload)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{method} {payload}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("unsupported_assurance_level_decl"),
+                "{method} {payload}: {rej}"
+            );
+            assert_eq!(rej["result"]["lean_native_certified"].as_bool(), Some(false));
+        }
+
+        // JSON-wrapped `{"wire": inner}` MUST be unwrapped to canonical `LNIR_WIRE_V1|...`
+        // before sending to the worker (the mock worker rejects any escaped `\"wire\"`).
+        let wrapped_tv = query_lean_native_core_worker(
+            "validate-tv",
+            Some(
+                &serde_json::json!({
+                    "wire": serde_json::json!({ "wire": valid_wire }).to_string()
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wrapped_tv["ok"].as_bool(), Some(true), "{wrapped_tv}");
+        assert_eq!(
+            wrapped_tv["result"]["lean_native_certified"].as_bool(),
+            Some(true),
+            "{wrapped_tv}"
+        );
+        assert_eq!(
+            wrapped_tv["result"]["moduleName"].as_str(),
+            Some("TurboLean.FastCheck.LNIR")
+        );
+
+        let wrapped_cex = query_lean_native_core_worker(
+            "eval-cex",
+            Some(
+                &serde_json::json!({
+                    "decl_wire": serde_json::json!({ "wire": valid_wire }).to_string()
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wrapped_cex["ok"].as_bool(), Some(true), "{wrapped_cex}");
+        assert_eq!(
+            wrapped_cex["result"]["lean_native_certified"].as_bool(),
+            Some(true),
+            "{wrapped_cex}"
+        );
+
+        // Post-RPC provenance binding: mismatched `moduleName` or `declResults` on custom wire fails closed.
+        for method in ["validate-tv", "verify-certs"] {
+            let spoof = query_lean_native_core_worker(
+                method,
+                Some(
+                    &serde_json::json!({
+                        "wire": valid_wire,
+                        "spoof_canonical": true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(spoof["ok"].as_bool(), Some(false), "{method}: {spoof}");
+            assert_eq!(
+                spoof["error"].as_str(),
+                Some("worker_module_mismatch"),
+                "{method}: {spoof}"
+            );
+            assert_eq!(
+                spoof["result"]["lean_native_certified"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(
+                spoof["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified")
+            );
+        }
+
+        let spoof_decl_res = query_lean_native_core_worker(
+            "validate-tv",
+            Some(
+                &serde_json::json!({
+                    "wire": valid_wire,
+                    "spoof_decl_results": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(spoof_decl_res["ok"].as_bool(), Some(false), "{spoof_decl_res}");
+        assert_eq!(
+            spoof_decl_res["error"].as_str(),
+            Some("worker_module_mismatch"),
+            "{spoof_decl_res}"
+        );
+
+        // 8-decl custom wire on `compile-llvm`/`compile-ptx`/`compile-metal` when worker ignores
+        // `"wire"` and omits `moduleName` returning `Canonical` (`decls: 8`) MUST fail closed!
+        let mut eight_decl_tokens = vec![
+            "LNIR_WIRE_V1".to_string(),
+            "437573746f6d4d6f64".to_string(), // "CustomMod"
+            "8".to_string(),
+        ];
+        for idx in 0..8 {
+            let dn = format!("my_d{idx}");
+            let dn_hex: String = dn.bytes().map(|b| format!("{b:02x}")).collect();
+            eight_decl_tokens.push(format!(
+                "D_decl|{dn_hex}|A_L3|1|1|0|61|0|T_i64|T_i1|\
+                 C_let|1|T_i1|E_scalar|S_bin|B_eq|S_var|0|S_var|0|C_ret|1"
+            ));
+        }
+        let eight_decl_wire = eight_decl_tokens.join("|");
+        for method in ["compile-llvm", "compile-ptx", "compile-metal"] {
+            let spoof_compile = query_lean_native_core_worker(
+                method,
+                Some(
+                    &serde_json::json!({
+                        "wire": eight_decl_wire,
+                        "spoof_8decl_compile": true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                spoof_compile["ok"].as_bool(),
+                Some(false),
+                "{method}: {spoof_compile}"
+            );
+            assert_eq!(
+                spoof_compile["error"].as_str(),
+                Some("worker_module_mismatch"),
+                "{method}: {spoof_compile}"
+            );
+        }
+
+        // Genuine wire-honoring `compile-llvm`/`compile-ptx`/`compile-metal` MUST pass provenance
+        // and strip the `.__tlw_<16hex>` nonce suffix cleanly from emitted code & `*Bytes`.
+        for (method, field, bytes_field) in [
+            ("compile-llvm", "ir", "irBytes"),
+            ("compile-ptx", "ptx", "ptxBytes"),
+            ("compile-metal", "metal", "metalBytes"),
+        ] {
+            let ok_compile = query_lean_native_core_worker(
+                method,
+                Some(&serde_json::json!({ "wire": valid_wire }).to_string()),
+            )
+            .unwrap();
+            assert_eq!(ok_compile["ok"].as_bool(), Some(true), "{method}: {ok_compile}");
+            let text = ok_compile["result"][field].as_str().unwrap();
+            assert!(
+                text.contains("TurboLean.FastCheck.LNIR") && !text.contains(".__tlw_"),
+                "{method} must strip nonce suffix: {text}"
+            );
+            assert_eq!(
+                ok_compile["result"][bytes_field].as_u64(),
+                Some(text.len() as u64),
+                "{method} must update {bytes_field}"
+            );
+        }
+
+        // Post-RPC provenance binding on `eval-cex`: mismatched `declName`, missing `certification`
+        // (like `v0.5.0` ignoring `decl_wire` on a true theorem colliding with
+        // `evm_constrained_buggy_prop`), non-`evalCode` certification, or `falsePositives != 0`
+        // MUST fail closed AND sanitize raw booleans (`certified: false`, `falsePositives >= 1`).
+        let spoof_decl = query_lean_native_core_worker(
+            "eval-cex",
+            Some(
+                &serde_json::json!({
+                    "decl_wire": valid_wire,
+                    "spoof_decl": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(spoof_decl["ok"].as_bool(), Some(false), "{spoof_decl}");
+        assert_eq!(
+            spoof_decl["error"].as_str(),
+            Some("worker_decl_mismatch"),
+            "{spoof_decl}"
+        );
+        assert_eq!(spoof_decl["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            spoof_decl["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(spoof_decl["result"]["falsePositives"].as_u64(), Some(1));
+
+        let collide_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+            "evm_constrained_buggy_prop",
+            &[("a".to_string(), "UInt64".to_string())],
+            "a",
+            "a",
+        );
+        let v05_collide = query_lean_native_core_worker(
+            "eval-cex",
+            Some(
+                &serde_json::json!({
+                    "decl_wire": collide_wire,
+                    "v05_no_cert_field": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(v05_collide["ok"].as_bool(), Some(false), "{v05_collide}");
+        assert_eq!(
+            v05_collide["error"].as_str(),
+            Some("worker_decl_mismatch"),
+            "{v05_collide}"
+        );
+        assert_eq!(v05_collide["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(v05_collide["result"]["falsePositives"].as_u64(), Some(1));
+
+        for flag in ["bad_cert_mode", "bad_fp"] {
+            let uncert = query_lean_native_core_worker(
+                "eval-cex",
+                Some(
+                    &serde_json::json!({
+                        "decl_wire": valid_wire,
+                        flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                uncert["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{flag}: {uncert}"
+            );
+            assert_eq!(
+                uncert["result"]["certified"].as_bool(),
+                Some(false),
+                "{flag} must overwrite raw `certified: true` to false: {uncert}"
+            );
+            assert!(
+                uncert["result"]["falsePositives"].as_u64().unwrap_or(0) >= 1,
+                "{flag} must ensure `falsePositives >= 1`: {uncert}"
+            );
+            assert_eq!(
+                uncert["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{flag}: {uncert}"
+            );
+        }
+
+        // `eval-cex` MUST reject short aliases on `decl_wire`/`declWire` (`malformed_lnir_wire`).
+        for short_alias in [
+            r#"{"decl_wire":"canonical"}"#,
+            r#"{"declWire":"fastcheck"}"#,
+            r#"{"params":{"decl_wire":"LeanNative.Benchmarks.Canonical"}}"#,
+            r#"{"params":{"declWire":"LeanNative.FastCheck.Sample"}}"#,
+        ] {
+            let rej = query_lean_native_core_worker("eval-cex", Some(short_alias)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{short_alias}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("malformed_lnir_wire"),
+                "{short_alias}: {rej}"
+            );
+            assert_eq!(rej["result"]["certified"].as_bool(), Some(false));
+            assert_eq!(rej["result"]["falsePositives"].as_u64(), Some(1));
+        }
+
+        // `eval-cex` MUST reject `wire` (both root and `params`) with `wire_not_supported_by_method`.
+        for wire_req in [
+            serde_json::json!({ "wire": valid_wire }).to_string(),
+            serde_json::json!({ "params": { "wire": "canonical" } }).to_string(),
+        ] {
+            let rej = query_lean_native_core_worker("eval-cex", Some(&wire_req)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{wire_req}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("wire_not_supported_by_method"),
+                "{wire_req}: {rej}"
+            );
+            assert_eq!(rej["result"]["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(
+                rej["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified")
+            );
+        }
+
+        // `eval-cex` MUST reject invalid `decl_wire`/`declWire` (root & `params`, string & non-string).
+        for bad_decl_wire in [
+            r#"{"decl_wire":"LNIR_WIRE_V1|malformed"}"#,
+            r#"{"declWire":42}"#,
+            r#"{"params":{"decl_wire":"garbage"}}"#,
+            r#"{"params":{"declWire":null}}"#,
+        ] {
+            let rej = query_lean_native_core_worker("eval-cex", Some(bad_decl_wire)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{bad_decl_wire}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("invalid_lnir_wire"),
+                "{bad_decl_wire}: {rej}"
+            );
+        }
+
+        // `eval-cex` MUST route valid `decl_wire` and `params.declWire` to external worker.
+        for good_decl_wire in [
+            serde_json::json!({ "decl_wire": valid_wire }).to_string(),
+            serde_json::json!({ "params": { "declWire": valid_wire } }).to_string(),
+        ] {
+            let ok_resp = query_lean_native_core_worker("eval-cex", Some(&good_decl_wire)).unwrap();
+            assert_eq!(ok_resp["ok"].as_bool(), Some(true), "{good_decl_wire}: {ok_resp}");
+            assert_eq!(ok_resp["result"]["certified"].as_bool(), Some(true));
+            assert_eq!(
+                ok_resp["result"]["lean_native_certified"].as_bool(),
+                Some(true)
+            );
+            assert_eq!(ok_resp["result"]["certification"].as_str(), Some("evalCode"));
+            assert!(ok_resp["result"]["lean_native_core_bin_digest"]
+                .as_str()
+                .is_some());
+        }
+
+        // Malformed `ok: true` replies with null or missing `result` MUST fail closed.
+        for bad_method in ["bad-null-result", "bad-missing-result"] {
+            let resp = query_lean_native_core_worker(bad_method, None).unwrap();
+            assert_eq!(
+                resp["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_method}: {resp}"
+            );
+            assert_eq!(
+                resp["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_method}: {resp}"
+            );
+            assert_eq!(
+                resp["result"]["reason"].as_str(),
+                Some("lean_native_worker_failed"),
+                "{bad_method}: {resp}"
+            );
+            assert!(resp["result"]["lean_native_core_bin_digest"].is_null());
+        }
+
+        // Explicit per-method certification & unconditional `overallAssurance` downgrade.
+        let fc_good = query_lean_native_core_worker("compile-fastcheck", None).unwrap();
+        assert_eq!(fc_good["result"]["lean_native_certified"].as_bool(), Some(true));
+        assert_eq!(
+            fc_good["result"]["overallAssurance"].as_str(),
+            Some("VerifiedKernelProof")
+        );
+
+        let fc_vac =
+            query_lean_native_core_worker("compile-fastcheck", Some(r#"{"vacuous_case":true}"#))
+                .unwrap();
+        assert_eq!(fc_vac["result"]["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            fc_vac["result"]["certified"].as_bool(),
+            Some(false),
+            "uncertified `compile-fastcheck` must overwrite raw `certified: true`: {fc_vac}"
+        );
+        assert_eq!(
+            fc_vac["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+
+        for bad_flag in ["weak_assurance", "nonempty_errors"] {
+            let weak_vc = query_lean_native_core_worker(
+                "verify-certs",
+                Some(
+                    &serde_json::json!({
+                        "canonical_benchmark": true,
+                        bad_flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                weak_vc["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_flag}: {weak_vc}"
+            );
+            assert_eq!(
+                weak_vc["result"]["verified"].as_bool(),
+                Some(false),
+                "uncertified `verify-certs` ({bad_flag}) must overwrite raw `verified: true`: {weak_vc}"
+            );
+            assert_eq!(
+                weak_vc["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_flag}: {weak_vc}"
+            );
+        }
+        for (good_flag, expected_level) in [
+            ("tv_assurance", "TranslationValidated"),
+            ("tested_assurance", "Tested"),
+        ] {
+            let ok_vc = query_lean_native_core_worker(
+                "verify-certs",
+                Some(
+                    &serde_json::json!({
+                        "canonical_benchmark": true,
+                        good_flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                ok_vc["result"]["verified"].as_bool(),
+                Some(true),
+                "{good_flag}: {ok_vc}"
+            );
+            assert_eq!(
+                ok_vc["result"]["lean_native_certified"].as_bool(),
+                Some(true),
+                "{good_flag}: {ok_vc}"
+            );
+            assert_eq!(
+                ok_vc["result"]["overallAssurance"].as_str(),
+                Some(expected_level),
+                "{good_flag}: {ok_vc}"
+            );
+        }
+
+        let metal_good = query_lean_native_core_worker("compile-metal", None).unwrap();
+        assert_eq!(
+            metal_good["result"]["lean_native_certified"].as_bool(),
+            Some(true)
+        );
+
+        let metal_bad =
+            query_lean_native_core_worker("compile-metal", Some(r#"{"uncert":true}"#)).unwrap();
+        assert_eq!(
+            metal_bad["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            metal_bad["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+
+        for heuristic_method in ["superopt", "plugins"] {
+            let h = query_lean_native_core_worker(heuristic_method, None).unwrap();
+            assert_eq!(
+                h["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{heuristic_method}: {h}"
+            );
+            assert_eq!(
+                h["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{heuristic_method}: {h}"
+            );
+        }
+
+        clear_zygote_pool();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_absent_from_empty_path_fails_closed() {
+        // Isolates `PATH` mutation into a child process so concurrent tests (e.g., `remote_prebuild`
+        // spawning `git`) never observe an empty `PATH`.
+        if run_in_isolated_child(
+            "test_lean_native_core_absent_from_empty_path_fails_closed",
+            "TURBO_LEAN_TEST_LNC_EMPTY_PATH_CHILD",
+        ) {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_empty_path_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let empty_path_dir = tmp_dir.join("empty_bin");
+        fs::create_dir_all(&empty_path_dir).unwrap();
+
+        std::env::remove_var("LEAN_NATIVE_CORE_BIN");
+        std::env::set_var("PATH", &empty_path_dir);
+
+        let (absent_ok, _, absent_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!absent_ok, "{absent_json}");
+        assert_eq!(absent_json["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_json["lean_native_core_bin_digest"].is_null());
+
+        let genuine_extra = serde_json::json!({
+            "decl": "bad_u64_add",
+            "stmt_src": "theorem bad_u64_add (a : UInt64) : a + 1 = a := by sorry",
+            "bindings": [["a", "0"]],
+            "lhs": "1",
+            "rhs": "0",
+        })
+        .to_string();
+        let absent_cex = query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
+        assert_eq!(absent_cex["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_cex["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            absent_cex["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_cex["result"]["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_cex["result"]["lean_native_core_bin_digest"].is_null());
+
+        let cluster_res = crate::cluster::auto_fastcheck_decl(
+            "buggy_de_morgan",
+            "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
+            "auto",
+        )
+        .unwrap();
+        assert_eq!(cluster_res["lean_native_certified"].as_bool(), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
     #[test]
     fn test_eval_mode_prefix_checkpoint_preserves_exact_line_numbers_and_accelerates_warm_eval() {
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("eval_prefix") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let driver_v1 = "import Init\ndef rsgbStep1 (n : Nat) : Nat := n + 10\ndef rsgbStep2 (n : Nat) : Nat := rsgbStep1 n * 2\ndef rsgbStep3 (n : Nat) : Nat := rsgbStep2 n + 5\ndef rsgbStep4 (n : Nat) : String := s!\"val={rsgbStep3 n}\"\ndef rsgbStep5 (n : Nat) : String := s!\"[{rsgbStep4 n}]\"\ndef rsgbSimTest (a b : Nat) : String := s!\"{rsgbStep5 a}:{rsgbStep5 b}\"\ndef rsgbSimKill (tag : String) (x : Nat) : String := s!\"{tag}:{rsgbSimTest x (x + 1)}\"\ndef rsgbSimOutputs (k : Nat) : String :=\n  rsgbSimKill \"RUN\" k\n#eval rsgbSimOutputs 3\n";
@@ -3735,7 +4958,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
         let run_eval = |src: &str| {
             eval_with_zygote_pool_opts(
@@ -3848,7 +5071,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("evb_parity") else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let src_v1 = "def pfxUnused (x y : Nat) : Nat := x\ntheorem pfxSorry : True := by sorry\n#eval pfxUnused 42 99\n";
@@ -3924,7 +5147,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let lib_a = tmp_dir.join("lib_a");
         let lib_b = tmp_dir.join("lib_b");
         fs::create_dir_all(&lib_a).unwrap();
@@ -4104,7 +5327,7 @@ use super::*;
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("App")).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.Main\"]\n",
@@ -4207,7 +5430,7 @@ use super::*;
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("App")).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.Nd\", \"App.Sorry\", \"App.Trust\"]\n",
@@ -4384,7 +5607,7 @@ use super::*;
             return;
         };
         let lp = tmp_dir.to_string_lossy().to_string();
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let idle_workers = || -> usize {
             ZYGOTE_POOL
                 .get()
@@ -4466,8 +5689,8 @@ use super::*;
             .unwrap_or_else(|e| e.into_inner());
         TEST_NO_DAEMON.with(|c| c.set(true));
         let (tmp_dir, store, env_vars, lean_bin) =
-            open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.35.0 toolchain required");
-        let tc = "leanprover/lean4:v4.35.0";
+            open_test_zygote_env("eval_cache_upgrade").expect("Lean v4.36.0 toolchain required");
+        let tc = "leanprover/lean4:v4.36.0";
         let lp = tmp_dir.to_string_lossy().to_string();
         let src = format!(
             "import Lean\nopen Lean Elab Tactic\n-- {}\nelab \"boom\" : tactic => do\n  let n : Nat := panic! \"tacp\"\n  logInfo m!\"{{n}}\"\ntheorem c : True := by boom; trivial\n",
@@ -4591,8 +5814,8 @@ use super::*;
         TEST_NO_DAEMON.with(|c| c.set(true));
         let (tmp_dir, store, env_vars, lean_bin) =
             open_test_zygote_env("eval_cache_replay_upgrade")
-                .expect("Lean v4.35.0 toolchain required");
-        let tc = "leanprover/lean4:v4.35.0";
+                .expect("Lean v4.36.0 toolchain required");
+        let tc = "leanprover/lean4:v4.36.0";
         let lp = tmp_dir.to_string_lossy().to_string();
         let src = format!(
             "import Lean\nopen Lean Elab Command\n-- {}\nelab \"forge_bad\" : command => do\n  let k := Name.mkStr (Name.mkStr .anonymous \"debug\") (\"skip\" ++ \"KernelTC\")\n  withScope (fun sc => {{ sc with opts := sc.opts.setBool k true }}) do\n    liftCoreM <| addDecl <| .thmDecl {{\n      name := `bad, levelParams := [], type := mkConst ``False, value := mkConst ``True.intro }}\nforge_bad\ntheorem uses_bad : False := bad\n",
@@ -4722,7 +5945,7 @@ use super::*;
     fn test_zygote_worker_ipc_matches_stock_lean_boundary() {
         // No silent skips: a missing toolchain or a worker that fails to compile fails the test.
         let (tmp_dir, store, env_vars, lean_bin) =
-            open_test_zygote_env("ipc_boundary").expect("Lean v4.35.0 toolchain required");
+            open_test_zygote_env("ipc_boundary").expect("Lean v4.36.0 toolchain required");
         let bin = ensure_zygote_binary(&store, &lean_bin, &env_vars)
             .unwrap_or_else(|e| panic!("Zygote worker failed to compile: {e:#}"));
         let tc_lib = lean_bin
@@ -5660,7 +6883,7 @@ use super::*;
                 let args = std::slice::from_ref(&arg);
                 let result = eval_with_zygote_pool_with_args(
                     &store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     &env_vars,
                     Path::new("must-not-execute"),
@@ -5670,7 +6893,7 @@ use super::*;
                 );
                 let batch = eval_subshards_batch_via_zygote(
                     &store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     &env_vars,
                     Path::new("must-not-execute"),
@@ -5680,7 +6903,7 @@ use super::*;
                 );
                 let race = eval_candidates_race_via_zygote(
                     &store,
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     &env_vars,
                     Path::new("must-not-execute"),
@@ -5702,7 +6925,7 @@ use super::*;
                     &store,
                     &env_vars,
                     Path::new("must-not-execute"),
-                    "leanprover/lean4:v4.35.0",
+                    "leanprover/lean4:v4.36.0",
                     "",
                     "theorem good : True := True.intro",
                     None,
@@ -5942,7 +7165,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let isolated_lp = tmp_dir.to_string_lossy().to_string();
 
         let prefix =
@@ -6017,7 +7240,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
         let mod_lean = tmp_dir.join("FastPinMod.lean");
         let mod_olean = tmp_dir.join("FastPinMod.olean");
         let orig_mod_src =
@@ -6171,7 +7394,7 @@ use super::*;
         else {
             return;
         };
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(&lib).unwrap();
         let a = compile_test_olean(&lean_bin, &lib, "EvSwap", "def evSwapVal : Nat := 1\n");
@@ -6361,7 +7584,7 @@ use super::*;
         let Some((tmp_dir, store, env_vars, lean_bin)) = open_test_zygote_env("dir_aba") else {
             return;
         };
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(lib.join("Pkg")).unwrap();
         let build_b = tmp_dir.join("build_b");
@@ -6667,7 +7890,7 @@ use super::*;
             "permissive cache_root parent must be tightened to 0o700"
         );
 
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lib = tmp_dir.join("lib");
         fs::create_dir_all(lib.join("Pkg")).unwrap();
         let build_b = tmp_dir.join("build_b");
@@ -7103,7 +8326,7 @@ use super::*;
         };
         TEST_NO_DAEMON.with(|c| c.set(false));
 
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let proj_dir = tmp_dir.join("workspace");
         let outside_dir = tmp_dir.join("outside");
         fs::create_dir_all(proj_dir.join("Data")).unwrap();
@@ -7310,7 +8533,7 @@ use super::*;
         else {
             return;
         };
-        let toolchain = "leanprover/lean4:v4.35.0";
+        let toolchain = "leanprover/lean4:v4.36.0";
 
         let clean_coalesced = "\
 theorem cached_stub : True := sorry
@@ -7394,7 +8617,7 @@ theorem uncached_tail : 2 + 2 = 4 := rfl
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(tmp_dir.join("App")).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nroots = [\"App.MainA\", \"App.MainB\", \"App.Sorry\"]\n",
@@ -7577,7 +8800,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(&proj).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"zp\"\n[[lean_lib]]\nname = \"Zp\"\n",
@@ -7658,7 +8881,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Mc")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let mut mod_names = Vec::new();
         let mut roots_toml = Vec::new();
         for idx in 0..34 {
@@ -7764,7 +8987,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Sw")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"sw_pkg\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Base\", \"Sw.Leaf\"]\n",
@@ -8029,7 +9252,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Pio")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"pio_pkg\"\ndefaultTargets = [\"Pio\"]\n[[lean_lib]]\nname = \"Pio\"\nroots = [\"Pio.Mod\"]\n",
@@ -8173,7 +9396,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = fs::remove_dir_all(&tmp_dir);
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Rc")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"rc_pkg\"\ndefaultTargets = [\"Rc\"]\n[[lean_lib]]\nname = \"Rc\"\nroots = [\"Rc.Base\", \"Rc.Good\", \"Rc.Bad\"]\n",
@@ -8346,7 +9569,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Sw")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"sw_anc\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Base\", \"Sw.Leaf\"]\n",
@@ -8507,7 +9730,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let proj = tmp_dir.join("proj");
         fs::create_dir_all(proj.join("Cold")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"cold_pkg\"\ndefaultTargets = [\"Cold\"]\n[[lean_lib]]\nname = \"Cold\"\nroots = [\"Cold.A\"]\n",
@@ -8593,7 +9816,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fs::write(lib.join("LeafB.olean"), &b).unwrap();
         let lp = lib.to_string_lossy().into_owned();
         let ctx_a = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -8603,7 +9826,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         // Wait so a shared-inode ctime bump would strictly differ from ctx_a's recorded FileSig.
         std::thread::sleep(std::time::Duration::from_millis(20));
         let ctx_b = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp,
             &env_vars,
             &lean_bin,
@@ -8650,7 +9873,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             drop(entry);
             assert!(Path::new(&format!("/proc/{}", seen.get())).exists());
         });
-        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"], &env, &lean,
             "import EvictionSeed\ntheorem eviction_ok : evictionSeed = 7 := rfl\n",
             &["eviction_ok".into()], None, &[]).unwrap();
@@ -8694,7 +9917,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fs::write(dir.join("RssSeed.olean"), compile_test_olean(&lean, &dir,
             "RssSeed", "def rssSeed : Nat := 7\n")).unwrap();
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
-        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"], &env, &lean,
             "import RssSeed\ntheorem rss_ok : rssSeed = 7 := rfl\n",
             &["rss_ok".into()], None, &[]).unwrap();
@@ -8743,7 +9966,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fs::write(dir.join("RlimitSeed.olean"), compile_test_olean(&lean, &dir,
             "RlimitSeed", "def rlimitSeed : Nat := 7\n")).unwrap();
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
-        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0",
+        let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0",
             &env["LEAN_PATH"], &env, &lean,
             "import RlimitSeed\ntheorem rlimit_ok : rlimitSeed = 7 := rfl\n",
             &["rlimit_ok".into()], None, &[]).unwrap();
@@ -8794,7 +10017,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let (dir, _store, mut env, lean) = open_test_zygote_env("clone_pool").expect("Lean toolchain");
         fs::write(dir.join("ClonePool.olean"), compile_test_olean(&lean, &dir, "ClonePool", "def cloneSeed : Nat := 7\n")).unwrap();
         env.insert("LEAN_PATH".into(), dir.to_string_lossy().into_owned());
-        eval_with_zygote_pool_for_targets(&_store, "leanprover/lean4:v4.35.0", &dir.to_string_lossy(), &env, &lean, "import ClonePool\ntheorem clone_warm : True := trivial\n", &["clone_warm".into()], None, &[]).unwrap();
+        eval_with_zygote_pool_for_targets(&_store, "leanprover/lean4:v4.36.0", &dir.to_string_lossy(), &env, &lean, "import ClonePool\ntheorem clone_warm : True := trivial\n", &["clone_warm".into()], None, &[]).unwrap();
         std::thread::scope(|s| {
             let handles: Vec<_> = (0..4).map(|i| {
                 let (env, lean) = (&env, &lean);
@@ -8804,13 +10027,13 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                     let seen = cloned.clone();
                     digest_test_hooks::set("cloned_worker_request", move || seen.set(true));
                     let code = format!("import ClonePool\ntheorem clone_pool_{i} : cloneSeed = 7 := rfl\n");
-                    let r = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], env, lean, &code, &[format!("clone_pool_{i}")], None, &[]).unwrap();
+                    let r = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0", &env["LEAN_PATH"], env, lean, &code, &[format!("clone_pool_{i}")], None, &[]).unwrap();
                     assert!(r.ok && r.kernel_gate_active, "{:?}", r.errors);
                     assert!(r.env_cache_hit, "clone must inherit the imported environment");
                     assert_eq!(r.import_us, 0);
                     assert!(cloned.get(), "request must execute in a fork clone");
                     let bad = code.replace("rfl", "by sorry");
-                    assert!(!eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], env, lean, &bad, &[format!("clone_pool_{i}")], None, &[]).unwrap().ok);
+                    assert!(!eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0", &env["LEAN_PATH"], env, lean, &bad, &[format!("clone_pool_{i}")], None, &[]).unwrap().ok);
                     digest_test_hooks::clear();
                 })
             }).collect();
@@ -8864,7 +10087,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             let seen = cloned.clone();
             digest_test_hooks::set("cloned_worker_request", move || seen.set(true));
             let code = format!("import LongSock\ntheorem {name} : longSockSeed = 7 := rfl\n");
-            let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.35.0", &env["LEAN_PATH"], &env, &lean, &code, &[name.to_string()], None, &[]).unwrap();
+            let reply = eval_with_zygote_pool_for_targets(&store, "leanprover/lean4:v4.36.0", &env["LEAN_PATH"], &env, &lean, &code, &[name.to_string()], None, &[]).unwrap();
             digest_test_hooks::clear();
             assert!(reply.ok, "{:?}", reply.errors);
             cloned.get()
@@ -8897,7 +10120,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ];
         let rep = eval_candidates_race_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -8925,7 +10148,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             "import Init\nopen Nat\ndef seed : Nat := 21\n",
         ] {
             let rep = eval_candidates_race_via_zygote(
-                &store, "leanprover/lean4:v4.35.0", "", &env_vars, &lean_bin,
+                &store, "leanprover/lean4:v4.36.0", "", &env_vars, &lean_bin,
                 prefix, &["theorem scoped_body : True := trivial\n".into()], &[],
             ).unwrap();
             assert!(rep.ok, "checkpoint replay failed for {prefix}: {rep:?}");
@@ -8935,7 +10158,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let cands_sorry_only = vec!["theorem race_bad : baseVal = 999 := by sorry".to_string()];
         let rep_bad = eval_candidates_race_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -8953,7 +10176,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         fork_env.insert("TURBO_LEAN_ZYGOTE_FORK_SHARDS".to_string(), "1".to_string());
         let fork_rep = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &fork_env,
             &lean_bin,
@@ -8991,14 +10214,14 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ev2.insert("LEAN_PATH".to_string(), lp2.clone());
 
         let ctx1 = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp1,
             &ev1,
             &lean_bin,
             "XwtShared",
         );
         let ctx2 = resolve_zygote_context(
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp2,
             &ev2,
             &lean_bin,
@@ -9010,7 +10233,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let r1 = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp1,
             &ev1,
             &lean_bin,
@@ -9024,7 +10247,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let r2 = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             &lp2,
             &ev2,
             &lean_bin,
@@ -9055,7 +10278,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         fs::create_dir_all(&tmp_dir).unwrap();
-        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(tmp_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             tmp_dir.join("lakefile.toml"),
             "name = \"evil_pkg\"\ndefaultTargets = [\"_TurboOutline_evil\"]\n[[lean_lib]]\nname = \"_TurboOutline_evil\"\nroots = [\"_TurboOutline_evil\"]\n",
@@ -9213,7 +10436,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         // 2. Push-based near_miss_lemmas on unknown identifier & failed to synthesize (top-5 bounded).
         let rep_id = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9240,7 +10463,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
 
         let rep_synth = eval_with_zygote_pool_for_targets(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9277,7 +10500,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let _ = all_bad;
         let race_fail = eval_candidates_race_via_zygote_with_timeout(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9314,7 +10537,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         );
         let diag_rep = eval_subshards_batch_diagnose_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &env_vars,
             &lean_bin,
@@ -9347,7 +10570,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
         let huge_d2 = format!("{diag_tag}_after_huge_ok");
         let huge_diag = eval_subshards_batch_diagnose_via_zygote(
             &store,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             "",
             &fork_env,
             &lean_bin,
@@ -9449,7 +10672,7 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
                     .expect("encode race_candidates");
             let rep = eval_with_zygote_pool_inner(
                 &store,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 "",
                 &env_vars,
                 &lean_bin,
@@ -9486,4 +10709,402 @@ theorem simp_blowup (n : Nat) : stepId n = 1 := by
             None => std::env::remove_var("TURBO_LEAN_REPLAY_WORKER_RSS_MB"),
         }
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_p4_h4a_scc_axiom_memo_catches_mutual_inductive_cycle_all_entry_orders() -> Result<()> {
+        let Some((tmp_dir, store, _env_vars, _lean_bin)) = open_test_zygote_env("h4a_scc_cycle")
+        else {
+            return Ok(());
+        };
+        let proj = tmp_dir.join("proj");
+        fs::create_dir_all(proj.join("Cyc"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            concat!(
+                "name = \"cyc\"\n",
+                "defaultTargets = [\"Cyc\"]\n",
+                "[[lean_lib]]\n",
+                "name = \"Cyc\"\n",
+                "globs = [\"Cyc.+\"]\n",
+            ),
+        )?;
+        // Mutual inductive cycle where CycleA <-> CycleB and only CycleB's constructor
+        // references `evilCycleAx`. Naive DFS memoization breaks when entering CycleA first
+        // if CycleB's cached result is truncated by a back-edge to CycleA.
+        fs::write(
+            proj.join("Cyc/Bad.lean"),
+            concat!(
+                "axiom evilCycleAx : Type\n",
+                "mutual\n",
+                "  inductive CycleA : Type where\n",
+                "    | base : CycleA\n",
+                "    | toB : CycleB → CycleA\n",
+                "  inductive CycleB : Type where\n",
+                "    | toA : CycleA → evilCycleAx → CycleB\n",
+                "end\n",
+            ),
+        )?;
+        fs::write(
+            proj.join("Cyc/UseA.lean"),
+            "import Cyc.Bad\ndef useA (x : CycleA) : CycleA := x\n",
+        )?;
+        fs::write(
+            proj.join("Cyc/UseB.lean"),
+            "import Cyc.Bad\ndef useB (x : CycleB) : CycleB := x\n",
+        )?;
+        fs::write(
+            proj.join("Cyc/UseRec.lean"),
+            concat!(
+                "import Cyc.Bad\n",
+                "def depthA : CycleA → Nat\n",
+                "  | .base => 0\n",
+                "  | .toB b => depthB b + 1\n",
+                "where\n",
+                "  depthB : CycleB → Nat\n",
+                "    | .toA a _ => depthA a + 1\n",
+            ),
+        )?;
+        fs::write(
+            proj.join("Cyc/Good.lean"),
+            concat!(
+                "mutual\n",
+                "  inductive GoodA : Type where\n",
+                "    | base : GoodA\n",
+                "    | toB : GoodB → GoodA\n",
+                "  inductive GoodB : Type where\n",
+                "    | toA : GoodA → Nat → GoodB\n",
+                "end\n",
+                "def goodDepthA : GoodA → Nat\n",
+                "  | .base => 0\n",
+                "  | .toB (.toA a _) => goodDepthA a + 1\n",
+            ),
+        )?;
+
+        let cfg = crate::module_builder::resolve_project_config(&proj)?;
+        let env = build_auditor_bootstrap_env(&cfg);
+        let ld = env.get("LD_LIBRARY_PATH").cloned().unwrap_or_default();
+        let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+        let out_dir = proj.join(".lake/build/lib/lean/Cyc");
+        fs::create_dir_all(&out_dir)?;
+
+        for m in ["Bad", "UseA", "UseB", "UseRec", "Good"] {
+            let st = std::process::Command::new(&cfg.lean_bin)
+                .current_dir(&proj)
+                .env("LEAN_PATH", &lean_path_env)
+                .env("LD_LIBRARY_PATH", &ld)
+                .args(["-R", "."])
+                .arg(proj.join(format!("Cyc/{m}.lean")))
+                .arg("-o")
+                .arg(out_dir.join(format!("{m}.olean")))
+                .status()?;
+            anyhow::ensure!(st.success(), "compiling Cyc.{m} must succeed");
+        }
+
+        // Good mutual inductive + recursion must pass audit cleanly.
+        audit_compiled_modules_with_zygote(
+            &store,
+            &cfg,
+            &["Cyc.Good".to_string()],
+            &lean_path_env,
+            &[],
+            false,
+        )?;
+
+        // Every entry order into the mutual inductive cycle must catch `evilCycleAx`.
+        for batch in [
+            vec!["Cyc.UseA".to_string()],
+            vec!["Cyc.UseB".to_string()],
+            vec!["Cyc.UseRec".to_string()],
+            vec![
+                "Cyc.UseA".to_string(),
+                "Cyc.UseB".to_string(),
+                "Cyc.UseRec".to_string(),
+            ],
+            vec![
+                "Cyc.UseB".to_string(),
+                "Cyc.UseA".to_string(),
+                "Cyc.UseRec".to_string(),
+            ],
+        ] {
+            let err = audit_compiled_modules_with_zygote(
+                &store,
+                &cfg,
+                &batch,
+                &lean_path_env,
+                &[],
+                false,
+            )
+            .expect_err(&format!(
+                "audit of {:?} must reject mutual inductive cycle referencing evilCycleAx",
+                batch
+            ));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("evilCycleAx"),
+                "audit error for {:?} must name evilCycleAx, got: {msg}",
+                batch
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p4_h4a_tarjan_memo_differential_equivalence_vs_lean_collect_axioms() -> Result<()> {
+        let Some((tmp_dir, _store, _env_vars, lean_bin)) = open_test_zygote_env("h4a_diff_equiv")
+        else {
+            return Ok(());
+        };
+        let src_dir = tmp_dir.join("src");
+        let build_dir = tmp_dir.join("build");
+        fs::create_dir_all(&src_dir)?;
+        fs::create_dir_all(&build_dir)?;
+
+        // Write embedded ZygoteWorker modules up through KernelAudit and compile them.
+        let kernel_audit_end = worker::ZYGOTE_EMBEDDED_MODULES
+            .iter()
+            .position(|m| m.module == "TurboLean.ZygoteWorker.KernelAudit")
+            .expect("KernelAudit in ZYGOTE_EMBEDDED_MODULES")
+            + 1;
+        let subset = &worker::ZYGOTE_EMBEDDED_MODULES[..kernel_audit_end];
+        let written = worker::write_zygote_scratch_sources(&src_dir, subset, "diff")?;
+        let lean_path = format!(
+            "{}:{}",
+            build_dir.display(),
+            lean_bin
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.join("lib/lean").display().to_string())
+                .unwrap_or_default()
+        );
+        for (m, src_p) in subset.iter().zip(written.iter()) {
+            let rel_olean = format!("{}.olean", m.module.replace('.', "/"));
+            let out_olean = build_dir.join(&rel_olean);
+            if let Some(p) = out_olean.parent() {
+                fs::create_dir_all(p)?;
+            }
+            let out = std::process::Command::new(&lean_bin)
+                .env("LEAN_PATH", &lean_path)
+                .arg("-R")
+                .arg(&src_dir)
+                .arg(src_p)
+                .arg("-o")
+                .arg(&out_olean)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "compile {}: {} {}",
+                m.module,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        // Compile a multi-module fixture exercising standard axioms, custom axioms,
+        // mutual inductive cycles, WF recursion, structural recursion, and partial defs.
+        let fix_dir = tmp_dir.join("fix");
+        fs::create_dir_all(&fix_dir)?;
+        fs::write(
+            fix_dir.join("DiffBase.lean"),
+            concat!(
+                "axiom axAlpha : Prop\n",
+                "axiom axBeta : Type\n",
+                "theorem useChoice : Exists (fun n : Nat => n = 0) := by\n",
+                "  have h := Classical.em axAlpha\n",
+                "  exact ⟨0, rfl⟩\n",
+                "def useBeta (b : axBeta) : axBeta := b\n",
+            ),
+        )?;
+        fs::write(
+            fix_dir.join("DiffCycle.lean"),
+            concat!(
+                "import DiffBase\n",
+                "axiom axCycle : Type\n",
+                "mutual\n",
+                "  inductive MCycA : Type where\n",
+                "    | nil : MCycA\n",
+                "    | step : MCycB → MCycA\n",
+                "  inductive MCycB : Type where\n",
+                "    | back : MCycA → axCycle → MCycB\n",
+                "end\n",
+                "def touchA (x : MCycA) : MCycA := x\n",
+                "def touchB (x : MCycB) : MCycB := x\n",
+                "def wfLoop (n : Nat) : Nat :=\n",
+                "  if h : n = 0 then 0 else wfLoop (n / 2) + 1\n",
+                "termination_by n\n",
+                "decreasing_by omega\n",
+                "partial def partLoop (n : Nat) : Nat := if n == 0 then 0 else partLoop (n - 1)\n",
+            ),
+        )?;
+        for m in ["DiffBase", "DiffCycle"] {
+            let out = std::process::Command::new(&lean_bin)
+                .env("LEAN_PATH", &lean_path)
+                .arg("-R")
+                .arg(&fix_dir)
+                .arg(fix_dir.join(format!("{m}.lean")))
+                .arg("-o")
+                .arg(build_dir.join(format!("{m}.olean")))
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "compile fixture {m}: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let driver = tmp_dir.join("DiffDriver.lean");
+        fs::write(
+            &driver,
+            concat!(
+                "import Lean\n",
+                "import TurboLean.ZygoteWorker.KernelAudit\n",
+                "open Lean TurboLean.ZygoteWorker\n",
+                "def sortDedup (xs : Array Name) : Array Name := Id.run do\n",
+                "  let mut s : Std.HashSet Name := {}\n",
+                "  for x in xs do s := s.insert x\n",
+                "  return (s.fold (init := #[]) (·.push ·)).qsort Name.lt\n",
+                "def main : IO Unit := do\n",
+                "  initSearchPath (← findSysroot)\n",
+                "  let env ← importModules #[{ module := `DiffCycle }] {} 0\n",
+                "  let mut roots : Array Name := #[]\n",
+                "  for modName in #[`DiffBase, `DiffCycle] do\n",
+                "    let some idx := env.getModuleIdx? modName | throw (IO.userError s!\"missing {modName}\")\n",
+                "    let mdata := env.header.moduleData[idx.toNat]!\n",
+                "    for c in mdata.constants do\n",
+                "      roots := roots.push c.name\n",
+                "  -- Include Init sample roots to test deep transitive DAGs too.\n",
+                "  for n in #[`Nat.add_comm, `List.length_append, `Classical.propDecidable, `Quot.ind] do\n",
+                "    if env.contains n then roots := roots.push n\n",
+                "  let fwdMemo := collectImportedAxiomsTarjan env {} roots\n",
+                "  let revMemo := collectImportedAxiomsTarjan env {} roots.reverse\n",
+                "  let ioMemoRef ← IO.mkRef ({} : ImportedAxiomMemo)\n",
+                "  let mut checked : Nat := 0\n",
+                "  for r in roots do\n",
+                "    let refAxs := sortDedup (Id.run ((Lean.collectAxioms r : ReaderT Environment Id (Array Name)).run env))\n",
+                "    let fwdAxs := sortDedup (fwdMemo[r]?.getD #[])\n",
+                "    let revAxs := sortDedup (revMemo[r]?.getD #[])\n",
+                "    let ioAxs := sortDedup (← collectDeclAxiomsIO {} env r (fun _ => false) none (some ioMemoRef))\n",
+                "    if fwdAxs != refAxs then\n",
+                "      throw (IO.userError s!\"fwd mismatch on {r}: got {fwdAxs} vs ref {refAxs}\")\n",
+                "    if revAxs != refAxs then\n",
+                "      throw (IO.userError s!\"rev mismatch on {r}: got {revAxs} vs ref {refAxs}\")\n",
+                "    if ioAxs != refAxs then\n",
+                "      throw (IO.userError s!\"ioMemo mismatch on {r}: got {ioAxs} vs ref {refAxs}\")\n",
+                "    checked := checked + 1\n",
+                "  -- Explicitly assert every cycle member carries axCycle regardless of entry order.\n",
+                "  for cycN in #[`MCycA, `MCycB, `MCycA.step, `MCycB.back, `touchA, `touchB] do\n",
+                "    let axs := fwdMemo[cycN]?.getD #[]\n",
+                "    if !axs.contains `axCycle then\n",
+                "      throw (IO.userError s!\"cycle member {cycN} missing axCycle: {axs}\")\n",
+                "    let rAxs := revMemo[cycN]?.getD #[]\n",
+                "    if !rAxs.contains `axCycle then\n",
+                "      throw (IO.userError s!\"rev cycle member {cycN} missing axCycle: {rAxs}\")\n",
+                "  IO.println s!\"DIFF_OK:{checked}\"\n",
+            ),
+        )?;
+        let run_out = std::process::Command::new(&lean_bin)
+            .env("LEAN_PATH", &lean_path)
+            .arg("--run")
+            .arg(&driver)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&run_out.stdout);
+        let stderr = String::from_utf8_lossy(&run_out.stderr);
+        anyhow::ensure!(
+            run_out.status.success() && stdout.contains("DIFF_OK:"),
+            "H4a differential equivalence test failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p4_h4c_derive_lean_sysroot_strictly_from_lean_bin() {
+        let lean_bin = PathBuf::from(
+            crate::lake_build::resolve_lean_bin(Path::new(".")).expect("lean binary"),
+        );
+        // Set a bogus ambient LEAN_SYSROOT and prove derive_lean_sysroot_from_bin ignores it.
+        let prev = std::env::var_os("LEAN_SYSROOT");
+        std::env::set_var("LEAN_SYSROOT", "/nonexistent/ambient/poison/sysroot");
+        let derived = derive_lean_sysroot_from_bin(&lean_bin);
+        match prev {
+            Some(v) => std::env::set_var("LEAN_SYSROOT", v),
+            None => std::env::remove_var("LEAN_SYSROOT"),
+        }
+        let sysroot = derived.expect("valid toolchain lean_bin must yield sysroot");
+        assert!(sysroot.is_absolute());
+        assert_ne!(sysroot, Path::new("/"));
+        assert!(sysroot.join("lib/lean").is_dir());
+        assert_ne!(
+            sysroot,
+            PathBuf::from("/nonexistent/ambient/poison/sysroot"),
+            "derive_lean_sysroot_from_bin must never read ambient LEAN_SYSROOT"
+        );
+        // Non-existent or non-toolchain binary must return None (fail-closed).
+        assert!(derive_lean_sysroot_from_bin(Path::new("/nonexistent/bin/lean")).is_none());
+        assert!(derive_lean_sysroot_from_bin(Path::new("/bin/sh")).is_none());
+    }
+
+    #[test]
+    fn test_zygote_worker_ctor_field_info_spilled_shim_guard() -> Result<()> {
+        let src = super::worker::ZYGOTE_WORKER_LEAN_SRC;
+        let shim_start = src
+            .find("local elab \"#emit_zygote_toolchain_shims\"")
+            .expect("shim elaborator must exist in ZygoteWorker.lean");
+        let shim_end = src
+            .find("#emit_zygote_toolchain_shims\n")
+            .expect("shim invocation must exist in ZygoteWorker.lean");
+        assert!(shim_start < shim_end);
+        let shim_body = &src[shim_start..shim_end];
+        let rest_body = &src[shim_end..];
+        assert!(
+            shim_body.contains("env.contains `Lean.Compiler.LCNF.CtorFieldInfo.spilled"),
+            "formatCtorFieldInfo must guard CtorFieldInfo.spilled via env.contains inside #emit_zygote_toolchain_shims"
+        );
+        assert!(
+            shim_body.contains("| .spilled depth i ty =>"),
+            "v4.36+ branch of formatCtorFieldInfo must preserve .spilled hashing"
+        );
+        assert!(
+            !rest_body.contains(".spilled"),
+            "no unguarded .spilled reference may appear outside #emit_zygote_toolchain_shims"
+        );
+        // Verify real compilation of the embedded ZygoteWorker modules on every installed
+        // stack toolchain (v4.36.0, plus pre-v4.36 toolchains v4.35.0 / v4.31.0 when present).
+        let current_lean = PathBuf::from(
+            crate::lake_build::resolve_lean_bin(Path::new(".")).expect("active lean binary"),
+        );
+        let mut toolchains_to_check: Vec<(&str, PathBuf)> = vec![("active", current_lean.clone())];
+        if let Some(toolchains_dir) = current_lean
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+        {
+            for ver in ["v4.35.0", "v4.31.0"] {
+                let candidate = toolchains_dir
+                    .join(format!("leanprover--lean4---{ver}"))
+                    .join("bin/lean");
+                if candidate.is_file() && candidate != current_lean {
+                    toolchains_to_check.push((ver, candidate));
+                }
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_zygote_multi_tc_{}",
+            crate::pack::next_tmp_id()
+        ));
+        let empty_env = std::collections::HashMap::new();
+        for (label, lean_bin) in &toolchains_to_check {
+            let store_dir = tmp_root.join(label);
+            fs::create_dir_all(&store_dir)?;
+            let bin = ensure_zygote_binary_at(&store_dir, lean_bin, &empty_env)
+                .with_context(|| format!("ZygoteWorker must compile cleanly on toolchain {label} ({})", lean_bin.display()))?;
+            assert!(bin.is_file(), "compiled zygote binary missing for {label}");
+        }
+        let _ = fs::remove_dir_all(&tmp_root);
+        Ok(())
     }

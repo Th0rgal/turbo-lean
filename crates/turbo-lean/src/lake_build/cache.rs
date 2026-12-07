@@ -80,7 +80,17 @@ pub(super) fn compute_olean_bundle_sample_key(
                 let sz = sig.size;
                 sample_hasher.update(&[1u8]);
                 sample_hasher.update(&sz.to_le_bytes());
-                let mut f = fs::File::open(p).ok()?;
+                let mut opts = fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut f = opts.open(p).ok()?;
+                if !f.metadata().ok()?.is_file() {
+                    return None;
+                }
                 use std::io::{Read, Seek, SeekFrom};
                 let mut buf = [0u8; 4096];
                 let n = f.read(&mut buf).ok()?;
@@ -101,6 +111,14 @@ pub(super) fn compute_olean_bundle_sample_key(
     Some(*sample_hasher.finalize().as_bytes())
 }
 
+pub(crate) fn clear_source_text_memo() {
+    if let Some(m) = SOURCE_TEXT_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
 pub(crate) fn clear_olean_interface_memo() {
     if let Some(m) = SINGLE_OLEAN_DIGEST_MEMO.get() {
         if let Ok(mut g) = m.lock() {
@@ -117,6 +135,8 @@ pub(crate) fn clear_olean_interface_memo() {
             g.clear();
         }
     }
+    clear_source_text_memo();
+    crate::module_builder::clear_per_file_artifact_hash_memo();
 }
 
 pub(crate) fn single_olean_companion_paths(olean_path: &Path) -> [PathBuf; 5] {
@@ -162,9 +182,99 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
             }
         }
     }
-    let use_shm = can_reuse && cur_stats[0].is_some_and(|s| s.size > 65536);
-    let shm_file_opt = cur_stats[0]
-        .is_some_and(|s| s.size > 65536)
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(olean_path);
+    let compose_olean_iface_v3_digest =
+        |olean_b3: &[u8; 32], comp_hashes: &[Option<[u8; 32]>; 5]| -> String {
+            let tags = ["srv", "priv", "ilean", "ir", "ir_sig"];
+            let mut h = blake3::Hasher::new();
+            h.update(b"olean-full:v3:");
+            h.update(olean_b3);
+            for (idx, tag) in tags.iter().enumerate() {
+                h.update(b"|");
+                h.update(tag.as_bytes());
+                if let Some(ch) = comp_hashes[idx] {
+                    h.update(&[1u8]);
+                    h.update(&ch);
+                } else {
+                    h.update(&[0u8]);
+                }
+            }
+            h.finalize().to_hex().to_string()
+        };
+    let try_compose_from_per_file_cache = |use_shm_lookup: bool| -> Option<(String, Vec<String>, [u8; 32])> {
+        if !can_reuse {
+            return None;
+        }
+        let st0 = cur_stats[0]?;
+        let e0 = crate::module_builder::lookup_cached_artifact_file_hash(
+            olean_path,
+            st0,
+            true,
+            use_shm_lookup,
+        )?;
+        let mut comp_hashes: [Option<[u8; 32]>; 5] = [None; 5];
+        for i in 0..5 {
+            if let Some(cst) = cur_stats[i + 1] {
+                let ec = crate::module_builder::lookup_cached_artifact_file_hash(
+                    &comp_paths[i],
+                    cst,
+                    false,
+                    use_shm_lookup,
+                )?;
+                comp_hashes[i] = Some(ec.blake3);
+            }
+        }
+        let olean_deps = e0
+            .olean_imports
+            .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>())
+            .unwrap_or_default();
+        let dig = compose_olean_iface_v3_digest(&e0.blake3, &comp_hashes);
+        if allow_shm && cur_stats[0].is_some_and(|s| s.size > 65536) {
+            let now_ns = crate::zygote::wall_clock_ns();
+            if crate::module_builder::olean_stat_bundle6_trusted_to_store(&cur_stats, now_ns) {
+                let shm_file_name = shm_single_olean_cache_file_name(olean_path);
+                let shm_path = crate::shm_cache::staging_shm_dir()
+                    .join("olean_iface_v2")
+                    .join(&shm_file_name);
+                if fs::symlink_metadata(&shm_path).is_err() {
+                    let shm_entry = ShmSingleOleanDigestEntry {
+                        stats: cur_stats,
+                        sample_key,
+                        digest: dig.clone(),
+                        deps: olean_deps.clone(),
+                        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                    };
+                    if let Ok(shm_bytes) = serde_json::to_vec(&shm_entry) {
+                        let _ = crate::shm_cache::write_verified_private_shm_file(
+                            "olean_iface_v2",
+                            &shm_file_name,
+                            &shm_bytes,
+                        );
+                    }
+                }
+            }
+        }
+        if let Ok(mut g) = memo.lock() {
+            if crate::module_builder::current_memo_window() == window {
+                if g.len() >= 65536 {
+                    g.clear();
+                }
+                g.insert(
+                    olean_path.to_path_buf(),
+                    (window, cur_stats, sample_key, dig.clone(), olean_deps.clone()),
+                );
+            }
+        }
+        Some((dig, olean_deps, sample_key))
+    };
+    // Try composing from in-process `PER_FILE_ARTIFACT_HASH_MEMO` before touching `olean_iface_v2`
+    // shm so warm per-file hashes avoid redundant shm directory/file statx.
+    if let Some(hit) = try_compose_from_per_file_cache(false) {
+        return Some(hit);
+    }
+    let use_shm = allow_shm && can_reuse && cur_stats[0].is_some_and(|s| s.size > 65536);
+    let shm_file_opt = (allow_shm && cur_stats[0].is_some_and(|s| s.size > 65536))
         .then(|| shm_single_olean_cache_file_name(olean_path));
     if use_shm {
         if let Some(ref shm_file_name) = shm_file_opt {
@@ -199,17 +309,31 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
             }
         }
     }
+    // Compose from unified per-file content-hash cache (`file_hash_v1` + in-process memo) while
+    // keeping `sample_key` verification (P4-H3 C3/C4/C5).
+    if allow_shm {
+        if let Some(hit) = try_compose_from_per_file_cache(true) {
+            return Some(hit);
+        }
+    }
     let read_started_ns = crate::zygote::wall_clock_ns();
     let (pre0, bytes, post0) =
         crate::module_builder::read_regular_file_bound_stat(olean_path).ok()?;
     let mut fd_stats = [Some(post0), None, None, None, None, None];
     let mut fd_stable = pre0 == post0;
-    let olean_deps = crate::module_builder::parse_olean_binary_imports(&bytes)
-        .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>())
+    let parsed_imps0 = crate::module_builder::parse_olean_binary_imports(&bytes);
+    let olean_deps = parsed_imps0
+        .as_ref()
+        .map(|(imps, _)| imps.iter().map(|i| i.module.clone()).collect::<Vec<String>>())
         .unwrap_or_default();
+    let h0 = *blake3::hash(&bytes).as_bytes();
+    let lh0 = crate::module_builder::lake_hash_bytes(&bytes);
+    let magic0 = bytes.len() >= 32 && bytes.starts_with(b"olean");
+    let samp0 = crate::module_builder::compute_single_file_sample_key_bytes(&bytes);
     let mut h = blake3::Hasher::new();
     h.update(b"olean-full:v3:");
-    h.update(blake3::hash(&bytes).as_bytes());
+    h.update(&h0);
+    let mut comp_entries: Vec<(PathBuf, crate::module_builder::CachedArtifactFileHash)> = Vec::new();
     let tags = ["srv", "priv", "ilean", "ir", "ir_sig"];
     for (idx, (tag, comp_path)) in tags.iter().zip(comp_paths.iter()).enumerate() {
         h.update(b"|");
@@ -220,14 +344,58 @@ pub(crate) fn compute_single_olean_digest_and_imports_with_stats(
                     fd_stable = false;
                 }
                 fd_stats[idx + 1] = Some(cpost);
+                let hc = *blake3::hash(&comp_bytes).as_bytes();
                 h.update(&[1u8]);
-                h.update(blake3::hash(&comp_bytes).as_bytes());
+                h.update(&hc);
+                if cpre == cpost {
+                    if let Some(cb) = crate::module_builder::canon_artifact_path_bytes(comp_path) {
+                        comp_entries.push((
+                            comp_path.clone(),
+                            crate::module_builder::CachedArtifactFileHash {
+                                canon_path_bytes: cb,
+                                stat: cpost,
+                                blake3: hc,
+                                lake_hash: crate::module_builder::lake_hash_bytes(&comp_bytes),
+                                olean_magic_ok: false,
+                                olean_imports: None,
+                                sample_key: Some(
+                                    crate::module_builder::compute_single_file_sample_key_bytes(
+                                        &comp_bytes,
+                                    ),
+                                ),
+                                epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                            },
+                        ));
+                    }
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 h.update(&[0u8]);
             }
             Err(_) => return None,
         }
+    }
+    if pre0 == post0 {
+        if let Some(cb0) = crate::module_builder::canon_artifact_path_bytes(olean_path) {
+            crate::module_builder::store_cached_artifact_file_hash(
+                olean_path,
+                crate::module_builder::CachedArtifactFileHash {
+                    canon_path_bytes: cb0,
+                    stat: post0,
+                    blake3: h0,
+                    lake_hash: lh0,
+                    olean_magic_ok: magic0,
+                    olean_imports: parsed_imps0,
+                    sample_key: Some(samp0),
+                    epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                },
+                read_started_ns,
+                allow_shm,
+            );
+        }
+    }
+    for (cp, ce) in comp_entries {
+        crate::module_builder::store_cached_artifact_file_hash(&cp, ce, read_started_ns, allow_shm);
     }
     let dig = h.finalize().to_hex().to_string();
     let post_stats = single_olean_stat_bundle(olean_path, comp_paths);
@@ -286,33 +454,32 @@ pub(super) static PROJECT_SOURCE_BLAKE3_MEMO: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 pub(crate) fn compute_cached_source_blake3(path: &Path) -> Option<String> {
-    let cur_sig = crate::module_builder::path_olean_stat_sig(path)?;
-    if cur_sig.size <= 65536 {
-        let (_, bytes, _) = crate::module_builder::read_regular_file_bound_stat(path).ok()?;
-        return Some(blake3::hash(&bytes).to_hex().to_string());
+    if let Ok(an) = crate::module_builder::load_source_analysis_cached(path) {
+        return Some(blake3::Hash::from(an.blake3).to_hex().to_string());
     }
+    compute_cached_source_blake3_bytes(path).map(|b| blake3::Hash::from(b).to_hex().to_string())
+}
+
+pub(crate) fn compute_cached_source_blake3_bytes(path: &Path) -> Option<[u8; 32]> {
+    if let Ok(an) = crate::module_builder::load_source_analysis_cached(path) {
+        return Some(an.blake3);
+    }
+    let cur_sig = crate::module_builder::path_regular_stat_sig_nofollow(path)?;
     let window = crate::module_builder::current_memo_window();
-    let mut sample_hasher = blake3::Hasher::new();
-    if let Ok(mut f) = fs::File::open(path) {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut buf = [0u8; 4096];
-        if let Ok(n) = f.read(&mut buf) {
-            sample_hasher.update(&buf[..n]);
-        }
-        if cur_sig.size > 8192 && f.seek(SeekFrom::End(-4096)).is_ok() {
-            if let Ok(n) = f.read(&mut buf) {
-                sample_hasher.update(&buf[..n]);
-            }
-        }
-    }
-    let sample_key = *sample_hasher.finalize().as_bytes();
+    let sample_key = if cur_sig.size > 65536 {
+        crate::module_builder::compute_single_file_sample_key_nofollow(path, cur_sig.size)?
+    } else {
+        [0u8; 32]
+    };
     let memo_key = (path.to_path_buf(), cur_sig, sample_key);
     let cache = PROJECT_SOURCE_BLAKE3_MEMO.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
     if crate::zygote::dev_records_subsecond_timestamps(&cur_sig) {
         if let Ok(guard) = cache.lock() {
             if let Some((w, hit)) = guard.get(&memo_key) {
                 if *w == window {
-                    return Some(hit.clone());
+                    if let Ok(parsed) = blake3::Hash::from_hex(hit.as_bytes()) {
+                        return Some(*parsed.as_bytes());
+                    }
                 }
             }
         }
@@ -320,22 +487,125 @@ pub(crate) fn compute_cached_source_blake3(path: &Path) -> Option<String> {
     let read_started_ns = crate::zygote::wall_clock_ns();
     let (fd_pre, bytes, fd_post) =
         crate::module_builder::read_regular_file_bound_stat(path).ok()?;
-    let hex = blake3::hash(&bytes).to_hex().to_string();
+    let h = blake3::hash(&bytes);
+    let hex = h.to_hex().to_string();
     if fd_pre == fd_post
         && fd_pre == cur_sig
-        && crate::module_builder::path_olean_stat_sig(path) == Some(fd_post)
+        && crate::module_builder::path_regular_stat_sig_nofollow(path) == Some(fd_post)
         && crate::module_builder::olean_stat_sig_trusted_at(&fd_post, read_started_ns)
     {
         if let Ok(mut guard) = cache.lock() {
             if crate::module_builder::current_memo_window() == window {
-                if guard.len() > 8192 {
+                if guard.len() >= 65_536 {
                     guard.clear();
                 }
-                guard.insert(memo_key, (window, hex.clone()));
+                guard.insert(memo_key, (window, hex));
             }
         }
     }
-    Some(hex)
+    Some(*h.as_bytes())
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedSourceTextEntry {
+    pub(crate) window: u64,
+    pub(crate) stat: crate::zygote::OleanFileStatSig,
+    pub(crate) text: std::sync::Arc<str>,
+    pub(crate) blake3: String,
+    pub(crate) header: crate::module_builder::HeaderInfo,
+}
+
+static SOURCE_TEXT_MEMO: std::sync::OnceLock<std::sync::Mutex<HashMap<Vec<u8>, CachedSourceTextEntry>>> =
+    std::sync::OnceLock::new();
+
+/// Read UTF-8 source text, BLAKE3, and parsed `HeaderInfo` with an in-process fresh-stat-validated
+/// memo (`SOURCE_TEXT_MEMO`, 256-entry / 16 MiB cap).
+///
+/// Always calls fresh `path_regular_stat_sig_nofollow` (C1) and requires `ctime < now - 2s`
+/// (`olean_stat_sig_trusted_at`) + subsecond timestamps so same-tick edits (M11) and symlinks
+/// never hit stale text. Eliminates redundant `.lean` re-reads across csimp preflight, freshness,
+/// hygiene, and pin verification in a single command (`<= 1` open per `.lean` file).
+pub(crate) fn read_source_text_blake3_and_header_cached(
+    path: &Path,
+) -> Option<(std::sync::Arc<str>, String, crate::module_builder::HeaderInfo)> {
+    let cur_sig = crate::module_builder::path_regular_stat_sig_nofollow(path)?;
+    let window = crate::module_builder::current_memo_window();
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    let canon_key_opt = crate::module_builder::canon_artifact_path_bytes(path);
+    if let Some(ref canon_key) = canon_key_opt {
+        if crate::module_builder::olean_stat_sig_trusted_at(&cur_sig, read_started_ns) {
+            let memo = SOURCE_TEXT_MEMO.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+            if let Ok(guard) = memo.lock() {
+                if let Some(hit) = guard.get(canon_key) {
+                    if hit.window == window && hit.stat == cur_sig {
+                        return Some((
+                            std::sync::Arc::clone(&hit.text),
+                            hit.blake3.clone(),
+                            hit.header.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    let (fd_pre, bytes, fd_post) =
+        crate::module_builder::read_regular_file_bound_stat(path).ok()?;
+    let h = blake3::hash(&bytes);
+    let hex = h.to_hex().to_string();
+    let sample_key = if fd_post.size > 65536 {
+        crate::module_builder::compute_single_file_sample_key_bytes(&bytes)
+    } else {
+        [0u8; 32]
+    };
+    let text_str = String::from_utf8(bytes).ok()?;
+    let header = crate::module_builder::parse_header_info(&text_str);
+    let text_arc: std::sync::Arc<str> = std::sync::Arc::from(text_str);
+    if fd_pre == fd_post
+        && fd_pre == cur_sig
+        && crate::module_builder::path_regular_stat_sig_nofollow(path) == Some(fd_post)
+        && crate::module_builder::olean_stat_sig_trusted_at(&fd_post, read_started_ns)
+    {
+        let cache = PROJECT_SOURCE_BLAKE3_MEMO.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            if crate::module_builder::current_memo_window() == window {
+                if guard.len() >= 65_536 {
+                    guard.clear();
+                }
+                guard.insert((path.to_path_buf(), fd_post, sample_key), (window, hex.clone()));
+            }
+        }
+        if let Some(canon_key) = canon_key_opt {
+            if text_arc.len() <= 2 * 1024 * 1024 {
+                let memo = SOURCE_TEXT_MEMO.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = memo.lock() {
+                    if crate::module_builder::current_memo_window() == window {
+                        let total_bytes: usize = guard.values().map(|e| e.text.len()).sum();
+                        if guard.len() >= 256 || total_bytes.saturating_add(text_arc.len()) > 16 * 1024 * 1024 {
+                            guard.clear();
+                        }
+                        guard.insert(
+                            canon_key,
+                            CachedSourceTextEntry {
+                                window,
+                                stat: fd_post,
+                                text: std::sync::Arc::clone(&text_arc),
+                                blake3: hex.clone(),
+                                header: header.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Some((text_arc, hex, header))
+}
+
+/// Read UTF-8 source text AND compute/populate `PROJECT_SOURCE_BLAKE3_MEMO` in a single `O_NOFOLLOW`
+/// read (backed by `SOURCE_TEXT_MEMO`) so callers that need both source text and BLAKE3 never read
+/// the `.lean` file twice.
+pub(crate) fn read_source_text_and_blake3_cached(path: &Path) -> Option<(String, String)> {
+    read_source_text_blake3_and_header_cached(path).map(|(t, h, _)| (t.to_string(), h))
 }
 
 pub(crate) fn resolve_project_lean_source(project_dir: &Path, rel_slash: &str) -> Option<PathBuf> {
@@ -383,8 +653,18 @@ pub(crate) fn resolve_project_olean_for_rel_path(canon_dir: &Path, rel_path: &st
 }
 
 pub(super) fn read_header_imports_from_file(path: &Path) -> Option<Vec<String>> {
-    let content = fs::read_to_string(path).ok()?;
-    let hdr = crate::module_builder::parse_header_info(&content);
+    if let Ok(an) = crate::module_builder::load_source_analysis_cached(path) {
+        if an.header.header_error.is_some() {
+            return None;
+        }
+        return Some(an.header.imports.clone());
+    }
+    let hdr = if let Some((_, _, h)) = read_source_text_blake3_and_header_cached(path) {
+        h
+    } else {
+        let content = fs::read_to_string(path).ok()?;
+        crate::module_builder::parse_header_info(&content)
+    };
     if hdr.header_error.is_some() {
         return None;
     }
@@ -431,10 +711,13 @@ pub(super) fn resolve_olean_search_dirs_and_tc(
         if !pb.is_dir() || crate::zygote::is_toolchain_dir_match(&pb, resolved_tc_lib.as_deref()) {
             return;
         }
-        let canon_pb = fs::canonicalize(&pb).ok();
+        let canon_pb = crate::module_builder::canonicalize_dir_cached(&pb);
         let already = search_dirs.iter().any(|existing| {
             existing == &pb
-                || match (&canon_pb, fs::canonicalize(existing).ok()) {
+                || match (
+                    &canon_pb,
+                    crate::module_builder::canonicalize_dir_cached(existing),
+                ) {
                     (Some(a), Some(b)) => a == &b,
                     _ => false,
                 }
@@ -610,6 +893,35 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     let search_refs: Vec<&Path> = search_dirs.iter().map(PathBuf::as_path).collect();
     let tc_ref = resolved_tc.as_ref().map(|(tc_lib, _)| tc_lib.as_path());
     let tc_gh_ref = resolved_tc.as_ref().map(|(_, gh)| gh.as_str());
+    let mut tc_builtin_memo: HashMap<String, bool> = HashMap::new();
+    let mut resolve_mod_some_memo: HashMap<String, bool> = HashMap::new();
+    let mut is_tc_builtin_cached = |m: &str| -> bool {
+        if let Some(&v) = tc_builtin_memo.get(m) {
+            return v;
+        }
+        let v = crate::zygote::is_resolved_toolchain_builtin_with_githash(
+            &search_refs,
+            m,
+            tc_ref,
+            tc_gh_ref,
+        );
+        tc_builtin_memo.insert(m.to_string(), v);
+        v
+    };
+    let mut is_closure_mod_some_cached = |m: &str| -> bool {
+        if let Some(&v) = resolve_mod_some_memo.get(m) {
+            return v;
+        }
+        let v = crate::zygote::resolve_closure_module_with_githash(
+            &search_refs,
+            m,
+            tc_ref,
+            tc_gh_ref,
+        )
+        .is_some();
+        resolve_mod_some_memo.insert(m.to_string(), v);
+        v
+    };
     let mut out: Vec<String> = Vec::new();
     let mut uncached_oleans: Vec<(
         String,
@@ -688,7 +1000,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                     break;
                 }
             }
-            if crate::zygote::is_resolved_toolchain_builtin(&search_refs, &cur_mod, tc_ref)
+            if is_tc_builtin_cached(&cur_mod)
                 && owner_root.is_none_or(|d| crate::zygote::is_toolchain_dir_match(d, tc_ref))
             {
                 owner_root = None;
@@ -755,10 +1067,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                     }
                     let mut children: Vec<String> = olean_sub_mods
                         .into_iter()
-                        .filter(|sub_mod| {
-                            crate::zygote::resolve_closure_module(&search_refs, sub_mod, tc_ref)
-                                .is_some()
-                        })
+                        .filter(|sub_mod| is_closure_mod_some_cached(sub_mod))
                         .collect();
                     if let Some(ref sub_lean) = sub_lean_opt {
                         if let Some(sub_mods) = read_header_imports_from_file(sub_lean) {
@@ -826,20 +1135,7 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                     self_entries.push(format!("{}:unbuilt:src={}", cur_mod, sd));
                 }
                 None if !search_dirs.is_empty() => {
-                    let tc_exempt = crate::zygote::is_resolved_toolchain_builtin(
-                        &search_refs,
-                        &cur_mod,
-                        tc_ref,
-                    ) && match (tc_ref, tc_gh_ref) {
-                        (Some(tc_lib_lean), Some(gh)) => {
-                            crate::module_builder::is_builtin_toolchain_module(
-                                tc_lib_lean,
-                                Some(gh),
-                                &cur_mod,
-                            )
-                        }
-                        _ => true,
-                    };
+                    let tc_exempt = is_tc_builtin_cached(&cur_mod);
                     if !tc_exempt {
                         self_entries.push(format!("{}:missing", cur_mod));
                     }
@@ -936,37 +1232,26 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                 (Some((od, olean_sub_mods, sample_key)), Some(sd)) => {
                     sample_check = Some((cand, comp_paths, cur_stats, sample_key));
                     self_entries.push(format!("{}:{}:src={}", cur_mod, od, sd));
-                    children.extend(olean_sub_mods.into_iter().filter(|sub_mod| {
-                        crate::zygote::resolve_closure_module(&search_refs, sub_mod, tc_ref)
-                            .is_some()
-                    }));
+                    children.extend(
+                        olean_sub_mods
+                            .into_iter()
+                            .filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
+                    );
                 }
                 (Some((od, olean_sub_mods, sample_key)), None) => {
                     sample_check = Some((cand, comp_paths, cur_stats, sample_key));
                     self_entries.push(format!("{}:{}", cur_mod, od));
-                    children.extend(olean_sub_mods.into_iter().filter(|sub_mod| {
-                        crate::zygote::resolve_closure_module(&search_refs, sub_mod, tc_ref)
-                            .is_some()
-                    }));
+                    children.extend(
+                        olean_sub_mods
+                            .into_iter()
+                            .filter(|sub_mod| is_closure_mod_some_cached(sub_mod)),
+                    );
                 }
                 (None, Some(sd)) if !search_dirs.is_empty() => {
                     self_entries.push(format!("{}:unbuilt:src={}", cur_mod, sd));
                 }
                 (None, None) if !search_dirs.is_empty() => {
-                    let tc_exempt = crate::zygote::is_resolved_toolchain_builtin(
-                        &search_refs,
-                        &cur_mod,
-                        tc_ref,
-                    ) && match (tc_ref, tc_gh_ref) {
-                        (Some(tc_lib_lean), Some(gh)) => {
-                            crate::module_builder::is_builtin_toolchain_module(
-                                tc_lib_lean,
-                                Some(gh),
-                                &cur_mod,
-                            )
-                        }
-                        _ => true,
-                    };
+                    let tc_exempt = is_tc_builtin_cached(&cur_mod);
                     if !tc_exempt {
                         self_entries.push(format!("{}:missing", cur_mod));
                     }

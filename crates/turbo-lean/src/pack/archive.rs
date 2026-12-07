@@ -8,13 +8,16 @@ use std::path::Path;
 use super::deferred::{
     encode_last_full_export_with_epoch, format_last_import_stamp_with_epoch,
     list_pending_deferred_pack_files, load_cached_portable_manifest_with_epoch,
-    read_last_full_export_with_epoch, read_last_import_stamp_with_epoch,
-    save_cached_portable_manifest_from_pack, stage_deferred_pack_record_locked,
+    load_imported_pack_attestations_with_epoch, read_last_full_export_with_epoch,
+    read_last_import_stamp_with_epoch, record_imported_pack_attestation_with_epoch,
+    save_cached_portable_manifest_from_pack, stage_deferred_pack_record_locked_with_digest,
 };
 use super::manifest::{
-    blob_hash_prefix, is_portable_artifact, pack_manifest_has_verified_ed25519,
-    read_pack_header_from_file, read_u64_le_at, resolve_pack_import_trust_domain,
-    sign_pack_manifest_ed25519, PackManifest, PackedBlob,
+    blob_hash_prefix, compute_delta_manifest_attestation_digest, compute_pack_attestation_digest,
+    decode_hex_fixed, encode_hex_bytes, get_store_manifest, is_portable_artifact,
+    pack_manifest_has_verified_ed25519, read_pack_header_from_file, read_u64_le_at,
+    replayed_olean_tuple, resolve_pack_import_trust_domain, sign_pack_manifest_ed25519,
+    BaseAttestation, PackManifest, PackedBlob, ReplayedOleanTuple,
 };
 
 #[cfg(test)]
@@ -361,6 +364,31 @@ pub fn export_pack_with_filter_mode_and_signing_key(
     header_only_shared_cas: bool,
     signing_key: Option<&str>,
 ) -> Result<(usize, usize, u64, Vec<u8>)> {
+    export_pack_with_options(
+        store,
+        only_portable,
+        exclude_actions,
+        exclude_blobs,
+        None,
+        inclusion_filter,
+        None,
+        header_only_shared_cas,
+        signing_key,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_pack_with_options(
+    store: &TurboStore,
+    only_portable: bool,
+    exclude_actions: &HashSet<String>,
+    exclude_blobs: &HashSet<String>,
+    exclude_replayed_oleans: Option<&HashSet<ReplayedOleanTuple>>,
+    inclusion_filter: Option<&ExportInclusionFilter>,
+    base_attestation: Option<&BaseAttestation>,
+    header_only_shared_cas: bool,
+    signing_key: Option<&str>,
+) -> Result<(usize, usize, u64, Vec<u8>)> {
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
     let signing_key_env = signing_key
         .map(|s| s.to_string())
@@ -369,7 +397,9 @@ pub fn export_pack_with_filter_mode_and_signing_key(
     let full_export_cache_path = if signing_key_env.is_none()
         && exclude_actions.is_empty()
         && exclude_blobs.is_empty()
+        && exclude_replayed_oleans.is_none()
         && inclusion_filter.is_none()
+        && base_attestation.is_none()
     {
         let state_sig: Option<(i64, i64, i64, i64, i64)> = store
             .conn
@@ -754,6 +784,7 @@ pub fn export_pack_with_filter_mode_and_signing_key(
 
     if actions.is_empty()
         && needed_blobs.is_empty()
+        && base_attestation.is_none()
         && (!exclude_actions.is_empty() || !exclude_blobs.is_empty())
     {
         return Ok((0, 0, 0, Vec::new()));
@@ -847,18 +878,23 @@ pub fn export_pack_with_filter_mode_and_signing_key(
 
     if header_only_shared_cas && !all_in_shared {
         drop(_pub_guard);
-        return export_pack_with_filter_mode_and_signing_key(
+        return export_pack_with_options(
             store,
             only_portable,
             exclude_actions,
             exclude_blobs,
+            exclude_replayed_oleans,
             inclusion_filter,
+            base_attestation,
             false,
             signing_key,
         );
     }
 
     let mut replayed_oleans = store.export_verified_kernel_replayed_oleans(&[])?;
+    if let Some(excl) = exclude_replayed_oleans {
+        replayed_oleans.retain(|r| !excl.contains(&replayed_olean_tuple(r)));
+    }
     if let Some(inc) = inclusion_filter {
         replayed_oleans.retain(|r| {
             let mod_ok = inc
@@ -888,6 +924,7 @@ pub fn export_pack_with_filter_mode_and_signing_key(
         ed25519_pubkey: None,
         ed25519_signature: None,
         replayed_oleans,
+        base_attestation: base_attestation.cloned(),
     };
     if let Some(ref sk_hex) = signing_key_env {
         sign_pack_manifest_ed25519(&mut manifest, sk_hex)?;
@@ -907,7 +944,12 @@ pub fn export_pack_with_filter_mode_and_signing_key(
 
     let n_acts = manifest.actions.len();
     let n_blobs = manifest.blobs.len();
-    if exclude_actions.is_empty() && exclude_blobs.is_empty() && inclusion_filter.is_none() {
+    if exclude_actions.is_empty()
+        && exclude_blobs.is_empty()
+        && exclude_replayed_oleans.is_none()
+        && inclusion_filter.is_none()
+        && base_attestation.is_none()
+    {
         save_cached_portable_manifest_from_pack(&store.root, &manifest);
     }
     if let Some(cache_file) = full_export_cache_path {
@@ -1025,21 +1067,64 @@ pub fn export_pack_with_filter_and_signing_key(
     inclusion_filter: Option<&ExportInclusionFilter>,
     signing_key: Option<&str>,
 ) -> Result<(usize, usize, u64)> {
+    let (n_acts, n_blobs, total_raw_bytes, _) = export_pack_with_delta_and_signing_key(
+        store,
+        output_path,
+        only_portable,
+        exclude_actions,
+        exclude_blobs,
+        None,
+        inclusion_filter,
+        None,
+        signing_key,
+    )?;
+    Ok((n_acts, n_blobs, total_raw_bytes))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn export_pack_with_delta_and_signing_key(
+    store: &TurboStore,
+    output_path: &Path,
+    only_portable: bool,
+    exclude_actions: &HashSet<String>,
+    exclude_blobs: &HashSet<String>,
+    exclude_replayed_oleans: Option<&HashSet<ReplayedOleanTuple>>,
+    inclusion_filter: Option<&ExportInclusionFilter>,
+    base_attestation: Option<&BaseAttestation>,
+    signing_key: Option<&str>,
+) -> Result<(usize, usize, u64, String)> {
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
-    let (n_acts, n_blobs, total_raw_bytes, pack_stream) =
-        export_pack_with_filter_mode_and_signing_key(
-            store,
-            only_portable,
-            exclude_actions,
-            exclude_blobs,
-            inclusion_filter,
-            false,
-            signing_key,
-        )?;
+    let (n_acts, n_blobs, total_raw_bytes, pack_stream) = export_pack_with_options(
+        store,
+        only_portable,
+        exclude_actions,
+        exclude_blobs,
+        exclude_replayed_oleans,
+        inclusion_filter,
+        base_attestation,
+        false,
+        signing_key,
+    )?;
+
+    let attestation_digest = if pack_stream.len() >= 16
+        && (pack_stream.starts_with(b"TLPK\x00\x00\x00\x02")
+            || pack_stream.starts_with(b"TLPK\x00\x00\x00\x03"))
+    {
+        let hlen = read_u64_le_at(&pack_stream, 8) as usize;
+        if 16 + hlen <= pack_stream.len() {
+            serde_json::from_slice::<PackManifest>(&pack_stream[16..16 + hlen])
+                .map(|m| encode_hex_bytes(&compute_pack_attestation_digest(&m)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
 
     if pack_stream.len() <= 64 * 1024 * 1024 && std::env::var("TURBO_LEAN_FORCE_ZSTD").is_err() {
         fs::write(output_path, &pack_stream)?;
-        return Ok((n_acts, n_blobs, total_raw_bytes));
+        return Ok((n_acts, n_blobs, total_raw_bytes, attestation_digest));
     }
 
     let tmp_raw = crate::shm_cache::StagedTempFile::write(
@@ -1068,7 +1153,172 @@ pub fn export_pack_with_filter_and_signing_key(
         fs::write(output_path, &pack_stream)?;
     }
 
-    Ok((n_acts, n_blobs, total_raw_bytes))
+    Ok((n_acts, n_blobs, total_raw_bytes, attestation_digest))
+}
+
+pub(crate) fn hash_file_blake3_hex(path: &Path) -> Result<String> {
+    let mut f = fs::File::open(path)
+        .with_context(|| format!("Failed to open {} for BLAKE3 hashing", path.display()))?;
+    let mut h = blake3::Hasher::new();
+    h.update_reader(&mut f)
+        .with_context(|| format!("Failed to hash {}", path.display()))?;
+    Ok(h.finalize().to_hex().to_string())
+}
+
+/// Fail-closed verification of `PackManifest.base_attestation` before importing a delta `.tlpack`.
+/// Verifies:
+/// 1. `base_attestation_digest` and `base_trust_domain` are well-formed.
+/// 2. An untrusted base can NEVER be promoted to `trusted` via a delta import.
+/// 3. The target store either previously imported a base pack whose recorded attestation matches
+///    `base_attestation_digest` (and `base_pack_digest` when recorded) with compatible trust domain,
+///    OR the store's current trusted `DeltaManifest` satisfies `base_attestation_digest`.
+/// 4. Every action output blob omitted from the delta payload is already intact on disk and in
+///    SQLite `blobs` (with `trust_domain = 'trusted'` when importing into `'trusted'`).
+pub fn verify_delta_base_attestation(
+    store: &TurboStore,
+    manifest: &PackManifest,
+    effective_trust_domain: &str,
+) -> Result<()> {
+    let Some(ref ba) = manifest.base_attestation else {
+        return Ok(());
+    };
+    decode_hex_fixed::<32>(&ba.base_attestation_digest).with_context(|| {
+        format!(
+            "Invalid `base_attestation_digest` in delta pack manifest: `{}`",
+            ba.base_attestation_digest
+        )
+    })?;
+    if !ba.base_pack_digest.is_empty() {
+        decode_hex_fixed::<32>(&ba.base_pack_digest).with_context(|| {
+            format!(
+                "Invalid `base_pack_digest` in delta pack manifest: `{}`",
+                ba.base_pack_digest
+            )
+        })?;
+    }
+    if ba.base_trust_domain != "trusted" && ba.base_trust_domain != "untrusted" {
+        anyhow::bail!(
+            "Unsupported `base_trust_domain` `{}` in delta pack manifest (expected 'trusted' or 'untrusted')",
+            ba.base_trust_domain
+        );
+    }
+    if effective_trust_domain == "trusted" && ba.base_trust_domain != "trusted" {
+        anyhow::bail!(
+            "Refusing to import delta pack into 'trusted' domain: base_attestation declares untrusted base (`base_trust_domain={}`)",
+            ba.base_trust_domain
+        );
+    }
+
+    let records =
+        load_imported_pack_attestations_with_epoch(&store.root, crate::TURBO_LEAN_BUILD_EPOCH);
+    let matching_att: Vec<_> = records
+        .iter()
+        .filter(|r| r.attestation_digest == ba.base_attestation_digest)
+        .collect();
+    if !matching_att.is_empty() {
+        let matched_rec = if !ba.base_pack_digest.is_empty() {
+            matching_att
+                .iter()
+                .copied()
+                .find(|r| r.pack_digest.as_deref() == Some(ba.base_pack_digest.as_str()))
+        } else if effective_trust_domain == "trusted" {
+            matching_att
+                .iter()
+                .copied()
+                .find(|r| r.trust_domain == "trusted")
+                .or_else(|| matching_att.first().copied())
+        } else {
+            matching_att.first().copied()
+        };
+        let Some(rec) = matched_rec else {
+            if let Some(other_pd) = matching_att.iter().find_map(|r| r.pack_digest.as_deref()) {
+                anyhow::bail!(
+                    "Delta pack `base_pack_digest` mismatch: delta expects {}, but store imported base pack {}",
+                    ba.base_pack_digest,
+                    other_pd
+                );
+            }
+            anyhow::bail!(
+                "Refusing to import delta pack: recorded base pack ({}) is missing `pack_digest` binding for expected base_pack_digest={}",
+                ba.base_attestation_digest,
+                ba.base_pack_digest
+            );
+        };
+        if effective_trust_domain == "trusted" && rec.trust_domain != "trusted" {
+            anyhow::bail!(
+                "Refusing to promote untrusted base pack ({}) to 'trusted' via delta pack import",
+                ba.base_attestation_digest
+            );
+        }
+    } else {
+        // Allow delta packs exported from a `DeltaManifest` JSON when the store's current non-empty
+        // trusted manifest satisfies `base_attestation_digest`.
+        let dm_portable = get_store_manifest(store, true)?;
+        let dm_portable_dig = compute_delta_manifest_attestation_digest(&dm_portable);
+        let store_matches = if !dm_portable.action_keys.is_empty()
+            && dm_portable_dig == ba.base_attestation_digest
+        {
+            true
+        } else {
+            let dm_all = get_store_manifest(store, false)?;
+            !dm_all.action_keys.is_empty()
+                && compute_delta_manifest_attestation_digest(&dm_all) == ba.base_attestation_digest
+        };
+        if !store_matches {
+            anyhow::bail!(
+                "Refusing to import delta pack: required base pack with base_attestation_digest={} is missing or tampered in target store",
+                ba.base_attestation_digest
+            );
+        }
+    }
+
+    // Verify every action output blob not carried inline by the delta pack already exists intact
+    // in the base store with a compatible trust domain (never silently promoting untrusted blobs).
+    let delta_blobs: HashSet<&str> = manifest
+        .blobs
+        .iter()
+        .map(|b| b.blob_hash.as_str())
+        .collect();
+    let mut blob_stmt = store
+        .conn
+        .prepare_cached("SELECT trust_domain FROM blobs WHERE blob_hash = ?1")?;
+    for a in &manifest.actions {
+        for o in &a.outputs {
+            if delta_blobs.contains(o.blob_hash.as_str()) {
+                continue;
+            }
+            if !matches!(
+                crate::db::probe_blob_digest(
+                    &store.blob_path(&o.blob_hash),
+                    &o.blob_hash,
+                    o.size_bytes
+                ),
+                crate::db::BlobDisk::Intact
+            ) {
+                anyhow::bail!(
+                    "Refusing to import delta pack: base output blob {} referenced by action {} is missing or corrupted in target store",
+                    o.blob_hash,
+                    a.action_key
+                );
+            }
+            let blob_td: Option<String> = blob_stmt
+                .query_row(rusqlite::params![&o.blob_hash], |r| r.get(0))
+                .ok();
+            let Some(blob_td) = blob_td else {
+                anyhow::bail!(
+                    "Refusing to import delta pack: base output blob {} is absent from target store metadata",
+                    o.blob_hash
+                );
+            };
+            if effective_trust_domain == "trusted" && blob_td != "trusted" {
+                anyhow::bail!(
+                    "Refusing to promote untrusted base blob {} to 'trusted' via delta pack import",
+                    o.blob_hash
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn try_parse_v3_header(input_bytes: &[u8]) -> Option<PackManifest> {
@@ -1286,6 +1536,9 @@ pub fn try_stateless_cold_import_with_domain(
     let (file_len, magic, header_buf) = read_pack_header_from_file(input_path)?;
     let header_len = header_buf.len();
     let manifest = serde_json::from_slice::<PackManifest>(&header_buf).ok()?;
+    if manifest.base_attestation.is_some() {
+        return None;
+    }
     let td = resolve_pack_import_trust_domain(
         &manifest,
         requested_domain,
@@ -1302,13 +1555,15 @@ pub fn try_stateless_cold_import_with_domain(
     if !size_ok {
         return None;
     }
+    let pack_digest = hash_file_blake3_hex(input_path).ok()?;
     let _pub_guard = crate::db::acquire_cas_publication_guard(store_root).ok()?;
     let (staged_blobs, _) = prestage_blobs_from_shared_cas(store_root, &manifest)?;
     let mut v3_bytes = Vec::with_capacity(16 + header_len);
     v3_bytes.extend_from_slice(b"TLPK\x00\x00\x00\x03");
     v3_bytes.extend_from_slice(&(header_len as u64).to_le_bytes());
     v3_bytes.extend_from_slice(&header_buf);
-    if !stage_deferred_pack_record_locked(store_root, td, &v3_bytes) {
+    if !stage_deferred_pack_record_locked_with_digest(store_root, td, &v3_bytes, Some(&pack_digest))
+    {
         return None;
     }
     drop(_pub_guard);
@@ -1363,6 +1618,9 @@ pub(crate) fn try_stateless_warm_import_with_domain_and_epoch(
         read_last_import_stamp_with_epoch(store_root, expected_epoch)?;
     let (_, _, header_buf) = read_pack_header_from_file(input_path)?;
     let manifest = serde_json::from_slice::<PackManifest>(&header_buf).ok()?;
+    if manifest.base_attestation.is_some() {
+        return None;
+    }
     let td = resolve_pack_import_trust_domain(
         &manifest,
         requested_domain,
@@ -1383,6 +1641,7 @@ pub(crate) fn try_stateless_warm_import_with_domain_and_epoch(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
     store: &mut TurboStore,
     manifest: &PackManifest,
@@ -1391,6 +1650,7 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
     trust_domain: &str,
     trusted_pubkey: Option<&str>,
     already_holds_gc_lock: bool,
+    pack_digest: Option<&str>,
 ) -> Result<(usize, usize)> {
     let _pub_guard = if already_holds_gc_lock {
         None
@@ -1402,6 +1662,8 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
     } else {
         "untrusted"
     };
+    verify_delta_base_attestation(store, manifest, td)?;
+    let attestation_digest = encode_hex_bytes(&compute_pack_attestation_digest(manifest));
     let header_json = serde_json::to_vec(manifest).unwrap_or_default();
     let header_hash = blake3::hash(&header_json).to_hex().to_string();
     let stamp_val = format_last_import_stamp_with_epoch(
@@ -1514,8 +1776,19 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
                 write_stamp()?;
             }
             if td == "trusted" {
-                save_cached_portable_manifest_from_pack(&store.root, manifest);
+                if manifest.base_attestation.is_some() {
+                    let _ = get_store_manifest(store, true);
+                } else {
+                    save_cached_portable_manifest_from_pack(&store.root, manifest);
+                }
             }
+            record_imported_pack_attestation_with_epoch(
+                &store.root,
+                pack_digest,
+                &attestation_digest,
+                td,
+                crate::TURBO_LEAN_BUILD_EPOCH,
+            )?;
             return Ok((manifest.actions.len(), effective_blobs.len()));
         }
     }
@@ -1526,8 +1799,19 @@ pub(crate) fn finish_import_from_prestaged_shared_cas_inner(
         store.sync_sqlite_durable()?;
     }
     write_stamp()?;
+    record_imported_pack_attestation_with_epoch(
+        &store.root,
+        pack_digest,
+        &attestation_digest,
+        td,
+        crate::TURBO_LEAN_BUILD_EPOCH,
+    )?;
     if td == "trusted" {
-        save_cached_portable_manifest_from_pack(&store.root, manifest);
+        if manifest.base_attestation.is_some() {
+            let _ = get_store_manifest(store, true);
+        } else {
+            save_cached_portable_manifest_from_pack(&store.root, manifest);
+        }
     }
     Ok(res)
 }
@@ -1537,14 +1821,31 @@ pub(crate) fn try_import_from_shared_cas_with_domain(
     manifest: &PackManifest,
     trust_domain: &str,
 ) -> Result<Option<(usize, usize)>> {
-    try_import_from_shared_cas_with_domain_and_pubkey(store, manifest, trust_domain, None)
+    try_import_from_shared_cas_with_domain_pubkey_and_digest(store, manifest, trust_domain, None, None)
 }
 
+#[cfg(test)]
 pub(crate) fn try_import_from_shared_cas_with_domain_and_pubkey(
     store: &mut TurboStore,
     manifest: &PackManifest,
     trust_domain: &str,
     trusted_pubkey: Option<&str>,
+) -> Result<Option<(usize, usize)>> {
+    try_import_from_shared_cas_with_domain_pubkey_and_digest(
+        store,
+        manifest,
+        trust_domain,
+        trusted_pubkey,
+        None,
+    )
+}
+
+pub(crate) fn try_import_from_shared_cas_with_domain_pubkey_and_digest(
+    store: &mut TurboStore,
+    manifest: &PackManifest,
+    trust_domain: &str,
+    trusted_pubkey: Option<&str>,
+    pack_digest: Option<&str>,
 ) -> Result<Option<(usize, usize)>> {
     let _pub_guard = crate::db::acquire_cas_publication_guard(&store.root)?;
     let Some((staged_blobs, total_newly_written)) =
@@ -1560,6 +1861,7 @@ pub(crate) fn try_import_from_shared_cas_with_domain_and_pubkey(
         trust_domain,
         trusted_pubkey,
         true,
+        pack_digest,
     )?;
     Ok(Some(res))
 }
@@ -1579,6 +1881,9 @@ pub fn try_read_and_prestage_pack(
     let (file_len, magic, header_buf) = read_pack_header_from_file(input_path)?;
     let header_len = header_buf.len();
     let manifest = serde_json::from_slice::<PackManifest>(&header_buf).ok()?;
+    if manifest.base_attestation.is_some() {
+        return None;
+    }
     // Abort before any blob is staged: an arch-mismatched non-portable pack
     // must not leave orphan CAS files behind. The caller then falls back to
     // the policy import path, which refuses it with the named error.
@@ -1610,6 +1915,7 @@ pub fn import_pack_with_policy(
             trusted_pubkey,
             allow_unattested_trusted,
         )?;
+        let pack_dig = hash_file_blake3_hex(input_path)?;
         let res = finish_import_from_prestaged_shared_cas_inner(
             store,
             &manifest,
@@ -1618,6 +1924,7 @@ pub fn import_pack_with_policy(
             td,
             trusted_pubkey,
             false,
+            Some(&pack_dig),
         );
         drop(pub_guard);
         return res;
@@ -1686,19 +1993,26 @@ pub fn import_pack_bytes_with_policy(
             (m, &[])
         };
 
+    let raw_pack_digest = blake3::hash(input_bytes).to_hex().to_string();
     let td = resolve_pack_import_trust_domain(
         &manifest,
         requested_domain,
         trusted_pubkey,
         allow_unattested_trusted,
     )?;
+    verify_delta_base_attestation(store, &manifest, td)?;
+    let attestation_digest = encode_hex_bytes(&compute_pack_attestation_digest(&manifest));
 
     let expected_payload: usize = manifest.blobs.iter().map(|b| b.size_bytes as usize).sum();
     if is_v3_header_only || (!payload_region.is_empty() && payload_region.len() == expected_payload)
     {
-        if let Some(res) =
-            try_import_from_shared_cas_with_domain_and_pubkey(store, &manifest, td, trusted_pubkey)?
-        {
+        if let Some(res) = try_import_from_shared_cas_with_domain_pubkey_and_digest(
+            store,
+            &manifest,
+            td,
+            trusted_pubkey,
+            Some(&raw_pack_digest),
+        )? {
             return Ok(res);
         }
     }
@@ -1937,6 +2251,16 @@ pub fn import_pack_bytes_with_policy(
             if installed_replayed > 0 {
                 store.sync_sqlite_durable()?;
             }
+            record_imported_pack_attestation_with_epoch(
+                &store.root,
+                Some(&raw_pack_digest),
+                &attestation_digest,
+                td,
+                crate::TURBO_LEAN_BUILD_EPOCH,
+            )?;
+            if td == "trusted" && manifest.base_attestation.is_some() {
+                let _ = get_store_manifest(store, true);
+            }
             return Ok((manifest.actions.len(), staged_blobs.len()));
         }
     }
@@ -1944,6 +2268,16 @@ pub fn import_pack_bytes_with_policy(
     let res = store.batch_import_pack_metadata_with_domain(&staged_blobs, &manifest.actions, td)?;
     if manifest.actions.is_empty() && staged_blobs.is_empty() && installed_replayed > 0 {
         store.sync_sqlite_durable()?;
+    }
+    record_imported_pack_attestation_with_epoch(
+        &store.root,
+        Some(&raw_pack_digest),
+        &attestation_digest,
+        td,
+        crate::TURBO_LEAN_BUILD_EPOCH,
+    )?;
+    if td == "trusted" && manifest.base_attestation.is_some() {
+        let _ = get_store_manifest(store, true);
     }
     Ok(res)
 }

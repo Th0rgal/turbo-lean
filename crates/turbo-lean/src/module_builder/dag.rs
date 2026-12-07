@@ -261,7 +261,7 @@ pub struct ProjectConfig {
     pub canonical_config_digest: String,
     pub is_untrusted: bool,
 }
-/// A single parsed import directive with Lake v4.35 module-system visibility flags.
+/// A single parsed import directive with Lake v4.36 module-system visibility flags.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedImport {
     pub module: String,
@@ -269,8 +269,8 @@ pub struct ParsedImport {
     pub is_meta: bool,
     pub import_all: bool,
 }
-/// Parsed header metadata from a `.lean` module file, aligned with Lean v4.35 `Lean.ParseImports`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Parsed header metadata from a `.lean` module file, aligned with Lean v4.36 `Lean.ParseImports`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeaderInfo {
     pub is_module: bool,
     pub has_prelude: bool,
@@ -835,7 +835,7 @@ pub(super) fn parse_module_ident_at(
     Ok((parts.join("."), next_pos))
 }
 
-/// Exact Lean v4.35 `Lean.ParseImports` (`ParseImportsFast.lean` + `Lean.Parser.Module`) header parser:
+/// Exact Lean v4.36 `Lean.ParseImports` (`ParseImportsFast.lean` + `Lean.Parser.Module`) header parser:
 /// handles `module`, `prelude` (and implicit `Init` + `meta Init` when `prelude` is omitted),
 /// per-import visibility modifiers (`public`, `meta`, `all`), duplicate imports with distinct flags,
 /// strict termination at the first non-header token (including `;`, doc comments `/--`/`/-!`, attributes, etc.),
@@ -1107,8 +1107,234 @@ pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bo
     Some((out, is_module))
 }
 #[allow(clippy::type_complexity)]
-pub(super) static LEAN_INFO_CACHE: OnceLock<Mutex<HashMap<PathBuf, (String, PathBuf, PathBuf)>>> =
+pub(super) static LEAN_INFO_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), (String, PathBuf, PathBuf)>>> =
     OnceLock::new();
+
+const LEAN_GITHASH_CACHE_SCHEMA: &str = "lean_githash_v1";
+const LAKE_MAT_CACHE_SCHEMA: &str = "lake_mat_v1";
+
+#[derive(Serialize, Deserialize)]
+struct LeanGithashCacheEntry {
+    schema: String,
+    key_hash: String,
+    githash: String,
+    entry_blake3: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LakeMatCacheArtifact {
+    name: String,
+    path: String,
+    blake3: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LakeMatCacheEntry {
+    schema: String,
+    key_hash: String,
+    artifacts: Vec<LakeMatCacheArtifact>,
+    entry_blake3: String,
+}
+
+fn hash_file_stat_tuple(h: &mut blake3::Hasher, label: &str, path: &Path) {
+    update_hasher_lp(h, label.as_bytes());
+    let sym = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            h.update(b"absent\n");
+            return;
+        }
+    };
+    let is_symlink = sym.file_type().is_symlink();
+    h.update(if is_symlink { b"symlink\n" } else { b"direct\n" });
+    if is_symlink {
+        if let Ok(canon) = path.canonicalize() {
+            update_hasher_lp(h, canon.as_os_str().as_encoded_bytes());
+        } else {
+            h.update(b"dangling\n");
+            return;
+        }
+    }
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => {
+            h.update(b"missing_target\n");
+            return;
+        }
+    };
+    h.update(b"present\n");
+    h.update(&meta.len().to_le_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        h.update(&meta.dev().to_le_bytes());
+        h.update(&meta.ino().to_le_bytes());
+        h.update(&meta.mtime().to_le_bytes());
+        h.update(&meta.mtime_nsec().to_le_bytes());
+        // ctime_ns is mandatory: defeats `touch -r` mtime-restoring library/binary swaps (L6/L7).
+        h.update(&meta.ctime().to_le_bytes());
+        h.update(&meta.ctime_nsec().to_le_bytes());
+        h.update(&meta.mode().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(mt) = meta.modified() {
+            if let Ok(d) = mt.duration_since(std::time::UNIX_EPOCH) {
+                h.update(&d.as_nanos().to_le_bytes());
+            }
+        }
+    }
+}
+
+fn turbo_lean_build_epoch_identity() -> &'static str {
+    static ID: OnceLock<String> = OnceLock::new();
+    ID.get_or_init(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"turbo-lean-build-epoch-v1\n");
+        update_hasher_lp(&mut h, env!("CARGO_PKG_VERSION").as_bytes());
+        if let Ok(exe) = std::env::current_exe() {
+            let canon = exe.canonicalize().unwrap_or(exe);
+            update_hasher_lp(&mut h, canon.as_os_str().as_encoded_bytes());
+            hash_file_stat_tuple(&mut h, "current_exe", &canon);
+        }
+        h.finalize().to_hex().to_string()
+    })
+}
+
+/// Only persist `lean --githash` when the canonical binary is a real regular file directly inside
+/// `.../toolchains/<name>/bin/lean` (never for an `elan` proxy or arbitrary wrapper).
+pub(crate) fn is_persistable_toolchain_lean_bin(canon_bin: &Path) -> bool {
+    if path_is_elan_proxy_bin(canon_bin) {
+        return false;
+    }
+    let Ok(sym) = fs::symlink_metadata(canon_bin) else {
+        return false;
+    };
+    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+        return false;
+    }
+    let comps: Vec<String> = canon_bin
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_string())
+        .collect();
+    let n = comps.len();
+    if n < 4 {
+        return false;
+    }
+    (comps[n - 1] == "lean" || comps[n - 1] == "lean.exe")
+        && comps[n - 2] == "bin"
+        && !comps[n - 3].is_empty()
+        && comps[n - 4] == "toolchains"
+}
+
+/// Compute the fail-closed stat-bound cache key for `lean --githash` covering `lean`, `lake`,
+/// `leanc`, and every toolchain shared library (`lib/lean/lib{leanshared*,Init_shared}.{so,dylib}`).
+pub(crate) fn compute_lean_githash_key(canon_bin: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"lean_githash_v1\n");
+    update_hasher_lp(&mut h, turbo_lean_build_epoch_identity().as_bytes());
+    update_hasher_lp(&mut h, canon_bin.as_os_str().as_encoded_bytes());
+    hash_file_stat_tuple(&mut h, "bin/lean", canon_bin);
+    if let Some(bin_dir) = canon_bin.parent() {
+        hash_file_stat_tuple(&mut h, "bin/lake", &bin_dir.join("lake"));
+        hash_file_stat_tuple(&mut h, "bin/leanc", &bin_dir.join("leanc"));
+        if let Some(tc_root) = bin_dir.parent() {
+            let lib_lean = tc_root.join("lib").join("lean");
+            for lib in [
+                "libleanshared.so",
+                "libleanshared_1.so",
+                "libleanshared_2.so",
+                "libInit_shared.so",
+                "libleanshared.dylib",
+                "libleanshared_1.dylib",
+                "libleanshared_2.dylib",
+                "libInit_shared.dylib",
+            ] {
+                hash_file_stat_tuple(&mut h, lib, &lib_lean.join(lib));
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn lean_githash_entry_digest(schema: &str, key_hash: &str, githash: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"lean_githash_v1_entry\n");
+    update_hasher_lp(&mut h, schema.as_bytes());
+    update_hasher_lp(&mut h, key_hash.as_bytes());
+    update_hasher_lp(&mut h, githash.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn read_persistent_lean_githash(canon_bin: &Path, key_hash: &str) -> Option<String> {
+    if !is_persistable_toolchain_lean_bin(canon_bin) {
+        return None;
+    }
+    let fname = format!("{key_hash}.json");
+    let bytes = crate::shm_cache::read_verified_private_store_file(LEAN_GITHASH_CACHE_SCHEMA, &fname)?;
+    let entry: LeanGithashCacheEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.schema != LEAN_GITHASH_CACHE_SCHEMA
+        || entry.key_hash != key_hash
+        || entry.githash.is_empty()
+    {
+        return None;
+    }
+    let expected = lean_githash_entry_digest(&entry.schema, &entry.key_hash, &entry.githash);
+    if entry.entry_blake3 != expected {
+        return None;
+    }
+    Some(entry.githash)
+}
+
+fn write_persistent_lean_githash(canon_bin: &Path, key_hash: &str, githash: &str) {
+    if githash.is_empty() || !is_persistable_toolchain_lean_bin(canon_bin) {
+        return;
+    }
+    let entry = LeanGithashCacheEntry {
+        schema: LEAN_GITHASH_CACHE_SCHEMA.to_string(),
+        key_hash: key_hash.to_string(),
+        githash: githash.to_string(),
+        entry_blake3: lean_githash_entry_digest(LEAN_GITHASH_CACHE_SCHEMA, key_hash, githash),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let fname = format!("{key_hash}.json");
+        let _ = crate::shm_cache::write_verified_private_store_file(
+            LEAN_GITHASH_CACHE_SCHEMA,
+            &fname,
+            &bytes,
+        );
+    }
+}
+
+pub(crate) fn query_lean_githash_cached(canon_bin: &Path, sys_path: &str) -> Result<(String, String)> {
+    let key_hash = compute_lean_githash_key(canon_bin);
+    if let Some(gh) = read_persistent_lean_githash(canon_bin, &key_hash) {
+        return Ok((gh, key_hash));
+    }
+    let githash_out = Command::new(canon_bin)
+        .env("PATH", sys_path)
+        .arg("--githash")
+        .output()
+        .context("Failed to execute `lean --githash`")?;
+    if !githash_out.status.success() {
+        anyhow::bail!(
+            "`lean --githash` failed for {}: {}",
+            canon_bin.display(),
+            String::from_utf8_lossy(&githash_out.stderr)
+        );
+    }
+    let githash = String::from_utf8_lossy(&githash_out.stdout)
+        .trim()
+        .to_string();
+    if githash.is_empty() {
+        anyhow::bail!(
+            "`lean --githash` returned empty output for {}: fail-closed toolchain gate",
+            canon_bin.display()
+        );
+    }
+    write_persistent_lean_githash(canon_bin, &key_hash, &githash);
+    Ok((githash, key_hash))
+}
 pub(super) fn path_has_toolchain_component(path: &Path, tc_dir_name: &str) -> bool {
     let comps: Vec<String> = path
         .components()
@@ -1244,7 +1470,7 @@ pub(crate) fn read_olean_header_version_and_githash_confined(
     base_root: &Path,
     path: &Path,
 ) -> Option<(String, String)> {
-    let canon_base = base_root.canonicalize().ok()?;
+    let canon_base = canonicalize_dir_cached(base_root)?;
     let rel = path.strip_prefix(&canon_base).ok()?;
     if rel.as_os_str().is_empty() {
         return None;
@@ -1612,7 +1838,7 @@ pub(super) fn resolve_toolchain_compiler_with_roots(
         for root in &elan_roots {
             let v435 = root
                 .join("toolchains")
-                .join("leanprover--lean4---v4.35.0")
+                .join("leanprover--lean4---v4.36.0")
                 .join("bin/lean");
             if v435.is_file() {
                 candidate_bins.push(v435);
@@ -1692,9 +1918,10 @@ pub(super) fn resolve_toolchain_compiler_with_roots(
             canon_proj.display()
         );
     }
+    let githash_key = compute_lean_githash_key(&canon_bin);
     let cache = LEAN_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((gh, lib_lean, lib)) = guard.get(&canon_bin) {
+        if let Some((gh, lib_lean, lib)) = guard.get(&(canon_bin.clone(), githash_key.clone())) {
             if !has_specific_tc
                 || used_fallback_tc
                 || path_has_toolchain_component(&canon_bin, &tc_dir_name)
@@ -1714,27 +1941,7 @@ pub(super) fn resolve_toolchain_compiler_with_roots(
             }
         }
     }
-    let githash_out = Command::new(&canon_bin)
-        .env("PATH", crate::trusted_tools::trusted_sys_path())
-        .arg("--githash")
-        .output()
-        .context("Failed to execute `lean --githash`")?;
-    if !githash_out.status.success() {
-        anyhow::bail!(
-            "`lean --githash` failed for {}: {}",
-            canon_bin.display(),
-            String::from_utf8_lossy(&githash_out.stderr)
-        );
-    }
-    let githash = String::from_utf8_lossy(&githash_out.stdout)
-        .trim()
-        .to_string();
-    if githash.is_empty() {
-        anyhow::bail!(
-            "`lean --githash` returned empty output for {}: fail-closed toolchain gate",
-            canon_bin.display()
-        );
-    }
+    let (githash, _) = query_lean_githash_cached(&canon_bin, &crate::trusted_tools::trusted_sys_path())?;
     // Verify that `canon_bin` matches the requested `toolchain` when `strict_tc` and `has_specific_tc` are true
     if !used_fallback_tc
         && has_specific_tc
@@ -1835,7 +2042,7 @@ pub(super) fn resolve_toolchain_compiler_with_roots(
     let lib = prefix_root.join("lib");
     if let Ok(mut guard) = cache.lock() {
         guard.insert(
-            canon_bin.clone(),
+            (canon_bin.clone(), githash_key),
             (githash.clone(), lib_lean.clone(), lib.clone()),
         );
     }
@@ -2907,7 +3114,7 @@ pub(super) fn parse_toml_globs(val: &str) -> Result<Vec<GlobSpec>> {
 /// path or `..` would point builds (and their writes) outside it.
 ///
 /// This is a containment rule, not Lake parity. Lake accepts `srcDir = "../sibling"` and builds
-/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.35.0
+/// the modules a library's globs find there as that library's own: Lake 5.0.0 on Lean 4.36.0
 /// applied the expanding package's and library's `leanOptions`, not the sibling's, and wrote the
 /// artifacts under the expanding package. A dependency checked out below the package directory
 /// (`.lake/packages/<dep>`) needs no `..` and passes this check.
@@ -2935,7 +3142,7 @@ pub(super) enum LakeScope {
     Lib,
     Exe,
 }
-/// How a Lake 4.35 field that turbo-lean does not read itself affects the build.
+/// How a Lake 4.36 field that turbo-lean does not read itself affects the build.
 pub(super) enum LakeField {
     /// Metadata, server, linker and native-library settings: no effect on a module's
     /// `.olean`/`.ilean`/`.c` or on the trace turbo-lean writes for it.
@@ -3753,10 +3960,20 @@ pub(super) fn parse_lakefile_toml_inner(
                     "packagesDir" => pkg.packages_dir = toml_path_field()?,
                     "binDir" => pkg.bin_dir = toml_path_field()?,
                     "defaultTargets" => {
-                        pkg.default_targets = parse_toml_string_array(&val_accum)?
-                            .into_iter()
-                            .map(|s| clean_lake_ident(&s))
-                            .collect();
+                        let raw_targets = parse_toml_string_array(&val_accum)?;
+                        let mut validated = Vec::with_capacity(raw_targets.len());
+                        for raw in raw_targets {
+                            let t = raw.trim();
+                            if !is_valid_lake_target_name(t) {
+                                anyhow::bail!(
+                                    "Unsupported `defaultTargets` entry `{}` in {}: fail-closed static Lake config gate",
+                                    t,
+                                    location()
+                                );
+                            }
+                            validated.push(clean_lake_ident(t));
+                        }
+                        pkg.default_targets = validated;
                     }
                     "moreLeanArgs" => pkg.more_lean_args = parse_toml_string_array(&val_accum)?,
                     "weakLeanArgs" => pkg.weak_lean_args = parse_toml_string_array(&val_accum)?,
@@ -4112,25 +4329,31 @@ pub(super) fn parse_lean_bare_name_array_expr(expr: &str, field: &str) -> Result
     Ok(out)
 }
 
+/// Plain dotted Lake target/module name (matching `lake_name_literal` without the leading `` ` ``).
+/// Rejects CLI flags (`-K...`), `@pkg/...`, `+Mod`, `:facet`, path separators, and empty segments.
+pub(super) fn is_valid_lake_target_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|c| {
+            let c = c
+                .strip_prefix('«')
+                .and_then(|c| c.strip_suffix('»'))
+                .unwrap_or(c);
+            c.chars()
+                .next()
+                .is_some_and(|f| f.is_alphanumeric() || f == '_')
+                && c.chars().all(|ch| {
+                    ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
+                })
+        })
+}
+
 /// A backtick name literal of plain dotted identifiers (or a `«...»` component of the
 /// target-name alphabet), as its name string.
 pub(super) fn lake_name_literal(item: &str, context: &str) -> Result<String> {
     let t = item.trim();
-    let ok = t.strip_prefix('`').is_some_and(|name| {
-        !name.starts_with('`')
-            && name.split('.').all(|c| {
-                let c = c
-                    .strip_prefix('«')
-                    .and_then(|c| c.strip_suffix('»'))
-                    .unwrap_or(c);
-                c.chars()
-                    .next()
-                    .is_some_and(|f| f.is_alphanumeric() || f == '_')
-                    && c.chars().all(|ch| {
-                        ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?' | '-')
-                    })
-            })
-    });
+    let ok = t
+        .strip_prefix('`')
+        .is_some_and(|name| !name.starts_with('`') && is_valid_lake_target_name(name));
     if !ok {
         anyhow::bail!(
             "Unsupported non-literal name `{}` in `{}` in lakefile.lean",
@@ -6924,7 +7147,8 @@ pub(crate) fn check_input_file_is_contained_regular_file(canon_pkg_root: &Path, 
 /// every time it runs.
 pub(crate) fn hash_input_target(pkg_root: &Path, input: &InputTargetConfig) -> Result<(String, String)> {
     let root = pkg_root.join(checked_input_path(&input.path)?);
-    let canon_pkg_root = fs::canonicalize(pkg_root).unwrap_or_else(|_| pkg_root.to_path_buf());
+    let canon_pkg_root =
+        canonicalize_dir_cached(pkg_root).unwrap_or_else(|| pkg_root.to_path_buf());
     let mut files = vec![root.clone()];
     if input.is_dir {
         anyhow::ensure!(root.is_dir(), "`{}` is not a directory", root.display());
@@ -7400,14 +7624,157 @@ pub(crate) fn assign_manifest_dep_base_name(
     }
 }
 
+struct CachedProjectConfigEntry {
+    window: u64,
+    env_fingerprint: [u8; 32],
+    watched_files: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>,
+    cfg: ProjectConfig,
+}
+
+static PROJECT_CONFIG_MEMO: OnceLock<Mutex<HashMap<(PathBuf, bool), CachedProjectConfigEntry>>> =
+    OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+static VALIDATED_INPUT_FILE_MEMO: OnceLock<
+    Mutex<HashMap<Vec<u8>, (u64, crate::zygote::OleanFileStatSig, bool, Vec<u8>, String)>>,
+> = OnceLock::new();
+
+pub(crate) fn clear_project_config_memo() {
+    if let Some(m) = PROJECT_CONFIG_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = VALIDATED_INPUT_FILE_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
+fn project_config_env_fingerprint() -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"project-cfg-env-v1\n");
+    for var in [
+        "PATH",
+        "LEAN_PATH",
+        "ELAN_HOME",
+        "ELAN_TOOLCHAIN",
+        "TURBO_LEAN_STRICT_TOOLCHAIN",
+        "TURBO_LEAN_TOOLCHAIN",
+        "TURBO_LEAN_LEAN",
+        "TURBO_LEAN_LAKE",
+        "TURBO_LEAN_LEANC",
+        "TURBO_LEAN_GIT",
+        "TURBO_LEAN_EMIT_C",
+        "TURBO_LEAN_ALLOW_UNTRUSTED_LAKE_CONFIG",
+        "TURBO_LEAN_HOME",
+        "TURBO_LEAN_CACHE_DIR",
+    ] {
+        h.update(var.as_bytes());
+        h.update(&[0u8]);
+        if let Some(v) = std::env::var_os(var) {
+            h.update(&[1u8]);
+            h.update(v.as_encoded_bytes());
+        } else {
+            h.update(&[0u8]);
+        }
+        h.update(&[0xffu8]);
+    }
+    *h.finalize().as_bytes()
+}
+
+fn collect_project_config_watched_files(
+    canon_dir: &Path,
+    cfg: &ProjectConfig,
+    now_ns: i128,
+) -> Option<Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>> {
+    let mut paths: Vec<PathBuf> = vec![
+        canon_dir.join("lean-toolchain"),
+        canon_dir.join("lakefile.lean"),
+        canon_dir.join("lakefile.toml"),
+        canon_dir.join("lake-manifest.json"),
+    ];
+    if !cfg.lean_bin.as_os_str().is_empty() {
+        paths.push(cfg.lean_bin.clone());
+    }
+    for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+        if pkg.pkg_root != canon_dir {
+            paths.push(pkg.pkg_root.join("lakefile.lean"));
+            paths.push(pkg.pkg_root.join("lakefile.toml"));
+        }
+        for inp in &pkg.inputs {
+            if inp.is_dir {
+                return None;
+            }
+            paths.push(pkg.pkg_root.join(&inp.path));
+        }
+        for ext in &pkg.extern_libs {
+            if let Some(ref p) = ext.static_artifact_path {
+                paths.push(p.clone());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    let mut watched = Vec::with_capacity(paths.len());
+    for p in paths {
+        match fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    return None;
+                }
+                let sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+                if !olean_stat_sig_trusted_at(&sig, now_ns) {
+                    return None;
+                }
+                watched.push((p, Some(sig)));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                watched.push((p, None));
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(watched)
+}
+
 /// Resolve the full workspace `ProjectConfig` with explicit `is_untrusted` policy.
 pub fn resolve_project_config_with_trust(
     project_dir: &Path,
     is_untrusted: bool,
 ) -> Result<ProjectConfig> {
-    let canon_dir = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    let canon_dir = canonicalize_dir_cached(project_dir)
+        .unwrap_or_else(|| project_dir.to_path_buf());
+    let allow_memo = !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+    let window = current_memo_window();
+    let env_fp = project_config_env_fingerprint();
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    if allow_memo {
+        let memo = PROJECT_CONFIG_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        let hit_opt = memo.lock().ok().and_then(|g| {
+            g.get(&(canon_dir.clone(), is_untrusted)).and_then(|e| {
+                if e.window == window && e.env_fingerprint == env_fp {
+                    Some((e.watched_files.clone(), e.cfg.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some((watched, cached_cfg)) = hit_opt {
+            let still_valid = watched.iter().all(|(p, expected_sig)| match expected_sig {
+                Some(es) => {
+                    olean_stat_sig_trusted_at(es, read_started_ns)
+                        && path_regular_stat_sig_nofollow(p) == Some(*es)
+                }
+                None => fs::symlink_metadata(p).is_err(),
+            });
+            if still_valid {
+                return Ok(cached_cfg);
+            }
+        }
+    }
     let toolchain = lake_build::detect_toolchain(&canon_dir);
     let (lean_bin, lean_githash, toolchain_lib_lean, toolchain_lib) =
         match resolve_toolchain_compiler_with_trust(&canon_dir, &toolchain, is_untrusted) {
@@ -7439,7 +7806,7 @@ pub fn resolve_project_config_with_trust(
     let mut dep_dirs: Vec<(PathBuf, Option<&str>, Option<&str>)> = Vec::new();
     let mut seen_dep_dirs: HashSet<PathBuf> = HashSet::new();
     for mp in &manifest_packages {
-        let d = mp.dir.canonicalize().unwrap_or_else(|_| mp.dir.clone());
+        let d = canonicalize_dir_cached(&mp.dir).unwrap_or_else(|| mp.dir.clone());
         if d.is_dir() && seen_dep_dirs.insert(d.clone()) {
             let alias = clean_lake_ident(&mp.name);
             dep_dirs.push((
@@ -7460,7 +7827,7 @@ pub fn resolve_project_config_with_trust(
                     .collect();
                 extra.sort();
                 for p in extra {
-                    let d = p.canonicalize().unwrap_or(p);
+                    let d = canonicalize_dir_cached(&p).unwrap_or(p);
                     if seen_dep_dirs.insert(d.clone()) {
                         dep_dirs.push((d, None, None));
                     }
@@ -7554,7 +7921,31 @@ pub fn resolve_project_config_with_trust(
         canonical_config_digest,
         is_untrusted,
     };
-    materialize_lake_recipes(&cfg, is_untrusted)
+    let final_cfg = materialize_lake_recipes(&cfg, is_untrusted)?;
+    if allow_memo && current_memo_window() == window {
+        if let Some(watched_files) =
+            collect_project_config_watched_files(&canon_dir, &final_cfg, read_started_ns)
+        {
+            let memo = PROJECT_CONFIG_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(mut g) = memo.lock() {
+                if current_memo_window() == window {
+                    if g.len() >= 32 {
+                        g.clear();
+                    }
+                    g.insert(
+                        (canon_dir, is_untrusted),
+                        CachedProjectConfigEntry {
+                            window,
+                            env_fingerprint: env_fp,
+                            watched_files,
+                            cfg: final_cfg.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(final_cfg)
 }
 #[derive(Clone)]
 pub(crate) struct DiscoveredModuleSpec {
@@ -7831,32 +8222,436 @@ pub(crate) fn lib_can_build_module(lib: &LeanLibConfig, mod_name: &str) -> bool 
             .any(|r| (mod_name == r || under(mod_name, r)) && matches(r))
 }
 
-/// Whether every source `lib` can build lies under a `[project] exclude` pattern (root file and,
-/// for `.submodules` / `.andSubmodules` globs, the submodule directory). Such a lib is outside
-/// the project's verification scope, like the files `collect_project_lean_files` skips.
-pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+/// Prefix under which `collect_project_lean_files(pkg_root, _, None)` matches exclude patterns,
+/// or `None` when excludes do not apply to `pkg_root` (e.g. inside `.lake` / `packages`, or
+/// when `EXCLUDE_ROOT_ENV` is set to a directory that is not an ancestor of `pkg_root`).
+fn exclude_prefix_for_pkg(pkg_root: &Path, has_patterns: bool) -> Option<PathBuf> {
+    if !has_patterns {
+        return None;
+    }
+    let canon_root = pkg_root
+        .canonicalize()
+        .unwrap_or_else(|_| pkg_root.to_path_buf());
+    if canon_root
+        .components()
+        .any(|c| c.as_os_str() == "packages" || c.as_os_str() == ".lake")
+    {
+        return None;
+    }
+    match std::env::var(crate::splitter::EXCLUDE_ROOT_ENV) {
+        Ok(er) if !er.trim().is_empty() => {
+            let canon_er = Path::new(er.trim())
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(er.trim()));
+            canon_root
+                .strip_prefix(&canon_er)
+                .ok()
+                .map(Path::to_path_buf)
+        }
+        _ => Some(PathBuf::new()),
+    }
+}
+
+fn join_exclude_prefix(prefix: &Path, rel: &Path) -> String {
+    if prefix.as_os_str().is_empty() {
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        prefix.join(rel).to_string_lossy().replace('\\', "/")
+    }
+}
+
+/// Fail-closed check that `rel_path` (relative to `pkg.pkg_root`) contains only `Normal`/`CurDir`
+/// components (no `..` or absolute segments), traverses no existing symlinks from `pkg.pkg_root`
+/// down to the leaf, and matches `is_excluded` (under `prefix`) on both its normalized lexical
+/// path and (when present on disk) its canonical path inside `pkg.pkg_root`.
+fn pkg_file_rel_path_strictly_excluded(
+    pkg: &PackageConfig,
+    prefix: &Path,
+    rel_path: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let mut norm = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => norm.push(seg),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    if norm.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_full = join_exclude_prefix(prefix, &norm);
+    if !is_excluded(&norm_full) {
+        return false;
+    }
+    let mut cur = pkg.pkg_root.clone();
+    let mut all_exist = true;
+    for comp in norm.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_exist = false;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    if all_exist {
+        let Ok(canon_root) = fs::canonicalize(&pkg.pkg_root) else {
+            return false;
+        };
+        let Ok(canon_leaf) = fs::canonicalize(&cur) else {
+            return false;
+        };
+        let Ok(canon_rel) = canon_leaf.strip_prefix(&canon_root) else {
+            return false;
+        };
+        let canon_full = join_exclude_prefix(prefix, canon_rel);
+        if !is_excluded(&canon_full) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fail-closed check for a `GlobSpec::Submodules` / `AndSubmodules` directory `dir_rel` (relative
+/// to `pkg.pkg_root`). Evaluates actual `.lean` files on disk (rejecting any ancestor, leaf, or
+/// nested symlinks), rather than matching bare directory names against wildcard file globs (e.g.
+/// `*Tests` must not falsely exclude `Tests/Soundness.lean`, while `scripts/*.lean` excludes
+/// `scripts/Sub/Fixture.lean`). When the directory is absent or has no `.lean` files yet, checks
+/// synthetic child `.lean` probes at depth 1 and depth 2.
+fn pkg_submodules_dir_strictly_excluded(
+    pkg: &PackageConfig,
+    prefix: &Path,
+    dir_rel: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let mut norm = PathBuf::new();
+    for comp in dir_rel.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => norm.push(seg),
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    if norm.as_os_str().is_empty() {
+        return false;
+    }
+    let mut cur = pkg.pkg_root.clone();
+    let mut all_exist = true;
+    for comp in norm.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                all_exist = false;
+                break;
+            }
+            Err(_) => return false,
+        }
+    }
+    if all_exist {
+        if !cur.is_dir() {
+            return false;
+        }
+        let Ok(canon_root) = fs::canonicalize(&pkg.pkg_root) else {
+            return false;
+        };
+        let Ok(canon_dir) = fs::canonicalize(&cur) else {
+            return false;
+        };
+        if !canon_dir.starts_with(&canon_root) {
+            return false;
+        }
+        let mut lean_count = 0usize;
+        for entry in WalkDir::new(&cur).follow_links(false) {
+            let Ok(e) = entry else {
+                return false;
+            };
+            if e.path_is_symlink() {
+                return false;
+            }
+            if e.file_type().is_file()
+                && e.path().extension() == Some(std::ffi::OsStr::new("lean"))
+            {
+                let Ok(rel_in_pkg) = e.path().strip_prefix(&pkg.pkg_root) else {
+                    return false;
+                };
+                let lex_full = join_exclude_prefix(prefix, rel_in_pkg);
+                if !is_excluded(&lex_full) {
+                    return false;
+                }
+                let Ok(canon_entry) = fs::canonicalize(e.path()) else {
+                    return false;
+                };
+                let Ok(canon_rel) = canon_entry.strip_prefix(&canon_root) else {
+                    return false;
+                };
+                let canon_full = join_exclude_prefix(prefix, canon_rel);
+                if !is_excluded(&canon_full) {
+                    return false;
+                }
+                lean_count += 1;
+            }
+        }
+        if lean_count > 0 {
+            return true;
+        }
+    }
+    let probe1 = join_exclude_prefix(prefix, &norm.join("__turbo_lean_probe__.lean"));
+    let probe2 = join_exclude_prefix(
+        prefix,
+        &norm.join("__turbo_lean_sub__/__turbo_lean_probe__.lean"),
+    );
+    is_excluded(&probe1) && is_excluded(&probe2)
+}
+
+fn lib_sources_all_excluded_with(
+    pkg: &PackageConfig,
+    lib: &LeanLibConfig,
+    prefix: &Path,
+    is_excluded: &impl Fn(&str) -> bool,
+) -> bool {
+    let globs: Vec<GlobSpec> = if lib.globs.is_empty() {
+        lib.roots.iter().cloned().map(GlobSpec::One).collect()
+    } else {
+        lib.globs.clone()
+    };
+    if globs.is_empty() {
+        return false;
+    }
     let mut lib_src = pkg.src_dir.clone();
     if let Some(sd) = &lib.src_dir {
         lib_src = lib_src.join(sd);
     }
-    let rel = |m: &str, ext: &str| {
-        lib_src
-            .join(format!("{}{ext}", module_name_to_rel_slash(m)))
-            .components()
-            .filter(|c| !matches!(c, std::path::Component::CurDir))
-            .collect::<PathBuf>()
-            .to_string_lossy()
-            .replace('\\', "/")
+    globs.iter().all(|g| match g {
+        GlobSpec::One(m) => pkg_file_rel_path_strictly_excluded(
+            pkg,
+            prefix,
+            &lib_src.join(format!("{}.lean", module_name_to_rel_slash(m))),
+            is_excluded,
+        ),
+        GlobSpec::Submodules(p) => pkg_submodules_dir_strictly_excluded(
+            pkg,
+            prefix,
+            &lib_src.join(module_name_to_rel_slash(p)),
+            is_excluded,
+        ),
+        GlobSpec::AndSubmodules(p) => {
+            pkg_file_rel_path_strictly_excluded(
+                pkg,
+                prefix,
+                &lib_src.join(format!("{}.lean", module_name_to_rel_slash(p))),
+                is_excluded,
+            ) && pkg_submodules_dir_strictly_excluded(
+                pkg,
+                prefix,
+                &lib_src.join(module_name_to_rel_slash(p)),
+                is_excluded,
+            )
+        }
+    })
+}
+
+/// Whether every source `lib` can build lies under a `[project] exclude` pattern (root file and,
+/// for `.submodules` / `.andSubmodules` globs, the submodule directory). Such a lib is outside
+/// the project's verification scope, like the files `collect_project_lean_files` skips.
+pub(crate) fn lib_sources_all_excluded(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::active_exclude_patterns().is_empty(),
+    ) else {
+        return false;
     };
-    !lib.globs.is_empty()
-        && lib.globs.iter().all(|g| match g {
-            GlobSpec::One(m) => crate::splitter::rel_path_excluded(&rel(m, ".lean")),
-            GlobSpec::Submodules(p) => crate::splitter::rel_path_excluded(&rel(p, "")),
-            GlobSpec::AndSubmodules(p) => {
-                crate::splitter::rel_path_excluded(&rel(p, ".lean"))
-                    && crate::splitter::rel_path_excluded(&rel(p, ""))
+    lib_sources_all_excluded_with(pkg, lib, &prefix, &crate::splitter::rel_path_excluded)
+}
+
+/// Whether every source `lib` can build lies strictly under an operator CLI `--exclude` pattern
+/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, respects
+/// `EXCLUDE_ROOT_ENV`, and fails closed on path traversal (`..`), absolute paths, or symlinks.
+pub(crate) fn lib_sources_all_excluded_by_cli(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    lib_sources_all_excluded_with(pkg, lib, &prefix, &crate::splitter::rel_path_excluded_by_cli)
+}
+
+/// Whether `exe`'s root module lies strictly under an operator CLI `--exclude` pattern
+/// (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, respects
+/// `EXCLUDE_ROOT_ENV`, and fails closed on path traversal (`..`), absolute paths, or symlinks.
+pub(crate) fn exe_source_excluded_by_cli(pkg: &PackageConfig, exe: &LeanExeConfig) -> bool {
+    if exe.root.is_empty() {
+        return false;
+    }
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    let mut exe_src = pkg.src_dir.clone();
+    if let Some(sd) = &exe.src_dir {
+        exe_src = exe_src.join(sd);
+    }
+    pkg_file_rel_path_strictly_excluded(
+        pkg,
+        &prefix,
+        &exe_src.join(format!("{}.lean", module_name_to_rel_slash(&exe.root))),
+        &crate::splitter::rel_path_excluded_by_cli,
+    )
+}
+
+/// Whether a `default_targets` entry `dt` names a target or module excluded strictly by operator
+/// CLI `--exclude` (`CLI_EXCLUDE_ENV`). Handles library names, executable names, module-named
+/// `defaultTargets` (e.g. `defaultTargets := #[Verity, Evil]`), and defense-in-depth forms
+/// (`@<pkg>/Target`, `+Mod`, `:facet`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config
+/// excludes, respects `EXCLUDE_ROOT_ENV`, and fails closed on symlinks / path traversal.
+pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str) -> bool {
+    let Some(prefix) = exclude_prefix_for_pkg(
+        &pkg.pkg_root,
+        !crate::splitter::cli_exclude_patterns().is_empty(),
+    ) else {
+        return false;
+    };
+    let mut s = dt.trim();
+    if s.is_empty() || s.starts_with('-') {
+        return false;
+    }
+    if let Some(after_at) = s.strip_prefix('@') {
+        let Some((pkg_part, rest)) = after_at.split_once('/') else {
+            return false;
+        };
+        let clean_pkg = clean_lake_ident(pkg_part);
+        let pkg_base = pkg_target_base_name(pkg);
+        if clean_pkg != pkg.name
+            && clean_pkg != pkg_base
+            && clean_pkg != clean_lake_ident(&pkg.name)
+        {
+            return false;
+        }
+        s = rest.trim();
+    }
+    let had_plus = s.starts_with('+');
+    if let Some(after_plus) = s.strip_prefix('+') {
+        s = after_plus.trim();
+    }
+    if let Some((base, _facet)) = s.split_once(':') {
+        s = base.trim();
+    }
+    let bare = clean_lake_ident(s);
+    if bare.is_empty() {
+        return false;
+    }
+    if !had_plus {
+        if let Some(lib) = pkg.libs.iter().find(|l| l.name == bare) {
+            return lib_sources_all_excluded_by_cli(pkg, lib);
+        }
+        if let Some(exe) = pkg.exes.iter().find(|e| e.name == bare) {
+            return exe_source_excluded_by_cli(pkg, exe);
+        }
+    }
+    let mod_rel_file = format!("{}.lean", module_name_to_rel_slash(&bare));
+    let mut matched_any_owner = false;
+    for lib in &pkg.libs {
+        if lib_can_build_module(lib, &bare) {
+            matched_any_owner = true;
+            let mut lib_src = pkg.src_dir.clone();
+            if let Some(sd) = &lib.src_dir {
+                lib_src = lib_src.join(sd);
             }
-        })
+            if !pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                &lib_src.join(&mod_rel_file),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) {
+                return false;
+            }
+        }
+    }
+    for exe in &pkg.exes {
+        if exe.root == bare {
+            matched_any_owner = true;
+            let mut exe_src = pkg.src_dir.clone();
+            if let Some(sd) = &exe.src_dir {
+                exe_src = exe_src.join(sd);
+            }
+            if !pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                &exe_src.join(&mod_rel_file),
+                &crate::splitter::rel_path_excluded_by_cli,
+            ) {
+                return false;
+            }
+        }
+    }
+    if matched_any_owner {
+        return true;
+    }
+    if let Some(spec) = resolve_module_in_package(pkg, true, &bare) {
+        if let Ok(rel) = spec.src_path.strip_prefix(&pkg.pkg_root) {
+            return pkg_file_rel_path_strictly_excluded(
+                pkg,
+                &prefix,
+                rel,
+                &crate::splitter::rel_path_excluded_by_cli,
+            );
+        }
+        return false;
+    }
+    pkg_file_rel_path_strictly_excluded(
+        pkg,
+        &prefix,
+        &pkg.src_dir.join(&mod_rel_file),
+        &crate::splitter::rel_path_excluded_by_cli,
+    )
+}
+
+/// Default root-package build targets (or all root `libs` + `exes` when `default_targets` is
+/// empty), filtering out any library, executable, or module target excluded strictly by operator
+/// CLI `--exclude` (`CLI_EXCLUDE_ENV`). Never honors `EXCLUDE_ENV` / `turbo-lean.toml` config
+/// excludes.
+pub(crate) fn default_targets_excluding_cli(root_pkg: &PackageConfig) -> Vec<String> {
+    let filter_cli = !crate::splitter::cli_exclude_patterns().is_empty();
+    if !root_pkg.default_targets.is_empty() {
+        root_pkg
+            .default_targets
+            .iter()
+            .filter(|dt| !filter_cli || !default_target_entry_excluded_by_cli(root_pkg, dt))
+            .cloned()
+            .collect()
+    } else {
+        let mut all = Vec::new();
+        for l in &root_pkg.libs {
+            if !filter_cli || !lib_sources_all_excluded_by_cli(root_pkg, l) {
+                all.push(l.name.clone());
+            }
+        }
+        for e in &root_pkg.exes {
+            if !filter_cli || !exe_source_excluded_by_cli(root_pkg, e) {
+                all.push(e.name.clone());
+            }
+        }
+        all
+    }
 }
 
 pub(crate) fn resolve_module_in_package(
@@ -8049,24 +8844,14 @@ pub(super) fn resolve_module_in_package_mode(
 }
 pub(crate) fn lean_githash_for_bin(lean_bin: &Path) -> Option<String> {
     let canon_bin = lean_bin.canonicalize().ok()?;
+    let githash_key = compute_lean_githash_key(&canon_bin);
     let cache = LEAN_INFO_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((gh, _, _)) = guard.get(&canon_bin) {
+        if let Some((gh, _, _)) = guard.get(&(canon_bin.clone(), githash_key.clone())) {
             return Some(gh.clone());
         }
     }
-    let out = Command::new(&canon_bin)
-        .env("PATH", "/usr/bin:/bin")
-        .arg("--githash")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let gh = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if gh.is_empty() {
-        return None;
-    }
+    let (gh, _) = query_lean_githash_cached(&canon_bin, "/usr/bin:/bin").ok()?;
     let prefix_root = canon_bin
         .parent()
         .and_then(|p| p.parent())
@@ -8075,7 +8860,7 @@ pub(crate) fn lean_githash_for_bin(lean_bin: &Path) -> Option<String> {
     if let Some(root) = prefix_root {
         if let Ok(mut guard) = cache.lock() {
             guard.insert(
-                canon_bin,
+                (canon_bin, githash_key),
                 (gh.clone(), root.join("lib/lean"), root.join("lib")),
             );
         }
@@ -8194,7 +8979,7 @@ pub(crate) fn is_verified_toolchain_olean_file(
     else {
         return false;
     };
-    let Ok(canon_tc) = toolchain_lib_lean.canonicalize() else {
+    let Some(canon_tc) = canonicalize_dir_cached(toolchain_lib_lean) else {
         return false;
     };
     let rel_from_tc = if let Ok(rel) = olean_path.strip_prefix(toolchain_lib_lean) {
@@ -8780,7 +9565,12 @@ pub(crate) fn resolve_requested_exe_link_targets(
             }
         };
     if normalized.is_empty() {
-        push_default_pkg_exes(root_pkg, &mut push_exe);
+        let mut push_non_excluded = |pkg: &PackageConfig, exe: &LeanExeConfig| {
+            if !exe_source_excluded_by_cli(pkg, exe) {
+                push_exe(pkg, exe);
+            }
+        };
+        push_default_pkg_exes(root_pkg, &mut push_non_excluded);
         return (exe_targets, Vec::new());
     }
     let mut module_prep_targets = Vec::with_capacity(normalized.len());
@@ -8903,23 +9693,47 @@ fn untrusted_host_reader_in_dep_closure(
         if cur.is_root_pkg || !visited.insert((cur.pkg_root.clone(), cur.module_name.clone())) {
             continue;
         }
-        let Ok(src) = fs::read_to_string(&cur.src_path) else {
+        if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
+            let clean_pinned = canonicalize_dir_cached(&cur.pkg_root)
+                .is_some_and(|root| pkg_root_is_clean_git_pinned_dep(cfg, &root));
+            if clean_pinned
+                && source_ineligible_for_stamp_reuse_from_analysis(
+                    cfg,
+                    &cur.pkg_root,
+                    &cur.module_name,
+                    &cur.src_path,
+                    &an,
+                )
+            {
+                return Some(cur.module_name);
+            }
+            for imp in &an.header.imports {
+                if let [sub] = memo.resolve_dep_pkg_matches(cfg, imp) {
+                    queue.push_back(sub.clone());
+                }
+            }
+            continue;
+        }
+        let Some((src_arc, _, hdr)) =
+            crate::lake_build::read_source_text_blake3_and_header_cached(&cur.src_path)
+        else {
             continue;
         };
-        let clean_pinned = fs::canonicalize(&cur.pkg_root)
-            .is_ok_and(|root| pkg_root_is_clean_git_pinned_dep(cfg, &root));
+        let src: &str = src_arc.as_ref();
+        let clean_pinned = canonicalize_dir_cached(&cur.pkg_root)
+            .is_some_and(|root| pkg_root_is_clean_git_pinned_dep(cfg, &root));
         if clean_pinned
             && source_ineligible_for_stamp_reuse(
                 cfg,
                 &cur.pkg_root,
                 &cur.module_name,
                 &cur.src_path,
-                &src,
+                src,
             )
         {
             return Some(cur.module_name);
         }
-        for imp in parse_header_info(&src).imports {
+        for imp in hdr.imports {
             if let [sub] = memo.resolve_dep_pkg_matches(cfg, &imp) {
                 queue.push_back(sub.clone());
             }
@@ -8995,26 +9809,79 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                     if require_git_pinned_pkgs && !is_git_pinned {
                         return Ok(None);
                     }
-                    let Ok(src) = fs::read_to_string(&cur.src_path) else {
+                    let (cur_hdr, disallowed_host, cur_src_lake_h) =
+                        if let Ok(an) = load_source_analysis_cached(&cur.src_path) {
+                            if is_git_pinned {
+                                if an.hygiene.has_checking_weakening_option {
+                                    let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                                    splitter::reject_git_pinned_dep_checking_weakening(&raw)
+                                        .with_context(|| {
+                                            format!(
+                                                "Module {} ({})",
+                                                cur.module_name,
+                                                cur.src_path.display()
+                                            )
+                                        })
+                                        .map_err(|e| format!("{e:#}"))?;
+                                }
+                            } else if an.hygiene.has_checking_weakening {
+                                let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
+                                splitter::reject_checking_weakening(&raw)
+                                    .with_context(|| {
+                                        format!(
+                                            "Module {} ({})",
+                                            cur.module_name,
+                                            cur.src_path.display()
+                                        )
+                                    })
+                                    .map_err(|e| format!("{e:#}"))?;
+                            }
+                            let dis = spec_source_has_disallowed_elab_host_effects_from_analysis(
+                                cfg, &cur, &an,
+                            );
+                            (an.header.clone(), dis, an.lake_text_hash)
+                        } else {
+                            let (src_arc, _, cached_hdr_opt) = if let Some((s, _, h)) =
+                                crate::lake_build::read_source_text_blake3_and_header_cached(
+                                    &cur.src_path,
+                                )
+                            {
+                                (s, (), Some(h))
+                            } else if let Ok(s) = fs::read_to_string(&cur.src_path) {
+                                (std::sync::Arc::from(s), (), None)
+                            } else {
+                                return Ok(None);
+                            };
+                            let src: &str = src_arc.as_ref();
+                            if is_git_pinned {
+                                splitter::reject_git_pinned_dep_checking_weakening(src)
+                                    .with_context(|| {
+                                        format!(
+                                            "Module {} ({})",
+                                            cur.module_name,
+                                            cur.src_path.display()
+                                        )
+                                    })
+                                    .map_err(|e| format!("{e:#}"))?;
+                            } else {
+                                splitter::reject_checking_weakening(src)
+                                    .with_context(|| {
+                                        format!(
+                                            "Module {} ({})",
+                                            cur.module_name,
+                                            cur.src_path.display()
+                                        )
+                                    })
+                                    .map_err(|e| format!("{e:#}"))?;
+                            }
+                            let dis = spec_source_has_disallowed_elab_host_effects(cfg, &cur, src);
+                            let h = cached_hdr_opt.unwrap_or_else(|| parse_header_info(src));
+                            (h, dis, lake_hash_text(src))
+                        };
+                    if disallowed_host {
                         return Ok(None);
-                    };
-                    if is_git_pinned {
-                        splitter::reject_git_pinned_dep_checking_weakening(&src)
-                            .with_context(|| {
-                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
-                            })
-                            .map_err(|e| format!("{e:#}"))?;
-                    } else {
-                        splitter::reject_checking_weakening(&src)
-                            .with_context(|| {
-                                format!("Module {} ({})", cur.module_name, cur.src_path.display())
-                            })
-                            .map_err(|e| format!("{e:#}"))?;
                     }
-                    if spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src) {
-                        return Ok(None);
-                    }
-                    let hdr = parse_header_info(&src);
+                    let hdr = cur_hdr;
                     if hdr.header_error.is_some() {
                         return Ok(None);
                     }
@@ -9033,7 +9900,7 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                         return Ok(None);
                     };
                     if lake_trace_inputs(&tv).is_some() {
-                        let expected_src_h = format!("{:016x}", lake_hash_text(&src));
+                        let expected_src_h = format!("{:016x}", cur_src_lake_h);
                         let src_matched = trace_recorded_src_hash(&tv)
                             == Some(expected_src_h.as_str())
                             || tv
@@ -9133,9 +10000,11 @@ pub(super) type LakeRecipeMemoKey = (PathBuf, String, PathBuf, String, Vec<Strin
 pub(super) type LakeRecipeMemoVal = Vec<(String, PathBuf, String)>;
 pub(super) static LAKE_RECIPE_MEMO: OnceLock<Mutex<HashMap<LakeRecipeMemoKey, LakeRecipeMemoVal>>> =
     OnceLock::new();
+pub(super) static LAKE_MAT_PERSISTENT_MEMO: OnceLock<Mutex<HashMap<String, LakeRecipeMemoVal>>> =
+    OnceLock::new();
 
 pub(super) fn pkg_non_lake_tree_digest(pkg: &PackageConfig) -> Option<String> {
-    let root = pkg.pkg_root.canonicalize().ok()?;
+    let root = canonicalize_dir_cached(&pkg.pkg_root)?;
     let build_abs = if pkg.build_dir.is_absolute() {
         pkg.build_dir.clone()
     } else {
@@ -9163,15 +10032,12 @@ pub(super) fn pkg_non_lake_tree_digest(pkg: &PackageConfig) -> Option<String> {
         if entry.file_type().is_dir() {
             continue;
         }
-        if !entry.file_type().is_file() || entries.len() >= 4096 {
+        if !entry.file_type().is_file() {
             return None;
         }
         let rel = entry.path().strip_prefix(&root).ok()?;
-        let bytes = fs::read(entry.path()).ok()?;
-        entries.push((
-            rel.as_os_str().as_encoded_bytes().to_vec(),
-            *blake3::hash(&bytes).as_bytes(),
-        ));
+        let digest = crate::lake_build::compute_cached_source_blake3_bytes(entry.path())?;
+        entries.push((rel.as_os_str().as_encoded_bytes().to_vec(), digest));
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut h = blake3::Hasher::new();
@@ -9288,6 +10154,475 @@ pub(crate) fn required_lake_recipe_names(
         .collect()
 }
 
+fn hash_optional_file_bytes(h: &mut blake3::Hasher, label: &str, path: &Path) -> Option<()> {
+    update_hasher_lp(h, label.as_bytes());
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return None;
+            }
+            let bytes = fs::read(path).ok()?;
+            h.update(b"present\n");
+            h.update(blake3::hash(&bytes).as_bytes());
+            Some(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update(b"absent\n");
+            Some(())
+        }
+        Err(_) => None,
+    }
+}
+
+/// Resolve a git repository's HEAD commit SHA directly from `.git` files without executing `git`.
+/// Returns:
+/// - `Some(None)` if `pkg_root` has no `.git` entry;
+/// - `Some(Some(sha))` if `.git` exists and HEAD cleanly resolves to a hex commit SHA;
+/// - `None` if `.git` exists but cannot be resolved cleanly (fail-closed cache miss).
+pub(crate) fn read_git_head_sha_no_exec(pkg_root: &Path) -> Option<Option<String>> {
+    let dot_git = pkg_root.join(".git");
+    let meta = match fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let gitdir = if meta.file_type().is_dir() {
+        dot_git.canonicalize().ok()?
+    } else if meta.file_type().is_file() {
+        let txt = fs::read_to_string(&dot_git).ok()?;
+        let rest = txt.trim().strip_prefix("gitdir:")?.trim();
+        let p = PathBuf::from(rest);
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            pkg_root.join(p)
+        };
+        abs.canonicalize().ok()?
+    } else {
+        return None;
+    };
+    let commondir = {
+        let cd_file = gitdir.join("commondir");
+        if cd_file.is_file() {
+            let rel = fs::read_to_string(&cd_file).ok()?;
+            let p = PathBuf::from(rel.trim());
+            let abs = if p.is_absolute() { p } else { gitdir.join(p) };
+            abs.canonicalize().ok()?
+        } else {
+            gitdir.clone()
+        }
+    };
+    let head_txt = fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head_trimmed = head_txt.trim();
+    let is_hex_sha = |s: &str| {
+        (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    if let Some(ref_name) = head_trimmed.strip_prefix("ref:") {
+        let ref_name = ref_name.trim();
+        if ref_name.is_empty() || ref_name.contains("..") || ref_name.starts_with('/') {
+            return None;
+        }
+        for base in [&gitdir, &commondir] {
+            let ref_path = base.join(ref_name);
+            if let Ok(s) = fs::read_to_string(&ref_path) {
+                let sha = s.trim();
+                if is_hex_sha(sha) {
+                    return Some(Some(sha.to_ascii_lowercase()));
+                }
+            }
+        }
+        // Fallback: packed-refs in commondir
+        let packed = fs::read_to_string(commondir.join("packed-refs")).ok()?;
+        for line in packed.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+                continue;
+            }
+            if let Some((sha, name)) = line.split_once(' ') {
+                if name.trim() == ref_name && is_hex_sha(sha) {
+                    return Some(Some(sha.to_ascii_lowercase()));
+                }
+            }
+        }
+        None
+    } else if is_hex_sha(head_trimmed) {
+        Some(Some(head_trimmed.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+/// Read the pinned `rev` (if any) for `pkg` from `<root_pkg_root>/lake-manifest.json`.
+/// Returns `None` if `lake-manifest.json` exists but fails to parse (fail-closed miss).
+fn manifest_pinned_rev_for_pkg(
+    root_pkg_root: &Path,
+    pkg: &PackageConfig,
+    packages_dir_abs: &Path,
+) -> Option<Option<String>> {
+    let manifest_path = root_pkg_root.join("lake-manifest.json");
+    let raw = match fs::read(&manifest_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        Err(_) => return None,
+    };
+    let val: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let Some(pkgs) = val.get("packages").and_then(|v| v.as_array()) else {
+        return Some(None);
+    };
+    let pkg_canon = pkg.pkg_root.canonicalize().ok()?;
+    for entry in pkgs {
+        let name = entry.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let dir_matches = entry
+            .get("dir")
+            .and_then(|v| v.as_str())
+            .and_then(|d| {
+                let p = Path::new(d);
+                let cand = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    packages_dir_abs.join(p)
+                };
+                cand.canonicalize().ok()
+            })
+            .is_some_and(|c| c == pkg_canon);
+        let default_dir_matches = !name.is_empty()
+            && packages_dir_abs
+                .join(name)
+                .canonicalize()
+                .ok()
+                .is_some_and(|c| c == pkg_canon);
+        if dir_matches || default_dir_matches || (!name.is_empty() && (name == pkg.base_name || name == pkg.name)) {
+            if let Some(rev) = entry.get("rev").and_then(|v| v.as_str()) {
+                if !rev.is_empty() {
+                    return Some(Some(rev.to_ascii_lowercase()));
+                }
+            }
+            return Some(None);
+        }
+    }
+    Some(None)
+}
+
+fn lake_mat_entry_digest(
+    schema: &str,
+    key_hash: &str,
+    artifacts: &[LakeMatCacheArtifact],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"lake_mat_v1_entry\n");
+    update_hasher_lp(&mut h, schema.as_bytes());
+    update_hasher_lp(&mut h, key_hash.as_bytes());
+    h.update(&(artifacts.len() as u64).to_le_bytes());
+    for a in artifacts {
+        update_hasher_lp(&mut h, a.name.as_bytes());
+        update_hasher_lp(&mut h, a.path.as_bytes());
+        update_hasher_lp(&mut h, a.blake3.as_bytes());
+    }
+    h.finalize().to_hex().to_string()
+}
+
+fn is_lake_relevant_env_var(k: &str) -> bool {
+    k.starts_with("LEAN_")
+        || k.starts_with("LEANC_")
+        || k.starts_with("LAKE_")
+        || k.starts_with("ELAN_")
+        || matches!(
+            k,
+            "CC" | "CXX" | "LEAN_CC" | "CFLAGS" | "CXXFLAGS" | "LDFLAGS" | "CPPFLAGS"
+        )
+}
+
+/// Validate every cached materialized artifact on disk: regular file, NOT a symlink,
+/// canonical path stays inside `pkg_canon_root`, no symlink components under `pkg_canon_root`,
+/// and exact blake3 content hash match (reading with `O_NOFOLLOW` on Unix).
+fn validate_cached_lake_artifacts(
+    pkg_canon_root: &Path,
+    expected_names: &[String],
+    items: &[(String, PathBuf, String)],
+) -> Option<Vec<(String, PathBuf, String)>> {
+    if items.len() != expected_names.len() {
+        return None;
+    }
+    for (exp_name, (name, path, expected_hash)) in expected_names.iter().zip(items.iter()) {
+        if name != exp_name {
+            return None;
+        }
+        let sym = fs::symlink_metadata(path).ok()?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return None;
+        }
+        let canon = path.canonicalize().ok()?;
+        if !canon.starts_with(pkg_canon_root) || !canon.is_file() {
+            return None;
+        }
+        // Verify no path component inside `pkg_canon_root` is a symlink (defeats dir-symlink escape L10).
+        let rel = path.strip_prefix(pkg_canon_root).ok()?;
+        let mut cur = pkg_canon_root.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            let cm = fs::symlink_metadata(&cur).ok()?;
+            if cm.file_type().is_symlink() {
+                return None;
+            }
+        }
+        #[cfg(unix)]
+        let bytes = {
+            use std::io::Read;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true).custom_flags(libc::O_NOFOLLOW);
+            let mut f = opts.open(&canon).ok()?;
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).ok()?;
+            buf
+        };
+        #[cfg(not(unix))]
+        let bytes = fs::read(&canon).ok()?;
+        let actual = blake3::hash(&bytes).to_hex().to_string();
+        if &actual != expected_hash {
+            return None;
+        }
+    }
+    Some(items.to_vec())
+}
+
+/// Compute the full fail-closed `lake_mat_v1` cache key for `pkg` inside `cfg`.
+/// Returns `None` in untrusted mode or if any required input cannot be verified cleanly.
+pub(crate) fn compute_lake_mat_cache_key(
+    cfg: &ProjectConfig,
+    pkg: &PackageConfig,
+    names: &[String],
+    tools: &ToolchainExecutables,
+    is_untrusted: bool,
+) -> Option<String> {
+    if is_untrusted {
+        return None;
+    }
+    let root_canon = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)?;
+    let pkg_canon = canonicalize_dir_cached(&pkg.pkg_root)?;
+    let lean_canon = cfg.lean_bin.canonicalize().ok()?;
+    let githash_key = compute_lean_githash_key(&lean_canon);
+
+    let packages_dir_abs = if cfg.root_pkg.packages_dir.is_absolute() {
+        cfg.root_pkg.packages_dir.clone()
+    } else {
+        root_canon.join(&cfg.root_pkg.packages_dir)
+    };
+
+    // Check manifest pinned rev vs dep `.git` HEAD before doing tree walk (kills L14).
+    let git_head = read_git_head_sha_no_exec(&pkg_canon)?;
+    let pinned_rev = manifest_pinned_rev_for_pkg(&root_canon, pkg, &packages_dir_abs)?;
+    if let Some(ref exp_rev) = pinned_rev {
+        let Some(ref actual_head) = git_head else {
+            return None;
+        };
+        if !actual_head.eq_ignore_ascii_case(exp_rev) {
+            return None;
+        }
+    }
+
+    let mut h = blake3::Hasher::new();
+    h.update(b"lake_mat_v1\n");
+    update_hasher_lp(&mut h, githash_key.as_bytes());
+    update_hasher_lp(&mut h, cfg.lean_githash.as_bytes());
+    update_hasher_lp(&mut h, root_canon.as_os_str().as_encoded_bytes());
+    update_hasher_lp(&mut h, pkg_canon.as_os_str().as_encoded_bytes());
+    update_hasher_lp(&mut h, pkg.base_name.as_bytes());
+    h.update(&(names.len() as u64).to_le_bytes());
+    for n in names {
+        update_hasher_lp(&mut h, n.as_bytes());
+    }
+    h.update(&[
+        u8::from(crate::lake_build::worktree_auto_link_disabled(&root_canon)),
+        u8::from(crate::lake_build::worktree_auto_link_disabled(&pkg_canon)),
+    ]);
+
+    // Root project files (recording exact existence + blake3 of raw bytes; kills L1–L4).
+    hash_optional_file_bytes(&mut h, "root/lakefile.lean", &root_canon.join("lakefile.lean"))?;
+    hash_optional_file_bytes(&mut h, "root/lakefile.toml", &root_canon.join("lakefile.toml"))?;
+    hash_optional_file_bytes(
+        &mut h,
+        "root/lake-manifest.json",
+        &root_canon.join("lake-manifest.json"),
+    )?;
+    hash_optional_file_bytes(
+        &mut h,
+        "root/lean-toolchain",
+        &root_canon.join("lean-toolchain"),
+    )?;
+    update_hasher_lp(&mut h, packages_dir_abs.as_os_str().as_encoded_bytes());
+
+    // Every workspace package raw lakefile/config digest (kills L5; excludes output extern_lib
+    // artifact hashes so cold->warm transition hits on the very next call).
+    let mut ws_pkgs: Vec<(PathBuf, &PackageConfig)> = std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .filter_map(|p| Some((canonicalize_dir_cached(&p.pkg_root)?, p)))
+        .collect();
+    ws_pkgs.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update(&(ws_pkgs.len() as u64).to_le_bytes());
+    for (p_canon, p) in &ws_pkgs {
+        update_hasher_lp(&mut h, p_canon.as_os_str().as_encoded_bytes());
+        update_hasher_lp(&mut h, p.name.as_bytes());
+        update_hasher_lp(&mut h, p.base_name.as_bytes());
+        update_hasher_lp(&mut h, p.config_file_kind.as_bytes());
+        hash_optional_file_bytes(&mut h, "ws/lakefile.lean", &p_canon.join("lakefile.lean"))?;
+        hash_optional_file_bytes(&mut h, "ws/lakefile.toml", &p_canon.join("lakefile.toml"))?;
+        if let Some(mp) = cfg.manifest_packages.iter().find(|m| {
+            m.dir
+                .canonicalize()
+                .ok()
+                .is_some_and(|c| c == *p_canon)
+        }) {
+            if let Some(ref cf) = mp.config_file {
+                let rel = lake_rel_path("configFile", cf).ok()?;
+                let custom = p_canon.join(&rel);
+                hash_optional_file_bytes(&mut h, "ws/custom_config", &custom)?;
+                if rel.extension().is_none() {
+                    hash_optional_file_bytes(
+                        &mut h,
+                        "ws/custom_config.lean",
+                        &custom.with_extension("lean"),
+                    )?;
+                    hash_optional_file_bytes(
+                        &mut h,
+                        "ws/custom_config.toml",
+                        &custom.with_extension("toml"),
+                    )?;
+                }
+            }
+        }
+    }
+
+    // Sorted directory entries in `.lake/packages/` (kills L13).
+    let mut pkg_dir_entries: Vec<(Vec<u8>, u8)> = Vec::new();
+    match fs::read_dir(&packages_dir_abs) {
+        Ok(rd) => {
+            h.update(b"packages_dir_present\n");
+            for ent in rd {
+                let ent = ent.ok()?;
+                let ft = ent.file_type().ok()?;
+                let kind: u8 = if ft.is_symlink() {
+                    3
+                } else if ft.is_dir() {
+                    1
+                } else if ft.is_file() {
+                    2
+                } else {
+                    4
+                };
+                pkg_dir_entries.push((ent.file_name().as_encoded_bytes().to_vec(), kind));
+            }
+            pkg_dir_entries.sort();
+            h.update(&(pkg_dir_entries.len() as u64).to_le_bytes());
+            for (name, kind) in &pkg_dir_entries {
+                update_hasher_lp(&mut h, name);
+                h.update(&[*kind]);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            h.update(b"packages_dir_absent\n");
+        }
+        Err(_) => return None,
+    }
+
+    // Recipe package git HEAD (already verified against manifest rev above).
+    match &git_head {
+        Some(sha) => {
+            h.update(b"git_head_present\n");
+            update_hasher_lp(&mut h, sha.as_bytes());
+        }
+        None => {
+            h.update(b"git_head_absent\n");
+        }
+    }
+
+    // Inherited env vars Lake / C compiler read + exact PATH passed to Lake (kills L12).
+    let lake_path = tools.lake_build_path(&root_canon);
+    update_hasher_lp(&mut h, b"LAKE_EXEC_PATH");
+    update_hasher_lp(&mut h, lake_path.as_bytes());
+    let mut env_pairs: Vec<(String, Vec<u8>)> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let ks = k.to_str()?.to_string();
+            if is_lake_relevant_env_var(&ks) {
+                Some((ks, v.as_encoded_bytes().to_vec()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    h.update(&(env_pairs.len() as u64).to_le_bytes());
+    for (k, v) in &env_pairs {
+        update_hasher_lp(&mut h, k.as_bytes());
+        update_hasher_lp(&mut h, v);
+    }
+
+    // Recipe package source tree digest (unbounded regular-file hash, rejects symlinks).
+    let tree_digest = pkg_non_lake_tree_digest(pkg)?;
+    update_hasher_lp(&mut h, tree_digest.as_bytes());
+
+    Some(h.finalize().to_hex().to_string())
+}
+
+fn read_persistent_lake_mat(
+    key_hash: &str,
+    pkg_canon_root: &Path,
+    expected_names: &[String],
+    is_untrusted: bool,
+) -> Option<Vec<(String, PathBuf, String)>> {
+    if is_untrusted {
+        return None;
+    }
+    let fname = format!("{key_hash}.json");
+    let bytes = crate::shm_cache::read_verified_private_store_file(LAKE_MAT_CACHE_SCHEMA, &fname)?;
+    let entry: LakeMatCacheEntry = serde_json::from_slice(&bytes).ok()?;
+    if entry.schema != LAKE_MAT_CACHE_SCHEMA || entry.key_hash != key_hash {
+        return None;
+    }
+    let expected = lake_mat_entry_digest(&entry.schema, &entry.key_hash, &entry.artifacts);
+    if entry.entry_blake3 != expected {
+        return None;
+    }
+    let items: Vec<(String, PathBuf, String)> = entry
+        .artifacts
+        .into_iter()
+        .map(|a| (a.name, PathBuf::from(a.path), a.blake3))
+        .collect();
+    validate_cached_lake_artifacts(pkg_canon_root, expected_names, &items)
+}
+
+fn write_persistent_lake_mat(
+    key_hash: &str,
+    items: &[(String, PathBuf, String)],
+    is_untrusted: bool,
+) {
+    if is_untrusted {
+        return;
+    }
+    let artifacts: Vec<LakeMatCacheArtifact> = items
+        .iter()
+        .map(|(n, p, b)| LakeMatCacheArtifact {
+            name: n.clone(),
+            path: p.to_string_lossy().into_owned(),
+            blake3: b.clone(),
+        })
+        .collect();
+    let entry = LakeMatCacheEntry {
+        schema: LAKE_MAT_CACHE_SCHEMA.to_string(),
+        key_hash: key_hash.to_string(),
+        entry_blake3: lake_mat_entry_digest(LAKE_MAT_CACHE_SCHEMA, key_hash, &artifacts),
+        artifacts,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&entry) {
+        let fname = format!("{key_hash}.json");
+        let _ = crate::shm_cache::write_verified_private_store_file(
+            LAKE_MAT_CACHE_SCHEMA,
+            &fname,
+            &bytes,
+        );
+    }
+}
+
 pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) -> Result<ProjectConfig> {
     let root_pkg_root = cfg.root_pkg.pkg_root.clone();
     let needs_untrusted_extern_fold = is_untrusted
@@ -9323,38 +10658,47 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                 "Duplicate Lake materialization target `{name}`"
             );
         }
-        let root = pkg.pkg_root.canonicalize()?;
-        let tree_digest = pkg_non_lake_tree_digest(pkg);
-        let memo_key = tree_digest.as_ref().map(|td| {
-            (
-                cfg.lean_bin.clone(),
-                cfg.lean_githash.clone(),
-                root.clone(),
-                pkg.config_digest.clone(),
-                names.clone(),
-                td.clone(),
-            )
-        });
+        let root = canonicalize_dir_cached(&pkg.pkg_root)
+            .ok_or_else(|| anyhow::anyhow!("Missing package root `{}`", pkg.pkg_root.display()))?;
+        let tools = ToolchainExecutables::from_lean(&cfg.lean_bin)?;
+        let persistent_key = compute_lake_mat_cache_key(cfg, pkg, &names, &tools, is_untrusted);
         let cached_artifacts: Option<Vec<(String, PathBuf, String)>> =
-            memo_key.as_ref().and_then(|key| {
-                let memo = LAKE_RECIPE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-                let items = memo.lock().ok()?.get(key)?.clone();
-                for (_, path, expected_hash) in &items {
-                    let canon = path.canonicalize().ok()?;
-                    if !canon.starts_with(&root) || !canon.is_file() {
-                        return None;
+            persistent_key
+                .as_deref()
+                .and_then(|pk| {
+                    let memo = LAKE_MAT_PERSISTENT_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                    let items = memo.lock().ok()?.get(pk)?.clone();
+                    validate_cached_lake_artifacts(&root, &names, &items)
+                })
+                .or_else(|| {
+                    let pk = persistent_key.as_deref()?;
+                    let items = read_persistent_lake_mat(pk, &root, &names, is_untrusted)?;
+                    let memo = LAKE_MAT_PERSISTENT_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                    if let Ok(mut g) = memo.lock() {
+                        if g.len() >= 256 {
+                            g.clear();
+                        }
+                        g.insert(pk.to_string(), items.clone());
                     }
-                    let actual = blake3::hash(&fs::read(&canon).ok()?).to_hex().to_string();
-                    if &actual != expected_hash {
-                        return None;
-                    }
-                }
-                Some(items)
-            });
+                    Some(items)
+                })
+                .or_else(|| {
+                    let td = pkg_non_lake_tree_digest(pkg)?;
+                    let sk = (
+                        cfg.lean_bin.clone(),
+                        cfg.lean_githash.clone(),
+                        root.clone(),
+                        pkg.config_digest.clone(),
+                        names.clone(),
+                        td,
+                    );
+                    let memo = LAKE_RECIPE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                    let items = memo.lock().ok()?.get(&sk)?.clone();
+                    validate_cached_lake_artifacts(&root, &names, &items)
+                });
         let artifacts = if let Some(items) = cached_artifacts {
             items
         } else {
-            let tools = ToolchainExecutables::from_lean(&cfg.lean_bin)?;
             let mut queried = Vec::with_capacity(names.len());
             for name in &names {
                 let target = format!("@{}/{}", pkg.base_name, name);
@@ -9379,6 +10723,8 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                     .args(["query", "--json", &target])
                     .output()
                     .context("Failed to execute Lake materialization")?;
+                // Foreign code (Lakefile) just executed: invalidate per-process git filter memo (G7).
+                crate::trusted_tools::invalidate_git_filter_memo();
                 anyhow::ensure!(
                     output.status.success(),
                     "Lake materialization of `{target}` failed: {}",
@@ -9404,14 +10750,15 @@ pub(super) fn materialize_lake_recipes(cfg: &ProjectConfig, is_untrusted: bool) 
                 let hash = blake3::hash(&bytes).to_hex().to_string();
                 queried.push((name.clone(), canonical, hash));
             }
-            if let Some(key) = memo_key {
-                let memo = LAKE_RECIPE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(ref pk) = persistent_key {
+                let memo = LAKE_MAT_PERSISTENT_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
                 if let Ok(mut g) = memo.lock() {
                     if g.len() >= 256 {
                         g.clear();
                     }
-                    g.insert(key, queried.clone());
+                    g.insert(pk.clone(), queried.clone());
                 }
+                write_persistent_lake_mat(pk, &queried, is_untrusted);
             }
             queried
         };
@@ -9457,6 +10804,7 @@ pub fn build_module_dag_with_trust(
     targets: &[String],
     is_untrusted: bool,
 ) -> Result<ModuleDag> {
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     build_module_dag_inner(cfg, targets, is_untrusted, false)
 }
 
@@ -9500,18 +10848,7 @@ pub(super) fn build_module_dag_inner(
     let mut exe_cone_roots: HashSet<String> = HashSet::new();
     let global_emit_c = global_emit_c_enabled();
     let mut effective_targets: Vec<String> = if targets.is_empty() {
-        if !root_pkg.default_targets.is_empty() {
-            root_pkg.default_targets.clone()
-        } else {
-            let mut all = Vec::new();
-            for l in &root_pkg.libs {
-                all.push(l.name.clone());
-            }
-            for e in &root_pkg.exes {
-                all.push(e.name.clone());
-            }
-            all
-        }
+        default_targets_excluding_cli(root_pkg)
     } else {
         normalize_build_targets(cfg, targets)
     };
@@ -9540,7 +10877,7 @@ pub(super) fn build_module_dag_inner(
         let build_ir_dir = build_base.join(&target_pkg.ir_dir);
         // A library target compiles the modules its globs expand under that library's own
         // settings, even when another library globs the same module, and the first request of a
-        // module keeps it (Lake 5.0.0 on Lean 4.35.0). Only a module request or an import goes
+        // module keeps it (Lake 5.0.0 on Lean 4.36.0). Only a module request or an import goes
         // to the last library that can build the module (`findModule?`, which
         // `resolve_module_in_package` mirrors), so these settings are not routed through that
         // resolution here.
@@ -10295,24 +11632,48 @@ pub(super) fn build_module_dag_inner(
                 reuse_hint
             );
             }
-            let src = fs::read_to_string(&spec.src_path).with_context(|| {
-                format!(
-                    "Failed to read module `{}` at {}",
-                    spec.module_name,
-                    spec.src_path.display()
+            let is_git_pinned_mod = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
+            let (src_blake3, header) = if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
+                if is_git_pinned_mod {
+                    if an.hygiene.has_checking_weakening_option {
+                        let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
+                        splitter::reject_git_pinned_dep_checking_weakening(&s).with_context(
+                            || {
+                                format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                            },
+                        )?;
+                    }
+                } else if an.hygiene.has_checking_weakening {
+                    let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
+                    splitter::reject_checking_weakening(&s).with_context(|| {
+                        format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                    })?;
+                }
+                (
+                    blake3::Hash::from(an.blake3).to_hex().to_string(),
+                    an.header.clone(),
                 )
-            })?;
-            if !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec) {
-                splitter::reject_git_pinned_dep_checking_weakening(&src).with_context(|| {
-                    format!("Module {} ({})", spec.module_name, spec.src_path.display())
-                })?;
             } else {
-                splitter::reject_checking_weakening(&src).with_context(|| {
-                    format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                let s = fs::read_to_string(&spec.src_path).with_context(|| {
+                    format!(
+                        "Failed to read module `{}` at {}",
+                        spec.module_name,
+                        spec.src_path.display()
+                    )
                 })?;
-            }
-            let src_blake3 = blake3::hash(src.as_bytes()).to_hex().to_string();
-            let header = parse_header_info(&src);
+                if is_git_pinned_mod {
+                    splitter::reject_git_pinned_dep_checking_weakening(&s).with_context(|| {
+                        format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                    })?;
+                } else {
+                    splitter::reject_checking_weakening(&s).with_context(|| {
+                        format!("Module {} ({})", spec.module_name, spec.src_path.display())
+                    })?;
+                }
+                let b3 = blake3::hash(s.as_bytes()).to_hex().to_string();
+                let h = parse_header_info(&s);
+                (b3, h)
+            };
             if let Some(ref herr) = header.header_error {
                 anyhow::bail!(
                     "Invalid module header in `{}` ({}): {}",
@@ -11480,12 +12841,21 @@ pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()>
                 pkg.name
             );
         }
+        let allow_file_hash_cache =
+            !cfg.is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
         for ext in &pkg.extern_libs {
             let path = ext
                 .static_artifact_path
                 .as_ref()
                 .with_context(|| format!("Missing native archive `{}/{}`", pkg.name, ext.name))?;
-            let digest = blake3::hash(&fs::read(path)?).to_hex().to_string();
+            let digest = if allow_file_hash_cache {
+                match hash_single_artifact_file_cached(path, false, true) {
+                    Ok(h) => blake3::Hash::from(h.blake3).to_hex().to_string(),
+                    Err(_) => blake3::hash(&fs::read(path)?).to_hex().to_string(),
+                }
+            } else {
+                blake3::hash(&fs::read(path)?).to_hex().to_string()
+            };
             anyhow::ensure!(
                 ext.static_artifact_blake3.as_ref() == Some(&digest),
                 "Materialized Lake artifact `{}/{}` changed during build",
@@ -11497,7 +12867,60 @@ pub(super) fn validate_materialized_artifacts(cfg: &ProjectConfig) -> Result<()>
             if pkg.custom_targets.contains(&input.name)
                 || pkg.extern_libs.iter().any(|e| e.name == input.name)
             {
-                let (digest, _) = hash_input_target(&pkg.pkg_root, input)?;
+                let digest = if allow_file_hash_cache && !input.is_dir {
+                    let full = pkg.pkg_root.join(&input.path);
+                    let canon_pkg_root = canonicalize_dir_cached(&pkg.pkg_root)
+                        .unwrap_or_else(|| pkg.pkg_root.clone());
+                    let rel = full
+                        .strip_prefix(&pkg.pkg_root)
+                        .unwrap_or(&full)
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .to_vec();
+                    let window = current_memo_window();
+                    let now_ns = crate::zygote::wall_clock_ns();
+                    let confined_and_key = full
+                        .parent()
+                        .and_then(canonicalize_dir_cached)
+                        .filter(|cp| cp.starts_with(&canon_pkg_root))
+                        .and_then(|_| canon_artifact_path_bytes(&full))
+                        .zip(path_regular_stat_sig_nofollow(&full));
+                    let cached_hit = confined_and_key.as_ref().and_then(|(k, sig)| {
+                        if !olean_stat_sig_trusted_at(sig, now_ns) {
+                            return None;
+                        }
+                        let m = VALIDATED_INPUT_FILE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                        m.lock().ok().and_then(|g| {
+                            g.get(k).and_then(|(w, cs, ct, cr, d)| {
+                                (*w == window && cs == sig && *ct == input.text && *cr == rel)
+                                    .then(|| d.clone())
+                            })
+                        })
+                    });
+                    if let Some(hit) = cached_hit {
+                        hit
+                    } else {
+                        let (d, _) = hash_input_target(&pkg.pkg_root, input)?;
+                        if let Some((k, sig)) = confined_and_key {
+                            if path_regular_stat_sig_nofollow(&full) == Some(sig)
+                                && olean_stat_sig_trusted_at(&sig, now_ns)
+                                && current_memo_window() == window
+                            {
+                                let m = VALIDATED_INPUT_FILE_MEMO
+                                    .get_or_init(|| Mutex::new(HashMap::new()));
+                                if let Ok(mut g) = m.lock() {
+                                    if g.len() >= 1024 {
+                                        g.clear();
+                                    }
+                                    g.insert(k, (window, sig, input.text, rel, d.clone()));
+                                }
+                            }
+                        }
+                        d
+                    }
+                } else {
+                    hash_input_target(&pkg.pkg_root, input)?.0
+                };
                 anyhow::ensure!(
                     digest == input.blake3,
                     "Materialized Lake artifact `{}/{}` changed during build",
@@ -11757,5 +13180,695 @@ mod tests {
         })();
         let _ = fs::remove_dir_all(&tmp_dir);
         res
+    }
+
+    fn clear_p4_h1_in_process_memos_for_test() {
+        if let Some(m) = LEAN_INFO_CACHE.get() {
+            if let Ok(mut g) = m.lock() {
+                g.clear();
+            }
+        }
+        if let Some(m) = LAKE_MAT_PERSISTENT_MEMO.get() {
+            if let Ok(mut g) = m.lock() {
+                g.clear();
+            }
+        }
+    }
+
+    struct P4H1EnvGuard {
+        saved: Vec<(String, Option<std::ffi::OsString>)>,
+    }
+
+    impl P4H1EnvGuard {
+        fn new(keys: &[&str]) -> Self {
+            let saved = keys
+                .iter()
+                .map(|k| ((*k).to_string(), std::env::var_os(k)))
+                .collect();
+            Self { saved }
+        }
+        fn set(&self, k: &str, v: impl AsRef<std::ffi::OsStr>) {
+            std::env::set_var(k, v);
+        }
+        fn remove(&self, k: &str) {
+            std::env::remove_var(k);
+        }
+    }
+
+    impl Drop for P4H1EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in &self.saved {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    struct P4H1LakeFixture {
+        root: PathBuf,
+        store: PathBuf,
+        elan: PathBuf,
+        tc_root: PathBuf,
+        proj: PathBuf,
+        recip_dir: PathBuf,
+        otherdep_dir: PathBuf,
+        artifact_path: PathBuf,
+        lean_log: PathBuf,
+        lake_log: PathBuf,
+        lake_fail_flag: PathBuf,
+    }
+
+    impl P4H1LakeFixture {
+        fn new(tag: &str) -> Result<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new("/tmp").join(format!(
+                "turbo-p4-h1-{tag}-{}-{}",
+                std::process::id(),
+                crate::pack::next_tmp_id()
+            ));
+            let store = root.join("store");
+            let elan = root.join("elan");
+            let tc_root = elan
+                .join("toolchains")
+                .join("leanprover--lean4---v4.35.0-p4test");
+            let tc_bin = tc_root.join("bin");
+            let tc_lib = tc_root.join("lib").join("lean");
+            let proj = root.join("proj");
+            let recip_dir = proj.join(".lake/packages/recip");
+            let otherdep_dir = proj.join(".lake/packages/otherdep");
+            let artifact_path = recip_dir.join(".lake/build/lib/liblean_foo.a");
+            let lean_log = root.join("lean_calls.log");
+            let lake_log = root.join("lake_calls.log");
+            let lake_fail_flag = root.join("lake_should_fail");
+            let lake_payload = root.join("lake_payload.txt");
+
+            fs::create_dir_all(&store)?;
+            fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+            fs::create_dir_all(&tc_bin)?;
+            fs::create_dir_all(&tc_lib)?;
+            fs::create_dir_all(recip_dir.join(".git"))?;
+            fs::create_dir_all(recip_dir.join("c"))?;
+            fs::create_dir_all(&otherdep_dir)?;
+
+            fs::write(&lake_payload, b"ARCHIVE-PAYLOAD-V1\n")?;
+            fs::write(tc_lib.join("libleanshared.so"), b"FAKE-SHARED-LIB-0001")?;
+
+            let lean_script = format!(
+                "#!/bin/sh\necho call >> \"{}\"\ncase \"$1\" in\n  --githash) echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;\n  --version) echo \"Lean (version 4.35.0-p4test, x86_64-unknown-linux-gnu)\" ;;\n  --print-prefix) echo \"{}\" ;;\n  *) exit 0 ;;\nesac\n",
+                lean_log.display(),
+                tc_root.display(),
+            );
+            fs::write(tc_bin.join("lean"), lean_script)?;
+            fs::set_permissions(tc_bin.join("lean"), fs::Permissions::from_mode(0o755))?;
+
+            let lake_script = format!(
+                "#!/bin/sh\necho call >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo \"simulated lake failure\" >&2\n  exit 1\nfi\nmkdir -p \"{}\"\nrm -f \"{}\"\ncp \"{}\" \"{}\"\nprintf '\"%s\"\\n' \"{}\"\n",
+                lake_log.display(),
+                lake_fail_flag.display(),
+                artifact_path.parent().unwrap().display(),
+                artifact_path.display(),
+                lake_payload.display(),
+                artifact_path.display(),
+                artifact_path.display(),
+            );
+            fs::write(tc_bin.join("lake"), lake_script)?;
+            fs::set_permissions(tc_bin.join("lake"), fs::Permissions::from_mode(0o755))?;
+
+            fs::write(tc_bin.join("leanc"), "#!/bin/sh\nexit 0\n")?;
+            fs::set_permissions(tc_bin.join("leanc"), fs::Permissions::from_mode(0o755))?;
+
+            fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0-p4test\n")?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage «root»\nlean_lib «Root»\n",
+            )?;
+            fs::write(
+                proj.join("lake-manifest.json"),
+                r#"{
+  "version": "1.1.0",
+  "packagesDir": ".lake/packages",
+  "packages": [
+    {
+      "type": "git",
+      "name": "recip",
+      "url": "https://example.invalid/recip.git",
+      "rev": "1111111111111111111111111111111111111111",
+      "inherited": false
+    },
+    {
+      "type": "git",
+      "name": "otherdep",
+      "url": "https://example.invalid/otherdep.git",
+      "rev": "2222222222222222222222222222222222222222",
+      "inherited": false
+    }
+  ]
+}
+"#,
+            )?;
+            fs::write(
+                recip_dir.join(".git/HEAD"),
+                "1111111111111111111111111111111111111111\n",
+            )?;
+            fs::write(
+                recip_dir.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage «recip»\nextern_lib liblean_foo pkg := do\n  pure default\n",
+            )?;
+            fs::write(recip_dir.join("c/foo.c"), "int foo(void) { return 42; }\n")?;
+            fs::write(
+                otherdep_dir.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage «otherdep»\nlean_lib «OtherDep»\n",
+            )?;
+
+            Ok(Self {
+                root,
+                store,
+                elan,
+                tc_root,
+                proj,
+                recip_dir,
+                otherdep_dir,
+                artifact_path,
+                lean_log,
+                lake_log,
+                lake_fail_flag,
+            })
+        }
+
+        fn lean_calls(&self) -> usize {
+            fs::read_to_string(&self.lean_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn lake_calls(&self) -> usize {
+            fs::read_to_string(&self.lake_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn apply_env(&self, guard: &P4H1EnvGuard) {
+            guard.set("TURBO_LEAN_HOME", &self.store);
+            guard.remove("TURBO_LEAN_CACHE_DIR");
+            guard.remove("TURBO_LEAN_BIN");
+            guard.set("ELAN_HOME", &self.elan);
+            guard.set("TURBO_LEAN_ELAN_ROOTS", &self.elan);
+            guard.remove("LEAN_CC");
+            guard.remove("LAKE_P4_TEST");
+        }
+    }
+
+    impl Drop for P4H1LakeFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn p4_h1_mutants_l1_to_l16_fail_closed_persistent_caches() -> Result<()> {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&[
+            "TURBO_LEAN_HOME",
+            "TURBO_LEAN_CACHE_DIR",
+            "TURBO_LEAN_BIN",
+            "ELAN_HOME",
+            "TURBO_LEAN_ELAN_ROOTS",
+            "LEAN_CC",
+            "LAKE_P4_TEST",
+        ]);
+        let fx = P4H1LakeFixture::new("l1-l16")?;
+        fx.apply_env(&env_guard);
+        clear_p4_h1_in_process_memos_for_test();
+
+        // Warm fill: 1 `lean --githash` + 1 `lake query`.
+        let cfg0 = resolve_project_config_with_trust(&fx.proj, false)?;
+        assert_eq!(cfg0.lean_githash, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert_eq!(fx.lean_calls(), 1, "initial cold call must invoke lean --githash");
+        assert_eq!(fx.lake_calls(), 1, "initial cold call must invoke lake query");
+
+        // Fresh-process simulation: clearing in-process memos must hit persistent disk caches (0 spawns).
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg_hit = resolve_project_config_with_trust(&fx.proj, false)?;
+        assert_eq!(fx.lean_calls(), 1, "persistent lean_githash_v1 hit must skip lean --githash");
+        assert_eq!(fx.lake_calls(), 1, "persistent lake_mat_v1 hit must skip lake query");
+        let ext0 = cfg0
+            .dep_pkgs
+            .iter()
+            .find(|p| p.base_name == "recip")
+            .and_then(|p| p.extern_libs.first())
+            .and_then(|e| e.static_artifact_blake3.as_deref());
+        let ext_hit = cfg_hit
+            .dep_pkgs
+            .iter()
+            .find(|p| p.base_name == "recip")
+            .and_then(|p| p.extern_libs.first())
+            .and_then(|e| e.static_artifact_blake3.as_deref());
+        assert!(ext0.is_some() && ext0 == ext_hit, "materialized artifact hash must match");
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg_hit2 = resolve_project_config_with_trust(&fx.proj, false)?;
+        assert_eq!(cfg_hit2.canonical_config_digest, cfg_hit.canonical_config_digest);
+        assert_eq!(fx.lean_calls(), 1);
+        assert_eq!(fx.lake_calls(), 1);
+
+        // L1: comment edit in root lakefile.lean -> lake_mat_v1 miss.
+        let mut expected_lake = 1usize;
+        let orig_root_lakefile = fs::read_to_string(fx.proj.join("lakefile.lean"))?;
+        fs::write(
+            fx.proj.join("lakefile.lean"),
+            format!("{orig_root_lakefile}-- comment edit L1\n"),
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L1: root lakefile comment edit must miss");
+        fs::write(fx.proj.join("lakefile.lean"), &orig_root_lakefile)?;
+
+        // L2: adding lakefile.toml alongside lakefile.lean -> miss.
+        fs::write(fx.proj.join("lakefile.toml"), "name = \"root\"\n")?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L2: adding root lakefile.toml must miss");
+        fs::remove_file(fx.proj.join("lakefile.toml"))?;
+
+        // L3: changing rev in lake-manifest.json -> miss.
+        let orig_manifest = fs::read_to_string(fx.proj.join("lake-manifest.json"))?;
+        fs::write(
+            fx.proj.join("lake-manifest.json"),
+            orig_manifest.replace(
+                "2222222222222222222222222222222222222222",
+                "3333333333333333333333333333333333333333",
+            ),
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L3: manifest rev change must miss");
+        fs::write(fx.proj.join("lake-manifest.json"), &orig_manifest)?;
+
+        // L4: changing lean-toolchain (trailing whitespace / content change) -> miss.
+        let orig_tc = fs::read_to_string(fx.proj.join("lean-toolchain"))?;
+        fs::write(
+            fx.proj.join("lean-toolchain"),
+            "leanprover/lean4:v4.35.0-p4test  \n",
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L4: lean-toolchain change must miss");
+        fs::write(fx.proj.join("lean-toolchain"), &orig_tc)?;
+
+        // L5: editing a non-recipe dep's lakefile.lean -> miss.
+        let orig_other = fs::read_to_string(fx.otherdep_dir.join("lakefile.lean"))?;
+        fs::write(
+            fx.otherdep_dir.join("lakefile.lean"),
+            format!("{orig_other}-- dep edit L5\n"),
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L5: non-recipe dep lakefile edit must miss");
+        fs::write(fx.otherdep_dir.join("lakefile.lean"), &orig_other)?;
+
+        // L6: same-size libleanshared.so byte swap with exact mtime restored -> ctime catches it -> BOTH miss.
+        let lib_so = fx.tc_root.join("lib/lean/libleanshared.so");
+        let meta_before = fs::metadata(&lib_so)?;
+        let (atime_sec, atime_nsec, mtime_sec, mtime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (
+                meta_before.atime(),
+                meta_before.atime_nsec(),
+                meta_before.mtime(),
+                meta_before.mtime_nsec(),
+            )
+        };
+        // Same byte length (20 bytes), different content; restore exact mtime so only ctime_ns moves.
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&lib_so, b"FAKE-SHARED-LIB-0002")?;
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let cpath = CString::new(lib_so.as_os_str().as_bytes())?;
+            let times = [
+                libc::timespec {
+                    tv_sec: atime_sec as libc::time_t,
+                    tv_nsec: atime_nsec as libc::c_long,
+                },
+                libc::timespec {
+                    tv_sec: mtime_sec as libc::time_t,
+                    tv_nsec: mtime_nsec as libc::c_long,
+                },
+            ];
+            let rc = unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) };
+            anyhow::ensure!(rc == 0, "utimensat failed for L6");
+        }
+        clear_p4_h1_in_process_memos_for_test();
+        let lean_before_l6 = fx.lean_calls();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(
+            fx.lean_calls(),
+            lean_before_l6 + 1,
+            "L6: same-size libleanshared.so swap with restored mtime must miss lean_githash_v1 via ctime_ns"
+        );
+        assert_eq!(
+            fx.lake_calls(),
+            expected_lake,
+            "L6: same-size libleanshared.so swap must miss lake_mat_v1"
+        );
+
+        // L7: swapping bin/lean wrapper -> miss; PLUS elan proxy bin is NEVER persisted.
+        let lean_bin = fx.tc_root.join("bin/lean");
+        let orig_lean = fs::read_to_string(&lean_bin)?;
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        fs::write(&lean_bin, format!("{orig_lean}# swapped wrapper L7\n"))?;
+        fs::set_permissions(&lean_bin, fs::Permissions::from_mode(0o755))?;
+        clear_p4_h1_in_process_memos_for_test();
+        let lean_before_l7 = fx.lean_calls();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(
+            fx.lean_calls(),
+            lean_before_l7 + 1,
+            "L7: swapped bin/lean must miss lean_githash_v1"
+        );
+        assert_eq!(
+            fx.lake_calls(),
+            expected_lake,
+            "L7: swapped bin/lean must miss lake_mat_v1"
+        );
+        // Elan proxy check (L7b): `<elan>/bin/lean` with sibling `<elan>/bin/elan` is never persisted.
+        let elan_bin_dir = fx.elan.join("bin");
+        fs::create_dir_all(&elan_bin_dir)?;
+        let proxy_log = fx.root.join("proxy_calls.log");
+        fs::write(elan_bin_dir.join("elan"), "#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(elan_bin_dir.join("elan"), fs::Permissions::from_mode(0o755))?;
+        fs::write(
+            elan_bin_dir.join("lean"),
+            format!(
+                "#!/bin/sh\necho proxy >> \"{}\"\necho bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+                proxy_log.display()
+            ),
+        )?;
+        fs::set_permissions(elan_bin_dir.join("lean"), fs::Permissions::from_mode(0o755))?;
+        let proxy_canon = elan_bin_dir.join("lean").canonicalize()?;
+        assert!(
+            !is_persistable_toolchain_lean_bin(&proxy_canon),
+            "L7: elan proxy must never be persistable"
+        );
+        let (gh_p1, _) = query_lean_githash_cached(&proxy_canon, "/usr/bin:/bin")?;
+        let (gh_p2, _) = query_lean_githash_cached(&proxy_canon, "/usr/bin:/bin")?;
+        assert_eq!(gh_p1, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(gh_p2, gh_p1);
+        assert_eq!(
+            fs::read_to_string(&proxy_log)?.lines().count(),
+            2,
+            "L7: elan proxy must never hit persistent lean_githash_v1"
+        );
+
+        // L8: deleting cached artifact on disk -> silent miss -> live lake regenerates.
+        fs::remove_file(&fx.artifact_path)?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L8: deleted artifact must miss");
+        assert!(fx.artifact_path.is_file(), "L8: live lake must regenerate artifact");
+
+        // L9: tampering artifact bytes on disk -> silent miss -> live lake regenerates.
+        fs::write(&fx.artifact_path, b"TAMPERED-ARTIFACT-BYTES")?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L9: tampered artifact bytes must miss");
+        assert_eq!(
+            fs::read(&fx.artifact_path)?,
+            b"ARCHIVE-PAYLOAD-V1\n",
+            "L9: live lake must restore artifact"
+        );
+
+        // L10: replacing artifact or parent dir with symlink outside pkg_root -> silent miss.
+        let outside = fx.root.join("outside_artifact.a");
+        fs::write(&outside, b"ARCHIVE-PAYLOAD-V1\n")?;
+        fs::remove_file(&fx.artifact_path)?;
+        symlink(&outside, &fx.artifact_path)?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L10a: symlinked artifact must miss");
+        // L10b: symlinked parent directory under pkg_root pointing outside -> rejected by validate_cached_lake_artifacts.
+        let outside_dir = fx.root.join("outside_lib_dir");
+        fs::create_dir_all(&outside_dir)?;
+        fs::write(outside_dir.join("liblean_foo.a"), b"ARCHIVE-PAYLOAD-V1\n")?;
+        let lib_parent = fx.artifact_path.parent().unwrap().to_path_buf();
+        let lib_backup = fx.recip_dir.join(".lake/build/lib_bak");
+        fs::rename(&lib_parent, &lib_backup)?;
+        symlink(&outside_dir, &lib_parent)?;
+        let expected_hash = blake3::hash(b"ARCHIVE-PAYLOAD-V1\n").to_hex().to_string();
+        assert!(
+            validate_cached_lake_artifacts(
+                &fx.recip_dir.canonicalize()?,
+                &["liblean_foo".to_string()],
+                &[("liblean_foo".to_string(), fx.artifact_path.clone(), expected_hash)],
+            )
+            .is_none(),
+            "L10b: symlinked parent directory must be rejected"
+        );
+        fs::remove_file(&lib_parent)?;
+        fs::rename(&lib_backup, &lib_parent)?;
+
+        // L11: corrupting/truncating cache JSON, symlink cache file, or 0o644 mode -> silent miss (no error).
+        let lake_mat_dir = fx.store.join(LAKE_MAT_CACHE_SCHEMA);
+        let cache_files = || -> Result<Vec<PathBuf>> {
+            let mut out = Vec::new();
+            for e in fs::read_dir(&lake_mat_dir)? {
+                let p = e?.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    out.push(p);
+                }
+            }
+            Ok(out)
+        };
+        // L11a: truncate all lake_mat_v1 JSON files.
+        for cf in cache_files()? {
+            fs::write(&cf, b"{truncated")?;
+        }
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L11a: truncated cache JSON must silently miss");
+        // L11b: chmod 0o644 on all lake_mat_v1 JSON files.
+        for cf in cache_files()? {
+            fs::set_permissions(&cf, fs::Permissions::from_mode(0o644))?;
+        }
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L11b: 0o644 cache JSON must silently miss");
+        // L11c: symlinked cache file -> silent miss (and write refuses symlink without failing build).
+        let decoy = fx.root.join("decoy_cache.json");
+        fs::write(&decoy, b"{}")?;
+        for cf in cache_files()? {
+            fs::remove_file(&cf)?;
+            symlink(&decoy, &cf)?;
+        }
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L11c: symlinked cache JSON must silently miss");
+        // Clean symlinks out of lake_mat_v1 so subsequent tests can write normally.
+        for cf in cache_files()? {
+            let _ = fs::remove_file(&cf);
+        }
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake);
+
+        // L12: changing LEAN_CC or LAKE_* env var -> miss.
+        env_guard.set("LEAN_CC", "/usr/bin/cc-fake-l12");
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L12a: LEAN_CC change must miss");
+        env_guard.set("LAKE_P4_TEST", "1");
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L12b: LAKE_* env var change must miss");
+        env_guard.remove("LEAN_CC");
+        env_guard.remove("LAKE_P4_TEST");
+
+        // L13: adding a new directory inside .lake/packages/ -> miss.
+        let extra_pkg = fx.proj.join(".lake/packages/extra_pkg_l13");
+        fs::create_dir_all(&extra_pkg)?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L13: new .lake/packages entry must miss");
+        fs::remove_dir_all(&extra_pkg)?;
+
+        // L14: moving recipe dep .git/HEAD away from manifest rev -> miss (never hits or caches).
+        fs::write(
+            fx.recip_dir.join(".git/HEAD"),
+            "9999999999999999999999999999999999999999\n",
+        )?;
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L14: drifted recipe dep git HEAD must miss");
+        // Second call while still drifted must ALSO miss (never cached when HEAD != manifest rev).
+        clear_p4_h1_in_process_memos_for_test();
+        let _ = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L14: drifted HEAD must never be cached");
+        fs::write(
+            fx.recip_dir.join(".git/HEAD"),
+            "1111111111111111111111111111111111111111\n",
+        )?;
+
+        // L15: Lake query failure is never cached.
+        fs::write(fx.recip_dir.join("c/foo.c"), "int foo(void) { return 99; }\n")?;
+        fs::write(&fx.lake_fail_flag, b"fail")?;
+        clear_p4_h1_in_process_memos_for_test();
+        assert!(
+            resolve_project_config_with_trust(&fx.proj, false).is_err(),
+            "L15: failing lake query must return Err"
+        );
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake);
+        // Removing failure flag must retry live lake and succeed.
+        fs::remove_file(&fx.lake_fail_flag)?;
+        clear_p4_h1_in_process_memos_for_test();
+        let cfg_ok = resolve_project_config_with_trust(&fx.proj, false)?;
+        expected_lake += 1;
+        assert_eq!(fx.lake_calls(), expected_lake, "L15: failed lake query must never be cached");
+
+        // L16: is_untrusted = true never reads or writes lake_mat_v1 and rejects dynamic recipe fail-closed.
+        let tools = ToolchainExecutables::from_lean(&cfg_ok.lean_bin)?;
+        let recip_pkg = cfg_ok
+            .dep_pkgs
+            .iter()
+            .find(|p| p.base_name == "recip")
+            .expect("recip dep pkg");
+        let trusted_key = compute_lake_mat_cache_key(
+            &cfg_ok,
+            recip_pkg,
+            &["liblean_foo".to_string()],
+            &tools,
+            false,
+        )
+        .expect("trusted key");
+        assert!(
+            compute_lake_mat_cache_key(
+                &cfg_ok,
+                recip_pkg,
+                &["liblean_foo".to_string()],
+                &tools,
+                true,
+            )
+            .is_none(),
+            "L16: untrusted key must be None"
+        );
+        assert!(
+            read_persistent_lake_mat(
+                &trusted_key,
+                &fx.recip_dir.canonicalize()?,
+                &["liblean_foo".to_string()],
+                true,
+            )
+            .is_none(),
+            "L16: untrusted mode must never read lake_mat_v1"
+        );
+        let untrusted_probe_key = "000000000000000000000000000000000000000000000000000000000000l16u";
+        write_persistent_lake_mat(
+            untrusted_probe_key,
+            &[(
+                "liblean_foo".to_string(),
+                fx.artifact_path.clone(),
+                blake3::hash(b"ARCHIVE-PAYLOAD-V1\n").to_hex().to_string(),
+            )],
+            true,
+        );
+        assert!(
+            !lake_mat_dir.join(format!("{untrusted_probe_key}.json")).exists(),
+            "L16: untrusted mode must never write lake_mat_v1"
+        );
+        // Removing prebuilt artifact ensures untrusted config resolution rejects dynamic recipe fail-closed.
+        fs::remove_file(&fx.artifact_path)?;
+        assert!(
+            resolve_project_config_with_trust(&fx.proj, true).is_err(),
+            "L16: untrusted resolution must reject dynamic Lake recipe fail-closed"
+        );
+        assert_eq!(
+            fx.lake_calls(),
+            expected_lake,
+            "L16: untrusted mode must never execute lake query"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn p4_h1_mutant_l17_concurrent_persistent_cache_writers_and_readers() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let _env_lock = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_guard = P4H1EnvGuard::new(&["TURBO_LEAN_HOME", "TURBO_LEAN_CACHE_DIR"]);
+        let root = Path::new("/tmp").join(format!(
+            "turbo-p4-h1-l17-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let store = root.join("store");
+        let pkg = root.join("pkg");
+        let art = pkg.join("libfoo.a");
+        fs::create_dir_all(&store)?;
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(&pkg)?;
+        fs::write(&art, b"CONCURRENT-ARCHIVE-PAYLOAD-L17")?;
+        env_guard.set("TURBO_LEAN_HOME", &store);
+        env_guard.remove("TURBO_LEAN_CACHE_DIR");
+
+        let pkg_canon = pkg.canonicalize()?;
+        let art_canon = art.canonicalize()?;
+        let art_hash = blake3::hash(b"CONCURRENT-ARCHIVE-PAYLOAD-L17")
+            .to_hex()
+            .to_string();
+        let key = "1111111111111111111111111111111111111111111111111111111111111117";
+        let items = vec![("liblean_foo".to_string(), art_canon, art_hash)];
+        // Seed once so every concurrent read sees an intact atomic entry.
+        write_persistent_lake_mat(key, &items, false);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = barrier.clone();
+            let pkg_c = pkg_canon.clone();
+            let items_c = items.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..25 {
+                    write_persistent_lake_mat(key, &items_c, false);
+                    let got = read_persistent_lake_mat(
+                        key,
+                        &pkg_c,
+                        &["liblean_foo".to_string()],
+                        false,
+                    );
+                    assert_eq!(got.as_deref(), Some(items_c.as_slice()));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("L17 worker thread panicked");
+        }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
     }
 }

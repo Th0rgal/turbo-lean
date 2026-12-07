@@ -302,7 +302,7 @@ pub(crate) const ZYGOTE_SCANNER_VERSION: u32 = 5;
 /// so every persisted verdict must carry this version. Bump when the replay is strengthened.
 /// v2: trusted non-root dependency modules (compiled, CAS-restored or prebuilt) are replayed
 /// too; v1 outputs may import an unreplayed dependency `.olean`.
-/// v3: duplicate realized theorems in Lean 4.35 `module` closures are audited for axioms and
+/// v3: duplicate realized theorems in Lean 4.36 `module` closures are audited for axioms and
 /// kernel-checked under fresh names rather than skipped when already present in `base`.
 pub(crate) const ZYGOTE_REPLAY_VERSION: u32 = 3;
 
@@ -312,173 +312,1414 @@ pub(crate) fn verifier_provenance_ok(scanner_version: u32, replay_version: u32) 
     scanner_version == ZYGOTE_SCANNER_VERSION && replay_version == ZYGOTE_REPLAY_VERSION
 }
 
-/// In-process C-ABI dispatcher for `LeanNative` methods (`"ping"`, `"validate-tv"`,
-/// `"verify-certs"`, `"compile-fastcheck"`, `"eval-cex"`, `"compile-llvm"`, `"compile-ptx"`),
-/// backed by `LeanNative/Spec.c` linked into `libturbo_spec_cabi.a` with zero subprocess IPC.
+struct LeanNativeCoreWorkerHandle {
+    bin_path: PathBuf,
+    bin_digest: String,
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Drop for LeanNativeCoreWorkerHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static LEAN_NATIVE_CORE_WORKER: std::sync::OnceLock<
+    std::sync::Mutex<Option<LeanNativeCoreWorkerHandle>>,
+> = std::sync::OnceLock::new();
+
+fn fail_closed_lean_native_worker_response(
+    method: &str,
+    reason: &str,
+    bin_digest: Option<&str>,
+    fallback: bool,
+    ok: bool,
+) -> serde_json::Value {
+    let result = serde_json::json!({
+        "status": if fallback { "unavailable" } else { "error" },
+        "method": method,
+        "certified": false,
+        "verified": false,
+        "allPassed": false,
+        "lean_native_certified": false,
+        "lean_native_core_bin_digest": bin_digest,
+        "overallAssurance": "FallbackUnverified",
+        "fallback": fallback,
+        "falsePositives": 1,
+        "certification": "unavailable",
+        "reason": reason
+    });
+    let mut top = serde_json::json!({
+        "id": 1,
+        "ok": ok,
+        "fallback": fallback,
+        "result": result
+    });
+    if !ok {
+        if let Some(obj) = top.as_object_mut() {
+            obj.insert("error".to_string(), serde_json::json!(reason));
+        }
+    }
+    top
+}
+
+fn spawn_lean_native_core_worker(
+    bin_path: &Path,
+    bin_digest: &str,
+) -> Result<LeanNativeCoreWorkerHandle> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("worker")
+        .env("LEAN_NATIVE_TELEMETRY", "off")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().with_context(|| {
+        format!(
+            "Failed to spawn external lean-native-core worker: {}",
+            bin_path.display()
+        )
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("lean-native-core worker missing piped stdin"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("lean-native-core worker missing piped stdout"))?;
+    Ok(LeanNativeCoreWorkerHandle {
+        bin_path: bin_path.to_path_buf(),
+        bin_digest: bin_digest.to_string(),
+        child,
+        stdin,
+        stdout: std::io::BufReader::new(stdout),
+    })
+}
+
+fn send_external_lean_native_worker_rpc(
+    bin_path: &Path,
+    bin_digest: &str,
+    req_line: &str,
+) -> Result<serde_json::Value> {
+    let lock = LEAN_NATIVE_CORE_WORKER.get_or_init(|| std::sync::Mutex::new(None));
+    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let needs_spawn = match slot.as_mut() {
+        Some(h) => {
+            h.bin_path != bin_path
+                || h.bin_digest != bin_digest
+                || h.child.try_wait().ok().flatten().is_some()
+        }
+        None => true,
+    };
+    if needs_spawn {
+        *slot = None;
+        let pre_spawn = crate::superopt_evolve::hash_binary_file_uncached(bin_path)?;
+        if pre_spawn != bin_digest {
+            anyhow::bail!("lean-native-core binary digest changed before worker spawn");
+        }
+        *slot = Some(spawn_lean_native_core_worker(bin_path, bin_digest)?);
+        let post_spawn = crate::superopt_evolve::hash_binary_file_uncached(bin_path);
+        if !post_spawn.is_ok_and(|d| d == bin_digest) {
+            *slot = None;
+            anyhow::bail!("lean-native-core binary digest changed during worker spawn");
+        }
+    }
+    let handle = slot
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("lean-native-core worker unavailable"))?;
+    let write_res = handle
+        .stdin
+        .write_all(req_line.as_bytes())
+        .and_then(|()| handle.stdin.write_all(b"\n"))
+        .and_then(|()| handle.stdin.flush());
+    if let Err(e) = write_res {
+        *slot = None;
+        return Err(anyhow::anyhow!(
+            "Failed writing request to lean-native-core worker: {e}"
+        ));
+    }
+    let mut resp_line = String::new();
+    match handle.stdout.read_line(&mut resp_line) {
+        Ok(0) => {
+            *slot = None;
+            anyhow::bail!("lean-native-core worker exited without replying (EOF)");
+        }
+        Ok(_) => {}
+        Err(e) => {
+            *slot = None;
+            return Err(anyhow::anyhow!(
+                "Failed reading reply from lean-native-core worker: {e}"
+            ));
+        }
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(resp_line.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            *slot = None;
+            return Err(anyhow::anyhow!(
+                "Invalid JSON reply from lean-native-core worker: {e}"
+            ));
+        }
+    };
+    let Some(ok_flag) = parsed.get("ok").and_then(|v| v.as_bool()) else {
+        *slot = None;
+        anyhow::bail!("Malformed JSON-RPC reply from lean-native-core worker: missing bool `ok`");
+    };
+    if ok_flag && !parsed.get("result").is_some_and(|v| v.is_object()) {
+        *slot = None;
+        anyhow::bail!(
+            "Malformed JSON-RPC reply from lean-native-core worker: `ok: true` requires object `result`"
+        );
+    }
+    Ok(parsed)
+}
+
+/// Probe and verify that an optional external `lean-native-core` binary is executable,
+/// responds cleanly to a live `worker` JSONL `ping` RPC (`ok: true, result.status == "pong"`),
+/// and preserves an unchanged uncached FD BLAKE3 digest across the probe.
+pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<String, &'static str> {
+    let explicit_bin = std::env::var("LEAN_NATIVE_CORE_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if explicit_bin
+        .as_deref()
+        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)))
+    {
+        return Err("lean_native_unavailable");
+    }
+    let Some(bin_path) = crate::superopt_evolve::resolve_optional_lean_native_core_bin() else {
+        return Err("lean_native_unavailable");
+    };
+    let pre_digest = crate::superopt_evolve::hash_binary_file_uncached(&bin_path)
+        .map_err(|_| "lean_native_bin_hash_failed")?;
+    let resp = send_external_lean_native_worker_rpc(
+        &bin_path,
+        &pre_digest,
+        r#"{"id":1,"method":"ping"}"#,
+    )
+    .map_err(|_| "lean_native_worker_failed")?;
+    let pong_ok = resp.get("ok").and_then(|v| v.as_bool()) == Some(true)
+        && resp
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(|v| v.as_str())
+            == Some("pong");
+    if !pong_ok {
+        if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        return Err("lean_native_worker_failed");
+    }
+    let post_digest = crate::superopt_evolve::hash_binary_file_uncached(&bin_path)
+        .map_err(|_| "lean_native_bin_hash_failed")?;
+    if post_digest != pre_digest {
+        if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        return Err("lean_native_bin_digest_changed");
+    }
+    Ok(pre_digest)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LnirWireParseError {
+    InvalidWire,
+    MalformedDeclWire,
+    UnsupportedAssuranceLevelDecl,
+}
+
+impl LnirWireParseError {
+    fn as_error_code(&self) -> &'static str {
+        match self {
+            Self::InvalidWire => "invalid_lnir_wire",
+            Self::MalformedDeclWire => "malformed_lnir_wire",
+            Self::UnsupportedAssuranceLevelDecl => "unsupported_assurance_level_decl",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedLnirWire {
+    /// Canonical wire string ready to send to `<lean-native-core> worker`
+    /// (unwrapped from JSON `{"wire": "..."}` when wrapped).
+    pub canonical_wire: String,
+    /// Decoded module name (from `LNIR_WIRE_V1|<hex_mod>|...` or known short name).
+    pub module_name: Option<String>,
+    /// Decoded declaration names from `LNIR_WIRE_V1` (empty for short aliases).
+    pub decl_names: Vec<String>,
+    /// True when the wire is an explicit `LNIR_WIRE_V1|...` module payload.
+    pub is_custom_wire: bool,
+}
+
+/// Structural parser and normalizer for `LNIR_WIRE_V1` wire strings matching
+/// `LeanNative/IR/Codec.lean`'s exact token grammar and `Worker.lean`'s `A_L0` rejection
+/// (`unsupported_assurance_level_decl`). Unwraps JSON-wrapped `{"wire": "LNIR_WIRE_V1|..."}`
+/// strings to their canonical inner `LNIR_WIRE_V1|...` string and extracts module/decl provenance.
+pub(crate) fn parse_and_normalize_lnir_wire_str(
+    s: &str,
+) -> std::result::Result<ParsedLnirWire, LnirWireParseError> {
+    let trimmed = s.trim();
+    match trimmed {
+        "canonical" | "LeanNative.Benchmarks.Canonical" => {
+            return Ok(ParsedLnirWire {
+                canonical_wire: trimmed.to_string(),
+                module_name: Some("LeanNative.Benchmarks.Canonical".to_string()),
+                decl_names: Vec::new(),
+                is_custom_wire: false,
+            });
+        }
+        "fastcheck" | "LeanNative.FastCheck.Sample" => {
+            return Ok(ParsedLnirWire {
+                canonical_wire: trimmed.to_string(),
+                module_name: Some("LeanNative.FastCheck.Sample".to_string()),
+                decl_names: Vec::new(),
+                is_custom_wire: false,
+            });
+        }
+        _ => {}
+    }
+    if trimmed.starts_with('{') {
+        let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(trimmed)
+        else {
+            return Err(LnirWireParseError::InvalidWire);
+        };
+        let Some(inner) = obj.get("wire").and_then(|v| v.as_str()) else {
+            return Err(LnirWireParseError::InvalidWire);
+        };
+        return parse_lnir_wire_v1_tokens(inner);
+    }
+    parse_lnir_wire_v1_tokens(trimmed)
+}
+
+/// Structural validator for `LNIR_WIRE_V1` wire strings matching `LeanNative/IR/Codec.lean`'s
+/// exact token grammar so malformed wire payloads fail closed BEFORE reaching any external
+/// `lean-native-core` binary (including older binaries that silently fell back to canonical).
+#[cfg(test)]
+pub(crate) fn is_valid_lnir_wire_str(s: &str) -> bool {
+    parse_and_normalize_lnir_wire_str(s).is_ok()
+}
+
+fn parse_lnir_wire_v1_tokens(
+    raw: &str,
+) -> std::result::Result<ParsedLnirWire, LnirWireParseError> {
+    struct Cursor<'a> {
+        toks: Vec<&'a str>,
+        pos: usize,
+        saw_unsupported_assurance: bool,
+    }
+    impl<'a> Cursor<'a> {
+        fn next(&mut self) -> Option<&'a str> {
+            let t = *self.toks.get(self.pos)?;
+            self.pos += 1;
+            Some(t)
+        }
+        fn peek(&self) -> Option<&'a str> {
+            self.toks.get(self.pos).copied()
+        }
+        fn nat(&mut self) -> Option<usize> {
+            let t = self.next()?;
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            t.parse::<usize>().ok()
+        }
+        fn u64_tok(&mut self) -> Option<u64> {
+            let t = self.next()?;
+            if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // Codec.lean's `decodeU64` accepts any Nat and truncates mod 2^64.
+            t.parse::<u128>().ok().map(|n| n as u64)
+        }
+        fn bool_tok(&mut self) -> Option<bool> {
+            match self.next()? {
+                "0" => Some(false),
+                "1" => Some(true),
+                _ => None,
+            }
+        }
+        fn hex_str(&mut self) -> Option<String> {
+            let t = self.next()?;
+            if t == "_" {
+                return Some(String::new());
+            }
+            let bytes = t.as_bytes();
+            if bytes.is_empty() || bytes.len() % 2 != 0 {
+                return None;
+            }
+            let mut decoded = Vec::with_capacity(bytes.len() / 2);
+            for pair in bytes.chunks_exact(2) {
+                let hi = (pair[0] as char).to_digit(16)?;
+                let lo = (pair[1] as char).to_digit(16)?;
+                decoded.push(((hi << 4) | lo) as u8);
+            }
+            String::from_utf8(decoded).ok()
+        }
+        fn nat_list(&mut self) -> Option<()> {
+            let n = self.nat()?;
+            if n > self.toks.len().saturating_sub(self.pos) {
+                return None;
+            }
+            for _ in 0..n {
+                self.nat()?;
+            }
+            Some(())
+        }
+        fn ty(&mut self, depth: usize) -> Option<()> {
+            if depth == 0 {
+                return None;
+            }
+            match self.next()? {
+                "T_i1" | "T_i8" | "T_i16" | "T_i32" | "T_i64" | "T_usize" | "T_u256"
+                | "T_i256" | "T_f16" | "T_f32" | "T_f64" | "T_objPtr" | "T_taggedPtr"
+                | "T_storageMap" | "T_unit" | "T_nat" => Some(()),
+                "T_sarray" | "T_rawPtr" => self.ty(depth - 1),
+                "T_tuple" => {
+                    let count = self.nat()?;
+                    if count > self.toks.len().saturating_sub(self.pos) {
+                        return None;
+                    }
+                    for _ in 0..count {
+                        self.ty(depth - 1)?;
+                    }
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        fn scalar(&mut self, depth: usize) -> Option<()> {
+            if depth == 0 {
+                return None;
+            }
+            match self.next()? {
+                "S_u64" => {
+                    self.u64_tok()?;
+                    Some(())
+                }
+                "S_bool" => {
+                    self.bool_tok()?;
+                    Some(())
+                }
+                "S_var" => {
+                    self.nat()?;
+                    Some(())
+                }
+                "S_bin" => {
+                    match self.next()? {
+                        "B_add" | "B_sub" | "B_mul" | "B_div" | "B_mod" | "B_bitAnd"
+                        | "B_bitOr" | "B_bitXor" | "B_shl" | "B_shr" | "B_sar" | "B_eq"
+                        | "B_lt" | "B_le" | "B_addChecked256" | "B_subChecked256"
+                        | "B_mulChecked256" | "B_clmul64" | "B_clmul64Hi" | "B_gf2Affine"
+                        | "B_eor3" => {}
+                        _ => return None,
+                    }
+                    self.scalar(depth - 1)?;
+                    self.scalar(depth - 1)
+                }
+                "S_un" => {
+                    match self.next()? {
+                        "U_not" | "U_neg" | "U_clz256" => {}
+                        _ => return None,
+                    }
+                    self.scalar(depth - 1)
+                }
+                "S_sel" | "S_fma" => {
+                    self.scalar(depth - 1)?;
+                    self.scalar(depth - 1)?;
+                    self.scalar(depth - 1)
+                }
+                _ => None,
+            }
+        }
+        fn kernel(&mut self, depth: usize) -> Option<()> {
+            match self.next()? {
+                "K_msa" => {
+                    self.u64_tok()?;
+                    self.u64_tok()?;
+                    Some(())
+                }
+                "K_za" | "K_zm" | "K_dot" => Some(()),
+                "K_saxpy" => {
+                    self.u64_tok()?;
+                    Some(())
+                }
+                "K_st3" => {
+                    self.u64_tok()?;
+                    self.u64_tok()?;
+                    self.u64_tok()?;
+                    Some(())
+                }
+                "K_cust" => {
+                    self.nat()?;
+                    self.nat_list()?;
+                    self.scalar(depth)
+                }
+                _ => None,
+            }
+        }
+        fn expr(&mut self, depth: usize) -> Option<()> {
+            if depth == 0 {
+                return None;
+            }
+            match self.next()? {
+                "E_scalar" => self.scalar(depth - 1),
+                "E_u256" => {
+                    for _ in 0..4 {
+                        self.u64_tok()?;
+                    }
+                    Some(())
+                }
+                "E_mdd" | "E_mdu" | "E_sstore" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.nat()?;
+                    Some(())
+                }
+                "E_sload" | "E_projtup" | "E_cgeto" => {
+                    self.nat()?;
+                    self.nat()?;
+                    Some(())
+                }
+                "E_mktup" => self.nat_list(),
+                "E_ctor" => {
+                    self.nat()?;
+                    self.nat_list()?;
+                    self.nat_list()
+                }
+                "E_cgets" | "E_saget" | "E_rload" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.ty(depth - 1)
+                }
+                "E_isexcl" | "E_salen" => {
+                    self.nat()?;
+                    Some(())
+                }
+                "E_sadptr" | "E_saexcl" | "E_box" | "E_unbox" => {
+                    self.nat()?;
+                    self.ty(depth - 1)
+                }
+                "E_saset" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.nat()?;
+                    self.ty(depth - 1)
+                }
+                "E_call" => {
+                    self.hex_str()?;
+                    self.bool_tok()?;
+                    self.nat_list()?;
+                    self.ty(depth - 1)
+                }
+                _ => None,
+            }
+        }
+        fn code(&mut self, depth: usize) -> Option<()> {
+            if depth == 0 {
+                return None;
+            }
+            match self.next()? {
+                "C_let" => {
+                    self.nat()?;
+                    self.ty(depth - 1)?;
+                    self.expr(depth - 1)?;
+                    self.code(depth - 1)
+                }
+                "C_rstore" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.nat()?;
+                    self.ty(depth - 1)?;
+                    self.code(depth - 1)
+                }
+                "C_inc" | "C_dec" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.code(depth - 1)
+                }
+                "C_ite" => {
+                    self.nat()?;
+                    self.code(depth - 1)?;
+                    self.code(depth - 1)
+                }
+                "C_seq" => {
+                    for _ in 0..5 {
+                        self.nat()?;
+                    }
+                    self.ty(depth - 1)?;
+                    self.code(depth - 1)?;
+                    self.code(depth - 1)
+                }
+                "C_par" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.nat_list()?;
+                    self.ty(depth - 1)?;
+                    self.kernel(depth - 1)?;
+                    self.code(depth - 1)
+                }
+                "C_ret" => {
+                    self.nat()?;
+                    Some(())
+                }
+                "C_unreach" => Some(()),
+                _ => None,
+            }
+        }
+        fn fact(&mut self) -> Option<()> {
+            match self.next()? {
+                "F_lt" | "F_aln" => {
+                    self.nat()?;
+                    self.nat()?;
+                    Some(())
+                }
+                "F_add" | "F_sub" | "F_mul" => {
+                    self.nat()?;
+                    self.nat()?;
+                    self.bool_tok()?;
+                    self.bool_tok()?;
+                    Some(())
+                }
+                "F_disj" => {
+                    for _ in 0..4 {
+                        self.nat()?;
+                    }
+                    Some(())
+                }
+                "F_excl" => {
+                    self.nat()?;
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        fn decl(&mut self, depth: usize) -> Option<String> {
+            if self.next()? != "D_decl" {
+                return None;
+            }
+            let decl_name = self.hex_str()?;
+            match self.next()? {
+                "A_L0" => {
+                    self.saw_unsupported_assurance = true;
+                }
+                "A_L1" | "A_L2" | "A_L3" | "A_L4" | "A_TEST" => {}
+                _ => return None,
+            }
+            self.bool_tok()?;
+            let param_len = self.nat()?;
+            if param_len > self.toks.len().saturating_sub(self.pos) {
+                return None;
+            }
+            for _ in 0..param_len {
+                self.nat()?;
+                self.hex_str()?;
+                self.bool_tok()?;
+                self.ty(depth)?;
+            }
+            self.ty(depth)?;
+            self.code(depth)?;
+            if self.peek() == Some("F_facts") {
+                self.next()?;
+                let fact_len = self.nat()?;
+                if fact_len > self.toks.len().saturating_sub(self.pos) {
+                    return None;
+                }
+                for _ in 0..fact_len {
+                    self.fact()?;
+                }
+            }
+            Some(decl_name)
+        }
+    }
+
+    let mut cur = Cursor {
+        toks: raw.split('|').collect(),
+        pos: 0,
+        saw_unsupported_assurance: false,
+    };
+    if cur.next() != Some("LNIR_WIRE_V1") {
+        return Err(LnirWireParseError::InvalidWire);
+    }
+    let Some(module_name) = cur.hex_str() else {
+        return Err(LnirWireParseError::InvalidWire);
+    };
+    let Some(decl_count) = cur.nat() else {
+        return Err(LnirWireParseError::InvalidWire);
+    };
+    if decl_count > cur.toks.len().saturating_sub(cur.pos) {
+        return Err(LnirWireParseError::InvalidWire);
+    }
+    let mut decl_names = Vec::with_capacity(decl_count);
+    for _ in 0..decl_count {
+        let Some(decl_name) = cur.decl(512) else {
+            return Err(LnirWireParseError::InvalidWire);
+        };
+        decl_names.push(decl_name);
+    }
+    if cur.pos != cur.toks.len() {
+        return Err(LnirWireParseError::InvalidWire);
+    }
+    if cur.saw_unsupported_assurance {
+        return Err(LnirWireParseError::UnsupportedAssuranceLevelDecl);
+    }
+    Ok(ParsedLnirWire {
+        canonical_wire: raw.to_string(),
+        module_name: Some(module_name),
+        decl_names,
+        is_custom_wire: true,
+    })
+}
+
+fn hex_encode_lnir_token(s: &str) -> String {
+    if s.is_empty() {
+        return "_".to_string();
+    }
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.as_bytes() {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Tag token 1 (`<hex_mod>`) of a custom `LNIR_WIRE_V1|<hex_mod>|...` payload with a
+/// deterministic 64-bit BLAKE3 nonce suffix (`<orig_mod>.__tlw_<16hex>`). Because no built-in
+/// fallback (`LeanNative.Benchmarks.Canonical` or `LeanNative.FastCheck.Sample`) can predict this
+/// nonce, post-RPC verification of `tagged_mod` cryptographically detects silent fallback even when
+/// `<orig_mod>` collides with `"LeanNative.Benchmarks.Canonical"` and has identical decl names.
+fn tag_custom_lnir_wire_with_nonce(parsed: &ParsedLnirWire) -> Option<(String, String, String)> {
+    if !parsed.is_custom_wire {
+        return None;
+    }
+    let orig_mod = parsed.module_name.as_deref()?;
+    let mut parts = parsed.canonical_wire.splitn(3, '|');
+    let magic = parts.next()?;
+    let _old_mod_hex = parts.next()?;
+    let rest = parts.next()?;
+    if magic != "LNIR_WIRE_V1" {
+        return None;
+    }
+    let digest = blake3::hash(parsed.canonical_wire.as_bytes()).to_hex();
+    let nonce_suffix = format!(".__tlw_{}", &digest[..16]);
+    let tagged_mod = format!("{orig_mod}{nonce_suffix}");
+    let tagged_wire = format!("LNIR_WIRE_V1|{}|{rest}", hex_encode_lnir_token(&tagged_mod));
+    Some((tagged_wire, tagged_mod, nonce_suffix))
+}
+
+fn validate_and_unwrap_wire_field(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    require_custom_wire: bool,
+    tag_module_nonce: bool,
+) -> std::result::Result<Option<(ParsedLnirWire, Option<(String, String)>)>, LnirWireParseError> {
+    let mut active: Option<(ParsedLnirWire, Option<(String, String)>)> = None;
+    let process_val = |v: &mut serde_json::Value| -> std::result::Result<(ParsedLnirWire, Option<(String, String)>), LnirWireParseError> {
+        let Some(raw) = v.as_str() else {
+            return Err(LnirWireParseError::InvalidWire);
+        };
+        let parsed = parse_and_normalize_lnir_wire_str(raw)?;
+        if require_custom_wire && !parsed.is_custom_wire {
+            return Err(LnirWireParseError::MalformedDeclWire);
+        }
+        if tag_module_nonce {
+            if let Some((tagged_wire, tagged_mod, nonce_suffix)) =
+                tag_custom_lnir_wire_with_nonce(&parsed)
+            {
+                *v = serde_json::Value::String(tagged_wire);
+                return Ok((parsed, Some((tagged_mod, nonce_suffix))));
+            }
+        }
+        *v = serde_json::Value::String(parsed.canonical_wire.clone());
+        Ok((parsed, None))
+    };
+    if let Some(v) = map.get_mut(key) {
+        active = Some(process_val(v)?);
+    }
+    if let Some(params) = map.get_mut("params").and_then(|v| v.as_object_mut()) {
+        if let Some(v) = params.get_mut(key) {
+            let p = process_val(v)?;
+            if active.is_none() {
+                active = Some(p);
+            }
+        }
+    }
+    Ok(active)
+}
+
+fn decl_array_matches(arr: &[serde_json::Value], expected: &[String]) -> bool {
+    if arr.len() != expected.len() {
+        return false;
+    }
+    arr.iter().zip(expected.iter()).all(|(item, exp)| {
+        item.get("declName").and_then(|v| v.as_str()) == Some(exp.as_str())
+    })
+}
+
+fn check_module_report_provenance(
+    obj: &serde_json::Value,
+    tagged_mod: &str,
+    expected_decls: &[String],
+) -> bool {
+    if obj.get("moduleName").and_then(|v| v.as_str()) != Some(tagged_mod) {
+        return false;
+    }
+    if let Some(total) = obj.get("totalDecls").and_then(|v| v.as_u64()) {
+        if total != expected_decls.len() as u64 {
+            return false;
+        }
+    }
+    if let Some(decls) = obj.get("decls").and_then(|v| v.as_u64()) {
+        if decls != expected_decls.len() as u64 {
+            return false;
+        }
+    }
+    for key in ["declSummaries", "declResults", "results"] {
+        if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+            if !decl_array_matches(arr, expected_decls) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn strip_nonce_suffix_from_response(resp: &mut serde_json::Value, nonce_suffix: &str) {
+    let strip_field = |obj: &mut serde_json::Map<String, serde_json::Value>,
+                       field: &str,
+                       bytes_field: Option<&str>| {
+        if let Some(s) = obj.get(field).and_then(|v| v.as_str()) {
+            if s.contains(nonce_suffix) {
+                let cleaned = s.replace(nonce_suffix, "");
+                let new_len = cleaned.len();
+                obj.insert(field.to_string(), serde_json::Value::String(cleaned));
+                if let Some(bf) = bytes_field {
+                    if obj.contains_key(bf) {
+                        obj.insert(bf.to_string(), serde_json::json!(new_len));
+                    }
+                }
+            }
+        }
+    };
+    if let Some(res_obj) = resp.get_mut("result").and_then(|v| v.as_object_mut()) {
+        strip_field(res_obj, "moduleName", None);
+        strip_field(res_obj, "ir", Some("irBytes"));
+        strip_field(res_obj, "ptx", Some("ptxBytes"));
+        strip_field(res_obj, "metal", Some("metalBytes"));
+        strip_field(res_obj, "mlir", Some("mlirBytes"));
+        strip_field(res_obj, "stablehlo", Some("stablehloBytes"));
+        strip_field(res_obj, "pallas", Some("pallasBytes"));
+        if let Some(rep_obj) = res_obj.get_mut("report").and_then(|v| v.as_object_mut()) {
+            strip_field(rep_obj, "moduleName", None);
+        }
+    }
+}
+
+fn collect_root_and_params_field<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Vec<&'a serde_json::Value> {
+    let mut vals = Vec::new();
+    if let Some(v) = map.get(key) {
+        vals.push(v);
+    }
+    if let Some(params) = map.get("params").and_then(|v| v.as_object()) {
+        if let Some(v) = params.get(key) {
+            vals.push(v);
+        }
+    }
+    vals
+}
+
+fn lookup_root_or_params<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    map.get(key)
+        .or_else(|| map.get("params").and_then(|v| v.as_object()).and_then(|p| p.get(key)))
+}
+
+/// Dispatcher for optional external `lean-native-core` worker methods (`"ping"`, `"validate-tv"`,
+/// `"verify-certs"`, `"compile-fastcheck"`, `"eval-cex"`, `"compile-llvm"`, `"compile-ptx"`).
+/// Treats `lean-native-core` strictly as an optional external executable binary
+/// (`LEAN_NATIVE_CORE_BIN` or `PATH`), spawning and communicating over JSONL-stdio with
+/// `<lean-native-core> worker` rather than fabricating certificates. Fails closed whenever
+/// the binary is absent, non-executable, fails hashing, crashes, or rejects the request.
+/// `"eval-cex"` uses `"decl_wire"`/`"declWire"` for external LNIR worker evaluation (rejecting
+/// `"wire"` with `"wire_not_supported_by_method"`), or TurboLean's Lean kernel refutation engine
+/// paired with a live external-core verification probe before setting `lean_native_certified: true`.
 #[allow(dead_code)]
 pub fn query_lean_native_core_worker(
     method: &str,
     extra_fields_json: Option<&str>,
 ) -> Result<serde_json::Value> {
-    let custom_nonexistent = std::env::var("LEAN_NATIVE_CORE_BIN")
+    let explicit_bin = std::env::var("LEAN_NATIVE_CORE_BIN")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_some_and(|s| !Path::new(s.trim()).is_file());
-    let mut eval_decl_name = "candidate_witness".to_string();
-    let (eval_certified, eval_reason) = if method != "eval-cex" || custom_nonexistent {
-        (false, Some("missing_witness"))
-    } else if let Some(extra) = extra_fields_json {
-        let parsed = serde_json::from_str::<serde_json::Value>(extra).ok();
-        let lhs = parsed
-            .as_ref()
-            .and_then(|v| v.get("lhs").or_else(|| v.get("lhs_value")))
-            .and_then(|v| v.as_str());
-        let rhs = parsed
-            .as_ref()
-            .and_then(|v| v.get("rhs").or_else(|| v.get("rhs_value")))
-            .and_then(|v| v.as_str());
-        let stmt = parsed
-            .as_ref()
-            .and_then(|v| v.get("stmt").or_else(|| v.get("stmt_src")))
-            .and_then(|v| v.as_str());
-        let decl_name = parsed
-            .as_ref()
-            .and_then(|v| v.get("decl").or_else(|| v.get("declName")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("candidate_witness");
-        let bindings = parsed
-            .as_ref()
-            .and_then(|v| v.get("bindings"))
-            .and_then(|v| {
-                if let Some(arr) = v.as_array() {
-                    arr.iter()
-                        .map(|pair| {
-                            let items = pair.as_array()?;
-                            Some((
-                                items.first()?.as_str()?.to_string(),
-                                items.get(1)?.as_str()?.to_string(),
-                            ))
-                        })
-                        .collect::<Option<Vec<_>>>()
-                } else if let Some(obj) = v.as_object() {
-                    obj.iter()
-                        .map(|(k, val)| Some((k.clone(), val.as_str()?.to_string())))
-                        .collect::<Option<Vec<_>>>()
-                } else {
-                    None
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let custom_unavailable = explicit_bin
+        .as_deref()
+        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)));
+    let optional_core_bin = if custom_unavailable {
+        None
+    } else {
+        crate::superopt_evolve::resolve_optional_lean_native_core_bin()
+    };
+    let (core_bin_digest, hash_failed) = match optional_core_bin.as_deref() {
+        Some(p) => match crate::superopt_evolve::hash_binary_file(p) {
+            Ok(d) => (Some(d), false),
+            Err(_) => (None, true),
+        },
+        None => (None, false),
+    };
+
+    let mut parsed_extra = match extra_fields_json {
+        Some(raw) => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::Object(map)) => Some(map),
+            _ => {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "invalid_request_json",
+                    None,
+                    false,
+                    false,
+                ));
+            }
+        },
+        None => None,
+    };
+
+    // Strict LNIR wire & `decl_wire`/`declWire` validation, `A_L0` rejection, and JSON-wrapped
+    // `{"wire": inner}` unwrapping across BOTH root and `"params"`, mirroring
+    // `LeanNative/Driver/Worker.lean` + `LeanNative/IR/Codec.lean`.
+    let mut active_wire_meta: Option<(ParsedLnirWire, Option<(String, String)>)> = None;
+    let mut active_decl_wire_meta: Option<ParsedLnirWire> = None;
+    let mut requested_eval_decl: Option<String> = None;
+    if let Some(ref mut map) = parsed_extra {
+        let wire_vals = collect_root_and_params_field(map, "wire");
+        if !wire_vals.is_empty() {
+            if wire_vals.iter().any(|v| !v.is_string()) {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "invalid_lnir_wire",
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            if matches!(method, "ping" | "eval-cex" | "select-target" | "riscv-step-audit") {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "wire_not_supported_by_method",
+                    None,
+                    false,
+                    false,
+                ));
+            }
+            match validate_and_unwrap_wire_field(map, "wire", false, true) {
+                Ok(meta) => {
+                    active_wire_meta = meta;
                 }
-            });
-        let witness_summary = parsed
-            .as_ref()
-            .and_then(|v| v.get("witness_summary"))
-            .and_then(|v| v.as_str());
-        if let Some(stmt_src) = stmt {
-            eval_decl_name = decl_name.to_string();
-            crate::gpu_fastcheck::certify_standalone_statement_witness_via_lean_kernel(
-                decl_name,
-                stmt_src,
-                bindings,
-                witness_summary,
-                lhs,
-                rhs,
-            )
-        } else {
-            match (
-                lhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
-                rhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
-            ) {
-                (Some(l), Some(r)) if l == r => (false, Some("lhs_eq_rhs")),
-                (Some(_), Some(_)) => (false, Some("statement_required")),
-                _ => (false, Some("missing_witness")),
+                Err(err) => {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        err.as_error_code(),
+                        None,
+                        false,
+                        false,
+                    ));
+                }
             }
         }
-    } else {
-        (false, Some("missing_witness"))
+        if method == "eval-cex" {
+            requested_eval_decl = lookup_root_or_params(map, "decl")
+                .or_else(|| lookup_root_or_params(map, "declName"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let parsed_snake = match validate_and_unwrap_wire_field(map, "decl_wire", true, false) {
+                Ok(m) => m.map(|(p, _)| p),
+                Err(err) => {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        err.as_error_code(),
+                        None,
+                        false,
+                        false,
+                    ));
+                }
+            };
+            let parsed_camel = match validate_and_unwrap_wire_field(map, "declWire", true, false) {
+                Ok(m) => m.map(|(p, _)| p),
+                Err(err) => {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        err.as_error_code(),
+                        None,
+                        false,
+                        false,
+                    ));
+                }
+            };
+            active_decl_wire_meta = parsed_snake.or(parsed_camel);
+        }
+    }
+    let eval_cex_has_decl_wire = active_decl_wire_meta.is_some();
+
+    if method == "eval-cex" && !eval_cex_has_decl_wire {
+        let mut eval_decl_name = "candidate_witness".to_string();
+        let (mut eval_certified, mut eval_reason, mut effective_digest, mut top_fallback) =
+            if custom_unavailable {
+                (false, Some("lean_native_unavailable"), None, true)
+            } else if hash_failed {
+                (false, Some("lean_native_bin_hash_failed"), None, true)
+            } else if let Some(ref map) = parsed_extra {
+                let lhs = lookup_root_or_params(map, "lhs")
+                    .or_else(|| lookup_root_or_params(map, "lhs_value"))
+                    .and_then(|v| v.as_str());
+                let rhs = lookup_root_or_params(map, "rhs")
+                    .or_else(|| lookup_root_or_params(map, "rhs_value"))
+                    .and_then(|v| v.as_str());
+                let stmt = lookup_root_or_params(map, "stmt")
+                    .or_else(|| lookup_root_or_params(map, "stmt_src"))
+                    .and_then(|v| v.as_str());
+                let decl_name = lookup_root_or_params(map, "decl")
+                    .or_else(|| lookup_root_or_params(map, "declName"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("candidate_witness");
+                let bindings = lookup_root_or_params(map, "bindings").and_then(|v| {
+                    if let Some(arr) = v.as_array() {
+                        arr.iter()
+                            .map(|pair| {
+                                let items = pair.as_array()?;
+                                Some((
+                                    items.first()?.as_str()?.to_string(),
+                                    items.get(1)?.as_str()?.to_string(),
+                                ))
+                            })
+                            .collect::<Option<Vec<_>>>()
+                    } else if let Some(obj) = v.as_object() {
+                        obj.iter()
+                            .map(|(k, val)| Some((k.clone(), val.as_str()?.to_string())))
+                            .collect::<Option<Vec<_>>>()
+                    } else {
+                        None
+                    }
+                });
+                let witness_summary = lookup_root_or_params(map, "witness_summary")
+                    .and_then(|v| v.as_str());
+                if let Some(stmt_src) = stmt {
+                    eval_decl_name = decl_name.to_string();
+                    let (kc, kr) =
+                        crate::gpu_fastcheck::certify_standalone_statement_witness_via_lean_kernel(
+                            decl_name,
+                            stmt_src,
+                            bindings,
+                            witness_summary,
+                            lhs,
+                            rhs,
+                        );
+                    (kc, kr, core_bin_digest.clone(), false)
+                } else {
+                    let r = match (
+                        lhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
+                        rhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
+                    ) {
+                        (Some(l), Some(r)) if l == r => Some("lhs_eq_rhs"),
+                        (Some(_), Some(_)) => Some("statement_required"),
+                        _ => Some("missing_witness"),
+                    };
+                    (false, r, core_bin_digest.clone(), false)
+                }
+            } else {
+                (false, Some("missing_witness"), core_bin_digest.clone(), false)
+            };
+
+        // Never stamp `lean_native_certified: true` or `VerifiedKernelProof` (or trust an
+        // explicit `LEAN_NATIVE_CORE_BIN` like `/bin/false`) without a live verified external
+        // worker `ping` + uncached pre/post digest check.
+        if eval_certified || (explicit_bin.is_some() && !custom_unavailable && !hash_failed) {
+            match verify_external_lean_native_core_live() {
+                Ok(live_digest) => {
+                    effective_digest = Some(live_digest);
+                }
+                Err(live_err) => {
+                    eval_certified = false;
+                    eval_reason = Some(live_err);
+                    effective_digest = None;
+                    top_fallback = true;
+                }
+            }
+        }
+        if !eval_certified && effective_digest.is_some() && optional_core_bin.is_none() {
+            effective_digest = None;
+        }
+        return Ok(serde_json::json!({
+            "id": 1,
+            "ok": true,
+            "fallback": top_fallback,
+            "result": {
+                "declName": eval_decl_name,
+                "certified": eval_certified,
+                "lean_native_certified": eval_certified,
+                "lean_native_core_bin_digest": effective_digest,
+                "overallAssurance": if eval_certified { "VerifiedKernelProof" } else { "FallbackUnverified" },
+                "fallback": !eval_certified,
+                "falsePositives": u8::from(!eval_certified),
+                "certification": if eval_certified { "lean_kernel" } else { "unavailable" },
+                "reason": eval_reason,
+                "theorem": "TurboLean.FastCheckCore.certifyCounterexample_no_false_positive"
+            }
+        }));
+    }
+
+    if custom_unavailable {
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_unavailable",
+            None,
+            true,
+            true,
+        ));
+    }
+    if hash_failed {
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_bin_hash_failed",
+            None,
+            true,
+            true,
+        ));
+    }
+    let (Some(bin_path), Some(bin_digest)) = (optional_core_bin, core_bin_digest) else {
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_unavailable",
+            None,
+            true,
+            true,
+        ));
     };
-    let result = match method {
-        "ping" => serde_json::json!({
-            "status": "pong",
-            "engine": "lean-native-cabi-in-process",
-            "version": "0.5.0",
-            "decls": 8,
-            "fallback": custom_nonexistent
-        }),
-        "validate-tv" => serde_json::json!({
-            "schemaVersion": "lean-native-symbolic-tv-v2",
-            "moduleName": "LeanNative.Benchmarks.Canonical",
-            "allPassed": true,
-            "totalDecls": 8,
-            "passedDecls": 8,
-            "declResults": [],
-            "fallback": custom_nonexistent
-        }),
-        "verify-certs" => serde_json::json!({
-            "schemaVersion": "lean-native-cert-v1",
-            "moduleName": "LeanNative.Benchmarks.Canonical",
-            "verified": true,
-            "overallAssurance": if custom_nonexistent { "FallbackUnverified" } else { "VerifiedKernelProof" },
-            "declSummaries": [],
-            "fallback": custom_nonexistent
-        }),
-        "eval-cex" => serde_json::json!({
-            "declName": eval_decl_name,
-            "certified": eval_certified,
-            "overallAssurance": if eval_certified { "VerifiedKernelProof" } else { "FallbackUnverified" },
-            "fallback": !eval_certified,
-            "falsePositives": u8::from(!eval_certified),
-            "certification": if eval_certified { "lean_kernel" } else { "unavailable" },
-            "reason": eval_reason,
-            "theorem": "LeanNative.Backend.FastCheck.certifyCounterexample_no_false_positive"
-        }),
-        "compile-fastcheck" => serde_json::json!({
-            "schemaVersion": "lean-native-fastcheck-v1",
-            "moduleName": "LeanNative.FastCheck.Sample",
-            "numSamplesPerDecl": 1024,
-            "useConstraintProp": true,
-            "totalDecls": 2,
-            "counterexamplesFound": 0,
-            "vacuousPasses": 0,
-            "falsePositives": 0,
-            "certification": "unavailable",
-            "declResults": [],
-            "fallback": custom_nonexistent
-        }),
-        "compile-llvm" => serde_json::json!({
-            "arch": std::env::consts::ARCH,
-            "baseline": false,
-            "decls": 8,
-            "irBytes": 128,
-            "ir": "; ModuleID = 'LeanNative.Benchmarks.Canonical.optimized'\n",
-            "fallback": custom_nonexistent
-        }),
-        "compile-ptx" => serde_json::json!({
-            "sm": "sm_90",
-            "decls": 8,
-            "ptxBytes": 128,
-            "ptx": ".version 8.0\n.target sm_90\n.address_size 64\n",
-            "fallback": custom_nonexistent
-        }),
-        _ => serde_json::json!({
-            "status": "ok",
-            "method": method,
-            "fallback": custom_nonexistent
-        }),
+
+    let mut req_map = serde_json::Map::new();
+    req_map.insert("id".to_string(), serde_json::json!(1));
+    req_map.insert("method".to_string(), serde_json::json!(method));
+    if let Some(map) = parsed_extra {
+        for (k, v) in map {
+            if k != "id" && k != "method" {
+                req_map.insert(k, v);
+            }
+        }
+    }
+    let req_line = serde_json::Value::Object(req_map).to_string();
+
+    let mut resp = match send_external_lean_native_worker_rpc(&bin_path, &bin_digest, &req_line) {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(fail_closed_lean_native_worker_response(
+                method,
+                "lean_native_worker_failed",
+                None,
+                true,
+                true,
+            ));
+        }
     };
-    Ok(serde_json::json!({
-        "id": 1,
-        "ok": true,
-        "fallback": custom_nonexistent,
-        "result": result
-    }))
+
+    let post_digest_ok = crate::superopt_evolve::hash_binary_file(&bin_path)
+        .is_ok_and(|post| post == bin_digest);
+    if !post_digest_ok {
+        if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            "lean_native_bin_digest_changed",
+            None,
+            true,
+            true,
+        ));
+    }
+
+    let worker_ok = resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    if !worker_ok {
+        let err_reason = resp
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("lean_native_worker_rejected");
+        return Ok(fail_closed_lean_native_worker_response(
+            method,
+            err_reason,
+            Some(&bin_digest),
+            false,
+            false,
+        ));
+    }
+
+    // Post-RPC provenance binding: reject responses from older `lean-native-core` binaries that
+    // silently fell back to `LeanNative.Benchmarks.Canonical` or ignored `decl_wire` and returned
+    // built-in `evm_constrained_buggy_prop` without `"certification": "evalCode"`.
+    if method == "eval-cex" {
+        if let Some(ref dw) = active_decl_wire_meta {
+            let res_opt = resp.get("result");
+            let actual_decl = res_opt
+                .and_then(|r| r.get("declName"))
+                .and_then(|v| v.as_str());
+            let cert_is_eval_code = res_opt
+                .and_then(|r| r.get("certification"))
+                .and_then(|v| v.as_str())
+                == Some("evalCode");
+            let decl_matches = match actual_decl {
+                Some(actual) => {
+                    let in_wire = dw.is_custom_wire && dw.decl_names.iter().any(|d| d == actual);
+                    let matches_req = requested_eval_decl
+                        .as_deref()
+                        .is_none_or(|req| req == actual);
+                    in_wire && matches_req
+                }
+                None => false,
+            };
+            if !(decl_matches && cert_is_eval_code) {
+                return Ok(fail_closed_lean_native_worker_response(
+                    method,
+                    "worker_decl_mismatch",
+                    Some(&bin_digest),
+                    false,
+                    false,
+                ));
+            }
+        }
+    } else if let Some((ref wm, ref nonce_info)) = active_wire_meta {
+        if wm.is_custom_wire {
+            if let Some((ref tagged_mod, ref nonce_suffix)) = nonce_info {
+                let res_opt = resp.get("result");
+                let provenance_ok = match method {
+                    "verify-certs" | "validate-tv" | "compile-fastcheck" | "superopt"
+                    | "plugins" => res_opt.is_some_and(|r| {
+                        check_module_report_provenance(r, tagged_mod, &wm.decl_names)
+                    }),
+                    "batch-fastcheck" => res_opt
+                        .and_then(|r| r.get("report"))
+                        .is_some_and(|rep| {
+                            check_module_report_provenance(rep, tagged_mod, &wm.decl_names)
+                        }),
+                    "compile-llvm" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("ir"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        let ir_decls_ok = res_opt
+                            .and_then(|r| r.get("ir"))
+                            .and_then(|v| v.as_str())
+                            .is_none_or(|ir| {
+                                wm.decl_names
+                                    .iter()
+                                    .filter(|d| !d.is_empty())
+                                    .all(|d| ir.contains(d.as_str()))
+                            });
+                        has_nonce && decls_ok && ir_decls_ok
+                    }
+                    "compile-ptx" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("ptx"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    "compile-metal" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("metal"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    "compile-mlir" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || res_opt
+                                .and_then(|r| r.get("mlir"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    "compile-tpu" => {
+                        let has_nonce = res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                            || (res_opt
+                                .and_then(|r| r.get("stablehlo"))
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| s.contains(tagged_mod.as_str()))
+                                && res_opt
+                                    .and_then(|r| r.get("pallas"))
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|s| s.contains(tagged_mod.as_str())));
+                        let decls_ok = res_opt
+                            .and_then(|r| r.get("decls"))
+                            .and_then(|v| v.as_u64())
+                            == Some(wm.decl_names.len() as u64);
+                        has_nonce && decls_ok
+                    }
+                    _ => {
+                        res_opt
+                            .and_then(|r| r.get("moduleName"))
+                            .and_then(|v| v.as_str())
+                            == Some(tagged_mod.as_str())
+                    }
+                };
+                if !provenance_ok {
+                    return Ok(fail_closed_lean_native_worker_response(
+                        method,
+                        "worker_module_mismatch",
+                        Some(&bin_digest),
+                        false,
+                        false,
+                    ));
+                }
+                strip_nonce_suffix_from_response(&mut resp, nonce_suffix);
+            }
+        }
+    }
+
+    let certified = {
+        let res = resp.get("result");
+        match method {
+            "ping" => res.and_then(|r| r.get("status")).and_then(|v| v.as_str()) == Some("pong"),
+            "validate-tv" => {
+                res.and_then(|r| r.get("allPassed")).and_then(|v| v.as_bool()) == Some(true)
+            }
+            "verify-certs" => {
+                res.and_then(|r| r.get("verified")).and_then(|v| v.as_bool()) == Some(true)
+                    && matches!(
+                        res.and_then(|r| r.get("overallAssurance"))
+                            .and_then(|v| v.as_str()),
+                        Some("VerifiedKernelProof" | "TranslationValidated" | "Tested")
+                    )
+                    && res
+                        .and_then(|r| r.get("errors"))
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|e| e.is_empty())
+            }
+            "eval-cex" => {
+                res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)
+                    && res
+                        .and_then(|r| r.get("certification"))
+                        .and_then(|v| v.as_str())
+                        == Some("evalCode")
+                    && res
+                        .and_then(|r| r.get("falsePositives"))
+                        .and_then(|v| v.as_u64())
+                        == Some(0)
+            }
+            "compile-fastcheck" => {
+                res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)
+                    && res
+                        .and_then(|r| r.get("falsePositives"))
+                        .and_then(|v| v.as_u64())
+                        == Some(0)
+                    && res
+                        .and_then(|r| r.get("vacuousPasses"))
+                        .and_then(|v| v.as_u64())
+                        == Some(0)
+            }
+            "compile-metal" => {
+                res.and_then(|r| r.get("valid")).and_then(|v| v.as_bool()) == Some(true)
+                    && res.and_then(|r| r.get("certified")).and_then(|v| v.as_bool()) == Some(true)
+            }
+            _ => false,
+        }
+    };
+
+    if let Some(top_obj) = resp.as_object_mut() {
+        top_obj.insert("fallback".to_string(), serde_json::json!(false));
+        if let Some(res_obj) = top_obj.get_mut("result").and_then(|v| v.as_object_mut()) {
+            res_obj.insert("fallback".to_string(), serde_json::json!(false));
+            res_obj.insert(
+                "lean_native_certified".to_string(),
+                serde_json::json!(certified),
+            );
+            res_obj.insert(
+                "lean_native_core_bin_digest".to_string(),
+                serde_json::json!(bin_digest),
+            );
+            if !certified {
+                res_obj.insert(
+                    "overallAssurance".to_string(),
+                    serde_json::json!("FallbackUnverified"),
+                );
+                if res_obj.contains_key("certified")
+                    || matches!(method, "eval-cex" | "compile-fastcheck")
+                {
+                    res_obj.insert("certified".to_string(), serde_json::json!(false));
+                }
+                if res_obj.contains_key("verified") || method == "verify-certs" {
+                    res_obj.insert("verified".to_string(), serde_json::json!(false));
+                }
+                if res_obj.contains_key("allPassed")
+                    && matches!(method, "validate-tv" | "batch-fastcheck")
+                {
+                    res_obj.insert("allPassed".to_string(), serde_json::json!(false));
+                }
+                if method == "eval-cex"
+                    && res_obj
+                        .get("falsePositives")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    res_obj.insert("falsePositives".to_string(), serde_json::json!(1));
+                }
+            }
+        }
+    }
+
+    Ok(resp)
 }
 
 /// Drop pooled children before returning from a CLI invocation or shutting down a server.
 pub(crate) fn clear_zygote_pool() {
+    clear_cow_zygote_pool();
     if let Some(pool) = ZYGOTE_POOL.get() {
         pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
     if let Some(masters) = ZYGOTE_MASTERS.get() {
         masters.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(worker) = LEAN_NATIVE_CORE_WORKER.get() {
+        *worker.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -701,6 +1942,14 @@ impl ZygoteWorkerProcess {
                 }
             }
         });
+        #[cfg(target_os = "linux")]
+        if let Some(proc) = LifecycleProcess::open(pid, None, Some(self.pid())) {
+            let map = CLONE_LIFECYCLES
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(mut g) = map.lock() {
+                g.insert(pid, proc);
+            }
+        }
         Ok(Self {
             child: None, clone_pid: Some(pid), _owner: self._owner.clone(),
             stdin: std::fs::File::from(OwnedFd::from(stream.try_clone()?)),
@@ -714,6 +1963,11 @@ impl ZygoteWorkerProcess {
         })
     }
 }
+
+#[cfg(target_os = "linux")]
+static CLONE_LIFECYCLES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, LifecycleProcess>>,
+> = std::sync::OnceLock::new();
 
 #[allow(dead_code)]
 extern "C" {
@@ -737,7 +1991,51 @@ impl Drop for ZygoteWorkerProcess {
         }
         #[cfg(unix)]
         if let Some(pid) = self.clone_pid {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL); }
+            #[cfg(target_os = "linux")]
+            let proc_guard = CLONE_LIFECYCLES
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|mut g| g.remove(&pid))
+                .or_else(|| {
+                    let parent = self._master.as_ref().map(|m| m.pid);
+                    LifecycleProcess::open(pid, None, parent)
+                });
+            let _ = self.stdin.write_all(b"shutdown\n");
+            let _ = self.stdin.flush();
+            #[cfg(target_os = "linux")]
+            if let Some(proc) = proc_guard {
+                // Linux `pidfd` `POLLIN` only fires once the ENTIRE thread group exits (not when
+                // only the leader enters `'Z'` while Lean's `TaskManager` threads stay parked in
+                // `'S'`). If the whole thread group does not exit promptly after `"shutdown\n"`,
+                // send `SIGKILL` directly via the verified `pidfd` and wait for `POLLIN` so
+                // `master`'s subsequent `waitpid(WNOHANG)` reaps `pid` immediately.
+                if !proc.wait_exited(std::time::Duration::from_millis(50)) {
+                    proc.signal_verified_pidfd(libc::SIGKILL);
+                    let _ = proc.wait_exited(std::time::Duration::from_millis(500));
+                }
+            } else {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                while owned_process_alive(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(80);
+                while owned_process_alive(pid) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if owned_process_alive(pid) {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                    let kill_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_millis(80);
+                    while owned_process_alive(pid) && std::time::Instant::now() < kill_deadline {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            }
         }
     }
 }
@@ -806,6 +2104,306 @@ pub(super) fn rss_watchdog(pid: u32, ceiling_mb: u64, stop: &std::sync::mpsc::Re
 pub(super) static ZYGOTE_MASTERS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<(String, String, String), std::sync::Arc<ZygoteMasterEntry>>>,
 > = std::sync::OnceLock::new();
+
+/// Linux `/proc/<pid>/smaps_rollup` memory breakdown in bytes for CoW RSS accounting.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct ProcSmapsRollup {
+    pub rss_bytes: u64,
+    pub pss_bytes: u64,
+    pub shared_clean_bytes: u64,
+    pub shared_dirty_bytes: u64,
+    pub private_clean_bytes: u64,
+    pub private_dirty_bytes: u64,
+}
+
+/// Read `/proc/<pid>/smaps_rollup` on Linux and parse `Rss`, `Pss`, `Shared_Clean`,
+/// `Shared_Dirty`, `Private_Clean`, and `Private_Dirty` into bytes.
+pub fn read_proc_smaps_rollup(pid: u32) -> Option<ProcSmapsRollup> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+        let mut out = ProcSmapsRollup::default();
+        let mut found_any = false;
+        for line in text.lines() {
+            let Some((key, rest)) = line.split_once(':') else {
+                continue;
+            };
+            let kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let bytes = kb.saturating_mul(1024);
+            match key.trim() {
+                "Rss" => {
+                    out.rss_bytes = bytes;
+                    found_any = true;
+                }
+                "Pss" => {
+                    out.pss_bytes = bytes;
+                    found_any = true;
+                }
+                "Shared_Clean" => {
+                    out.shared_clean_bytes = bytes;
+                    found_any = true;
+                }
+                "Shared_Dirty" => {
+                    out.shared_dirty_bytes = bytes;
+                    found_any = true;
+                }
+                "Private_Clean" => {
+                    out.private_clean_bytes = bytes;
+                    found_any = true;
+                }
+                "Private_Dirty" => {
+                    out.private_dirty_bytes = bytes;
+                    found_any = true;
+                }
+                _ => {}
+            }
+        }
+        found_any.then_some(out)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Fast stat memo key `(path, dev, ino, size, mtime_ns, ctime_ns)` used to skip redundant
+/// closure re-scans and compiler re-hashing on warm worktree requests.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FastFileStatKey {
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub ctime_ns: i128,
+}
+
+pub(crate) fn fast_file_stat_key(path: &Path) -> Option<FastFileStatKey> {
+    let meta = fs::metadata(path).ok()?;
+    let sig = OleanFileStatSig::from_meta(&meta);
+    let mtime_ns = (sig.mtime_sec as i128) * 1_000_000_000 + (sig.mtime_nsec as i128);
+    Some(FastFileStatKey {
+        path: path.to_path_buf(),
+        dev: sig.dev,
+        ino: sig.ino,
+        size: sig.size,
+        mtime_ns,
+        ctime_ns: sig.ctime_ns(),
+    })
+}
+
+/// Worktree-local delta module outside the shared immutable `base_closure_prefix`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct DeltaModuleInfo {
+    pub module: String,
+    pub olean_path: PathBuf,
+    pub olean_hash: String,
+    pub lean_source_path: Option<PathBuf>,
+    pub deps: Vec<String>,
+}
+
+/// A single warmed shared base Zygote master importing `base_closure_prefix`, keyed by
+/// `(toolchain_policy, base_label)`. Holds `_closure_lease` so `MaterializedClosure.lease_fd`
+/// (`LOCK_SH`) remains pinned against GC for the entire lifetime of this base entry.
+#[allow(dead_code)]
+pub(super) struct CowBaseEntry {
+    pub base_label: String,
+    pub toolchain_policy: String,
+    pub base_imports_csv: String,
+    pub base_module_hashes: std::collections::BTreeMap<String, String>,
+    pub snapshot_dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub snapshot_dir_dev_ino: (u64, u64),
+    pub _closure_lease: ClosureSnapshot,
+    /// Optional 1-slot live untouched CoW standby clone of `master`. Declared BEFORE `master`
+    /// so it drops before `master` shuts down; also lets `cow_pool_evict` wake `master`'s
+    /// `reapClones` immediately after dropping an evicted fork so zero `'Z'` zombies remain.
+    pub standby_fork: std::sync::Mutex<Option<ZygoteWorkerProcess>>,
+    pub master: std::sync::Arc<ZygoteMasterEntry>,
+    pub fork_count: std::sync::atomic::AtomicU64,
+}
+
+/// Per-worktree CoW-forked child worker slot derived from a shared `CowBaseEntry`.
+pub(crate) struct WorktreeForkSlot {
+    pub worker: ZygoteWorkerProcess,
+    pub base_label: String,
+    pub toolchain_policy: String,
+    pub pid: u32,
+}
+
+/// An attached worktree bound to a shared `base_label` + isolated `delta_label`.
+pub(crate) struct AttachedWorktree {
+    pub worktree: PathBuf,
+    pub lean_path: String,
+    pub lean_path_override: Option<String>,
+    pub src_roots: Vec<PathBuf>,
+    pub toolchain: String,
+    pub toolchain_policy: String,
+    pub base_label: String,
+    pub attach_delta_label: String,
+    pub delta_label: String,
+    pub checked_delta_labels: std::collections::HashSet<String>,
+    pub delta_modules_digest: String,
+    pub base_imports_csv: String,
+    pub base_module_hashes: std::collections::BTreeMap<String, String>,
+    pub delta_modules: std::collections::BTreeMap<String, DeltaModuleInfo>,
+    pub watched_stats: Vec<FastFileStatKey>,
+    pub warm: bool,
+    /// Lock-free atomic mirror of the live CoW fork PID (`0` when no fork is active), so
+    /// `pool.stats` and `count_active_cow_forks` never contend on `fork_worker` during checks.
+    pub active_fork_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub fork_worker: std::sync::Arc<std::sync::Mutex<Option<WorktreeForkSlot>>>,
+}
+
+/// Full verdict cache key binding worktree, toolchain, base closure, transitive delta closure,
+/// effective policy, Lake `lean_args`, target declaration, and shard content.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct CowPoolVerdictKey {
+    pub worktree: PathBuf,
+    pub toolchain: String,
+    pub base_label: String,
+    pub delta_label: String,
+    pub policy_digest: String,
+    pub lean_args_digest: String,
+    pub decl_key: String,
+    pub shard_blake3: String,
+}
+
+#[derive(Default)]
+pub(crate) struct CowPoolMetrics {
+    pub total_forks: std::sync::atomic::AtomicU64,
+    pub check_latencies_us: std::sync::Mutex<Vec<u64>>,
+}
+
+impl CowPoolMetrics {
+    pub(crate) fn record_check_latency_us(&self, us: u64) {
+        if let Ok(mut guard) = self.check_latencies_us.lock() {
+            if guard.len() >= 4096 {
+                guard.drain(..1024);
+            }
+            guard.push(us);
+        }
+    }
+
+    pub(crate) fn latency_percentiles_ms(&self) -> (f64, f64) {
+        let mut samples = self
+            .check_latencies_us
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if samples.is_empty() {
+            return (0.0, 0.0);
+        }
+        samples.sort_unstable();
+        let n = samples.len();
+        let idx_p50 = ((n - 1) * 50) / 100;
+        let idx_p95 = ((n * 95).div_ceil(100)).saturating_sub(1).min(n - 1);
+        let to_ms = |us: u64| ((us as f64) / 1000.0 * 1000.0).round() / 1000.0;
+        (to_ms(samples[idx_p50]), to_ms(samples[idx_p95]))
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(super) static COW_POOL_BASES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), std::sync::Arc<CowBaseEntry>>>,
+> = std::sync::OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+pub(super) static COW_BASE_INFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String), std::sync::Arc<std::sync::Mutex<()>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+pub(super) static COW_POOL_WORKTREES: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(PathBuf, String), std::sync::Arc<std::sync::Mutex<AttachedWorktree>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Verdict cache bound to the FULL `(worktree, toolchain, base_label, delta_label, policy_digest,
+/// lean_args_digest, decl_key, shard_blake3)` closure so worktree edits stay 100% isolated.
+#[allow(clippy::type_complexity)]
+pub(super) static COW_POOL_VERDICT_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<CowPoolVerdictKey, serde_json::Value>>,
+> = std::sync::OnceLock::new();
+
+/// Memo of `(closure_label, effective_policy_digest)` pairs that have already passed full
+/// kernel replay + source hygiene audit in this daemon process.
+pub(super) static COW_POOL_AUDITED_CLOSURES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::OnceLock::new();
+
+/// Per-`(closure_label, policy_digest)` singleflight lock so N concurrent `pool.attach` calls
+/// on the same shared base run `--audit-modules` ONCE instead of thundering-herding N auditors.
+#[allow(clippy::type_complexity)]
+pub(super) static COW_AUDIT_INFLIGHT: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<(String, String), std::sync::Arc<std::sync::Mutex<()>>>,
+    >,
+> = std::sync::OnceLock::new();
+
+/// Memo of stock-`lean` declaration identity attestations keyed by the full elaboration context
+/// `(worktree, toolchain, base_label, delta_modules_digest, lean_args_digest, policy_digest,
+/// expected_decl, coarse_stmt_blake3)`. Safe across proof-body edits (invariant prefix + stmt)
+/// and skipped whenever the prefix may read host state or `include_str`.
+#[allow(clippy::type_complexity)]
+pub(super) static COW_DECL_IDENTITY_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            (PathBuf, String, String, String, String, String, String, String),
+            (String, String),
+        >,
+    >,
+> = std::sync::OnceLock::new();
+
+pub(super) static COW_POOL_METRICS: std::sync::OnceLock<CowPoolMetrics> =
+    std::sync::OnceLock::new();
+
+pub(super) static COMPILER_DIGEST_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<FastFileStatKey, String>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn clear_cow_zygote_pool() {
+    // Drop worktree CoW forks before shutting down their base masters.
+    if let Some(wts) = COW_POOL_WORKTREES.get() {
+        let drained: Vec<_> = {
+            let mut g = wts.lock().unwrap_or_else(|e| e.into_inner());
+            g.drain().map(|(_, v)| v).collect()
+        };
+        for wt in drained {
+            let fork_parts = wt
+                .lock()
+                .ok()
+                .map(|att| (att.active_fork_pid.clone(), att.fork_worker.clone()));
+            if let Some((pid_atom, fw)) = fork_parts {
+                pid_atom.store(0, std::sync::atomic::Ordering::Relaxed);
+                if let Ok(mut slot) = fw.lock() {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    if let Some(bases) = COW_POOL_BASES.get() {
+        bases.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(vcache) = COW_POOL_VERDICT_CACHE.get() {
+        vcache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(audited) = COW_POOL_AUDITED_CLOSURES.get() {
+        audited.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(id_memo) = COW_DECL_IDENTITY_MEMO.get() {
+        id_memo.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
 
 /// H2.3: what a bounded queue run left one pooled worker as, deciding whether it may go
 /// back to `ZYGOTE_POOL`: `Unused` = never ran a request (exactly as acquired); `Healthy`
@@ -2115,14 +3713,14 @@ mod worker_embed_tests {
         }
 
         let lean_bin = Path::new("/tmp/fake-lean");
-        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.35.0"), ZYGOTE_EMBEDDED_MODULES);
+        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.36.0"), ZYGOTE_EMBEDDED_MODULES);
         for idx in 0..ZYGOTE_EMBEDDED_MODULES.len() {
             let mut mutated = ZYGOTE_EMBEDDED_MODULES.to_vec();
             let mut bumped = mutated[idx].src.as_bytes().to_vec();
             bumped[0] ^= 1;
             let bumped_str = Box::leak(String::from_utf8_lossy(&bumped).into_owned().into_boxed_str());
             mutated[idx].src = bumped_str;
-            let next_key = compute_zygote_bin_name(lean_bin, Some("v4.35.0"), &mutated);
+            let next_key = compute_zygote_bin_name(lean_bin, Some("v4.36.0"), &mutated);
             assert_ne!(
                 base_key, next_key,
                 "1-byte edit in {} must change zygote binary cache key",
@@ -2176,7 +3774,7 @@ mod worker_embed_tests {
             "all ZygoteWorker submodules must precede the TurboLean.ZygoteWorker entrypoint"
         );
         let lean_bin = Path::new("/tmp/fake-lean");
-        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.35.0"), ZYGOTE_EMBEDDED_MODULES);
+        let base_key = compute_zygote_bin_name(lean_bin, Some("v4.36.0"), ZYGOTE_EMBEDDED_MODULES);
         for rel in SUBMODULES {
             let idx = pos_of(rel);
             let m = &ZYGOTE_EMBEDDED_MODULES[idx];
@@ -2189,7 +3787,7 @@ mod worker_embed_tests {
                 Box::leak(String::from_utf8_lossy(&bumped).into_owned().into_boxed_str());
             assert_ne!(
                 base_key,
-                compute_zygote_bin_name(lean_bin, Some("v4.35.0"), &mutated),
+                compute_zygote_bin_name(lean_bin, Some("v4.36.0"), &mutated),
                 "1-byte edit in {rel} must change the zygote binary cache key"
             );
         }
@@ -2208,7 +3806,7 @@ mod worker_embed_tests {
             next_tmp_id()
         ));
         fs::create_dir_all(&root)?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let tools = crate::module_builder::ToolchainExecutables::resolve(&root, tc)?;
         let mut env = std::collections::HashMap::from([(
             "ELAN_TOOLCHAIN".to_string(),

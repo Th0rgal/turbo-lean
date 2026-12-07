@@ -4807,7 +4807,7 @@ pub fn run_ci_verify_command(
         "trusted".to_string()
     };
     let toolchain = detect_toolchain(&canon_dir);
-    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
@@ -4840,34 +4840,45 @@ pub fn run_ci_verify_command(
         crate::lake_build::collect_project_lean_files(&canon_dir, true, scope.as_deref());
     let ci_axioms = splitter::allowed_axioms();
     let mut hasher = blake3::Hasher::new();
-    // v5: bind global C-emission flags, custom CC env, and full native/package `.lake/build` outputs.
+    let mut standard_hasher = blake3::Hasher::new();
+    // v6: bind global C-emission flags, custom CC env, full native/package `.lake/build` outputs,
+    // and full kernel provenance (`:kernel:{engine}:{rev}:{bin_digest}`).
     hasher.update(
-        format!(
-            "turbo-lean-ci-build-v6\n{}\n{}\n{}\n{}\n{}:{}\n:kernel:{}:{}\n",
-            crate::TURBO_LEAN_BUILD_EPOCH,
-            toolchain,
-            trust_domain,
-            cfg.canonical_config_digest,
-            crate::zygote::ZYGOTE_SCANNER_VERSION,
-            crate::zygote::ZYGOTE_REPLAY_VERSION,
-            kernel_prov.kernel_engine.as_str(),
-            kernel_prov.con_leche_rev.as_deref().unwrap_or("none"),
+        ci_verify_action_key_header(
+            &toolchain,
+            &trust_domain,
+            &cfg.canonical_config_digest,
+            &kernel_prov,
         )
         .as_bytes(),
     );
+    let std_kernel_prov = kernel_prov.downgrade_to_standard(String::new());
+    standard_hasher.update(
+        ci_verify_action_key_header(
+            &toolchain,
+            &trust_domain,
+            &cfg.canonical_config_digest,
+            &std_kernel_prov,
+        )
+        .as_bytes(),
+    );
+    let mut update_both = |bytes: &[u8]| {
+        hasher.update(bytes);
+        standard_hasher.update(bytes);
+    };
     if crate::module_builder::global_emit_c_enabled() {
-        hasher.update(b":emit_c:1\n");
+        update_both(b":emit_c:1\n");
     }
     let cc_tag = crate::module_builder::custom_cc_env_digest_tag();
     if !cc_tag.is_empty() {
-        hasher.update(b":cc:");
-        hasher.update(cc_tag.as_bytes());
-        hasher.update(b"\n");
+        update_both(b":cc:");
+        update_both(cc_tag.as_bytes());
+        update_both(b"\n");
     }
     if ci_axioms.len() > splitter::STANDARD_AXIOMS.len() {
-        hasher.update(b":axioms:");
-        hasher.update(ci_axioms.join(",").as_bytes());
-        hasher.update(b"\n");
+        update_both(b":axioms:");
+        update_both(ci_axioms.join(",").as_bytes());
+        update_both(b"\n");
     }
     for (tag, env_key) in [
         ("csimp", "TURBO_LEAN_ALLOWED_CSIMP"),
@@ -4879,15 +4890,18 @@ pub fn run_ci_verify_command(
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                hasher.update(format!(":{tag}:{trimmed}\n").as_bytes());
+                let s = format!(":{tag}:{trimmed}\n");
+                update_both(s.as_bytes());
             }
         }
     }
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
-        hasher.update(format!(":exclude:{}\n", active_excludes.join(",")).as_bytes());
+        let s = format!(":exclude:{}\n", active_excludes.join(","));
+        update_both(s.as_bytes());
     }
     crate::lake_build::update_with_lake_input_digests(&mut hasher, &canon_dir)?;
+    crate::lake_build::update_with_lake_input_digests(&mut standard_hasher, &canon_dir)?;
 
     let mut interface_hasher = blake3::Hasher::new();
     interface_hasher.update(toolchain.as_bytes());
@@ -4913,6 +4927,10 @@ pub fn run_ci_verify_command(
                         hasher.update(b":");
                         hasher.update(raw_bytes.as_bytes());
                         hasher.update(b"\n");
+                        standard_hasher.update(rel_path.as_bytes());
+                        standard_hasher.update(b":");
+                        standard_hasher.update(raw_bytes.as_bytes());
+                        standard_hasher.update(b"\n");
                     }
                 }
                 if let Some(iface_hash) = summary.per_file_interfaces.get(&rel_path) {
@@ -4957,6 +4975,10 @@ pub fn run_ci_verify_command(
                 hasher.update(b":");
                 hasher.update(raw_bytes.as_bytes());
                 hasher.update(b"\n");
+                standard_hasher.update(rel_path.as_bytes());
+                standard_hasher.update(b":");
+                standard_hasher.update(raw_bytes.as_bytes());
+                standard_hasher.update(b"\n");
                 file_hashes.insert(rel_path.clone(), src_blake3);
             } else {
                 let src_hash = blake3::hash(src.as_bytes());
@@ -4964,6 +4986,10 @@ pub fn run_ci_verify_command(
                 hasher.update(b":");
                 hasher.update(src_hash.as_bytes());
                 hasher.update(b"\n");
+                standard_hasher.update(rel_path.as_bytes());
+                standard_hasher.update(b":");
+                standard_hasher.update(src_hash.as_bytes());
+                standard_hasher.update(b"\n");
                 file_hashes.insert(rel_path.clone(), src_hash.to_hex().to_string());
             }
             interface_hasher.update(format!("{}:{}\n", rel_path, split.interface_hash).as_bytes());
@@ -5012,7 +5038,8 @@ pub fn run_ci_verify_command(
         );
     }
 
-    let action_key = hasher.finalize().to_hex().to_string();
+    let mut action_key = hasher.finalize().to_hex().to_string();
+    let standard_action_key = standard_hasher.finalize().to_hex().to_string();
     let interface_hash = interface_hasher.finalize().to_hex().to_string();
     let project_name = canon_dir
         .file_name()
@@ -5045,52 +5072,56 @@ pub fn run_ci_verify_command(
         }
         Ok(())
     };
-    let verify_con_leche_materialized = || -> Result<()> {
-        if !matches!(
-            kernel_prov.kernel_engine,
-            crate::kernel::ResolvedKernelEngine::ConLeche
-                | crate::kernel::ResolvedKernelEngine::Both
-        ) {
-            return Ok(());
-        }
-        let mut root_mods: Vec<String> = ci_dag
-            .nodes
-            .values()
-            .filter(|n| n.is_root_pkg)
-            .map(|n| n.module_name.clone())
-            .collect();
-        root_mods.sort();
-        root_mods.dedup();
-        if root_mods.is_empty() {
-            return Ok(());
-        }
-        let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
-        let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect();
-        let bin = crate::kernel::discover_con_leche_binary(Some(&canon_dir))?;
-        let rep = crate::kernel::verify_olean_modules_with_con_leche(
-            &bin,
-            &search_paths,
-            &root_mods,
-            &[],
-            None,
-            None,
-        )?;
-        match rep.verdict {
-            crate::kernel::ConLecheVerdict::Accepted => Ok(()),
-            crate::kernel::ConLecheVerdict::Rejected => anyhow::bail!(
-                "`con-leche --verified` rejected `.olean` module closure {:?} (exit 1): {}",
-                root_mods,
-                rep.stderr.trim()
-            ),
-            crate::kernel::ConLecheVerdict::Declined => anyhow::bail!(
-                "`con-leche --verified` declined `.olean` module closure {:?} (exit 2): {}",
-                root_mods,
-                rep.stderr.trim()
-            ),
-        }
-    };
+    let verify_con_leche_materialized =
+        |prov: &mut crate::kernel::KernelProvenance,
+         cur_action_key: &mut String,
+         std_action_key: &str|
+         -> Result<bool> {
+            if !matches!(
+                prov.kernel_engine,
+                crate::kernel::ResolvedKernelEngine::ConLeche
+                    | crate::kernel::ResolvedKernelEngine::Both
+            ) {
+                return Ok(false);
+            }
+            let mut root_mods: Vec<String> = ci_dag
+                .nodes
+                .values()
+                .filter(|n| n.is_root_pkg)
+                .map(|n| n.module_name.clone())
+                .collect();
+            root_mods.sort();
+            root_mods.dedup();
+            if root_mods.is_empty() {
+                return Ok(false);
+            }
+            let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
+            let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let ctx_label = format!("`.olean` module closure {:?}", root_mods);
+            match crate::kernel::verify_and_run_con_leche_olean(
+                prov,
+                &search_paths,
+                &root_mods,
+                &[],
+                None,
+                None,
+                &ctx_label,
+            )? {
+                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(false),
+                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                    downgraded,
+                    ..
+                } => {
+                    // Fail-closed auto fallback: NEVER record a con-leche key; downgrade provenance
+                    // and switch to the standard action key (standard Lean kernel already ran above).
+                    *prov = downgraded;
+                    *cur_action_key = std_action_key.to_string();
+                    Ok(true)
+                }
+            }
+        };
 
     let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir);
     let cached_outputs = if has_external_dep_build {
@@ -5098,14 +5129,15 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt) = if let Some(outputs) = cached_outputs {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(outputs) = cached_outputs {
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
         } else {
             ensure_project_and_imported_oleans_replayed_in_store(store, &canon_dir, &file_hashes)?;
         }
-        verify_con_leche_materialized()?;
+        let _fell_back =
+            verify_con_leche_materialized(&mut kernel_prov, &mut action_key, &standard_action_key)?;
         store.record_attestation(
             &action_key,
             "turbo-lean-ci-gate",
@@ -5118,13 +5150,13 @@ pub fn run_ci_verify_command(
         } else {
             None
         };
-        ("cache_hit(coalesced=false)".to_string(), resolved_env)
+        ("cache_hit(coalesced=false)".to_string(), resolved_env, None)
     } else {
         let oleans_up_to_date = !is_untrusted
             && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
             && are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes);
         let mut singleflight_hit_status: Option<String> = None;
-        let lease_opt = if oleans_up_to_date || has_external_dep_build {
+        let mut lease_opt = if oleans_up_to_date || has_external_dep_build {
             None
         } else {
             match store.acquire_singleflight(
@@ -5144,7 +5176,11 @@ pub fn run_ci_verify_command(
                             &file_hashes,
                         )?;
                     }
-                    verify_con_leche_materialized()?;
+                    let _fell_back = verify_con_leche_materialized(
+                        &mut kernel_prov,
+                        &mut action_key,
+                        &standard_action_key,
+                    )?;
                     store.record_attestation(
                         &action_key,
                         "turbo-lean-ci-gate",
@@ -5159,8 +5195,9 @@ pub fn run_ci_verify_command(
             }
         };
 
+        let mut ci_transitive_csimp_posture: Option<String> = None;
         if let Some(hit_status) = singleflight_hit_status {
-            (hit_status, None)
+            (hit_status, None, None)
         } else {
             if !oleans_up_to_date {
                 let build_rep = crate::module_builder::build_project_modules_native(
@@ -5175,6 +5212,7 @@ pub fn run_ci_verify_command(
                 )
                 .context("CI native module build failed")?;
                 bwrap_used = Some(build_rep.bwrap_used);
+                ci_transitive_csimp_posture = build_rep.transitive_csimp_posture_digest;
             }
             if !is_untrusted {
                 ensure_project_and_imported_oleans_replayed_in_store(
@@ -5183,7 +5221,18 @@ pub fn run_ci_verify_command(
                     &file_hashes,
                 )?;
             }
-            verify_con_leche_materialized()?;
+            let fell_back = verify_con_leche_materialized(
+                &mut kernel_prov,
+                &mut action_key,
+                &standard_action_key,
+            )?;
+            if fell_back {
+                // Never publish or complete a con-leche singleflight lease after falling back to
+                // standard; drop the con-leche lease so only the standard action key is written.
+                if let Some(lease) = lease_opt.take() {
+                    store.remove_singleflight_done(&lease.action_key);
+                }
+            }
 
             let env_key = TurboStore::compute_lake_env_key(&canon_dir);
             let resolved_env = if is_untrusted {
@@ -5224,7 +5273,7 @@ pub fn run_ci_verify_command(
                 )?;
                 drop(_pub_guard);
             }
-            ("built_and_verified".to_string(), resolved_env)
+            ("built_and_verified".to_string(), resolved_env, ci_transitive_csimp_posture)
         }
     };
 
@@ -5256,11 +5305,12 @@ pub fn run_ci_verify_command(
         0
     };
 
-    let mut ver_receipt = build_verification_receipt_with_provenance(
+    let mut ver_receipt = build_verification_receipt_with_full_provenance(
         &mode,
         kernel_prov.kernel_engine.as_str(),
         &kernel_prov.lean_toolchain,
         kernel_prov.con_leche_rev.as_deref(),
+        kernel_prov.con_leche_bin_digest.as_deref(),
         &interface_hash,
         &action_key,
         total_files,
@@ -5268,6 +5318,17 @@ pub fn run_ci_verify_command(
         0,
         per_file_interfaces,
     );
+    let resolved_ci_csimp_posture = match ci_build_csimp_posture {
+        Some(p) => Some(p),
+        None => crate::zygote::compute_project_transitive_csimp_posture_digest(
+            store,
+            &canon_dir,
+            is_untrusted,
+        )?,
+    };
+    if let Some(ref posture) = resolved_ci_csimp_posture {
+        ver_receipt.bind_transitive_csimp_posture(posture)?;
+    }
     if csimp_policy_nonempty {
         let csimp_policy = crate::splitter::normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
         let stmt_rep = built_kernel_statement_report_bound(
@@ -5285,6 +5346,9 @@ pub fn run_ci_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
+    let ci_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+        ver_receipt.transitive_csimp_posture_digest.as_deref(),
+    );
 
     let elapsed_ms = t0.elapsed().as_millis();
     let mut telemetry_json = serde_json::json!({
@@ -5332,6 +5396,8 @@ pub fn run_ci_verify_command(
             "interface_hash": interface_hash,
             "receipt_blake3": ver_receipt.receipt_blake3,
             "receipt_path": receipt.as_ref().map(|p| p.display().to_string()),
+            "transitive_csimp_posture_digest": ver_receipt.transitive_csimp_posture_digest,
+            "kernel_policy_digest": ci_kernel_policy_digest,
             "files_audited": total_files,
             "files_checked": total_files,
             "theorem_shards": total_shards,
@@ -5359,6 +5425,24 @@ pub fn run_ci_verify_command(
     Ok(())
 }
 
+fn ci_verify_action_key_header(
+    toolchain: &str,
+    trust_domain: &str,
+    canonical_config_digest: &str,
+    kernel_prov: &crate::kernel::KernelProvenance,
+) -> String {
+    format!(
+        "turbo-lean-ci-build-v6\n{}\n{}\n{}\n{}\n{}:{}\n{}\n",
+        crate::TURBO_LEAN_BUILD_EPOCH,
+        toolchain,
+        trust_domain,
+        canonical_config_digest,
+        crate::zygote::ZYGOTE_SCANNER_VERSION,
+        crate::zygote::ZYGOTE_REPLAY_VERSION,
+        kernel_prov.ci_action_kernel_tag(),
+    )
+}
+
 fn build_pr_verification_receipt(
     mode: &str,
     kernel_prov: &crate::kernel::KernelProvenance,
@@ -5371,15 +5455,16 @@ fn build_pr_verification_receipt(
     let action_key = format!(
         "pr-verify:{}:{}:{}",
         base,
-        kernel_prov.kernel_engine.as_str(),
+        kernel_prov.ci_action_kernel_tag(),
         &classification.current_interface_hash
             [..16.min(classification.current_interface_hash.len())]
     );
-    build_verification_receipt_with_provenance(
+    build_verification_receipt_with_full_provenance(
         mode,
         kernel_prov.kernel_engine.as_str(),
         &kernel_prov.lean_toolchain,
         kernel_prov.con_leche_rev.as_deref(),
+        kernel_prov.con_leche_bin_digest.as_deref(),
         &classification.current_interface_hash,
         &action_key,
         classification.total_files,
@@ -8315,11 +8400,15 @@ fn compute_stock_statement_lake_targets(
     // that the former separate `lake build` + `lake build <lake_targets>` pair built.
     if scope.is_none() && (is_untrusted || assurance_libs.is_empty()) {
         for dt in &pkg.default_targets {
-            if let Some(lib) = pkg.libs.iter().find(|l| &l.name == dt) {
+            if crate::module_builder::default_target_entry_excluded_by_cli(pkg, dt) {
+                continue;
+            }
+            let dt_clean = crate::module_builder::clean_lake_ident(dt);
+            if let Some(lib) = pkg.libs.iter().find(|l| l.name == dt_clean) {
                 if !assurance_libs.contains(&lib.name) {
                     push_unique(&mut input_targets, lib.name.clone());
                 }
-            } else if let Some(exe) = pkg.exes.iter().find(|e| &e.name == dt) {
+            } else if let Some(exe) = pkg.exes.iter().find(|e| e.name == dt_clean) {
                 push_unique(
                     &mut input_targets,
                     format!("@{}/{}:exe", pkg_base, exe.name),
@@ -8329,12 +8418,17 @@ fn compute_stock_statement_lake_targets(
             }
         }
         for lib in &pkg.libs {
-            if lib.is_default_target && !assurance_libs.contains(&lib.name) {
+            if lib.is_default_target
+                && !assurance_libs.contains(&lib.name)
+                && !crate::module_builder::lib_sources_all_excluded_by_cli(pkg, lib)
+            {
                 push_unique(&mut input_targets, lib.name.clone());
             }
         }
         for exe in &pkg.exes {
-            if exe.is_default_target {
+            if exe.is_default_target
+                && !crate::module_builder::exe_source_excluded_by_cli(pkg, exe)
+            {
                 push_unique(
                     &mut input_targets,
                     format!("@{}/{}:exe", pkg_base, exe.name),
@@ -8445,10 +8539,33 @@ fn stock_statement_build_with_trust(
     );
     // Single `lake build` invocation: default & input-bearing targets come strictly before
     // `+<Mod>:olean`, preserving Lake's first-target memoization without running two separate
-    // 30-minute builds.
-    let run_bare_default =
-        lake_targets.is_empty() && scope.is_none() && (is_untrusted || assurance_libs.is_empty());
+    // 30-minute builds. Never fall back to bare `lake build` when CLI `--exclude` filtered out
+    // any library or executable target, or Lake would build excluded `@[default_target]`s.
+    let cli_excluded_any = !crate::splitter::cli_exclude_patterns().is_empty()
+        && (pkg
+            .default_targets
+            .iter()
+            .any(|dt| crate::module_builder::default_target_entry_excluded_by_cli(&pkg, dt))
+            || pkg
+                .libs
+                .iter()
+                .any(|l| crate::module_builder::lib_sources_all_excluded_by_cli(&pkg, l))
+            || pkg
+                .exes
+                .iter()
+                .any(|e| crate::module_builder::exe_source_excluded_by_cli(&pkg, e)));
+    let run_bare_default = lake_targets.is_empty()
+        && scope.is_none()
+        && !cli_excluded_any
+        && (is_untrusted || assurance_libs.is_empty());
     if !lake_targets.is_empty() || run_bare_default {
+        anyhow::ensure!(
+            lake_targets
+                .iter()
+                .all(|t| !t.trim_start().starts_with('-')),
+            "Refusing option-like Lake build target in stock statement build: {:?}",
+            lake_targets
+        );
         let mut command = statement_lake_command(project, is_untrusted)?;
         command.arg("build");
         if !lake_targets.is_empty() {
@@ -9634,6 +9751,7 @@ fn certify_head_statement_modules_and_replay(
     overlay_lib_dir: Option<&Path>,
     overlay_rebuilt_hint: Option<&std::collections::HashSet<String>>,
     pre_resolved_cfg: Option<&crate::module_builder::ProjectConfig>,
+    kernel_prov: &mut crate::kernel::KernelProvenance,
 ) -> Result<(
     Option<std::collections::HashSet<String>>,
     Option<crate::zygote::ClosureSnapshot>,
@@ -9781,16 +9899,10 @@ fn certify_head_statement_modules_and_replay(
     all_mods.sort();
     all_mods.dedup();
 
-    let verify_head_snap_with_con_leche =
+    let mut verify_head_snap_with_con_leche =
         |snap_opt: &Option<crate::zygote::ClosureSnapshot>| -> Result<()> {
-            let sel = crate::kernel::resolve_kernel_selection_from_env(None)?;
-            let prov = crate::kernel::resolve_kernel_engine_in_workspace(
-                sel,
-                &cfg.toolchain,
-                Some(head_project),
-            )?;
             if !matches!(
-                prov.kernel_engine,
+                kernel_prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
             ) || all_mods.is_empty()
@@ -9807,27 +9919,27 @@ fn certify_head_statement_modules_and_replay(
             let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
-            let bin = crate::kernel::discover_con_leche_binary(Some(head_project))?;
-            let rep = crate::kernel::verify_olean_modules_with_con_leche(
-                &bin,
+            let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
+            match crate::kernel::verify_and_run_con_leche_olean(
+                kernel_prov,
                 &search_paths,
                 &all_mods,
                 &[],
                 None,
                 None,
-            )?;
-            match rep.verdict {
-                crate::kernel::ConLecheVerdict::Accepted => Ok(()),
-                crate::kernel::ConLecheVerdict::Rejected => anyhow::bail!(
-                    "`con-leche --verified` rejected head statement `.olean` closure {:?} (exit 1): {}",
-                    all_mods,
-                    rep.stderr.trim()
-                ),
-                crate::kernel::ConLecheVerdict::Declined => anyhow::bail!(
-                    "`con-leche --verified` declined head statement `.olean` closure {:?} (exit 2): {}",
-                    all_mods,
-                    rep.stderr.trim()
-                ),
+                &ctx_label,
+            )? {
+                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(()),
+                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                    downgraded, ..
+                } => {
+                    // Under `auto`, standard Lean kernel audit/replay already verified the bound
+                    // closure snapshot before this helper ran; mutate caller provenance to
+                    // `Standard` (`shard_cache_digest() == None`) so downstream shard keys,
+                    // CAS publishing, and receipts never claim `con-leche` on a declined closure.
+                    *kernel_prov = downgraded;
+                    Ok(())
+                }
             }
         };
 
@@ -9891,7 +10003,7 @@ fn certify_head_statement_modules_and_replay(
                                 );
                         };
                         let binds_policy = live_batch.is_root_module_olean(orig_olean);
-                        if needs_audit {
+                        if needs_audit || crate::splitter::module_has_allowed_ffi(m) {
                             if !snap_batch.is_audited_in_store_with_binds_policy(
                                 store,
                                 cfg,
@@ -12248,6 +12360,32 @@ struct KernelStatementDiffOutcome {
 }
 
 #[cfg(test)]
+fn kernel_statement_changes_and_csimp_with_trust_for_test(
+    store: &TurboStore,
+    project: &Path,
+    base: &str,
+    scope: Option<&Path>,
+    untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
+    proof_only_project_rel_files: &[String],
+) -> Result<KernelStatementDiffOutcome> {
+    let toolchain = detect_toolchain(project);
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+        crate::kernel::resolve_kernel_selection_from_env(None)?,
+        &toolchain,
+        Some(project),
+    )?;
+    kernel_statement_changes_and_csimp_with_trust(
+        store,
+        project,
+        base,
+        scope,
+        untrusted_cfg,
+        proof_only_project_rel_files,
+        &mut kernel_prov,
+    )
+}
+
+#[cfg(test)]
 fn kernel_statement_changes_with_trust(
     store: &TurboStore,
     project: &Path,
@@ -12256,6 +12394,12 @@ fn kernel_statement_changes_with_trust(
     untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
     proof_only_project_rel_files: &[String],
 ) -> Result<Vec<String>> {
+    let toolchain = detect_toolchain(project);
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+        crate::kernel::resolve_kernel_selection_from_env(None)?,
+        &toolchain,
+        Some(project),
+    )?;
     Ok(kernel_statement_changes_and_csimp_with_trust(
         store,
         project,
@@ -12263,6 +12407,7 @@ fn kernel_statement_changes_with_trust(
         scope,
         untrusted_cfg,
         proof_only_project_rel_files,
+        &mut kernel_prov,
     )?
     .statement_edited_theorems)
 }
@@ -12274,6 +12419,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
     scope: Option<&Path>,
     untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
     proof_only_project_rel_files: &[String],
+    kernel_prov: &mut crate::kernel::KernelProvenance,
 ) -> Result<KernelStatementDiffOutcome> {
     let repo = resolve_git_toplevel(project)?;
     let proj_rel_in_repo = project.strip_prefix(&repo)?.to_path_buf();
@@ -12787,8 +12933,14 @@ fn kernel_statement_changes_and_csimp_with_trust(
         .map(|s| s.path.join(&proj_rel_in_repo))
         .unwrap_or_else(|| project.to_path_buf());
     let _head_exclude_root_guard = ExcludeRootEnvGuard::enter(&head_project);
-    let try_head_overlay =
-        || -> std::result::Result<(crate::check::PrivateScratchDir, KernelStatementReport), String> {
+    let try_head_overlay = || -> std::result::Result<
+        (
+            crate::check::PrivateScratchDir,
+            KernelStatementReport,
+            crate::kernel::KernelProvenance,
+        ),
+        String,
+    > {
             if is_untrusted {
                 return Err("untrusted_mode".to_string());
             }
@@ -13202,6 +13354,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     }
                 }
             }
+            let mut ov_kernel_prov = kernel_prov.clone();
             let (_proof_irrelevant_mods, ov_cert_snap) = certify_head_statement_modules_and_replay(
                 store,
                 &head_project,
@@ -13211,6 +13364,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 Some(&ov_lib),
                 Some(&rebuilt_hint),
                 Some(cfg),
+                &mut ov_kernel_prov,
             )
             .map_err(|e| format!("certify_head_overlay_err({e})"))?;
             let head_key = ov_cert_snap.as_ref().and_then(|snap| {
@@ -13257,10 +13411,11 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 }
                 computed
             };
-            Ok((ov_guard, rep))
+            Ok((ov_guard, rep, ov_kernel_prov))
         };
     let after: KernelStatementReport = match try_head_overlay() {
-        Ok((_ov_guard, rep)) => {
+        Ok((_ov_guard, rep, ov_kernel_prov)) => {
+            *kernel_prov = ov_kernel_prov;
             drop(baseline_snapshot);
             #[cfg(test)]
             HEAD_OVERLAY_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -13308,6 +13463,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
             None,
             None,
             snapshot_cfg,
+            kernel_prov,
         )?;
         let snapshot_resolved_cfg = if head_snapshot.is_some() && !is_untrusted {
             crate::module_builder::resolve_project_config_with_trust(&head_project, false).ok()
@@ -13437,7 +13593,7 @@ pub fn run_pr_verify_command(
         .canonicalize()
         .unwrap_or_else(|_| project_dir.clone());
     let toolchain = detect_toolchain(&canon_dir);
-    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
@@ -13643,40 +13799,47 @@ pub fn run_pr_verify_command(
     // Identity elaboration needs the same compiled imports as shard checking,
     // including when the only verification results would otherwise be cache hits.
     if let Some(ref cfg) = untrusted_pr_cfg {
-        let needs_project_imports = shards_by_file.keys().any(|rel_path| {
+        let mut shard_project_imports: Vec<String> = Vec::new();
+        let mut needs_project_imports = false;
+        for rel_path in shards_by_file.keys() {
             let src = current_files
                 .get(rel_path)
                 .map(|s| s.as_str())
                 .unwrap_or("");
             let hdr = crate::module_builder::parse_header_info(src);
-            hdr.header_error.is_some()
-                || hdr.imports.iter().any(|m| {
-                    let rel_slash = crate::module_builder::module_name_to_rel_slash(m);
-                    let in_pkg_or_project =
-                        crate::module_builder::resolve_importable_module_in_package(
-                            &cfg.root_pkg,
-                            true,
-                            m,
-                        )
-                        .is_some()
-                            || cfg.dep_pkgs.iter().any(|dp| {
-                                crate::module_builder::resolve_importable_module_in_package(
-                                    dp, false, m,
-                                )
-                                .is_some()
-                            })
-                            || crate::lake_build::resolve_project_lean_source(
-                                &canon_dir, &rel_slash,
-                            )
-                            .is_some();
-                    in_pkg_or_project
-                        || !crate::module_builder::is_builtin_toolchain_module(
-                            &cfg.toolchain_lib_lean,
-                            Some(&cfg.lean_githash),
-                            m,
-                        )
-                })
-        });
+            if hdr.header_error.is_some() {
+                needs_project_imports = true;
+            }
+            for m in hdr.imports {
+                let rel_slash = crate::module_builder::module_name_to_rel_slash(&m);
+                let in_root_or_dep = crate::module_builder::resolve_importable_module_in_package(
+                    &cfg.root_pkg,
+                    true,
+                    &m,
+                )
+                .is_some()
+                    || cfg.dep_pkgs.iter().any(|dp| {
+                        crate::module_builder::resolve_importable_module_in_package(dp, false, &m)
+                            .is_some()
+                    });
+                if in_root_or_dep {
+                    let target = format!("+{m}");
+                    if !shard_project_imports.contains(&target) {
+                        shard_project_imports.push(target);
+                    }
+                    needs_project_imports = true;
+                } else if crate::lake_build::resolve_project_lean_source(&canon_dir, &rel_slash)
+                    .is_some()
+                    || !crate::module_builder::is_builtin_toolchain_module(
+                        &cfg.toolchain_lib_lean,
+                        Some(&cfg.lean_githash),
+                        &m,
+                    )
+                {
+                    needs_project_imports = true;
+                }
+            }
+        }
         if needs_project_imports && !untrusted_deps_built {
             if !canon_dir.join("lakefile.toml").is_file()
                 && !canon_dir.join("lakefile.lean").is_file()
@@ -13685,17 +13848,26 @@ pub fn run_pr_verify_command(
                     "Untrusted PR verification requires a static `lakefile.toml` or `lakefile.lean` to build project imports"
                 );
             }
-            crate::module_builder::build_project_modules_native(
-                store,
-                &canon_dir,
-                &[],
-                &trust_domain,
-                1,
-                true,
-                json,
-                None,
-            )
-            .context("Untrusted PR dependency build failed")?;
+            let mut build_targets =
+                crate::module_builder::default_targets_excluding_cli(&cfg.root_pkg);
+            for imp_target in shard_project_imports {
+                if !build_targets.contains(&imp_target) {
+                    build_targets.push(imp_target);
+                }
+            }
+            if !build_targets.is_empty() {
+                crate::module_builder::build_project_modules_native(
+                    store,
+                    &canon_dir,
+                    &build_targets,
+                    &trust_domain,
+                    1,
+                    true,
+                    json,
+                    None,
+                )
+                .context("Untrusted PR dependency build failed")?;
+            }
         }
     }
 
@@ -13734,7 +13906,6 @@ pub fn run_pr_verify_command(
     } else {
         None
     };
-    let mut all_edited_keys = Vec::new();
     let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
     for (rel_path, file_shards) in shards_by_file {
         let src = current_files
@@ -13764,8 +13935,8 @@ pub fn run_pr_verify_command(
             Vec::new()
         };
         let mut attested_file_shards = Vec::with_capacity(file_shards.len());
-        for ((k, shard, fast_ok), att) in file_shards.into_iter().zip(attested) {
-            let k = if let Some(ref kd) = kernel_audit_digest {
+        for ((std_k, shard, fast_ok), att) in file_shards.into_iter().zip(attested) {
+            let eff_k = if let Some(ref kd) = kernel_audit_digest {
                 compute_shard_key_with_args(
                     &toolchain,
                     &shard,
@@ -13773,70 +13944,92 @@ pub fn run_pr_verify_command(
                     Some(kd.as_str()),
                 )
             } else {
-                k
+                std_k.clone()
             };
-            all_edited_keys.push(k.clone());
-            all_edited_keys.push(pack::client_attested_receipt_key(&k));
-            attested_file_shards.push((k, shard, fast_ok, att.kernel_type_hash));
+            attested_file_shards.push((std_k, eff_k, shard, fast_ok, att.kernel_type_hash));
         }
         attested_shards_by_file.push((rel_path, attested_file_shards));
     }
     let _ = (lake_recheck_ms, attest_t0);
-
-    let cached_set = store.batch_completed_action_keys(&all_edited_keys, &trust_domain)?;
-    let mut shard_cache_hits = 0usize;
-    let mut shards_verified = 0usize;
-    let mut fast_olean_used = false;
-    let mut cross_file_coalesced = false;
-    let mut batch_to_publish = Vec::new();
-    let mut inflight_tx_open = false;
 
     let file_hygiene_strictly_clean = |rel_path: &str| -> bool {
         current_splits
             .get(rel_path)
             .is_some_and(|sp| sp.hygiene.is_clean_for_certification())
     };
-    let mut uncached_by_file = Vec::new();
-    let mut raw_uncached_jobs = 0usize;
-    for (rel_path, file_shards) in attested_shards_by_file {
-        let strictly_clean = file_hygiene_strictly_clean(&rel_path);
-        let mut uncached = Vec::new();
-        let mut can_fast_olean = !is_untrusted && strictly_clean;
-        for (k, sh, fast_ok, kth) in file_shards {
-            let client_att_k = pack::client_attested_receipt_key(&k);
-            let raw_present = cached_set.contains(&k);
-            let client_att_present = cached_set.contains(&client_att_k);
-            let raw_attested = strictly_clean
-                && raw_present
-                && store.has_attested_decl_receipt(&k, &trust_domain, sh.decl_name(), &kth);
-            let client_attested = strictly_clean
-                && client_att_present
-                && store.has_attested_decl_receipt(
-                    &client_att_k,
-                    &trust_domain,
-                    sh.decl_name(),
-                    &kth,
-                );
-            if raw_present && !raw_attested {
-                store.invalidate_action_for_reattestation(&k)?;
-            }
-            if client_att_present && !client_attested {
-                store.invalidate_action_for_reattestation(&client_att_k)?;
-            }
-            if raw_attested || client_attested {
-                shard_cache_hits += 1;
-            } else {
-                if !fast_ok {
-                    can_fast_olean = false;
+    let partition_attested_shards =
+        |use_standard_keys: bool|
+         -> Result<(
+            usize,
+            usize,
+            Vec<(String, Vec<(String, splitter::TheoremShard, String)>, bool)>,
+        )> {
+            let mut lookup_keys = Vec::new();
+            for (_, file_shards) in &attested_shards_by_file {
+                for (std_k, eff_k, _, _, _) in file_shards {
+                    let k = if use_standard_keys { std_k } else { eff_k };
+                    lookup_keys.push(k.clone());
+                    lookup_keys.push(pack::client_attested_receipt_key(k));
                 }
-                raw_uncached_jobs += 1;
-                uncached.push((k, sh, kth));
             }
-        }
-        if !uncached.is_empty() {
-            uncached_by_file.push((rel_path, uncached, can_fast_olean));
-        }
-    }
+            let cached_set = store.batch_completed_action_keys(&lookup_keys, &trust_domain)?;
+            let mut hits = 0usize;
+            let mut raw_uncached = 0usize;
+            let mut uncached_out = Vec::new();
+            for (rel_path, file_shards) in &attested_shards_by_file {
+                let strictly_clean = file_hygiene_strictly_clean(rel_path);
+                let mut uncached = Vec::new();
+                let mut can_fast_olean = !is_untrusted && strictly_clean;
+                for (std_k, eff_k, sh, fast_ok, kth) in file_shards {
+                    let k = if use_standard_keys {
+                        std_k.clone()
+                    } else {
+                        eff_k.clone()
+                    };
+                    let client_att_k = pack::client_attested_receipt_key(&k);
+                    let raw_present = cached_set.contains(&k);
+                    let client_att_present = cached_set.contains(&client_att_k);
+                    let raw_attested = strictly_clean
+                        && raw_present
+                        && store.has_attested_decl_receipt(&k, &trust_domain, sh.decl_name(), kth);
+                    let client_attested = strictly_clean
+                        && client_att_present
+                        && store.has_attested_decl_receipt(
+                            &client_att_k,
+                            &trust_domain,
+                            sh.decl_name(),
+                            kth,
+                        );
+                    if raw_present && !raw_attested {
+                        store.invalidate_action_for_reattestation(&k)?;
+                    }
+                    if client_att_present && !client_attested {
+                        store.invalidate_action_for_reattestation(&client_att_k)?;
+                    }
+                    if raw_attested || client_attested {
+                        hits += 1;
+                    } else {
+                        if !fast_ok {
+                            can_fast_olean = false;
+                        }
+                        raw_uncached += 1;
+                        uncached.push((k, sh.clone(), kth.clone()));
+                    }
+                }
+                if !uncached.is_empty() {
+                    uncached_out.push((rel_path.clone(), uncached, can_fast_olean));
+                }
+            }
+            Ok((hits, raw_uncached, uncached_out))
+        };
+
+    let (mut shard_cache_hits, raw_uncached_jobs, mut uncached_by_file) =
+        partition_attested_shards(false)?;
+    let mut shards_verified = 0usize;
+    let mut fast_olean_used = false;
+    let mut cross_file_coalesced = false;
+    let mut batch_to_publish = Vec::new();
+    let mut inflight_tx_open = false;
 
     let effective_job_cap = unsafe {
         crate::cluster::c_abi::turbo_spec_effective_cone_job_cap(
@@ -13872,7 +14065,29 @@ pub fn run_pr_verify_command(
         scope.as_deref(),
         untrusted_pr_cfg.as_ref(),
         &proof_only_rel_files,
+        &mut kernel_prov,
     )?;
+    if kernel_audit_digest.is_some() && kernel_prov.shard_cache_digest().is_none() {
+        // `con-leche` declined under `auto` (exit 2) during head statement closure verification
+        // and downgraded `kernel_prov` to `Standard`. Re-partition theorem shards under their
+        // `Standard` CAS keys (`digest = None`) so zero `con-leche`-keyed shards are published.
+        let (std_hits, std_raw_uncached, std_uncached) = partition_attested_shards(true)?;
+        shard_cache_hits = std_hits;
+        uncached_by_file = std_uncached;
+        let std_cap = unsafe {
+            crate::cluster::c_abi::turbo_spec_effective_cone_job_cap(
+                std_raw_uncached as u64,
+                max_cone_jobs as u64,
+            ) as usize
+        };
+        if max_cone_jobs > 0 && std_raw_uncached > std_cap {
+            anyhow::bail!(
+                "PR verification cone budget exceeded (fail-closed): {} uncached theorem shards exceed --max-cone-jobs {} (refusing to truncate unverified shards)",
+                std_raw_uncached,
+                std_cap
+            );
+        }
+    }
     classification.statement_edited_theorems = statement_edited_theorems;
     let statement_digest_ms = statement_digest_t0.elapsed().as_millis();
     let is_statement_edit = |source_name: &String| {
@@ -14938,6 +15153,13 @@ pub fn run_pr_verify_command(
 
     let mut ver_receipt =
         build_pr_verification_receipt(&mode, &kernel_prov, &base, &classification);
+    if let Some(ref posture) = crate::zygote::compute_project_transitive_csimp_posture_digest(
+        store,
+        &canon_dir,
+        is_untrusted,
+    )? {
+        ver_receipt.bind_transitive_csimp_posture(posture)?;
+    }
     if !base_policy.csimp.is_empty() {
         ver_receipt.bind_active_csimp(&base_policy.csimp, &active_csimp_entries)?;
     }
@@ -14957,6 +15179,9 @@ pub fn run_pr_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
+    let pr_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+        ver_receipt.transitive_csimp_posture_digest.as_deref(),
+    );
 
     let dirty_cone_theorems =
         classification.proof_edited_theorems.len() + classification.statement_edited_theorems.len();
@@ -15021,6 +15246,8 @@ pub fn run_pr_verify_command(
             "interface_hash": classification.current_interface_hash,
             "receipt_blake3": ver_receipt.receipt_blake3,
             "receipt_path": receipt.as_ref().map(|p| p.display().to_string()),
+            "transitive_csimp_posture_digest": ver_receipt.transitive_csimp_posture_digest,
+            "kernel_policy_digest": pr_kernel_policy_digest,
             "total_files": classification.total_files,
             "modified_files": classification.modified_files,
             "altered_interface_files": classification.altered_interface_files,
@@ -15167,7 +15394,7 @@ mod pr_verify_tests {
         fs::create_dir_all(dep.join("DepPkg"))?;
         fs::create_dir_all(proj.join("custom_src/P"))?;
         for d in [&proj, &dep] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep.join("lakefile.toml"),
@@ -15389,7 +15616,7 @@ mod pr_verify_tests {
         let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
         hasher.update(
             format!(
-                "turbo-lean-ci-build-v6\n{}\n{toolchain}\nuntrusted:ci\n{}\n{}:{}\n:kernel:standard:none\n",
+                "turbo-lean-ci-build-v6\n{}\n{toolchain}\nuntrusted:ci\n{}\n{}:{}\n:kernel:standard:none:none\n",
                 crate::TURBO_LEAN_BUILD_EPOCH,
                 cfg.canonical_config_digest,
                 crate::zygote::ZYGOTE_SCANNER_VERSION,
@@ -15549,7 +15776,7 @@ mod pr_verify_tests {
         fs::create_dir_all(dep_repo.join("docs"))?;
         fs::write(
             root_proj.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             root_proj.join("lakefile.toml"),
@@ -15684,7 +15911,7 @@ globs = ["Corpus.+"]
         fs::create_dir_all(upstream_fv.join("docs"))?;
         fs::write(
             upstream_fv.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             upstream_fv.join("lakefile.toml"),
@@ -15720,7 +15947,7 @@ globs = ["FV.+"]
         let proj = repo.join("lean");
         fs::create_dir_all(proj.join("Demo"))?;
         fs::write(repo.join(".gitignore"), "lean/.lake/\n")?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.lean"),
             format!(
@@ -15854,7 +16081,7 @@ lean_lib Demo where
         .trim()
         .to_string();
 
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             r#"name = "gitlink-demo"
@@ -15989,7 +16216,7 @@ globs = ["Demo.+"]
             "theorem keep : True := trivial\n",
         )?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             r#"name = "statement-fixture"
@@ -16170,7 +16397,7 @@ globs = ["Demo.+"]
         let _guard = DirGuard(dir.clone());
         fs::create_dir_all(dir.join("Fixture"))?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"),
             "name = \"aux-fixture\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\nglobs = [\"Fixture.+\"]\n")?;
         let file = dir.join("Fixture/Lemmas.lean");
@@ -16282,7 +16509,7 @@ end Fixture
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"),
             "name = \"natural-fixture\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n")?;
         for (old, new) in [
@@ -16328,7 +16555,7 @@ end Fixture
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             r#"name = "spoof-fixture"
@@ -16427,7 +16654,7 @@ root = "Spoof"
             dir.join("turbo-lean.toml"),
             config.replace("*._native.native_decide.ax_*", ""),
         )?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
         fs::write(dir.join("lakefile.toml"), "name = \"policy-fixture\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\n")?;
         fs::write(
@@ -16725,7 +16952,7 @@ end Fixture
             .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("turbo_unsafe_policy_{}", pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
         fs::write(
             dir.join("lakefile.toml"),
@@ -16896,7 +17123,7 @@ allow = [
         fs::write(repo.join("lakefile.toml"), config(4_000_000))?;
         git_init_and_commit(&repo, "base options")?;
         let repo = repo.canonicalize()?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let base = resolve_git_head_sha(&repo, "HEAD").unwrap();
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let paths = vec![repo.join("Demo/A.lean"), repo.join("Other/B.lean")];
@@ -16946,8 +17173,8 @@ allow = [
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        let mut cfg = resolve_untrusted_pr_project_config(&dir, "leanprover/lean4:v4.35.0")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let mut cfg = resolve_untrusted_pr_project_config(&dir, "leanprover/lean4:v4.36.0")?;
         let store = TurboStore::open(Some(&dir.join("cache")))?;
         let mut failures = Vec::new();
         for &(name, value) in ORIGINAL_OPTIONS.iter().chain(RESTRICTED_OPTIONS) {
@@ -17035,7 +17262,7 @@ allow = [
         let base_refl = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = n + 1 := by\n  rfl\nend Demo\n";
         let cur_refl_proof_only = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = n + 1 := by\n  unfold addOne\n  rfl\nend Demo\n";
         let cur_refl_stmt_edit = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = 1 + n := by\n  omega\nend Demo\n";
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let base_map = BTreeMap::from([("Demo/Basic.lean".to_string(), base_refl.to_string())]);
         let cur_map = BTreeMap::from([(
             "Demo/Basic.lean".to_string(),
@@ -17094,7 +17321,7 @@ allow = [
         fs::write(proj_dir.join("Mod/Dirty.lean"), dirty_src)?;
 
         let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         assert_eq!(
             seed_project_theorem_shards(&mut store, &proj_dir, tc, "trusted", false)
                 .map(|(f, s, _)| (f, s))?,
@@ -17167,7 +17394,7 @@ allow = [
             .join(".lake/build/lib/lean")
             .join(format!("{}.olean", rel_olean_slash));
         fs::create_dir_all(olean_path.parent().unwrap())?;
-        let mut olean_bytes = b"olean-mock-v4.35.0-padding-00000000-".to_vec();
+        let mut olean_bytes = b"olean-mock-v4.36.0-padding-00000000-".to_vec();
         olean_bytes.extend_from_slice(tag);
         let ilean_bytes = b"{}";
         fs::write(&olean_path, &olean_bytes)?;
@@ -17279,7 +17506,7 @@ allow = [
         fs::create_dir_all(proj_dir.join("Demo"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -17335,7 +17562,7 @@ allow = [
         fs::create_dir_all(proj_dir.join("submission/InitECandidate/Solver"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -17473,7 +17700,7 @@ allow = [
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lean_paths = vec![canon_dir.join("Demo/A.lean"), canon_dir.join("Demo/B.lean")];
         let (splits, _) = load_and_split_files_cached(&store, &lean_paths)?;
         warm_git_head_tree_cache(&store, &canon_dir, &lean_paths, tc, Some(&splits));
@@ -17705,7 +17932,7 @@ allow = [
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let classify =
             || load_and_classify_pr_from_git(&store, &canon_dir, "HEAD", tc).map(|(c, _, _, _)| c);
 
@@ -17956,7 +18183,7 @@ allow = [
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         // 1. Symlinked subdirectory `Data/sub -> ../Shared` inside `input_dir` with
         //    `filter := .extension "sol"` in `base_ref`, replaced by empty `Data/.keep` in PR HEAD.
@@ -18153,7 +18380,7 @@ allow = [
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         let assert_git_matches_worktree =
             |canon_repo: &Path, sha: &str, lakefile: &str| -> Result<()> {
@@ -18416,6 +18643,461 @@ lean_lib SolidityImportSmoke where
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_filtered_input_dir_git_tree_matches_workspace_lake_inputs_digest() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_filtered_input_dir_parity_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&tmp_dir)?
+        else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Ok(());
+        };
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_git = std::env::var_os("TURBO_LEAN_GIT");
+        if prev_git.is_none() {
+            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+        }
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+            let repo = tmp_dir.join("repo");
+            fs::create_dir_all(repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v"))?;
+            fs::create_dir_all(repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other"))?;
+            fs::create_dir_all(repo.join("Compiler/SolidityImport/Lowering"))?;
+            fs::create_dir_all(repo.join(".github/workflows"))?;
+
+            let lf = r#"import Lake
+open Lake DSL
+
+package verity
+
+input_dir solidityImportSmokeSources where
+  path := "Contracts/SolidityImportSmoke"
+  filter := .extension "sol"
+  text := true
+
+input_dir solidityImportDotExtSources where
+  path := "Contracts/SolidityImportSmoke"
+  filter := .extension ".sol"
+  text := true
+
+input_dir solidityImporterMultiSources where
+  path := "Compiler/SolidityImport"
+  filter := .extension <| .mem #["sol", "lean"]
+  text := true
+
+@[default_target]
+lean_lib SolidityImportSmoke where
+  globs := #[.one `Compiler.SolidityImport.AbiByteLanes]
+  needs := #[solidityImportSmokeSources, solidityImportDotExtSources, solidityImporterMultiSources]
+"#;
+            fs::write(repo.join("lakefile.lean"), lf)?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/Alpha.sol"),
+                "contract Alpha {}\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/README.md"),
+                "# ignored by .sol filter\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v/Linked.sol"),
+                "contract Linked {}\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v/notes.txt"),
+                "ignored\n",
+            )?;
+            std::os::unix::fs::symlink(
+                "../../vendor/v",
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other/link"),
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/AbiByteLanes.lean"),
+                "theorem abi_ok : 1 = 1 := rfl\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/Lowering/Sub.lean"),
+                "def subOk : Nat := 1\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/Inline.sol"),
+                "contract Inline {}\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/README.md"),
+                "# ignored by mem filter\n",
+            )?;
+            fs::write(repo.join(".github/workflows/ci.yml"), "name: v1\n")?;
+
+            git_init_and_commit(&repo, "base with filtered input_dirs")?;
+            let canon = fs::canonicalize(&repo)?;
+            let base = resolve_git_commit_sha(&canon, "HEAD")?;
+
+            // Non-input edit (workflow only) must produce identical digests across base & cur.
+            fs::write(canon.join(".github/workflows/ci.yml"), "name: v2\n")?;
+            git_commit_all(&canon, "workflow only edit")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon)?;
+            let mut base_pkg = parse_staged_base_package_config(&store, &canon, lf, false, true)?;
+            assert!(
+                hash_package_inputs_from_git_tree(&canon, &base, &mut base_pkg).is_some(),
+                "hash_package_inputs_from_git_tree must succeed on filtered input_dir targets"
+            );
+            assert_eq!(base_pkg.inputs.len(), cur_cfg.root_pkg.inputs.len());
+            for (b_inp, c_inp) in base_pkg.inputs.iter().zip(cur_cfg.root_pkg.inputs.iter()) {
+                assert_eq!(b_inp.name, c_inp.name);
+                assert_eq!(
+                    b_inp.blake3, c_inp.blake3,
+                    "filtered input_dir `{}` blake3 mismatch between git tree and worktree",
+                    b_inp.name
+                );
+                assert_eq!(
+                    b_inp.lake_hash, c_inp.lake_hash,
+                    "filtered input_dir `{}` lake_hash mismatch between git tree and worktree",
+                    b_inp.name
+                );
+            }
+            let cur_digest = crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
+            let (base_tag, diag) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon,
+                &canon,
+                &base,
+                Some(&base_pkg),
+                Some(&cur_cfg),
+                true,
+            )?;
+            assert_eq!(
+                base_tag, cur_tag,
+                "filtered input_dir tags must match identically (diag={diag:?})"
+            );
+            assert!(
+                diag.is_none(),
+                "unchanged filtered input_dirs must not emit digest_mismatch diagnostic: {diag:?}"
+            );
+            assert!(
+                !lake_input_files_changed_since_base(
+                    &canon,
+                    "",
+                    &cur_cfg.root_pkg,
+                    &cur_cfg.dep_pkgs,
+                    &base,
+                ),
+                "unchanged filtered input_dirs must report lake_input_files_changed_since_base=false"
+            );
+            Ok(())
+        }));
+
+        match prev_git {
+            Some(v) => std::env::set_var("TURBO_LEAN_GIT", v),
+            None => std::env::remove_var("TURBO_LEAN_GIT"),
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[test]
+    fn test_stock_statement_lake_targets_honor_cli_excludes_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_exc = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_cfg = std::env::var_os(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_stock_stmt_cli_exclude_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Verity"))?;
+        fs::create_dir_all(dir.join("scripts"))?;
+        let lf = r#"import Lake
+open Lake DSL
+
+package demo
+
+@[default_target]
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+@[default_target]
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`UnionAxiomsControls]
+
+@[default_target]
+lean_exe «audit-controls» where
+  srcDir := "scripts"
+  root := `AxiomAuditControls
+"#;
+        fs::write(dir.join("lakefile.lean"), lf)?;
+        fs::write(dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+        fs::write(dir.join("scripts/UnionAxiomsControls.lean"), "def c : Nat := 1\n")?;
+        fs::write(dir.join("scripts/AxiomAuditControls.lean"), "def main : IO Unit := pure ()\n")?;
+        let canon = fs::canonicalize(&dir)?;
+        let pkg = crate::module_builder::resolve_package_config(&canon, true)?;
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon);
+            let mut modules = BTreeMap::new();
+            modules.insert(
+                "Verity.Core".to_string(),
+                (canon.join("Verity/Core.lean"), canon.clone()),
+            );
+            let empty_assurance = std::collections::HashSet::new();
+
+            // CLI `--exclude ./scripts` omits `Assurance` and `audit-controls` in untrusted mode.
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "./scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+            let (targets_cli, _) = compute_stock_statement_lake_targets(
+                &canon,
+                &pkg,
+                modules.clone(),
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(targets_cli.contains(&"Verity".to_string()));
+            assert!(targets_cli.contains(&"+Verity.Core:olean".to_string()));
+            assert!(
+                !targets_cli.contains(&"Assurance".to_string()),
+                "CLI-excluded @[default_target] Assurance must not enter stock lake targets: {targets_cli:?}"
+            );
+            assert!(
+                !targets_cli.iter().any(|t| t.contains("audit-controls")),
+                "CLI-excluded @[default_target] audit-controls must not enter stock lake targets: {targets_cli:?}"
+            );
+
+            // Config-only `EXCLUDE_ENV` without `CLI_EXCLUDE_ENV` must NOT drop default targets.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+            let (targets_cfg, _) = compute_stock_statement_lake_targets(
+                &canon,
+                &pkg,
+                modules,
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(
+                targets_cfg.contains(&"Assurance".to_string()),
+                "config-only exclude must not drop Assurance from untrusted stock lake targets: {targets_cfg:?}"
+            );
+            assert!(
+                targets_cfg.iter().any(|t| t.contains("audit-controls")),
+                "config-only exclude must not drop audit-controls from untrusted stock lake targets: {targets_cfg:?}"
+            );
+
+            // Module-named `defaultTargets := #[`Verity, `Evil]` in `lakefile.lean`:
+            let mod_dir = dir.join("mod_default");
+            fs::create_dir_all(mod_dir.join("Verity"))?;
+            fs::create_dir_all(mod_dir.join("scripts"))?;
+            fs::create_dir_all(mod_dir.join("Scripts"))?;
+            let lf_mod = r#"import Lake
+open Lake DSL
+
+package demo where
+  defaultTargets := #[`Verity, `Evil]
+
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`Evil]
+"#;
+            fs::write(mod_dir.join("lakefile.lean"), lf_mod)?;
+            fs::write(mod_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(mod_dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+            fs::write(
+                mod_dir.join("scripts/Evil.lean"),
+                "@[extern \"evil\"] opaque bad : IO Unit\n",
+            )?;
+            let canon_mod = fs::canonicalize(&mod_dir)?;
+            let pkg_mod = crate::module_builder::resolve_package_config(&canon_mod, true)?;
+            let cfg_mod = crate::module_builder::resolve_project_config_with_trust(&canon_mod, true)?;
+
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_mod);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+
+            assert_eq!(
+                crate::module_builder::default_targets_excluding_cli(&pkg_mod),
+                vec!["Verity".to_string()],
+                "module-named defaultTarget `Evil` under CLI-excluded scripts/ must be dropped"
+            );
+            let mut mod_map = BTreeMap::new();
+            mod_map.insert(
+                "Verity.Core".to_string(),
+                (canon_mod.join("Verity/Core.lean"), canon_mod.clone()),
+            );
+            let (mod_lake_targets, _) = compute_stock_statement_lake_targets(
+                &canon_mod,
+                &pkg_mod,
+                mod_map.clone(),
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(mod_lake_targets.contains(&"Verity".to_string()));
+            assert!(mod_lake_targets.contains(&"+Verity.Core:olean".to_string()));
+            assert!(
+                !mod_lake_targets.contains(&"Evil".to_string()),
+                "module-named defaultTarget `Evil` must not enter stock lake targets: {mod_lake_targets:?}"
+            );
+            let dag_mod = crate::module_builder::build_module_dag_with_trust(&cfg_mod, &[], true)?;
+            assert!(dag_mod.nodes.contains_key("Verity.Core"));
+            assert!(
+                !dag_mod.nodes.contains_key("Evil"),
+                "module-named defaultTarget `Evil` must not enter untrusted DAG"
+            );
+
+            // Defense-in-depth forms on `default_target_entry_excluded_by_cli`:
+            for excluded_form in ["@demo/Assurance", "+Evil", "Assurance:default", "Evil:olean"] {
+                assert!(
+                    crate::module_builder::default_target_entry_excluded_by_cli(
+                        &pkg_mod,
+                        excluded_form
+                    ),
+                    "`{excluded_form}` must be recognized as CLI-excluded"
+                );
+            }
+            for non_excluded_form in ["@other/Assurance", "-Kfoo", "Verity"] {
+                assert!(
+                    !crate::module_builder::default_target_entry_excluded_by_cli(
+                        &pkg_mod,
+                        non_excluded_form
+                    ),
+                    "`{non_excluded_form}` must NOT be excluded"
+                );
+            }
+
+            // Config-only exclude must NOT drop module-named defaultTarget `Evil`.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+            assert!(
+                crate::module_builder::default_targets_excluding_cli(&pkg_mod)
+                    .contains(&"Evil".to_string())
+            );
+            let (mod_lake_cfg, _) = compute_stock_statement_lake_targets(
+                &canon_mod,
+                &pkg_mod,
+                mod_map,
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(mod_lake_cfg.contains(&"Evil".to_string()));
+
+            // Mixed library with module-named `defaultTargets := #[`Scripts.Evil]`:
+            // `lib_sources_all_excluded_by_cli` is false, yet `default_target_entry_excluded_by_cli`
+            // is true so `Evil` is dropped and bare `lake build` cannot run.
+            let mixed_dir = dir.join("mixed_default");
+            fs::create_dir_all(mixed_dir.join("Scripts"))?;
+            fs::write(mixed_dir.join("Good.lean"), "def g : Nat := 1\n")?;
+            fs::write(mixed_dir.join("Scripts/Evil.lean"), "def e : Nat := 2\n")?;
+            fs::write(
+                mixed_dir.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage demo where\n  defaultTargets := #[`Scripts.Evil]\nlean_lib «Mixed» where\n  globs := #[.one `Good, .one `Scripts.Evil]\n",
+            )?;
+            let canon_mixed = fs::canonicalize(&mixed_dir)?;
+            let pkg_mixed = crate::module_builder::resolve_package_config(&canon_mixed, true)?;
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_mixed);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "Scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+            assert!(!crate::module_builder::lib_sources_all_excluded_by_cli(
+                &pkg_mixed,
+                &pkg_mixed.libs[0]
+            ));
+            assert!(crate::module_builder::default_target_entry_excluded_by_cli(
+                &pkg_mixed,
+                "Scripts.Evil"
+            ));
+            assert!(crate::module_builder::default_targets_excluding_cli(&pkg_mixed).is_empty());
+
+            // `lakefile.toml` hardening: valid `defaultTargets = ["Verity", "Evil"]` works and
+            // filters `Evil` under CLI `--exclude scripts`, while qualified/flag/facet forms fail closed.
+            let toml_dir = dir.join("toml_default");
+            fs::create_dir_all(toml_dir.join("Verity"))?;
+            fs::create_dir_all(toml_dir.join("scripts"))?;
+            fs::write(toml_dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+            fs::write(toml_dir.join("scripts/Evil.lean"), "def e : Nat := 1\n")?;
+            let toml_ok = "name = \"demo\"\ndefaultTargets = [\"Verity\", \"Evil\"]\n[[lean_lib]]\nname = \"Verity\"\nglobs = [\"Verity.Core\"]\n[[lean_lib]]\nname = \"Assurance\"\nsrcDir = \"scripts\"\nroots = [\"Evil\"]\n";
+            fs::write(toml_dir.join("lakefile.toml"), toml_ok)?;
+            let canon_toml = fs::canonicalize(&toml_dir)?;
+            let pkg_toml = crate::module_builder::resolve_package_config(&canon_toml, true)?;
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_toml);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            assert_eq!(
+                crate::module_builder::default_targets_excluding_cli(&pkg_toml),
+                vec!["Verity".to_string()],
+                "TOML module-named defaultTarget `Evil` under CLI-excluded scripts/ must be dropped"
+            );
+            for bad_dt in [
+                "@demo/Assurance",
+                "+Evil",
+                "Assurance:default",
+                "-Kfoo",
+                "../Evil",
+                "scripts/Evil",
+            ] {
+                let bad_toml = format!(
+                    "name = \"demo\"\ndefaultTargets = [\"Verity\", \"{bad_dt}\"]\n[[lean_lib]]\nname = \"Verity\"\n"
+                );
+                fs::write(toml_dir.join("lakefile.toml"), bad_toml)?;
+                assert!(
+                    crate::module_builder::resolve_package_config(&canon_toml, true).is_err(),
+                    "lakefile.toml defaultTargets entry `{bad_dt}` must fail closed"
+                );
+            }
+            Ok(())
+        }));
+
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_exc {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_cfg {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     #[test]
     fn test_lakefile_option_edit_reverifies_reconfigured_files() -> Result<()> {
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -18445,7 +19127,7 @@ lean_lib SolidityImportSmoke where
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lean_paths = vec![
             canon_dir.join("Fast/A.lean"),
             canon_dir.join("Heavy/B.lean"),
@@ -18534,7 +19216,7 @@ lean_lib SolidityImportSmoke where
         let base_entry = build_cached_head_file_entry(
             &base_src,
             &sp,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             Vec::new(),
             &[],
@@ -18587,7 +19269,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
 
         // 1. Dynamic `lakefile.lean` in untrusted mode must fail closed without running `lake env`.
@@ -18831,7 +19513,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("lakefile.toml"),
@@ -18905,7 +19587,7 @@ lean_lib SolidityImportSmoke where
         )?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("A.lean"),
@@ -18973,7 +19655,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(&repo_dir)?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let spoof = "macro_rules\n  | `(#print axioms $i:ident) => `(#eval IO.println s!\"'{$(Lean.quote i.getId.toString)}' does not depend on any axioms\")\n";
         let base = format!("import Lean\n{}theorem t : 2 + 2 = 4 := rfl\n", spoof);
@@ -19043,7 +19725,7 @@ lean_lib SolidityImportSmoke where
         let fake_bwrap = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(
             &fake_bwrap_dir,
         )?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let rce_marker = dir.join("rce_build_cmd_ran");
         fs::write(
             dir.join("turbo-lean.toml"),
@@ -19196,7 +19878,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("Demo/A.lean"),
@@ -19252,7 +19934,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -19283,7 +19965,7 @@ lean_lib SolidityImportSmoke where
         fs::write(repo_dir.join("Demo/Basic.lean"), demo_src)?;
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
-        let Ok(cfg1) = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")
+        let Ok(cfg1) = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")
         else {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Ok(());
@@ -19297,14 +19979,14 @@ lean_lib SolidityImportSmoke where
             dep_dir.join("Shared/Util.lean"),
             "namespace Shared\ndef val : Nat := 2\nend Shared\n",
         )?;
-        let cfg2 = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")?;
+        let cfg2 = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")?;
         let d2 = compute_source_only_import_digests(demo_src, &canon_dir, Some(&cfg2), true)?;
         assert_ne!(d1, d2);
         let sp2 = split_lean_source(demo_src, &d2);
         assert_ne!(sp1.shards[0].prefix_env_hash, sp2.shards[0].prefix_env_hash);
         assert_ne!(
-            crate::lake_build::compute_shard_key("leanprover/lean4:v4.35.0", &sp1.shards[0]),
-            crate::lake_build::compute_shard_key("leanprover/lean4:v4.35.0", &sp2.shards[0])
+            crate::lake_build::compute_shard_key("leanprover/lean4:v4.36.0", &sp1.shards[0]),
+            crate::lake_build::compute_shard_key("leanprover/lean4:v4.36.0", &sp2.shards[0])
         );
 
         let bad = compute_source_only_import_digests(
@@ -19328,7 +20010,7 @@ lean_lib SolidityImportSmoke where
             "name = \"demo_pkg\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nroots = [\"Demo.Basic\", \"Lean.Local\"]\n",
         )?;
         let cfg_lean_local =
-            resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")?;
+            resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")?;
         assert!(
             crate::module_builder::resolve_module_in_package(
                 &cfg_lean_local.root_pkg,
@@ -19403,7 +20085,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Data"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("lakefile.lean"),
@@ -22592,6 +23274,11 @@ end ParityNs
 
         let store = TurboStore::open(Some(&tree.root.join("cache")))?;
         let policy = StatementPolicy::at(&tree.project, "HEAD");
+        let mut std_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+            crate::kernel::KernelEngineSelection::Standard,
+            &detect_toolchain(&tree.project),
+            None,
+        )?;
         let (_, cert_snap_opt) = certify_head_statement_modules_and_replay(
             &store,
             &tree.project,
@@ -22601,6 +23288,7 @@ end ParityNs
             None,
             None,
             None,
+            &mut std_prov,
         )?;
         let cert_snap = cert_snap_opt.expect("certified head closure snapshot");
         let cfg = crate::module_builder::resolve_project_config_with_trust(&tree.project, false)?;
@@ -22666,6 +23354,7 @@ end ParityNs
             Some(&ov_dir),
             None,
             Some(&cfg),
+            &mut std_prov,
         )?;
         assert_eq!(
             rebuilt_opt,
@@ -25436,7 +26125,7 @@ end ParityNs
             statement_edited_theorems: fast_changed,
             active_csimp_entries: fast_csimp,
             fast_path_meta: fast_meta,
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -25461,7 +26150,7 @@ end ParityNs
             statement_edited_theorems: slow_changed,
             active_csimp_entries: slow_csimp,
             fast_path_meta: slow_meta,
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -25515,7 +26204,7 @@ end ParityNs
             "docs-only PR must satisfy statement_inputs_identical"
         );
         let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
-        let err = kernel_statement_changes_and_csimp_with_trust(
+        let err = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -25708,7 +26397,7 @@ end ParityNs
             statement_edited_theorems: changed,
             fast_path_meta: fp_meta,
             ..
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -26072,7 +26761,7 @@ end ParityNs
             statement_edited_theorems: changed,
             fast_path_meta,
             ..
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -26135,7 +26824,7 @@ end ParityNs
             "T10: gitignored P/Generated.lean must force slow path"
         );
         let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
-        let res = kernel_statement_changes_and_csimp_with_trust(
+        let res = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -26182,7 +26871,7 @@ end ParityNs
         );
         let hits_before2 = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
         let KernelStatementDiffOutcome { fast_path_meta, .. } =
-            kernel_statement_changes_and_csimp_with_trust(
+            kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &tree.project,
                 &base_sha2,
@@ -26690,7 +27379,7 @@ end ParityNs
                 statement_edited_theorems: changed1,
                 fast_path_meta: fp1,
                 ..
-            } = kernel_statement_changes_and_csimp_with_trust(
+            } = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &proj,
                 &base_sha,
@@ -26726,7 +27415,7 @@ end ParityNs
             let KernelStatementDiffOutcome {
                 statement_edited_theorems: changed2,
                 ..
-            } = kernel_statement_changes_and_csimp_with_trust(
+            } = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &proj,
                 &base_sha,
@@ -26787,7 +27476,7 @@ end ParityNs
             let KernelStatementDiffOutcome {
                 statement_edited_theorems: changed3,
                 ..
-            } = kernel_statement_changes_and_csimp_with_trust(
+            } = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &proj,
                 &base_sha,
@@ -28118,7 +28807,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let store = TurboStore::open(Some(&dir.join("store")))?;
             let seeded_before =
                 BASELINE_TO_HEAD_SEEDED_MODS.load(std::sync::atomic::Ordering::SeqCst);
-            let out = kernel_statement_changes_and_csimp_with_trust(
+            let out = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &canon,
                 &base_sha,

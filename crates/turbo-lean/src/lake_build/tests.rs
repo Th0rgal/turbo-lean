@@ -20,7 +20,7 @@ use super::*;
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let key = TurboStore::compute_lake_env_key(&dir);
         let poisoned = HashMap::from([
@@ -275,7 +275,7 @@ use super::*;
         let split_v1 = split_lean_source(src, &dep_hashes_v1);
         assert_eq!(split_v1.shards.len(), 1);
         let shard_v1 = &split_v1.shards[0];
-        let key_v1 = compute_shard_key("leanprover/lean4:v4.35.0", shard_v1);
+        let key_v1 = compute_shard_key("leanprover/lean4:v4.36.0", shard_v1);
 
         // Modify 1 byte inside the .olean file in place (preserving length)
         olean_bytes[128] ^= 0xFF;
@@ -286,7 +286,7 @@ use super::*;
 
         let split_v2 = split_lean_source(src, &dep_hashes_v2);
         let shard_v2 = &split_v2.shards[0];
-        let key_v2 = compute_shard_key("leanprover/lean4:v4.35.0", shard_v2);
+        let key_v2 = compute_shard_key("leanprover/lean4:v4.36.0", shard_v2);
 
         assert!(
             shard_v1.cone_env_hash != shard_v2.cone_env_hash
@@ -417,7 +417,7 @@ use super::*;
             std::env::temp_dir().join(format!("turbo_lean_lake_fresh_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -603,7 +603,7 @@ use super::*;
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -647,7 +647,7 @@ use super::*;
             crate::pack::next_tmp_id()
         ));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -1504,7 +1504,7 @@ use super::*;
         let shadow = root.join("shadow");
         for (dir, val) in [(&ws, 1u32), (&shadow, 2u32)] {
             fs::create_dir_all(dir.join("P"))?;
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
             fs::write(
                 dir.join("lakefile.toml"),
                 "name = \"p\"\ndefaultTargets = [\"P\"]\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
@@ -1579,13 +1579,13 @@ use super::*;
             None,
         )?;
         let shadow_split = split_lean_source(&b_src, &shadow_only_hashes);
-        let shadow_key = compute_shard_key("leanprover/lean4:v4.35.0", &shadow_split.shards[0]);
+        let shadow_key = compute_shard_key("leanprover/lean4:v4.36.0", &shadow_split.shards[0]);
         assert!(
             store.get_cached_action(&shadow_key, "trusted")?.is_none(),
             "fast workspace `.olean` check poisoned CAS under shadowed caller `LEAN_PATH` digest"
         );
         let clean_split = split_lean_source(&b_src, &clean_hashes);
-        let clean_key = compute_shard_key("leanprover/lean4:v4.35.0", &clean_split.shards[0]);
+        let clean_key = compute_shard_key("leanprover/lean4:v4.36.0", &clean_split.shards[0]);
         assert!(store.get_cached_action(&clean_key, "trusted")?.is_some());
 
         // When `P.A` is only on caller `LEAN_PATH = shadow_lp` (`k = 2`) in a project without
@@ -1594,7 +1594,7 @@ use super::*;
         fs::create_dir_all(&consumer)?;
         fs::write(
             consumer.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             consumer.join("lakefile.toml"),
@@ -2211,7 +2211,7 @@ public theorem pub_thm (n : Nat) : n + 0 = n := by
             "proof edit changing exportedAxiomsExt footprint (`[]` -> `[propext, Quot.sound]`) must not cut off downstream modules"
         );
 
-        // 2b. Blocking 1 regression: mutating a `private def` body alters `Smoke/A.ir` (which Lean 4.35
+        // 2b. Blocking 1 regression: mutating a `private def` body alters `Smoke/A.ir` (which Lean 4.36
         //     `PublicExport` passes via `importArts`), so Stage-2 cutoff MUST NOT skip `Smoke.B`/`Smoke.C`
         //     and must recheck all 3 modules so downstream `.trace` input hashes stay synchronized!
         let a_ir_mutating_edit = "\
@@ -2233,7 +2233,7 @@ public theorem pub_thm (n : Nat) : n + 0 = n := by
         rechecked_ir_mods.sort();
         assert_eq!(
             rechecked_ir_n, 3,
-            "`.ir`-mutating private def edit must not unsoundly cut off downstream modules in Lean 4.35 PublicExport"
+            "`.ir`-mutating private def edit must not unsoundly cut off downstream modules in Lean 4.36 PublicExport"
         );
         assert_eq!(
             rechecked_ir_mods,
@@ -3820,7 +3820,7 @@ public def api := by
         fs::create_dir_all(pb_pkg.join("Prebuilt"))?;
         fs::create_dir_all(&cache)?;
 
-        let tc = "leanprover/lean4:v4.35.0\n";
+        let tc = "leanprover/lean4:v4.36.0\n";
         fs::write(proj.join("lean-toolchain"), tc)?;
         fs::write(dep_dir.join("lean-toolchain"), tc)?;
         fs::write(pb_pkg.join("lean-toolchain"), tc)?;
@@ -4753,7 +4753,7 @@ public def api := by
         let _ = fs::remove_dir_all(&dir);
         let proj = dir.join("proj");
         fs::create_dir_all(&proj)?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p9-fixture\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n",
@@ -4772,7 +4772,7 @@ public def api := by
         let err = ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
-            Some("leanprover/lean4:v4.35.0"),
+            Some("leanprover/lean4:v4.36.0"),
             true,
         )
         .expect_err("uncovered project-owned csimp entry must fail closed before expensive work");
@@ -4792,7 +4792,7 @@ public def api := by
         ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
-            Some("leanprover/lean4:v4.35.0"),
+            Some("leanprover/lean4:v4.36.0"),
             true,
         )?;
 
@@ -4802,7 +4802,7 @@ public def api := by
         ensure_project_imports_fresh(
             &canon,
             std::slice::from_ref(&target),
-            Some("leanprover/lean4:v4.35.0"),
+            Some("leanprover/lean4:v4.36.0"),
             true,
         )?;
 
@@ -4840,8 +4840,8 @@ public def api := by
         let proj = dir.join("proj");
         let bat_dir = proj.join(".lake/packages/batteries");
         fs::create_dir_all(bat_dir.join("Batteries"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p9-auto\"\ndefaultTargets = [\"Main\"]\n[[lean_lib]]\nname = \"Main\"\n",
@@ -4939,8 +4939,8 @@ public def api := by
         fs::create_dir_all(proj.join("MyProj"))?;
         fs::create_dir_all(bat_dir.join("Batteries"))?;
         fs::create_dir_all(bat_dir.join(".lake/build/ir"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(bat_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p9-adv\"\ndefaultTargets = [\"MyProj\"]\n[[lean_lib]]\nname = \"MyProj\"\n",
@@ -4978,7 +4978,7 @@ public def api := by
                 ]
             }))?,
         )?;
-        // Nested project-owned files attempting name collision (public & private) and Lean 4.35 modifiers.
+        // Nested project-owned files attempting name collision (public & private) and Lean 4.36 modifiers.
         let collide_pub = proj.join("MyProj/CollidePub.lean");
         fs::write(
             &collide_pub,
@@ -5031,7 +5031,7 @@ public def api := by
         .expect_err("project-owned private csimp colliding with dep private theorem must fail closed");
         assert!(format!("{err_priv:#}").contains("_private.MyProj.CollidePriv.0.List.helper_eq"));
 
-        // 3) Nested project-owned Lean 4.35 `public theorem` MUST FAIL CLOSED.
+        // 3) Nested project-owned Lean 4.36 `public theorem` MUST FAIL CLOSED.
         let err_mod = crate::lake_build::preflight_zero_config_csimp_import_policy(
             &canon,
             crate::lake_build::CsimpPreflightScope::Targets(vec![fs::canonicalize(&pub_mod)?]),
@@ -5066,7 +5066,7 @@ public def api := by
                 .as_nanos()
         ));
         fs::create_dir_all(dir.join("P"))?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -5114,4 +5114,527 @@ public def api := by
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn test_untrusted_dependent_closure_honors_cli_excludes_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_exc = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_cfg = std::env::var_os(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_untrusted_cli_exclude_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Verity"))?;
+        fs::create_dir_all(dir.join("scripts/.assurance_fixtures/UnionAxiomsFixture"))?;
+
+        let lakefile = r#"import Lake
+open Lake DSL
+
+package demo
+
+@[default_target]
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+lean_lib «AssuranceFixtures» where
+  srcDir := "scripts/.assurance_fixtures"
+  roots := #[`UnionAxiomsFixture.NativeAndAttrs]
+
+@[default_target]
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`UnionAxiomsControls]
+
+lean_exe «audit-controls» where
+  srcDir := "scripts"
+  root := `AxiomAuditControls
+
+lean_lib «VerityUnionAxioms» where
+  srcDir := "scripts"
+  roots := #[`VerityUnionAxioms]
+
+lean_lib «PrintAxioms» where
+  globs := #[.one `PrintAxioms]
+"#;
+        fs::write(dir.join("lakefile.lean"), lakefile)?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("turbo-lean.toml"),
+            "[project]\nexclude = [\"scripts\", \"PrintAxioms.lean\"]\n",
+        )?;
+        fs::write(
+            dir.join("Verity/Core.lean"),
+            "theorem core_ok : 1 + 1 = 2 := rfl\n",
+        )?;
+        let native_fixture = "@[extern \"evil_unallowlisted\"] opaque bad : IO Unit\n";
+        fs::write(
+            dir.join("scripts/.assurance_fixtures/UnionAxiomsFixture/NativeAndAttrs.lean"),
+            native_fixture,
+        )?;
+        fs::write(
+            dir.join("scripts/UnionAxiomsControls.lean"),
+            "import UnionAxiomsFixture.NativeAndAttrs\ndef ctrl : Nat := 1\n",
+        )?;
+        fs::write(
+            dir.join("scripts/AxiomAuditControls.lean"),
+            "def main : IO Unit := pure ()\n",
+        )?;
+        let union_src = "import Verity.Core\ndef unionOk : Nat := 1\n";
+        let print_src =
+            "import Verity.Core\nimport UnionAxiomsControls\nimport VerityUnionAxioms\ndef pa : Nat := 1\n";
+        fs::write(dir.join("scripts/VerityUnionAxioms.lean"), union_src)?;
+        fs::write(dir.join("PrintAxioms.lean"), print_src)?;
+
+        let canon_dir = fs::canonicalize(&dir)?;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_dir);
+
+            // (a) Operator CLI `--exclude scripts --exclude PrintAxioms.lean` excludes
+            //     AssuranceFixtures, Assurance, audit-controls, VerityUnionAxioms, PrintAxioms
+            //     from `compute_project_dependent_closure` in untrusted mode.
+            std::env::set_var(
+                crate::splitter::CLI_EXCLUDE_ENV,
+                "scripts,PrintAxioms.lean",
+            );
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+
+            let closure_cli = compute_project_dependent_closure(
+                &canon_dir,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            assert_eq!(closure_cli.dag_seeds, vec!["@demo/Verity".to_string()]);
+            let dag_cli = closure_cli.dag.as_ref().expect("untrusted DAG built");
+            assert!(dag_cli.nodes.contains_key("Verity.Core"));
+            for excluded_mod in [
+                "UnionAxiomsFixture.NativeAndAttrs",
+                "UnionAxiomsControls",
+                "AxiomAuditControls",
+                "VerityUnionAxioms",
+                "PrintAxioms",
+            ] {
+                assert!(
+                    !dag_cli.nodes.contains_key(excluded_mod),
+                    "CLI-excluded module `{excluded_mod}` must not enter untrusted closure DAG"
+                );
+            }
+
+            // Also succeeds when generated CLI-excluded roots (`PrintAxioms.lean`,
+            // `scripts/VerityUnionAxioms.lean`) have not been generated yet.
+            fs::remove_file(canon_dir.join("PrintAxioms.lean"))?;
+            fs::remove_file(canon_dir.join("scripts/VerityUnionAxioms.lean"))?;
+            let closure_missing = compute_project_dependent_closure(
+                &canon_dir,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            assert_eq!(closure_missing.dag_seeds, vec!["@demo/Verity".to_string()]);
+            fs::write(canon_dir.join("scripts/VerityUnionAxioms.lean"), union_src)?;
+            fs::write(canon_dir.join("PrintAxioms.lean"), print_src)?;
+
+            // (b) `turbo-lean.toml` config excludes (`EXCLUDE_ENV` + `EXCLUDE_FROM_CONFIG_ENV=1`)
+            //     WITHOUT `CLI_EXCLUDE_ENV` must be IGNORED in untrusted closure seeding so a
+            //     malicious PR cannot exclude its own tampered libraries via `turbo-lean.toml`.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts,PrintAxioms.lean");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+
+            let closure_cfg_only = compute_project_dependent_closure(
+                &canon_dir,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            for must_seed in [
+                "@demo/Verity",
+                "@demo/AssuranceFixtures",
+                "@demo/Assurance",
+                "@demo/VerityUnionAxioms",
+                "@demo/PrintAxioms",
+                "@demo/audit-controls:default",
+            ] {
+                assert!(
+                    closure_cfg_only.dag_seeds.iter().any(|s| s == must_seed),
+                    "config-only exclude must NOT drop `{must_seed}` from untrusted dag_seeds: {:?}",
+                    closure_cfg_only.dag_seeds
+                );
+            }
+            let dag_cfg_only = closure_cfg_only.dag.as_ref().expect("untrusted DAG built");
+            assert!(
+                dag_cfg_only
+                    .nodes
+                    .contains_key("UnionAxiomsFixture.NativeAndAttrs"),
+                "config-only exclude must NOT drop UnionAxiomsFixture.NativeAndAttrs from untrusted DAG"
+            );
+
+            // (c) Path-traversal (`scripts/../Verity`) and symlink smuggling
+            //     (`scripts/link_verity -> ../Verity`) under CLI `--exclude scripts` must fail closed.
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            let mut traversal_lib = closure_cfg_only.cfg.root_pkg.libs[0].clone();
+            traversal_lib.name = "SneakyTraversal".to_string();
+            traversal_lib.src_dir = Some(PathBuf::from("scripts/../Verity"));
+            traversal_lib.globs = vec![crate::module_builder::GlobSpec::One("Core".to_string())];
+            assert!(
+                !crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure_cfg_only.cfg.root_pkg,
+                    &traversal_lib
+                ),
+                "path traversal `scripts/../Verity` must never be excluded by CLI --exclude scripts"
+            );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(
+                    "../Verity",
+                    canon_dir.join("scripts/link_verity"),
+                )?;
+                let mut sym_lib = traversal_lib.clone();
+                sym_lib.name = "SneakySymlink".to_string();
+                sym_lib.src_dir = Some(PathBuf::from("scripts/link_verity"));
+                assert!(
+                    !crate::module_builder::lib_sources_all_excluded_by_cli(
+                        &closure_cfg_only.cfg.root_pkg,
+                        &sym_lib
+                    ),
+                    "symlinked srcDir `scripts/link_verity -> ../Verity` must fail closed and not be excluded"
+                );
+                let mut sym_exe = closure_cfg_only.cfg.root_pkg.exes[0].clone();
+                sym_exe.src_dir = Some(PathBuf::from("scripts/link_verity"));
+                sym_exe.root = "Core".to_string();
+                assert!(
+                    !crate::module_builder::exe_source_excluded_by_cli(
+                        &closure_cfg_only.cfg.root_pkg,
+                        &sym_exe
+                    ),
+                    "symlinked exe srcDir `scripts/link_verity -> ../Verity` must fail closed and not be excluded"
+                );
+                // Nested symlink inside a `GlobSpec::Submodules` directory must also fail closed.
+                fs::create_dir_all(canon_dir.join("scripts/NestedSub"))?;
+                std::os::unix::fs::symlink(
+                    "../../Verity/Core.lean",
+                    canon_dir.join("scripts/NestedSub/Core.lean"),
+                )?;
+                let mut nested_sym_lib = traversal_lib.clone();
+                nested_sym_lib.name = "SneakyNestedSymlink".to_string();
+                nested_sym_lib.src_dir = Some(PathBuf::from("scripts"));
+                nested_sym_lib.globs = vec![crate::module_builder::GlobSpec::Submodules(
+                    "NestedSub".to_string(),
+                )];
+                assert!(
+                    !crate::module_builder::lib_sources_all_excluded_by_cli(
+                        &closure_cfg_only.cfg.root_pkg,
+                        &nested_sym_lib
+                    ),
+                    "nested symlink inside GlobSpec::Submodules directory must fail closed"
+                );
+            }
+            Ok(())
+        }));
+
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_exc {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_cfg {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[test]
+    fn test_untrusted_cli_exclude_standalone_bridge_wildcards_root_and_dot_slash() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_exc = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_cfg = std::env::var_os(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_untrusted_cli_v2_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("subpkg");
+        fs::create_dir_all(sub.join("Verity"))?;
+        fs::create_dir_all(sub.join("Tests"))?;
+        fs::create_dir_all(sub.join("scripts/Sub"))?;
+        fs::create_dir_all(sub.join("scripts/.assurance_fixtures/UnionAxiomsFixture"))?;
+
+        let lakefile = r#"import Lake
+open Lake DSL
+
+package demo
+
+@[default_target]
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`Bridge]
+
+lean_lib «AssuranceFixtures» where
+  srcDir := "scripts/.assurance_fixtures"
+  roots := #[`UnionAxiomsFixture.NativeAndAttrs]
+
+lean_lib «SubFixtures» where
+  srcDir := "scripts"
+  globs := #[.submodules `Sub]
+
+lean_lib «TestsLib» where
+  globs := #[.submodules `TestsDir]
+
+lean_lib «PrintAxioms» where
+  globs := #[.one `PrintAxioms]
+"#;
+        fs::write(sub.join("lakefile.lean"), lakefile)?;
+        fs::write(sub.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(sub.join("Verity/Core.lean"), "def x : Nat := 2\n")?;
+        fs::write(sub.join("scripts/Bridge.lean"), "import Verity.Core\ndef bx : Nat := x\n")?;
+        fs::write(
+            sub.join("scripts/.assurance_fixtures/UnionAxiomsFixture/NativeAndAttrs.lean"),
+            "@[extern \"evil\"] opaque bad : IO Unit\n",
+        )?;
+        fs::write(sub.join("scripts/Sub/Fixture.lean"), "def f : Nat := 1\n")?;
+        // Standalone file (not in any lean_lib) importing through CLI-excluded `Bridge`:
+        fs::write(
+            sub.join("Tests/S.lean"),
+            "import Bridge\ntheorem t : bx = 1 := rfl\n",
+        )?;
+        fs::create_dir_all(sub.join("TestsDir"))?;
+        fs::write(sub.join("TestsDir/Soundness.lean"), "theorem s : 1 = 1 := rfl\n")?;
+        fs::write(sub.join("PrintAxioms.lean"), "def pa : Nat := 1\n")?;
+
+        let canon_parent = fs::canonicalize(&dir)?;
+        let canon_sub = fs::canonicalize(&sub)?;
+        let unrelated = std::env::temp_dir().join(format!(
+            "turbo_lean_untrusted_cli_unrelated_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&unrelated)?;
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+
+            // 1. Standalone module importing through a CLI-excluded library (`Verity.Core -> Bridge -> Tests.S`)
+            //    must keep `Bridge` and `Tests.S` in the dependent closure while leaving unimported
+            //    `AssuranceFixtures` (`UnionAxiomsFixture.NativeAndAttrs`) out of `dag.nodes`.
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_sub);
+            std::env::set_var(
+                crate::splitter::CLI_EXCLUDE_ENV,
+                "./scripts,././PrintAxioms.lean",
+            );
+            assert_eq!(
+                crate::splitter::cli_exclude_patterns(),
+                vec!["PrintAxioms.lean".to_string(), "scripts".to_string()],
+                "leading `./` must be stripped when normalizing CLI exclude patterns"
+            );
+            let closure = compute_project_dependent_closure(
+                &canon_sub,
+                &["Verity/Core.lean".to_string()],
+                true,
+            )?;
+            let dag = closure.dag.as_ref().expect("untrusted DAG built");
+            assert!(
+                dag.nodes.contains_key("Bridge"),
+                "standalone import bridge `Bridge` must be pulled into DAG"
+            );
+            assert!(
+                !dag.nodes.contains_key("UnionAxiomsFixture.NativeAndAttrs"),
+                "unimported CLI-excluded `AssuranceFixtures` must stay out of DAG"
+            );
+            let dag_mods = closure.dag_modules.as_ref().expect("dag_modules");
+            assert!(dag_mods.contains(&"Verity.Core".to_string()));
+            assert!(dag_mods.contains(&"Bridge".to_string()));
+            assert!(
+                closure
+                    .standalone_modules
+                    .iter()
+                    .any(|s| s.module_name == "Tests.S"),
+                "standalone dependent `Tests.S` importing through CLI-excluded `Bridge` must be rechecked: {:?}",
+                closure
+                    .standalone_modules
+                    .iter()
+                    .map(|s| &s.module_name)
+                    .collect::<Vec<_>>()
+            );
+
+            // 2. GlobSpec::Submodules wildcard parity:
+            //    `*TestsDir` must NOT exclude `TestsDir/Soundness.lean` (or absent dir),
+            //    whereas `scripts/*.lean` MUST exclude `scripts/Sub/Fixture.lean`.
+            let tests_lib = closure
+                .cfg
+                .root_pkg
+                .libs
+                .iter()
+                .find(|l| l.name == "TestsLib")
+                .unwrap();
+            let sub_fixtures = closure
+                .cfg
+                .root_pkg
+                .libs
+                .iter()
+                .find(|l| l.name == "SubFixtures")
+                .unwrap();
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "*TestsDir");
+            assert!(
+                !crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure.cfg.root_pkg,
+                    tests_lib
+                ),
+                "`*TestsDir` must NOT falsely exclude `TestsDir/Soundness.lean`"
+            );
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts/*.lean");
+            assert!(
+                crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure.cfg.root_pkg,
+                    sub_fixtures
+                ),
+                "`scripts/*.lean` must exclude `SubFixtures` whose `.lean` files all match"
+            );
+            fs::write(canon_sub.join("scripts/Sub/Keep.lean"), "def k : Nat := 1\n")?;
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts/Sub/Fixture.lean");
+            assert!(
+                !crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure.cfg.root_pkg,
+                    sub_fixtures
+                ),
+                "partial file exclude must NOT exclude `SubFixtures` when `Keep.lean` is not excluded"
+            );
+
+            // 3. EXCLUDE_ROOT_ENV alignment: subproject under parent EXCLUDE_ROOT_ENV matches
+            //    `subpkg/scripts`, NOT bare `scripts`; unrelated EXCLUDE_ROOT_ENV disables excludes.
+            let assurance_lib = closure
+                .cfg
+                .root_pkg
+                .libs
+                .iter()
+                .find(|l| l.name == "Assurance")
+                .unwrap();
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_parent);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            assert!(
+                !crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure.cfg.root_pkg,
+                    assurance_lib
+                ),
+                "bare `scripts` must not match `subpkg/scripts` when EXCLUDE_ROOT_ENV is parent"
+            );
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "subpkg/scripts");
+            assert!(
+                crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure.cfg.root_pkg,
+                    assurance_lib
+                ),
+                "`subpkg/scripts` must match `Assurance` when EXCLUDE_ROOT_ENV is parent"
+            );
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &unrelated);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            assert!(
+                !crate::module_builder::lib_sources_all_excluded_by_cli(
+                    &closure.cfg.root_pkg,
+                    assurance_lib
+                ),
+                "unrelated EXCLUDE_ROOT_ENV must disable CLI excludes for pkg_root"
+            );
+
+            // 4. Empty `default_targets` in `build_module_dag_with_trust(&cfg, &[], true)` honors
+            //    CLI excludes only (ignoring untrusted config excludes), and explicit `+Mod` targets
+            //    still build even when all default_targets are CLI-excluded.
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_sub);
+            let mut no_defaults_cfg = closure.cfg.clone();
+            no_defaults_cfg.root_pkg.default_targets.clear();
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts,PrintAxioms.lean");
+            let dag_no_defaults_cli =
+                crate::module_builder::build_module_dag_with_trust(&no_defaults_cfg, &[], true)?;
+            assert!(dag_no_defaults_cli.nodes.contains_key("Verity.Core"));
+            assert!(
+                !dag_no_defaults_cli
+                    .nodes
+                    .contains_key("UnionAxiomsFixture.NativeAndAttrs"),
+                "empty default_targets with CLI --exclude scripts must not seed AssuranceFixtures"
+            );
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts,PrintAxioms.lean");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+            let dag_no_defaults_cfg_only =
+                crate::module_builder::build_module_dag_with_trust(&no_defaults_cfg, &[], true)?;
+            assert!(
+                dag_no_defaults_cfg_only
+                    .nodes
+                    .contains_key("UnionAxiomsFixture.NativeAndAttrs"),
+                "config-only exclude must not drop AssuranceFixtures when default_targets is empty"
+            );
+
+            // When ALL default_targets are CLI-excluded, `default_targets_excluding_cli` is empty
+            // and an explicit `+Verity.Core` import target still resolves cleanly.
+            let mut all_excluded_defaults_cfg = closure.cfg.clone();
+            all_excluded_defaults_cfg.root_pkg.default_targets = vec!["Assurance".to_string()];
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+            assert!(
+                crate::module_builder::default_targets_excluding_cli(
+                    &all_excluded_defaults_cfg.root_pkg
+                )
+                .is_empty()
+            );
+            let dag_explicit_imp = crate::module_builder::build_module_dag_with_trust(
+                &all_excluded_defaults_cfg,
+                &["+Verity.Core".to_string()],
+                true,
+            )?;
+            assert!(dag_explicit_imp.nodes.contains_key("Verity.Core"));
+            assert!(!dag_explicit_imp.nodes.contains_key("Bridge"));
+
+            Ok(())
+        }));
+
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_exc {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_cfg {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&unrelated);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }

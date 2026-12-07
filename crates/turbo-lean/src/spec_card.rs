@@ -3212,6 +3212,8 @@ fn safe_inhabited_value_binder_type(ty: &str, has_shadowed_value_types: bool) ->
             | "USize"
             | "Word256"
             | "TurboLean.FastCheck.Word256"
+            | "TurboLean.FastCheckCore.Word256"
+            | "LeanNative.Backend.FastCheck.Word256"
             | "UInt256"
             | "Uint256"
             | "Int256"

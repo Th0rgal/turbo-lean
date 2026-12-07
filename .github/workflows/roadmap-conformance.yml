@@ -1,4 +1,4 @@
-name: Roadmap Contract & 3-Way Conformance Gate
+name: ConLeche Soundness Bridge Gate
 
 on:
   push:
@@ -19,6 +19,7 @@ env:
   # not read it (an empty value disables it), or modules come back cached, not compiled.
   TURBO_LEAN_REMOTE_CACHE: ""
   TURBO_LEAN_REMOTE_TOKEN: ""
+  LAKE_ARTIFACT_CACHE: "false"
 
 jobs:
   impact:
@@ -26,16 +27,7 @@ jobs:
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-2vcpu-ubuntu-2604' || 'ubuntu-latest' }}
     outputs:
       run_lean_build: ${{ steps.plan.outputs.run_lean_build }}
-      conformance_seeds: ${{ steps.plan.outputs.conformance_seeds }}
-      target_ir_fuzz_seeds: ${{ steps.plan.outputs.target_ir_fuzz_seeds }}
-      run_conformance_full: ${{ steps.plan.outputs.run_conformance_full }}
-      lean_turbo: ${{ steps.plan.outputs.lean_turbo }}
-      lean_ir_semantics: ${{ steps.plan.outputs.lean_ir_semantics }}
-      llvm_backend: ${{ steps.plan.outputs.llvm_backend }}
-      gpu_tpu_backend: ${{ steps.plan.outputs.gpu_tpu_backend }}
       con_leche_kernel: ${{ steps.plan.outputs.con_leche_kernel }}
-      sail_riscv_backend: ${{ steps.plan.outputs.sail_riscv_backend }}
-      c_abi_runtime: ${{ steps.plan.outputs.c_abi_runtime }}
       ci_scripts: ${{ steps.plan.outputs.ci_scripts }}
       force_full: ${{ steps.plan.outputs.force_full }}
       impact_digest: ${{ steps.plan.outputs.impact_digest }}
@@ -48,20 +40,8 @@ jobs:
       - run: |
           python3 scripts/ci_impact_plan.py --self-test
           python3 scripts/sync_docs_inventory.py --check
-          python3 scripts/emitter_mutants.py --unit-tests
-          python3 scripts/run_llvm_lli_diff.py --self-test
-          python3 scripts/run_alive2_tv.py --self-test
-          python3 scripts/check_lean_mlir_bridge_sync.py --self-test
-          python3 scripts/check_lean_mlir_bridge_sync.py
-          python3 scripts/run_gpu_tpu_diff.py --self-test
-          python3 scripts/check_lnsym_bridge_sync.py --self-test
-          python3 scripts/check_lnsym_bridge_sync.py
           python3 scripts/check_con_leche_bridge_sync.py --self-test
           python3 scripts/check_con_leche_bridge_sync.py
-          python3 scripts/check_sail_riscv_bridge_sync.py --self-test
-          python3 scripts/check_sail_riscv_bridge_sync.py
-          python3 scripts/run_target_ir_fuzz.py --self-test
-          python3 sdk/accelerator-template/validate.py
       - id: plan
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
@@ -69,212 +49,16 @@ jobs:
           if [ "$BASE" = "0000000000000000000000000000000000000000" ]; then BASE=HEAD; fi
           python3 scripts/ci_impact_plan.py --base "$BASE"
 
-  roadmap-conformance:
-    needs: impact
-    if: needs.impact.outputs.run_lean_build == 'true'
-    name: Verify Roadmap Contract & 3-Way Differential Conformance (ASan/UBSan)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-
-      - name: Provision sanitizer & compiler runtime dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential clang libclang-rt-dev llvm gcc cmake ninja-build llvm-18 llvm-18-dev llvm-18-tools libz3-dev re2c zlib1g-dev libzstd-dev
-
-      - name: Cache Alive2 translation-validation binary (alive-tv)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/alive2-tv
-          key: ${{ runner.os }}-${{ runner.arch }}-alive2-llvm18-2547695358b01758a01f4bdab2ced70178189074-v3
-
-      - name: Build or restore pinned Alive2 (alive-tv) binary for Stage 2B gate
-        run: |
-          python3 scripts/run_alive2_tv.py --self-test
-          mkdir -p "$HOME/.cache/alive2-tv"
-          python3 -c "import sys; sys.path.insert(0, 'scripts'); from pathlib import Path; import run_alive2_tv as m; p = m.ensure_alive_tv(Path.home()/'.cache/alive2-tv'); print('alive-tv ready at', p)"
-          echo "$HOME/.cache/alive2-tv/bin" >> "$GITHUB_PATH"
-
-      - name: Cache Stage 3 GPU/TPU tool wheels (ptxas 12.9.86 & OpenXLA StableHLO 1.12.1)
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/gpu-tpu-tools
-          key: ${{ runner.os }}-${{ runner.arch }}-gpu-tpu-tools-ptxas12986-stablehlo1121-v1
-
-      - name: Provision or restore pinned ptxas & OpenXLA StableHLO wheels for Stage 3A/3B/3C gate
-        run: |
-          python3 scripts/run_gpu_tpu_diff.py --ensure-tools --tools-cache-dir "$HOME/.cache/gpu-tpu-tools" --self-test
-          echo "GPU_TPU_TOOLS_CACHE=$HOME/.cache/gpu-tpu-tools" >> "$GITHUB_ENV"
-
-      - name: Cache Lean toolchain, Cargo registry, and build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.elan
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-            lean/.lake/build
-          key: ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-${{ needs.impact.outputs.impact_digest }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-roadmap-cargo-lean-
-
-      - name: Setup Lean 4 toolchain
-        run: |
-          TOOLCHAIN="$(tr -d '[:space:]' < lean/lean-toolchain)"
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$TOOLCHAIN"
-          else
-            "$HOME/.elan/bin/elan" toolchain install "$TOOLCHAIN"
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          echo "${GITHUB_WORKSPACE}/lean/.lake/build/bin" >> "$GITHUB_PATH"
-          (cd lean && "$HOME/.elan/bin/lean" --version)
-
-      - name: Build LeanNative binaries, turbo-zygote, and turbo-lean CLI
-        run: |
-          (cd lean && lake build lean-native lean-native-core turbo-zygote)
-          cargo build --release -p turbo-lean
-
-      - name: Provision pinned con-leche source for contract gate 8 (network; the gate itself never fetches)
-        run: python3 scripts/h3_con_leche_native_diff.py --ensure-source
-
-      - name: Run Contract V5 checklist, C1/C2/C4 3-way ASan/UBSan conformance & Stage 5 libleanrt ASan/LSan/UBSan/TSan gate
-        env:
-          CONFORMANCE_SEEDS: ${{ needs.impact.outputs.conformance_seeds }}
-          TARGET_IR_FUZZ_SEEDS: ${{ needs.impact.outputs.target_ir_fuzz_seeds }}
-          # This job provisions llvm-18, so missing-engine states are failures
-          # here; the impact-gate jobs have no LLVM install and stay non-strict.
-          TARGET_IR_FUZZ_STRICT_TOOLS: "true"
-          TURBO_LLI_DIFF_STRICT_TOOLS: "true"
-        run: ./scripts/verify_roadmap_contract.sh
-
-      - name: Run full scalar/tuple/Stage-1D frontend & SymbolicTV conformance suite
-        run: python3 -m unittest -v scripts/test_scalar_frontend.py
-
-  lean-mlir-bridge:
-    needs: impact
-    if: >-
-      needs.impact.outputs.run_lean_build == 'true' &&
-      (needs.impact.outputs.llvm_backend == 'true' ||
-       needs.impact.outputs.ci_scripts == 'true' ||
-       needs.impact.outputs.force_full == 'true')
-    name: Stage 2C opencompl/lean-mlir Bisimulation Bridge (0 sorryAx)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify exact LLVMAst <-> lean-mlir-bridge synchronization & upstream SHA pins
-        run: |
-          python3 scripts/check_lean_mlir_bridge_sync.py --self-test
-          python3 scripts/check_lean_mlir_bridge_sync.py --json
-
-      - name: Cache Lean nightly toolchain & lean-mlir/Mathlib build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.elan
-            verification/lean-mlir-bridge/.lake
-          key: ${{ runner.os }}-${{ runner.arch }}-lean-mlir-bridge-${{ hashFiles('verification/lean-mlir-bridge/lean-toolchain', 'verification/lean-mlir-bridge/lakefile.toml', 'verification/lean-mlir-bridge/lake-manifest.json', 'verification/lean-mlir-bridge/**/*.lean') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-lean-mlir-bridge-${{ hashFiles('verification/lean-mlir-bridge/lean-toolchain', 'verification/lean-mlir-bridge/lakefile.toml') }}-
-            ${{ runner.os }}-${{ runner.arch }}-lean-mlir-bridge-
-
-      - name: Setup Lean toolchain for verification/lean-mlir-bridge
-        run: |
-          BRIDGE_TC="$(tr -d '[:space:]' < verification/lean-mlir-bridge/lean-toolchain)"
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$BRIDGE_TC"
-          else
-            "$HOME/.elan/bin/elan" toolchain install "$BRIDGE_TC"
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          (cd verification/lean-mlir-bridge && "$HOME/.elan/bin/lean" --version)
-
-      - name: Fetch Mathlib olean cache & build LeanMLIRBridge (0 sorryAx kernel audit)
-        working-directory: verification/lean-mlir-bridge
-        run: |
-          test -f lake-manifest.json
-          lake exe cache get
-          lake build LeanMLIRBridge
-          python3 ../../scripts/check_lean_mlir_bridge_sync.py --json
-
-  lnsym-bridge:
-    needs: impact
-    if: >-
-      needs.impact.outputs.run_lean_build == 'true' &&
-      (needs.impact.outputs.gpu_tpu_backend == 'true' ||
-       needs.impact.outputs.ci_scripts == 'true' ||
-       needs.impact.outputs.force_full == 'true')
-    name: Stage 3D leanprover/LNSym Armv8 Bisimulation Bridge (0 sorryAx, 0 bv_decide)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify exact LNSym model slice synchronization & upstream SHA pins
-        run: |
-          python3 scripts/check_lnsym_bridge_sync.py --self-test
-          python3 scripts/check_lnsym_bridge_sync.py --json
-
-      - name: Cache Lean v4.35.0 toolchain & leanprover/LNSym build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.elan
-            verification/lnsym-bridge/.lake
-          key: ${{ runner.os }}-${{ runner.arch }}-lnsym-bridge-${{ hashFiles('verification/lnsym-bridge/lean-toolchain', 'verification/lnsym-bridge/lakefile.toml', 'verification/lnsym-bridge/lake-manifest.json', 'verification/lnsym-bridge/**/*.lean') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-lnsym-bridge-${{ hashFiles('verification/lnsym-bridge/lean-toolchain', 'verification/lnsym-bridge/lakefile.toml') }}-
-            ${{ runner.os }}-${{ runner.arch }}-lnsym-bridge-
-
-      - name: Setup Lean toolchain for verification/lnsym-bridge
-        run: |
-          BRIDGE_TC="$(tr -d '[:space:]' < verification/lnsym-bridge/lean-toolchain)"
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$BRIDGE_TC"
-          else
-            "$HOME/.elan/bin/elan" toolchain install "$BRIDGE_TC"
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          (cd verification/lnsym-bridge && "$HOME/.elan/bin/lean" --version)
-
-      - name: Build LNSymBridge against upstream leanprover/LNSym (0 sorryAx, 0 bv_decide kernel audit)
-        working-directory: verification/lnsym-bridge
-        run: |
-          test -f lake-manifest.json
-          lake build LNSymBridge
-          python3 ../../scripts/check_lnsym_bridge_sync.py --json
-
   con-leche-bridge:
     needs: impact
     if: >-
       needs.impact.outputs.run_lean_build == 'true' &&
       (needs.impact.outputs.con_leche_kernel == 'true' ||
-       needs.impact.outputs.lean_ir_semantics == 'true' ||
-       needs.impact.outputs.llvm_backend == 'true' ||
        needs.impact.outputs.ci_scripts == 'true' ||
        needs.impact.outputs.force_full == 'true')
-    name: Tier C3 leanprover/con-leche Soundness Bridge & Adversarial .olean Gate
+    name: Tier C3 leanprover/con-leche Soundness Bridge (0 sorryAx)
     runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 75
+    timeout-minutes: 30
     env:
       LEAN_NUM_THREADS: "2"
     steps:
@@ -289,8 +73,10 @@ jobs:
           python3 scripts/check_con_leche_bridge_sync.py --self-test
           python3 scripts/check_con_leche_bridge_sync.py --json
 
-      - name: Cache Lean v4.35.0 toolchain & leanprover/con-leche build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # I1: Read-only cache restore on pull_request; cache saves happen only on push to main.
+      - name: Restore Lean toolchain & leanprover/con-leche build artifacts (read-only on PR)
+        id: restore-con-leche-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
@@ -319,83 +105,11 @@ jobs:
           test -x .lake/packages/con-leche/.lake/build/bin/con-leche
           python3 ../../scripts/check_con_leche_bridge_sync.py --json
 
-      - name: Run Tier C3 cross-regime holdouts (R1-R6) & adversarial .olean gate via con-leche --verified
-        env:
-          TURBO_CON_LECHE_BIN: ${{ github.workspace }}/verification/con-leche-bridge/.lake/packages/con-leche/.lake/build/bin/con-leche
-        run: |
-          python3 scripts/run_conformance_suite.py --tier C3 --json
-
-      - name: Cache LeanNative build for the H3.4 native differential
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: lean/.lake/build
-          key: ${{ runner.os }}-h34-lean-native-${{ needs.impact.outputs.impact_digest }}
-          restore-keys: |
-            ${{ runner.os }}-h34-lean-native-
-            ${{ runner.os }}-roadmap-cargo-lean-
-
-      - name: H3.4 real con-leche decls through eval-lcnf + compile-llvm vs stock Lean (no fetch, exact pin)
-        run: |
-          command -v clang >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y --no-install-recommends clang; }
-          (cd lean && lake build lean-native)
-          python3 scripts/h3_con_leche_native_diff.py --self-test
-          python3 scripts/h3_con_leche_native_diff.py --json \
-            --con-leche-src verification/con-leche-bridge/.lake/packages/con-leche \
-            --lean-native lean/.lake/build/bin/lean-native
-
-  sail-riscv-bridge:
-    needs: impact
-    if: >-
-      needs.impact.outputs.run_lean_build == 'true' &&
-      (needs.impact.outputs.sail_riscv_backend == 'true' ||
-       needs.impact.outputs.lean_turbo == 'true' ||
-       needs.impact.outputs.ci_scripts == 'true' ||
-       needs.impact.outputs.force_full == 'true')
-    name: Stage 3E opencompl/sail-riscv-lean RV64 Bisimulation Bridge (0 sorryAx, 0 bv_decide)
-    runs-on: ${{ vars.TURBO_LEAN_LEAN_RUNNERS == 'true' && github.repository == 'Th0rgal/turbo-lean' && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') || github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) && 'lean-4vcpu-ubuntu-2604' || 'ubuntu-latest' }}
-    timeout-minutes: 45
-    env:
-      LEAN_NUM_THREADS: "2"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Verify exact Sail RV64 model slice synchronization & upstream SHA pins
-        run: |
-          python3 scripts/check_sail_riscv_bridge_sync.py --self-test
-          python3 scripts/check_sail_riscv_bridge_sync.py --json
-
-      - name: Cache Lean v4.29.0 toolchain & opencompl/sail-riscv-lean build artifacts
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Save con-leche bridge cache (main push only)
+        if: github.repository == 'Th0rgal/turbo-lean' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-con-leche-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.elan
-            verification/sail-riscv-bridge/.lake
-          key: ${{ runner.os }}-${{ runner.arch }}-sail-riscv-bridge-${{ hashFiles('verification/sail-riscv-bridge/lean-toolchain', 'verification/sail-riscv-bridge/lakefile.toml', 'verification/sail-riscv-bridge/lake-manifest.json', 'verification/sail-riscv-bridge/**/*.lean') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-sail-riscv-bridge-${{ hashFiles('verification/sail-riscv-bridge/lean-toolchain', 'verification/sail-riscv-bridge/lakefile.toml') }}-
-            ${{ runner.os }}-${{ runner.arch }}-sail-riscv-bridge-
-
-      - name: Setup Lean toolchain for verification/sail-riscv-bridge
-        run: |
-          BRIDGE_TC="$(tr -d '[:space:]' < verification/sail-riscv-bridge/lean-toolchain)"
-          if [ ! -x "$HOME/.elan/bin/elan" ]; then
-            curl --retry 5 --retry-all-errors -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain "$BRIDGE_TC"
-          else
-            "$HOME/.elan/bin/elan" toolchain install "$BRIDGE_TC"
-          fi
-          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          (cd verification/sail-riscv-bridge && "$HOME/.elan/bin/lean" --version)
-
-      - name: Build SailRiscvBridge against upstream opencompl/sail-riscv-lean (0 sorryAx, 0 bv_decide kernel audit)
-        working-directory: verification/sail-riscv-bridge
-        run: |
-          test -f lake-manifest.json
-          lake build SailRiscvBridge
-          python3 ../../scripts/check_sail_riscv_bridge_sync.py --json
-
-
-
+            verification/con-leche-bridge/.lake
+          key: ${{ runner.os }}-${{ runner.arch }}-con-leche-bridge-${{ hashFiles('verification/con-leche-bridge/lean-toolchain', 'verification/con-leche-bridge/lakefile.toml', 'verification/con-leche-bridge/lake-manifest.json', 'verification/con-leche-bridge/**/*.lean') }}

@@ -150,18 +150,78 @@ pub(crate) fn module_directly_depends_on_lake_inputs(
         || source_uses_include_str(src_raw)
 }
 
+pub(crate) fn module_directly_depends_on_lake_inputs_from_analysis(
+    cfg: &ProjectConfig,
+    _pkg_root: &Path,
+    mod_name: &str,
+    analysis: &CachedSourceAnalysis,
+) -> bool {
+    !input_bearing_libs_for_module(cfg, mod_name).is_empty()
+        || !input_bearing_exes_for_module(cfg, mod_name).is_empty()
+        || analysis.uses_include_str
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PinnedMemoRecord {
+    pub(crate) is_module: bool,
+    pub(crate) src_stat: crate::zygote::OleanFileStatSig,
+    pub(crate) olean_stat: crate::zygote::OleanFileStatSig,
+}
+
 #[derive(Default)]
 pub(crate) struct LakeClosureCache {
     pub(super) manifests: HashMap<(PathBuf, bool), CachedPkgManifest>,
     pub(super) exp_memo: HashMap<(PathBuf, String, bool, bool), Option<LakeModuleExportInfo>>,
     pub(super) pb_exp_memo: HashMap<(PathBuf, bool, bool), Option<LakeModuleExportInfo>>,
-    pub(super) pinned_memo: HashSet<(PathBuf, String, String, bool, bool)>,
+    pub(super) pinned_memo: HashMap<(PathBuf, String, String, bool, bool), PinnedMemoRecord>,
     pub(super) cutoff_pins: HashMap<(PathBuf, String), CutoffPinBaseline>,
     pub(super) clean_git_pin_memo: HashMap<PathBuf, bool>,
-    pub(super) input_dep_memo: HashMap<(PathBuf, String), bool>,
+    #[allow(clippy::type_complexity)]
+    pub(super) input_dep_memo:
+        HashMap<(PathBuf, String), (bool, Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>)>,
+    #[allow(clippy::type_complexity)]
+    pub(super) workspace_lake_inputs: Option<(String, Vec<(PathBuf, crate::zygote::OleanFileStatSig)>)>,
+    pub(super) verified_toolchain_mods: HashMap<String, crate::zygote::OleanFileStatSig>,
+    #[allow(clippy::type_complexity)]
+    pub(super) verified_sidecars:
+        HashMap<(PathBuf, bool, bool), (crate::zygote::OleanFileStatSig, crate::zygote::OleanFileStatSig, u64)>,
     pub(crate) post_lake_refresh: bool,
     pub(crate) ignore_mtime_skew: bool,
     pub(crate) allow_stale_manifest_hydration: bool,
+}
+
+/// Clear any per-window closure cache state (currently scoped strictly per call; kept as a
+/// hook for callers resetting memos).
+pub(crate) fn clear_shared_lake_closure_cache() {}
+
+/// Create a fresh `LakeClosureCache` scoped strictly to a single top-level freshness/check/build
+/// invocation. Never pooled across separate calls so external file or sidecar edits between calls
+/// cannot observe stale `exp_memo`, `pb_exp_memo`, or `manifests` entries.
+pub(crate) fn checkout_shared_lake_closure_cache(
+    _cfg_opt: Option<&ProjectConfig>,
+    post_lake_refresh: bool,
+    ignore_mtime_skew: bool,
+) -> LakeClosureCache {
+    LakeClosureCache {
+        post_lake_refresh,
+        ignore_mtime_skew,
+        ..Default::default()
+    }
+}
+
+/// Run `f` with a fresh `LakeClosureCache` scoped strictly to this single invocation.
+pub(crate) fn with_shared_lake_closure_cache<R>(
+    _cfg: &ProjectConfig,
+    post_lake_refresh: bool,
+    ignore_mtime_skew: bool,
+    f: impl FnOnce(&mut LakeClosureCache) -> R,
+) -> R {
+    let mut cache = LakeClosureCache {
+        post_lake_refresh,
+        ignore_mtime_skew,
+        ..Default::default()
+    };
+    f(&mut cache)
 }
 
 impl LakeClosureCache {
@@ -243,13 +303,109 @@ impl LakeClosureCache {
         })
     }
 
+    pub(crate) fn workspace_lake_inputs_digest_cached(&mut self, cfg: &ProjectConfig) -> Result<String> {
+        let now_ns = crate::zygote::wall_clock_ns();
+        let allow_cache =
+            !cfg.is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+        if allow_cache {
+            if let Some((ref dig, ref tracked)) = self.workspace_lake_inputs {
+                let valid = tracked.iter().all(|(p, expected_sig)| {
+                    olean_stat_sig_trusted_at(expected_sig, now_ns)
+                        && path_regular_stat_sig_nofollow(p) == Some(*expected_sig)
+                });
+                if valid {
+                    return Ok(dig.clone());
+                }
+                self.workspace_lake_inputs = None;
+            }
+        }
+        let digest = workspace_lake_inputs_digest(cfg)?;
+        if allow_cache {
+            let mut all_regular_and_trusted = true;
+            let mut tracked: Vec<(PathBuf, crate::zygote::OleanFileStatSig)> = Vec::new();
+            for pkg in std::iter::once(&cfg.root_pkg).chain(cfg.dep_pkgs.iter()) {
+                for inp in &pkg.inputs {
+                    if inp.is_dir {
+                        all_regular_and_trusted = false;
+                        break;
+                    }
+                    let full = pkg.pkg_root.join(&inp.path);
+                    match path_regular_stat_sig_nofollow(&full) {
+                        Some(sig) if olean_stat_sig_trusted_at(&sig, now_ns) => {
+                            tracked.push((full, sig));
+                        }
+                        _ => {
+                            all_regular_and_trusted = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_regular_and_trusted {
+                    break;
+                }
+            }
+            if all_regular_and_trusted {
+                self.workspace_lake_inputs = Some((digest.clone(), tracked));
+            }
+        }
+        Ok(digest)
+    }
+
+    /// Resolve an import site while avoiding repeated 80-byte `.olean` header re-reads for the same
+    /// verified toolchain module within a single `LakeClosureCache` traversal. The first encounter
+    /// of each toolchain module always runs the live `is_builtin_toolchain_module` check (C7); repeat
+    /// encounters still verify a fresh `path_regular_stat_sig_nofollow` + `ctime < now - 2s` (C1).
+    pub(crate) fn resolve_import_site_cached(&mut self, cfg: &ProjectConfig, imp: &str) -> ImportSite {
+        if let Some(&cached_tc_sig) = self.verified_toolchain_mods.get(imp) {
+            let now_ns = crate::zygote::wall_clock_ns();
+            let rel = format!("{}.olean", module_name_to_rel_slash(imp));
+            let tc_olean = cfg.toolchain_lib_lean.join(&rel);
+            let not_shadowed_by_dep = cfg
+                .dep_pkgs
+                .iter()
+                .all(|dp| resolve_module_in_package(dp, false, imp).is_none())
+                && cfg
+                    .dep_pkgs
+                    .iter()
+                    .map(|dp| dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir))
+                    .chain(trusted_lean_path_dirs(cfg))
+                    .all(|d| fs::symlink_metadata(d.join(&rel)).is_err());
+            if not_shadowed_by_dep
+                && olean_stat_sig_trusted_at(&cached_tc_sig, now_ns)
+                && path_regular_stat_sig_nofollow(&tc_olean) == Some(cached_tc_sig)
+            {
+                return ImportSite::Toolchain;
+            }
+            self.verified_toolchain_mods.remove(imp);
+        }
+        let site = resolve_import_site(cfg, imp);
+        if matches!(site, ImportSite::Toolchain) && !cfg.toolchain_lib_lean.as_os_str().is_empty() {
+            let rel = format!("{}.olean", module_name_to_rel_slash(imp));
+            let tc_olean = cfg.toolchain_lib_lean.join(&rel);
+            let now_ns = crate::zygote::wall_clock_ns();
+            if let Some(sig) = path_regular_stat_sig_nofollow(&tc_olean) {
+                if olean_stat_sig_trusted_at(&sig, now_ns) {
+                    self.verified_toolchain_mods.insert(imp.to_string(), sig);
+                }
+            }
+        }
+        site
+    }
+
     pub(crate) fn load_pkg_manifest<'a>(
         &'a mut self,
         cfg: &ProjectConfig,
         spec: &DiscoveredModuleSpec,
         strict_policy: bool,
     ) -> Option<&'a CachedPkgManifest> {
-        load_cached_pkg_manifest(&mut self.manifests, cfg, spec, strict_policy)
+        let expected_lake_inputs = self.workspace_lake_inputs_digest_cached(cfg).ok()?;
+        load_cached_pkg_manifest(
+            &mut self.manifests,
+            cfg,
+            spec,
+            strict_policy,
+            &expected_lake_inputs,
+        )
     }
 
     pub(crate) fn insert_pre_pkg_manifest(
@@ -270,51 +426,138 @@ impl LakeClosureCache {
         cfg: &ProjectConfig,
         spec: &DiscoveredModuleSpec,
     ) -> bool {
-        let mut visiting = HashSet::new();
-        self.module_closure_depends_on_lake_inputs_inner(cfg, spec, &mut visiting)
+        let empty = HashMap::new();
+        self.module_closure_depends_on_lake_inputs_with_src_cache(cfg, spec, &empty)
     }
 
+    pub(crate) fn module_closure_depends_on_lake_inputs_with_src_cache(
+        &mut self,
+        cfg: &ProjectConfig,
+        spec: &DiscoveredModuleSpec,
+        src_by_path: &HashMap<PathBuf, String>,
+    ) -> bool {
+        let mut verified_this_call = HashSet::new();
+        self.module_closure_depends_on_lake_inputs_with_src_cache_and_verified(
+            cfg,
+            spec,
+            src_by_path,
+            &mut verified_this_call,
+        )
+    }
+
+    pub(crate) fn module_closure_depends_on_lake_inputs_with_src_cache_and_verified(
+        &mut self,
+        cfg: &ProjectConfig,
+        spec: &DiscoveredModuleSpec,
+        src_by_path: &HashMap<PathBuf, String>,
+        verified_this_call: &mut HashSet<(PathBuf, String)>,
+    ) -> bool {
+        let mut visiting = HashSet::new();
+        self.module_closure_depends_on_lake_inputs_inner(
+            cfg,
+            spec,
+            src_by_path,
+            &mut visiting,
+            verified_this_call,
+        )
+        .0
+    }
+
+    #[allow(clippy::type_complexity)]
     pub(super) fn module_closure_depends_on_lake_inputs_inner(
         &mut self,
         cfg: &ProjectConfig,
         spec: &DiscoveredModuleSpec,
+        src_by_path: &HashMap<PathBuf, String>,
         visiting: &mut HashSet<(PathBuf, String)>,
-    ) -> bool {
+        verified_this_call: &mut HashSet<(PathBuf, String)>,
+    ) -> (bool, Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>) {
         let key = (spec.pkg_root.clone(), spec.module_name.clone());
-        if let Some(&cached) = self.input_dep_memo.get(&key) {
-            return cached;
+        if let Some((cached_res, tracked)) = self.input_dep_memo.get(&key).cloned() {
+            let valid = verified_this_call.contains(&key)
+                || (!tracked.is_empty()
+                    && tracked.iter().all(|(p, expected_sig)| {
+                        expected_sig.is_some_and(|es| {
+                            crate::zygote::dev_records_subsecond_timestamps(&es)
+                                && path_regular_stat_sig_nofollow(p) == Some(es)
+                        })
+                    }));
+            if valid {
+                verified_this_call.insert(key);
+                return (cached_res, tracked);
+            }
+            self.input_dep_memo.remove(&key);
         }
         if !visiting.insert(key.clone()) {
-            return true;
+            return (true, Vec::new());
         }
         let had_cycle_ancestor = visiting.len() > 1;
+        let mut tracked_stats: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)> = Vec::new();
         let res = (|| -> bool {
-            let Ok(src_raw) = fs::read_to_string(&spec.src_path) else {
-                return true;
-            };
-            if module_directly_depends_on_lake_inputs(
-                cfg,
-                &spec.pkg_root,
-                &spec.module_name,
-                &src_raw,
-            ) {
+            let cur_sig = path_regular_stat_sig_nofollow(&spec.src_path);
+            let hdr_to_walk: HeaderInfo;
+            if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
+                tracked_stats.push((spec.src_path.clone(), cur_sig));
+                if module_directly_depends_on_lake_inputs_from_analysis(
+                    cfg,
+                    &spec.pkg_root,
+                    &spec.module_name,
+                    &an,
+                ) {
+                    return true;
+                }
+                hdr_to_walk = an.header.clone();
+            } else {
+                let src_arc_holder: std::sync::Arc<str>;
+                let hdr_cached_opt: Option<HeaderInfo>;
+                let src_raw: &str = if let Some(cached_s) = src_by_path.get(&spec.src_path) {
+                    hdr_cached_opt = None;
+                    cached_s.as_str()
+                } else if let Some((s_arc, _, hdr)) =
+                    crate::lake_build::read_source_text_blake3_and_header_cached(&spec.src_path)
+                {
+                    src_arc_holder = s_arc;
+                    hdr_cached_opt = Some(hdr);
+                    src_arc_holder.as_ref()
+                } else {
+                    return true;
+                };
+                tracked_stats.push((spec.src_path.clone(), cur_sig));
+                if module_directly_depends_on_lake_inputs(
+                    cfg,
+                    &spec.pkg_root,
+                    &spec.module_name,
+                    src_raw,
+                ) {
+                    return true;
+                }
+                hdr_to_walk = hdr_cached_opt.unwrap_or_else(|| parse_header_info(src_raw));
+            }
+            if hdr_to_walk.header_error.is_some() {
                 return true;
             }
-            let hdr = parse_header_info(&src_raw);
-            if hdr.header_error.is_some() {
-                return true;
-            }
-            for imp in &hdr.imports {
+            for imp in &hdr_to_walk.imports {
                 let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
                     Some(rs) => ImportSite::Module(Box::new(rs)),
-                    None => resolve_import_site(cfg, imp),
+                    None => self.resolve_import_site_cached(cfg, imp),
                 };
                 match site {
                     ImportSite::Toolchain => {}
                     ImportSite::Module(sub_spec) => {
-                        if self
-                            .module_closure_depends_on_lake_inputs_inner(cfg, &sub_spec, visiting)
-                        {
+                        let (sub_res, sub_tracked) = self
+                            .module_closure_depends_on_lake_inputs_inner(
+                                cfg,
+                                &sub_spec,
+                                src_by_path,
+                                visiting,
+                                verified_this_call,
+                            );
+                        for item in sub_tracked {
+                            if !tracked_stats.iter().any(|(p, _)| p == &item.0) {
+                                tracked_stats.push(item);
+                            }
+                        }
+                        if sub_res {
                             return true;
                         }
                     }
@@ -325,9 +568,11 @@ impl LakeClosureCache {
         })();
         visiting.remove(&key);
         if !res || !had_cycle_ancestor {
-            self.input_dep_memo.insert(key, res);
+            self.input_dep_memo
+                .insert(key.clone(), (res, tracked_stats.clone()));
+            verified_this_call.insert(key);
         }
-        res
+        (res, tracked_stats)
     }
 }
 
@@ -336,8 +581,8 @@ pub(super) fn load_cached_pkg_manifest<'a>(
     cfg: &ProjectConfig,
     spec: &DiscoveredModuleSpec,
     strict_policy: bool,
+    expected_lake_inputs: &str,
 ) -> Option<&'a CachedPkgManifest> {
-    let expected_lake_inputs = workspace_lake_inputs_digest(cfg).ok()?;
     let entry = manifests
         .entry((spec.pkg_root.clone(), strict_policy))
         .or_insert_with(|| {
@@ -559,14 +804,18 @@ pub(crate) fn verified_entry_imports_current_for_header(
 /// time (root package first): prebuilt `.olean`s are re-digested; root- and dependency-package
 /// modules must have a consistent closure (`dep_pkg_import_pins_consistent`), memoized per
 /// manifest load when `strict_policy` is true.
+#[cfg(test)]
 pub(crate) fn import_pin_current(
     cfg: &ProjectConfig,
     memo: &DepImportMemo,
     imp: &str,
     pin: Option<ImportPinSpec<'_>>,
 ) -> bool {
-    let mut cache = LakeClosureCache::for_project(cfg);
-    import_pin_current_with_policy(cfg, memo, &mut cache, imp, pin, true)
+    let ignore_mtime_skew =
+        !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root);
+    with_shared_lake_closure_cache(cfg, false, ignore_mtime_skew, |cache| {
+        import_pin_current_with_policy(cfg, memo, cache, imp, pin, true)
+    })
 }
 
 /// Elaboration-freshness counterpart of `import_pin_current`: accepts mixed turbo + Lake closures
@@ -767,18 +1016,24 @@ pub(crate) fn forget_refreshed_dep_module(cfg: &ProjectConfig, imp: &str) {
         let rel = spec_rel_src(&spec);
         let is_root_imp = spec.pkg_root == root_key.0 && spec.module_name == root_key.1;
         let should_drop = manifest.modules.get(&rel).is_some_and(|entry| {
-            let mut cache = LakeClosureCache::for_project(cfg);
             is_root_imp
-                || !dep_pkg_import_pins_consistent(
+                || !with_shared_lake_closure_cache(
                     cfg,
-                    &DepImportMemo::default(),
-                    &mut cache,
-                    spec.clone(),
-                    ImportPinSpec {
-                        full_pin: &entry.olean_artifact_digest,
-                        tier_pin: None,
-                    },
                     false,
+                    !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root),
+                    |cache| {
+                        dep_pkg_import_pins_consistent(
+                            cfg,
+                            &DepImportMemo::default(),
+                            cache,
+                            spec.clone(),
+                            ImportPinSpec {
+                                full_pin: &entry.olean_artifact_digest,
+                                tier_pin: None,
+                            },
+                            false,
+                        )
+                    },
                 )
         });
         if should_drop && manifest.modules.remove(&rel).is_some() {
@@ -799,7 +1054,87 @@ pub(crate) fn root_module_lake_sidecars_current(cfg: &ProjectConfig, imp: &str) 
     let Ok(src) = fs::read_to_string(&spec.src_path) else {
         return false;
     };
-    let hdr = parse_header_info(&src);
+    root_module_lake_sidecars_current_with_src(cfg, imp, &spec, &src)
+}
+
+pub(crate) fn root_module_lake_sidecars_current_with_analysis_cached(
+    _cfg: &ProjectConfig,
+    imp: &str,
+    spec: &DiscoveredModuleSpec,
+    analysis: &CachedSourceAnalysis,
+    cache: &mut LakeClosureCache,
+) -> bool {
+    let hdr = &analysis.header;
+    if hdr.header_error.is_some() {
+        return false;
+    }
+    let needs_c = spec.precompile_modules
+        || spec.emit_c_default
+        || spec.is_exe_target
+        || hdr.has_c_export
+        || global_emit_c_enabled();
+    let olean_path = spec_olean_path(spec);
+    let trace_path = olean_path.with_extension("trace");
+    let key = (olean_path.clone(), needs_c, true);
+    if let Some(&(os, ts, sh)) = cache.verified_sidecars.get(&key) {
+        if sh == analysis.lake_text_hash
+            && path_regular_stat_sig_nofollow(&olean_path) == Some(os)
+            && path_regular_stat_sig_nofollow(&trace_path) == Some(ts)
+        {
+            return true;
+        }
+        cache.verified_sidecars.remove(&key);
+    }
+    let non_synth_ok = verify_module_lake_sidecars_with_src_hash_impl(
+        &olean_path,
+        Some(&spec.build_ir_dir),
+        &module_name_to_rel_slash(imp),
+        Some(analysis.lake_text_hash),
+        hdr.is_module,
+        needs_c,
+        false,
+        true,
+        !needs_c,
+        false,
+    )
+    .is_ok();
+    let ok = non_synth_ok
+        || verify_module_lake_sidecars_with_src_hash_impl(
+            &olean_path,
+            Some(&spec.build_ir_dir),
+            &module_name_to_rel_slash(imp),
+            Some(analysis.lake_text_hash),
+            hdr.is_module,
+            needs_c,
+            false,
+            true,
+            !needs_c,
+            true,
+        )
+        .is_ok();
+    if ok {
+        if let (Some(os), Some(ts)) = (
+            path_regular_stat_sig_nofollow(&olean_path),
+            path_regular_stat_sig_nofollow(&trace_path),
+        ) {
+            cache.verified_sidecars.insert(key, (os, ts, analysis.lake_text_hash));
+            if non_synth_ok {
+                cache
+                    .verified_sidecars
+                    .insert((olean_path, needs_c, false), (os, ts, analysis.lake_text_hash));
+            }
+        }
+    }
+    ok
+}
+
+pub(crate) fn root_module_lake_sidecars_current_with_src(
+    _cfg: &ProjectConfig,
+    imp: &str,
+    spec: &DiscoveredModuleSpec,
+    src: &str,
+) -> bool {
+    let hdr = parse_header_info(src);
     let needs_c = spec.precompile_modules
         || spec.emit_c_default
         || spec.is_exe_target
@@ -807,10 +1142,10 @@ pub(crate) fn root_module_lake_sidecars_current(cfg: &ProjectConfig, imp: &str) 
         || global_emit_c_enabled();
     hdr.header_error.is_none()
         && verify_module_lake_sidecars_dep_hash_recomputed_ext(
-            &spec_olean_path(&spec),
+            &spec_olean_path(spec),
             Some(&spec.build_ir_dir),
             &module_name_to_rel_slash(imp),
-            &src,
+            src,
             hdr.is_module,
             needs_c,
             false,
@@ -868,7 +1203,16 @@ pub(crate) fn dep_pkg_module_stale(
         ImportSite::Unresolved => return true,
         _ => return false,
     };
-    let Some(cached_manifest) = load_cached_pkg_manifest(&mut cache.manifests, cfg, &spec, false)
+    let Ok(expected_lake_inputs) = cache.workspace_lake_inputs_digest_cached(cfg) else {
+        return true;
+    };
+    let Some(cached_manifest) = load_cached_pkg_manifest(
+        &mut cache.manifests,
+        cfg,
+        &spec,
+        false,
+        &expected_lake_inputs,
+    )
     else {
         return true;
     };
@@ -1581,7 +1925,7 @@ pub(crate) fn manifest_pinned_git_rev_for_pkg<'a>(
     pkg_base_name: &str,
     pkg_root: &Path,
 ) -> Option<&'a str> {
-    let pkg_canon = pkg_root.canonicalize().ok();
+    let pkg_canon = canonicalize_dir_cached(pkg_root);
     cfg.manifest_packages
         .iter()
         .find(|mp| {
@@ -1594,10 +1938,7 @@ pub(crate) fn manifest_pinned_git_rev_for_pkg<'a>(
                 && (mp.name == pkg_name
                     || (!pkg_base_name.is_empty() && mp.name == pkg_base_name)
                     || mp.dir == pkg_root
-                    || mp
-                        .dir
-                        .canonicalize()
-                        .ok()
+                    || canonicalize_dir_cached(&mp.dir)
                         .zip(pkg_canon.as_ref())
                         .is_some_and(|(a, b)| a == *b))
         })
@@ -1714,7 +2055,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
     {
         return false;
     }
-    let Ok(canon) = pkg_root.canonicalize() else {
+    let Some(canon) = canonicalize_dir_cached(pkg_root) else {
         return false;
     };
     if !canon.join(".git").exists() {
@@ -1792,6 +2133,17 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !st_out.status.success() {
             return Some(false);
         }
+        let build_dir_rel: Option<PathBuf> = pkg_opt.and_then(|pkg| {
+            let mut norm = PathBuf::new();
+            for comp in pkg.build_dir.components() {
+                match comp {
+                    std::path::Component::Normal(c) => norm.push(c),
+                    std::path::Component::CurDir => {}
+                    _ => return None,
+                }
+            }
+            (!norm.as_os_str().is_empty()).then_some(norm)
+        });
         let entries = st_out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
         for rec in entries {
             if rec.len() < 4 {
@@ -1804,6 +2156,16 @@ pub(crate) fn is_clean_pinned_git_checkout(
             let rel = Path::new(rel_str);
             if xy.contains(&b'R') || xy.contains(&b'C') {
                 return Some(false);
+            }
+            // Untracked non-`.lean` build artifacts inside this package's own Lake build directory
+            // (e.g. `.lake/build/lib/lean/...` when a pinned dep has no `.gitignore`) are outputs
+            // produced by building the dependency, never dirty source modifications. Tracked or
+            // modified files (even inside `.lake/build`) and any `.lean` files still fail closed.
+            if xy == b"??"
+                && build_dir_rel.as_ref().is_some_and(|bd| rel.starts_with(bd))
+                && rel.extension().and_then(|e| e.to_str()) != Some("lean")
+            {
+                continue;
             }
             if !allowed_gitlinks.iter().any(|gl| gl == rel) {
                 return Some(false);
@@ -1828,10 +2190,8 @@ pub(super) fn spec_in_clean_git_pinned_manifest_package(
     if spec.is_root_pkg {
         return false;
     }
-    let spec_canon = spec
-        .pkg_root
-        .canonicalize()
-        .unwrap_or_else(|_| spec.pkg_root.clone());
+    let spec_canon = canonicalize_dir_cached(&spec.pkg_root)
+        .unwrap_or_else(|| spec.pkg_root.clone());
     let Some(expected_rev) =
         manifest_pinned_git_rev_for_pkg(cfg, &spec.pkg_name, &spec.pkg_base_name, &spec.pkg_root)
     else {
@@ -1873,9 +2233,11 @@ pub(super) fn recorded_trace_imports_hash(tv: &serde_json::Value) -> Option<u64>
 }
 
 pub(super) fn prebuilt_import_specs(olean_path: &Path) -> Option<Vec<ParsedImport>> {
-    let bytes = fs::read(olean_path).ok()?;
-    let (specs, is_mod) = parse_olean_binary_imports(&bytes)?;
-    if PathBuf::from(format!("{}.server", olean_path.display())).is_file() != is_mod {
+    let (specs, is_mod) = read_olean_binary_imports_cached(olean_path).ok()?;
+    let srv_path = PathBuf::from(format!("{}.server", olean_path.display()));
+    let has_srv = fs::symlink_metadata(&srv_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+    if has_srv != is_mod {
         return None;
     }
     Some(specs)
@@ -1885,12 +2247,24 @@ pub(crate) fn resolve_source_spec_for_prebuilt_olean(
     cfg: &ProjectConfig,
     olean_path: &Path,
 ) -> Option<DiscoveredModuleSpec> {
-    let canon = fs::canonicalize(olean_path).unwrap_or_else(|_| olean_path.to_path_buf());
+    let canon = if let (Some(parent), Some(fname)) = (olean_path.parent(), olean_path.file_name()) {
+        if fs::symlink_metadata(olean_path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            canonicalize_dir_cached(parent)
+                .map(|cp| cp.join(fname))
+                .unwrap_or_else(|| {
+                    fs::canonicalize(olean_path).unwrap_or_else(|_| olean_path.to_path_buf())
+                })
+        } else {
+            fs::canonicalize(olean_path).unwrap_or_else(|_| olean_path.to_path_buf())
+        }
+    } else {
+        fs::canonicalize(olean_path).unwrap_or_else(|_| olean_path.to_path_buf())
+    };
     for (pkg, is_root) in
         std::iter::once((&cfg.root_pkg, true)).chain(cfg.dep_pkgs.iter().map(|dp| (dp, false)))
     {
         let lib_dir = pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
-        let lib_canon = fs::canonicalize(&lib_dir).unwrap_or(lib_dir);
+        let lib_canon = canonicalize_dir_cached(&lib_dir).unwrap_or(lib_dir);
         if let Ok(rel) = canon.strip_prefix(&lib_canon) {
             if rel.extension().and_then(|e| e.to_str()) == Some("olean") {
                 let stem = rel.with_extension("");
@@ -2236,19 +2610,24 @@ pub(super) fn lake_closure_export_info_inner(
         } else if cfg.lean_bin.as_os_str().is_empty() || cfg.lean_githash == "lean-not-installed" {
             return None;
         }
-        let src_raw = fs::read_to_string(&spec.src_path).ok()?;
-        let hdr = parse_header_info(&src_raw);
+        let analysis = load_source_analysis_cached(&spec.src_path).ok()?;
+        let hdr = &analysis.header;
         if hdr.header_error.is_some() {
             return None;
         }
         let is_mod = hdr.is_module;
         let rel_slash = module_name_to_rel_slash(&spec.module_name);
-        let expected_lake_inputs = workspace_lake_inputs_digest(cfg).ok()?;
+        let expected_lake_inputs = cache.workspace_lake_inputs_digest_cached(cfg).ok()?;
         let rel_src = spec_rel_src(spec);
         let allow_stale_hydration = cache.allow_stale_manifest_hydration && !strict_policy;
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, mut manifest_entry) = {
-            let cached_manifest =
-                load_cached_pkg_manifest(&mut cache.manifests, cfg, spec, strict_policy)?;
+            let cached_manifest = load_cached_pkg_manifest(
+                &mut cache.manifests,
+                cfg,
+                spec,
+                strict_policy,
+                &expected_lake_inputs,
+            )?;
             let raw_has = matches!(
                 cached_manifest.raw.as_ref(),
                 Some(Ok(m)) if m.modules.contains_key(&rel_src)
@@ -2284,16 +2663,17 @@ pub(super) fn lake_closure_export_info_inner(
             }
         }
         let needs_c = spec.precompile_modules || spec.is_exe_target;
-        verify_module_lake_sidecars_dep_hash_recomputed_ext(
+        verify_module_lake_sidecars_with_src_hash_impl(
             &olean_path,
             Some(&spec.build_ir_dir),
             &rel_slash,
-            &src_raw,
+            Some(analysis.lake_text_hash),
             is_mod,
             needs_c,
             false,
             true,
             !needs_c,
+            true,
         )
         .ok()?;
         let (arts_trace, meta_arts_trace, all_arts_trace) =
@@ -2312,13 +2692,14 @@ pub(super) fn lake_closure_export_info_inner(
             return None;
         }
 
+        let src_b3 = blake3::Hash::from(analysis.blake3).to_hex().to_string();
         let has_valid_turbo_entry = if let Some(ref entry) = manifest_entry {
             let entry_inputs_ok = entry.lake_inputs_digest == expected_lake_inputs
                 || (allow_stale_hydration
                     && !cache.module_closure_depends_on_lake_inputs(cfg, spec));
             if (strict_policy && spec.is_root_pkg && !entry.kernel_audited)
                 || !entry_inputs_ok
-                || blake3::hash(src_raw.as_bytes()).to_hex().as_str() != entry.src_blake3
+                || src_b3 != entry.src_blake3
                 || !entry_artifacts_current(cfg, &olean_path, entry)
             {
                 if allow_stale_hydration {
@@ -2335,15 +2716,17 @@ pub(super) fn lake_closure_export_info_inner(
         };
 
         if ((!cache.post_lake_refresh || has_valid_turbo_entry)
-            && source_ineligible_for_stamp_reuse(
+            && source_ineligible_for_stamp_reuse_from_analysis(
                 cfg,
                 &spec.pkg_root,
                 &spec.module_name,
                 &spec.src_path,
-                &src_raw,
+                &analysis,
             ))
             || (!cache.post_lake_refresh
-                && spec_source_has_disallowed_elab_host_effects(cfg, spec, &src_raw)
+                && spec_source_has_disallowed_elab_host_effects_from_analysis(
+                    cfg, spec, &analysis,
+                )
                 && (strict_policy
                     || !has_valid_turbo_entry
                     || crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root)))
@@ -2359,7 +2742,7 @@ pub(super) fn lake_closure_export_info_inner(
                 && !expected_lake_inputs.is_empty()
                 && !is_git_pinned_manifest_package(cfg, spec)
                 && package_by_root(cfg, &spec.pkg_root).is_some_and(|p| !p.inputs.is_empty())
-                && source_uses_include_str(&src_raw)
+                && analysis.uses_include_str
                 && input_bearing_libs_for_module(cfg, &spec.module_name).is_empty()
                 && input_bearing_exes_for_module(cfg, &spec.module_name).is_empty()
             {
@@ -2547,7 +2930,7 @@ pub(super) fn lake_closure_export_info_inner(
         } else {
             let tv: serde_json::Value =
                 serde_json::from_slice(&fs::read(olean_path.with_extension("trace")).ok()?).ok()?;
-            let src_h = lake_hash_text(&src_raw);
+            let src_h = analysis.lake_text_hash;
             let candidates = resolve_trace_target_candidates(
                 cfg,
                 &spec.pkg_root,
@@ -2773,10 +3156,11 @@ pub(crate) fn dep_pkg_import_pins_consistent(
     pin_spec: ImportPinSpec<'_>,
     strict_policy: bool,
 ) -> bool {
-    let Ok(expected_lake_inputs) = workspace_lake_inputs_digest(cfg) else {
+    let Ok(expected_lake_inputs) = cache.workspace_lake_inputs_digest_cached(cfg) else {
         return false;
     };
-    let mut seen: HashMap<(PathBuf, String), String> = HashMap::new();
+    let worktree_opt_out = crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root);
+    let mut seen: HashMap<(PathBuf, String), (String, Option<PinnedMemoRecord>)> = HashMap::new();
     let mut stack = vec![(spec, OwnedImportPinSpec::from_spec(pin_spec))];
     let use_global_memo = cache.cutoff_pins.is_empty()
         && !cache.post_lake_refresh
@@ -2792,9 +3176,13 @@ pub(crate) fn dep_pkg_import_pins_consistent(
         }
         let rel_src = spec_rel_src(&cur);
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, validated_entry) = {
-            let Some(cached_manifest) =
-                load_cached_pkg_manifest(&mut cache.manifests, cfg, &cur, strict_policy)
-            else {
+            let Some(cached_manifest) = load_cached_pkg_manifest(
+                &mut cache.manifests,
+                cfg,
+                &cur,
+                strict_policy,
+                &expected_lake_inputs,
+            ) else {
                 return false;
             };
             let raw_has = matches!(
@@ -2876,33 +3264,11 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             if let Ok(actual_full) =
                 compute_olean_artifact_set_digest_with_policy(&olean_path, true)
             {
-                seen.insert(key, actual_full);
+                seen.insert(key, (actual_full, None));
             }
             continue;
         };
         let olean_path = spec_olean_path(&cur);
-        let Ok(src) = fs::read_to_string(&cur.src_path) else {
-            return false;
-        };
-        if source_ineligible_for_stamp_reuse(
-            cfg,
-            &cur.pkg_root,
-            &cur.module_name,
-            &cur.src_path,
-            &src,
-        ) || (!cache.post_lake_refresh
-            && (strict_policy
-                || crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root))
-            && spec_source_has_disallowed_elab_host_effects(cfg, &cur, &src))
-        {
-            return false;
-        }
-        let hdr = parse_header_info(&src);
-        if hdr.header_error.is_some()
-            || !entry_matches_import_pin_spec(&olean_path, &entry, hdr.is_module, &req.as_spec())
-        {
-            return false;
-        }
         let actual_pin = entry.olean_artifact_digest.clone();
         let memo_key = (key.0.clone(), key.1.clone(), actual_pin.clone());
         let cache_pin_key = (
@@ -2912,14 +3278,49 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             strict_policy,
             cache.allow_stale_manifest_hydration,
         );
-        if cache.pinned_memo.contains(&cache_pin_key)
-            || (strict_policy
-                && use_global_memo
-                && memo.0.lock().is_ok_and(|m| m.contains(&memo_key)))
+        // Fast path BEFORE reading `.lean` or running comment-strip/hygiene/host-effect parsers:
+        // verify fresh regular-file stat signatures on both source and `.olean` (C1) and match
+        // the requested import pin against the cached `is_module` flag.
+        if let Some(&rec) = cache.pinned_memo.get(&cache_pin_key) {
+            let now_ns = crate::zygote::wall_clock_ns();
+            if olean_stat_sig_trusted_at(&rec.src_stat, now_ns)
+                && olean_stat_sig_trusted_at(&rec.olean_stat, now_ns)
+                && path_regular_stat_sig_nofollow(&cur.src_path) == Some(rec.src_stat)
+                && path_regular_stat_sig_nofollow(&olean_path) == Some(rec.olean_stat)
+                && entry_matches_import_pin_spec(&olean_path, &entry, rec.is_module, &req.as_spec())
+            {
+                continue;
+            }
+            cache.pinned_memo.remove(&cache_pin_key);
+        }
+        let Ok(analysis) = load_source_analysis_cached(&cur.src_path) else {
+            return false;
+        };
+        let hdr = &analysis.header;
+        if source_ineligible_for_stamp_reuse_from_analysis(
+            cfg,
+            &cur.pkg_root,
+            &cur.module_name,
+            &cur.src_path,
+            &analysis,
+        ) || (!cache.post_lake_refresh
+            && (strict_policy || worktree_opt_out)
+            && spec_source_has_disallowed_elab_host_effects_from_analysis(cfg, &cur, &analysis))
+        {
+            return false;
+        }
+        if hdr.header_error.is_some()
+            || !entry_matches_import_pin_spec(&olean_path, &entry, hdr.is_module, &req.as_spec())
+        {
+            return false;
+        }
+        if strict_policy
+            && use_global_memo
+            && memo.0.lock().is_ok_and(|m| m.contains(&memo_key))
         {
             continue;
         }
-        if let Some(prev) = seen.get(&key) {
+        if let Some((prev, _)) = seen.get(&key) {
             if *prev != actual_pin {
                 return false;
             }
@@ -2932,21 +3333,54 @@ pub(crate) fn dep_pkg_import_pins_consistent(
         let artifacts_ok = (!strict_policy || !cur.is_root_pkg || entry.kernel_audited)
             && entry_inputs_ok
             && entry_artifacts_current(cfg, &olean_path, &entry);
-        let src_ok = blake3::hash(src.as_bytes()).to_hex().as_str() == entry.src_blake3;
-        let sidecars_ok = verify_module_lake_sidecars(
-            &olean_path,
-            Some(&cur.build_ir_dir),
-            &module_name_to_rel_slash(&cur.module_name),
-            &src,
-            hdr.is_module,
-            cur.precompile_modules || cur.emit_c_default || cur.is_exe_target || hdr.has_c_export,
-        )
-        .is_ok();
+        let src_ok = blake3::Hash::from(analysis.blake3).to_hex().as_str() == entry.src_blake3;
+        let cur_needs_c =
+            cur.precompile_modules || cur.emit_c_default || cur.is_exe_target || hdr.has_c_export;
+        let trace_path = olean_path.with_extension("trace");
+        let sidecar_key = (olean_path.clone(), cur_needs_c, false);
+        let sidecars_ok = if let Some(&(os, ts, sh)) = cache.verified_sidecars.get(&sidecar_key) {
+            if sh == analysis.lake_text_hash
+                && path_regular_stat_sig_nofollow(&olean_path) == Some(os)
+                && path_regular_stat_sig_nofollow(&trace_path) == Some(ts)
+            {
+                true
+            } else {
+                cache.verified_sidecars.remove(&sidecar_key);
+                false
+            }
+        } else {
+            false
+        } || {
+            let ok = verify_module_lake_sidecars_with_src_hash_impl(
+                &olean_path,
+                Some(&cur.build_ir_dir),
+                &module_name_to_rel_slash(&cur.module_name),
+                Some(analysis.lake_text_hash),
+                hdr.is_module,
+                cur_needs_c,
+                false,
+                true,
+                false,
+                false,
+            )
+            .is_ok();
+            if ok {
+                if let (Some(os), Some(ts)) = (
+                    path_regular_stat_sig_nofollow(&olean_path),
+                    path_regular_stat_sig_nofollow(&trace_path),
+                ) {
+                    cache
+                        .verified_sidecars
+                        .insert(sidecar_key, (os, ts, analysis.lake_text_hash));
+                }
+            }
+            ok
+        };
         let pins_ok = sidecars_ok
-            && verified_entry_imports_current_for_header(&entry, &hdr, |imp, sub_pin| {
+            && verified_entry_imports_current_for_header(&entry, hdr, |imp, sub_pin| {
                 let site = match resolve_module_in_package(&cfg.root_pkg, true, imp) {
                     Some(root_spec) => ImportSite::Module(Box::new(root_spec)),
-                    None => resolve_import_site(cfg, imp),
+                    None => cache.resolve_import_site_cached(cfg, imp),
                 };
                 match (site, sub_pin) {
                     (ImportSite::Toolchain, None) => true,
@@ -2964,22 +3398,38 @@ pub(crate) fn dep_pkg_import_pins_consistent(
         if !c_abi::verify_module_cache_key(true, true, src_ok, artifacts_ok && pins_ok, true) {
             return false;
         }
-        seen.insert(key, actual_pin);
+        let rec_opt = match (
+            path_regular_stat_sig_nofollow(&cur.src_path),
+            path_regular_stat_sig_nofollow(&olean_path),
+        ) {
+            (Some(ss), Some(os)) => Some(PinnedMemoRecord {
+                is_module: hdr.is_module,
+                src_stat: ss,
+                olean_stat: os,
+            }),
+            _ => None,
+        };
+        seen.insert(key, (actual_pin, rec_opt));
     }
-    for ((pkg, module), pin) in &seen {
-        cache.pinned_memo.insert((
-            pkg.clone(),
-            module.clone(),
-            pin.clone(),
-            strict_policy,
-            cache.allow_stale_manifest_hydration,
-        ));
+    for ((pkg, module), (pin, rec_opt)) in &seen {
+        if let Some(rec) = *rec_opt {
+            cache.pinned_memo.insert(
+                (
+                    pkg.clone(),
+                    module.clone(),
+                    pin.clone(),
+                    strict_policy,
+                    cache.allow_stale_manifest_hydration,
+                ),
+                rec,
+            );
+        }
     }
     if strict_policy && use_global_memo {
         if let Ok(mut m) = memo.0.lock() {
             m.extend(
                 seen.into_iter()
-                    .map(|((pkg, module), pin)| (pkg, module, pin)),
+                    .map(|((pkg, module), (pin, _))| (pkg, module, pin)),
             );
         }
     }
@@ -3517,6 +3967,33 @@ fn verify_module_lake_sidecars_impl(
     allow_stock_missing_c_outputs: bool,
     allow_synthetic: bool,
 ) -> Result<()> {
+    verify_module_lake_sidecars_with_src_hash_impl(
+        olean_path,
+        ir_dir_opt,
+        rel_slash,
+        check_src_hash.then(|| lake_hash_text(src_raw)),
+        is_module,
+        needs_c,
+        require_inputs,
+        check_src_hash,
+        allow_stock_missing_c_outputs,
+        allow_synthetic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_module_lake_sidecars_with_src_hash_impl(
+    olean_path: &Path,
+    ir_dir_opt: Option<&Path>,
+    rel_slash: &str,
+    src_lake_hash_opt: Option<u64>,
+    is_module: bool,
+    needs_c: bool,
+    require_inputs: bool,
+    check_src_hash: bool,
+    allow_stock_missing_c_outputs: bool,
+    allow_synthetic: bool,
+) -> Result<()> {
     let c_path = ir_dir_opt.map(|d| d.join(format!("{}.c", rel_slash)));
     let tv = verify_trace_outputs_against_artifacts_ext(
         olean_path,
@@ -3537,7 +4014,7 @@ fn verify_module_lake_sidecars_impl(
         );
     }
     if check_src_hash && lake_trace_inputs(&tv).is_some() {
-        let expected_src_h = format!("{:016x}", lake_hash_text(src_raw));
+        let expected_src_h = format!("{:016x}", src_lake_hash_opt.unwrap_or(0));
         let src_matched = trace_recorded_src_hash(&tv) == Some(expected_src_h.as_str())
             || tv
                 .pointer("/inputs/3/1")
@@ -4121,9 +4598,10 @@ pub(super) fn is_dep_olean_fresh(
     // accept pre-existing checkout `.olean` files without host `TurboStore` CAS verification).
     // Fail closed (`None`) when the manifest or audited module entry is absent or stale.
     let expected_lake_inputs = memo.expected_lake_inputs.as_deref()?;
-    let manifest = load_cached_pkg_manifest(&mut memo.manifests, cfg, spec, true)?
-        .validated
-        .as_ref()?;
+    let manifest =
+        load_cached_pkg_manifest(&mut memo.manifests, cfg, spec, true, expected_lake_inputs)?
+            .validated
+            .as_ref()?;
     let rel_src = src_path
         .strip_prefix(pkg_root)
         .unwrap_or(src_path)
@@ -4402,13 +4880,15 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
     let window = current_memo_window();
     let art_paths = olean_artifact_paths(olean_path);
     let cur_stats = [
-        path_olean_stat_sig(&art_paths[0].1),
-        path_olean_stat_sig(&art_paths[1].1),
-        path_olean_stat_sig(&art_paths[2].1),
-        path_olean_stat_sig(&art_paths[3].1),
-        path_olean_stat_sig(&art_paths[4].1),
-        path_olean_stat_sig(&art_paths[5].1),
+        path_regular_stat_sig_nofollow(&art_paths[0].1),
+        path_regular_stat_sig_nofollow(&art_paths[1].1),
+        path_regular_stat_sig_nofollow(&art_paths[2].1),
+        path_regular_stat_sig_nofollow(&art_paths[3].1),
+        path_regular_stat_sig_nofollow(&art_paths[4].1),
+        path_regular_stat_sig_nofollow(&art_paths[5].1),
     ];
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(olean_path);
     let memo = OLEAN_ARTIFACT_SET_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     if olean_stat_bundle6_trusted_for_reuse(&cur_stats) {
         if let Ok(g) = memo.lock() {
@@ -4418,14 +4898,45 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
                 }
             }
         }
-        // Cross-process memo: a verified-private shm entry is reused only when all six stat
-        // signatures (absence included) and the build epoch match exactly; anything else falls
-        // through to a full rehash. Gated by the same subsecond-timestamp trust as the in-process
-        // memo, so coarse-timestamp filesystems never answer from shm.
-        if let Some(hit) = read_shm_olean_artifact_set_digest(olean_path, &cur_stats) {
+        // Compose from in-process `PER_FILE_ARTIFACT_HASH_MEMO` before touching `olean_artset_v1`
+        // shm (eliminates redundant shm dir/file opens & statx when per-file hashes are already warm).
+        let mut in_proc_hashes: Vec<Option<[u8; 32]>> = Vec::with_capacity(6);
+        let mut all_in_proc = cur_stats[0].is_some();
+        if all_in_proc {
+            for (idx, (_, p)) in art_paths.iter().enumerate() {
+                match cur_stats[idx] {
+                    None => in_proc_hashes.push(None),
+                    Some(st) => {
+                        if let Some(fh) = lookup_cached_artifact_file_hash(p, st, false, false) {
+                            in_proc_hashes.push(Some(fh.blake3));
+                        } else {
+                            all_in_proc = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if all_in_proc {
+            let hit = compose_tagged_artifact_digest(
+                b"olean-art-v2\n",
+                &art_paths,
+                &in_proc_hashes,
+                &[0, 1, 2, 3, 4, 5],
+            );
+            let now_ns = crate::zygote::wall_clock_ns();
+            if allow_shm && olean_stat_bundle6_trusted_to_store(&cur_stats, now_ns) {
+                let shm_file = shm_olean_artifact_set_cache_file_name(olean_path);
+                let shm_path = crate::shm_cache::staging_shm_dir()
+                    .join(SHM_OLEAN_ARTSET_NAMESPACE)
+                    .join(&shm_file);
+                if fs::symlink_metadata(&shm_path).is_err() {
+                    write_shm_olean_artifact_set_digest(olean_path, &cur_stats, &hit);
+                }
+            }
             if let Ok(mut g) = memo.lock() {
                 if current_memo_window() == window {
-                    if g.len() >= 65536 {
+                    if g.len() >= 65_536 {
                         g.clear();
                     }
                     g.insert(olean_path.to_path_buf(), (window, cur_stats, hit.clone()));
@@ -4433,55 +4944,641 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
             }
             return Ok(hit);
         }
-    }
-    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
-    let _flock_guard = if let Some(pkg_root) = infer_pkg_root_from_artifact_path(olean_path) {
-        Some(acquire_publish_flock_mode(
-            &pkg_root,
-            false,
-            preserve_caller || crate::lake_build::worktree_auto_link_disabled(&pkg_root),
-        )?)
-    } else {
-        None
-    };
-    let read_started_ns = crate::zygote::wall_clock_ns();
-    let (res, bound_stats) =
-        compute_olean_artifact_set_digest_bound(olean_path, _flock_guard.as_ref())?;
-    let post_stats = [
-        path_olean_stat_sig(&art_paths[0].1),
-        path_olean_stat_sig(&art_paths[1].1),
-        path_olean_stat_sig(&art_paths[2].1),
-        path_olean_stat_sig(&art_paths[3].1),
-        path_olean_stat_sig(&art_paths[4].1),
-        path_olean_stat_sig(&art_paths[5].1),
-    ];
-    if let Some(fd_stats) = bound_stats {
-        if post_stats == fd_stats && olean_stat_bundle6_trusted_to_store(&fd_stats, read_started_ns)
-        {
-            if let Ok(mut g) = memo.lock() {
-                if current_memo_window() == window {
-                    if g.len() >= 65536 {
-                        g.clear();
+        if allow_shm {
+            if let Some(hit) = read_shm_olean_artifact_set_digest(olean_path, &cur_stats) {
+                if let Ok(mut g) = memo.lock() {
+                    if current_memo_window() == window {
+                        if g.len() >= 65_536 {
+                            g.clear();
+                        }
+                        g.insert(olean_path.to_path_buf(), (window, cur_stats, hit.clone()));
                     }
-                    g.insert(olean_path.to_path_buf(), (window, fd_stats, res.clone()));
                 }
+                return Ok(hit);
             }
-            write_shm_olean_artifact_set_digest(olean_path, &fd_stats, &res);
+        }
+    }
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    let specs: Vec<(&'static str, PathBuf, bool)> = art_paths
+        .iter()
+        .map(|(tag, p)| (*tag, p.clone(), *tag == "olean"))
+        .collect();
+    let (hashes, _) = resolve_artifact_bundle_hashes(
+        olean_path,
+        &specs,
+        false,
+        false,
+        preserve_caller,
+        None,
+        true,
+        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+    )?;
+    let res = compose_tagged_artifact_digest(
+        b"olean-art-v2\n",
+        &art_paths,
+        &hashes,
+        &[0, 1, 2, 3, 4, 5],
+    );
+    let post_stats = [
+        path_regular_stat_sig_nofollow(&art_paths[0].1),
+        path_regular_stat_sig_nofollow(&art_paths[1].1),
+        path_regular_stat_sig_nofollow(&art_paths[2].1),
+        path_regular_stat_sig_nofollow(&art_paths[3].1),
+        path_regular_stat_sig_nofollow(&art_paths[4].1),
+        path_regular_stat_sig_nofollow(&art_paths[5].1),
+    ];
+    if post_stats == cur_stats && olean_stat_bundle6_trusted_to_store(&post_stats, read_started_ns) {
+        if let Ok(mut g) = memo.lock() {
+            if current_memo_window() == window {
+                if g.len() >= 65_536 {
+                    g.clear();
+                }
+                g.insert(olean_path.to_path_buf(), (window, post_stats, res.clone()));
+            }
+        }
+        if allow_shm {
+            write_shm_olean_artifact_set_digest(olean_path, &post_stats, &res);
         }
     }
     Ok(res)
 }
 
+/// Cross-process shm namespace for per-file artifact content hashes (`P4-H3` Slice A).
+pub(crate) const SHM_FILE_HASH_NAMESPACE: &str = "file_hash_v1";
+
 /// Cross-process shm namespace for [`compute_olean_artifact_set_digest_with_policy`].
+#[allow(dead_code)]
 pub(crate) const SHM_OLEAN_ARTSET_NAMESPACE: &str = "olean_artset_v1";
 
 /// Cross-process shm namespace for [`compute_module_artifact_tier_digests_locked`].
+#[allow(dead_code)]
 pub(crate) const SHM_OLEAN_TIER_NAMESPACE: &str = "olean_tier_v1";
 
-/// Verified-private shm entry bound to an exact 6-way artifact stat bundle and build epoch.
+/// Directory-only canonicalization memo (P4-H3 Slice C / C1): NEVER memoizes file stats or file
+/// absence; cleared on memo-window reset, publication, exclusive publication flock, and foreign
+/// code execution (`invalidate_git_filter_memo`).
+static SEARCH_DIR_CANON_MEMO: OnceLock<Mutex<HashMap<PathBuf, (u64, PathBuf)>>> = OnceLock::new();
+
+pub(crate) fn clear_search_dir_canonical_memo() {
+    // Advance the memo window before clearing so any in-flight computation started before this
+    // invalidation observes a mismatched window and never stores stale entries on completion.
+    LAKE_INPUTS_TAG_MEMO_WINDOW.fetch_add(1, Ordering::SeqCst);
+    if let Some(m) = SEARCH_DIR_CANON_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    clear_shared_lake_closure_cache();
+}
+
+/// Canonicalize a directory path with per-window in-process memoization. Never caches negative
+/// results and never caches regular-file stats.
+pub(crate) fn canonicalize_dir_cached(dir: &Path) -> Option<PathBuf> {
+    let window = current_memo_window();
+    let memo = SEARCH_DIR_CANON_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = memo.lock() {
+        if let Some((w, canon)) = g.get(dir) {
+            if *w == window {
+                return Some(canon.clone());
+            }
+        }
+    }
+    let canon = fs::canonicalize(dir).ok()?;
+    if !canon.is_dir() {
+        return None;
+    }
+    if let Ok(mut g) = memo.lock() {
+        if current_memo_window() == window {
+            if g.len() >= 4096 {
+                g.clear();
+            }
+            g.insert(dir.to_path_buf(), (window, canon.clone()));
+        }
+    }
+    Some(canon)
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CachedArtifactFileHash {
+    pub(crate) canon_path_bytes: Vec<u8>,
+    pub(crate) stat: crate::zygote::OleanFileStatSig,
+    pub(crate) blake3: [u8; 32],
+    #[serde(default)]
+    pub(crate) lake_hash: u64,
+    #[serde(default)]
+    pub(crate) olean_magic_ok: bool,
+    #[serde(default)]
+    pub(crate) olean_imports: Option<(Vec<ParsedImport>, bool)>,
+    #[serde(default)]
+    pub(crate) sample_key: Option<[u8; 32]>,
+    #[serde(default)]
+    pub(crate) epoch: String,
+}
+
+#[allow(clippy::type_complexity)]
+static PER_FILE_ARTIFACT_HASH_MEMO: OnceLock<
+    Mutex<HashMap<Vec<u8>, (u64, CachedArtifactFileHash)>>,
+> = OnceLock::new();
+
+#[allow(clippy::type_complexity)]
+static SOURCE_HYGIENE_MEMO: OnceLock<
+    Mutex<HashMap<Vec<u8>, (u64, crate::zygote::OleanFileStatSig, splitter::HygieneReport)>>,
+> = OnceLock::new();
+
+pub(crate) const SHM_SRC_ANALYSIS_NAMESPACE: &str = "src_analysis_v1";
+
+/// Pure, policy-independent per-file `.lean` analysis cached across processes in private shm
+/// (`src_analysis_v1`) and in-process (`SOURCE_ANALYSIS_MEMO`). Every field is a deterministic
+/// function of the `.lean` file's bytes alone — policy allowlists (`allowed_axioms`,
+/// `TURBO_LEAN_ALLOWED_CSIMP`, `TURBO_LEAN_ALLOWED_IMPLEMENTED_BY`, `host_effects.trust`) are
+/// ALWAYS evaluated live against these raw facts (C8/M12).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CachedSourceAnalysis {
+    pub(crate) canon_path_bytes: Vec<u8>,
+    pub(crate) stat: crate::zygote::OleanFileStatSig,
+    pub(crate) blake3: [u8; 32],
+    pub(crate) lake_text_hash: u64,
+    pub(crate) header: HeaderInfo,
+    pub(crate) hygiene: splitter::HygieneReport,
+    pub(crate) csimp_decls: Vec<(String, bool)>,
+    pub(crate) root_runtime_flags: splitter::RawRootRuntimeReplacementFlags,
+    pub(crate) elab_host_effects_allow_pure_macros: bool,
+    pub(crate) elab_host_effects_reject_pure_macros: bool,
+    pub(crate) reads_host_state: bool,
+    pub(crate) pinned_reads_host_state: bool,
+    pub(crate) uses_include_str: bool,
+    #[serde(default)]
+    pub(crate) sample_key: Option<[u8; 32]>,
+    #[serde(default)]
+    pub(crate) epoch: String,
+}
+
+#[allow(clippy::type_complexity)]
+static SOURCE_ANALYSIS_MEMO: OnceLock<
+    Mutex<HashMap<Vec<u8>, (u64, std::sync::Arc<CachedSourceAnalysis>)>>,
+> = OnceLock::new();
+
+pub(crate) fn clear_per_file_artifact_hash_memo() {
+    if let Some(m) = PER_FILE_ARTIFACT_HASH_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = SOURCE_HYGIENE_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = SOURCE_ANALYSIS_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    crate::lake_build::clear_source_text_memo();
+    clear_project_config_memo();
+    clear_search_dir_canonical_memo();
+}
+
+/// Fresh non-following regular-file stat signature (NEVER memoized; rejects symlinks fail-closed).
+#[inline]
+pub(crate) fn path_regular_stat_sig_nofollow(
+    path: &Path,
+) -> Option<crate::zygote::OleanFileStatSig> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return None;
+    }
+    Some(crate::zygote::OleanFileStatSig::from_meta(&meta))
+}
+
+pub(crate) fn canon_artifact_path_bytes(path: &Path) -> Option<Vec<u8>> {
+    if let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) {
+        if !parent.as_os_str().is_empty() {
+            if let Some(cparent) = canonicalize_dir_cached(parent) {
+                return Some(cparent.join(fname).as_os_str().as_encoded_bytes().to_vec());
+            }
+        }
+    }
+    let canon = fs::canonicalize(path).ok()?;
+    Some(canon.as_os_str().as_encoded_bytes().to_vec())
+}
+
+pub(crate) fn shm_file_hash_cache_file_name(canon_path_bytes: &[u8]) -> String {
+    let key = blake3::hash(canon_path_bytes).to_hex().to_string();
+    format!("fh_{}.json", &key[..28])
+}
+
+pub(crate) fn compute_single_file_sample_key_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"file-sample-v1\n");
+    h.update(&(bytes.len() as u64).to_le_bytes());
+    let head_end = bytes.len().min(4096);
+    h.update(&bytes[..head_end]);
+    if bytes.len() > 8192 {
+        h.update(&bytes[bytes.len() - 4096..]);
+    }
+    *h.finalize().as_bytes()
+}
+
+pub(crate) fn compute_single_file_sample_key_nofollow(path: &Path, size: u64) -> Option<[u8; 32]> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() != size {
+        return None;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"file-sample-v1\n");
+    h.update(&size.to_le_bytes());
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    h.update(&buf[..n]);
+    if size > 8192 && f.seek(SeekFrom::End(-4096)).is_ok() {
+        let n2 = f.read(&mut buf).ok()?;
+        h.update(&buf[..n2]);
+    }
+    Some(*h.finalize().as_bytes())
+}
+
+pub(crate) fn lookup_cached_artifact_file_hash(
+    path: &Path,
+    cur_sig: crate::zygote::OleanFileStatSig,
+    need_imports: bool,
+    allow_shm: bool,
+) -> Option<CachedArtifactFileHash> {
+    if !crate::zygote::dev_records_subsecond_timestamps(&cur_sig) {
+        return None;
+    }
+    let canon_bytes = canon_artifact_path_bytes(path)?;
+    let window = current_memo_window();
+    let memo = PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = memo.lock() {
+        if let Some((w, entry)) = g.get(&canon_bytes) {
+            if *w == window
+                && entry.stat == cur_sig
+                && (!need_imports || entry.olean_imports.is_some())
+            {
+                return Some(entry.clone());
+            }
+        }
+    }
+    if allow_shm
+        && !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(path)
+    {
+        let fname = shm_file_hash_cache_file_name(&canon_bytes);
+        if let Some(shm_bytes) =
+            crate::shm_cache::read_verified_private_shm_file(SHM_FILE_HASH_NAMESPACE, &fname)
+        {
+            if let Ok(entry) = serde_json::from_slice::<CachedArtifactFileHash>(&shm_bytes) {
+                if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+                    && entry.canon_path_bytes == canon_bytes
+                    && entry.stat == cur_sig
+                    && (!need_imports || entry.olean_imports.is_some())
+                {
+                    if let Ok(mut g) = memo.lock() {
+                        if current_memo_window() == window {
+                            if g.len() >= 65_536 {
+                                g.clear();
+                            }
+                            g.insert(canon_bytes, (window, entry.clone()));
+                        }
+                    }
+                    return Some(entry);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn store_cached_artifact_file_hash(
+    path: &Path,
+    entry: CachedArtifactFileHash,
+    read_started_ns: i128,
+    allow_shm: bool,
+) {
+    if !olean_stat_sig_trusted_at(&entry.stat, read_started_ns) {
+        return;
+    }
+    if path_regular_stat_sig_nofollow(path) != Some(entry.stat) {
+        return;
+    }
+    let window = current_memo_window();
+    let memo = PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut g) = memo.lock() {
+        if current_memo_window() == window {
+            if g.len() >= 65_536 {
+                g.clear();
+            }
+            // Preserve parsed imports if an earlier entry for the exact same stat already had them.
+            let merged = if entry.olean_imports.is_none() {
+                if let Some((prev_w, prev)) = g.get(&entry.canon_path_bytes) {
+                    if *prev_w == window && prev.stat == entry.stat && prev.olean_imports.is_some()
+                    {
+                        let mut m = entry.clone();
+                        m.olean_imports = prev.olean_imports.clone();
+                        m
+                    } else {
+                        entry.clone()
+                    }
+                } else {
+                    entry.clone()
+                }
+            } else {
+                entry.clone()
+            };
+            g.insert(merged.canon_path_bytes.clone(), (window, merged.clone()));
+            drop(g);
+            if allow_shm
+                && !crate::shm_cache::is_untrusted_shm_bypass_active()
+                && crate::shm_cache::path_is_on_local_fs(path)
+            {
+                let fname = shm_file_hash_cache_file_name(&merged.canon_path_bytes);
+                if let Ok(bytes) = serde_json::to_vec(&merged) {
+                    let _ = crate::shm_cache::write_verified_private_shm_file(
+                        SHM_FILE_HASH_NAMESPACE,
+                        &fname,
+                        &bytes,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn hash_single_artifact_file_cached(
+    path: &Path,
+    parse_imports: bool,
+    allow_shm: bool,
+) -> Result<CachedArtifactFileHash> {
+    let sym = fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to stat artifact `{}`", path.display()))?;
+    anyhow::ensure!(
+        !sym.file_type().is_symlink() && sym.file_type().is_file(),
+        "Artifact path `{}` is not a regular file",
+        path.display()
+    );
+    let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&sym);
+    if let Some(hit) = lookup_cached_artifact_file_hash(path, cur_sig, parse_imports, allow_shm) {
+        return Ok(hit);
+    }
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    let (fd_pre, bytes, fd_post) = read_regular_file_bound_stat(path)
+        .with_context(|| format!("Failed to read artifact `{}`", path.display()))?;
+    let canon_bytes = canon_artifact_path_bytes(path)
+        .unwrap_or_else(|| path.as_os_str().as_encoded_bytes().to_vec());
+    let blake3_hash = *blake3::hash(&bytes).as_bytes();
+    let lake_hash = lake_hash_bytes(&bytes);
+    let olean_magic_ok = bytes.len() >= 32 && bytes.starts_with(b"olean");
+    let olean_imports = if parse_imports
+        || path.extension().and_then(|s| s.to_str()) == Some("olean")
+    {
+        parse_olean_binary_imports(&bytes)
+    } else {
+        None
+    };
+    let sample_key = Some(compute_single_file_sample_key_bytes(&bytes));
+    let entry = CachedArtifactFileHash {
+        canon_path_bytes: canon_bytes,
+        stat: fd_post,
+        blake3: blake3_hash,
+        lake_hash,
+        olean_magic_ok,
+        olean_imports,
+        sample_key,
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+    };
+    if fd_pre == fd_post && fd_pre == cur_sig {
+        store_cached_artifact_file_hash(path, entry.clone(), read_started_ns, allow_shm);
+    }
+    Ok(entry)
+}
+
+pub(super) fn compose_tagged_artifact_digest(
+    domain: &[u8],
+    artifacts: &[(&'static str, PathBuf)],
+    present_hashes: &[Option<[u8; 32]>],
+    indices: &[usize],
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    for &idx in indices {
+        let tag = artifacts[idx].0;
+        let hash_opt = present_hashes[idx].as_ref();
+        if tag != "olean" {
+            h.update(&[u8::from(hash_opt.is_some())]);
+        }
+        if let Some(raw_hash) = hash_opt {
+            update_lp(&mut h, tag.as_bytes(), raw_hash);
+        } else {
+            update_lp(&mut h, tag.as_bytes(), b"");
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+pub(super) fn resolve_artifact_bundle_hashes(
+    olean_path: &Path,
+    specs: &[(&'static str, PathBuf, bool)],
+    need_olean_imports: bool,
+    require_nonempty_olean: bool,
+    preserve_caller: bool,
+    existing_guard: Option<&crate::shm_cache::PublishFlockGuard>,
+    acquire_publish_locks: bool,
+    allow_shm: bool,
+) -> Result<(Vec<Option<[u8; 32]>>, Option<(Vec<ParsedImport>, bool)>)> {
+    let paths: Vec<PathBuf> = specs.iter().map(|(_, p, _)| p.clone()).collect();
+    // Fast path: fresh non-following stat of every file; if ALL present files hit the per-file
+    // hash cache (and guard consistency holds when a guard is held), skip reading any file bytes.
+    let try_fast_lookup = || -> Result<Option<(Vec<Option<[u8; 32]>>, Option<(Vec<ParsedImport>, bool)>)>> {
+        let mut hashes: Vec<Option<[u8; 32]>> = Vec::with_capacity(specs.len());
+        let mut olean_imps: Option<(Vec<ParsedImport>, bool)> = None;
+        for (tag, p, required) in specs {
+            match fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    anyhow::ensure!(
+                        !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                        "Artifact path `{}` is not a regular file",
+                        p.display()
+                    );
+                    if require_nonempty_olean && *required && meta.len() == 0 {
+                        anyhow::bail!(
+                            "Replay-verified artifact `{}` is not a non-empty regular file",
+                            p.display()
+                        );
+                    }
+                    let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+                    let want_imp = need_olean_imports && *tag == "olean";
+                    let Some(hit) =
+                        lookup_cached_artifact_file_hash(p, cur_sig, want_imp, allow_shm)
+                    else {
+                        return Ok(None);
+                    };
+                    if *tag == "olean" && olean_imps.is_none() {
+                        olean_imps = hit.olean_imports;
+                    }
+                    hashes.push(Some(hit.blake3));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !*required => {
+                    hashes.push(None);
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to stat artifact {}", p.display()));
+                }
+            }
+        }
+        Ok(Some((hashes, olean_imps)))
+    };
+
+    let fast_res = match existing_guard {
+        Some(g) => g.read_consistent(&paths, try_fast_lookup)?,
+        None => try_fast_lookup()?,
+    };
+    if let Some(hit) = fast_res {
+        return Ok(hit);
+    }
+
+    // Miss path: hold PUBLISH_LOCK + shared package publication flock ONLY when requested by an
+    // unlocked caller (`acquire_publish_locks`) and not already held by the caller. Locked callers
+    // (`_locked`, e.g., when holding an external or legacy publication flock with `guard = None`)
+    // pass `acquire_publish_locks = false` so we never self-deadlock on `.turbo_publish.lock`.
+    let _mutex_guard = if acquire_publish_locks && existing_guard.is_none() {
+        let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
+        Some(
+            lock.lock()
+                .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?,
+        )
+    } else {
+        None
+    };
+    let owned_flock = if acquire_publish_locks && existing_guard.is_none() {
+        if let Some(pkg_root) = infer_pkg_root_from_artifact_path(olean_path) {
+            Some(acquire_publish_flock_mode(
+                &pkg_root,
+                false,
+                preserve_caller || crate::lake_build::worktree_auto_link_disabled(&pkg_root),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let active_guard = existing_guard.or(owned_flock.as_ref());
+    let read_started_ns = crate::zygote::wall_clock_ns();
+
+    let read_all = || -> Result<(
+        Vec<Option<[u8; 32]>>,
+        Option<(Vec<ParsedImport>, bool)>,
+        Vec<(PathBuf, CachedArtifactFileHash)>,
+    )> {
+        let mut hashes: Vec<Option<[u8; 32]>> = Vec::with_capacity(specs.len());
+        let mut olean_imps: Option<(Vec<ParsedImport>, bool)> = None;
+        let mut to_store: Vec<(PathBuf, CachedArtifactFileHash)> = Vec::new();
+        for (tag, p, required) in specs {
+            match fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    anyhow::ensure!(
+                        !meta.file_type().is_symlink() && meta.file_type().is_file(),
+                        "Artifact path `{}` is not a regular file",
+                        p.display()
+                    );
+                    let cur_sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+                    let want_imp = need_olean_imports && *tag == "olean";
+                    if let Some(hit) =
+                        lookup_cached_artifact_file_hash(p, cur_sig, want_imp, allow_shm)
+                    {
+                        if require_nonempty_olean && *required && cur_sig.size == 0 {
+                            anyhow::bail!(
+                                "Replay-verified artifact `{}` is not a non-empty regular file",
+                                p.display()
+                            );
+                        }
+                        if *tag == "olean" && olean_imps.is_none() {
+                            olean_imps = hit.olean_imports;
+                        }
+                        hashes.push(Some(hit.blake3));
+                        continue;
+                    }
+                    let (fpre, bytes, fpost) = read_regular_file_bound_stat(p).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::InvalidInput {
+                            anyhow::anyhow!(
+                                "Replay-verified artifact `{}` is not a non-empty regular file",
+                                p.display()
+                            )
+                        } else {
+                            anyhow::Error::new(e)
+                                .context(format!("Failed to read artifact {}", p.display()))
+                        }
+                    })?;
+                    if require_nonempty_olean && *required && bytes.is_empty() {
+                        anyhow::bail!(
+                            "Replay-verified artifact `{}` is not a non-empty regular file",
+                            p.display()
+                        );
+                    }
+                    let h32 = *blake3::hash(&bytes).as_bytes();
+                    let lh = lake_hash_bytes(&bytes);
+                    let magic_ok = bytes.len() >= 32 && bytes.starts_with(b"olean");
+                    let parsed_imp = if *tag == "olean" {
+                        parse_olean_binary_imports(&bytes)
+                    } else {
+                        None
+                    };
+                    if *tag == "olean" {
+                        olean_imps = parsed_imp.clone();
+                    }
+                    hashes.push(Some(h32));
+                    if fpre == fpost && fpre == cur_sig {
+                        if let Some(canon_bytes) = canon_artifact_path_bytes(p) {
+                            to_store.push((
+                                p.clone(),
+                                CachedArtifactFileHash {
+                                    canon_path_bytes: canon_bytes,
+                                    stat: fpost,
+                                    blake3: h32,
+                                    lake_hash: lh,
+                                    olean_magic_ok: magic_ok,
+                                    olean_imports: parsed_imp,
+                                    sample_key: Some(compute_single_file_sample_key_bytes(&bytes)),
+                                    epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !*required => {
+                    hashes.push(None);
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("Failed to stat artifact {}", p.display()));
+                }
+            }
+        }
+        Ok((hashes, olean_imps, to_store))
+    };
+
+    let (hashes, olean_imps, to_store) = match active_guard {
+        Some(g) => g.read_consistent(&paths, read_all)?,
+        None => read_all()?,
+    };
+    for (p, entry) in to_store {
+        store_cached_artifact_file_hash(&p, entry, read_started_ns, allow_shm);
+    }
+    Ok((hashes, olean_imps))
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct ShmStat6Entry<P> {
     stats: [Option<crate::zygote::OleanFileStatSig>; 6],
@@ -4515,8 +5612,6 @@ fn is_blake3_hex_digest(d: &str) -> bool {
     d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Fail-closed shm lookup: returns the payload only for a verified-private entry whose six stat
-/// signatures are trusted for reuse and equal `cur_stats`, and whose epoch is this build's.
 fn read_shm_stat6_entry<P: serde::de::DeserializeOwned>(
     namespace: &str,
     file_name: &str,
@@ -4533,7 +5628,6 @@ fn read_shm_stat6_entry<P: serde::de::DeserializeOwned>(
     .then_some(entry.payload)
 }
 
-/// Best-effort shm store; callers only pass fd-bound stats already trusted to store.
 fn write_shm_stat6_entry<P: serde::Serialize>(
     namespace: &str,
     file_name: &str,
@@ -4650,50 +5744,54 @@ pub(crate) fn compute_dep_export_olean_digest_with_policy(
     olean_path: &Path,
     preserve_caller: bool,
 ) -> Result<String> {
-    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
-    let _flock_guard = if let Some(pkg_root) = infer_pkg_root_from_artifact_path(olean_path) {
-        Some(acquire_publish_flock_mode(
-            &pkg_root,
-            false,
-            preserve_caller || crate::lake_build::worktree_auto_link_disabled(&pkg_root),
-        )?)
-    } else {
-        None
-    };
-    read_tagged_olean_artifact_digest(
+    let art_paths = dep_export_olean_artifact_paths(olean_path);
+    let specs: Vec<(&'static str, PathBuf, bool)> = art_paths
+        .iter()
+        .map(|(tag, p)| (*tag, p.clone(), *tag == "olean"))
+        .collect();
+    let (hashes, _) = resolve_artifact_bundle_hashes(
+        olean_path,
+        &specs,
+        false,
+        false,
+        preserve_caller,
+        None,
+        true,
+        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+    )?;
+    Ok(compose_tagged_artifact_digest(
         b"olean-export-v2\n",
-        &dep_export_olean_artifact_paths(olean_path),
-        _flock_guard.as_ref(),
-        |p| Ok(fs::read(p)?),
-    )
+        &art_paths,
+        &hashes,
+        &[0, 1, 2],
+    ))
 }
 
 pub(crate) fn compute_dep_meta_olean_digest_with_policy(
     olean_path: &Path,
     preserve_caller: bool,
 ) -> Result<String> {
-    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
-    let _flock_guard = if let Some(pkg_root) = infer_pkg_root_from_artifact_path(olean_path) {
-        Some(acquire_publish_flock_mode(
-            &pkg_root,
-            false,
-            preserve_caller || crate::lake_build::worktree_auto_link_disabled(&pkg_root),
-        )?)
-    } else {
-        None
-    };
-    read_tagged_olean_artifact_digest(
+    let art_paths = dep_meta_olean_artifact_paths(olean_path);
+    let specs: Vec<(&'static str, PathBuf, bool)> = art_paths
+        .iter()
+        .map(|(tag, p)| (*tag, p.clone(), *tag == "olean"))
+        .collect();
+    let (hashes, _) = resolve_artifact_bundle_hashes(
+        olean_path,
+        &specs,
+        false,
+        false,
+        preserve_caller,
+        None,
+        true,
+        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+    )?;
+    Ok(compose_tagged_artifact_digest(
         b"olean-meta-v1\n",
-        &dep_meta_olean_artifact_paths(olean_path),
-        _flock_guard.as_ref(),
-        |p| Ok(fs::read(p)?),
-    )
+        &art_paths,
+        &hashes,
+        &[0, 1, 2],
+    ))
 }
 
 pub(crate) fn compute_module_artifact_tier_digests_with_policy(
@@ -4736,174 +5834,150 @@ pub(super) fn compute_module_artifact_tier_digests_locked(
     olean_path: &Path,
     guard: Option<&crate::shm_cache::PublishFlockGuard>,
 ) -> Result<ModuleArtifactTierDigests> {
-    let artifacts = olean_artifact_paths(olean_path);
-    let paths: Vec<_> = artifacts.iter().map(|(_, p)| p.clone()).collect();
-    let path_stats = || std::array::from_fn(|i| path_olean_stat_sig(&paths[i]));
+    let art_paths = olean_artifact_paths(olean_path);
+    let paths: Vec<_> = art_paths.iter().map(|(_, p)| p.clone()).collect();
+    let path_stats = || std::array::from_fn(|i| path_regular_stat_sig_nofollow(&paths[i]));
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(olean_path);
     let shm_file = shm_olean_tier_cache_file_name(olean_path);
-    // Cross-process memo: reused only for an exact, trusted 6-way stat match under this build's
-    // epoch with three well-formed digests; anything else falls through to a full rehash. Runs
-    // under the same publication-consistency check as the rehash below.
-    let lookup = || {
-        Ok(read_shm_stat6_entry::<ModuleArtifactTierDigests>(
-            SHM_OLEAN_TIER_NAMESPACE,
-            &shm_file,
-            &path_stats(),
-        )
-        .filter(|t| {
-            [&t.full, &t.dep_export, &t.dep_meta]
-                .iter()
-                .all(|d| is_blake3_hex_digest(d))
-        }))
-    };
-    if let Some(hit) = match guard {
-        Some(guard) => guard.read_consistent(&paths, lookup),
-        None => lookup(),
-    }? {
-        return Ok(hit);
-    }
-    let read_started_ns = crate::zygote::wall_clock_ns();
-    let compute = || {
-        let mut present_hashes: [Option<[u8; 32]>; 6] = [None; 6];
-        let mut fd_stats: [Option<crate::zygote::OleanFileStatSig>; 6] = [None; 6];
-        let mut all_fd_stable = true;
-        for (idx, (tag, path)) in artifacts.iter().enumerate() {
-            let present = match fs::metadata(path) {
-                Ok(meta) => {
-                    anyhow::ensure!(
-                        meta.is_file(),
-                        "Artifact path `{}` is not a regular file",
-                        path.display()
-                    );
-                    true
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && *tag != "olean" => false,
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Failed to stat artifact {}", path.display()))
-                }
-            };
-            if present {
-                let (pre, bytes, post) = (|| -> std::io::Result<_> {
-                    use std::io::Read;
-                    let mut f = fs::File::open(path)?;
-                    let pre = crate::zygote::OleanFileStatSig::from_meta(&f.metadata()?);
-                    let mut bytes = Vec::with_capacity(pre.size as usize);
-                    f.read_to_end(&mut bytes)?;
-                    Ok((
-                        pre,
-                        bytes,
-                        crate::zygote::OleanFileStatSig::from_meta(&f.metadata()?),
-                    ))
-                })()
-                .with_context(|| format!("Failed to read artifact {}", path.display()))?;
-                all_fd_stable &= pre == post;
-                fd_stats[idx] = Some(post);
-                present_hashes[idx] = Some(*blake3::hash(&bytes).as_bytes());
-            }
-        }
-        let fold_subset = |domain: &[u8], indices: &[usize]| -> String {
-            let mut h = blake3::Hasher::new();
-            h.update(domain);
-            for &idx in indices {
-                let tag = artifacts[idx].0;
-                let hash_opt = present_hashes[idx].as_ref();
-                if tag != "olean" {
-                    h.update(&[u8::from(hash_opt.is_some())]);
-                }
-                if let Some(raw_hash) = hash_opt {
-                    update_lp(&mut h, tag.as_bytes(), raw_hash);
-                } else {
-                    update_lp(&mut h, tag.as_bytes(), b"");
-                }
-            }
-            h.finalize().to_hex().to_string()
+    if allow_shm {
+        let lookup = || {
+            Ok(read_shm_stat6_entry::<ModuleArtifactTierDigests>(
+                SHM_OLEAN_TIER_NAMESPACE,
+                &shm_file,
+                &path_stats(),
+            )
+            .filter(|t| {
+                [&t.full, &t.dep_export, &t.dep_meta]
+                    .iter()
+                    .all(|d| is_blake3_hex_digest(d))
+            }))
         };
-        Ok((
-            ModuleArtifactTierDigests {
-                full: fold_subset(b"olean-art-v2\n", &[0, 1, 2, 3, 4, 5]),
-                dep_export: fold_subset(b"olean-export-v2\n", &[0, 4, 5]),
-                dep_meta: fold_subset(b"olean-meta-v1\n", &[0, 4, 5]),
-            },
-            all_fd_stable.then_some(fd_stats),
-        ))
+        if let Some(hit) = match guard {
+            Some(g) => g.read_consistent(&paths, lookup),
+            None => lookup(),
+        }? {
+            return Ok(hit);
+        }
+    }
+    let pre_stats = path_stats();
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    let specs: Vec<(&'static str, PathBuf, bool)> = art_paths
+        .iter()
+        .map(|(tag, p)| (*tag, p.clone(), *tag == "olean"))
+        .collect();
+    let (hashes, _) = resolve_artifact_bundle_hashes(
+        olean_path,
+        &specs,
+        false,
+        false,
+        false,
+        guard,
+        false,
+        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+    )?;
+    let res = ModuleArtifactTierDigests {
+        full: compose_tagged_artifact_digest(b"olean-art-v2\n", &art_paths, &hashes, &[0, 1, 2, 3, 4, 5]),
+        dep_export: compose_tagged_artifact_digest(b"olean-export-v2\n", &art_paths, &hashes, &[0, 4, 5]),
+        dep_meta: compose_tagged_artifact_digest(b"olean-meta-v1\n", &art_paths, &hashes, &[0, 4, 5]),
     };
-    let (res, bound_stats) = match guard {
-        Some(guard) => guard.read_consistent(&paths, compute),
-        None => compute(),
-    }?;
-    // Store only fd-stable reads whose stats still match the paths and predate the trust window.
-    if let Some(fd_stats) = bound_stats {
-        if path_stats() == fd_stats
-            && olean_stat_bundle6_trusted_to_store(&fd_stats, read_started_ns)
+    if allow_shm {
+        let post_stats = path_stats();
+        if post_stats == pre_stats
+            && olean_stat_bundle6_trusted_to_store(&post_stats, read_started_ns)
         {
-            write_shm_stat6_entry(SHM_OLEAN_TIER_NAMESPACE, &shm_file, &fd_stats, &res);
+            write_shm_stat6_entry(SHM_OLEAN_TIER_NAMESPACE, &shm_file, &post_stats, &res);
         }
     }
     Ok(res)
 }
 
-pub(super) fn compute_olean_artifact_set_digest_locked(
+/// Compute `ModuleArtifactTierDigests` directly from already-read, lock-consistent staged CAS
+/// blob items (`read_consistent_module_cas_blobs_locked`) while pre-populating each hashed
+/// blob's BLAKE3 hex string in `raw_items[i].0` so the background `CasHashJob` skips re-hashing
+/// already-digested blobs. Returns `None` if `.olean` is missing from `raw_items`.
+pub(super) fn compute_module_artifact_tier_digests_from_staged_blobs(
     olean_path: &Path,
-    guard: Option<&crate::shm_cache::PublishFlockGuard>,
-) -> Result<String> {
-    compute_olean_artifact_set_digest_bound(olean_path, guard).map(|(dig, _)| dig)
-}
-
-pub(super) fn read_tagged_olean_artifact_digest(
-    domain: &[u8],
-    artifacts: &[(&'static str, PathBuf)],
-    guard: Option<&crate::shm_cache::PublishFlockGuard>,
-    mut read: impl FnMut(&Path) -> Result<Vec<u8>>,
-) -> Result<String> {
-    let paths: Vec<_> = artifacts.iter().map(|(_, p)| p.clone()).collect();
-    let mut digest = || {
-        let mut h = blake3::Hasher::new();
-        h.update(domain);
-        for (tag, path) in artifacts {
-            let present = match fs::metadata(path) {
-                Ok(meta) => {
-                    anyhow::ensure!(
-                        meta.is_file(),
-                        "Artifact path `{}` is not a regular file",
-                        path.display()
-                    );
-                    true
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && *tag != "olean" => false,
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("Failed to stat artifact {}", path.display()))
-                }
-            };
-            if *tag != "olean" {
-                h.update(&[u8::from(present)]);
+    raw_items: &mut [(String, Vec<u8>, String, String, u64)],
+) -> Option<ModuleArtifactTierDigests> {
+    let art_paths = olean_artifact_paths(olean_path);
+    let mut hashes: [Option<[u8; 32]>; 6] = [None; 6];
+    let mut has_olean = false;
+    for item in raw_items.iter_mut() {
+        let slot_idx = match item.2.as_str() {
+            "olean" => Some(0),
+            "olean_server" => Some(1),
+            "olean_private" => Some(2),
+            "ilean" => Some(3),
+            "ir" => Some(4),
+            "ir_sig" => Some(5),
+            _ => None,
+        };
+        if let Some(idx) = slot_idx {
+            let h = blake3::hash(&item.1);
+            if item.0.is_empty() {
+                item.0 = h.to_hex().to_string();
             }
-            if present {
-                let bytes = read(path)
-                    .with_context(|| format!("Failed to read artifact {}", path.display()))?;
-                update_lp(&mut h, tag.as_bytes(), blake3::hash(&bytes).as_bytes());
-            } else {
-                update_lp(&mut h, tag.as_bytes(), b"");
+            if idx == 0 {
+                has_olean = true;
             }
+            hashes[idx] = Some(*h.as_bytes());
         }
-        Ok(h.finalize().to_hex().to_string())
-    };
-    match guard {
-        Some(guard) => guard.read_consistent(&paths, digest),
-        None => digest(),
     }
-}
-
-#[allow(clippy::type_complexity)]
-pub(super) fn compute_olean_artifact_set_digest_bound(
-    olean_path: &Path,
-    guard: Option<&crate::shm_cache::PublishFlockGuard>,
-) -> Result<(String, Option<[Option<crate::zygote::OleanFileStatSig>; 6]>)> {
-    read_olean_artifact_set_digest_bound_with(olean_path, guard, |p| {
-        read_regular_file_bound_stat(p)
+    if !has_olean {
+        return None;
+    }
+    Some(ModuleArtifactTierDigests {
+        full: compose_tagged_artifact_digest(
+            b"olean-art-v2\n",
+            &art_paths,
+            &hashes,
+            &[0, 1, 2, 3, 4, 5],
+        ),
+        dep_export: compose_tagged_artifact_digest(
+            b"olean-export-v2\n",
+            &art_paths,
+            &hashes,
+            &[0, 4, 5],
+        ),
+        dep_meta: compose_tagged_artifact_digest(
+            b"olean-meta-v1\n",
+            &art_paths,
+            &hashes,
+            &[0, 4, 5],
+        ),
     })
 }
 
+pub(crate) fn compute_olean_artifact_set_digest_locked(
+    olean_path: &Path,
+    guard: Option<&crate::shm_cache::PublishFlockGuard>,
+) -> Result<String> {
+    let art_paths = olean_artifact_paths(olean_path);
+    let specs: Vec<(&'static str, PathBuf, bool)> = art_paths
+        .iter()
+        .map(|(tag, p)| (*tag, p.clone(), *tag == "olean"))
+        .collect();
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
+    let (hashes, _) = resolve_artifact_bundle_hashes(
+        olean_path,
+        &specs,
+        false,
+        false,
+        false,
+        guard,
+        false,
+        allow_shm,
+    )?;
+    Ok(compose_tagged_artifact_digest(
+        b"olean-art-v2\n",
+        &art_paths,
+        &hashes,
+        &[0, 1, 2, 3, 4, 5],
+    ))
+}
+
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub(super) fn read_olean_artifact_set_digest_bound_with(
     olean_path: &Path,
@@ -5103,29 +6177,6 @@ pub(crate) fn olean_stat_sig_trusted_at(
 }
 
 #[inline]
-pub(crate) fn olean_stat_bundle_trusted_for_reuse(
-    sigs: &[Option<crate::zygote::OleanFileStatSig>; 4],
-) -> bool {
-    sigs[0].is_some_and(|s| s.size > 0)
-        && sigs
-            .iter()
-            .flatten()
-            .all(crate::zygote::dev_records_subsecond_timestamps)
-}
-
-#[inline]
-pub(crate) fn olean_stat_bundle_trusted_to_store(
-    sigs: &[Option<crate::zygote::OleanFileStatSig>; 4],
-    read_started_ns: i128,
-) -> bool {
-    sigs[0].is_some_and(|s| s.size > 0)
-        && sigs
-            .iter()
-            .flatten()
-            .all(|s| olean_stat_sig_trusted_at(s, read_started_ns))
-}
-
-#[inline]
 pub(crate) fn olean_stat_bundle6_trusted_for_reuse(
     sigs: &[Option<crate::zygote::OleanFileStatSig>; 6],
 ) -> bool {
@@ -5277,6 +6328,7 @@ pub fn reset_lake_inputs_tag_memo() {
             g.clear();
         }
     }
+    clear_per_file_artifact_hash_memo();
     crate::lake_build::clear_worktree_auto_link_memo();
     crate::lake_build::clear_olean_interface_memo();
 }
@@ -5341,24 +6393,6 @@ pub(crate) fn project_lake_inputs_tag(project_dir: &Path) -> Option<String> {
     }
 }
 
-#[allow(clippy::type_complexity)]
-#[derive(serde::Serialize, serde::Deserialize)]
-pub(super) struct ShmReplayedOleanDigestEntry {
-    pub(super) stats: [Option<crate::zygote::OleanFileStatSig>; 4],
-    pub(super) digest: String,
-    #[serde(default)]
-    pub(super) imports: Option<(Vec<ParsedImport>, bool)>,
-    #[serde(default)]
-    pub(super) epoch: String,
-}
-
-pub(super) fn shm_replayed_olean_cache_file_name(olean_path: &Path) -> String {
-    let key = blake3::hash(olean_path.to_string_lossy().as_bytes())
-        .to_hex()
-        .to_string();
-    format!("om_{}.json", &key[..28])
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ShmSourceHygieneEntry {
     pub(super) stat: crate::zygote::OleanFileStatSig,
@@ -5367,50 +6401,253 @@ pub(super) struct ShmSourceHygieneEntry {
     pub(super) epoch: String,
 }
 
-pub(crate) fn load_source_hygiene_cached(src_path: &Path) -> Result<splitter::HygieneReport> {
-    let cur_stat = path_olean_stat_sig(src_path);
-    let cache_file_name = if let Some(st) = cur_stat {
-        let key = blake3::hash(src_path.to_string_lossy().as_bytes())
-            .to_hex()
-            .to_string();
-        let file_name = format!("sh_{}.json", &key[..28]);
-        if crate::zygote::dev_records_subsecond_timestamps(&st) {
-            if let Some(bytes) =
-                crate::shm_cache::read_verified_private_shm_file("src_hygiene_v2", &file_name)
-            {
-                if let Ok(entry) = serde_json::from_slice::<ShmSourceHygieneEntry>(&bytes) {
-                    if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH && entry.stat == st {
-                        return Ok(entry.hygiene);
+pub(crate) fn load_source_analysis_cached(
+    src_path: &Path,
+) -> Result<std::sync::Arc<CachedSourceAnalysis>> {
+    let window = current_memo_window();
+    let cur_stat = path_regular_stat_sig_nofollow(src_path).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Source `{}` is missing or not a regular file",
+            src_path.display()
+        )
+    })?;
+    let canon_bytes_opt = canon_artifact_path_bytes(src_path);
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(src_path);
+    let now_ns = crate::zygote::wall_clock_ns();
+    let shm_file_opt = if let Some(ref canon_bytes) = canon_bytes_opt {
+        if crate::zygote::dev_records_subsecond_timestamps(&cur_stat) {
+            let memo = SOURCE_ANALYSIS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(g) = memo.lock() {
+                if let Some((w, cached)) = g.get(canon_bytes) {
+                    if *w == window && cached.stat == cur_stat {
+                        return Ok(std::sync::Arc::clone(cached));
+                    }
+                }
+            }
+            let key = blake3::hash(canon_bytes).to_hex().to_string();
+            let file_name = format!("sa_{}.json", &key[..28]);
+            if allow_shm && olean_stat_sig_trusted_at(&cur_stat, now_ns) {
+                if let Some(bytes) = crate::shm_cache::read_verified_private_shm_file(
+                    SHM_SRC_ANALYSIS_NAMESPACE,
+                    &file_name,
+                ) {
+                    if let Ok(entry) = serde_json::from_slice::<CachedSourceAnalysis>(&bytes) {
+                        let sample_ok = if cur_stat.size > 65536 {
+                            entry.sample_key.is_some()
+                                && compute_single_file_sample_key_nofollow(src_path, cur_stat.size)
+                                    == entry.sample_key
+                        } else {
+                            true
+                        };
+                        if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+                            && entry.canon_path_bytes == *canon_bytes
+                            && entry.stat == cur_stat
+                            && sample_ok
+                        {
+                            let arc = std::sync::Arc::new(entry);
+                            if let Ok(mut g) = memo.lock() {
+                                if current_memo_window() == window {
+                                    if g.len() >= 16_384 {
+                                        g.clear();
+                                    }
+                                    g.insert(canon_bytes.clone(), (window, std::sync::Arc::clone(&arc)));
+                                }
+                            }
+                            let hyg_memo = SOURCE_HYGIENE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                            if let Ok(mut hg) = hyg_memo.lock() {
+                                if current_memo_window() == window {
+                                    if hg.len() >= 65_536 {
+                                        hg.clear();
+                                    }
+                                    hg.insert(canon_bytes.clone(), (window, cur_stat, arc.hygiene.clone()));
+                                }
+                            }
+                            return Ok(arc);
+                        }
+                    }
+                }
+            }
+            Some(file_name)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    let (fd_pre, raw_bytes, fd_post) = read_regular_file_bound_stat(src_path)?;
+    let b3 = *blake3::hash(&raw_bytes).as_bytes();
+    let sample_key = (raw_bytes.len() > 65536)
+        .then(|| compute_single_file_sample_key_bytes(&raw_bytes));
+    let src = String::from_utf8(raw_bytes)
+        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in `{}`: {e}", src_path.display()))?;
+    let lake_text_hash = lake_hash_text(&src);
+    let header = parse_header_info(&src);
+    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src));
+    let csimp_decls = crate::lake_build::scrape_raw_csimp_decls(&src);
+    let root_runtime_flags = splitter::scan_raw_root_runtime_replacement_flags(&src);
+    let elab_host_effects_allow_pure_macros =
+        splitter::source_may_execute_elab_host_effects(&src, false);
+    let elab_host_effects_reject_pure_macros =
+        splitter::source_may_execute_elab_host_effects(&src, true);
+    let reads_host_state = splitter::source_may_read_host_state(&src);
+    let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
+    let uses_include_str = source_uses_include_str(&src);
+
+    let entry = CachedSourceAnalysis {
+        canon_path_bytes: canon_bytes_opt.clone().unwrap_or_default(),
+        stat: fd_post,
+        blake3: b3,
+        lake_text_hash,
+        header,
+        hygiene,
+        csimp_decls,
+        root_runtime_flags,
+        elab_host_effects_allow_pure_macros,
+        elab_host_effects_reject_pure_macros,
+        reads_host_state,
+        pinned_reads_host_state,
+        uses_include_str,
+        sample_key,
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+    };
+    let arc = std::sync::Arc::new(entry);
+    if let Some(post_st) = path_regular_stat_sig_nofollow(src_path) {
+        if fd_pre == fd_post
+            && fd_pre == cur_stat
+            && post_st == fd_post
+            && olean_stat_sig_trusted_at(&post_st, read_started_ns)
+        {
+            if let Some(canon_bytes) = canon_bytes_opt {
+                let memo = SOURCE_ANALYSIS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut g) = memo.lock() {
+                    if current_memo_window() == window {
+                        if g.len() >= 16_384 {
+                            g.clear();
+                        }
+                        g.insert(canon_bytes.clone(), (window, std::sync::Arc::clone(&arc)));
+                    }
+                }
+                let hyg_memo = SOURCE_HYGIENE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut hg) = hyg_memo.lock() {
+                    if current_memo_window() == window {
+                        if hg.len() >= 65_536 {
+                            hg.clear();
+                        }
+                        hg.insert(canon_bytes, (window, post_st, arc.hygiene.clone()));
+                    }
+                }
+            }
+            if allow_shm {
+                if let Some(file_name) = shm_file_opt {
+                    if let Ok(bytes) = serde_json::to_vec(&*arc) {
+                        let _ = crate::shm_cache::write_verified_private_shm_file(
+                            SHM_SRC_ANALYSIS_NAMESPACE,
+                            &file_name,
+                            &bytes,
+                        );
                     }
                 }
             }
         }
-        Some(file_name)
+    }
+    Ok(arc)
+}
+
+pub(crate) fn load_source_hygiene_cached(src_path: &Path) -> Result<splitter::HygieneReport> {
+    let window = current_memo_window();
+    let cur_stat = path_regular_stat_sig_nofollow(src_path);
+    let canon_bytes_opt = cur_stat.and_then(|_| canon_artifact_path_bytes(src_path));
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(src_path);
+    let cache_file_name = if let (Some(st), Some(ref canon_bytes)) = (cur_stat, &canon_bytes_opt) {
+        if crate::zygote::dev_records_subsecond_timestamps(&st) {
+            let memo = SOURCE_HYGIENE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Ok(g) = memo.lock() {
+                if let Some((w, cached_st, hyg)) = g.get(canon_bytes) {
+                    if *w == window && *cached_st == st {
+                        return Ok(hyg.clone());
+                    }
+                }
+            }
+            let key = blake3::hash(src_path.to_string_lossy().as_bytes())
+                .to_hex()
+                .to_string();
+            let file_name = format!("sh_{}.json", &key[..28]);
+            if allow_shm {
+                if let Some(bytes) =
+                    crate::shm_cache::read_verified_private_shm_file("src_hygiene_v2", &file_name)
+                {
+                    if let Ok(entry) = serde_json::from_slice::<ShmSourceHygieneEntry>(&bytes) {
+                        if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH && entry.stat == st {
+                            if let Ok(mut g) = memo.lock() {
+                                if current_memo_window() == window {
+                                    if g.len() >= 65_536 {
+                                        g.clear();
+                                    }
+                                    g.insert(
+                                        canon_bytes.clone(),
+                                        (window, st, entry.hygiene.clone()),
+                                    );
+                                }
+                            }
+                            return Ok(entry.hygiene);
+                        }
+                    }
+                }
+            }
+            Some(file_name)
+        } else {
+            None
+        }
     } else {
         None
     };
     let read_started_ns = crate::zygote::wall_clock_ns();
-    let (fd_pre, raw_bytes, fd_post) = read_regular_file_bound_stat(src_path)?;
-    let src = String::from_utf8(raw_bytes)
-        .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in `{}`: {e}", src_path.display()))?;
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src));
-    if let (Some(file_name), Some(post_st)) = (cache_file_name, path_olean_stat_sig(src_path)) {
-        if fd_pre == fd_post
-            && Some(fd_pre) == cur_stat
-            && post_st == fd_post
-            && olean_stat_sig_trusted_at(&post_st, read_started_ns)
-        {
-            let entry = ShmSourceHygieneEntry {
-                stat: post_st,
-                hygiene: hygiene.clone(),
-                epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-            };
-            if let Ok(bytes) = serde_json::to_vec(&entry) {
-                let _ = crate::shm_cache::write_verified_private_shm_file(
-                    "src_hygiene_v2",
-                    &file_name,
-                    &bytes,
-                );
+    let (src_holder, fd_stable, fd_post_opt) =
+        if let Some((src_arc, _, _)) = crate::lake_build::read_source_text_blake3_and_header_cached(src_path) {
+            let post = path_regular_stat_sig_nofollow(src_path);
+            let stable = cur_stat.is_some() && post == cur_stat;
+            (src_arc, stable, post)
+        } else {
+            let (fd_pre, raw_bytes, fd_post) = read_regular_file_bound_stat(src_path)?;
+            let src = String::from_utf8(raw_bytes)
+                .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in `{}`: {e}", src_path.display()))?;
+            let post = path_regular_stat_sig_nofollow(src_path);
+            let stable = fd_pre == fd_post && Some(fd_pre) == cur_stat && post == Some(fd_post);
+            (std::sync::Arc::from(src), stable, post)
+        };
+    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(src_holder.as_ref()));
+    if let Some(post_st) = fd_post_opt {
+        if fd_stable && olean_stat_sig_trusted_at(&post_st, read_started_ns) {
+            if let Some(canon_bytes) = canon_bytes_opt {
+                let memo = SOURCE_HYGIENE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+                if let Ok(mut g) = memo.lock() {
+                    if current_memo_window() == window {
+                        if g.len() >= 65_536 {
+                            g.clear();
+                        }
+                        g.insert(canon_bytes, (window, post_st, hygiene.clone()));
+                    }
+                }
+            }
+            if allow_shm {
+                if let Some(file_name) = cache_file_name {
+                    let entry = ShmSourceHygieneEntry {
+                        stat: post_st,
+                        hygiene: hygiene.clone(),
+                        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&entry) {
+                        let _ = crate::shm_cache::write_verified_private_shm_file(
+                            "src_hygiene_v2",
+                            &file_name,
+                            &bytes,
+                        );
+                    }
+                }
             }
         }
     }
@@ -5424,262 +6661,59 @@ pub(crate) fn load_source_hygiene_cached(src_path: &Path) -> Result<splitter::Hy
 /// when present, `0` when absent).
 #[allow(clippy::type_complexity)]
 pub(crate) fn compute_replayed_olean_ilean_digest(olean_path: &Path) -> Result<String> {
-    let window = current_memo_window();
     let ilean_path = olean_path.with_extension("ilean");
     let srv_path = olean_path.with_extension("olean.server");
     let priv_path = olean_path.with_extension("olean.private");
-    let cur_stats = [
-        path_olean_stat_sig(olean_path),
-        path_olean_stat_sig(&ilean_path),
-        path_olean_stat_sig(&srv_path),
-        path_olean_stat_sig(&priv_path),
+    let specs = [
+        ("olean", olean_path.to_path_buf(), true),
+        ("ilean", ilean_path, false),
+        ("srv", srv_path, false),
+        ("priv", priv_path, false),
     ];
-    let memo = REPLAYED_OLEAN_DIGEST_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-    if olean_stat_bundle_trusted_for_reuse(&cur_stats) {
-        if let Ok(g) = memo.lock() {
-            if let Some((w, cached_stats, hit)) = g.get(olean_path) {
-                if *w == window && *cached_stats == cur_stats {
-                    return Ok(hit.clone());
-                }
-            }
-        }
-        let shm_file_name = shm_replayed_olean_cache_file_name(olean_path);
-        if let Some(bytes) =
-            crate::shm_cache::read_verified_private_shm_file("olean_meta_v2", &shm_file_name)
-        {
-            if let Ok(entry) = serde_json::from_slice::<ShmReplayedOleanDigestEntry>(&bytes) {
-                if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
-                    && entry.stats == cur_stats
-                    && !entry.digest.is_empty()
-                {
-                    if let Ok(mut g) = memo.lock() {
-                        if current_memo_window() == window {
-                            if g.len() >= 65536 {
-                                g.clear();
-                            }
-                            g.insert(
-                                olean_path.to_path_buf(),
-                                (window, cur_stats, entry.digest.clone()),
-                            );
-                        }
-                    }
-                    if let (Some(st0), Some((imps, is_mod))) = (cur_stats[0], entry.imports) {
-                        let imemo =
-                            OLEAN_BINARY_IMPORTS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-                        if let Ok(mut ig) = imemo.lock() {
-                            if current_memo_window() == window && ig.len() < 65536 {
-                                ig.insert(olean_path.to_path_buf(), (window, st0, imps, is_mod));
-                            }
-                        }
-                    }
-                    return Ok(entry.digest);
-                }
-            }
+    let (hashes, _) = resolve_artifact_bundle_hashes(
+        olean_path,
+        &specs,
+        true,
+        true,
+        true,
+        None,
+        true,
+        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+    )?;
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean-replayed-olean-ilean-v1\n");
+    for ((tag, _, _), hash_opt) in specs.iter().zip(hashes.iter()) {
+        if let Some(raw_hash) = hash_opt {
+            h.update(&[1u8]);
+            update_lp(&mut h, tag.as_bytes(), raw_hash);
+        } else {
+            h.update(&[0u8]);
+            update_lp(&mut h, tag.as_bytes(), b"");
         }
     }
-    let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
-    let _guard = lock
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
-    let _flock_guard = if let Some(pkg_root) = infer_pkg_root_from_artifact_path(olean_path) {
-        Some(acquire_publish_flock_mode(&pkg_root, false, true)?)
-    } else {
-        None
-    };
-    let pre_stats = [
-        path_olean_stat_sig(olean_path),
-        path_olean_stat_sig(&ilean_path),
-        path_olean_stat_sig(&srv_path),
-        path_olean_stat_sig(&priv_path),
-    ];
-    let read_started_ns = crate::zygote::wall_clock_ns();
-    let paths = vec![
-        olean_path.to_path_buf(),
-        ilean_path.clone(),
-        srv_path.clone(),
-        priv_path.clone(),
-    ];
-    let digest = || -> Result<(
-        String,
-        Option<(Vec<ParsedImport>, bool)>,
-        [Option<crate::zygote::OleanFileStatSig>; 4],
-        bool,
-    )> {
-        let mut h = blake3::Hasher::new();
-        h.update(b"turbo-lean-replayed-olean-ilean-v1\n");
-        let mut parsed_imps = None;
-        let mut fd_stats = [None; 4];
-        let mut fd_stable = true;
-        for (idx, (tag, p, required)) in [
-            ("olean", olean_path, true),
-            ("ilean", ilean_path.as_path(), false),
-            ("srv", srv_path.as_path(), false),
-            ("priv", priv_path.as_path(), false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            match read_regular_file_bound_stat(p) {
-                Ok((fpre, bytes, fpost)) => {
-                    anyhow::ensure!(
-                        !required || !bytes.is_empty(),
-                        "Replay-verified artifact `{}` is not a non-empty regular file",
-                        p.display()
-                    );
-                    if fpre != fpost {
-                        fd_stable = false;
-                    }
-                    fd_stats[idx] = Some(fpost);
-                    h.update(&[1u8]);
-                    if tag == "olean" {
-                        parsed_imps = parse_olean_binary_imports(&bytes);
-                    }
-                    update_lp(&mut h, tag.as_bytes(), blake3::hash(&bytes).as_bytes());
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
-                    h.update(&[0u8]);
-                    update_lp(&mut h, tag.as_bytes(), b"");
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                    anyhow::bail!(
-                        "Replay-verified artifact `{}` is not a non-empty regular file",
-                        p.display()
-                    );
-                }
-                Err(e) => {
-                    return Err(e).with_context(|| {
-                        format!("Failed to read replay-verified artifact `{}`", p.display())
-                    })
-                }
-            }
-        }
-        Ok((h.finalize().to_hex().to_string(), parsed_imps, fd_stats, fd_stable))
-    };
-    let (res, parsed_imps, fd_stats, fd_stable) = match _flock_guard.as_ref() {
-        Some(g) => g.read_consistent(&paths, digest),
-        None => digest(),
-    }?;
-    let post_stats = [
-        path_olean_stat_sig(olean_path),
-        path_olean_stat_sig(&ilean_path),
-        path_olean_stat_sig(&srv_path),
-        path_olean_stat_sig(&priv_path),
-    ];
-    if fd_stable
-        && fd_stats == pre_stats
-        && post_stats == pre_stats
-        && olean_stat_bundle_trusted_to_store(&post_stats, read_started_ns)
-    {
-        if let Ok(mut g) = memo.lock() {
-            if current_memo_window() == window {
-                if g.len() >= 65536 {
-                    g.clear();
-                }
-                g.insert(olean_path.to_path_buf(), (window, post_stats, res.clone()));
-            }
-        }
-        if let (Some(st0), Some((ref imps, is_mod))) = (post_stats[0], &parsed_imps) {
-            let imemo = OLEAN_BINARY_IMPORTS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-            if let Ok(mut ig) = imemo.lock() {
-                if current_memo_window() == window && ig.len() < 65536 {
-                    ig.insert(
-                        olean_path.to_path_buf(),
-                        (window, st0, imps.clone(), *is_mod),
-                    );
-                }
-            }
-        }
-        let shm_file_name = shm_replayed_olean_cache_file_name(olean_path);
-        let shm_entry = ShmReplayedOleanDigestEntry {
-            stats: post_stats,
-            digest: res.clone(),
-            imports: parsed_imps,
-            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
-        };
-        if let Ok(bytes) = serde_json::to_vec(&shm_entry) {
-            let _ = crate::shm_cache::write_verified_private_shm_file(
-                "olean_meta_v2",
-                &shm_file_name,
-                &bytes,
-            );
-        }
-    }
-    Ok(res)
+    Ok(h.finalize().to_hex().to_string())
 }
 
 pub(crate) fn read_olean_binary_imports_cached(
     olean_path: &Path,
 ) -> Result<(Vec<ParsedImport>, bool)> {
-    let window = current_memo_window();
-    let cur_stat = path_olean_stat_sig(olean_path);
-    let memo = OLEAN_BINARY_IMPORTS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(st) = cur_stat {
-        if crate::zygote::dev_records_subsecond_timestamps(&st) {
-            if let Ok(g) = memo.lock() {
-                if let Some((w, cached_st, imps, is_mod)) = g.get(olean_path) {
-                    if *w == window && *cached_st == st {
-                        return Ok((imps.clone(), *is_mod));
-                    }
-                }
-            }
-            let shm_file_name = shm_replayed_olean_cache_file_name(olean_path);
-            if let Some(bytes) =
-                crate::shm_cache::read_verified_private_shm_file("olean_meta_v2", &shm_file_name)
-            {
-                if let Ok(entry) = serde_json::from_slice::<ShmReplayedOleanDigestEntry>(&bytes) {
-                    if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH && entry.stats[0] == Some(st) {
-                        if let Some((imps, is_mod)) = entry.imports {
-                            if let Ok(mut g) = memo.lock() {
-                                if current_memo_window() == window {
-                                    if g.len() >= 65536 {
-                                        g.clear();
-                                    }
-                                    g.insert(
-                                        olean_path.to_path_buf(),
-                                        (window, st, imps.clone(), is_mod),
-                                    );
-                                }
-                            }
-                            return Ok((imps, is_mod));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let read_started_ns = crate::zygote::wall_clock_ns();
-    let (fd_pre, bytes, fd_post) = read_regular_file_bound_stat(olean_path).with_context(|| {
+    let entry = hash_single_artifact_file_cached(
+        olean_path,
+        true,
+        !crate::shm_cache::is_untrusted_shm_bypass_active(),
+    )
+    .with_context(|| {
         format!(
             "Failed to read `.olean` `{}` for binary import header",
             olean_path.display()
         )
     })?;
-    let (imps, is_mod) = parse_olean_binary_imports(&bytes).ok_or_else(|| {
+    entry.olean_imports.ok_or_else(|| {
         anyhow::anyhow!(
             "Failed to parse binary `.olean` header of `{}`: fail-closed",
             olean_path.display()
         )
-    })?;
-    if let Some(post_st) = path_olean_stat_sig(olean_path) {
-        if fd_pre == fd_post
-            && Some(fd_pre) == cur_stat
-            && post_st == fd_post
-            && olean_stat_sig_trusted_at(&post_st, read_started_ns)
-        {
-            if let Ok(mut g) = memo.lock() {
-                if current_memo_window() == window {
-                    if g.len() >= 65536 {
-                        g.clear();
-                    }
-                    g.insert(
-                        olean_path.to_path_buf(),
-                        (window, post_st, imps.clone(), is_mod),
-                    );
-                }
-            }
-        }
-    }
-    Ok((imps, is_mod))
+    })
 }
 
 pub(crate) fn project_disallowed_replay_store_roots(cfg: &ProjectConfig) -> Vec<PathBuf> {
@@ -5706,29 +6740,20 @@ pub(crate) fn is_root_project_olean_path(cfg: &ProjectConfig, olean_path: &Path)
     let canon_olean = olean_path
         .canonicalize()
         .unwrap_or_else(|_| olean_path.to_path_buf());
-    let canon_root_lib = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.build_dir)
-        .join(&cfg.root_pkg.lean_lib_dir)
-        .canonicalize()
-        .unwrap_or_else(|_| {
-            cfg.root_pkg
-                .pkg_root
-                .join(&cfg.root_pkg.build_dir)
-                .join(&cfg.root_pkg.lean_lib_dir)
-        });
-    let canon_root_pkg = cfg
-        .root_pkg
-        .pkg_root
-        .canonicalize()
-        .unwrap_or_else(|_| cfg.root_pkg.pkg_root.clone());
-    let canon_packages = cfg
-        .root_pkg
-        .pkg_root
-        .join(&cfg.root_pkg.packages_dir)
-        .canonicalize()
-        .unwrap_or_else(|_| cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
+    let canon_root_lib = {
+        let p = cfg
+            .root_pkg
+            .pkg_root
+            .join(&cfg.root_pkg.build_dir)
+            .join(&cfg.root_pkg.lean_lib_dir);
+        canonicalize_dir_cached(&p).unwrap_or(p)
+    };
+    let canon_root_pkg = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)
+        .unwrap_or_else(|| cfg.root_pkg.pkg_root.clone());
+    let canon_packages = {
+        let p = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir);
+        canonicalize_dir_cached(&p).unwrap_or(p)
+    };
     canon_olean.starts_with(&canon_root_lib)
         || (canon_olean.starts_with(&canon_root_pkg) && !canon_olean.starts_with(&canon_packages))
 }
@@ -5960,6 +6985,10 @@ pub(crate) struct ReplayLookupBatchCache {
     pub(super) node_ids: HashMap<PathBuf, usize>,
     pub(super) node_closures: Vec<Option<ReplayClosureMemoEntry>>,
     pub(super) node_header_sigs: Vec<Option<crate::zygote::OleanFileStatSig>>,
+    pub(super) batch_read_only: bool,
+    pub(super) batch_resolved_memo: HashMap<String, Option<PathBuf>>,
+    pub(super) batch_digest_memo: HashMap<PathBuf, String>,
+    pub(super) verified_tc_paths: HashMap<PathBuf, crate::zygote::OleanFileStatSig>,
     pub(super) dirs: Vec<PathBuf>,
     pub(super) disallowed_roots: Vec<PathBuf>,
     pub(super) store_outside_disallowed: bool,
@@ -5995,31 +7024,22 @@ impl ReplayLookupBatchCache {
             None
         };
         let policy_dig = crate::splitter::current_kernel_policy_digest();
-        let canon_root_lib = cfg
-            .root_pkg
-            .pkg_root
-            .join(&cfg.root_pkg.build_dir)
-            .join(&cfg.root_pkg.lean_lib_dir)
-            .canonicalize()
-            .unwrap_or_else(|_| {
-                cfg.root_pkg
-                    .pkg_root
-                    .join(&cfg.root_pkg.build_dir)
-                    .join(&cfg.root_pkg.lean_lib_dir)
-            });
-        let canon_root_pkg = cfg
-            .root_pkg
-            .pkg_root
-            .canonicalize()
-            .unwrap_or_else(|_| cfg.root_pkg.pkg_root.clone());
-        let canon_packages = cfg
-            .root_pkg
-            .pkg_root
-            .join(&cfg.root_pkg.packages_dir)
-            .canonicalize()
-            .unwrap_or_else(|_| cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir));
-        let canon_extra_root_lib =
-            extra_root_lib.map(|p| p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        let canon_root_lib = {
+            let p = cfg
+                .root_pkg
+                .pkg_root
+                .join(&cfg.root_pkg.build_dir)
+                .join(&cfg.root_pkg.lean_lib_dir);
+            canonicalize_dir_cached(&p).unwrap_or(p)
+        };
+        let canon_root_pkg = canonicalize_dir_cached(&cfg.root_pkg.pkg_root)
+            .unwrap_or_else(|| cfg.root_pkg.pkg_root.clone());
+        let canon_packages = {
+            let p = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.packages_dir);
+            canonicalize_dir_cached(&p).unwrap_or(p)
+        };
+        let canon_extra_root_lib = extra_root_lib
+            .map(|p| canonicalize_dir_cached(p).unwrap_or_else(|| p.to_path_buf()));
         Self {
             path_memo: HashMap::new(),
             env_memo: HashMap::new(),
@@ -6028,6 +7048,10 @@ impl ReplayLookupBatchCache {
             node_ids: HashMap::new(),
             node_closures: Vec::new(),
             node_header_sigs: Vec::new(),
+            batch_read_only: false,
+            batch_resolved_memo: HashMap::new(),
+            batch_digest_memo: HashMap::new(),
+            verified_tc_paths: HashMap::new(),
             dirs,
             disallowed_roots,
             store_outside_disallowed,
@@ -6040,8 +7064,75 @@ impl ReplayLookupBatchCache {
         }
     }
 
+    /// Enable single-shot read-only batch mode (used exclusively by
+    /// `ensure_imported_oleans_replayed_with_roots_and_axioms` for a single read-only loop over
+    /// the imported cone with zero intervening disk mutations). Every module is freshly resolved,
+    /// stat-checked, and digested on first encounter within this batch, eliminating O(|E|·|V|)
+    /// redundant re-verification across the cone.
+    pub(crate) fn set_batch_read_only(&mut self, v: bool) {
+        self.batch_read_only = v;
+        if !v {
+            self.batch_resolved_memo.clear();
+            self.batch_digest_memo.clear();
+        }
+    }
+
     pub(super) fn resolve_module_along_dirs(&self, m: &str) -> Option<PathBuf> {
         resolve_olean_along_search_dirs(&self.dirs, m)
+    }
+
+    pub(super) fn resolve_module_along_dirs_cached(&mut self, m: &str) -> Option<PathBuf> {
+        if self.batch_read_only {
+            if let Some(hit) = self.batch_resolved_memo.get(m) {
+                return hit.clone();
+            }
+            let res = resolve_olean_along_search_dirs(&self.dirs, m);
+            self.batch_resolved_memo.insert(m.to_string(), res.clone());
+            return res;
+        }
+        resolve_olean_along_search_dirs(&self.dirs, m)
+    }
+
+    pub(super) fn is_tc_olean_cached(&mut self, cfg: &ProjectConfig, path: &Path) -> bool {
+        if let Some(&sig) = self.verified_tc_paths.get(path) {
+            if self.batch_read_only {
+                return true;
+            }
+            let now_ns = crate::zygote::wall_clock_ns();
+            if olean_stat_sig_trusted_at(&sig, now_ns)
+                && path_regular_stat_sig_nofollow(path) == Some(sig)
+            {
+                return true;
+            }
+            self.verified_tc_paths.remove(path);
+        }
+        if is_verified_toolchain_olean_file(
+            &cfg.toolchain_lib_lean,
+            Some(&cfg.lean_githash),
+            path,
+        ) {
+            let now_ns = crate::zygote::wall_clock_ns();
+            if let Some(sig) = path_regular_stat_sig_nofollow(path) {
+                if self.batch_read_only || olean_stat_sig_trusted_at(&sig, now_ns) {
+                    self.verified_tc_paths.insert(path.to_path_buf(), sig);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn replayed_digest_cached(&mut self, path: &Path) -> Result<String> {
+        if self.batch_read_only {
+            if let Some(hit) = self.batch_digest_memo.get(path) {
+                return Ok(hit.clone());
+            }
+            let dig = compute_replayed_olean_ilean_digest(path)?;
+            self.batch_digest_memo
+                .insert(path.to_path_buf(), dig.clone());
+            return Ok(dig);
+        }
+        compute_replayed_olean_ilean_digest(path)
     }
 
     pub(super) fn intern_node(&mut self, path: &Path) -> usize {
@@ -6058,6 +7149,9 @@ impl ReplayLookupBatchCache {
     }
 
     pub(super) fn closure_memo_is_fresh(&self, entry: &ReplayClosureMemoEntry) -> bool {
+        if self.batch_read_only {
+            return true;
+        }
         for &nid in &entry.reach {
             let Some(expected_sig) = self.node_header_sigs[nid] else {
                 return false;
@@ -6105,11 +7199,13 @@ impl ReplayLookupBatchCache {
         }
         let mut stack = vec![Frame::Enter(root_id)];
         let mut visiting: HashSet<usize> = HashSet::new();
+        let mut fresh_this_call: HashSet<usize> = HashSet::new();
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Enter(uid) => {
                     if let Some(ref existing) = self.node_closures[uid] {
-                        if self.closure_memo_is_fresh(existing) {
+                        if fresh_this_call.contains(&uid) || self.closure_memo_is_fresh(existing) {
+                            fresh_this_call.insert(uid);
                             continue;
                         }
                         self.node_closures[uid] = None;
@@ -6139,7 +7235,7 @@ impl ReplayLookupBatchCache {
                     let mut child_ids = Vec::new();
                     for imp in imps {
                         let m = imp.module;
-                        let path = self.resolve_module_along_dirs(&m).ok_or_else(|| {
+                        let path = self.resolve_module_along_dirs_cached(&m).ok_or_else(|| {
                             anyhow::anyhow!(
                                 "Unresolvable binary import `{}` required by `{}` along LEAN_PATH: fail-closed",
                                 m,
@@ -6148,28 +7244,28 @@ impl ReplayLookupBatchCache {
                         })?;
                         self.path_memo.insert(m.clone(), path.clone());
                         direct_resolved.push((m.clone(), path.clone()));
-                        if is_verified_toolchain_olean_file(
-                            &cfg.toolchain_lib_lean,
-                            Some(&cfg.lean_githash),
-                            &path,
-                        ) {
+                        if self.is_tc_olean_cached(cfg, &path) {
                             direct_tc.push(m);
                             continue;
                         }
-                        let dep_dig = compute_replayed_olean_ilean_digest(&path)?;
+                        let dep_dig = self.replayed_digest_cached(&path)?;
                         let cid = self.intern_node(&path);
                         child_ids.push(cid);
                         direct_non_tc.push((m, path, dep_dig));
                     }
-                    let to_visit: Vec<usize> = child_ids
-                        .iter()
-                        .copied()
-                        .filter(|&cid| {
-                            self.node_closures[cid]
-                                .as_ref()
-                                .is_none_or(|e| !self.closure_memo_is_fresh(e))
-                        })
-                        .collect();
+                    let mut to_visit: Vec<usize> = Vec::new();
+                    for &cid in &child_ids {
+                        if fresh_this_call.contains(&cid) {
+                            continue;
+                        }
+                        if let Some(ref e) = self.node_closures[cid] {
+                            if self.closure_memo_is_fresh(e) {
+                                fresh_this_call.insert(cid);
+                                continue;
+                            }
+                        }
+                        to_visit.push(cid);
+                    }
                     stack.push(Frame::Exit(
                         uid,
                         child_ids,
@@ -6210,6 +7306,7 @@ impl ReplayLookupBatchCache {
                         tc_mods: tc_vec,
                         non_tc_mods: non_tc_vec,
                     });
+                    fresh_this_call.insert(uid);
                 }
             }
         }
@@ -6364,6 +7461,9 @@ impl ReplayLookupBatchCache {
         self.node_ids.clear();
         self.node_closures.clear();
         self.node_header_sigs.clear();
+        self.batch_resolved_memo.clear();
+        self.batch_digest_memo.clear();
+        self.verified_tc_paths.clear();
     }
 
     pub(crate) fn is_replayed_in_store_with_binds_policy(
@@ -6638,6 +7738,41 @@ pub fn compute_module_cas_key(
     compute_module_cas_key_with_dynlibs(cfg, node, dep_olean_digests, needs_c_override, &[])
 }
 
+type LeanBinDigestMemoKey = (PathBuf, u64, u64, i64, i64, i64, i64, u64);
+
+fn cached_lean_bin_digest(lean_bin: &Path) -> Result<[u8; 32]> {
+    static LEAN_BIN_DIGEST_CACHE: std::sync::OnceLock<Mutex<HashMap<LeanBinDigestMemoKey, [u8; 32]>>> =
+        std::sync::OnceLock::new();
+    let canon = fs::canonicalize(lean_bin).unwrap_or_else(|_| lean_bin.to_path_buf());
+    let meta = fs::metadata(&canon).context("Cannot stat Lean compiler")?;
+    let sig = crate::zygote::OleanFileStatSig::from_meta(&meta);
+    let key = (
+        canon.clone(),
+        sig.dev,
+        sig.ino,
+        sig.mtime_sec,
+        sig.mtime_nsec,
+        sig.ctime_sec,
+        sig.ctime_nsec,
+        sig.size,
+    );
+    let cache = LEAN_BIN_DIGEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&digest) = guard.get(&key) {
+            return Ok(digest);
+        }
+    }
+    let bytes = fs::read(&canon).context("Cannot hash Lean compiler")?;
+    let digest = *blake3::hash(&bytes).as_bytes();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, digest);
+    }
+    Ok(digest)
+}
+
 pub fn compute_module_cas_key_with_dynlibs(
     cfg: &ProjectConfig,
     node: &ModuleNode,
@@ -6645,6 +7780,54 @@ pub fn compute_module_cas_key_with_dynlibs(
     needs_c_override: bool,
     import_dynlib_digests: &[(String, String)],
 ) -> Result<String> {
+    let active_posture = crate::splitter::active_transitive_csimp_posture_digest();
+    compute_module_cas_key_with_dynlibs_and_csimp(
+        cfg,
+        node,
+        dep_olean_digests,
+        needs_c_override,
+        import_dynlib_digests,
+        active_posture.as_deref(),
+    )
+}
+
+/// Compute a single module CAS action key, additionally binding an optional validated 64-hex
+/// `transitive_csimp_posture_digest` (`G1` Stage B) fail-closed.
+pub fn compute_module_cas_key_with_dynlibs_and_csimp(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    dep_olean_digests: &[(String, String)],
+    needs_c_override: bool,
+    import_dynlib_digests: &[(String, String)],
+    transitive_csimp_posture_digest: Option<&str>,
+) -> Result<String> {
+    let (primary, _) = compute_module_cas_key_pair_with_dynlibs_and_csimp(
+        cfg,
+        node,
+        dep_olean_digests,
+        needs_c_override,
+        false,
+        import_dynlib_digests,
+        transitive_csimp_posture_digest,
+    )?;
+    Ok(primary)
+}
+
+/// Compute `(primary_key, optional_fallback_c_key)` in a single pass so `!node.needs_c` modules
+/// validate inputs, hash `lean_bin`, and hash the common prefix/suffix only once.
+pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
+    cfg: &ProjectConfig,
+    node: &ModuleNode,
+    dep_olean_digests: &[(String, String)],
+    needs_c_override: bool,
+    also_compute_needs_c_true: bool,
+    import_dynlib_digests: &[(String, String)],
+    transitive_csimp_posture_digest: Option<&str>,
+) -> Result<(String, Option<String>)> {
+    let validated_csimp_posture = match transitive_csimp_posture_digest {
+        Some(raw) => Some(crate::kernel::validate_transitive_csimp_posture_digest(raw)?),
+        None => None,
+    };
     let toolchain_valid =
         !cfg.toolchain.is_empty() && !cfg.lean_githash.is_empty() && cfg.lean_bin.is_file();
     let args_valid = node
@@ -6717,90 +7900,106 @@ pub fn compute_module_cas_key_with_dynlibs(
         );
     }
     validate_materialized_artifacts(cfg)?;
-    let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean-module-cas-v8\n");
+    let lean_bin_digest = cached_lean_bin_digest(&cfg.lean_bin)?;
+    let mut prefix = blake3::Hasher::new();
+    prefix.update(b"turbo-lean-module-cas-v8\n");
     update_lp(
-        &mut h,
+        &mut prefix,
         b"build_epoch",
         crate::TURBO_LEAN_BUILD_EPOCH.as_bytes(),
     );
-    update_lp(&mut h, b"toolchain", cfg.toolchain.as_bytes());
-    update_lp(&mut h, b"githash", cfg.lean_githash.as_bytes());
-    update_lp(
-        &mut h,
-        b"lean_bin_digest",
-        blake3::hash(&fs::read(&cfg.lean_bin).context("Cannot hash Lean compiler")?).as_bytes(),
-    );
-    update_lp(&mut h, b"os", std::env::consts::OS.as_bytes());
-    update_lp(&mut h, b"arch", std::env::consts::ARCH.as_bytes());
-    update_lp(&mut h, b"pkg_cfg", node.pkg_config_digest.as_bytes());
-    update_lp(&mut h, b"pkg_name", node.pkg_name.as_bytes());
-    update_lp(&mut h, b"pkg_base_name", node.pkg_base_name.as_bytes());
-    update_lp(&mut h, b"target", node.target_name.as_bytes());
-    update_lp(&mut h, b"module", node.module_name.as_bytes());
+    update_lp(&mut prefix, b"toolchain", cfg.toolchain.as_bytes());
+    update_lp(&mut prefix, b"githash", cfg.lean_githash.as_bytes());
+    update_lp(&mut prefix, b"lean_bin_digest", &lean_bin_digest);
+    update_lp(&mut prefix, b"os", std::env::consts::OS.as_bytes());
+    update_lp(&mut prefix, b"arch", std::env::consts::ARCH.as_bytes());
+    update_lp(&mut prefix, b"pkg_cfg", node.pkg_config_digest.as_bytes());
+    update_lp(&mut prefix, b"pkg_name", node.pkg_name.as_bytes());
+    update_lp(&mut prefix, b"pkg_base_name", node.pkg_base_name.as_bytes());
+    update_lp(&mut prefix, b"target", node.target_name.as_bytes());
+    update_lp(&mut prefix, b"module", node.module_name.as_bytes());
+
     let pi_byte = match node.platform_independent {
         None => b'n',
         Some(false) => b'f',
         Some(true) => b't',
     };
-    let flags_bytes = [
-        if node.is_module { b'M' } else { b'm' },
-        if node.has_prelude { b'P' } else { b'p' },
-        if node.precompile_modules { b'C' } else { b'c' },
-        if needs_c_override { b'E' } else { b'e' },
-        pi_byte,
-    ];
-    update_lp(&mut h, b"flags", &flags_bytes);
-    update_hasher_lean_options(&mut h, &node.lean_options);
-    h.update(&(node.strong_args.len() as u64).to_le_bytes());
-    for a in &node.strong_args {
-        update_lp(&mut h, b"sarg", a.as_bytes());
-    }
-    h.update(&(node.weak_args.len() as u64).to_le_bytes());
-    for a in &node.weak_args {
-        update_lp(&mut h, b"warg", a.as_bytes());
-    }
-    update_lp(&mut h, b"src", node.src_blake3.as_bytes());
-    // Declarative Lake file inputs the module may read during elaboration (`needs`).
     let lake_inputs = module_lake_input_digest(cfg, node)?;
-    if !lake_inputs.is_empty() {
-        update_lp(&mut h, b"lake_inputs", lake_inputs.as_bytes());
-    }
-    h.update(&(dep_olean_digests.len() as u64).to_le_bytes());
-    for (dep_mod, dep_hash) in dep_olean_digests {
-        update_lp(&mut h, b"dep_mod", dep_mod.as_bytes());
-        update_lp(&mut h, b"dep_hash", dep_hash.as_bytes());
-    }
-    h.update(&(node.extern_lib_digests.len() as u64).to_le_bytes());
-    for ext in &node.extern_lib_digests {
-        update_lp(&mut h, b"ext_lib", ext.as_bytes());
-    }
-    if !import_dynlib_digests.is_empty() {
-        h.update(&(import_dynlib_digests.len() as u64).to_le_bytes());
-        for (dyn_tag, dyn_hash) in import_dynlib_digests {
-            update_lp(&mut h, b"imp_dynlib_tag", dyn_tag.as_bytes());
-            update_lp(&mut h, b"imp_dynlib_hash", dyn_hash.as_bytes());
-        }
-    }
     let allowed = crate::splitter::allowed_axioms();
-    if allowed.len() > crate::splitter::STANDARD_AXIOMS.len() {
-        update_lp(&mut h, b"axioms", allowed.join(",").as_bytes());
-    }
-    // C4: bind ONLY the active sorted/deduped `trust_pure_elab` allowlist (empty when
-    // untrusted/unset) into every module CAS key so an entry built under
-    // `[host_effects] trust_pure_elab` can never collide with or poison a run under a different
-    // pure-elab allowlist, while leaving audit-only policy knobs (e.g. `TURBO_LEAN_ALLOWED_CSIMP`)
-    // free to hit CAS + re-audit.
-    if !cfg.is_untrusted {
-        let pure_elab_trust = crate::splitter::active_pure_elab_trust_patterns();
+    let pure_elab_trust = if !cfg.is_untrusted {
+        crate::splitter::active_pure_elab_trust_patterns()
+    } else {
+        Vec::new()
+    };
+
+    let finalize_with_needs_c = |mut h: blake3::Hasher, needs_c_flag: bool| -> String {
+        let flags_bytes = [
+            if node.is_module { b'M' } else { b'm' },
+            if node.has_prelude { b'P' } else { b'p' },
+            if node.precompile_modules { b'C' } else { b'c' },
+            if needs_c_flag { b'E' } else { b'e' },
+            pi_byte,
+        ];
+        update_lp(&mut h, b"flags", &flags_bytes);
+        update_hasher_lean_options(&mut h, &node.lean_options);
+        h.update(&(node.strong_args.len() as u64).to_le_bytes());
+        for a in &node.strong_args {
+            update_lp(&mut h, b"sarg", a.as_bytes());
+        }
+        h.update(&(node.weak_args.len() as u64).to_le_bytes());
+        for a in &node.weak_args {
+            update_lp(&mut h, b"warg", a.as_bytes());
+        }
+        update_lp(&mut h, b"src", node.src_blake3.as_bytes());
+        // Declarative Lake file inputs the module may read during elaboration (`needs`).
+        if !lake_inputs.is_empty() {
+            update_lp(&mut h, b"lake_inputs", lake_inputs.as_bytes());
+        }
+        h.update(&(dep_olean_digests.len() as u64).to_le_bytes());
+        for (dep_mod, dep_hash) in dep_olean_digests {
+            update_lp(&mut h, b"dep_mod", dep_mod.as_bytes());
+            update_lp(&mut h, b"dep_hash", dep_hash.as_bytes());
+        }
+        h.update(&(node.extern_lib_digests.len() as u64).to_le_bytes());
+        for ext in &node.extern_lib_digests {
+            update_lp(&mut h, b"ext_lib", ext.as_bytes());
+        }
+        if !import_dynlib_digests.is_empty() {
+            h.update(&(import_dynlib_digests.len() as u64).to_le_bytes());
+            for (dyn_tag, dyn_hash) in import_dynlib_digests {
+                update_lp(&mut h, b"imp_dynlib_tag", dyn_tag.as_bytes());
+                update_lp(&mut h, b"imp_dynlib_hash", dyn_hash.as_bytes());
+            }
+        }
+        if allowed.len() > crate::splitter::STANDARD_AXIOMS.len() {
+            update_lp(&mut h, b"axioms", allowed.join(",").as_bytes());
+        }
+        // C4: bind ONLY the active sorted/deduped `trust_pure_elab` allowlist (empty when
+        // untrusted/unset) into every module CAS key so an entry built under
+        // `[host_effects] trust_pure_elab` can never collide with or poison a run under a different
+        // pure-elab allowlist.
         if !pure_elab_trust.is_empty() {
             h.update(&(pure_elab_trust.len() as u64).to_le_bytes());
             for pat in &pure_elab_trust {
                 update_lp(&mut h, b"pure_elab_trust", pat.as_bytes());
             }
         }
-    }
-    Ok(h.finalize().to_hex().to_string())
+        // G1 Stage B: bind the transitive compiled-import `csimp` posture digest when active so
+        // an upstream dependency gaining/changing `@[csimp]` invalidates downstream module CAS
+        // entries even when the downstream `.lean` source is byte-identical.
+        if let Some(posture_dig) = validated_csimp_posture {
+            update_lp(&mut h, b"transitive_csimp_posture", posture_dig.as_bytes());
+        }
+        h.finalize().to_hex().to_string()
+    };
+
+    let fallback = if also_compute_needs_c_true && !needs_c_override {
+        Some(finalize_with_needs_c(prefix.clone(), true))
+    } else {
+        None
+    };
+    let primary = finalize_with_needs_c(prefix, needs_c_override);
+    Ok((primary, fallback))
 }
 pub(crate) fn record_verified_dep_source(
     cfg: &ProjectConfig,
@@ -8708,7 +9907,7 @@ lean_lib Smoke where
         olean_bytes[0..5].copy_from_slice(b"olean");
         olean_bytes[5] = 2;
         olean_bytes[6] = 1;
-        olean_bytes[7..13].copy_from_slice(b"4.35.0");
+        olean_bytes[7..13].copy_from_slice(b"4.36.0");
         olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
         fs::write(&node.olean_path, &olean_bytes)?;
         fs::write(&node.ilean_path, b"{}")?;

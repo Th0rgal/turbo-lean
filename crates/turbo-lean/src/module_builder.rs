@@ -86,7 +86,7 @@ mod tests {
         let dep = proj.join(".lake/packages/dep_lint");
         fs::create_dir_all(dep_origin.join("DepLint"))?;
         fs::create_dir_all(proj.join("App"))?;
-        let tc = "leanprover/lean4:v4.35.0\n";
+        let tc = "leanprover/lean4:v4.36.0\n";
         fs::write(dep_origin.join("lean-toolchain"), tc)?;
         fs::write(proj.join("lean-toolchain"), tc)?;
         fs::write(dep_origin.join(dep_config.0), dep_config.1)?;
@@ -447,7 +447,7 @@ mod tests {
         let dir = make_temp_test_dir("host_effects_include_str_two_phase");
         let proj = dir.join("app");
         let dep = proj.join(".lake/packages/dep");
-        let tc = "leanprover/lean4:v4.35.0\n";
+        let tc = "leanprover/lean4:v4.36.0\n";
         let embed = "def embedded : String := include_str \"data.txt\"\n";
         fs::create_dir_all(proj.join("App"))?;
         fs::create_dir_all(dep.join("Dep"))?;
@@ -974,7 +974,7 @@ lean_lib spec_cabi where
     /// System`, a `package «…» where` with `leanOptions`, a git `require`, `input_dir` /
     /// `input_file`, an inline `@[default_target] lean_lib … where` with `needs`, and Lake's
     /// comma attribute list `@[default_target, test_driver]`. Every form below was accepted by
-    /// stock `lake build` v4.35.0; the static gate must read them instead of failing closed.
+    /// stock `lake build` v4.36.0; the static gate must read them instead of failing closed.
     const PARETO_LAKEFILE: &str = r#"import Lake
 open Lake DSL System
 
@@ -1150,7 +1150,7 @@ lean_exe paretoTests where
     /// under that library's `leanOptions`, and only a module target goes through module
     /// resolution to the last library that can build the module.
     ///
-    /// Measured against Lake 5.0.0 (Lean 4.35.0) with libraries `First` and `Second` in one
+    /// Measured against Lake 5.0.0 (Lean 4.36.0) with libraries `First` and `Second` in one
     /// package that both glob `Shared.+`, each with its own option. `lake build First` compiled
     /// `Shared.M` with First's option and `lake build Second` with Second's. `lake build First
     /// Second` gave First's and `lake build Second First` gave Second's, so the first request
@@ -1204,9 +1204,9 @@ lean_exe paretoTests where
     /// `#299`: a module two globbing libraries can build takes the options of the library it is
     /// routed through. Requested target libraries enqueue all of their configured modules first in
     /// target order (BFS worklist), while import-only edges resolve via Lake's `findModule?` (the
-    /// last library that globs the module). Stock Lake v4.35.0 (`maxRecDepth` in
+    /// last library that globs the module). Stock Lake v4.36.0 (`maxRecDepth` in
     /// `Parent/Child/X.setup.json`) matches all cases below when `Child/` precedes `AA.lean` in
-    /// directory order; note that Lake 4.35's DFS `recBuildLean` is `readdir`/glob-order-sensitive
+    /// directory order; note that Lake 4.36's DFS `recBuildLean` is `readdir`/glob-order-sensitive
     /// when `Parent.AA` runs before `Parent.Child.X` (resolving `import Parent.Child.X` through
     /// `findModule?` -> `B`/2222), whereas `build_module_dag` deterministically attributes target
     /// `A`'s own configured module `Parent.Child.X` to `A`/1111 regardless of `readdir` order.
@@ -1264,7 +1264,7 @@ lean_exe paretoTests where
     /// find there as its own: the root package's and the expanding library's `leanOptions` apply,
     /// and the dependency's do not.
     ///
-    /// Measured against Lake 5.0.0 (Lean 4.35.0) with two packages. `A` has a library globbing
+    /// Measured against Lake 5.0.0 (Lean 4.36.0) with two packages. `A` has a library globbing
     /// `A.+`, with `pp.unicode.fun` on the package and `pp.proofs` on the library. `B` requires it
     /// and declares a library whose `srcDir` is `A`'s directory, with the same glob, `pp.universes`
     /// on the package and `pp.funBinderTypes` on the library. The module `A.Probe` printed the
@@ -1282,8 +1282,8 @@ lean_exe paretoTests where
         let proj = dir.join("proj");
         let dep = proj.join(".lake/packages/dep_pkg");
         fs::create_dir_all(dep.join("Dep"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(dep.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dep.join("lakefile.toml"),
             r#"name = "dep_pkg"
@@ -1620,7 +1620,7 @@ lean_lib Later where
             .unwrap_or_else(|e| e.into_inner());
         let dir = make_temp_test_dir("input_keys");
         fs::create_dir_all(dir.join("Smoke/sub")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(dir.join("lakefile.lean"), INPUT_DIR_LAKEFILE).unwrap();
         fs::write(dir.join("Smoke/A.lean"), "def a : Nat := 1\n").unwrap();
         fs::write(dir.join("Smoke/Shared.lean"), "def s : Nat := 1\n").unwrap();
@@ -1734,7 +1734,7 @@ lean_lib Later where
             .unwrap_or_else(|e| e.into_inner());
         let dir = make_temp_test_dir("input_shard_keys");
         fs::create_dir_all(dir.join("Smoke")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(dir.join("lakefile.lean"), INPUT_DIR_LAKEFILE).unwrap();
         fs::write(dir.join("Smoke/Shared.lean"), "def s : Nat := 1\n").unwrap();
         fs::write(dir.join("Smoke/Both.lean"), "def b : Nat := 1\n").unwrap();
@@ -1805,7 +1805,7 @@ lean_lib Later where
 
         // A workspace that declares no inputs keeps byte-identical keys and pays nothing.
         let plain = make_temp_test_dir("no_input_shard_keys");
-        fs::write(plain.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(plain.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             plain.join("lakefile.toml"),
             "name = \"plain\"\n[[lean_lib]]\nname = \"P\"\nroots = [\"P\"]\n",
@@ -1835,7 +1835,7 @@ lean_lib Later where
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(dep_dir.join("Data")).unwrap();
         fs::create_dir_all(dir.join("App")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
@@ -1954,7 +1954,7 @@ lean_lib Later where
             fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
             fs::create_dir_all(dep_dir.join("Data")).unwrap();
             fs::create_dir_all(dir.join("App")).unwrap();
-            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
             fs::write(dir.join("lakefile.lean"), root_cfg).unwrap();
             if let Some(m) = manifest {
                 fs::write(dir.join("lake-manifest.json"), m).unwrap();
@@ -2083,7 +2083,7 @@ lean_lib Later where
             .unwrap_or_else(|e| e.into_inner());
         let dir = make_temp_test_dir("input_tag_memo_race");
         fs::create_dir_all(dir.join("Data")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.lean"),
             "import Lake\nopen Lake DSL\npackage demo\ninput_dir d where\n  path := \"Data\"\n  filter := .extension \"sol\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.submodules `Smoke]\n  needs := #[d]\n",
@@ -2178,7 +2178,7 @@ lean_lib Later where
         fs::create_dir_all(dep_dir.join("Data")).unwrap();
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(dir.join("App")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"app_pkg\"\ndefaultTargets = [\"App\"]\n[[lean_lib]]\nname = \"App\"\nglobs = [\"App.+\"]\n",
@@ -2297,7 +2297,7 @@ lean_lib Later where
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("Data/sub")).unwrap();
         fs::write(dir.join("outside.sol"), "contract Outside {}").unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.lean"),
             "import Lake\nopen Lake DSL\npackage demo\ninput_dir smokeSources where\n  path := \"Data\"\n  filter := .extension \"sol\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.one `Smoke.A]\n  needs := #[smokeSources]\n",
@@ -2397,7 +2397,7 @@ lean_lib Later where
             .unwrap_or_else(|e| e.into_inner());
         let dir = make_temp_test_dir("input_tag_memo");
         fs::create_dir_all(dir.join("Data")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.lean"),
             "import Lake\nopen Lake DSL\npackage demo\ninput_dir d where\n  path := \"Data\"\n  filter := .extension \"sol\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.submodules `Smoke]\n  needs := #[d]\n",
@@ -2426,7 +2426,7 @@ lean_lib Later where
     fn test_lake_input_dir_file_order_is_byte_sorted() {
         let dir = make_temp_test_dir("input_order");
         fs::create_dir_all(dir.join("Data")).unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.lean"),
             "import Lake\nopen Lake DSL\npackage demo\ninput_dir d where\n  path := \"Data\"\n  filter := .extension \"sol\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.one `Smoke.A]\n  needs := #[d]\n",
@@ -2464,7 +2464,7 @@ lean_lib Later where
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("Smoke")).unwrap();
         fs::create_dir_all(proj.join("Data/sub")).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.lean"),
             "import Lake\nopen Lake DSL\npackage demo\ninput_dir smokeSources where\n  path := \"Data\"\n  filter := .extension \"sol\"\n  text := true\ninput_file specFile where\n  path := \"spec.json\"\n@[default_target]\nlean_lib Smoke where\n  globs := #[.one `Smoke.A]\n  needs := #[smokeSources, specFile]\nlean_exe drv where\n  root := `Driver\n  needs := #[smokeSources, specFile]\n",
@@ -2613,8 +2613,8 @@ public def f (x : Nat) : Nat := x
     #[test]
     fn test_parse_header_info_differential_against_lean_deps_json() {
         let dir = make_temp_test_dir("diff_header_deps_json");
-        let (lean_bin, _, _, _) = resolve_toolchain_compiler(&dir, "leanprover/lean4:v4.35.0")
-            .expect("resolve Lean v4.35.0 binary");
+        let (lean_bin, _, _, _) = resolve_toolchain_compiler(&dir, "leanprover/lean4:v4.36.0")
+            .expect("resolve Lean v4.36.0 binary");
         let cases: &[(&str, &str)] = &[
             ("plain_default", "import Std.Data.HashMap\ndef x : Nat := 1\n"),
             ("module_no_prelude", "module\npublic import Std\nmeta import Lean.Elab\nimport all Init.Data.Array\npublic section\n"),
@@ -3905,7 +3905,7 @@ lean_exe «demo-exe» where
         update_hasher_lean_options(&mut hasher, &reversed);
         assert_eq!(ordered, hasher.finalize());
         let dir = make_temp_test_dir("precompile_or");
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"pre\"\nprecompileModules = true\n[[lean_lib]]\nname = \"Pre\"\nprecompileModules = false\nglobs = [\"Pre.+\"]\n",
@@ -3934,7 +3934,7 @@ lean_exe «demo-exe» where
         }
         // Also verify precompiled-lib -> non-precompiled-lib diamond propagation (`PreLib.D` -> `Plain.B`/`Plain.C` -> `Plain.A`).
         let exe_dir = make_temp_test_dir("ws9_exe_prop");
-        fs::write(exe_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(exe_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             exe_dir.join("lakefile.toml"),
             "name = \"exeprop\"\n[[lean_lib]]\nname = \"Plain\"\nglobs = [\"Plain.+\"]\n[[lean_lib]]\nname = \"PreLib\"\nprecompileModules = true\nglobs = [\"PreLib.+\"]\n",
@@ -3981,7 +3981,7 @@ lean_exe «demo-exe» where
         fs::write(dir.join("Data/a.sol"), "contract A {}\n").unwrap();
         fs::write(dir.join("spec.json"), "{}\n").unwrap();
         fs::write(dir.join("Smoke/A.lean"), "def a : Nat := 1\n").unwrap();
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         let lf = dir.join("lakefile.lean");
 
         // 1. Root package combining `leanOptions`, `moreLeanArgs`, `weakLeanArgs` AND
@@ -4137,7 +4137,7 @@ lean_lib Smoke where
     fn test_portable_compiler_and_hybrid_lake_keys() -> Result<()> {
         let _guard = native_build_env_guard();
         let dir = make_temp_test_dir("hybrid_lake");
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("A.lean"), "def answer : Nat := 42\n")?;
         fs::write(dir.join("payload"), "first")?;
         fs::write(dir.join("native.a"), "!<arch>\n")?;
@@ -4194,7 +4194,7 @@ lean_lib Smoke where
         ] {
             let root = dir.join(name);
             fs::create_dir_all(&root)?;
-            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
             let module = match name {
                 "app" => "App",
                 "dep" => "Dep",
@@ -4486,7 +4486,7 @@ lean_lib Smoke where
     #[test]
     fn test_dag_cycle_and_missing_module_detection() {
         let dir = make_temp_test_dir("dag_cycle_missing");
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             dir.join("lakefile.toml"),
             "name = \"cyc\"\n[[lean_lib]]\nname = \"Cyc\"\nglobs = [\"Cyc.*\"]\n",
@@ -4760,6 +4760,283 @@ lean_lib Smoke where
         Ok(())
     }
 
+    #[test]
+    fn test_p7_external_path_dep_honors_allowlisted_ffi_and_fails_closed_otherwise() -> Result<()> {
+        let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_ffi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(&app_root)?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        let ok_src = "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\n";
+        let unallowlisted_src =
+            "@[extern \"ext_dep_evil\"]\nopaque rawEvil (p : @& String) : IO UInt64\n";
+        let macro_src =
+            "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\nmacro \"m\" : term => `(Nat)\n";
+        let ok_path = dep_root.join("ExtDep/Posix.lean");
+        let evil_path = dep_root.join("ExtDep/Evil.lean");
+        let macro_path = dep_root.join("ExtDep/Macro.lean");
+        fs::write(&ok_path, ok_src)?;
+        fs::write(&evil_path, unallowlisted_src)?;
+        fs::write(&macro_path, macro_src)?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(
+            app_root.join("lake-manifest.json"),
+            r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"path","scope":"","name":"ext-dep","manifestFile":"lake-manifest.json","inherited":false,"dir":"../ext_dep","configFile":"lakefile.toml"}],"name":"app","lakeDir":".lake"}"#,
+        )?;
+        fs::write(app_root.join("App.lean"), "import ExtDep.Posix\ndef x : Nat := 1\n")?;
+
+        let mut cfg = resolve_project_config(&app_root)?;
+        let ok_an = load_source_analysis_cached(&ok_path)?;
+        let evil_an = load_source_analysis_cached(&evil_path)?;
+        let macro_an = load_source_analysis_cached(&macro_path)?;
+
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_FFI");
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Without TURBO_LEAN_ALLOWED_FFI: external path dep @[extern] fails closed.
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+
+            // With TURBO_LEAN_ALLOWED_FFI: allowlisted @[extern] passes in trusted mode,
+            // while unallowlisted @[extern] and macro combinations still fail closed.
+            std::env::set_var(
+                "TURBO_LEAN_ALLOWED_FFI",
+                "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open,ExtDep.Macro=ExtDep.Macro.rawOpen=ext_dep_open",
+            );
+            assert!(!source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(!source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Evil", &evil_path, &evil_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Evil", &evil_path, unallowlisted_src
+            ));
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, &macro_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, macro_src
+            ));
+
+            // Dotted qualified guillemet host reads and `«IO.»unsafe` / `«x»#eval` must all
+            // fail closed through `spec_source_has_disallowed_elab_host_effects` as well.
+            let ok_spec = resolve_module_in_package(&cfg.dep_pkgs[0], false, "ExtDep.Posix")
+                .expect("resolve ExtDep.Posix in dep_pkgs[0]");
+            assert!(!spec_source_has_disallowed_elab_host_effects(&cfg, &ok_spec, ok_src));
+            for (label, sneaky_src) in [
+                ("IO.«getEnv»", "run_cmd do let _ ← IO.«getEnv» \"K\"\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«IO».getEnv", "run_cmd do let k := \"K\"; let _ ← «IO».getEnv k\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("IO.«Process».output", "run_cmd do let _ ← IO.«Process».output { cmd := \"uname\" }\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("System.«getEnv»", "run_cmd do let _ ← System.«getEnv» \"K\"\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("System.«Process».output", "run_cmd do let _ ← System.«Process».output { cmd := \"uname\" }\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("IO.«rand»", "run_cmd do let _ ← IO.«rand» 0 9\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("DateTime.«now»", "run_cmd do let _ ← DateTime.«now»\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("ByteArray.«random»", "run_cmd do let _ ← ByteArray.«random» 16\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«IO.»unsafe", "def d := «IO.»unsafe def evil : Nat := 1\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«x»#eval", "def d := «x»#eval 1\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+            ] {
+                assert!(
+                    spec_source_has_disallowed_elab_host_effects(&cfg, &ok_spec, sneaky_src),
+                    "spec_source_has_disallowed_elab_host_effects must reject `{label}`"
+                );
+            }
+
+            // In untrusted mode, even allowlisted @[extern] on an external path dep fails closed.
+            cfg.is_untrusted = true;
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+        }));
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        if let Err(payload) = test_res {
+            std::panic::resume_unwind(payload);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_p7_external_path_dep_warm_adopt_runs_full_kernel_gate_on_allowed_ffi() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_kgate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(&app_root)?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::set_var(
+            "TURBO_LEAN_ALLOWED_FFI",
+            "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open",
+        );
+
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            // 1) Wrong declaration name & non-opaque `def` using the allowlisted C symbol must be
+            //    REJECTED fail-closed by KernelGate during warm-adoption of the external path dep.
+            fs::write(
+                dep_root.join("ExtDep/Posix.lean"),
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] def wrongDeclNotRawOpen (p : @& String) : UInt64 := 0\nend ExtDep.Posix\n",
+            )?;
+            fs::write(
+                app_root.join("App.lean"),
+                "import ExtDep.Posix\ndef appOk : Nat := 1\n",
+            )?;
+            let out = Command::new("lake")
+                .args(["build", "ExtDep.Posix"])
+                .current_dir(&dep_root)
+                .output()?;
+            anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let out_manifest = Command::new("lake")
+                .args(["update"])
+                .current_dir(&app_root)
+                .output()?;
+            anyhow::ensure!(
+                out_manifest.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out_manifest.stderr)
+            );
+            let mut store = TurboStore::open(Some(&tmp_root.join("cache_bad")))?;
+            let targets = vec!["App".to_string()];
+            let bad_res = build_project_modules_native(
+                &mut store,
+                &app_root,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            );
+            assert!(
+                bad_res.is_err(),
+                "wrong-decl non-opaque @[extern] in warm-adopted path dep MUST be rejected by KernelGate"
+            );
+            // Also verify `ensure_imported_oleans_replayed` (used by `check`/`lake_build`)
+            // routes `ExtDep.Posix` through full KernelGate audit and fails closed on wrong-decl `def`.
+            let store_replayed = TurboStore::open(Some(&tmp_root.join("cache_bad_imp")))?;
+            let imp_bad = ensure_imported_oleans_replayed(
+                &store_replayed,
+                &app_root,
+                &[app_root.join("App.lean")],
+            );
+            assert!(
+                imp_bad.is_err(),
+                "ensure_imported_oleans_replayed MUST reject wrong-decl non-opaque @[extern] in allowlisted path dep"
+            );
+
+            // 2) Valid `opaque rawOpen` (including UTF-8 `→`) matching
+            //    `(ExtDep.Posix, ExtDep.Posix.rawOpen, ext_dep_open)` must pass both
+            //    `ensure_imported_oleans_replayed` and `build_project_modules_native`.
+            fs::write(
+                dep_root.join("ExtDep/Posix.lean"),
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] opaque rawOpen : @& String → IO UInt64\nend ExtDep.Posix\n",
+            )?;
+            let out2 = Command::new("lake")
+                .args(["build", "ExtDep.Posix"])
+                .current_dir(&dep_root)
+                .output()?;
+            anyhow::ensure!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+            let mut store_ok = TurboStore::open(Some(&tmp_root.join("cache_ok")))?;
+            let imp_ok = ensure_imported_oleans_replayed(
+                &store_ok,
+                &app_root,
+                &[app_root.join("App.lean")],
+            )?;
+            assert!(imp_ok >= 1, "valid allowlisted path dep must pass KernelGate audit");
+            let report = build_project_modules_native(
+                &mut store_ok,
+                &app_root,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            )?;
+            assert_eq!(report.modules_compiled, 1, "only App should compile; ExtDep.Posix warm-adopts");
+            Ok(())
+        }));
+
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        match test_res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     /// `#436` regression: warm-adopt of an external path dependency with a stale manifest,
     /// `hydrate_project_traces`, and direct `record_verified_dep_source` must never write,
     /// overwrite, or delete `.turbo_verified_sources.json`, lock files, or directories inside
@@ -4949,7 +5226,7 @@ lean_lib Smoke where
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -5036,7 +5313,7 @@ lean_lib Smoke where
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -5204,7 +5481,7 @@ lean_lib Smoke where
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -5263,7 +5540,7 @@ lean_lib Smoke where
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -5333,7 +5610,7 @@ lean_lib Smoke where
         fs::create_dir_all(dep_dir.join("Lean")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -5412,7 +5689,7 @@ lean_lib Smoke where
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -5568,7 +5845,7 @@ lean_lib Smoke where
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -5697,7 +5974,7 @@ lean_lib Smoke where
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         let dep_lakefile = dep_dir.join("lakefile.toml");
         let valid_dep_lf =
@@ -5810,7 +6087,7 @@ lean_lib Smoke where
         fs::create_dir_all(&lakeless).unwrap();
         fs::write(
             lakeless.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         let canon_ll = lakeless.canonicalize().unwrap();
@@ -5836,7 +6113,7 @@ lean_lib Smoke where
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -6015,7 +6292,7 @@ lean_lib Smoke where
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         let dep_lf_base = "name = \"dep_pkg\"\n[leanOptions]\nautoImplicit = false\npp.unicode.fun = true\nmaxSynthPendingDepth = 3\n[[lean_lib]]\nname = \"DepPkg\"\nglobs = [\"DepPkg.+\"]\nmoreLeanArgs = [\"-DwarningAsError=false\"]\n";
         fs::write(dep_dir.join("lakefile.toml"), dep_lf_base).unwrap();
@@ -7347,7 +7624,7 @@ lean_lib Smoke where
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -7394,7 +7671,7 @@ lean_lib Smoke where
             "import App.A\nnamespace App\ntheorem b_thm : aVal + 1 = 16 := rfl\nend App\n",
         )
         .unwrap();
-        // App.Indep is a Lean 4.35 `module` completely independent of App.A and App.B
+        // App.Indep is a Lean 4.36 `module` completely independent of App.A and App.B
         fs::write(
             proj_dir.join("App/Indep.lean"),
             "module\n@[expose] public def indepVal : Nat := 99\npublic theorem indep_thm : indepVal = 99 := rfl\n",
@@ -7421,7 +7698,7 @@ lean_lib Smoke where
         assert!(build_lib.join("A.ilean").is_file());
         assert!(build_lib.join("B.olean").is_file());
         assert!(build_lib.join("Indep.olean").is_file());
-        // Verify Lean 4.35 `module` companion artifacts (.olean.server, .olean.private)
+        // Verify Lean 4.36 `module` companion artifacts (.olean.server, .olean.private)
         assert!(build_lib.join("Indep.olean.server").is_file());
         assert!(build_lib.join("Indep.olean.private").is_file());
         // Verify lazy `.c` policy: pure library modules without `precompileModules` or `@[export]` do not emit `.c`
@@ -7516,7 +7793,7 @@ lean_lib Smoke where
         fs::create_dir_all(diff_dir.join("Diff")).unwrap();
         fs::write(
             diff_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -7652,7 +7929,7 @@ lean_lib Smoke where
             fs::create_dir_all(opt_proj.join("Opt")).unwrap();
             fs::write(
                 opt_proj.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(
@@ -7812,6 +8089,7 @@ globs = ["Opt.+"]
             let no_build_from_lake_cache = Command::new(&lake_bin)
                 .args(["build", "Opt.A:olean", "--no-build"])
                 .env("LAKE_CACHE_DIR", &lake_cache)
+                .env("LAKE_ARTIFACT_CACHE", "true")
                 .current_dir(&opt_proj)
                 .status()
                 .unwrap();
@@ -7828,7 +8106,7 @@ globs = ["Opt.+"]
             fs::create_dir_all(pre_proj.join("Down")).unwrap();
             fs::write(
                 pre_proj.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(
@@ -8024,7 +8302,7 @@ globs = ["Down.+"]
             fs::create_dir_all(dyn_proj.join("Demo")).unwrap();
             fs::write(
                 dyn_proj.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(
@@ -8130,7 +8408,7 @@ globs = ["Demo.+"]
             }
             let bad_exe = dir.join("ws9_exe_facet");
             fs::create_dir_all(&bad_exe).unwrap();
-            fs::write(bad_exe.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(bad_exe.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
             fs::write(
                 bad_exe.join("lakefile.toml"),
                 "name = \"ws9_exe\"\n[[lean_exe]]\nname = \"main\"\nroot = \"Main\"\n",
@@ -8180,7 +8458,7 @@ globs = ["Demo.+"]
             fs::create_dir_all(dep_c.join("DepC")).unwrap();
             fs::write(
                 chain_proj.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(
@@ -8259,7 +8537,7 @@ globs = ["Demo.+"]
             fs::create_dir_all(gate_proj.join("G")).unwrap();
             fs::write(
                 gate_proj.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(gate_proj.join("G/Mod.lean"), "def gMod : Nat := 7\n").unwrap();
@@ -8341,7 +8619,7 @@ globs = ["Demo.+"]
             fs::create_dir_all(ord_proj.join("DefSh")).unwrap();
             fs::write(
                 ord_proj.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(ord_proj.join("Ord/Z.lean"), "def zVal : Nat := 100\n").unwrap();
@@ -8483,7 +8761,7 @@ globs = ["Demo.+"]
         fs::create_dir_all(proj_dir.join("Diamond")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -8648,16 +8926,16 @@ globs = ["Demo.+"]
             err_missing
         );
 
-        // 2. Substring prefix directory (`v4.35.0-rc1`) is NOT matched for `v4.35.0`
+        // 2. Substring prefix directory (`v4.36.0-rc1`) is NOT matched for `v4.36.0`
         let fake_elan = dir.join("fake_elan");
-        let rc_bin = fake_elan.join("toolchains/leanprover--lean4---v4.35.0-rc1/bin/lean");
+        let rc_bin = fake_elan.join("toolchains/leanprover--lean4---v4.36.0-rc1/bin/lean");
         assert!(
-            !path_has_toolchain_component(&rc_bin, "leanprover--lean4---v4.35.0"),
+            !path_has_toolchain_component(&rc_bin, "leanprover--lean4---v4.36.0"),
             "substring prefix directory must not match exact path component"
         );
-        let exact_bin = fake_elan.join("toolchains/leanprover--lean4---v4.35.0/bin/lean");
+        let exact_bin = fake_elan.join("toolchains/leanprover--lean4---v4.36.0/bin/lean");
         assert!(
-            path_has_toolchain_component(&exact_bin, "leanprover--lean4---v4.35.0"),
+            path_has_toolchain_component(&exact_bin, "leanprover--lean4---v4.36.0"),
             "exact path component must match"
         );
 
@@ -8680,7 +8958,7 @@ globs = ["Demo.+"]
             );
         }
 
-        // 4. `v4.31.0` with only `v4.35.0` installed fails closed unless `TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK=1`
+        // 4. `v4.31.0` with only `v4.36.0` installed fails closed unless `TURBO_LEAN_ALLOW_TOOLCHAIN_FALLBACK=1`
         {
             let _env_guard = native_build_env_guard();
             let _bwrap_guard = BWRAP_TEST_ENV_LOCK
@@ -8692,8 +8970,8 @@ globs = ["Demo.+"]
             let prev_extra = std::env::var_os("TURBO_LEAN_ELAN_ROOTS");
 
             let (_, _, real_lib_lean, _) =
-                resolve_toolchain_compiler_with_trust(&dir, "leanprover/lean4:v4.35.0", false)
-                    .expect("resolve installed v4.35.0 toolchain");
+                resolve_toolchain_compiler_with_trust(&dir, "leanprover/lean4:v4.36.0", false)
+                    .expect("resolve installed v4.36.0 toolchain");
             let real_elan_root = real_lib_lean
                 .ancestors()
                 .nth(4)
@@ -8704,8 +8982,8 @@ globs = ["Demo.+"]
             fs::create_dir_all(isolated_elan.join("toolchains")).unwrap();
             #[cfg(unix)]
             std::os::unix::fs::symlink(
-                real_elan_root.join("toolchains/leanprover--lean4---v4.35.0"),
-                isolated_elan.join("toolchains/leanprover--lean4---v4.35.0"),
+                real_elan_root.join("toolchains/leanprover--lean4---v4.36.0"),
+                isolated_elan.join("toolchains/leanprover--lean4---v4.36.0"),
             )
             .unwrap();
             let isolated_home = dir.join("isolated/a/b/home");
@@ -8752,8 +9030,8 @@ globs = ["Demo.+"]
             assert!(
                 fb_bin
                     .to_string_lossy()
-                    .contains("leanprover--lean4---v4.35.0"),
-                "expected v4.35.0 fallback binary, got: {}",
+                    .contains("leanprover--lean4---v4.36.0"),
+                "expected v4.36.0 fallback binary, got: {}",
                 fb_bin.display()
             );
 
@@ -8831,7 +9109,7 @@ globs = ["Demo.+"]
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -9603,7 +9881,7 @@ roots = ["Fast"]
         let outside = root.join("outside");
         fs::create_dir_all(proj.join("P")).unwrap();
         fs::create_dir_all(&outside).unwrap();
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
@@ -9611,9 +9889,9 @@ roots = ["Fast"]
         .unwrap();
         fs::write(proj.join("P/A.lean"), "def a : Nat := 1\n").unwrap();
         // Skip only when the host lacks the toolchain; any other resolution error is a failure.
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         if resolve_toolchain_compiler_with_trust(&proj, tc, true).is_err() {
-            eprintln!("skipping: no Lean v4.35.0 toolchain on this host");
+            eprintln!("skipping: no Lean v4.36.0 toolchain on this host");
             return;
         }
         resolve_project_config_with_trust(&proj, true).unwrap();
@@ -9801,7 +10079,7 @@ roots = ["Fast"]
 
         // Building (not reusing) a module of such a dependency fails closed.
         let proj = make_temp_test_dir("dep_fail_closed_dag");
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"app\"\n[[lean_lib]]\nname = \"App\"\n",
@@ -10127,7 +10405,7 @@ roots = ["Fast"]
         assert_eq!(fs::read(outside.join("victim")).unwrap(), b"keep");
 
         // A cache entry restores only onto the node's own artifact paths.
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"p\"\n[[lean_lib]]\nname = \"P\"\n",
@@ -10284,7 +10562,7 @@ autoImplicit = false
         fs::create_dir_all(ws.join("ModChain")).unwrap();
 
         for p in [&ws, &dep_alias_dir, &dup1_dir, &dup2_dir] {
-            fs::write(p.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(p.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
 
         // Dep 1: origName = `orig-dep`, manifest baseName = `dep-alias`, precompileModules = true
@@ -10619,12 +10897,12 @@ root = "Main"
         fs::create_dir_all(&shadow_dep).unwrap();
         fs::write(
             cas_proj.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
             shadow_dep.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -10771,7 +11049,7 @@ root = "Main"
         fs::create_dir_all(samelib_dep.join("Dep")).unwrap();
         fs::create_dir_all(samelib_root.join("App")).unwrap();
         for p in [&samelib_dep, &samelib_root] {
-            fs::write(p.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(p.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             samelib_dep.join("lakefile.toml"),
@@ -11031,7 +11309,7 @@ root = "Main"
         fs::create_dir_all(ext_dir.join("ExtLib")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&ext_dir, &proj_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             ext_dir.join("lakefile.toml"),
@@ -11204,7 +11482,7 @@ root = "Main"
         fs::create_dir_all(ext_dir.join("Ext")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&ext_dir, &proj_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             ext_dir.join("lakefile.toml"),
@@ -11463,7 +11741,7 @@ root = "Main"
             fs::create_dir_all(lean_ns_dir.join("Lean")).unwrap();
             fs::write(
                 lean_ns_dir.join("lean-toolchain"),
-                "leanprover/lean4:v4.35.0\n",
+                "leanprover/lean4:v4.36.0\n",
             )
             .unwrap();
             fs::write(
@@ -11632,7 +11910,7 @@ root = "Main"
         fs::create_dir_all(dep_dir.join("Dep")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&ext_dir, &dep_dir, &proj_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -11797,7 +12075,7 @@ root = "Main"
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = make_temp_test_dir("replay_sqlite_mac_and_local_store");
-        let toolchain = "leanprover/lean4:v4.35.0\n";
+        let toolchain = "leanprover/lean4:v4.36.0\n";
         let Ok((lean_bin, _, _, _)) = resolve_toolchain_compiler(&dir, toolchain.trim()) else {
             let _ = fs::remove_dir_all(&dir);
             return Ok(());
@@ -12267,7 +12545,7 @@ root = "Main"
         fs::create_dir_all(proj_a.join("App"))?;
         fs::create_dir_all(dep_a.join("Dep"))?;
         for d in [&proj_a, &dep_a] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep_a.join("lakefile.toml"),
@@ -12331,7 +12609,7 @@ root = "Main"
         fs::create_dir_all(proj_b.join("Bar"))?;
         fs::create_dir_all(dep_b.join("Dep"))?;
         for d in [&proj_b, &dep_b] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep_b.join("lakefile.toml"),
@@ -12418,7 +12696,7 @@ root = "Main"
         fs::create_dir_all(proj.join("App"))?;
         fs::create_dir_all(dep.join("Dep"))?;
         for d in [&proj, &dep] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep.join("lakefile.toml"),
@@ -12516,7 +12794,7 @@ root = "Main"
         fs::create_dir_all(proj1.join("App"))?;
         fs::create_dir_all(dep1.join("Dep"))?;
         for d in [&proj1, &dep1] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep1.join("lakefile.toml"),
@@ -12638,7 +12916,7 @@ root = "Main"
             // AND invalidate `are_all_project_oleans_up_to_date` when `.c` was not previously emitted.
             let proj3 = dir.join("proj3");
             fs::create_dir_all(proj3.join("Plain"))?;
-            fs::write(proj3.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(proj3.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
             fs::write(
                 proj3.join("lakefile.toml"),
                 "name = \"plain\"\ndefaultTargets = [\"Plain\"]\n[[lean_lib]]\nname = \"Plain\"\nglobs = [\"Plain.+\"]\n",
@@ -12736,7 +13014,7 @@ root = "Main"
         fs::create_dir_all(proj_dir.join("Warm"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -12878,7 +13156,7 @@ root = "Main"
         fs::create_dir_all(proj_dir.join("LibA"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         // Declare two libraries: `LibA` (present) and `LibB` whose `LibB.+` directory does not
         // exist unless walked, plus later a broken `LibB/Broken.lean` that would fail `split_lean_source`
@@ -13884,7 +14162,7 @@ root = "Main"
         fs::create_dir_all(proj_dir.join("App"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -13975,7 +14253,7 @@ root = "Main"
         fs::create_dir_all(proj_dir.join("Slow"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -14062,7 +14340,7 @@ root = "Main"
         fs::create_dir_all(proj_dir.join("Down"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -14148,7 +14426,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("Batch"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -14256,7 +14534,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("CasFail"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -14349,7 +14627,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("WarmFb"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -14448,8 +14726,8 @@ globs = ["Down.+"]
             fs::create_dir_all(dep_dir.join("Dep"))?;
             fs::create_dir_all(root.join("ConeA"))?;
             fs::create_dir_all(root.join("ConeB"))?;
-            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-            fs::write(dep_dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(dep_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
             fs::write(
                 dep_dir.join("lakefile.toml"),
                 "name = \"dep_pkg\"\ndefaultTargets = [\"Dep\"]\n[[lean_lib]]\nname = \"Dep\"\nglobs = [\"Dep.+\"]\n",
@@ -14679,7 +14957,7 @@ globs = ["Down.+"]
 
         let write_proj = |p: &Path, val: u32| -> Result<()> {
             fs::create_dir_all(p.join("Rem"))?;
-            fs::write(p.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(p.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
             fs::write(
                 p.join("lakefile.toml"),
                 "name = \"rem_proj\"\ndefaultTargets = [\"Rem\"]\n[[lean_lib]]\nname = \"Rem\"\nglobs = [\"Rem.+\"]\n",
@@ -14807,7 +15085,7 @@ globs = ["Down.+"]
                             ed25519_signature: None,
                             actions: vec![crate::db::ActionRecord {
                                 action_key: target_key.clone(),
-                                toolchain_githash: "v4.35.0".into(),
+                                toolchain_githash: "v4.36.0".into(),
                                 kind: "module_unit".into(),
                                 status: "done".into(),
                                 fencing_token: 1,
@@ -14831,6 +15109,7 @@ globs = ["Down.+"]
                                 data_hex_or_base64: Vec::new(),
                             }],
                             replayed_oleans: Vec::new(),
+                            base_attestation: None,
                         };
                         crate::pack::sign_pack_manifest_ed25519(&mut m, &sk_owned).unwrap();
                         let mbytes = serde_json::to_vec(&m).unwrap();
@@ -14886,7 +15165,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("App"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -15077,7 +15356,7 @@ globs = ["Down.+"]
 
         let err = enforce_project_olean_githash_gate(
             &dir,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             Path::new("/fake/lean"),
             "0123456789abcdef0123456789abcdef01234567",
             &[PathBuf::from("/var/lib/orb-node/caches/elan")],
@@ -15113,7 +15392,7 @@ globs = ["Down.+"]
         fs::write(&z99, &hdr)?;
         let err_late = enforce_project_olean_githash_gate(
             &dir,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             Path::new("/fake/lean"),
             good_hash,
             &[],
@@ -15136,7 +15415,7 @@ globs = ["Down.+"]
             );
             enforce_project_olean_githash_gate(
                 &dir,
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 Path::new("/fake/lean"),
                 good_hash,
                 &[],
@@ -15160,7 +15439,7 @@ globs = ["Down.+"]
         ));
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("W8"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"w8\"\ndefaultTargets = [\"W8\"]\n[[lean_lib]]\nname = \"W8\"\nglobs = [\"W8.+\"]\n",
@@ -15290,7 +15569,7 @@ globs = ["Down.+"]
 
         // 4) Toolchain-upgrade rebuild regression vs hydrate fail-closed skew gate:
         // overwrite `W8/Base.olean` with a valid v2 header carrying an old toolchain githash while
-        // the exact requested toolchain (`v4.35.0`) is installed.
+        // the exact requested toolchain (`v4.36.0`) is installed.
         // - `hydrate_project_traces` MUST fail closed on the githash skew.
         // - `turbo-lean build` MUST treat the skewed `.olean` as stale and rebuild it cleanly!
         let mut skewed_bytes = fs::read(&base_olean)?;
@@ -15384,7 +15663,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("WarnLib"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -15455,7 +15734,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("App"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -15551,7 +15830,7 @@ globs = ["Down.+"]
         fs::create_dir_all(proj_dir.join("FastAud"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -15644,7 +15923,7 @@ globs = ["Down.+"]
         fs::create_dir_all(dep_origin.join("DepSys"))?;
         fs::create_dir_all(dep_origin.join("c"))?;
         fs::create_dir_all(proj.join("App"))?;
-        let tc = "leanprover/lean4:v4.35.0\n";
+        let tc = "leanprover/lean4:v4.36.0\n";
         fs::write(dep_origin.join("lean-toolchain"), tc)?;
         fs::write(proj.join("lean-toolchain"), tc)?;
         fs::write(
@@ -15820,7 +16099,7 @@ globs = ["Down.+"]
         fs::create_dir_all(dep_dir.join("DepPkg")).unwrap();
         fs::create_dir_all(proj_dir.join("App")).unwrap();
         for d in [&proj_dir, &dep_dir] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         }
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -15939,7 +16218,7 @@ globs = ["Down.+"]
         // recorded in `TurboStore` as audited or replayed!
         let proj1 = dir.join("proj_anc");
         fs::create_dir_all(proj1.join("Anc"))?;
-        fs::write(proj1.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj1.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj1.join("lakefile.toml"),
             "name = \"ancgate\"\ndefaultTargets = [\"Anc\"]\n[[lean_lib]]\nname = \"Anc\"\nglobs = [\"Anc.+\"]\n",
@@ -16028,7 +16307,7 @@ globs = ["Down.+"]
         // MUST NOT record authority in `TurboStore`.
         let proj2 = dir.join("proj_swap");
         fs::create_dir_all(proj2.join("Sw"))?;
-        fs::write(proj2.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj2.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj2.join("lakefile.toml"),
             "name = \"swsched\"\ndefaultTargets = [\"Sw\"]\n[[lean_lib]]\nname = \"Sw\"\nroots = [\"Sw.Leaf\"]\n",
@@ -16106,7 +16385,7 @@ globs = ["Down.+"]
         let _ = fs::remove_dir_all(&dir);
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("Pkg"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(proj.join("spec.json"), "{\"v\":1}\n")?;
         fs::write(
             proj.join("lakefile.lean"),
@@ -16169,7 +16448,7 @@ globs = ["Down.+"]
         let _ = fs::remove_dir_all(&dir);
         let proj = dir.join("proj");
         fs::create_dir_all(proj.join("Fs"))?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"fsstore\"\ndefaultTargets = [\"Fs\"]\n[[lean_lib]]\nname = \"Fs\"\nroots = [\"Fs.Mod\"]\n",
@@ -16271,7 +16550,7 @@ globs = ["Down.+"]
         let extra = dir.join("extra_lib");
         fs::create_dir_all(proj.join("Rb"))?;
         fs::create_dir_all(&extra)?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"rbbatch\"\ndefaultTargets = [\"Rb\"]\n[[lean_lib]]\nname = \"Rb\"\nroots = [\"Leaf\", \"Rb.Mid\", \"Rb.Top\", \"Rb.Parent\"]\n",
@@ -17104,7 +17383,7 @@ globs = ["Down.+"]
         let dir = make_temp_test_dir("lake_inputs_positive_only_memo");
         let proj = dir.join("proj");
         fs::create_dir_all(&proj)?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.lean"),
             "import Lake\nopen Lake DSL\npackage «p»\ninput_file specTxt where\n  path := \"spec.txt\"\n  text := true\n",
@@ -17129,7 +17408,7 @@ globs = ["Down.+"]
         let proj = dir.join("proj");
         let store_dir = dir.join("store");
         fs::create_dir_all(&proj)?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             "name = \"csimp-up-to-date\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\n",
@@ -17213,7 +17492,7 @@ end Fixture
         let store_dir = dir.join("store");
         fs::create_dir_all(dep_origin.join("DepBv"))?;
         fs::create_dir_all(proj.join("App"))?;
-        let tc = "leanprover/lean4:v4.35.0\n";
+        let tc = "leanprover/lean4:v4.36.0\n";
         fs::write(dep_origin.join("lean-toolchain"), tc)?;
         fs::write(proj.join("lean-toolchain"), tc)?;
         fs::write(
@@ -18076,5 +18355,250 @@ end Fixture
             "condvar-backed heartbeat guard must wake and join immediately on drop, took {:?}",
             t_drop.elapsed()
         );
+    }
+
+    #[test]
+    fn test_p4_h4b_speculative_compile_ancestor_audit_failure_rolls_back_downstream() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("p4_h4b_spec_rollback");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Chain"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            concat!(
+                "name = \"chain\"\n",
+                "defaultTargets = [\"Chain\"]\n",
+                "[[lean_lib]]\n",
+                "name = \"Chain\"\n",
+                "globs = [\"Chain.+\"]\n",
+            ),
+        )?;
+        // Ancestor `Chain.A` compiles cleanly with `lean`, publishing `A.olean` and speculatively
+        // unlocking `B1..B4`, but fails `KernelGate` audit due to disallowed custom `evilSpecAx`.
+        fs::write(
+            proj.join("Chain/A.lean"),
+            "axiom evilSpecAx : Prop\ndef badA : Prop := evilSpecAx\n",
+        )?;
+        for i in 1..=4 {
+            fs::write(
+                proj.join(format!("Chain/B{i}.lean")),
+                format!("import Chain.A\ndef useB{i} : Prop := badA\n"),
+            )?;
+        }
+        fs::write(
+            proj.join("Chain/C.lean"),
+            "import Chain.B1\nimport Chain.B2\ndef useC : Prop := useB1 ∧ useB2\n",
+        )?;
+
+        let events_lock = TEST_NATIVE_SCHEDULER_EVENTS.get_or_init(|| Mutex::new(None));
+        *events_lock.lock().unwrap() = Some(Vec::new());
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let targets: Vec<String> = vec!["Chain.C".into(), "Chain.B3".into(), "Chain.B4".into()];
+        let build_res = build_project_modules_native(
+            &mut store,
+            &proj,
+            &targets,
+            "trusted",
+            0,
+            false,
+            true,
+            None,
+        );
+
+        let recorded_events = events_lock.lock().unwrap().take().unwrap_or_default();
+
+        let err = build_res
+            .expect_err("build must fail when ancestor Chain.A uses forbidden axiom evilSpecAx");
+        let err_msg = format!("{err:#}");
+        assert!(
+            err_msg.contains("evilSpecAx"),
+            "audit error must mention evilSpecAx, got: {err_msg}"
+        );
+
+        // Prove speculative compile actually dispatched at least one downstream `Chain.B*`
+        // before ancestor `Chain.A` was ever accepted (and that `Chain.A` was never accepted).
+        assert!(
+            recorded_events
+                .iter()
+                .any(|e| e.kind == "compile_dispatch" && e.modules.iter().any(|m| m.starts_with("Chain.B"))),
+            "expected speculative compile_dispatch for Chain.B* before ancestor audit; events: {:?}",
+            recorded_events
+                .iter()
+                .map(|e| (&e.kind, &e.modules))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !recorded_events
+                .iter()
+                .any(|e| e.kind == "module_accepted"),
+            "no module in failed DAG may be accepted; events: {:?}",
+            recorded_events
+                .iter()
+                .map(|e| (&e.kind, &e.modules))
+                .collect::<Vec<_>>()
+        );
+
+        // File-level rollback invariant: NO `.olean`, `.ilean`, `.setup.json`, `.trace`, or
+        // `.hash` may survive on disk for `Chain.A`, `Chain.B1..B4`, or `Chain.C`.
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag_with_trust(&cfg, &targets, false)?;
+        for (mod_name, node) in &dag.nodes {
+            assert!(
+                !node.olean_path.exists(),
+                "unverified `.olean` survived rollback for {mod_name}: {}",
+                node.olean_path.display()
+            );
+            assert!(
+                !node.ilean_path.exists(),
+                "unverified `.ilean` survived rollback for {mod_name}: {}",
+                node.ilean_path.display()
+            );
+            assert!(
+                !module_setup_json_path(node).exists(),
+                "unverified `.setup.json` survived rollback for {mod_name}: {}",
+                module_setup_json_path(node).display()
+            );
+            assert!(
+                !node.olean_path.with_extension("trace").exists(),
+                "unverified `.trace` survived rollback for {mod_name}"
+            );
+            assert!(
+                !PathBuf::from(format!("{}.hash", node.olean_path.display())).exists(),
+                "unverified `.olean.hash` survived rollback for {mod_name}"
+            );
+        }
+
+        // Manifest invariant: `.turbo_verified_sources.json` must not record any unverified module.
+        let manifest_path = proj.join(".lake/build/.turbo_verified_sources.json");
+        if manifest_path.is_file() {
+            let content = fs::read_to_string(&manifest_path)?;
+            for m in ["Chain/A.lean", "Chain/B1.lean", "Chain/B2.lean", "Chain/B3.lean", "Chain/B4.lean", "Chain/C.lean"] {
+                assert!(
+                    !content.contains(m),
+                    "verified manifest must not contain rejected/speculative module {m}"
+                );
+            }
+        }
+
+        // CAS & audit-authority invariants: zero rows committed for rejected/speculative modules.
+        let cas_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM actions", [], |r| r.get(0))?;
+        assert_eq!(
+            cas_rows, 0,
+            "CAS must not commit any entry when ancestor audit rejects the build"
+        );
+        let audited_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM kernel_audited_oleans_auth", [], |r| r.get(0))?;
+        assert_eq!(
+            audited_rows, 0,
+            "kernel_audited_oleans_auth must remain empty when ancestor audit rejects the build"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn test_p4_h4c_torn_and_zero_length_ephemeral_sidecars_fail_closed() -> Result<()> {
+        let _env_guard = native_build_env_guard();
+        let dir = make_temp_test_dir("p4_h4c_torn_sidecars");
+        let proj = dir.join("proj");
+        fs::create_dir_all(proj.join("Side"))?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            concat!(
+                "name = \"side\"\n",
+                "defaultTargets = [\"Side\"]\n",
+                "[[lean_lib]]\n",
+                "name = \"Side\"\n",
+                "globs = [\"Side.+\"]\n",
+            ),
+        )?;
+        fs::write(proj.join("Side/A.lean"), "def sideA : Nat := 11\n")?;
+        fs::write(
+            proj.join("Side/B.lean"),
+            "import Side.A\ndef sideB : Nat := sideA + 1\n",
+        )?;
+
+        let mut store = TurboStore::open(Some(&dir.join("store")))?;
+        let targets = vec!["Side.B".to_string()];
+        build_project_modules_native(&mut store, &proj, &targets, "trusted", 0, false, true, None)?;
+
+        let cfg = resolve_project_config(&proj)?;
+        let dag = build_module_dag_with_trust(&cfg, &targets, false)?;
+        let node_a = dag.nodes.get("Side.A").expect("Side.A in dag");
+        let node_b = dag.nodes.get("Side.B").expect("Side.B in dag");
+        let a_hash = PathBuf::from(format!("{}.hash", node_a.olean_path.display()));
+        let a_trace = node_a.olean_path.with_extension("trace");
+        let b_setup = module_setup_json_path(node_b);
+
+        assert!(a_hash.is_file() && a_trace.is_file() && b_setup.is_file());
+        let mut closure_cache = LakeClosureCache::default();
+        assert!(
+            root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "clean build sidecars must validate as current"
+        );
+        assert!(
+            prebuilt_olean_export_info(&cfg, false, &node_a.olean_path, &mut closure_cache)
+                .is_some(),
+            "clean build export info must parse"
+        );
+
+        // 1. Zero-length `.olean.hash` must fail closed (rejected, never trusted).
+        fs::write(&a_hash, b"")?;
+        closure_cache = LakeClosureCache::default();
+        assert!(
+            !root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "zero-length .olean.hash must be rejected"
+        );
+        assert!(
+            prebuilt_olean_export_info(&cfg, false, &node_a.olean_path, &mut closure_cache)
+                .is_none(),
+            "zero-length .olean.hash must fail closed in prebuilt_olean_export_info"
+        );
+
+        // Rebuilding must heal the torn `.olean.hash`.
+        build_project_modules_native(&mut store, &proj, &targets, "trusted", 0, false, true, None)?;
+        assert!(
+            root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "rebuild must repair zero-length .olean.hash"
+        );
+
+        // 2. Zero-length and truncated/torn JSON `.trace` must fail closed.
+        for bad_trace in [b"".as_slice(), b"{\"schemaVersion\":\"2025-".as_slice()] {
+            fs::write(&a_trace, bad_trace)?;
+            closure_cache = LakeClosureCache::default();
+            assert!(
+                !root_module_lake_sidecars_current(&cfg, "Side.A"),
+                "torn/zero-length .trace ({} bytes) must be rejected",
+                bad_trace.len()
+            );
+            assert!(
+                prebuilt_olean_export_info(&cfg, false, &node_a.olean_path, &mut closure_cache)
+                    .is_none(),
+                "torn/zero-length .trace must fail closed in prebuilt_olean_export_info"
+            );
+        }
+
+        // 3. Torn/zero-length `.setup.json` must be safely overwritten on rebuild.
+        fs::write(&b_setup, b"")?;
+        build_project_modules_native(&mut store, &proj, &targets, "trusted", 0, false, true, None)?;
+        let repaired_setup: serde_json::Value = serde_json::from_slice(&fs::read(&b_setup)?)?;
+        assert!(
+            repaired_setup.is_object(),
+            "rebuild must repair zero-length .setup.json into valid JSON"
+        );
+        assert!(
+            root_module_lake_sidecars_current(&cfg, "Side.A"),
+            "rebuild must repair torn .trace"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

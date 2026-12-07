@@ -25,90 +25,45 @@ def is_doc(path):
     )
 
 
-def is_sdk(path):
-    return path.startswith("sdk/")
-
-
 def classify(paths, event="pull_request", ref=""):
     force = event in {"workflow_dispatch", "schedule"} or (
         event == "push" and ref in {"main", "refs/heads/main"}
     )
-    domains = dict.fromkeys(("ci_scripts", "sdk", "rust_cli", "lean_turbo",
-                            "lean_ir_semantics", "llvm_backend",
-                            "gpu_tpu_backend", "con_leche_kernel",
-                            "sail_riscv_backend", "c_abi_runtime"), False)
+    domains = dict.fromkeys(
+        ("ci_scripts", "rust_cli", "lean_turbo", "con_leche_kernel", "c_abi_runtime"),
+        False,
+    )
     full = force
     for p in paths:
         if is_doc(p):
             continue
-        if is_sdk(p):
-            domains["sdk"] = True
-        elif p.startswith(("scripts/", ".github/")):
+        if p.startswith(("scripts/", ".github/")):
             domains["ci_scripts"] = True
             full = True
         elif p.startswith("crates/turbo-lean/src/") and p.endswith("cli.rs"):
             domains["rust_cli"] = True
         elif p == "lean/TurboLean/PolicyGates.lean":
             domains["lean_turbo"] = True
-            domains["sail_riscv_backend"] = True
             full = True
         elif p.startswith("lean/TurboLean/"):
             domains["lean_turbo"] = True
-        elif p == "lean/LeanNative/Backend/TargetIR.lean":
-            # Shared target IR: imported by LLVMAst/Syntax and by StableHLOLower.
-            domains["llvm_backend"] = True
-            domains["gpu_tpu_backend"] = True
-            full = True
-        elif p.startswith("lean/LeanNative/Backend/"):
-            domains["llvm_backend" if "LLVM" in p else "gpu_tpu_backend"] = True
-            full = True
-        elif p.startswith("verification/lean-mlir-bridge/"):
-            domains["llvm_backend"] = True
-            full = True
-        elif p.startswith("verification/lnsym-bridge/"):
-            domains["gpu_tpu_backend"] = True
-            full = True
         elif p.startswith("verification/con-leche-bridge/"):
             domains["con_leche_kernel"] = True
             full = True
-        elif p.startswith("verification/sail-riscv-bridge/"):
-            domains["sail_riscv_backend"] = True
-            full = True
-        elif p.startswith("verification/c2-lake-packages/"):
-            domains["lean_ir_semantics"] = True
-            domains["llvm_backend"] = True
-            domains["c_abi_runtime"] = True
-            full = True
         elif p.startswith("verification/"):
-            domains["llvm_backend"] = True
-            domains["gpu_tpu_backend"] = True
             domains["con_leche_kernel"] = True
-            domains["sail_riscv_backend"] = True
             full = True
         elif p in {
             "crates/turbo-lean/src/kernel.rs",
             "crates/turbo-lean/src/receipt.rs",
             "crates/turbo-lean/tests/pluggable_kernel_cli.rs",
+            "crates/turbo-lean/tests/m2_con_leche_model_contract.rs",
         }:
             domains["con_leche_kernel"] = True
             domains["c_abi_runtime"] = True
             full = True
-        elif p == "lean/LeanNative/IR/Types.lean":
-            domains["lean_ir_semantics"] = True
-            domains["gpu_tpu_backend"] = True
-            domains["sail_riscv_backend"] = True
-            full = True
-        elif p == "lean/LeanNative/Proofs/HeapObjMtAbiProofs.lean":
-            domains["lean_ir_semantics"] = True
-            domains["c_abi_runtime"] = True
-            full = True
-        elif p.startswith("lean/LeanNative/"):
-            domains["lean_ir_semantics"] = True
-            full = True
         elif p in {"lean/lean-toolchain", "lean/lakefile.lean", "lean/lake-manifest.json"}:
-            # Toolchain and build inputs of every LeanNative binary and backend.
-            domains["lean_ir_semantics"] = True
-            domains["llvm_backend"] = True
+            domains["lean_turbo"] = True
             full = True
         elif p.startswith(("runtime/", "crates/", "plugins/")):
             domains["c_abi_runtime"] = True
@@ -117,15 +72,13 @@ def classify(paths, event="pull_request", ref=""):
             # Unknown inputs, manifests, dependencies and policy fail closed.
             full = True
     docs = bool(paths) and all(map(is_doc, paths))
-    preflight_only = bool(paths) and all(is_doc(p) or is_sdk(p) for p in paths)
-    run_fuzz = force or full or any(
-        domains[k] for k in ("ci_scripts", "lean_ir_semantics", "llvm_backend", "gpu_tpu_backend")
+    return dict(
+        domains,
+        docs_only=docs,
+        force_full=force,
+        run_lean_build=force or not docs,
+        run_conformance_full=full,
     )
-    return dict(domains, docs_only=docs, force_full=force,
-                run_lean_build=force or not preflight_only,
-                run_conformance_full=full,
-                conformance_seeds=64 if force else 50 if full else 16,
-                target_ir_fuzz_seeds=64 if force else 32 if run_fuzz else 0)
 
 
 def digest_records(records):
@@ -140,32 +93,29 @@ def tree_digest(head):
     # Git blob identities transitively include contents; tree records also bind
     # file modes, paths and submodule commits. No checkout-dependent reads.
     records = git("ls-tree", "-rz", "--full-tree", head).split(b"\0")
-    return digest_records(r for r in records if r and not (
-        is_doc(p := r.split(b"\t", 1)[1].decode("utf-8", "surrogateescape"))
-        or is_sdk(p)
-    ))
+    return digest_records(
+        r
+        for r in records
+        if r and not is_doc(r.split(b"\t", 1)[1].decode("utf-8", "surrogateescape"))
+    )
 
 
 def plan_trees(base, head, event, ref):
     # Include both sides of renames so moving code into docs cannot hide it.
-    paths = [p.decode("utf-8", "surrogateescape") for p in git(
-        "diff", "--name-only", "--no-renames", "-z", base, head).split(b"\0") if p]
+    paths = [
+        p.decode("utf-8", "surrogateescape")
+        for p in git("diff", "--name-only", "--no-renames", "-z", base, head).split(b"\0")
+        if p
+    ]
     plan = classify(paths, event, ref)
     plan["impact_digest"] = tree_digest(head)
     plan["base_impact_digest"] = tree_digest(base)
     plan["inputs_unchanged"] = plan["impact_digest"] == plan["base_impact_digest"]
-    # A path-based docs/sdk-only decision must also agree with immutable-tree
+    # A path-based docs-only decision must also agree with immutable-tree
     # content identity. This is an impact gate, not a successful-build receipt.
-    preflight_only = plan["docs_only"] or (
-        plan["sdk"] and not any(
-            plan[k] for k in ("ci_scripts", "rust_cli", "lean_turbo",
-                              "lean_ir_semantics", "llvm_backend",
-                              "gpu_tpu_backend", "con_leche_kernel",
-                              "sail_riscv_backend", "c_abi_runtime")
-        ) and not plan["run_conformance_full"]
+    plan["run_lean_build"] = (
+        plan["force_full"] or not plan["docs_only"] or not plan["inputs_unchanged"]
     )
-    plan["run_lean_build"] = (plan["force_full"] or not preflight_only
-                              or not plan["inputs_unchanged"])
     return plan, paths
 
 
@@ -175,136 +125,75 @@ class Tests(unittest.TestCase):
         self.assertTrue(p["docs_only"])
         self.assertFalse(p["run_lean_build"])
         self.assertFalse(p["run_conformance_full"])
-        self.assertEqual(p["target_ir_fuzz_seeds"], 0)
         for path in ("AGENTS.md", "docs/tool.py", "unknown.file"):
             self.assertFalse(classify([path])["docs_only"])
             self.assertTrue(classify([path])["run_conformance_full"])
 
-    def test_backend(self):
-        p = classify(["lean/LeanNative/Backend/PTXAst/PP.lean"])
-        for k in ("gpu_tpu_backend", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(p[k])
-        self.assertEqual(p["conformance_seeds"], 50)
-        self.assertEqual(p["target_ir_fuzz_seeds"], 32)
-        pv = classify(["verification/lean-mlir-bridge/LeanMLIRBridge/Bisimulation.lean"])
-        for k in ("llvm_backend", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(pv[k])
-        self.assertFalse(pv["gpu_tpu_backend"])
-        self.assertEqual(pv["conformance_seeds"], 50)
-        self.assertEqual(pv["target_ir_fuzz_seeds"], 32)
-        pl = classify(["verification/lnsym-bridge/LNSymBridge/Bisimulation.lean"])
-        for k in ("gpu_tpu_backend", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(pl[k])
-        self.assertFalse(pl["llvm_backend"])
-        self.assertEqual(pl["conformance_seeds"], 50)
-        self.assertEqual(pl["target_ir_fuzz_seeds"], 32)
-        pi = classify(["lean/LeanNative/Driver/TargetIRFuzzCLI.lean"])
-        self.assertTrue(pi["lean_ir_semantics"])
-        self.assertEqual(pi["target_ir_fuzz_seeds"], 32)
+    def test_domains(self):
         pc = classify(["verification/con-leche-bridge/ConLecheBridge/Soundness.lean"])
         for k in ("con_leche_kernel", "run_lean_build", "run_conformance_full"):
             self.assertTrue(pc[k])
-        self.assertFalse(pc["llvm_backend"])
-        self.assertFalse(pc["gpu_tpu_backend"])
-        self.assertFalse(pc["sail_riscv_backend"])
-        self.assertEqual(pc["conformance_seeds"], 50)
-        pr = classify(["verification/sail-riscv-bridge/SailRiscvBridge/Bisimulation.lean"])
-        for k in ("sail_riscv_backend", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(pr[k])
-        self.assertFalse(pr["llvm_backend"])
-        self.assertFalse(pr["gpu_tpu_backend"])
-        self.assertFalse(pr["con_leche_kernel"])
-        self.assertEqual(pr["conformance_seeds"], 50)
+        self.assertFalse(pc["lean_turbo"])
+
         ppg = classify(["lean/TurboLean/PolicyGates.lean"])
-        for k in ("lean_turbo", "sail_riscv_backend", "run_lean_build", "run_conformance_full"):
+        for k in ("lean_turbo", "run_lean_build", "run_conformance_full"):
             self.assertTrue(ppg[k])
-        pt = classify(["lean/LeanNative/IR/Types.lean"])
-        for k in ("lean_ir_semantics", "gpu_tpu_backend", "sail_riscv_backend", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(pt[k])
-        for path in ("crates/turbo-lean/src/kernel.rs", "crates/turbo-lean/src/receipt.rs"):
+
+        for path in (
+            "crates/turbo-lean/src/kernel.rs",
+            "crates/turbo-lean/src/receipt.rs",
+            "crates/turbo-lean/tests/m2_con_leche_model_contract.rs",
+        ):
             pk = classify([path])
             for k in ("con_leche_kernel", "c_abi_runtime", "run_lean_build", "run_conformance_full"):
-                self.assertTrue(pk[k])
-            self.assertEqual(pk["conformance_seeds"], 50)
-        ph = classify(["lean/LeanNative/Proofs/HeapObjMtAbiProofs.lean"])
-        for k in ("lean_ir_semantics", "c_abi_runtime", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(ph[k])
-        pc2 = classify(["verification/c2-lake-packages/C2BitwiseScan/C2BitwiseScan.lean"])
-        for k in ("lean_ir_semantics", "llvm_backend", "c_abi_runtime", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(pc2[k])
-        self.assertFalse(pc2["gpu_tpu_backend"])
-        self.assertFalse(pc2["con_leche_kernel"])
-        self.assertFalse(pc2["sail_riscv_backend"])
+                self.assertTrue(pk[k], (path, k))
+
         for path in ("lean/lean-toolchain", "lean/lakefile.lean", "lean/lake-manifest.json"):
             pb = classify([path])
-            for k in ("lean_ir_semantics", "llvm_backend", "run_lean_build", "run_conformance_full"):
+            for k in ("lean_turbo", "run_lean_build", "run_conformance_full"):
                 self.assertTrue(pb[k], (path, k))
-            self.assertFalse(pb["gpu_tpu_backend"])
+            self.assertFalse(pb["con_leche_kernel"])
 
-    def test_h34_native_diff_triggers(self):
-        # Mirrors the `con-leche-bridge` job `if`, which runs the H3.4 native differential
-        # (eval-lcnf + compile-llvm + LeanNative runtime model + Lean toolchain; it links
-        # only its C driver and the emitted `.ll`, not crates/turbo-lean/runtime).
-        job = ("con_leche_kernel", "lean_ir_semantics", "llvm_backend", "ci_scripts", "force_full")
-        ptir = classify(["lean/LeanNative/Backend/TargetIR.lean"])
-        for k in ("llvm_backend", "gpu_tpu_backend", "run_lean_build", "run_conformance_full"):
-            self.assertTrue(ptir[k], k)
-        self.assertFalse(ptir["con_leche_kernel"] or ptir["sail_riscv_backend"])
-        for path in ("lean/LeanNative/Backend/TargetIR.lean",
-                     "lean/LeanNative/Backend/LLVM.lean", "lean/LeanNative/Backend/LLVMAst/PP.lean",
-                     "lean/LeanNative/Backend/LLVMLower.lean", "lean/LeanNative/Driver/EvalLCNFCLI.lean",
-                     "lean/LeanNative/IR/BridgeHelpers/TypesAndSigs.lean",
-                     "lean/LeanNative/Runtime/ArrayRuntime.lean", "lean/lean-toolchain",
-                     "lean/lakefile.lean", "lean/lake-manifest.json",
-                     "verification/con-leche-bridge/lakefile.toml",
-                     "verification/con-leche-bridge/lean-toolchain",
-                     "scripts/h3_con_leche_native_diff.py", ".github/workflows/roadmap-conformance.yml"):
+        pp = classify(["plugins/verity_yul_plugin.py"])
+        for k in ("c_abi_runtime", "run_lean_build", "run_conformance_full"):
+            self.assertTrue(pp[k])
+
+    def test_con_leche_bridge_triggers(self):
+        job = ("con_leche_kernel", "ci_scripts", "force_full")
+        for path in (
+            "verification/con-leche-bridge/lakefile.toml",
+            "verification/con-leche-bridge/lean-toolchain",
+            "crates/turbo-lean/src/kernel.rs",
+            "scripts/check_con_leche_bridge_sync.py",
+            ".github/workflows/roadmap-conformance.yml",
+        ):
             p = classify([path])
             self.assertTrue(p["run_lean_build"] and any(p[k] for k in job), path)
-        for path in ("README.md", "docs/H3_RUNTIME_OBJECTS.md", "sdk/accelerator-template/plugin.py",
-                     "crates/turbo-lean/src/cli.rs", "crates/turbo-lean/src/mcp.rs",
-                     "lean/TurboLean/Cache.lean", "lean/LeanNative/Backend/PTXAst/PP.lean"):
+        for path in (
+            "README.md",
+            "docs/TRUSTED_BASE.md",
+            "crates/turbo-lean/src/cli.rs",
+            "crates/turbo-lean/src/mcp.rs",
+            "lean/TurboLean/Reflection.lean",
+        ):
             p = classify([path])
             self.assertFalse(p["run_lean_build"] and any(p[k] for k in job), path)
-
-    def test_sdk_and_plugins(self):
-        ps = classify(["sdk/accelerator-template/plugin.py"])
-        self.assertTrue(ps["sdk"])
-        self.assertFalse(ps["docs_only"])
-        self.assertFalse(ps["run_lean_build"])
-        self.assertFalse(ps["run_conformance_full"])
-        self.assertEqual(ps["conformance_seeds"], 16)
-        pm = classify(["README.md", "sdk/accelerator-template/validate.py"])
-        self.assertTrue(pm["sdk"])
-        self.assertFalse(pm["docs_only"])
-        self.assertFalse(pm["run_lean_build"])
-        self.assertFalse(pm["run_conformance_full"])
-        pp = classify(["plugins/verity_yul_plugin.py"])
-        self.assertTrue(pp["c_abi_runtime"])
-        self.assertTrue(pp["run_lean_build"])
-        self.assertTrue(pp["run_conformance_full"])
-        self.assertEqual(pp["conformance_seeds"], 50)
-        for event, ref in (("push", "refs/heads/main"),
-                           ("workflow_dispatch", ""), ("schedule", "")):
-            pf = classify(["sdk/accelerator-template/plugin.py"], event, ref)
-            for k in ("force_full", "run_lean_build", "run_conformance_full"):
-                self.assertTrue(pf[k])
 
     def test_cli(self):
         p = classify(["crates/turbo-lean/src/cli.rs"])
         self.assertTrue(p["rust_cli"])
         self.assertTrue(p["run_lean_build"])
         self.assertFalse(p["run_conformance_full"])
-        self.assertEqual(p["conformance_seeds"], 16)
 
     def test_forced(self):
-        for event, ref in (("push", "refs/heads/main"),
-                           ("workflow_dispatch", ""), ("schedule", "")):
+        for event, ref in (
+            ("push", "refs/heads/main"),
+            ("workflow_dispatch", ""),
+            ("schedule", ""),
+        ):
             p = classify(["README.md"], event, ref)
             for k in ("force_full", "run_lean_build", "run_conformance_full"):
                 self.assertTrue(p[k])
-            self.assertEqual(p["conformance_seeds"], 64)
-            self.assertEqual(p["target_ir_fuzz_seeds"], 64)
 
     def test_mixed_and_empty(self):
         self.assertFalse(classify(["README.md", "Cargo.lock"])["docs_only"])
@@ -327,16 +216,39 @@ class Tests(unittest.TestCase):
 
             def commit():
                 command("git", "add", "-A")
-                command("git", "-c", "user.name=Planner Test", "-c",
-                        "user.email=planner@example.invalid", "-c", "commit.gpgsign=false",
-                        "commit", "-qm", "fixture")
+                command(
+                    "git",
+                    "-c",
+                    "user.name=Planner Test",
+                    "-c",
+                    "user.email=planner@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-qm",
+                    "fixture",
+                )
                 return command("git", "rev-parse", "HEAD")
 
             def plan(base, head="HEAD", *extra):
                 output = root / "outputs"
-                result = json.loads(command("python3", script, "--base", base,
-                    "--head", head, "--event", "pull_request", "--ref", "",
-                    "--github-output", str(output), *extra))
+                result = json.loads(
+                    command(
+                        "python3",
+                        script,
+                        "--base",
+                        base,
+                        "--head",
+                        head,
+                        "--event",
+                        "pull_request",
+                        "--ref",
+                        "",
+                        "--github-output",
+                        str(output),
+                        *extra,
+                    )
+                )
                 self.assertIn("impact_digest=" + result["impact_digest"], output.read_text())
                 output.unlink()
                 return result
@@ -373,24 +285,6 @@ class Tests(unittest.TestCase):
             renamed = plan(before_rename)
             self.assertEqual(renamed["changed_files"], ["README.md", "policy.txt"])
             self.assertTrue(renamed["run_conformance_full"])
-            (root / "sdk").mkdir()
-            (root / "sdk" / "foo.py").write_text("print(1)\n")
-            sdk_base = commit()
-            (root / "sdk" / "foo.py").write_text("print(2)\n")
-            sdk_edit = commit()
-            sdk_plan = plan(sdk_base, sdk_edit)
-            self.assertTrue(sdk_plan["sdk"])
-            self.assertFalse(sdk_plan["run_lean_build"])
-            self.assertTrue(sdk_plan["inputs_unchanged"])
-            (root / "crates").mkdir()
-            (root / "sdk" / "foo.py").rename(root / "crates" / "foo.rs")
-            sdk_renamed_head = commit()
-            sdk_renamed = plan(sdk_edit, sdk_renamed_head)
-            self.assertEqual(sorted(sdk_renamed["changed_files"]), ["crates/foo.rs", "sdk/foo.py"])
-            self.assertTrue(sdk_renamed["c_abi_runtime"])
-            self.assertTrue(sdk_renamed["run_lean_build"])
-            self.assertTrue(sdk_renamed["run_conformance_full"])
-            self.assertFalse(sdk_renamed["inputs_unchanged"])
             for event in ("workflow_dispatch", "schedule"):
                 forced = plan(base, docs, "--event", event)
                 self.assertTrue(forced["force_full"])
@@ -406,25 +300,12 @@ def verify_plan_invariants(plan):
         digest = plan.get(key, "")
         if not (isinstance(digest, str) and len(digest) == 64):
             raise AssertionError(f"invalid {key}: {digest!r}")
-    preflight_only = plan["docs_only"] or (
-        plan.get("sdk", False) and not any(
-            plan[k] for k in ("ci_scripts", "rust_cli", "lean_turbo",
-                              "lean_ir_semantics", "llvm_backend",
-                              "gpu_tpu_backend", "con_leche_kernel",
-                              "sail_riscv_backend", "c_abi_runtime")
-        ) and not plan["run_conformance_full"]
+    expected_build = (
+        plan["force_full"] or not plan["docs_only"] or not plan["inputs_unchanged"]
     )
-    expected_build = (plan["force_full"] or not preflight_only
-                      or not plan["inputs_unchanged"])
     if plan["run_lean_build"] != expected_build:
         raise AssertionError(f"run_lean_build mismatch: {plan}")
-    if plan["run_conformance_full"] and plan["target_ir_fuzz_seeds"] < 32:
-        raise AssertionError(f"run_conformance_full requires target_ir_fuzz_seeds >= 32: {plan}")
-    if plan["force_full"] and not (
-        plan["run_lean_build"] and plan["run_conformance_full"]
-        and plan["conformance_seeds"] == 64
-        and plan["target_ir_fuzz_seeds"] == 64
-    ):
+    if plan["force_full"] and not (plan["run_lean_build"] and plan["run_conformance_full"]):
         raise AssertionError(f"force_full invariant failed: {plan}")
 
 
@@ -451,12 +332,17 @@ def main():
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
     if args.self_test:
-        result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests))
+        result = unittest.TextTestRunner(verbosity=2).run(
+            unittest.defaultTestLoader.loadTestsFromTestCase(Tests)
+        )
         return 0 if result.wasSuccessful() else 1
     if not args.base and not args.check:
         ap.error("--base is required unless --self-test or --check is used")
-    base = (git("rev-parse", "--verify", args.base + "^{commit}").decode().strip()
-            if args.base else resolve_default_base())
+    base = (
+        git("rev-parse", "--verify", args.base + "^{commit}").decode().strip()
+        if args.base
+        else resolve_default_base()
+    )
     head = git("rev-parse", "--verify", args.head + "^{commit}").decode().strip()
     plan, paths = plan_trees(base, head, args.event, args.ref)
     if args.check:

@@ -1,0 +1,1075 @@
+{
+  "schema": "p4_h3_import_cone_cache_abab_v1",
+  "baseline_commit": "2d3e4a972366402bfd99516ff618d27adfe88485",
+  "baseline_bin": "/tmp/p4-h1/target/release/turbo-lean",
+  "p4_h3_bin": "/tmp/p4-h3/target/release/turbo-lean",
+  "workloads": {
+    "check_warm_heavy": {
+      "pairs": 20,
+      "baseline_ms": [
+        427.84012807533145,
+        432.8215653076768,
+        430.0252669490874,
+        436.1675539985299,
+        433.1887080334127,
+        436.5191422402859,
+        444.1264350898564,
+        433.60829493030906,
+        433.73463302850723,
+        433.73976508155465,
+        450.0456349924207,
+        435.7317299582064,
+        443.9514451660216,
+        443.1148190051317,
+        440.7812859863043,
+        442.7965432405472,
+        436.24630896374583,
+        440.3704321011901,
+        445.5528031103313,
+        438.07672802358866
+      ],
+      "p4_h3_ms": [
+        113.50195482373238,
+        112.60509910061955,
+        114.03833888471127,
+        112.01118631288409,
+        111.9264168664813,
+        114.79915073141456,
+        115.09039020165801,
+        111.8015218526125,
+        112.2217420488596,
+        112.18924587592483,
+        114.36991486698389,
+        120.18160708248615,
+        121.67382193729281,
+        114.13623625412583,
+        113.69303986430168,
+        115.17206113785505,
+        115.10413698852062,
+        116.33059475570917,
+        113.78511460497975,
+        115.01503875479102
+      ],
+      "baseline_median_ms": 436.38272560201585,
+      "p4_h3_median_ms": 114.08728756941855,
+      "baseline_min_max_ms": [
+        427.84012807533145,
+        450.0456349924207
+      ],
+      "p4_h3_min_max_ms": [
+        111.8015218526125,
+        121.67382193729281
+      ],
+      "import_refresh_baseline_median_ms": 329.00149999999996,
+      "import_refresh_p4_h3_median_ms": 24.6565,
+      "wilcoxon": {
+        "n_nonzero": 20,
+        "w_plus": 210.0,
+        "w_minus": 0,
+        "p_value": 1.9073486328125e-06
+      },
+      "bootstrap": {
+        "median_ratio_of_medians": 3.8249899256872997,
+        "ci95_ratio_of_medians": [
+          3.7977004516355977,
+          3.871999079785306
+        ],
+        "median_paired_ratio": 3.8517941437797427,
+        "ci95_paired_ratio": [
+          3.7962369208221762,
+          3.873620383583442
+        ]
+      },
+      "strace_baseline": {
+        "statx_and_newfstatat": 17701,
+        "readlink": 10475,
+        "statx_plus_readlink": 28176,
+        "execve_success": 9,
+        "total_read_mb": 109.593,
+        "olean_bundle_read_mb": 83.917,
+        "lean_read_mb": 13.113,
+        "max_opens_per_project_lean": 17,
+        "max_opens_per_project_olean": 5,
+        "total_project_lean_opens": 627,
+        "total_project_olean_opens": 96,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/./LeanNative/IR/Types.lean",
+            17
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Spec.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Store.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Table.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Auth.lean",
+            16
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Par.olean",
+            5
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Spec.olean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Posix.olean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.olean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/Proofs/RealLCNFBridge/ClosureStep.olean",
+            4
+          ]
+        ]
+      },
+      "strace_p4_h3": {
+        "statx_and_newfstatat": 8785,
+        "readlink": 1920,
+        "statx_plus_readlink": 10705,
+        "execve_success": 9,
+        "total_read_mb": 3.11,
+        "olean_bundle_read_mb": 0.598,
+        "lean_read_mb": 1.216,
+        "max_opens_per_project_lean": 3,
+        "max_opens_per_project_olean": 4,
+        "total_project_lean_opens": 52,
+        "total_project_olean_opens": 68,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/LeanSys/Spec.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Par.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Posix.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Spec.lean",
+            2
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Par.olean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Spec.olean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Posix.olean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/build/lib/lean/LeanNative/Proofs/RealLCNFBridge/CtorScalarCall.olean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/build/lib/lean/LeanNative/Proofs/RealLCNFBridge/ClosureStep.olean",
+            3
+          ]
+        ]
+      },
+      "output_parity": {
+        "cross_binary_identical_modulo_timing_and_epoch": true,
+        "cross_baseline_digest": "9bb15058f64c4b3d290d54f51396cf8aea296a243bebf037802d360d2cf10a24",
+        "cross_p4_h3_digest": "9bb15058f64c4b3d290d54f51396cf8aea296a243bebf037802d360d2cf10a24",
+        "cross_diffs": [],
+        "same_epoch_uncached_vs_cached_exact": true,
+        "same_epoch_uncached_digest": "315f8a84c4f578f85b6cd670a499fbd56734d034b85f889dbe05032ded256bd9",
+        "same_epoch_cached_digest": "315f8a84c4f578f85b6cd670a499fbd56734d034b85f889dbe05032ded256bd9",
+        "same_epoch_diffs": []
+      }
+    },
+    "check_warm_ir_types": {
+      "pairs": 20,
+      "baseline_ms": [
+        84.1584661975503,
+        83.05437816306949,
+        82.20591116696596,
+        84.33438884094357,
+        82.26117491722107,
+        81.87763392925262,
+        82.56701612845063,
+        81.85282303020358,
+        82.9340610653162,
+        83.90595205128193,
+        83.0971417017281,
+        82.40996487438679,
+        84.39619420096278,
+        84.63086280971766,
+        83.48490484058857,
+        81.67088683694601,
+        93.31534476950765,
+        85.55791806429625,
+        83.16136011853814,
+        81.76741003990173
+      ],
+      "p4_h3_ms": [
+        47.85620095208287,
+        48.544084653258324,
+        49.06267300248146,
+        48.5907937400043,
+        47.40001494064927,
+        47.89570905268192,
+        50.11960584670305,
+        59.45287179201841,
+        47.65785811468959,
+        48.02517965435982,
+        49.615816213190556,
+        47.788438852876425,
+        48.39438619092107,
+        47.84971987828612,
+        48.488717060536146,
+        48.00952970981598,
+        49.21784298494458,
+        49.33388903737068,
+        48.08162106201053,
+        48.54349419474602
+      ],
+      "baseline_median_ms": 83.0757599323988,
+      "p4_h3_median_ms": 48.44155162572861,
+      "baseline_min_max_ms": [
+        81.67088683694601,
+        93.31534476950765
+      ],
+      "p4_h3_min_max_ms": [
+        47.40001494064927,
+        59.45287179201841
+      ],
+      "import_refresh_baseline_median_ms": 40.578,
+      "import_refresh_p4_h3_median_ms": 9.928,
+      "wilcoxon": {
+        "n_nonzero": 20,
+        "w_plus": 210.0,
+        "w_minus": 0,
+        "p_value": 1.9073486328125e-06
+      },
+      "bootstrap": {
+        "median_ratio_of_medians": 1.7149690120222125,
+        "ci95_ratio_of_medians": [
+          1.6949741117564596,
+          1.7420333099836622
+        ],
+        "median_paired_ratio": 1.7270311055975052,
+        "ci95_paired_ratio": [
+          1.705318693783431,
+          1.7379006255130331
+        ]
+      },
+      "strace_baseline": {
+        "statx_and_newfstatat": 3838,
+        "readlink": 3849,
+        "statx_plus_readlink": 7687,
+        "execve_success": 9,
+        "total_read_mb": 19.871,
+        "olean_bundle_read_mb": 11.86,
+        "lean_read_mb": 4.371,
+        "max_opens_per_project_lean": 16,
+        "max_opens_per_project_olean": 4,
+        "total_project_lean_opens": 356,
+        "total_project_olean_opens": 11,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Spec.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Store.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Table.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Auth.lean",
+            16
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Codec.lean",
+            16
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Par.olean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Spec.olean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Posix.olean",
+            3
+          ]
+        ]
+      },
+      "strace_p4_h3": {
+        "statx_and_newfstatat": 3085,
+        "readlink": 1357,
+        "statx_plus_readlink": 4442,
+        "execve_success": 9,
+        "total_read_mb": 1.27,
+        "olean_bundle_read_mb": 0.064,
+        "lean_read_mb": 0.424,
+        "max_opens_per_project_lean": 3,
+        "max_opens_per_project_olean": 3,
+        "total_project_lean_opens": 28,
+        "total_project_olean_opens": 7,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/LeanNative/IR/Types.lean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/LeanSys/Spec.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Par.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Posix.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Spec.lean",
+            2
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Par.olean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Spec.olean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Posix.olean",
+            2
+          ]
+        ]
+      },
+      "output_parity": {
+        "cross_binary_identical_modulo_timing_and_epoch": true,
+        "cross_baseline_digest": "ab7e417a1f821ed7e01c8846610ca2b26bcff439b2f616a38c826e19a579517a",
+        "cross_p4_h3_digest": "ab7e417a1f821ed7e01c8846610ca2b26bcff439b2f616a38c826e19a579517a",
+        "cross_diffs": [],
+        "same_epoch_uncached_vs_cached_exact": true,
+        "same_epoch_uncached_digest": "4285679fee5d549549aebd3e9bf08fed4e267b69da0737c104a81cfc8e1845a9",
+        "same_epoch_cached_digest": "4285679fee5d549549aebd3e9bf08fed4e267b69da0737c104a81cfc8e1845a9",
+        "same_epoch_diffs": []
+      }
+    },
+    "build_noop_leannative": {
+      "pairs": 20,
+      "baseline_ms": [
+        434.85855078324676,
+        442.9078930988908,
+        443.17923206835985,
+        436.6233516484499,
+        431.55931681394577,
+        434.4266369007528,
+        435.72796834632754,
+        433.6751839146018,
+        435.6666640378535,
+        444.66420682147145,
+        430.80205004662275,
+        440.9829182550311,
+        441.86637504026294,
+        438.5067350231111,
+        440.5427798628807,
+        440.92664308845997,
+        439.57206420600414,
+        437.8345785662532,
+        442.0607197098434,
+        438.8429308310151
+      ],
+      "p4_h3_ms": [
+        60.098009184002876,
+        60.10874919593334,
+        60.5610148049891,
+        61.11207604408264,
+        60.4780837893486,
+        60.956818982958794,
+        60.916924849152565,
+        60.73318608105183,
+        61.392751056700945,
+        76.0279237292707,
+        60.978783294558525,
+        60.52406318485737,
+        60.784181114286184,
+        60.33976236358285,
+        60.58498891070485,
+        60.588623862713575,
+        60.62376033514738,
+        60.686999931931496,
+        60.593705624341965,
+        60.811273753643036
+      ],
+      "baseline_median_ms": 438.6748329270631,
+      "p4_h3_median_ms": 60.65538013353944,
+      "baseline_min_max_ms": [
+        430.80205004662275,
+        444.66420682147145
+      ],
+      "p4_h3_min_max_ms": [
+        60.098009184002876,
+        76.0279237292707
+      ],
+      "import_refresh_baseline_median_ms": null,
+      "import_refresh_p4_h3_median_ms": null,
+      "wilcoxon": {
+        "n_nonzero": 20,
+        "w_plus": 210.0,
+        "w_minus": 0,
+        "p_value": 1.9073486328125e-06
+      },
+      "bootstrap": {
+        "median_ratio_of_medians": 7.232249339815736,
+        "ci95_ratio_of_medians": [
+          7.166846307201088,
+          7.27738335974664
+        ],
+        "median_paired_ratio": 7.226148076405296,
+        "ci95_paired_ratio": [
+          7.142647717295796,
+          7.270457227764069
+        ]
+      },
+      "strace_baseline": {
+        "statx_and_newfstatat": 11909,
+        "readlink": 4878,
+        "statx_plus_readlink": 16787,
+        "execve_success": 7,
+        "total_read_mb": 594.422,
+        "olean_bundle_read_mb": 481.045,
+        "lean_read_mb": 5.503,
+        "max_opens_per_project_lean": 29,
+        "max_opens_per_project_olean": 41,
+        "total_project_lean_opens": 249,
+        "total_project_olean_opens": 162,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/./LeanSys/Spec.lean",
+            29
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/./LeanSys/Par.lean",
+            25
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/./LeanSys/Posix.lean",
+            23
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Spec.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/packages/lean-sys/LeanSys/Store.lean",
+            6
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/IR/Types.olean",
+            41
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/IR/AST.olean",
+            34
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/Semantics/Value.olean",
+            28
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/Semantics/Eval.olean",
+            23
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_base/lean/.lake/build/lib/lean/LeanNative/Semantics/Refinement.olean",
+            18
+          ]
+        ]
+      },
+      "strace_p4_h3": {
+        "statx_and_newfstatat": 9561,
+        "readlink": 2411,
+        "statx_plus_readlink": 11972,
+        "execve_success": 7,
+        "total_read_mb": 1.475,
+        "olean_bundle_read_mb": 0.006,
+        "lean_read_mb": 0.572,
+        "max_opens_per_project_lean": 7,
+        "max_opens_per_project_olean": 2,
+        "total_project_lean_opens": 37,
+        "total_project_olean_opens": 4,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Spec.lean",
+            7
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/./LeanNative/Proofs/H3/HeapRcEquiv.lean",
+            3
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/LeanSys/Spec.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Par.lean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Auth.lean",
+            1
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Par.olean",
+            2
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Spec.olean",
+            1
+          ],
+          [
+            "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Posix.olean",
+            1
+          ]
+        ]
+      },
+      "output_parity": {
+        "cross_binary_identical_modulo_timing_and_epoch": true,
+        "cross_baseline_digest": "0f580b001fea785ea7e7d546a3e25fde97936c1fcf7184e0850c7169e051e2c2",
+        "cross_p4_h3_digest": "0f580b001fea785ea7e7d546a3e25fde97936c1fcf7184e0850c7169e051e2c2",
+        "cross_diffs": [],
+        "same_epoch_uncached_vs_cached_exact": true,
+        "same_epoch_uncached_digest": "cf5514a222d310059974390f63c06693a39c762bfe3dcec219af2e2807ff8aa0",
+        "same_epoch_cached_digest": "cf5514a222d310059974390f63c06693a39c762bfe3dcec219af2e2807ff8aa0",
+        "same_epoch_diffs": []
+      }
+    },
+    "pr_verify_noop_benchpkg": {
+      "pairs": 20,
+      "baseline_ms": [
+        64.30274667218328,
+        71.78867608308792,
+        62.83839279785752,
+        65.80346310511231,
+        64.82263607904315,
+        65.8019557595253,
+        69.19826101511717,
+        64.68416517600417,
+        64.1083917580545,
+        64.65369975194335,
+        63.47309798002243,
+        63.64437332376838,
+        62.30507791042328,
+        63.43589583411813,
+        64.36374178156257,
+        63.812381122261286,
+        61.75929866731167,
+        62.245575711131096,
+        64.52032178640366,
+        62.96460796147585
+      ],
+      "p4_h3_ms": [
+        82.99425663426518,
+        71.13488297909498,
+        74.99718619510531,
+        71.3434680365026,
+        73.72608920559287,
+        59.57357119768858,
+        60.47491356730461,
+        61.413432005792856,
+        63.953875098377466,
+        59.47183026000857,
+        63.593225087970495,
+        59.060840867459774,
+        59.75602613762021,
+        64.70905430614948,
+        66.80751778185368,
+        61.34793860837817,
+        61.881150119006634,
+        59.95540786534548,
+        62.28194711729884,
+        63.979053404182196
+      ],
+      "baseline_median_ms": 64.20556921511889,
+      "p4_h3_median_ms": 62.93758610263467,
+      "baseline_min_max_ms": [
+        61.75929866731167,
+        71.78867608308792
+      ],
+      "p4_h3_min_max_ms": [
+        59.060840867459774,
+        82.99425663426518
+      ],
+      "import_refresh_baseline_median_ms": null,
+      "import_refresh_p4_h3_median_ms": null,
+      "wilcoxon": {
+        "n_nonzero": 20,
+        "w_plus": 115.0,
+        "w_minus": 95.0,
+        "p_value": 0.7285060882568359
+      },
+      "bootstrap": {
+        "median_ratio_of_medians": 1.020146675317615,
+        "ci95_ratio_of_medians": [
+          0.9691985592107228,
+          1.0552995279382016
+        ],
+        "median_paired_ratio": 1.0058034785762562,
+        "ci95_paired_ratio": [
+          0.982234489745305,
+          1.0414146069963905
+        ]
+      },
+      "strace_baseline": {
+        "statx_and_newfstatat": 6185,
+        "readlink": 6663,
+        "statx_plus_readlink": 12848,
+        "execve_success": 18,
+        "total_read_mb": 4.459,
+        "olean_bundle_read_mb": 4.254,
+        "lean_read_mb": 0.033,
+        "max_opens_per_project_lean": 6,
+        "max_opens_per_project_olean": 15,
+        "total_project_lean_opens": 104,
+        "total_project_olean_opens": 120,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod9.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod8.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod7.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod6.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod5.lean",
+            6
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/.lake/build/lib/lean/BenchPkg/Core.olean",
+            15
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536294_1796504786650182521_536294_19_1796504786650182773/lib/lean/BenchPkg.olean",
+            6
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536294_1796504786650182521_536294_19_1796504786650182773/lib/lean/BenchPkg/Core.olean",
+            6
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536294_1796504786650182521_536294_19_1796504786650182773/lib/lean/BenchPkg/Mod1.olean",
+            6
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536294_1796504786650182521_536294_19_1796504786650182773/lib/lean/BenchPkg/Mod10.olean",
+            6
+          ]
+        ]
+      },
+      "strace_p4_h3": {
+        "statx_and_newfstatat": 5635,
+        "readlink": 5082,
+        "statx_plus_readlink": 10717,
+        "execve_success": 18,
+        "total_read_mb": 3.734,
+        "olean_bundle_read_mb": 3.513,
+        "lean_read_mb": 0.019,
+        "max_opens_per_project_lean": 5,
+        "max_opens_per_project_olean": 12,
+        "total_project_lean_opens": 60,
+        "total_project_olean_opens": 106,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/./BenchPkg.lean",
+            5
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/BenchPkg/Core.lean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/BenchPkg/Mod1.lean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/BenchPkg/Mod10.lean",
+            4
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/BenchPkg/Mod2.lean",
+            4
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/.lake/build/lib/lean/BenchPkg/Core.olean",
+            12
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536342_1796504787150247833_536342_19_1796504787150247996/lib/lean/BenchPkg.olean",
+            6
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536342_1796504787150247833_536342_19_1796504787150247996/lib/lean/BenchPkg/Core.olean",
+            6
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536342_1796504787150247833_536342_19_1796504787150247996/lib/lean/BenchPkg/Mod1.olean",
+            6
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_536342_1796504787150247833_536342_19_1796504787150247996/lib/lean/BenchPkg/Mod10.olean",
+            6
+          ]
+        ]
+      },
+      "output_parity": {
+        "cross_binary_identical_modulo_timing_and_epoch": true,
+        "cross_baseline_digest": "05b627eb52c29de1ce0bf47a707aef2752b44838f84cf2930275a157ffeb44bf",
+        "cross_p4_h3_digest": "05b627eb52c29de1ce0bf47a707aef2752b44838f84cf2930275a157ffeb44bf",
+        "cross_diffs": [],
+        "same_epoch_uncached_vs_cached_exact": true,
+        "same_epoch_uncached_digest": "05b627eb52c29de1ce0bf47a707aef2752b44838f84cf2930275a157ffeb44bf",
+        "same_epoch_cached_digest": "05b627eb52c29de1ce0bf47a707aef2752b44838f84cf2930275a157ffeb44bf",
+        "same_epoch_diffs": []
+      }
+    },
+    "pr_verify_1edit_benchpkg": {
+      "pairs": 20,
+      "baseline_ms": [
+        3515.818740706891,
+        3354.200935922563,
+        3320.5416379496455,
+        3342.4437139183283,
+        3249.667994212359,
+        3264.908738899976,
+        3272.2706799395382,
+        3255.8770389296114,
+        3270.7969807088375,
+        3294.7220099158585,
+        3243.434955831617,
+        3256.6229947842658,
+        3239.135871641338,
+        3289.2936412245035,
+        3255.7089086622,
+        3250.970365013927,
+        3250.5640597082675,
+        3231.3694027252495,
+        3241.8363420292735,
+        3259.805273730308
+      ],
+      "p4_h3_ms": [
+        3413.711505010724,
+        3363.1934081204236,
+        3265.4787809588015,
+        3287.0398298837245,
+        3283.623191062361,
+        3261.562468018383,
+        3271.89579885453,
+        3241.828250233084,
+        3257.7268816530704,
+        3285.8469393104315,
+        3220.601764973253,
+        3291.35595401749,
+        3281.7114987410605,
+        3253.1145280227065,
+        3261.6738197393715,
+        3291.7165998369455,
+        3235.9551871195436,
+        3245.029365643859,
+        3358.85013313964,
+        3232.1222499012947
+      ],
+      "baseline_median_ms": 3258.214134257287,
+      "p4_h3_median_ms": 3268.6872899066657,
+      "baseline_min_max_ms": [
+        3231.3694027252495,
+        3515.818740706891
+      ],
+      "p4_h3_min_max_ms": [
+        3220.601764973253,
+        3413.711505010724
+      ],
+      "import_refresh_baseline_median_ms": null,
+      "import_refresh_p4_h3_median_ms": null,
+      "wilcoxon": {
+        "n_nonzero": 20,
+        "w_plus": 119.0,
+        "w_minus": 91.0,
+        "p_value": 0.6215133666992188
+      },
+      "bootstrap": {
+        "median_ratio_of_medians": 0.9967959138576153,
+        "ci95_ratio_of_medians": [
+          0.9903722579535502,
+          1.003421325630737
+        ],
+        "median_paired_ratio": 1.0018634855631112,
+        "ci95_paired_ratio": [
+          0.9965583532860158,
+          1.0058021376787143
+        ]
+      },
+      "strace_baseline": {
+        "statx_and_newfstatat": 86984,
+        "readlink": 12206,
+        "statx_plus_readlink": 99190,
+        "execve_success": 39,
+        "total_read_mb": 12.218,
+        "olean_bundle_read_mb": 11.658,
+        "lean_read_mb": 0.067,
+        "max_opens_per_project_lean": 10,
+        "max_opens_per_project_olean": 21,
+        "total_project_lean_opens": 212,
+        "total_project_olean_opens": 245,
+        "top_lean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod5.lean",
+            10
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/./BenchPkg/Core.lean",
+            9
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Core.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod9.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/BenchPkg/Mod8.lean",
+            6
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/.lake/build/lib/lean/BenchPkg/Core.olean",
+            21
+          ],
+          [
+            "/tmp/turbo-statements-550399-550399_21_1796504943927707296/.lake/build/lib/lean/BenchPkg/Core.olean",
+            13
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_550399_1796504952488810687_550399_50_1796504952488810780/lib/lean/BenchPkg/Core.olean",
+            8
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/.lake/build/lib/lean/BenchPkg/Mod9.olean",
+            7
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_base/.lake/build/lib/lean/BenchPkg/Mod10.olean",
+            7
+          ]
+        ]
+      },
+      "strace_p4_h3": {
+        "statx_and_newfstatat": 87465,
+        "readlink": 10259,
+        "statx_plus_readlink": 97724,
+        "execve_success": 40,
+        "total_read_mb": 11.601,
+        "olean_bundle_read_mb": 10.974,
+        "lean_read_mb": 0.05,
+        "max_opens_per_project_lean": 6,
+        "max_opens_per_project_olean": 18,
+        "total_project_lean_opens": 158,
+        "total_project_olean_opens": 231,
+        "top_lean_opens": [
+          [
+            "/tmp/turbo-statements-550733-550733_21_1796504954172850054/./BenchPkg.lean",
+            6
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/BenchPkg/Mod5.lean",
+            5
+          ],
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/./BenchPkg.lean",
+            5
+          ],
+          [
+            "/tmp/turbo-statements-550733-550733_21_1796504954172850054/BenchPkg/Core.lean",
+            5
+          ],
+          [
+            "/tmp/turbo-statements-550733-550733_21_1796504954172850054/BenchPkg/Mod1.lean",
+            5
+          ]
+        ],
+        "top_olean_opens": [
+          [
+            "/tmp/p4-h3-bench/pr_proj_new/.lake/build/lib/lean/BenchPkg/Core.olean",
+            18
+          ],
+          [
+            "/tmp/turbo-statements-550733-550733_21_1796504954172850054/.lake/build/lib/lean/BenchPkg/Core.olean",
+            13
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_550733_1796504962954900741_550733_50_1796504962954900889/lib/lean/BenchPkg/Core.olean",
+            8
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_550733_1796504962954900741_550733_50_1796504962954900889/lib/lean/BenchPkg.olean",
+            7
+          ],
+          [
+            "/tmp/turbo_lean_scratch_999/turbo_head_stmt_ov_550733_1796504962954900741_550733_50_1796504962954900889/lib/lean/BenchPkg/Mod1.olean",
+            7
+          ]
+        ]
+      },
+      "output_parity": {
+        "cross_binary_identical_modulo_timing_and_epoch": true,
+        "cross_baseline_digest": "44d0dee4a538816fddccaee6014eacebdb2ce86c80eeec2a45f96af5cb2bd372",
+        "cross_p4_h3_digest": "44d0dee4a538816fddccaee6014eacebdb2ce86c80eeec2a45f96af5cb2bd372",
+        "cross_diffs": [],
+        "same_epoch_uncached_vs_cached_exact": true,
+        "same_epoch_uncached_digest": "44d0dee4a538816fddccaee6014eacebdb2ce86c80eeec2a45f96af5cb2bd372",
+        "same_epoch_cached_digest": "44d0dee4a538816fddccaee6014eacebdb2ce86c80eeec2a45f96af5cb2bd372",
+        "same_epoch_diffs": []
+      }
+    }
+  },
+  "cold_path": {
+    "pairs": 5,
+    "baseline_ms": [
+      1212.6171570271254,
+      1203.460584860295,
+      1206.8707491271198,
+      1218.539965339005,
+      1209.5449729822576
+    ],
+    "p4_h3_ms": [
+      1044.4758888334036,
+      1048.5886950045824,
+      1047.1376948989928,
+      1043.6590537428856,
+      1036.00362688303
+    ],
+    "baseline_median_ms": 1209.5449729822576,
+    "p4_h3_median_ms": 1044.4758888334036,
+    "delta_pct": -13.64720517517089,
+    "within_5pct": true
+  },
+  "no_shm_path": {
+    "check_heavy_base_ms": 1196.2245549075305,
+    "check_heavy_p4_h3_ms": 1144.6581142954528,
+    "check_heavy_ok": true,
+    "build_noop_base_ms": 455.27504477649927,
+    "build_noop_p4_h3_ms": 537.3343219980597,
+    "build_noop_ok": true,
+    "build_noop_noshm_strace": {
+      "statx_and_newfstatat": 11787,
+      "readlink": 2431,
+      "statx_plus_readlink": 14218,
+      "execve_success": 7,
+      "total_read_mb": 188.655,
+      "olean_bundle_read_mb": 161.815,
+      "lean_read_mb": 2.121,
+      "max_opens_per_project_lean": 8,
+      "max_opens_per_project_olean": 8,
+      "total_project_lean_opens": 102,
+      "total_project_olean_opens": 50,
+      "top_lean_opens": [
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Par.lean",
+          8
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Posix.lean",
+          7
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/./LeanSys/Spec.lean",
+          7
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/./LeanNative/Semantics/Eval.lean",
+          4
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/./LeanNative/Semantics/Refinement.lean",
+          4
+        ]
+      ],
+      "top_olean_opens": [
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Par.olean",
+          8
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Spec.olean",
+          7
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/packages/lean-sys/.lake/build/lib/lean/LeanSys/Posix.olean",
+          7
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/build/lib/lean/LeanNative/IR/Types.olean",
+          6
+        ],
+        [
+          "/tmp/p4-h3-bench/repo_new/lean/.lake/build/lib/lean/LeanNative/IR/AST.olean",
+          6
+        ]
+      ]
+    }
+  }
+}
