@@ -205,7 +205,12 @@ fn stateless_imports_replayed_in_store(
         ) {
             continue;
         }
-        if !replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path) {
+        let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
+            replay_batch.is_audited_in_store(ro_store, &cfg, local_lean_path, &m, &path)
+        } else {
+            replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path)
+        };
+        if !dep_ok {
             return false;
         }
         let Ok((imps, _)) = crate::module_builder::read_olean_binary_imports_cached(&path) else {

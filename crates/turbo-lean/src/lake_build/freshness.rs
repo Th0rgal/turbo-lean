@@ -346,7 +346,9 @@ pub(crate) fn are_all_project_oleans_replayed_in_store(
         let olean_path = resolve_project_olean_for_rel_path(canon_dir, rel_path);
         if olean_path.is_file() {
             match infer_module_name_from_olean_path(&cfg, &olean_path) {
-                Some((mod_name, true)) => {
+                Some((mod_name, is_root))
+                    if is_root || crate::splitter::module_has_allowed_ffi(&mod_name) =>
+                {
                     if !replay_batch.is_audited_in_store(
                         store,
                         &cfg,
@@ -879,7 +881,12 @@ pub(super) fn verify_module_olean_and_imports_replayed_in_store(
     let lean_path = resolve_remote_lean_path(canon_project_dir, None);
     let mut replay_batch =
         crate::module_builder::ReplayLookupBatchCache::new(store, &cfg, &lean_path);
-    if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, olean_path) {
+    let root_ok = if crate::splitter::module_has_allowed_ffi(mod_name) {
+        replay_batch.is_audited_in_store(store, &cfg, &lean_path, mod_name, olean_path)
+    } else {
+        replay_batch.is_replayed_in_store(store, &cfg, &lean_path, olean_path)
+    };
+    if !root_ok {
         return None;
     }
     let (imps, _) = crate::module_builder::read_olean_binary_imports_cached(olean_path).ok()?;
@@ -897,7 +904,12 @@ pub(super) fn verify_module_olean_and_imports_replayed_in_store(
         ) {
             continue;
         }
-        if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &path) {
+        let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
+            replay_batch.is_audited_in_store(store, &cfg, &lean_path, &m, &path)
+        } else {
+            replay_batch.is_replayed_in_store(store, &cfg, &lean_path, &path)
+        };
+        if !dep_ok {
             return None;
         }
         let (sub_imps, _) = crate::module_builder::read_olean_binary_imports_cached(&path).ok()?;

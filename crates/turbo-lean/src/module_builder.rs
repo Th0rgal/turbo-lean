@@ -4958,12 +4958,25 @@ lean_lib Smoke where
                 bad_res.is_err(),
                 "wrong-decl non-opaque @[extern] in warm-adopted path dep MUST be rejected by KernelGate"
             );
+            // Also verify `ensure_imported_oleans_replayed` (used by `check`/`lake_build`)
+            // routes `ExtDep.Posix` through full KernelGate audit and fails closed on wrong-decl `def`.
+            let store_replayed = TurboStore::open(Some(&tmp_root.join("cache_bad_imp")))?;
+            let imp_bad = ensure_imported_oleans_replayed(
+                &store_replayed,
+                &app_root,
+                &[app_root.join("App.lean")],
+            );
+            assert!(
+                imp_bad.is_err(),
+                "ensure_imported_oleans_replayed MUST reject wrong-decl non-opaque @[extern] in allowlisted path dep"
+            );
 
-            // 2) Valid `opaque rawOpen` matching `(ExtDep.Posix, ExtDep.Posix.rawOpen, ext_dep_open)`
-            //    must warm-adopt, pass KernelGate audit, and allow `App` to build cleanly.
+            // 2) Valid `opaque rawOpen` (including UTF-8 `→`) matching
+            //    `(ExtDep.Posix, ExtDep.Posix.rawOpen, ext_dep_open)` must pass both
+            //    `ensure_imported_oleans_replayed` and `build_project_modules_native`.
             fs::write(
                 dep_root.join("ExtDep/Posix.lean"),
-                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] opaque rawOpen (p : @& String) : IO UInt64\nend ExtDep.Posix\n",
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] opaque rawOpen : @& String → IO UInt64\nend ExtDep.Posix\n",
             )?;
             let out2 = Command::new("lake")
                 .args(["build", "ExtDep.Posix"])
@@ -4971,6 +4984,12 @@ lean_lib Smoke where
                 .output()?;
             anyhow::ensure!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
             let mut store_ok = TurboStore::open(Some(&tmp_root.join("cache_ok")))?;
+            let imp_ok = ensure_imported_oleans_replayed(
+                &store_ok,
+                &app_root,
+                &[app_root.join("App.lean")],
+            )?;
+            assert!(imp_ok >= 1, "valid allowlisted path dep must pass KernelGate audit");
             let report = build_project_modules_native(
                 &mut store_ok,
                 &app_root,

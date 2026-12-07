@@ -1561,7 +1561,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
         "Soundness hygiene violation (trustCompiler) in imported module `{mod_name}` ({})",
         spec.src_path.display()
     );
-    Ok(spec.is_root_pkg)
+    Ok(spec.is_root_pkg || crate::splitter::module_has_allowed_ffi(mod_name))
 }
 
 pub(crate) fn ensure_imported_oleans_replayed(

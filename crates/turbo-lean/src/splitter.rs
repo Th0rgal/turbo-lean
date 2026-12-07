@@ -1881,36 +1881,54 @@ pub(crate) fn contains_lean_ident_segment(haystack: &str, seg: &str) -> bool {
 }
 
 /// Scrub Lean guillemet identifiers `«...»` safely without ever exposing raw punctuation
-/// (`[](){},"'@#`) into stripped source scans: pure identifier-only guillemets like `«extern»`
-/// or `«csimp»` unwrap to their identifier text (so keyword/attribute detectors still catch
-/// them), while any guillemet containing punctuation or whitespace (such as `«]»`, `«(»`, or
-/// `«a\"b»`) is replaced with benign `_` identifier characters.
-fn scrub_lean_guillemet_idents(s: &str) -> String {
+/// (`[](){},"'@#`) or fusing with adjacent tokens (`« »unsafe` -> `" _ unsafe"`, never
+/// `_unsafe`). Pure identifier-only guillemets like `«extern»` or `«csimp»` unwrap to
+/// `" extern "` / `" csimp "` (so keyword/attribute detectors still catch them), while
+/// punctuation-bearing guillemets (`«]»`, `«(»`, `«a\"b»`, `« »`) become `" _ "`.
+/// Returns `(scrubbed, has_unterminated_guillemet)` and never panics on unterminated `«` at EOF.
+fn scrub_lean_guillemet_idents_checked(s: &str) -> (String, bool) {
     if !s.contains('«') && !s.contains('»') {
-        return s.to_string();
+        return (s.to_string(), false);
     }
-    let mut out = String::with_capacity(s.len());
+    let open_len = '«'.len_utf8();
+    let close_len = '»'.len_utf8();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut unterminated = false;
     let mut i = 0usize;
     while i < s.len() {
         if let Some(end) = scan_lean_guillemet_ident_end(s, i) {
-            let inner = &s[i + '«'.len_utf8()..end - '»'.len_utf8()];
-            if !inner.is_empty() && inner.chars().all(|c| is_lean_id_rest(c) || c == '.') {
-                out.push_str(inner);
+            if s[..end].ends_with('»') && end >= i + open_len + close_len {
+                let inner = &s[i + open_len..end - close_len];
+                if !inner.is_empty() && inner.chars().all(|c| is_lean_id_rest(c) || c == '.') {
+                    out.push(' ');
+                    out.push_str(inner);
+                    out.push(' ');
+                } else {
+                    out.push_str(" _ ");
+                }
             } else {
-                out.push('_');
+                unterminated = true;
+                out.push_str(" _ ");
             }
             i = end;
             continue;
         }
         let ch = s[i..].chars().next().unwrap();
-        if ch == '«' || ch == '»' {
-            out.push('_');
+        if ch == '«' {
+            unterminated = true;
+            out.push_str(" _ ");
+        } else if ch == '»' {
+            out.push_str(" _ ");
         } else {
             out.push(ch);
         }
         i += ch.len_utf8();
     }
-    out
+    (out, unterminated)
+}
+
+fn scrub_lean_guillemet_idents(s: &str) -> String {
+    scrub_lean_guillemet_idents_checked(s).0
 }
 
 /// Find the first word-bounded `attribute [` command opening in `rest` (scanning past
@@ -2055,7 +2073,10 @@ fn source_may_execute_elab_host_effects_inner(
 ) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = scrub_lean_guillemet_idents(&clean);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     let forbidden_attrs: &[&str] = if allow_csimp {
         &["extern", "implemented_by"]
     } else {
@@ -2135,7 +2156,10 @@ pub(crate) fn source_violates_pure_elab_defense_in_depth(
     }
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = scrub_lean_guillemet_idents(&clean);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     contains_lean_attribute_word(&unquoted, &["extern"])
         || [
             "unsafeIO",
@@ -2224,6 +2248,9 @@ fn split_extern_attr_items(body: &str) -> Option<Vec<&str>> {
     let mut depth = 0usize;
     while i < bytes.len() {
         if let Some(span) = skip_lean_lexeme(body, i) {
+            if body[i..].starts_with('«') && !body[i..span.end].ends_with('»') {
+                return None;
+            }
             i = span.end;
             continue;
         }
@@ -2247,7 +2274,7 @@ fn split_extern_attr_items(body: &str) -> Option<Vec<&str>> {
             }
             _ => {}
         }
-        i += 1;
+        i += body[i..].chars().next().map_or(1, char::len_utf8);
     }
     if depth != 0 {
         return None;
@@ -2331,6 +2358,9 @@ fn count_allowlisted_extern_attrs(
     let mut extern_count = 0usize;
     while i < bytes.len() {
         if let Some(span) = skip_lean_lexeme(src, i) {
+            if src[i..].starts_with('«') && !src[i..span.end].ends_with('»') {
+                return None;
+            }
             i = span.end;
             continue;
         }
@@ -2348,6 +2378,9 @@ fn count_allowlisted_extern_attrs(
             let mut depth = 1usize;
             while j < bytes.len() && depth > 0 {
                 if let Some(span) = skip_lean_lexeme(src, j) {
+                    if src[j..].starts_with('«') && !src[j..span.end].ends_with('»') {
+                        return None;
+                    }
                     j = span.end;
                     continue;
                 }
@@ -2362,7 +2395,7 @@ fn count_allowlisted_extern_attrs(
                     b']' => depth -= 1,
                     _ => {}
                 }
-                j += 1;
+                j += src[j..].chars().next().map_or(1, char::len_utf8);
             }
             if depth != 0 {
                 return None;
@@ -2381,7 +2414,12 @@ fn count_allowlisted_extern_attrs(
                 let head_end = item
                     .find(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '"')
                     .unwrap_or(item.len());
-                let head = scrub_lean_guillemet_idents(&item[..head_end]);
+                let (head_scrubbed, head_unterm) =
+                    scrub_lean_guillemet_idents_checked(&item[..head_end]);
+                if head_unterm {
+                    return None;
+                }
+                let head = head_scrubbed.trim();
                 if head == "extern" {
                     let rest = item[head_end..].trim();
                     if !(rest.len() >= 3 && rest.starts_with('"') && rest.ends_with('"')) {
@@ -2393,9 +2431,10 @@ fn count_allowlisted_extern_attrs(
                     }
                     extern_count += 1;
                 } else {
-                    let item_unquoted =
-                        scrub_lean_guillemet_idents(&strip_string_literals_inner(&cleaned_item, true));
-                    if contains_lean_ident_segment(&item_unquoted, "extern") {
+                    let (item_unquoted, item_unterm) = scrub_lean_guillemet_idents_checked(
+                        &strip_string_literals_inner(&cleaned_item, true),
+                    );
+                    if item_unterm || contains_lean_ident_segment(&item_unquoted, "extern") {
                         return None;
                     }
                 }
@@ -2403,7 +2442,7 @@ fn count_allowlisted_extern_attrs(
             i = j;
             continue;
         }
-        i += 1;
+        i += src[i..].chars().next().map_or(1, char::len_utf8);
     }
     Some(extern_count)
 }
@@ -2431,8 +2470,9 @@ pub(crate) fn source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
     }
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = scrub_lean_guillemet_idents(&clean);
-    if unquoted_has_elab_exec_trigger(&unquoted)
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet
+        || unquoted_has_elab_exec_trigger(&unquoted)
         || contains_lean_word(&unquoted, "unsafe")
         || [
             "unsafeCast",
@@ -2573,7 +2613,10 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = scrub_lean_guillemet_idents(&clean);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     if ["#eval", "#eval!"]
         .iter()
         .any(|w| contains_lean_word(&unquoted, w))
@@ -16388,6 +16431,69 @@ opaque rawWrite (fd : UInt32) : IO UInt64
                 ),
                 "inline C @[extern c inline \"...\"] must fail closed"
             );
+            // Multi-byte UTF-8 Lean syntax (→, ←, ℕ, α, ∀) must never panic on char boundaries.
+            assert!(
+                !source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\"] opaque rawOpen : @& String → IO UInt64\ndef idα {α : Type} (x : α) : α := x\ntheorem t : ∀ (n : ℕ), n = n := fun _ => rfl\n@[inline, extern \"leansys_write\"] opaque rawWrite : UInt32 → IO (UInt64 × UInt32)\n"
+                ),
+                "allowlisted @[extern] with multi-byte UTF-8 syntax (→, ℕ, α, ∀, ×) must pass without panic"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\"] opaque rawOpen : @& String → IO UInt64\n@[extern \"evil_utf8\"] opaque evil : ∀ (n : ℕ), n → IO Unit\n"
+                ),
+                "unallowlisted @[extern] alongside multi-byte UTF-8 syntax must fail closed without panic"
+            );
+            // Closing `»` immediately ends a Lean token without trailing whitespace; scrubbed
+            // guillemets must NEVER fuse with adjacent tokens (`_unsafe`, `_attribute`, `_macro`).
+            for (label, bad_src) in [
+                ("« »unsafe", "def d := « »unsafe def evil : Nat := 1\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »attribute [extern]", "def d := « »attribute [extern \"evil\"] ok\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »attribute [csimp]", "def d := « »attribute [csimp] t\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »attribute [implemented_by]", "def d := « »attribute [implemented_by ok] f\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »macro", "def d := « »macro \"m\" : term => `(Nat)\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »elab", "def d := « »elab \"e\" : term => return .sort .zero\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »run_cmd", "def d := « »run_cmd pure ()\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+            ] {
+                assert!(
+                    source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                        "LeanSys.Posix",
+                        bad_src
+                    ),
+                    "guillemet token concatenation `{label}` must fail closed in allowlisted FFI gate"
+                );
+            }
+            // Also verify unallowlisted path-dep module (`source_may_execute_elab_host_effects`) catches
+            // `« »attribute [extern]` / `« »attribute [csimp]` / `« »elab` / `« »run_cmd` without fusing!
+            for (label, sneaky_src) in [
+                ("« »attribute [extern]", "def d := « »attribute [extern \"evil\"] f\n"),
+                ("« »attribute [csimp]", "def d := « »attribute [csimp] t\n"),
+                ("« »attribute [implemented_by]", "def d := « »attribute [implemented_by f] g\n"),
+                ("« »elab", "def d := « »elab \"e\" : term => return .sort .zero\n"),
+                ("« »run_cmd", "def d := « »run_cmd pure ()\n"),
+            ] {
+                assert!(
+                    source_may_execute_elab_host_effects(sneaky_src, false),
+                    "guillemet token concatenation `{label}` must fail closed in unallowlisted path-dep gate"
+                );
+            }
+            // Unterminated `«` at EOF must fail closed everywhere without panicking.
+            for unterm in ["«", "«a", "«→", "@[extern \"leansys_open\"] opaque ok : IO UInt64\n«→"] {
+                assert!(
+                    source_may_execute_elab_host_effects_allowing_allowlisted_ffi("LeanSys.Posix", unterm),
+                    "unterminated guillemet `{unterm}` must fail closed in allowlisted FFI gate"
+                );
+                assert!(
+                    source_may_execute_elab_host_effects(unterm, false),
+                    "unterminated guillemet `{unterm}` must fail closed in elab host effects gate"
+                );
+                assert!(
+                    source_may_read_host_state(unterm),
+                    "unterminated guillemet `{unterm}` must fail closed in source_may_read_host_state"
+                );
+            }
             for (label, bad_src) in [
                 ("macro", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nmacro \"m\" : term => `(Nat)\n"),
                 ("elab", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nelab \"e\" : term => return .sort .zero\n"),
