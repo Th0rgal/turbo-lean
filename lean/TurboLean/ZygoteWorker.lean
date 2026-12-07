@@ -1948,7 +1948,12 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
                 pure true
               else
                 unless ← replayNonSysrootClosure modName do return false
-                if (Lean.Compiler.getImplementedBy? env n).isSome && !implByAllowed n then return false
+                -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair` in `KernelAudit`),
+                -- applied to the `implemented_by` check only: the `@[extern]` check below still
+                -- violates on a derived `ctorIdx`.
+                if (Lean.Compiler.getImplementedBy? env n).any
+                     (fun tgt => !isDerivedCtorIdxImplPair env n tgt) && !implByAllowed n then
+                  return false
                 if (safeUnsafeCallWrapperBridgeParent? env idx n).isSome && !implByAllowed n then return false
                 if Lean.isExtern env n && !isPinnedFfiOpaque env ffiAllow idx ci then return false
                 if (ci.isPartial || (Lean.Compiler.isUnsafeRecName? n).isSome) &&
