@@ -222,6 +222,7 @@ fn normalize_mcp_workspace(
 ) -> Option<std::path::PathBuf> {
     let explicit = request
         .pointer("/params/arguments/project_dir")
+        .or_else(|| request.pointer("/params/arguments/worktree"))
         .and_then(|v| v.as_str())
         .map(std::path::PathBuf::from)
         .or_else(|| project_dir.map(Path::to_path_buf))
@@ -233,19 +234,57 @@ fn normalize_mcp_workspace(
             }
         });
     let base = explicit.as_deref().unwrap_or(caller_cwd);
+    let is_pool_evict =
+        request.pointer("/params/name").and_then(|v| v.as_str()) == Some("pool.evict");
     if let Some(args) = request
         .pointer_mut("/params/arguments")
         .and_then(|v| v.as_object_mut())
     {
+        let has_worktree = args.contains_key("worktree");
+        if let Some(wt) = args.get("worktree").and_then(|v| v.as_str()) {
+            if !wt.is_empty() && Path::new(wt).is_relative() {
+                let joined = caller_cwd.join(wt);
+                let norm = fs::canonicalize(&joined).unwrap_or(joined);
+                args.insert("worktree".into(), serde_json::json!(norm));
+            }
+        }
+        if is_pool_evict {
+            if let Some(lbl) = args.get("label").and_then(|v| v.as_str()) {
+                if !lbl.is_empty() && lbl != "*" && !lbl.eq_ignore_ascii_case("all") {
+                    let cand = if Path::new(lbl).is_relative() {
+                        caller_cwd.join(lbl)
+                    } else {
+                        std::path::PathBuf::from(lbl)
+                    };
+                    if cand.exists() {
+                        let norm = fs::canonicalize(&cand).unwrap_or(cand);
+                        args.insert("label".into(), serde_json::json!(norm));
+                    }
+                }
+            }
+        }
+        let file_base = args
+            .get("worktree")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| base.to_path_buf());
         for key in ["file", "cache_dir"] {
             if let Some(path) = args.get(key).and_then(|v| v.as_str()) {
                 if !path.is_empty() && Path::new(path).is_relative() {
-                    args.insert(key.into(), serde_json::json!(base.join(path)));
+                    let root = if key == "file" {
+                        file_base.as_path()
+                    } else {
+                        base
+                    };
+                    args.insert(key.into(), serde_json::json!(root.join(path)));
                 }
             }
         }
         if let Some(project) = &explicit {
-            args.insert("project_dir".into(), serde_json::json!(project));
+            if !has_worktree {
+                args.insert("project_dir".into(), serde_json::json!(project));
+            }
         }
     }
     explicit
@@ -679,10 +718,8 @@ pub fn serve_cas_http_with_auth(
     }).transpose()?;
     if let Ok(state_path) = std::env::var("TURBO_LEAN_DAEMON_STATE_FILE") {
         if let Ok(current_exe) = std::env::current_exe() {
-            let (exe_mtime_sec, exe_mtime_nsec, _) = fs::metadata(&current_exe)
-                .ok()
-                .map(|m| TurboStore::extract_file_stat_tuple(&m))
-                .unwrap_or((0, 0, 0));
+            let (exe_mtime_sec, exe_mtime_nsec) =
+                crate::zygote::current_exe_identity_stamp(&current_exe).unwrap_or((0, 0));
             let info = LocalZygoteDaemonInfo {
                 addr: listen_addr.to_string(),
                 pid: std::process::id(),
@@ -850,7 +887,7 @@ pub fn serve_cas_http_with_auth(
                     break;
                 }
                 drop(state);
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             }
             Err(e) => return Err(e.into()),
