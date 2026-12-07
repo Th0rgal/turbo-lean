@@ -1882,9 +1882,10 @@ pub(crate) fn contains_lean_ident_segment(haystack: &str, seg: &str) -> bool {
 
 /// Scrub Lean guillemet identifiers `«...»` safely without ever exposing raw punctuation
 /// (`[](){},"'@#`) or fusing with adjacent tokens (`« »unsafe` -> `" _ unsafe"`, never
-/// `_unsafe`). Pure identifier-only guillemets like `«extern»` or `«csimp»` unwrap to
-/// `" extern "` / `" csimp "` (so keyword/attribute detectors still catch them), while
-/// punctuation-bearing guillemets (`«]»`, `«(»`, `«a\"b»`, `« »`) become `" _ "`.
+/// `_unsafe`). Pure single-segment identifier guillemets (`is_lean_id_rest`, no `.`) like
+/// `«extern»` or `«getEnv»` unwrap with spaces on any non-dot boundary so dotted qualified
+/// names (`IO.«getEnv»`, `«IO».getEnv`, `IO.«Process».output`) remain intact while
+/// `«x»unsafe` -> `" x unsafe"` and `«IO.»unsafe` -> `" _ unsafe"`.
 /// Returns `(scrubbed, has_unterminated_guillemet)` and never panics on unterminated `«` at EOF.
 fn scrub_lean_guillemet_idents_checked(s: &str) -> (String, bool) {
     if !s.contains('«') && !s.contains('»') {
@@ -1899,10 +1900,16 @@ fn scrub_lean_guillemet_idents_checked(s: &str) -> (String, bool) {
         if let Some(end) = scan_lean_guillemet_ident_end(s, i) {
             if s[..end].ends_with('»') && end >= i + open_len + close_len {
                 let inner = &s[i + open_len..end - close_len];
-                if !inner.is_empty() && inner.chars().all(|c| is_lean_id_rest(c) || c == '.') {
-                    out.push(' ');
+                if !inner.is_empty() && inner.chars().all(is_lean_id_rest) {
+                    let prev_dot = s[..i].ends_with('.') && !s[..i].ends_with("..");
+                    let next_dot = s[end..].starts_with('.') && !s[end..].starts_with("..");
+                    if !prev_dot {
+                        out.push(' ');
+                    }
                     out.push_str(inner);
-                    out.push(' ');
+                    if !next_dot {
+                        out.push(' ');
+                    }
                 } else {
                     out.push_str(" _ ");
                 }
@@ -2596,9 +2603,14 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
         return true;
     }
     if contains_lean_ident_segment(unquoted, "getEnv") {
-        if lean_word_ends(&comment_free, "getEnv", false)
-            .any(|end| comment_free[end..].trim_start().starts_with('"'))
-        {
+        if lean_word_ends(comment_free, "getEnv", false).any(|end| {
+            let after_close = comment_free[end..]
+                .strip_prefix('»')
+                .unwrap_or(&comment_free[end..]);
+            let t = after_close.trim_start();
+            t.starts_with('"')
+                || (t.starts_with('r') && scan_lean_raw_string_end(t, 0).is_some())
+        }) {
             return true;
         }
     }
@@ -2864,7 +2876,10 @@ fn chunk_is_pure_linter_registration(chunk: &str) -> bool {
 pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.
     if include_escapes_package(&comment_free, &unquoted)
         || ["#eval", "#eval!"]
@@ -16493,7 +16508,49 @@ opaque rawWrite (fd : UInt32) : IO UInt64
                     source_may_read_host_state(unterm),
                     "unterminated guillemet `{unterm}` must fail closed in source_may_read_host_state"
                 );
+                assert!(
+                    pinned_dep_source_may_read_host_state(unterm),
+                    "unterminated guillemet `{unterm}` must fail closed in pinned_dep_source_may_read_host_state"
+                );
             }
+            // Dotted qualified host-read names with guillemet segments must stay intact across
+            // `source_may_read_host_state`, `source_violates_pure_elab_defense_in_depth`, and
+            // `pinned_dep_source_may_read_host_state`, while `«IO.»unsafe` and `«x»#eval` fail closed.
+            for (label, host_read_src) in [
+                ("IO.«getEnv»", "run_cmd do let _ ← IO.«getEnv» \"K\"\n"),
+                ("«IO».getEnv", "run_cmd do let k := \"K\"; let _ ← «IO».getEnv k\n"),
+                ("IO.«Process».output", "run_cmd do let _ ← IO.«Process».output { cmd := \"uname\" }\n"),
+                ("System.«getEnv»", "run_cmd do let _ ← System.«getEnv» \"K\"\n"),
+                ("System.«Process».output", "run_cmd do let _ ← System.«Process».output { cmd := \"uname\" }\n"),
+                ("IO.«rand»", "run_cmd do let _ ← IO.«rand» 0 9\n"),
+                ("DateTime.«now»", "run_cmd do let _ ← DateTime.«now»\n"),
+                ("ByteArray.«random»", "run_cmd do let _ ← ByteArray.«random» 16\n"),
+                ("«x»#eval", "def d := «x»#eval 1\n"),
+            ] {
+                assert!(
+                    source_may_read_host_state(host_read_src),
+                    "qualified guillemet host read `{label}` must be detected by source_may_read_host_state"
+                );
+                assert!(
+                    source_violates_pure_elab_defense_in_depth(host_read_src, true, true),
+                    "qualified guillemet host read `{label}` must be detected by source_violates_pure_elab_defense_in_depth"
+                );
+                assert!(
+                    pinned_dep_source_may_read_host_state(host_read_src),
+                    "qualified guillemet host read `{label}` must be detected by pinned_dep_source_may_read_host_state"
+                );
+            }
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def d := «IO.»unsafe def evil : Nat := 1\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "«IO.»unsafe must scrub to ` _ unsafe` and fail closed"
+            );
+            assert!(
+                source_may_read_host_state("run_cmd do let _ ← «getEnv» \"K\"\n"),
+                "unqualified «getEnv» \"K\" must be detected directly on comment_free"
+            );
             for (label, bad_src) in [
                 ("macro", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nmacro \"m\" : term => `(Nat)\n"),
                 ("elab", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nelab \"e\" : term => return .sort .zero\n"),

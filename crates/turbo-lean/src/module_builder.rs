@@ -4853,6 +4853,29 @@ lean_lib Smoke where
                 &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, macro_src
             ));
 
+            // Dotted qualified guillemet host reads and `«IO.»unsafe` / `«x»#eval` must all
+            // fail closed through `spec_source_has_disallowed_elab_host_effects` as well.
+            let ok_spec = resolve_module_in_package(&cfg.dep_pkgs[0], false, "ExtDep.Posix")
+                .expect("resolve ExtDep.Posix in dep_pkgs[0]");
+            assert!(!spec_source_has_disallowed_elab_host_effects(&cfg, &ok_spec, ok_src));
+            for (label, sneaky_src) in [
+                ("IO.«getEnv»", "run_cmd do let _ ← IO.«getEnv» \"K\"\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«IO».getEnv", "run_cmd do let k := \"K\"; let _ ← «IO».getEnv k\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("IO.«Process».output", "run_cmd do let _ ← IO.«Process».output { cmd := \"uname\" }\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("System.«getEnv»", "run_cmd do let _ ← System.«getEnv» \"K\"\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("System.«Process».output", "run_cmd do let _ ← System.«Process».output { cmd := \"uname\" }\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("IO.«rand»", "run_cmd do let _ ← IO.«rand» 0 9\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("DateTime.«now»", "run_cmd do let _ ← DateTime.«now»\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("ByteArray.«random»", "run_cmd do let _ ← ByteArray.«random» 16\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«IO.»unsafe", "def d := «IO.»unsafe def evil : Nat := 1\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«x»#eval", "def d := «x»#eval 1\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+            ] {
+                assert!(
+                    spec_source_has_disallowed_elab_host_effects(&cfg, &ok_spec, sneaky_src),
+                    "spec_source_has_disallowed_elab_host_effects must reject `{label}`"
+                );
+            }
+
             // In untrusted mode, even allowlisted @[extern] on an external path dep fails closed.
             cfg.is_untrusted = true;
             assert!(source_has_disallowed_elab_host_effects_from_analysis(
