@@ -15109,6 +15109,7 @@ globs = ["Down.+"]
                                 data_hex_or_base64: Vec::new(),
                             }],
                             replayed_oleans: Vec::new(),
+                            base_attestation: None,
                         };
                         crate::pack::sign_pack_manifest_ed25519(&mut m, &sk_owned).unwrap();
                         let mbytes = serde_json::to_vec(&m).unwrap();

@@ -2297,6 +2297,7 @@ impl TurboStore {
             params![action_key],
         )?;
         tx.commit()?;
+        crate::pack::invalidate_imported_pack_attestations_durable(&self.root)?;
         Ok(())
     }
 
@@ -4773,6 +4774,9 @@ impl TurboStore {
                 }
             }
             Self::unlock_singleflights(guards);
+        }
+        if evicted_actions > 0 || unlinked_blobs > 0 || superseded_evicted > 0 {
+            crate::pack::invalidate_imported_pack_attestations_durable(&self.root)?;
         }
         drop(gc_guard);
 
@@ -8293,6 +8297,7 @@ mod tests {
             ed25519_pubkey: None,
             ed25519_signature: None,
             replayed_oleans: Vec::new(),
+            base_attestation: None,
         };
         DURABILITY_HOOK.with(|h| {
             *h.borrow_mut() = Some(std::sync::Arc::new(|f| {

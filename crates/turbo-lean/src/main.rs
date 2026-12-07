@@ -180,16 +180,19 @@ enum Commands {
         #[arg(long = "exclude")]
         exclude: Vec<String>,
     },
-    /// Read-only public-signature & dependent blast-radius analyzer (`turbo-lean impact <file>`)
+    /// Read-only public-signature & dependent blast-radius analyzer (`turbo-lean impact <file>` or `turbo-lean impact --changed-from <git-rev>`)
     Impact {
-        /// Path to the `.lean` file to inspect
-        file: PathBuf,
+        /// Path to the `.lean` file to inspect (omit when using `--changed-from`)
+        file: Option<PathBuf>,
         /// Optional Lean project root directory (defaults to auto-detected project root)
         #[arg(long, visible_alias = "dir")]
         project_dir: Option<PathBuf>,
         /// Optional git baseline revision to diff public/meta signatures against (defaults to `HEAD` in git repos)
         #[arg(long, visible_alias = "base")]
         rev: Option<String>,
+        /// Compute the exact union of affected modules across all `.lean` and Lake input files changed since `<git-rev>`
+        #[arg(long)]
+        changed_from: Option<String>,
     },
     /// Run native (leanc -O3 Perceus/FBIP), GPU (CUDA), or Google Cloud TPU v5e (MLIR/XLA) fast counterexample search
     FastCheck {
@@ -257,6 +260,9 @@ enum Commands {
         /// Optional Lean project directory used to resolve `--cone` (defaults to current working directory)
         #[arg(short = 'p', long)]
         project_dir: Option<PathBuf>,
+        /// Optional base `.tlpack` archive or manifest JSON; export only actions/blobs absent from the base with a bound `BaseAttestation`
+        #[arg(long)]
+        delta_from: Option<PathBuf>,
     },
     /// Import and BLAKE3-verify a .tlpack CAS bundle into local SQLite & CAS
     Import {
@@ -1004,17 +1010,6 @@ fn run(cli: Cli) -> Result<()> {
         return mcp::run_telemetry_command(action, project_dir.as_deref(), cli.json);
     }
 
-    if matches!(cli.command, Commands::Impact { .. }) {
-        if let Commands::Impact {
-            file,
-            project_dir,
-            rev,
-        } = cli.command
-        {
-            return lake_build::run_impact_command(cli.json, file, project_dir, rev);
-        }
-    }
-
     // Project settings from `turbo-lean.toml` (at `--base` for PR/CI verification),
     // unless set explicitly in the environment inherited by workers and daemons:
     // the axiom allowlist and the per-theorem
@@ -1058,7 +1053,23 @@ fn run(cli: Cli) -> Result<()> {
         Commands::CiVerify { base: None, .. } => (None, None),
         Commands::Build { project_dir, .. }
         | Commands::SeedShards { project_dir, .. }
-        | Commands::SeedOleans { project_dir, .. } => (Some(project_dir.clone()), None),
+        | Commands::SeedOleans { project_dir, .. }
+        | Commands::HydrateTraces { project_dir } => (Some(project_dir.clone()), None),
+        Commands::Impact {
+            file,
+            project_dir,
+            changed_from,
+            ..
+        } => {
+            let imp_dir = if let Some(p) = project_dir {
+                Some(p.clone())
+            } else if changed_from.is_some() {
+                Some(here.to_path_buf())
+            } else {
+                file.as_ref().map(|f| lake_build::find_project_root(f))
+            };
+            (imp_dir, None)
+        }
         Commands::AgentStep { .. } | Commands::Eval { .. } => (eval_project_root.clone(), None),
         Commands::Mcp { project_dir } => (
             Some(project_dir.clone().unwrap_or_else(|| here.to_path_buf())),
@@ -1368,9 +1379,24 @@ fn run(cli: Cli) -> Result<()> {
         file,
         project_dir,
         rev,
+        changed_from,
     } = cli.command
     {
-        return lake_build::run_impact_command(cli.json, file, project_dir, rev);
+        if rev.is_some() && changed_from.is_some() {
+            anyhow::bail!("Cannot combine `--rev` with `--changed-from`");
+        }
+        return match (file, changed_from) {
+            (Some(_), Some(_)) => {
+                anyhow::bail!("Cannot combine positional `<file>` with `--changed-from`")
+            }
+            (None, None) => {
+                anyhow::bail!("Either `<file>` or `--changed-from <git-rev>` must be provided")
+            }
+            (None, Some(base_rev)) => {
+                lake_build::run_impact_changed_from_command(cli.json, base_rev, project_dir)
+            }
+            (Some(path), None) => lake_build::run_impact_command(cli.json, path, project_dir, rev),
+        };
     }
     if let Commands::ClusterStatus { bench_cabi } = cli.command {
         return cluster::run_cluster_status_command(bench_cabi, cli.json);
@@ -1487,9 +1513,6 @@ fn run(cli: Cli) -> Result<()> {
             require_signature,
         );
     }
-    if let Commands::HydrateTraces { project_dir } = cli.command {
-        return lake_build::run_hydrate_traces_command(cli.json, project_dir);
-    }
     if let Commands::FastCheck {
         ref file,
         gpu,
@@ -1505,6 +1528,13 @@ fn run(cli: Cli) -> Result<()> {
         .cache_dir
         .clone()
         .unwrap_or_else(shm_cache::cache_root);
+    if let Commands::HydrateTraces { project_dir } = cli.command {
+        return lake_build::run_hydrate_traces_command_with_cache_root(
+            cli.json,
+            project_dir,
+            Some(&resolved_cache_root),
+        );
+    }
     let db_warm_on_open = fs::metadata(resolved_cache_root.join("state.db"))
         .map(|m| m.len() >= 4096)
         .unwrap_or(false);
@@ -2136,7 +2166,8 @@ fn run(cli: Cli) -> Result<()> {
             signing_key,
             cone,
             project_dir,
-        } => pack::run_export_command(
+            delta_from,
+        } => pack::run_export_command_with_delta(
             &store,
             cli.json,
             output,
@@ -2144,6 +2175,7 @@ fn run(cli: Cli) -> Result<()> {
             signing_key,
             cone,
             project_dir,
+            delta_from,
         ),
 
         Commands::Import {
