@@ -179,7 +179,43 @@ fn hash_epoch_file(
     hasher.update(&bytes);
 }
 
+/// Runs `git` in the crate directory; `None` outside a git checkout or when `git` fails.
+fn git_out(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// `TURBO_LEAN_VERSION` = `<crate version> (<short commit>[-dirty])`, or `(unknown)` outside a
+/// checkout, so `--version` names the commit a binary was built from. The dirty flag covers tracked
+/// files only, and is recomputed whenever HEAD moves or build.rs reruns for its other inputs.
+fn emit_version_with_git_rev() {
+    let pkg = env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let rev = git_out(&["rev-parse", "--short=8", "HEAD"]);
+    let suffix = match &rev {
+        Some(rev) => {
+            let dirty = git_out(&["status", "--porcelain", "--untracked-files=no"])
+                .is_some_and(|s| !s.is_empty());
+            format!("{rev}{}", if dirty { "-dirty" } else { "" })
+        }
+        None => "unknown".to_string(),
+    };
+    println!("cargo:rustc-env=TURBO_LEAN_VERSION={pkg} ({suffix})");
+    // HEAD (per worktree), the branch ref it names, and packed-refs: a commit or checkout reruns this.
+    let mut watched = vec!["HEAD".to_string(), "packed-refs".to_string()];
+    if let Some(r) = git_out(&["symbolic-ref", "-q", "HEAD"]) {
+        watched.push(r);
+    }
+    for w in watched {
+        if let Some(p) = git_out(&["rev-parse", "--path-format=absolute", "--git-path", &w]) {
+            println!("cargo:rerun-if-changed={p}");
+        }
+    }
+}
+
 fn main() {
+    emit_version_with_git_rev();
     println!("cargo:rerun-if-changed=../../lean/TurboLean/PolicyGates.lean");
     println!("cargo:rerun-if-changed=../../lean/TurboLean/Kernel.lean");
     println!("cargo:rerun-if-changed=../../lean/TurboLean/Spec.lean");
