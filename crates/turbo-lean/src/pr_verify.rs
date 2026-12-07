@@ -4886,6 +4886,7 @@ pub fn run_ci_verify_command(
         ("implemented_by", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        ("allow_macro_cmd", crate::splitter::ALLOW_MACRO_CMD_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -5556,6 +5557,7 @@ struct StatementPolicy {
     base_config_excludes: Vec<String>,
     host_effects: Vec<String>,
     trust_pure_elab: Vec<String>,
+    allow_macro_cmd: bool,
 }
 
 impl StatementPolicy {
@@ -5566,7 +5568,7 @@ impl StatementPolicy {
             .ok()
             .flatten()
             .unwrap_or_default();
-        let cfg_excludes = crate::accelerators::toml_string_array(&config, "project", "exclude")
+        let cfg_excludes = crate::shm_cache::toml_string_array(&config, "project", "exclude")
             .unwrap_or_default();
         let mut base_config_excludes: Vec<String> = cfg_excludes
             .iter()
@@ -5577,14 +5579,14 @@ impl StatementPolicy {
         base_config_excludes.dedup();
         Self {
             axioms: splitter::allowed_axioms_with_extra(
-                &crate::accelerators::toml_string_array(&config, "axioms", "allow")
+                &crate::shm_cache::toml_string_array(&config, "axioms", "allow")
                     .unwrap_or_default(),
             ),
-            csimp: crate::accelerators::toml_string_array(&config, "csimp", "allow")
+            csimp: crate::shm_cache::toml_string_array(&config, "csimp", "allow")
                 .unwrap_or_default(),
-            unsafe_decls: crate::accelerators::toml_string_array(&config, "unsafe", "allow")
+            unsafe_decls: crate::shm_cache::toml_string_array(&config, "unsafe", "allow")
                 .unwrap_or_default(),
-            implemented_by: crate::accelerators::toml_string_array(
+            implemented_by: crate::shm_cache::toml_string_array(
                 &config,
                 "implemented_by",
                 "allow",
@@ -5592,22 +5594,27 @@ impl StatementPolicy {
             .unwrap_or_default(),
             excludes: splitter::configured_exclude_patterns(&cfg_excludes),
             base_config_excludes,
-            host_effects: crate::accelerators::toml_string_array(&config, "host_effects", "trust")
+            host_effects: crate::shm_cache::toml_string_array(&config, "host_effects", "trust")
                 .unwrap_or_default(),
-            trust_pure_elab: crate::accelerators::toml_string_array(
+            trust_pure_elab: crate::shm_cache::toml_string_array(
                 &config,
                 "host_effects",
                 "trust_pure_elab",
             )
             .unwrap_or_default(),
+            allow_macro_cmd: crate::shm_cache::toml_value(&config, "hygiene", "allow_macro_cmd")
+                .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
+                || std::env::var(splitter::CLI_ALLOW_MACRO_CMD_ENV).as_deref() == Ok("1"),
         }
     }
 
     fn at_for_mode(project: &Path, base: &str, is_untrusted: bool) -> Self {
         let mut policy = Self::at(project, base);
         if is_untrusted {
-            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`.
+            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab` and `[hygiene] allow_macro_cmd`.
             policy.trust_pure_elab.clear();
+            policy.allow_macro_cmd = false;
         }
         policy
     }
@@ -9651,6 +9658,7 @@ struct StatementPolicyEnvGuard(
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 impl StatementPolicyEnvGuard {
@@ -9664,6 +9672,7 @@ impl StatementPolicyEnvGuard {
             std::env::var(splitter::TRUSTED_HOST_EFFECTS_ENV).ok(),
             std::env::var(splitter::TRUSTED_PURE_ELAB_ENV).ok(),
             std::env::var("TURBO_LEAN_PURE_ELAB_TRUST").ok(),
+            std::env::var(splitter::ALLOW_MACRO_CMD_ENV).ok(),
         );
         std::env::set_var(splitter::ALLOWED_AXIOMS_ENV, policy.axioms.join(","));
         std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", policy.csimp.join(","));
@@ -9682,6 +9691,11 @@ impl StatementPolicyEnvGuard {
             policy.trust_pure_elab.join(","),
         );
         std::env::remove_var("TURBO_LEAN_PURE_ELAB_TRUST");
+        if policy.allow_macro_cmd {
+            std::env::set_var(splitter::ALLOW_MACRO_CMD_ENV, "1");
+        } else {
+            std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
+        }
         guard
     }
 }
@@ -9697,6 +9711,7 @@ impl Drop for StatementPolicyEnvGuard {
             (splitter::TRUSTED_HOST_EFFECTS_ENV, &self.5),
             (splitter::TRUSTED_PURE_ELAB_ENV, &self.6),
             ("TURBO_LEAN_PURE_ELAB_TRUST", &self.7),
+            (splitter::ALLOW_MACRO_CMD_ENV, &self.8),
         ] {
             match val {
                 Some(v) => std::env::set_var(k, v),
@@ -9777,7 +9792,7 @@ fn certify_head_statement_modules_and_replay(
         let rel = source.strip_prefix(head_project)?.to_string_lossy();
         let hygiene = crate::module_builder::load_source_hygiene_cached(source)?;
         anyhow::ensure!(
-            !hygiene.has_checking_weakening,
+            !hygiene.effective_has_checking_weakening(),
             "Soundness hygiene violation in {rel}: {:?}",
             hygiene.disallowed_items_under(&policy.axioms)
         );
@@ -10693,6 +10708,9 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     h.update(&(norm_trust_pure_elab.len() as u64).to_le_bytes());
     for pat in &norm_trust_pure_elab {
         update_lp_bytes(&mut h, b"trust_pure_elab", pat.as_bytes());
+    }
+    if policy.allow_macro_cmd {
+        update_lp_bytes(&mut h, b"allow_macro_cmd", b"1");
     }
     let root_lake = cfg.root_pkg.pkg_root.join(".lake");
     if let Ok(entries) = fs::read_dir(&root_lake) {
@@ -12914,6 +12932,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
             StatementSnapshot::at_scoped(&repo, "HEAD", &proj_rel_in_repo, head_pkg_for_gitlinks)?;
         overlay_statement_sources(&repo, &snapshot.path)?;
         let snapshot_project = snapshot.path.join(&proj_rel_in_repo);
+        let _snap_exclude_root_guard = ExcludeRootEnvGuard::enter(&snapshot_project);
         ensure_statement_lake_project(&snapshot_project)?;
         if let Some(cfg) = untrusted_cfg {
             clear_untrusted_statement_build_products(&snapshot_project)?;
@@ -13668,7 +13687,7 @@ pub fn run_pr_verify_command(
             && split.shards.is_empty()
             && trusted_assurance.canon_paths.contains(&canon_file);
         anyhow::ensure!(
-            !split.hygiene.has_checking_weakening || is_trusted_assurance_script,
+            !split.hygiene.effective_has_checking_weakening() || is_trusted_assurance_script,
             "Soundness hygiene violation in {file}: {:?}",
             split.hygiene.disallowed_items_under(&base_policy.axioms)
         );
@@ -14032,7 +14051,7 @@ pub fn run_pr_verify_command(
     let mut inflight_tx_open = false;
 
     let effective_job_cap = unsafe {
-        crate::cluster::c_abi::turbo_spec_effective_cone_job_cap(
+        crate::c_abi::turbo_spec_effective_cone_job_cap(
             raw_uncached_jobs as u64,
             max_cone_jobs as u64,
         ) as usize
@@ -14075,7 +14094,7 @@ pub fn run_pr_verify_command(
         shard_cache_hits = std_hits;
         uncached_by_file = std_uncached;
         let std_cap = unsafe {
-            crate::cluster::c_abi::turbo_spec_effective_cone_job_cap(
+            crate::c_abi::turbo_spec_effective_cone_job_cap(
                 std_raw_uncached as u64,
                 max_cone_jobs as u64,
             ) as usize
@@ -16917,6 +16936,7 @@ end Fixture
             base_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
+            allow_macro_cmd: false,
         };
         report.csimp.clear();
         for forbidden in ["sorryAx", "Lean.trustCompiler"] {
@@ -20451,7 +20471,7 @@ lean_lib «Assurance» where
 
             // Warm `agent-step` and `git_head_tree` on consistent `v1` inputs.
             crate::module_builder::reset_lake_inputs_tag_memo();
-            let step_ok = crate::gpu_fastcheck::evaluate_agent_step_value(
+            let step_ok = crate::fast_check::evaluate_agent_step_value(
                 &mut store,
                 &file_b,
                 None,
@@ -20496,7 +20516,7 @@ lean_lib «Assurance» where
                 "editing matched input_dir file must move git_head_tree_v11 cache key"
             );
             assert!(
-                crate::gpu_fastcheck::evaluate_agent_step_value(
+                crate::fast_check::evaluate_agent_step_value(
                     &mut store,
                     &file_b,
                     None,
@@ -20527,7 +20547,7 @@ lean_lib «Assurance» where
                 0,
                 false,
             )?;
-            let step_restored = crate::gpu_fastcheck::evaluate_agent_step_value(
+            let step_restored = crate::fast_check::evaluate_agent_step_value(
                 &mut store,
                 &file_b,
                 None,
@@ -20540,7 +20560,7 @@ lean_lib «Assurance» where
             fs::write(canon_repo.join("Data/a.sol"), root_v2)?;
             crate::module_builder::reset_lake_inputs_tag_memo();
             assert!(
-                crate::gpu_fastcheck::evaluate_agent_step_value(
+                crate::fast_check::evaluate_agent_step_value(
                     &mut store,
                     &file_b,
                     None,
@@ -20566,7 +20586,7 @@ lean_lib «Assurance» where
             fs::write(dep_dir.join("DepData/d.sol"), dep_v2)?;
             crate::module_builder::reset_lake_inputs_tag_memo();
             assert!(
-                crate::gpu_fastcheck::evaluate_agent_step_value(
+                crate::fast_check::evaluate_agent_step_value(
                     &mut store,
                     &file_b,
                     None,
@@ -20611,7 +20631,7 @@ lean_lib «Assurance» where
                 );
                 crate::module_builder::reset_lake_inputs_tag_memo();
                 assert!(
-                    crate::gpu_fastcheck::evaluate_agent_step_value(
+                    crate::fast_check::evaluate_agent_step_value(
                         &mut store,
                         &file_b,
                         None,
@@ -21142,7 +21162,7 @@ lean_lib «Assurance» where
                     "try_stateless_remote_check (--decl) must never report false green after input_dir edit: {remote_single_v2_res:?}"
                 );
 
-            let nested_step_res = crate::gpu_fastcheck::evaluate_agent_step_value(
+            let nested_step_res = crate::fast_check::evaluate_agent_step_value(
                 &mut store, &file_b, None, None, false, false,
             );
             let nested_step_green = nested_step_res
@@ -21321,7 +21341,7 @@ lean_lib «Assurance» where
                 "try_stateless_remote_check must propagate Err on unsupported filter := .text"
             );
             assert!(
-                    crate::gpu_fastcheck::evaluate_agent_step_value(
+                    crate::fast_check::evaluate_agent_step_value(
                         &mut store,
                         &file_b,
                         None,
@@ -28642,6 +28662,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 base_config_excludes: Vec::new(),
                 host_effects: Vec::new(),
                 trust_pure_elab: vec!["Verity.Macro.*".into()],
+                allow_macro_cmd: false,
             };
             let pol_b = StatementPolicy {
                 trust_pure_elab: vec!["Verity.Macro.*".into(), "Verity.Extra.*".into()],
@@ -29223,6 +29244,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             base_config_excludes: Vec::new(),
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
+            allow_macro_cmd: false,
         };
         let pol_trusted = StatementPolicy {
             trust_pure_elab: vec!["P.Macro".into()],

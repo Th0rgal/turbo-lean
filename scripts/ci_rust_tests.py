@@ -48,7 +48,7 @@ BIN_SERIAL_FILTERS: tuple[str, ...] = (
     "check::",
     "db::",
     "global_cli_flag_tests::",
-    "gpu_fastcheck::",
+    "fast_check::",
     "invocation_receipt_tests::",
     "lake_build::",
     "matryoshka::",
@@ -62,7 +62,6 @@ BIN_SERIAL_FILTERS: tuple[str, ...] = (
     "server::",
     "shm_cache::",
     "splitter::",
-    "superopt_evolve::",
     "trusted_tools::",
     "zygote::budget::",
     "zygote::closure::",
@@ -499,7 +498,7 @@ def run_suite(jobs: int, shard: tuple[int, int] | None = None) -> int:
 class CiRustTestsSelfTest(unittest.TestCase):
     def test_partition_is_exact_disjoint_cover(self) -> None:
         sample = [
-            "accelerators::tests::t1",
+            "phase_timing::tests::t1",
             "c_abi::tests::t2",
             "kernel::tests::t3",
             "module_builder::dag::tests::t4",
@@ -514,7 +513,7 @@ class CiRustTestsSelfTest(unittest.TestCase):
         par, ser = partition_bin_test_names(sample)
         self.assertEqual(set(par) & set(ser), set())
         self.assertEqual(set(par) | set(ser), set(sample))
-        self.assertIn("accelerators::tests::t1", par)
+        self.assertIn("phase_timing::tests::t1", par)
         self.assertIn("module_builder::dag::tests::t4", par)
         self.assertIn("zygote::worker::pool_queue_tests::t9", par)
         self.assertIn("pr_verify::pr_verify_tests::t6", ser)

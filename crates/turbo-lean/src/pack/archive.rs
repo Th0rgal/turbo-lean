@@ -1058,6 +1058,7 @@ pub fn export_pack_filtered_with_signing_key(
     )
 }
 
+#[allow(dead_code)]
 pub fn export_pack_with_filter_and_signing_key(
     store: &TurboStore,
     output_path: &Path,

@@ -3564,7 +3564,7 @@ pub(super) fn check_and_audit_standalone_modules(
                 let src_text = fs::read_to_string(&spec.src_path)?;
                 let split = splitter::split_lean_source(&src_text, &[]);
                 anyhow::ensure!(
-                    !split.hygiene.has_checking_weakening,
+                    !split.hygiene.effective_has_checking_weakening(),
                     "Soundness hygiene violation in {}: {:?}",
                     spec.src_path.display(),
                     split.hygiene.disallowed_items()
@@ -3771,7 +3771,7 @@ pub(super) fn check_and_audit_standalone_modules(
                     && split.shards.is_empty()
                     && assurance.canon_paths.contains(&canon_spec);
                 anyhow::ensure!(
-                    !split.hygiene.has_checking_weakening || is_assurance,
+                    !split.hygiene.effective_has_checking_weakening() || is_assurance,
                     "Soundness hygiene violation in {}: {:?}",
                     spec.src_path.display(),
                     split.hygiene.disallowed_items_under(&allowed)
@@ -5482,7 +5482,7 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
             if crate::module_builder::node_is_git_pinned_manifest_package(cfg, node) {
                 hygiene.has_checking_weakening_option
             } else {
-                hygiene.has_checking_weakening
+                hygiene.effective_has_checking_weakening()
             };
         if (node.is_root_pkg
             && (hygiene.has_sorry

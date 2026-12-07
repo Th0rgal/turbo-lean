@@ -1619,7 +1619,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
                         )
                     })?;
                     anyhow::ensure!(
-                        !hygiene.has_checking_weakening,
+                        !hygiene.effective_has_checking_weakening(),
                         "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
                         standalone_src.display(),
                         hygiene.disallowed_items_under(allowed_axioms)
@@ -1655,7 +1655,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
         if is_git_pinned_dep {
             !hygiene.has_checking_weakening_option
         } else {
-            !hygiene.has_checking_weakening
+            !hygiene.effective_has_checking_weakening()
         },
         "Soundness hygiene violation in imported module `{mod_name}` ({}): {:?}",
         spec.src_path.display(),

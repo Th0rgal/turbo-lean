@@ -57,6 +57,10 @@ pub struct HygieneReport {
     pub has_checking_weakening: bool,
     #[serde(default)]
     pub has_checking_weakening_option: bool,
+    #[serde(default)]
+    pub has_unquoted_checking_weakening_cmd: bool,
+    #[serde(default)]
+    pub has_quoted_checking_weakening_cmd: bool,
     pub flagged_items: Vec<String>,
 }
 
@@ -628,6 +632,11 @@ const BV_DECIDE_PROBE_AXIOMS: [&str; 1] = ["Pkg.thm._native.bv_decide.ax_1_1"];
 /// Route hygiene item admission through the shared Lean C-ABI gate (`turbo_spec_verify_hygiene_item_admitted`)
 /// using the exact same `glob_match` axiom policy as the kernel gate (`ZygoteWorker.isAllowedAxiom`).
 fn item_allowed(item: &str, allowed: &[String], allow_interactive_sorry: bool) -> bool {
+    if allow_macro_cmd_enabled()
+        && item_kind(item).starts_with("macro-quoted checking-weakening command ")
+    {
+        return true;
+    }
     let kind_code: u8 = match item_kind(item) {
         "native_decide/ofReduceBool" => 1,
         "bv_decide" => 2,
@@ -692,6 +701,21 @@ pub(crate) const TRUSTED_HOST_EFFECTS_ENV: &str = "TURBO_LEAN_TRUSTED_HOST_EFFEC
 /// subject to mandatory defense-in-depth checks against host-state reads, `unsafe*IO`,
 /// `@[extern]`, unallowlisted `@[implemented_by]`, and `include_str`/`include_bin` overlaps).
 pub(crate) const TRUSTED_PURE_ELAB_ENV: &str = "TURBO_LEAN_TRUSTED_PURE_ELAB";
+
+/// `--allow-macro-cmd` / `[hygiene] allow_macro_cmd = true` in `turbo-lean.toml` (read strictly
+/// from `--base` in `pr-verify`, and forcibly disabled in `--mode untrusted`): allows
+/// `run_cmd` / `run_elab` / `run_meta` inside balanced syntax quotations (`` `(...) `` / `` `[...] ``)
+/// outside `$(...)` / `$[...]` antiquotations (e.g. `Mathlib.Tactic.Linter.MinImports`), while
+/// top-level unquoted `run_cmd` and checking-weakening `set_option` directives still fail closed.
+pub const ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD";
+pub const ALLOW_MACRO_CMD_FROM_CONFIG_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD_FROM_CONFIG";
+pub const CLI_ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_CLI_ALLOW_MACRO_CMD";
+
+pub fn allow_macro_cmd_enabled() -> bool {
+    std::env::var(ALLOW_MACRO_CMD_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
 
 /// Whether `[host_effects] trust` covers dependency module `module`.
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
@@ -762,6 +786,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let trust_pure_elab = normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV);
     let excludes = active_exclude_patterns();
+    let allow_macro_cmd = allow_macro_cmd_enabled();
     if axioms.is_empty()
         && csimp.is_empty()
         && transitive_csimp.is_none()
@@ -771,6 +796,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         && host_effects.is_empty()
         && trust_pure_elab.is_empty()
         && excludes.is_empty()
+        && !allow_macro_cmd
     {
         return String::new();
     }
@@ -821,10 +847,25 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         }
         h.update(b"\n");
     }
+    if allow_macro_cmd {
+        h.update(b"allow_macro_cmd:1\n");
+    }
     h.finalize().to_hex().to_string()
 }
 
 impl HygieneReport {
+    /// Dynamic checking-weakening predicate honoring active `TURBO_LEAN_ALLOW_MACRO_CMD` policy
+    /// even when evaluated on a cached `HygieneReport` from SHM / source-analysis memos.
+    pub fn effective_has_checking_weakening(&self) -> bool {
+        if self.has_checking_weakening_option || self.has_unquoted_checking_weakening_cmd {
+            return true;
+        }
+        if self.has_quoted_checking_weakening_cmd {
+            return !allow_macro_cmd_enabled();
+        }
+        self.has_checking_weakening
+    }
+
     /// Whether `allowed` contains any custom axiom patterns beyond the standard three
     /// (`propext`, `Quot.sound`, `Classical.choice`) and `native_decide`/`bv_decide` probes.
     pub(crate) fn has_custom_axiom_policy_under(allowed: &[String]) -> bool {
@@ -1764,6 +1805,193 @@ pub(crate) fn strip_string_literals(src: &str) -> std::borrow::Cow<'_, str> {
     strip_string_literals_inner(src, false)
 }
 
+/// Blank out non-newline bytes inside balanced Lean 4 syntax quotations (`` `(...) `` / `` `[...] ``)
+/// while leaving `$(...)` / `$[...]` antiquotation interiors and any unclosed/malformed quotations
+/// unmasked (fail-closed). Assumes comments and string/character literals were already stripped.
+fn mask_syntax_quotations_preserving_antiquotes(clean_no_strings: &str) -> String {
+    if !clean_no_strings.contains("`(") && !clean_no_strings.contains("`[") {
+        return clean_no_strings.to_string();
+    }
+    enum QuoteFrame {
+        QuoteParen(Vec<(usize, usize)>),
+        QuoteBracket(Vec<(usize, usize)>),
+        AntiquoteParen,
+        AntiquoteBracket,
+        NormalParen,
+        NormalBracket,
+        NormalBrace,
+    }
+    fn active_quote_ranges_mut(stack: &mut [QuoteFrame]) -> Option<&mut Vec<(usize, usize)>> {
+        for frame in stack.iter_mut().rev() {
+            match frame {
+                QuoteFrame::QuoteParen(r) | QuoteFrame::QuoteBracket(r) => return Some(r),
+                QuoteFrame::AntiquoteParen | QuoteFrame::AntiquoteBracket => return None,
+                QuoteFrame::NormalParen | QuoteFrame::NormalBracket | QuoteFrame::NormalBrace => {}
+            }
+        }
+        None
+    }
+    fn push_byte_range(ranges: &mut Vec<(usize, usize)>, idx: usize) {
+        if let Some(last) = ranges.last_mut() {
+            if last.1 == idx {
+                last.1 = idx + 1;
+                return;
+            }
+        }
+        ranges.push((idx, idx + 1));
+    }
+
+    let bytes = clean_no_strings.as_bytes();
+    let mut stack: Vec<QuoteFrame> = Vec::new();
+    let mut committed: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_lean_guillemet_ident_end(clean_no_strings, i) {
+            if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                for pos in i..end {
+                    if bytes[pos] != b'\n' {
+                        push_byte_range(ranges, pos);
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'`' && (i == 0 || bytes[i - 1] != b'`') && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'(' {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                    push_byte_range(ranges, i + 1);
+                }
+                stack.push(QuoteFrame::QuoteParen(Vec::new()));
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'[' {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                    push_byte_range(ranges, i + 1);
+                }
+                stack.push(QuoteFrame::QuoteBracket(Vec::new()));
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'$' && i + 1 < bytes.len() && active_quote_ranges_mut(&mut stack).is_some() {
+            if bytes[i + 1] == b'(' {
+                stack.push(QuoteFrame::AntiquoteParen);
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'[' {
+                stack.push(QuoteFrame::AntiquoteBracket);
+                i += 2;
+                continue;
+            }
+        }
+        match b {
+            b'(' => {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                }
+                if !stack.is_empty() {
+                    stack.push(QuoteFrame::NormalParen);
+                }
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                }
+                if !stack.is_empty() {
+                    stack.push(QuoteFrame::NormalBracket);
+                }
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                }
+                if !stack.is_empty() {
+                    stack.push(QuoteFrame::NormalBrace);
+                }
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                if !stack.is_empty() {
+                    let matches_top = matches!(
+                        (b, stack.last()),
+                        (
+                            b')',
+                            Some(
+                                QuoteFrame::QuoteParen(_)
+                                    | QuoteFrame::AntiquoteParen
+                                    | QuoteFrame::NormalParen
+                            )
+                        ) | (
+                            b']',
+                            Some(
+                                QuoteFrame::QuoteBracket(_)
+                                    | QuoteFrame::AntiquoteBracket
+                                    | QuoteFrame::NormalBracket
+                            )
+                        ) | (b'}', Some(QuoteFrame::NormalBrace))
+                    );
+                    if matches_top {
+                        let popped = stack.pop().unwrap();
+                        if matches!(popped, QuoteFrame::NormalParen | QuoteFrame::NormalBracket | QuoteFrame::NormalBrace) {
+                            if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                                push_byte_range(ranges, i);
+                            }
+                        } else if let QuoteFrame::QuoteParen(q_ranges)
+                        | QuoteFrame::QuoteBracket(q_ranges) = popped
+                        {
+                            if let Some(parent_q) = stack.iter_mut().rev().find_map(|f| match f {
+                                QuoteFrame::QuoteParen(r) | QuoteFrame::QuoteBracket(r) => Some(r),
+                                _ => None,
+                            }) {
+                                parent_q.extend(q_ranges);
+                            } else {
+                                committed.extend(q_ranges);
+                            }
+                        }
+                    } else {
+                        // Malformed bracket nesting inside or around a syntax quotation: fail closed.
+                        stack.clear();
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if b != b'\n' {
+            if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                push_byte_range(ranges, i);
+            }
+        }
+        i += 1;
+    }
+
+    if committed.is_empty() {
+        return clean_no_strings.to_string();
+    }
+    let mut masked = bytes.to_vec();
+    for (s, e) in committed {
+        for slot in &mut masked[s..e] {
+            if *slot != b'\n' {
+                *slot = b' ';
+            }
+        }
+    }
+    String::from_utf8(masked)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
     let mut report = HygieneReport::default();
     let clean_no_strings = strip_string_literals(clean_src);
@@ -1821,6 +2049,19 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         }
     }
 
+    let unquoted_src = if clean_src.contains("run_cmd")
+        || clean_src.contains("run_elab")
+        || clean_src.contains("run_meta")
+    {
+        Some(mask_syntax_quotations_preserving_antiquotes(clean_src))
+    } else {
+        None
+    };
+    let unquoted_lines: Vec<&str> = unquoted_src
+        .as_deref()
+        .map(|s| s.lines().collect())
+        .unwrap_or_default();
+
     for (idx, line) in clean_src.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
@@ -1837,13 +2078,27 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
                 .flagged_items
                 .push(format!("L{}: sorry/admit token", ln));
         }
+        let unquoted_trimmed = unquoted_lines
+            .get(idx)
+            .map(|l| l.trim())
+            .unwrap_or(trimmed);
         for command in ["run_elab", "run_cmd", "run_meta"] {
-            if contains_word(trimmed, command) {
+            if contains_word(unquoted_trimmed, command) {
+                report.has_unquoted_checking_weakening_cmd = true;
                 report.has_checking_weakening = true;
                 report.has_impure_metaprograms = true;
                 report
                     .flagged_items
                     .push(format!("L{ln}: checking-weakening command `{command}`"));
+            } else if contains_word(trimmed, command) {
+                report.has_quoted_checking_weakening_cmd = true;
+                if !allow_macro_cmd_enabled() {
+                    report.has_checking_weakening = true;
+                }
+                report.has_impure_metaprograms = true;
+                report.flagged_items.push(format!(
+                    "L{ln}: macro-quoted checking-weakening command `{command}`"
+                ));
             }
         }
         let after_prefixes = strip_decl_prefixes(trimmed);
@@ -1917,7 +2172,7 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
 pub(crate) fn reject_checking_weakening(source: &str) -> anyhow::Result<()> {
     let report = audit_hygiene(&strip_lean_comments(source));
     anyhow::ensure!(
-        !report.has_checking_weakening,
+        !report.effective_has_checking_weakening(),
         "Soundness hygiene violation: {}",
         report.disallowed_items().join(", ")
     );
@@ -12999,7 +13254,7 @@ mod tests {
         let allow = |rev| {
             read_project_config(&repo.join("sub"), rev)
                 .unwrap()
-                .and_then(|t| crate::accelerators::toml_string_array(&t, "axioms", "allow"))
+                .and_then(|t| crate::shm_cache::toml_string_array(&t, "axioms", "allow"))
         };
         assert_eq!(allow(None).unwrap(), ["A.*", "B"]);
         assert_eq!(allow(Some("HEAD")), None);
@@ -13010,7 +13265,7 @@ mod tests {
         .unwrap();
         let cfg = read_project_config(&repo, None).unwrap().unwrap();
         assert_eq!(
-            crate::accelerators::toml_value(&cfg, "zygote", "timeout_secs").unwrap(),
+            crate::shm_cache::toml_value(&cfg, "zygote", "timeout_secs").unwrap(),
             "900"
         );
         let _ = std::fs::remove_dir_all(&repo);

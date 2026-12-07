@@ -399,6 +399,248 @@ fn spawn_lean_native_core_worker(
     })
 }
 
+/// Check whether `path` is a readable, executable regular file (`0o111` on Unix),
+/// using `fstat` on the opened descriptor so unreadable `0000`-mode files or
+/// non-executable regular files never shadow later `PATH` entries or pass validation.
+pub fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the BLAKE3 hex digest of an external executable binary file unconditionally
+/// from a single opened file descriptor (`File::open` + `fstat` + `read_to_end`), with
+/// zero pathname re-resolution (`canonicalize`) and zero stat-cache lookup.
+pub(crate) fn hash_binary_file_uncached(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open external verifier binary {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to fstat external verifier binary {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "External verifier binary is not a regular file: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            (meta.permissions().mode() & 0o111) != 0,
+            "External verifier binary is not executable (missing 0o111 mode): {}",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read external verifier binary {}", path.display()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+/// Compute the BLAKE3 hex digest of an external executable binary file (e.g. `LEAN_NATIVE_CORE_BIN`)
+/// from a single opened file descriptor (`File::open` + `fstat`), enforcing a 2-second racy-stat guard.
+pub fn hash_binary_file(path: &Path) -> Result<String> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const RACY_GUARD_SECS: i64 = 2;
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct BinStatKey {
+        len: u64,
+        mtime_secs: i64,
+        mtime_nanos: i64,
+        ctime_secs: i64,
+        ctime_nanos: i64,
+        dev: u64,
+        ino: u64,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<BinStatKey, String>>> = OnceLock::new();
+
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open external verifier binary {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to fstat external verifier binary {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "External verifier binary is not a regular file: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            (meta.permissions().mode() & 0o111) != 0,
+            "External verifier binary is not executable (missing 0o111 mode): {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    let (dev, ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) = {
+        let (ms, mn) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        (0u64, 0u64, ms, mn, ms, mn)
+    };
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64);
+    let cache_eligible = cfg!(unix)
+        && now_secs.is_some_and(|now| {
+            now >= mtime_secs.saturating_add(RACY_GUARD_SECS)
+                && now >= ctime_secs.saturating_add(RACY_GUARD_SECS)
+        });
+
+    let key = BinStatKey {
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+        dev,
+        ino,
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if cache_eligible {
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read external verifier binary {}", path.display()))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    if cache_eligible {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, digest.clone());
+    }
+    Ok(digest)
+}
+
+pub(crate) fn resolve_optional_lean_native_core_bin_from(
+    explicit_bin: Option<&std::ffi::OsStr>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw_os) = explicit_bin {
+        let trimmed = raw_os.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            return is_executable_regular_file(&candidate).then_some(candidate);
+        }
+    }
+    if let Some(path_os) = search_path {
+        for dir in std::env::split_paths(path_os) {
+            let candidate = dir.join("lean-native-core");
+            if is_executable_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_lean_native_core_bin_from(
+    explicit_bin: Option<&std::ffi::OsStr>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(raw_os) = explicit_bin {
+        let trimmed = raw_os.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            anyhow::ensure!(
+                is_executable_regular_file(&candidate),
+                "lean_native_unavailable: LEAN_NATIVE_CORE_BIN points to missing or non-executable file: {}",
+                candidate.display()
+            );
+            return Ok(candidate);
+        }
+    }
+    if let Some(path_os) = search_path {
+        for dir in std::env::split_paths(path_os) {
+            let candidate = dir.join("lean-native-core");
+            if is_executable_regular_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    anyhow::bail!(
+        "lean_native_unavailable: unable to locate executable lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
+    )
+}
+
+pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
+    resolve_optional_lean_native_core_bin_from(
+        std::env::var_os("LEAN_NATIVE_CORE_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
+    resolve_lean_native_core_bin_from(
+        std::env::var_os("LEAN_NATIVE_CORE_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn lock_lean_native_test_env() -> (
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let g1 = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let g2 = crate::module_builder::BWRAP_TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let g3 = crate::zygote::tests::LNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (g1, g2, g3)
+}
+
 fn send_external_lean_native_worker_rpc(
     bin_path: &Path,
     bin_digest: &str,
@@ -416,12 +658,12 @@ fn send_external_lean_native_worker_rpc(
     };
     if needs_spawn {
         *slot = None;
-        let pre_spawn = crate::superopt_evolve::hash_binary_file_uncached(bin_path)?;
+        let pre_spawn = hash_binary_file_uncached(bin_path)?;
         if pre_spawn != bin_digest {
             anyhow::bail!("lean-native-core binary digest changed before worker spawn");
         }
         *slot = Some(spawn_lean_native_core_worker(bin_path, bin_digest)?);
-        let post_spawn = crate::superopt_evolve::hash_binary_file_uncached(bin_path);
+        let post_spawn = hash_binary_file_uncached(bin_path);
         if !post_spawn.is_ok_and(|d| d == bin_digest) {
             *slot = None;
             anyhow::bail!("lean-native-core binary digest changed during worker spawn");
@@ -487,15 +729,15 @@ pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<Str
         .filter(|s| !s.is_empty());
     if explicit_bin
         .as_deref()
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)))
+        .is_some_and(|s| !is_executable_regular_file(Path::new(s)))
     {
         return Err("lean_native_unavailable");
     }
-    let Some(bin_path) = crate::superopt_evolve::resolve_optional_lean_native_core_bin() else {
+    let Some(bin_path) = resolve_optional_lean_native_core_bin() else {
         return Err("lean_native_unavailable");
     };
-    let pre_digest = crate::superopt_evolve::hash_binary_file_uncached(&bin_path)
-        .map_err(|_| "lean_native_bin_hash_failed")?;
+    let pre_digest =
+        hash_binary_file_uncached(&bin_path).map_err(|_| "lean_native_bin_hash_failed")?;
     let resp = send_external_lean_native_worker_rpc(
         &bin_path,
         &pre_digest,
@@ -514,8 +756,8 @@ pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<Str
         }
         return Err("lean_native_worker_failed");
     }
-    let post_digest = crate::superopt_evolve::hash_binary_file_uncached(&bin_path)
-        .map_err(|_| "lean_native_bin_hash_failed")?;
+    let post_digest =
+        hash_binary_file_uncached(&bin_path).map_err(|_| "lean_native_bin_hash_failed")?;
     if post_digest != pre_digest {
         if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1162,14 +1404,14 @@ pub fn query_lean_native_core_worker(
         .filter(|s| !s.is_empty());
     let custom_unavailable = explicit_bin
         .as_deref()
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)));
+        .is_some_and(|s| !is_executable_regular_file(Path::new(s)));
     let optional_core_bin = if custom_unavailable {
         None
     } else {
-        crate::superopt_evolve::resolve_optional_lean_native_core_bin()
+        resolve_optional_lean_native_core_bin()
     };
     let (core_bin_digest, hash_failed) = match optional_core_bin.as_deref() {
-        Some(p) => match crate::superopt_evolve::hash_binary_file(p) {
+        Some(p) => match hash_binary_file(p) {
             Ok(d) => (Some(d), false),
             Err(_) => (None, true),
         },
@@ -1313,7 +1555,7 @@ pub fn query_lean_native_core_worker(
                 if let Some(stmt_src) = stmt {
                     eval_decl_name = decl_name.to_string();
                     let (kc, kr) =
-                        crate::gpu_fastcheck::certify_standalone_statement_witness_via_lean_kernel(
+                        crate::fast_check::certify_standalone_statement_witness_via_lean_kernel(
                             decl_name,
                             stmt_src,
                             bindings,
@@ -1324,8 +1566,8 @@ pub fn query_lean_native_core_worker(
                     (kc, kr, core_bin_digest.clone(), false)
                 } else {
                     let r = match (
-                        lhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
-                        rhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
+                        lhs.and_then(crate::fast_check::parse_u64_witness_str),
+                        rhs.and_then(crate::fast_check::parse_u64_witness_str),
                     ) {
                         (Some(l), Some(r)) if l == r => Some("lhs_eq_rhs"),
                         (Some(_), Some(_)) => Some("statement_required"),
@@ -1428,8 +1670,8 @@ pub fn query_lean_native_core_worker(
         }
     };
 
-    let post_digest_ok = crate::superopt_evolve::hash_binary_file(&bin_path)
-        .is_ok_and(|post| post == bin_digest);
+    let post_digest_ok =
+        hash_binary_file(&bin_path).is_ok_and(|post| post == bin_digest);
     if !post_digest_ok {
         if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;

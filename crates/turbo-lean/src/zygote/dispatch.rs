@@ -3710,7 +3710,7 @@ fn resolve_cow_pool_effective_policy(
             let caller_val = policy.get(env_key).map(String::as_str).unwrap_or("");
             if caller_val.is_empty() {
                 if let Some(cfg_items) =
-                    crate::accelerators::toml_string_array(&config_text, section, "allow")
+                    crate::shm_cache::toml_string_array(&config_text, section, "allow")
                 {
                     let merged = normalize_cow_policy_csv(cfg_items);
                     if !merged.is_empty() {

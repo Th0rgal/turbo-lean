@@ -14,7 +14,7 @@
 
 ## Verified Lean 4 Stack
 
-`turbo-lean` is the verification, caching, and orchestration layer of a 10-repository formally verified Lean 4 stack:
+`turbo-lean` is the verification, caching, and orchestration layer of an 8-repository formally verified Lean 4 stack:
 
 | Repository | Role |
 | --- | --- |
@@ -25,8 +25,6 @@
 | [`Th0rgal/orb`](https://github.com/Th0rgal/orb) | Governed agent orchestration, mission scheduling, and sandboxed execution runtime with Lean-verified policy gates. |
 | [`lfglabs-dev/verity`](https://github.com/lfglabs-dev/verity) | Formally verified smart-contract compiler and EVM/Yul specification suite in Lean 4. |
 | [`Th0rgal/lean-ffmpeg`](https://github.com/Th0rgal/lean-ffmpeg) | Formally verified media container, codec, and signal-processing pipelines in Lean 4. |
-| [`Th0rgal/lean-ledger-bitcoin`](https://github.com/Th0rgal/lean-ledger-bitcoin) | Formally verified Bitcoin consensus, UTXO ledger, and script validation specifications in Lean 4. |
-| [`Th0rgal/leanvm-xmss-lean4`](https://github.com/Th0rgal/leanvm-xmss-lean4) | Formally verified post-quantum XMSS / LeanVM cryptographic primitives and proof checks in Lean 4. |
 | [`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos) | Local-first photo library and indexing application built on the verified Lean 4 systems and UI stack. |
 
 ---
@@ -35,12 +33,12 @@
 
 1. **Sub-2ms Incremental Proof Verification & Warm Zygote Daemon**:
    - Re-check edited theorems in milliseconds via persistent `turbo-zygote` (`Command.State`) workers, CoW-forked declaration prefix pools, content-addressed `.olean`/shard caching (`.tlpack`), and topological dependency cones instead of rebuilding whole Lake packages.
-   - Expose agent-ready tools over MCP (`turbo_fast_check`, `turbo_agent_step`, `turbo_audit_spec`, `turbo_check_decl`, `turbo_pr_verify`, `turbo_cluster_status`, `turbo_agent_analytics`).
+   - Expose agent-ready tools over MCP (`turbo_fast_check`, `turbo_agent_step`, `turbo_audit_spec`, `turbo_check_decl`, `turbo_try_candidates`, `turbo_auto_close`, `turbo_diagnose_file`, `turbo_pr_verify`, `turbo_agent_analytics`, `pool.*`).
 2. **Fail-Closed Untrusted PR Gate (`KernelGate` / `pr-verify` / `ci-verify`)**:
    - Enforce in-kernel transitive axiom checks (`{propext, Quot.sound, Classical.choice}`), reject `sorryAx` / `native_decide` / `trustCompiler` / `unsafe` / unpinned `@[extern]` / `@[implemented_by]` / unpinned `@[csimp]` / non-core nested inductives, pin theorem statements from kernel declarations against `--base`, run untrusted elaboration inside `bubblewrap` (`bwrap`) sandboxes, select kernel engines fail-closed (`--kernel auto|standard|con-leche|both`), and emit BLAKE3 provenance receipts (`schema_version = 2`, with optional Ed25519 signatures).
 3. **Specification Auditing & Counterexample Triage (`audit-spec` / `fast-check`)**:
    - Audit Lean specifications for vacuous hypotheses, tautological definitions, shadow stubs, horizontal packing, and compiled `.olean` axiom hygiene (`turbo-lean --json audit-spec [--policy strict-proofs] [--kernel] <Spec.lean>`).
-   - Reject false conjectures quickly via CPU/GPU `fast-check` and classify counterexamples (`CandidateBug | SpecTooStrong | ReferenceDiscrepancy`) through 75 zero-runtime C-ABI symbols (`49 turbo_spec_*` + `26 leansys_*`) compiled straight from [`lean/TurboLean/Spec.lean`](lean/TurboLean/Spec.lean), [`lean/TurboLean/PolicyGates.lean`](lean/TurboLean/PolicyGates.lean), [`lean/TurboLean/FastCheckCore.lean`](lean/TurboLean/FastCheckCore.lean), and `lean-sys` into `libturbo_spec_cabi.a`.
+   - Reject false conjectures quickly via local multi-core CPU `fast-check` with Lean-kernel counterexample certification and classify counterexamples (`CandidateBug | SpecTooStrong | ReferenceDiscrepancy`) through 75 zero-runtime C-ABI symbols (`49 turbo_spec_*` + `26 leansys_*`) compiled straight from [`lean/TurboLean/Spec.lean`](lean/TurboLean/Spec.lean), [`lean/TurboLean/PolicyGates.lean`](lean/TurboLean/PolicyGates.lean), [`lean/TurboLean/FastCheckCore.lean`](lean/TurboLean/FastCheckCore.lean), and `lean-sys` into `libturbo_spec_cabi.a`.
 4. **Verified Kernel Soundness Bridge (`verification/con-leche-bridge/`)**:
    - Bridges `TurboLean`'s pluggable kernel verification contract to upstream `leanprover/con-leche` (pinned rev `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0`) with `0 sorryAx` and `0` non-standard axioms, alongside `TurboLean.Proofs.AxiomAudit` (`#verify_turbo_lean_axioms`, 26 kernel/elaboration/FastCheck theorems verified in-kernel) and `100/100` tight specs in `lean/TurboLean/Spec.lean`.
 
@@ -62,12 +60,13 @@ turbo-lean eval <file.lean> [--lean-path <paths>] [--timeout-ms <ms>] [--verify-
 
 # 2. Agent Loop, Fast-Check (with Counterexample Triage) & Spec Audit
 turbo-lean agent-step <file.lean> [--decl <id>] [--max-memory-mb <MB>]
-turbo-lean fast-check <file.lean|kernel.cu> [--decl <id>] [--backend auto|cpu|gpu|tpu] # --decl: CUDA, or Metal on Apple Silicon; `cpu` forces the host loop; TURBO_LEAN_FASTCHECK_STATES=<n>
+turbo-lean fast-check <file.lean> [--decl <id>] [--backend cpu] # local multi-core CPU counterexample search; TURBO_LEAN_FASTCHECK_STATES=<n>
 turbo-lean audit-spec <file.lean> [--policy strict-proofs] [--kernel]
 
-# 3. PR/CI Verification, Cryptographic Receipts & Portable CAS (.tlpack)
+# 3. PR/CI Verification, Cache Hydration, Cryptographic Receipts & Portable CAS (.tlpack)
 turbo-lean pr-verify [--base <git-ref>] [--mode untrusted|trusted] [--kernel auto|standard|con-leche|both] [--receipt <out.json>] [--signing-key <32-byte-hex>]
 turbo-lean ci-verify [--base <git-ref>] [--mode untrusted|trusted] [--kernel auto|standard|con-leche|both] [--receipt <out.json>] [--signing-key <32-byte-hex>]
+turbo-lean hydrate-traces [--project-dir <dir>] && turbo-lean seed-oleans [-p <dir>] && turbo-lean seed-shards [--project-dir <dir>]
 turbo-lean verify-receipt <receipt.json> [--verify-pubkey <32-byte-hex>] [--require-signature]  # pin expected signer via --verify-pubkey; require any signature via --require-signature
 turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 ```
@@ -127,7 +126,7 @@ turbo-lean export -o cache.tlpack && turbo-lean import cache.tlpack
 
 ## Benchmarks
 
-- **Incremental Proof Verification (Reported Reference Measurements)**: Warm single-theorem checks on `lfglabs-dev/verity` (`Uint256.add_comm`, warm `ZygoteWorker`) reported **`2.80 ms`** (`1,280×` vs. `3,587.5 ms` cold `lake env lean`), cached `pr-verify --base HEAD` across `verity` (9,275 shards) reported **`23.89 ms`**, in-process C-ABI counterexample triage measured **`~3 ns`** vs. `40 µs` JSON-RPC IPC, and 1M-state 256-bit GPU `fast-check` (`CuDenote` on NVIDIA GB10) reported **`1.41B states/s`** (`0.71 ms`).
+- **Incremental Proof Verification (Reported Reference Measurements)**: Warm single-theorem checks on `lfglabs-dev/verity` (`Uint256.add_comm`, warm `ZygoteWorker`) reported **`2.80 ms`** (`1,280×` vs. `3,587.5 ms` cold `lake env lean`), cached `pr-verify --base HEAD` across `verity` (9,275 shards) reported **`23.89 ms`**, and in-process C-ABI counterexample triage measured **`~3 ns`** vs. `40 µs` JSON-RPC IPC.
 
 ---
 

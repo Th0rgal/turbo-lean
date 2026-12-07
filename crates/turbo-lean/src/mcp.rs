@@ -1077,7 +1077,7 @@ impl StepVerdict {
             .and_then(|v| v.as_bool())
             .unwrap_or(self.ok);
         assert_eq!(
-            crate::cluster::lean_cabi_step_verdict_consistent(
+            crate::c_abi::lean_cabi_step_verdict_consistent(
                 u8::from(full_ok),
                 u8::from(compact_ok)
             ),
@@ -1459,7 +1459,7 @@ pub fn execute_fast_check(
                         .unwrap_or_else(|| crate::lake_build::find_project_root(&resolved_path));
                     let df =
                         decl.filter(|d| !d.is_empty() && !matches!(*d, "auto" | "fastcheck_decl"));
-                    match crate::gpu_fastcheck::extract_confirmed_fastcheck_pairs(
+                    match crate::fast_check::extract_confirmed_fastcheck_pairs(
                         &src_text,
                         df,
                         &proj_root,
@@ -1483,7 +1483,7 @@ pub fn execute_fast_check(
             "backend": backend_pref, "error": err_msg, "elapsed_ms": elapsed_ms,
         })
     } else if !batch_pairs.is_empty() {
-        crate::cluster::auto_fastcheck_batch(&batch_pairs, backend_pref).unwrap_or_else(|e| {
+        crate::fast_check::cpu_fastcheck_batch(&batch_pairs).unwrap_or_else(|e| {
             serde_json::json!({ "status": "error", "ok": false, "verified": false, "decl": decl_name, "error": e.to_string() })
         })
     } else {
@@ -1805,7 +1805,7 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
     ] {
         let from_cfg = std::env::var(from_cfg_key).as_deref() == Ok("1");
         if from_cfg || std::env::var_os(env_key).is_none() {
-            let expected = crate::accelerators::toml_string_array(&config, section, "allow")
+            let expected = crate::shm_cache::toml_string_array(&config, section, "allow")
                 .unwrap_or_default()
                 .join(",");
             let current = std::env::var(env_key).unwrap_or_default();
@@ -1819,7 +1819,7 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
         std::env::var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV).as_deref() == Ok("1");
     if excl_from_cfg || std::env::var_os(crate::splitter::EXCLUDE_ENV).is_none() {
         let cfg_excludes =
-            crate::accelerators::toml_string_array(&config, "project", "exclude")
+            crate::shm_cache::toml_string_array(&config, "project", "exclude")
                 .unwrap_or_default();
         let expected_excl = crate::splitter::configured_exclude_patterns(&cfg_excludes).join(",");
         let current_excl = std::env::var(crate::splitter::EXCLUDE_ENV).unwrap_or_default();
@@ -1834,7 +1834,7 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
         }
     }
 
-    let cfg_kernel = crate::accelerators::toml_value(&config, "kernel", "engine")
+    let cfg_kernel = crate::shm_cache::toml_value(&config, "kernel", "engine")
         .map(|v| crate::shm_cache::unquote_toml_scalar(&v));
     let kernel_from_cfg =
         std::env::var(crate::kernel::KERNEL_ENGINE_FROM_CONFIG_ENV).as_deref() == Ok("1");
@@ -1847,13 +1847,25 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
         return Ok(true);
     }
 
+    let macro_cmd_from_cfg =
+        std::env::var(crate::splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV).as_deref() == Ok("1");
+    if macro_cmd_from_cfg || std::env::var_os(crate::splitter::ALLOW_MACRO_CMD_ENV).is_none() {
+        let cfg_allow_macro =
+            crate::shm_cache::toml_value(&config, "hygiene", "allow_macro_cmd")
+                .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"));
+        if cfg_allow_macro != crate::splitter::allow_macro_cmd_enabled() {
+            return Ok(true);
+        }
+    }
+
     if crate::zygote::invocation_timeout_ms().is_none()
-        && crate::accelerators::toml_value(&config, "zygote", "timeout_secs").is_some()
+        && crate::shm_cache::toml_value(&config, "zygote", "timeout_secs").is_some()
     {
         return Ok(true);
     }
     if std::env::var_os("TURBO_LEAN_MODULE_TIMEOUT_SECS").is_none()
-        && crate::accelerators::toml_value(&config, "build", "module_timeout_secs").is_some()
+        && crate::shm_cache::toml_value(&config, "build", "module_timeout_secs").is_some()
     {
         return Ok(true);
     }
@@ -1863,32 +1875,27 @@ fn agent_step_needs_isolated_policy(file: &Path, project_dir: Option<&Path>) -> 
 
 /// In-process `agent-step`: the same Stage-1 stateless counterexample probe, then the full
 /// evaluator, that `turbo-lean agent-step` runs, without spawning the CLI or printing to stdout.
-/// `tpu` is propagated via a thread-local fast-check backend guard rather than `std::env::set_var`
-/// so shared server threads never race on process environment variables.
 fn agent_step_in_process(
     file: &Path,
     decl: Option<&str>,
     project_dir: Option<&Path>,
     cache_dir: Option<&Path>,
-    tpu: bool,
+    _tpu: bool,
 ) -> serde_json::Value {
-    let _backend_guard = crate::gpu_fastcheck::ScopedFastcheckBackendGuard::set(Some(
-        if tpu { "tpu" } else { "cpu" }.to_string(),
-    ));
     let run = || -> Result<serde_json::Value> {
         if let Some(cex) =
-            crate::gpu_fastcheck::try_stateless_agent_step_cex(file, decl, project_dir, false, tpu)?
+            crate::fast_check::try_stateless_agent_step_cex(file, decl, project_dir, false, false)?
         {
             return Ok(cex);
         }
         let mut store = crate::db::TurboStore::open(cache_dir)?;
-        crate::gpu_fastcheck::evaluate_agent_step_value(
+        crate::fast_check::evaluate_agent_step_value(
             &mut store,
             file,
             decl,
             project_dir,
             false,
-            tpu,
+            false,
         )
     };
     run().unwrap_or_else(|e| agent_step_error(decl, format!("{e:#}")))
@@ -2158,7 +2165,7 @@ pub fn execute_mcp_agent_step(
     }
 }
 
-/// Execute `turbo_audit_spec` MCP tool in `< 1 ms` in-process via unified `gpu_fastcheck::audit_spec_file_or_source`.
+/// Execute `turbo_audit_spec` MCP tool in `< 1 ms` in-process via unified `fast_check::audit_spec_file_or_source`.
 pub fn execute_mcp_audit_spec(
     file: &Path,
     decl: Option<&str>,
@@ -2218,7 +2225,7 @@ pub fn execute_mcp_audit_spec(
             "ms": elapsed_ms,
         });
     }
-    let val = crate::gpu_fastcheck::audit_spec_file_or_source_in_project(
+    let val = crate::fast_check::audit_spec_file_or_source_in_project(
         &resolved_file,
         None,
         decl,
@@ -4230,10 +4237,9 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
             mcp_tool_schema("turbo_try_candidates", "Race up to 16 candidate proofs for a single declaration in parallel via CoW-forked Zygote workers without touching disk unless apply_winner=true and the winner passes full verification (0 sorryAx / 0 native_decide).", json!({"file":{"type":"string"},"decl":{"type":"string"},"candidates":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer"}}), &["file", "decl", "candidates"]),
             mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}), &["file", "decl"]),
             mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
-            mcp_tool_schema("turbo_fast_check", "Unified multi-backend (`auto` | `cpu` | `gpu` | `tpu`) single-theorem or batch counterexample search with local witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"auto"},"compact":{"type":"boolean","default":true}}), &[]),
+            mcp_tool_schema("turbo_fast_check", "Local multi-core CPU single-theorem or batch counterexample search with Lean-kernel witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"cpu"},"compact":{"type":"boolean","default":true}}), &[]),
             mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing) & Tier 2 (unused private decls, horizontal packing) specification audit on a Lean file or declaration in < 1 ms.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false}}), &["file"]),
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
-            mcp_tool_schema("turbo_cluster_status", "Return live multi-backend & federated cluster health, Law 15 optimal route selection, and the Lean C-ABI vs Rust speed audit.", json!({"bench_cabi":{"type":"boolean","default":true}}), &[]),
             mcp_tool_schema("turbo_agent_analytics", "Read or reset the shared `/dev/shm` multi-agent telemetry, token-savings, and declaration bottleneck ledger.", json!({"reset":{"type":"boolean","default":false}}), &[]),
             mcp_tool_schema("pool.attach", "Attach a git worktree to the shared-RAM Copy-on-Write Zygote pool, warming one shared base worker per (toolchain_policy, base_label) and pre-forking a CoW child.", json!({"worktree":{"type":"string"},"lean_path":{"type":"string"}}), &["worktree"]),
             mcp_tool_schema("pool.check", "Verify a Lean file or declaration inside an attached worktree via its CoW-forked child with verdict caching bound to (base_label, delta_label, policy_digest).", json!({"worktree":{"type":"string"},"file":{"type":"string"},"decl":{"type":"string"},"timeout_ms":{"type":"integer"}}), &["worktree", "file"]),
@@ -4526,13 +4532,6 @@ pub fn handle_mcp_jsonrpc_request(
                             || res.get("status").and_then(|v| v.as_str()) == Some("error"));
                     (res, err)
                 }
-                "turbo_cluster_status" => {
-                    let bench_cabi = args
-                        .get("bench_cabi")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    (crate::cluster::get_cluster_status_report(bench_cabi), false)
-                }
                 "turbo_audit_spec" => {
                     let file_str = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
                     let decl = args.get("decl").and_then(|v| v.as_str());
@@ -4546,7 +4545,7 @@ pub fn handle_mcp_jsonrpc_request(
                     } else {
                         execute_mcp_audit_spec(Path::new(file_str), decl, project_dir)
                     };
-                    crate::gpu_fastcheck::apply_require_nonempty_to_audit_report(
+                    crate::fast_check::apply_require_nonempty_to_audit_report(
                         &mut res,
                         require_nonempty,
                     );
@@ -5085,7 +5084,7 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 14);
+        assert_eq!(tools.len(), 13);
         let tool_names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -5101,7 +5100,6 @@ mod tests {
                 "turbo_fast_check",
                 "turbo_audit_spec",
                 "turbo_pr_verify",
-                "turbo_cluster_status",
                 "turbo_agent_analytics",
                 "pool.attach",
                 "pool.check",
@@ -5110,11 +5108,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            tools[9]["inputSchema"]["properties"]["reset"]["type"],
+            tools[8]["inputSchema"]["properties"]["reset"]["type"],
             "boolean"
         );
         assert_eq!(
-            tools[9]["inputSchema"]["properties"]["reset"]["default"],
+            tools[8]["inputSchema"]["properties"]["reset"]["default"],
             false
         );
 
@@ -6291,18 +6289,6 @@ theorem target (f : Nat → Nat) (h : ∀ x, f x = x) : ∀ y, f y = y := by
         let watched = ["TURBO_LEAN_FASTCHECK_BACKEND", "TURBO_LEAN_MAX_MEMORY_MB"];
         let before: Vec<_> = watched.iter().map(std::env::var_os).collect();
         std::env::remove_var("TURBO_LEAN_FASTCHECK_BACKEND");
-        assert_eq!(crate::gpu_fastcheck::effective_fastcheck_backend(), "auto");
-        {
-            let _tpu = crate::gpu_fastcheck::ScopedFastcheckBackendGuard::set(Some("tpu".into()));
-            assert_eq!(crate::gpu_fastcheck::effective_fastcheck_backend(), "tpu");
-            assert!(
-                std::env::var_os("TURBO_LEAN_FASTCHECK_BACKEND").is_none(),
-                "tpu guard must not mutate process env"
-            );
-            let _cpu = crate::gpu_fastcheck::ScopedFastcheckBackendGuard::set(Some("cpu".into()));
-            assert_eq!(crate::gpu_fastcheck::effective_fastcheck_backend(), "cpu");
-        }
-        assert_eq!(crate::gpu_fastcheck::effective_fastcheck_backend(), "auto");
 
         let missing = execute_mcp_agent_step(&file, Some("t"), true, true, Some(&dir), Some(&dir.join(".cache")));
         assert_eq!(missing["ok"], false);
@@ -6310,7 +6296,6 @@ theorem target (f : Nat → Nat) (h : ∀ x, f x = x) : ∀ y, f y = y := by
         fs::write(&file, "theorem t : 1 = 1 := rfl\n").unwrap();
         let _ = execute_mcp_agent_step(&file, Some("t"), true, true, Some(&dir), Some(&dir.join(".cache")));
         let _ = execute_mcp_agent_step(&file, Some("t"), true, false, Some(&dir), Some(&dir.join(".cache")));
-        assert_eq!(crate::gpu_fastcheck::effective_fastcheck_backend(), "auto");
         for (k, v) in watched.iter().zip(&before) {
             match v {
                 Some(v) => std::env::set_var(k, v),
