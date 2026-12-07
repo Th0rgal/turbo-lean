@@ -2474,36 +2474,81 @@ use super::*;
         let _ = fs::remove_dir_all(&tmp_dir);
     }
 
-    static LNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static LNC_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_lean_native_core_persistent_worker_sub_millisecond_rpc() {
-        let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let has_external_core =
+            crate::superopt_evolve::resolve_optional_lean_native_core_bin().is_some();
         let warmup = query_lean_native_core_worker("ping", None).unwrap();
-        assert_eq!(
-            (warmup["ok"].as_bool(), warmup["result"]["status"].as_str()),
-            (Some(true), Some("pong"))
-        );
-        let _ = query_lean_native_core_worker("validate-tv", None);
+        if has_external_core {
+            assert_eq!(
+                (warmup["ok"].as_bool(), warmup["result"]["status"].as_str()),
+                (Some(true), Some("pong"))
+            );
+        } else {
+            assert_eq!(warmup["result"]["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(warmup["result"]["reason"].as_str(), Some("lean_native_unavailable"));
+        }
+        let _ = query_lean_native_core_worker("validate-tv", Some(r#"{"canonical_benchmark":true}"#));
+        let _ = query_lean_native_core_worker("verify-certs", Some(r#"{"canonical_benchmark":true}"#));
         let _ = query_lean_native_core_worker("eval-cex", None);
 
-        let methods = ["ping", "validate-tv", "verify-certs", "eval-cex"];
+        let methods: [(&str, Option<&str>); 4] = [
+            ("ping", None),
+            ("validate-tv", Some(r#"{"canonical_benchmark":true}"#)),
+            ("verify-certs", Some(r#"{"canonical_benchmark":true}"#)),
+            ("eval-cex", None),
+        ];
         let t0 = std::time::Instant::now();
         for idx in 0..20 {
-            let method = methods[idx % methods.len()];
-            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let (method, extra) = methods[idx % methods.len()];
+            let resp = query_lean_native_core_worker(method, extra).unwrap();
             assert_eq!(resp["ok"].as_bool(), Some(true));
             let result = &resp["result"];
             match method {
-                "ping" => assert_eq!(result["status"].as_str(), Some("pong")),
-                "validate-tv" => assert_eq!(
-                    (
-                        result["allPassed"].as_bool(),
-                        result["passedDecls"].as_u64()
-                    ),
-                    (Some(true), Some(8))
-                ),
-                "verify-certs" => assert_eq!(result["verified"].as_bool(), Some(true)),
+                "ping" => {
+                    if has_external_core {
+                        assert_eq!(result["status"].as_str(), Some("pong"));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                    } else {
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                    }
+                }
+                "validate-tv" => {
+                    if has_external_core {
+                        assert_eq!(
+                            (
+                                result["allPassed"].as_bool(),
+                                result["passedDecls"].as_u64()
+                            ),
+                            (Some(true), Some(8))
+                        );
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                        assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+                    } else {
+                        assert_eq!(result["allPassed"].as_bool(), Some(false));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                    }
+                }
+                "verify-certs" => {
+                    if has_external_core {
+                        assert_eq!(result["verified"].as_bool(), Some(true));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(true));
+                        assert!(result["lean_native_core_bin_digest"].as_str().is_some());
+                    } else {
+                        assert_eq!(result["verified"].as_bool(), Some(false));
+                        assert_eq!(result["lean_native_certified"].as_bool(), Some(false));
+                        assert_eq!(result["reason"].as_str(), Some("lean_native_unavailable"));
+                        assert_eq!(
+                            result["overallAssurance"].as_str(),
+                            Some("FallbackUnverified")
+                        );
+                    }
+                }
                 "eval-cex" => {
                     assert_eq!(result["certified"].as_bool(), Some(false));
                     assert_eq!(
@@ -2572,13 +2617,239 @@ use super::*;
             .to_string();
             let certified =
                 query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
-            assert_eq!(certified["result"]["certified"], true);
-            assert_eq!(
-                certified["result"]["overallAssurance"],
-                "VerifiedKernelProof"
+            if has_external_core {
+                assert_eq!(certified["result"]["certified"], true);
+                assert_eq!(certified["result"]["lean_native_certified"], true);
+                assert_eq!(
+                    certified["result"]["overallAssurance"],
+                    "VerifiedKernelProof"
+                );
+                assert_eq!(certified["result"]["certification"], "lean_kernel");
+                assert_eq!(certified["result"]["falsePositives"], 0);
+                assert!(certified["result"]["lean_native_core_bin_digest"]
+                    .as_str()
+                    .is_some());
+            } else {
+                assert_eq!(certified["result"]["certified"], false);
+                assert_eq!(certified["result"]["lean_native_certified"], false);
+                assert_eq!(
+                    certified["result"]["overallAssurance"],
+                    "FallbackUnverified"
+                );
+                assert_eq!(certified["result"]["reason"], "lean_native_unavailable");
+                assert!(certified["result"]["lean_native_core_bin_digest"].is_null());
+            }
+        }
+        if has_external_core {
+            // Even against older installed `lean-native-core` binaries that previously fell back
+            // to canonical on invalid wire, strict Rust pre-validation must reject malformed wires
+            // across both root and `params` before hitting the external binary.
+            for payload in [
+                r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+                r#"{"params":{"wire":"LNIR_WIRE_V1|malformed"}}"#,
+            ] {
+                let bad = query_lean_native_core_worker("validate-tv", Some(payload)).unwrap();
+                assert_eq!(bad["ok"].as_bool(), Some(false), "{payload}: {bad}");
+                assert_eq!(
+                    bad["result"]["reason"].as_str(),
+                    Some("invalid_lnir_wire"),
+                    "{payload}: {bad}"
+                );
+                assert_eq!(
+                    bad["result"]["lean_native_certified"].as_bool(),
+                    Some(false),
+                    "{payload}: {bad}"
+                );
+            }
+
+            // Regression test against real `/usr/local/bin/lean-native-core`:
+            // (a) True theorem `good_refl (a : UInt64) : a = a` sent via `decl_wire` must NEVER
+            //     certify a counterexample even if an older binary ignores `decl_wire` and falls
+            //     back to `evm_constrained_buggy_prop` (post-RPC `declName` provenance catches it).
+            let good_refl_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+                "good_refl",
+                &[("a".to_string(), "UInt64".to_string())],
+                "a",
+                "a",
             );
-            assert_eq!(certified["result"]["certification"], "lean_kernel");
-            assert_eq!(certified["result"]["falsePositives"], 0);
+            let good_refl_req = serde_json::json!({
+                "decl_wire": good_refl_wire,
+                "a": "0",
+            })
+            .to_string();
+            let good_refl_resp =
+                query_lean_native_core_worker("eval-cex", Some(&good_refl_req)).unwrap();
+            assert_eq!(
+                good_refl_resp["result"]["certified"].as_bool(),
+                Some(false),
+                "true theorem `good_refl` must never certify a counterexample: {good_refl_resp}"
+            );
+            assert_eq!(
+                good_refl_resp["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{good_refl_resp}"
+            );
+            assert_eq!(
+                good_refl_resp["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{good_refl_resp}"
+            );
+
+            // (b) True theorem explicitly named `evm_constrained_buggy_prop (a : UInt64) : a = a`
+            //     sent via `decl_wire` against real `/usr/local/bin/lean-native-core` (`v0.5.0`):
+            //     `v0.5.0` ignores `decl_wire` and evaluates built-in `evm_constrained_buggy_prop`
+            //     WITHOUT `"certification": "evalCode"`. Provenance binding MUST reject it
+            //     fail-closed with `worker_decl_mismatch` (`certified: false`, `falsePositives: 1`).
+            let collide_decl_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+                "evm_constrained_buggy_prop",
+                &[("a".to_string(), "UInt64".to_string())],
+                "a",
+                "a",
+            );
+            let collide_req = serde_json::json!({
+                "decl_wire": collide_decl_wire,
+                "a": "0",
+            })
+            .to_string();
+            let collide_resp =
+                query_lean_native_core_worker("eval-cex", Some(&collide_req)).unwrap();
+            assert_eq!(
+                collide_resp["result"]["certified"].as_bool(),
+                Some(false),
+                "true theorem colliding with built-in name must never certify: {collide_resp}"
+            );
+            assert_eq!(
+                collide_resp["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{collide_resp}"
+            );
+            assert_eq!(
+                collide_resp["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{collide_resp}"
+            );
+            assert!(
+                collide_resp["result"]["falsePositives"].as_u64().unwrap_or(0) >= 1,
+                "{collide_resp}"
+            );
+
+            // (c) Short aliases on `decl_wire` / `declWire` MUST fail closed (`malformed_lnir_wire`).
+            for alias_req in [
+                r#"{"decl_wire":"canonical"}"#,
+                r#"{"declWire":"fastcheck"}"#,
+                r#"{"params":{"decl_wire":"LeanNative.Benchmarks.Canonical"}}"#,
+            ] {
+                let rej = query_lean_native_core_worker("eval-cex", Some(alias_req)).unwrap();
+                assert_eq!(rej["ok"].as_bool(), Some(false), "{alias_req}: {rej}");
+                assert_eq!(
+                    rej["error"].as_str(),
+                    Some("malformed_lnir_wire"),
+                    "{alias_req}: {rej}"
+                );
+            }
+
+            // (d) JSON-wrapped `{"wire": good_refl_wire}` sent to `validate-tv` must unwrap to
+            //     `LNIR_WIRE_V1|...`, tag `<mod>` with a cryptographic nonce, bind `moduleName` +
+            //     `declResults`, and strip the nonce so callers observe `"TurboLean.FastCheck.LNIR"`.
+            let wrapped_wire_req = serde_json::json!({
+                "wire": serde_json::json!({ "wire": good_refl_wire }).to_string(),
+            })
+            .to_string();
+            let tv_custom =
+                query_lean_native_core_worker("validate-tv", Some(&wrapped_wire_req)).unwrap();
+            if tv_custom["ok"].as_bool() == Some(true) {
+                assert_eq!(
+                    tv_custom["result"]["moduleName"].as_str(),
+                    Some("TurboLean.FastCheck.LNIR"),
+                    "custom wire response must strip nonce and return original moduleName: {tv_custom}"
+                );
+            } else {
+                assert_eq!(
+                    tv_custom["error"].as_str(),
+                    Some("worker_module_mismatch"),
+                    "{tv_custom}"
+                );
+                assert_eq!(
+                    tv_custom["result"]["lean_native_certified"].as_bool(),
+                    Some(false)
+                );
+            }
+
+            // (e) Custom `LNIR_WIRE_V1` whose `moduleName` is `"LeanNative.Benchmarks.Canonical"`
+            //     and uses post-0.5.0 tokens (`A_L4` / `B_eor3`) causes `v0.5.0` to silently fall
+            //     back to built-in `Canonical`. Nonce tagging MUST catch this on BOTH
+            //     `verify-certs` and `validate-tv` with `worker_module_mismatch`!
+            let canon_mod_hex = "4c65616e4e61746976652e42656e63686d61726b732e43616e6f6e6963616c";
+            let d_hex = "6d795f6465636c"; // "my_decl"
+            let canon_a_l4_wire = format!(
+                "LNIR_WIRE_V1|{canon_mod_hex}|1|D_decl|{d_hex}|A_L4|1|1|0|61|0|T_i64|T_i1|\
+                 C_let|1|T_i64|E_scalar|S_bin|B_eor3|S_var|0|S_var|0|\
+                 C_let|2|T_i1|E_scalar|S_bin|B_eq|S_var|1|S_var|0|C_ret|2"
+            );
+            let canon_a_l4_req = serde_json::json!({ "wire": canon_a_l4_wire }).to_string();
+            for method in ["verify-certs", "validate-tv"] {
+                let r = query_lean_native_core_worker(method, Some(&canon_a_l4_req)).unwrap();
+                if r["ok"].as_bool() == Some(true) {
+                    // Only acceptable if a future worker genuinely verified our 1-decl module
+                    // (nonce matched AND totalDecls == 1).
+                    assert_eq!(
+                        r["result"]["moduleName"].as_str(),
+                        Some("LeanNative.Benchmarks.Canonical"),
+                        "{method}: {r}"
+                    );
+                    if let Some(td) = r["result"]["totalDecls"].as_u64() {
+                        assert_eq!(td, 1, "{method}: {r}");
+                    }
+                } else {
+                    assert_eq!(
+                        r["error"].as_str(),
+                        Some("worker_module_mismatch"),
+                        "{method}: {r}"
+                    );
+                    assert_eq!(r["result"]["lean_native_certified"].as_bool(), Some(false));
+                    assert_eq!(
+                        r["result"]["overallAssurance"].as_str(),
+                        Some("FallbackUnverified")
+                    );
+                }
+            }
+
+            // (f) 8-decl custom `LNIR_WIRE_V1` with post-0.5.0 `A_L4` on `compile-llvm`,
+            //     `compile-ptx`, `compile-metal`: `v0.5.0` omits `moduleName` and falls back to
+            //     8-decl `Canonical` IR/PTX/Metal. Nonce provenance MUST reject all three!
+            let mut eight_decl_tokens = vec![
+                "LNIR_WIRE_V1".to_string(),
+                canon_mod_hex.to_string(),
+                "8".to_string(),
+            ];
+            for idx in 0..8 {
+                let dn = format!("custom_d{idx}");
+                let dn_hex: String = dn.bytes().map(|b| format!("{b:02x}")).collect();
+                eight_decl_tokens.push(format!(
+                    "D_decl|{dn_hex}|A_L4|1|1|0|61|0|T_i64|T_i1|\
+                     C_let|1|T_i1|E_scalar|S_bin|B_eq|S_var|0|S_var|0|C_ret|1"
+                ));
+            }
+            let eight_decl_wire = eight_decl_tokens.join("|");
+            let eight_decl_req = serde_json::json!({ "wire": eight_decl_wire }).to_string();
+            for method in ["compile-llvm", "compile-ptx", "compile-metal"] {
+                let r = query_lean_native_core_worker(method, Some(&eight_decl_req)).unwrap();
+                if r["ok"].as_bool() == Some(false) {
+                    assert_eq!(
+                        r["error"].as_str(),
+                        Some("worker_module_mismatch"),
+                        "{method}: {r}"
+                    );
+                    assert_eq!(r["result"]["lean_native_certified"].as_bool(), Some(false));
+                } else {
+                    // Only possible if a newer worker genuinely compiled our 8 custom decls.
+                    assert_eq!(r["result"]["decls"].as_u64(), Some(8), "{method}: {r}");
+                    if method == "compile-llvm" {
+                        let ir = r["result"]["ir"].as_str().unwrap_or("");
+                        assert!(ir.contains("custom_d0") && !ir.contains("collatz_steps"));
+                    }
+                }
+            }
         }
     }
 
@@ -3638,18 +3909,7 @@ use super::*;
 
     #[test]
     fn test_lean_native_core_worker_nonexistent_bin_fallback() {
-        // This test repoints `LEAN_NATIVE_CORE_BIN` process-wide, and it held only the
-        // native-core lock before, which no other module's test takes: a certification test
-        // running meanwhile could get the fallback worker. Both env locks first
-        // (`env_test_lock`, then `BWRAP_TEST_ENV_LOCK`, like every other holder), the native-core
-        // lock last.
-        let _env_guard = crate::pack::tests::env_test_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _guard = LNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
         // Restores the variable on any exit, a failed assert included.
         let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
         std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
@@ -3667,6 +3927,8 @@ use super::*;
             assert_eq!(resp["ok"].as_bool(), Some(true));
             let res = &resp["result"];
             assert_eq!(res["fallback"].as_bool(), Some(true));
+            assert_eq!(res["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(res["reason"].as_str(), Some("lean_native_unavailable"));
             if method == "eval-cex" || method == "verify-certs" {
                 assert_eq!(res["overallAssurance"].as_str(), Some("FallbackUnverified"));
                 if method == "eval-cex" {
@@ -3674,6 +3936,961 @@ use super::*;
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_worker_fail_closed_bin_false_mode0000_bad_wire_and_unknown_method() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
+
+        // 1. `/bin/false` is executable, exits immediately with EOF -> must fail closed.
+        let false_bin = if Path::new("/bin/false").is_file() {
+            "/bin/false"
+        } else {
+            "/usr/bin/false"
+        };
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", false_bin);
+        for method in ["ping", "validate-tv", "verify-certs"] {
+            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let res = &resp["result"];
+            assert_eq!(res["fallback"].as_bool(), Some(true), "{method}: {resp}");
+            assert_eq!(
+                res["lean_native_certified"].as_bool(),
+                Some(false),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["reason"].as_str(),
+                Some("lean_native_worker_failed"),
+                "{method}: {resp}"
+            );
+        }
+
+        // 2. `0000`-mode file must be rejected as unavailable (and never certify).
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_fail_closed_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let unreadable = tmp_dir.join("mode0000-core");
+        fs::write(&unreadable, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &unreadable);
+        for method in ["ping", "validate-tv", "verify-certs", "eval-cex"] {
+            let resp = query_lean_native_core_worker(method, None).unwrap();
+            let res = &resp["result"];
+            assert_eq!(res["fallback"].as_bool(), Some(true), "{method}: {resp}");
+            assert_eq!(
+                res["lean_native_certified"].as_bool(),
+                Some(false),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{method}: {resp}"
+            );
+            assert_eq!(
+                res["reason"].as_str(),
+                Some("lean_native_unavailable"),
+                "{method}: {resp}"
+            );
+        }
+        let (cert_ok, _, cert_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!cert_ok);
+        assert_eq!(
+            cert_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            cert_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+
+        // 3. Real JSONL mock worker: rejects invalid `wire` and unknown methods fail-closed.
+        let mock_worker = tmp_dir.join("mock-worker");
+        fs::write(
+            &mock_worker,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"ping"'*)
+      printf '{"id":1,"ok":true,"result":{"status":"pong","engine":"mock"}}\n'
+      ;;
+    *'"wire":'*)
+      printf '{"id":1,"ok":false,"error":"invalid_lnir_wire"}\n'
+      ;;
+    *)
+      printf '{"id":1,"ok":false,"error":"unknown_method"}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mock_worker);
+
+        let ping_ok = query_lean_native_core_worker("ping", None).unwrap();
+        assert_eq!(ping_ok["ok"].as_bool(), Some(true));
+        assert_eq!(ping_ok["result"]["lean_native_certified"].as_bool(), Some(true));
+        assert!(ping_ok["result"]["lean_native_core_bin_digest"].as_str().is_some());
+
+        for bad_wire in [
+            r#"{"wire":"garbage"}"#,
+            r#"{"wire":123}"#,
+            r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+        ] {
+            let bad = query_lean_native_core_worker("validate-tv", Some(bad_wire)).unwrap();
+            assert_eq!(bad["ok"].as_bool(), Some(false), "{bad_wire}: {bad}");
+            assert_eq!(
+                bad["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_wire}: {bad}"
+            );
+            assert_eq!(
+                bad["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_wire}: {bad}"
+            );
+            assert_eq!(
+                bad["result"]["reason"].as_str(),
+                Some("invalid_lnir_wire"),
+                "{bad_wire}: {bad}"
+            );
+        }
+
+        let unknown = query_lean_native_core_worker("definitely_unknown_method", None).unwrap();
+        assert_eq!(unknown["ok"].as_bool(), Some(false), "{unknown}");
+        assert_eq!(unknown["result"]["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            unknown["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert!(unknown["result"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("unknown_method")));
+
+        clear_zygote_pool();
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600));
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_strict_wire_params_eval_cex_and_cert_rules() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lnc_guards = crate::superopt_evolve::lock_lean_native_test_env();
+        let _bin_restore = EnvVarGuard::capture("LEAN_NATIVE_CORE_BIN");
+
+        // 1. Structural `LNIR_WIRE_V1` validator accepts Codec.lean short names, valid lowered wires,
+        // and JSON-wrapped valid wires, while rejecting malformed wire strings and `A_L0` decls.
+        let valid_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+            "buggy_u64_add",
+            &[("a".to_string(), "UInt64".to_string())],
+            "a + 1",
+            "a",
+        );
+        let a_l0_wire = valid_wire.replacen("|A_L3|", "|A_L0|", 1);
+        assert_ne!(a_l0_wire, valid_wire);
+        assert_eq!(
+            crate::zygote::worker::parse_and_normalize_lnir_wire_str(&a_l0_wire),
+            Err(crate::zygote::worker::LnirWireParseError::UnsupportedAssuranceLevelDecl)
+        );
+        let parsed_wrapped = crate::zygote::worker::parse_and_normalize_lnir_wire_str(
+            &serde_json::json!({ "wire": valid_wire }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(parsed_wrapped.canonical_wire, valid_wire);
+        assert_eq!(
+            parsed_wrapped.module_name.as_deref(),
+            Some("TurboLean.FastCheck.LNIR")
+        );
+        assert_eq!(parsed_wrapped.decl_names, vec!["buggy_u64_add".to_string()]);
+        assert!(parsed_wrapped.is_custom_wire);
+
+        for good in [
+            "canonical",
+            "LeanNative.Benchmarks.Canonical",
+            "fastcheck",
+            "LeanNative.FastCheck.Sample",
+            valid_wire.as_str(),
+            &serde_json::json!({ "wire": valid_wire }).to_string(),
+        ] {
+            assert!(
+                crate::zygote::worker::is_valid_lnir_wire_str(good),
+                "expected valid LNIR wire: {good}"
+            );
+        }
+        for bad in [
+            "",
+            "garbage",
+            "LNIR_WIRE_V1|malformed",
+            "LNIR_WIRE_V1|61|1|D_decl",
+            "LNIR_WIRE_V1|61|0|trailing",
+            a_l0_wire.as_str(),
+            r#"{"wire":"LNIR_WIRE_V1|malformed"}"#,
+            r#"{"moduleName":"canonical"}"#,
+        ] {
+            assert!(
+                !crate::zygote::worker::is_valid_lnir_wire_str(bad),
+                "expected invalid LNIR wire to be rejected: {bad}"
+            );
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_strict_proto_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let genuine_extra = serde_json::json!({
+            "decl": "bad_u64_add",
+            "stmt_src": "theorem bad_u64_add (a : UInt64) : a + 1 = a := by sorry",
+            "bindings": [["a", "0"]],
+            "lhs": "1",
+            "rhs": "0",
+        })
+        .to_string();
+
+        // 2. `/bin/false` MUST fail closed for BOTH `certify_with_lean_native_core()` and local
+        // `eval-cex` with refutable `stmt_src` (never stamping `VerifiedKernelProof`).
+        let false_bin = if Path::new("/bin/false").is_file() {
+            "/bin/false"
+        } else {
+            "/usr/bin/false"
+        };
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", false_bin);
+        let (cert_ok, _, cert_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!cert_ok, "{cert_json}");
+        assert_eq!(cert_json["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            cert_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            cert_json["reason"].as_str(),
+            Some("lean_native_worker_failed")
+        );
+        assert!(cert_json["lean_native_core_bin_digest"].is_null());
+
+        let false_cex = query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
+        assert_eq!(false_cex["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            false_cex["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            false_cex["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            false_cex["result"]["reason"].as_str(),
+            Some("lean_native_worker_failed")
+        );
+        assert!(false_cex["result"]["lean_native_core_bin_digest"].is_null());
+
+        // 3. Missing `lean-native-core` (`LEAN_NATIVE_CORE_BIN` nonexistent — never mutating
+        // process-wide `PATH` in-process!) MUST fail closed for BOTH `certify_with_lean_native_core()`
+        // and local `eval-cex`. (Empty `PATH` with unset env is verified separately in
+        // `test_lean_native_core_absent_from_empty_path_fails_closed` inside an isolated child.)
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", "/nonexistent/lean-native-core");
+        let (absent_ok, _, absent_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!absent_ok, "{absent_json}");
+        assert_eq!(absent_json["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_json["lean_native_core_bin_digest"].is_null());
+
+        let absent_cex = query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
+        assert_eq!(absent_cex["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_cex["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            absent_cex["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_cex["result"]["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_cex["result"]["lean_native_core_bin_digest"].is_null());
+
+        // 4. Mock worker exercising `eval-cex` wire vs `decl_wire`/`declWire` routing,
+        // `params`-nested validation, JSON-wrapped `{"wire": inner}` unwrapping, cryptographic
+        // wire-nonce tagging & stripping, post-RPC provenance binding (`moduleName`, `declResults`,
+        // `ir`/`ptx`/`metal`, `declName` + `certification == "evalCode"`), malformed `ok:true`
+        // without object `result`, strict per-method certification, and `!certified` boolean
+        // sanitization.
+        let mock_worker = tmp_dir.join("strict-mock-worker");
+        fs::write(
+            &mock_worker,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+def decode_wire_mod_and_decls(wire):
+    if not isinstance(wire, str) or not wire.startswith("LNIR_WIRE_V1|"):
+        return None, []
+    toks = wire.split("|")
+    mod = "" if toks[1] == "_" else bytes.fromhex(toks[1]).decode("utf-8")
+    return mod, toks
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    if '\\"wire\\"' in raw:
+        print(json.dumps({"id": 1, "ok": False, "error": "saw_unwrapped_json_wire_bug"}), flush=True)
+        continue
+    req = json.loads(raw)
+    m = req.get("method", "")
+    params = req.get("params") if isinstance(req.get("params"), dict) else {}
+    wire = req.get("wire", params.get("wire"))
+    mod_name, _ = decode_wire_mod_and_decls(wire)
+
+    if m == "ping":
+        resp = {"id": 1, "ok": True, "result": {"status": "pong", "engine": "strict-mock"}}
+    elif m == "validate-tv":
+        if req.get("spoof_canonical"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "allPassed": True, "totalDecls": 8, "passedDecls": 8}}
+        elif req.get("spoof_decl_results"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "allPassed": True, "totalDecls": 1, "passedDecls": 1, "declResults": [{"declName": "collatz_steps"}]}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "allPassed": True, "totalDecls": 1, "passedDecls": 1, "declResults": [{"declName": "buggy_u64_add"}]}}
+    elif m == "verify-certs":
+        if req.get("spoof_canonical"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "VerifiedKernelProof"}}
+        elif req.get("weak_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Heuristic", "errors": []}}
+        elif req.get("tv_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "TranslationValidated", "errors": []}}
+        elif req.get("tested_assurance"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "Tested", "errors": []}}
+        elif req.get("nonempty_errors"):
+            resp = {"id": 1, "ok": True, "result": {"moduleName": "LeanNative.Benchmarks.Canonical", "verified": True, "overallAssurance": "VerifiedKernelProof", "errors": ["broken chain"]}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"moduleName": mod_name or "TurboLean.FastCheck.LNIR", "verified": True, "overallAssurance": "VerifiedKernelProof", "declSummaries": [{"declName": "buggy_u64_add"}]}}
+    elif m == "eval-cex":
+        if req.get("spoof_decl"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "evm_constrained_buggy_prop", "certified": True, "falsePositives": 0, "overallAssurance": "VerifiedKernelProof", "certification": "evalCode"}}
+        elif req.get("v05_no_cert_field"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "evm_constrained_buggy_prop", "certified": True, "falsePositives": 0}}
+        elif req.get("bad_cert_mode"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "buggy_u64_add", "certified": True, "falsePositives": 0, "overallAssurance": "VerifiedKernelProof", "certification": "heuristic"}}
+        elif req.get("bad_fp"):
+            resp = {"id": 1, "ok": True, "result": {"declName": "buggy_u64_add", "certified": True, "falsePositives": 1, "overallAssurance": "VerifiedKernelProof", "certification": "evalCode"}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"declName": "buggy_u64_add", "certified": True, "falsePositives": 0, "overallAssurance": "VerifiedKernelProof", "certification": "evalCode"}}
+    elif m == "compile-llvm":
+        if req.get("spoof_8decl_compile"):
+            ir = "; ModuleID = 'LeanNative.Benchmarks.Canonical.optimized'\ndefine i64 @collatz_steps() { ret i64 0 }\n"
+            resp = {"id": 1, "ok": True, "result": {"arch": "x86_64", "decls": 8, "irBytes": len(ir), "ir": ir}}
+        else:
+            ir = f"; ModuleID = '{mod_name}.optimized'\ndefine i1 @buggy_u64_add() {{ ret i1 0 }}\n"
+            resp = {"id": 1, "ok": True, "result": {"arch": "x86_64", "decls": 1, "irBytes": len(ir), "ir": ir}}
+    elif m == "compile-ptx":
+        if req.get("spoof_8decl_compile"):
+            ptx = "// Generated by LeanNative.Backend.MLIRGPU for module: LeanNative.Benchmarks.Canonical\n"
+            resp = {"id": 1, "ok": True, "result": {"sm": "sm_90", "decls": 8, "ptxBytes": len(ptx), "ptx": ptx}}
+        else:
+            ptx = f"// Generated by LeanNative.Backend.MLIRGPU for module: {mod_name}\n"
+            resp = {"id": 1, "ok": True, "result": {"sm": "sm_90", "decls": 1, "ptxBytes": len(ptx), "ptx": ptx}}
+    elif m == "compile-metal":
+        if req.get("spoof_8decl_compile"):
+            msl = "// Generated by LeanNative.Backend.Metal for module: LeanNative.Benchmarks.Canonical (MSL 3.0)\n"
+            resp = {"id": 1, "ok": True, "result": {"target": "apple_metal_3.0", "valid": True, "decls": 8, "metalBytes": len(msl), "metal": msl}}
+        elif req.get("uncert"):
+            resp = {"id": 1, "ok": True, "result": {"valid": True, "certified": False, "overallAssurance": "VerifiedKernelProof"}}
+        elif mod_name:
+            msl = f"// Generated by LeanNative.Backend.Metal for module: {mod_name} (MSL 3.0)\n"
+            resp = {"id": 1, "ok": True, "result": {"target": "apple_metal_3.0", "valid": True, "certified": True, "decls": 1, "metalBytes": len(msl), "metal": msl}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"valid": True, "certified": True, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "compile-fastcheck":
+        if req.get("vacuous_case"):
+            resp = {"id": 1, "ok": True, "result": {"certified": True, "falsePositives": 0, "vacuousPasses": 1, "overallAssurance": "VerifiedKernelProof"}}
+        else:
+            resp = {"id": 1, "ok": True, "result": {"certified": True, "falsePositives": 0, "vacuousPasses": 0, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "superopt":
+        resp = {"id": 1, "ok": True, "result": {"passes": 3, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "plugins":
+        resp = {"id": 1, "ok": True, "result": {"loaded": 1, "overallAssurance": "VerifiedKernelProof"}}
+    elif m == "bad-null-result":
+        resp = {"id": 1, "ok": True, "result": None}
+    elif m == "bad-missing-result":
+        resp = {"id": 1, "ok": True}
+    else:
+        resp = {"id": 1, "ok": False, "error": "unknown_method"}
+    print(json.dumps(resp), flush=True)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_worker, fs::Permissions::from_mode(0o755)).unwrap();
+        std::env::set_var("LEAN_NATIVE_CORE_BIN", &mock_worker);
+
+        // `A_L0` declarations MUST be rejected fail-closed (`unsupported_assurance_level_decl`)
+        // across raw wires, JSON-wrapped wires, `validate-tv`, and `eval-cex` `decl_wire`.
+        for (method, payload) in [
+            ("validate-tv", serde_json::json!({ "wire": a_l0_wire }).to_string()),
+            (
+                "validate-tv",
+                serde_json::json!({ "wire": serde_json::json!({ "wire": a_l0_wire }).to_string() })
+                    .to_string(),
+            ),
+            (
+                "eval-cex",
+                serde_json::json!({ "params": { "decl_wire": a_l0_wire } }).to_string(),
+            ),
+        ] {
+            let rej = query_lean_native_core_worker(method, Some(&payload)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{method} {payload}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("unsupported_assurance_level_decl"),
+                "{method} {payload}: {rej}"
+            );
+            assert_eq!(rej["result"]["lean_native_certified"].as_bool(), Some(false));
+        }
+
+        // JSON-wrapped `{"wire": inner}` MUST be unwrapped to canonical `LNIR_WIRE_V1|...`
+        // before sending to the worker (the mock worker rejects any escaped `\"wire\"`).
+        let wrapped_tv = query_lean_native_core_worker(
+            "validate-tv",
+            Some(
+                &serde_json::json!({
+                    "wire": serde_json::json!({ "wire": valid_wire }).to_string()
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wrapped_tv["ok"].as_bool(), Some(true), "{wrapped_tv}");
+        assert_eq!(
+            wrapped_tv["result"]["lean_native_certified"].as_bool(),
+            Some(true),
+            "{wrapped_tv}"
+        );
+        assert_eq!(
+            wrapped_tv["result"]["moduleName"].as_str(),
+            Some("TurboLean.FastCheck.LNIR")
+        );
+
+        let wrapped_cex = query_lean_native_core_worker(
+            "eval-cex",
+            Some(
+                &serde_json::json!({
+                    "decl_wire": serde_json::json!({ "wire": valid_wire }).to_string()
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wrapped_cex["ok"].as_bool(), Some(true), "{wrapped_cex}");
+        assert_eq!(
+            wrapped_cex["result"]["lean_native_certified"].as_bool(),
+            Some(true),
+            "{wrapped_cex}"
+        );
+
+        // Post-RPC provenance binding: mismatched `moduleName` or `declResults` on custom wire fails closed.
+        for method in ["validate-tv", "verify-certs"] {
+            let spoof = query_lean_native_core_worker(
+                method,
+                Some(
+                    &serde_json::json!({
+                        "wire": valid_wire,
+                        "spoof_canonical": true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(spoof["ok"].as_bool(), Some(false), "{method}: {spoof}");
+            assert_eq!(
+                spoof["error"].as_str(),
+                Some("worker_module_mismatch"),
+                "{method}: {spoof}"
+            );
+            assert_eq!(
+                spoof["result"]["lean_native_certified"].as_bool(),
+                Some(false)
+            );
+            assert_eq!(
+                spoof["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified")
+            );
+        }
+
+        let spoof_decl_res = query_lean_native_core_worker(
+            "validate-tv",
+            Some(
+                &serde_json::json!({
+                    "wire": valid_wire,
+                    "spoof_decl_results": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(spoof_decl_res["ok"].as_bool(), Some(false), "{spoof_decl_res}");
+        assert_eq!(
+            spoof_decl_res["error"].as_str(),
+            Some("worker_module_mismatch"),
+            "{spoof_decl_res}"
+        );
+
+        // 8-decl custom wire on `compile-llvm`/`compile-ptx`/`compile-metal` when worker ignores
+        // `"wire"` and omits `moduleName` returning `Canonical` (`decls: 8`) MUST fail closed!
+        let mut eight_decl_tokens = vec![
+            "LNIR_WIRE_V1".to_string(),
+            "437573746f6d4d6f64".to_string(), // "CustomMod"
+            "8".to_string(),
+        ];
+        for idx in 0..8 {
+            let dn = format!("my_d{idx}");
+            let dn_hex: String = dn.bytes().map(|b| format!("{b:02x}")).collect();
+            eight_decl_tokens.push(format!(
+                "D_decl|{dn_hex}|A_L3|1|1|0|61|0|T_i64|T_i1|\
+                 C_let|1|T_i1|E_scalar|S_bin|B_eq|S_var|0|S_var|0|C_ret|1"
+            ));
+        }
+        let eight_decl_wire = eight_decl_tokens.join("|");
+        for method in ["compile-llvm", "compile-ptx", "compile-metal"] {
+            let spoof_compile = query_lean_native_core_worker(
+                method,
+                Some(
+                    &serde_json::json!({
+                        "wire": eight_decl_wire,
+                        "spoof_8decl_compile": true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                spoof_compile["ok"].as_bool(),
+                Some(false),
+                "{method}: {spoof_compile}"
+            );
+            assert_eq!(
+                spoof_compile["error"].as_str(),
+                Some("worker_module_mismatch"),
+                "{method}: {spoof_compile}"
+            );
+        }
+
+        // Genuine wire-honoring `compile-llvm`/`compile-ptx`/`compile-metal` MUST pass provenance
+        // and strip the `.__tlw_<16hex>` nonce suffix cleanly from emitted code & `*Bytes`.
+        for (method, field, bytes_field) in [
+            ("compile-llvm", "ir", "irBytes"),
+            ("compile-ptx", "ptx", "ptxBytes"),
+            ("compile-metal", "metal", "metalBytes"),
+        ] {
+            let ok_compile = query_lean_native_core_worker(
+                method,
+                Some(&serde_json::json!({ "wire": valid_wire }).to_string()),
+            )
+            .unwrap();
+            assert_eq!(ok_compile["ok"].as_bool(), Some(true), "{method}: {ok_compile}");
+            let text = ok_compile["result"][field].as_str().unwrap();
+            assert!(
+                text.contains("TurboLean.FastCheck.LNIR") && !text.contains(".__tlw_"),
+                "{method} must strip nonce suffix: {text}"
+            );
+            assert_eq!(
+                ok_compile["result"][bytes_field].as_u64(),
+                Some(text.len() as u64),
+                "{method} must update {bytes_field}"
+            );
+        }
+
+        // Post-RPC provenance binding on `eval-cex`: mismatched `declName`, missing `certification`
+        // (like `v0.5.0` ignoring `decl_wire` on a true theorem colliding with
+        // `evm_constrained_buggy_prop`), non-`evalCode` certification, or `falsePositives != 0`
+        // MUST fail closed AND sanitize raw booleans (`certified: false`, `falsePositives >= 1`).
+        let spoof_decl = query_lean_native_core_worker(
+            "eval-cex",
+            Some(
+                &serde_json::json!({
+                    "decl_wire": valid_wire,
+                    "spoof_decl": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(spoof_decl["ok"].as_bool(), Some(false), "{spoof_decl}");
+        assert_eq!(
+            spoof_decl["error"].as_str(),
+            Some("worker_decl_mismatch"),
+            "{spoof_decl}"
+        );
+        assert_eq!(spoof_decl["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            spoof_decl["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(spoof_decl["result"]["falsePositives"].as_u64(), Some(1));
+
+        let collide_wire = crate::gpu_fastcheck::lower_decl_to_lnir_wire(
+            "evm_constrained_buggy_prop",
+            &[("a".to_string(), "UInt64".to_string())],
+            "a",
+            "a",
+        );
+        let v05_collide = query_lean_native_core_worker(
+            "eval-cex",
+            Some(
+                &serde_json::json!({
+                    "decl_wire": collide_wire,
+                    "v05_no_cert_field": true,
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(v05_collide["ok"].as_bool(), Some(false), "{v05_collide}");
+        assert_eq!(
+            v05_collide["error"].as_str(),
+            Some("worker_decl_mismatch"),
+            "{v05_collide}"
+        );
+        assert_eq!(v05_collide["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(v05_collide["result"]["falsePositives"].as_u64(), Some(1));
+
+        for flag in ["bad_cert_mode", "bad_fp"] {
+            let uncert = query_lean_native_core_worker(
+                "eval-cex",
+                Some(
+                    &serde_json::json!({
+                        "decl_wire": valid_wire,
+                        flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                uncert["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{flag}: {uncert}"
+            );
+            assert_eq!(
+                uncert["result"]["certified"].as_bool(),
+                Some(false),
+                "{flag} must overwrite raw `certified: true` to false: {uncert}"
+            );
+            assert!(
+                uncert["result"]["falsePositives"].as_u64().unwrap_or(0) >= 1,
+                "{flag} must ensure `falsePositives >= 1`: {uncert}"
+            );
+            assert_eq!(
+                uncert["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{flag}: {uncert}"
+            );
+        }
+
+        // `eval-cex` MUST reject short aliases on `decl_wire`/`declWire` (`malformed_lnir_wire`).
+        for short_alias in [
+            r#"{"decl_wire":"canonical"}"#,
+            r#"{"declWire":"fastcheck"}"#,
+            r#"{"params":{"decl_wire":"LeanNative.Benchmarks.Canonical"}}"#,
+            r#"{"params":{"declWire":"LeanNative.FastCheck.Sample"}}"#,
+        ] {
+            let rej = query_lean_native_core_worker("eval-cex", Some(short_alias)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{short_alias}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("malformed_lnir_wire"),
+                "{short_alias}: {rej}"
+            );
+            assert_eq!(rej["result"]["certified"].as_bool(), Some(false));
+            assert_eq!(rej["result"]["falsePositives"].as_u64(), Some(1));
+        }
+
+        // `eval-cex` MUST reject `wire` (both root and `params`) with `wire_not_supported_by_method`.
+        for wire_req in [
+            serde_json::json!({ "wire": valid_wire }).to_string(),
+            serde_json::json!({ "params": { "wire": "canonical" } }).to_string(),
+        ] {
+            let rej = query_lean_native_core_worker("eval-cex", Some(&wire_req)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{wire_req}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("wire_not_supported_by_method"),
+                "{wire_req}: {rej}"
+            );
+            assert_eq!(rej["result"]["lean_native_certified"].as_bool(), Some(false));
+            assert_eq!(
+                rej["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified")
+            );
+        }
+
+        // `eval-cex` MUST reject invalid `decl_wire`/`declWire` (root & `params`, string & non-string).
+        for bad_decl_wire in [
+            r#"{"decl_wire":"LNIR_WIRE_V1|malformed"}"#,
+            r#"{"declWire":42}"#,
+            r#"{"params":{"decl_wire":"garbage"}}"#,
+            r#"{"params":{"declWire":null}}"#,
+        ] {
+            let rej = query_lean_native_core_worker("eval-cex", Some(bad_decl_wire)).unwrap();
+            assert_eq!(rej["ok"].as_bool(), Some(false), "{bad_decl_wire}: {rej}");
+            assert_eq!(
+                rej["error"].as_str(),
+                Some("invalid_lnir_wire"),
+                "{bad_decl_wire}: {rej}"
+            );
+        }
+
+        // `eval-cex` MUST route valid `decl_wire` and `params.declWire` to external worker.
+        for good_decl_wire in [
+            serde_json::json!({ "decl_wire": valid_wire }).to_string(),
+            serde_json::json!({ "params": { "declWire": valid_wire } }).to_string(),
+        ] {
+            let ok_resp = query_lean_native_core_worker("eval-cex", Some(&good_decl_wire)).unwrap();
+            assert_eq!(ok_resp["ok"].as_bool(), Some(true), "{good_decl_wire}: {ok_resp}");
+            assert_eq!(ok_resp["result"]["certified"].as_bool(), Some(true));
+            assert_eq!(
+                ok_resp["result"]["lean_native_certified"].as_bool(),
+                Some(true)
+            );
+            assert_eq!(ok_resp["result"]["certification"].as_str(), Some("evalCode"));
+            assert!(ok_resp["result"]["lean_native_core_bin_digest"]
+                .as_str()
+                .is_some());
+        }
+
+        // Malformed `ok: true` replies with null or missing `result` MUST fail closed.
+        for bad_method in ["bad-null-result", "bad-missing-result"] {
+            let resp = query_lean_native_core_worker(bad_method, None).unwrap();
+            assert_eq!(
+                resp["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_method}: {resp}"
+            );
+            assert_eq!(
+                resp["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_method}: {resp}"
+            );
+            assert_eq!(
+                resp["result"]["reason"].as_str(),
+                Some("lean_native_worker_failed"),
+                "{bad_method}: {resp}"
+            );
+            assert!(resp["result"]["lean_native_core_bin_digest"].is_null());
+        }
+
+        // Explicit per-method certification & unconditional `overallAssurance` downgrade.
+        let fc_good = query_lean_native_core_worker("compile-fastcheck", None).unwrap();
+        assert_eq!(fc_good["result"]["lean_native_certified"].as_bool(), Some(true));
+        assert_eq!(
+            fc_good["result"]["overallAssurance"].as_str(),
+            Some("VerifiedKernelProof")
+        );
+
+        let fc_vac =
+            query_lean_native_core_worker("compile-fastcheck", Some(r#"{"vacuous_case":true}"#))
+                .unwrap();
+        assert_eq!(fc_vac["result"]["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            fc_vac["result"]["certified"].as_bool(),
+            Some(false),
+            "uncertified `compile-fastcheck` must overwrite raw `certified: true`: {fc_vac}"
+        );
+        assert_eq!(
+            fc_vac["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+
+        for bad_flag in ["weak_assurance", "nonempty_errors"] {
+            let weak_vc = query_lean_native_core_worker(
+                "verify-certs",
+                Some(
+                    &serde_json::json!({
+                        "canonical_benchmark": true,
+                        bad_flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                weak_vc["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{bad_flag}: {weak_vc}"
+            );
+            assert_eq!(
+                weak_vc["result"]["verified"].as_bool(),
+                Some(false),
+                "uncertified `verify-certs` ({bad_flag}) must overwrite raw `verified: true`: {weak_vc}"
+            );
+            assert_eq!(
+                weak_vc["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{bad_flag}: {weak_vc}"
+            );
+        }
+        for (good_flag, expected_level) in [
+            ("tv_assurance", "TranslationValidated"),
+            ("tested_assurance", "Tested"),
+        ] {
+            let ok_vc = query_lean_native_core_worker(
+                "verify-certs",
+                Some(
+                    &serde_json::json!({
+                        "canonical_benchmark": true,
+                        good_flag: true,
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                ok_vc["result"]["verified"].as_bool(),
+                Some(true),
+                "{good_flag}: {ok_vc}"
+            );
+            assert_eq!(
+                ok_vc["result"]["lean_native_certified"].as_bool(),
+                Some(true),
+                "{good_flag}: {ok_vc}"
+            );
+            assert_eq!(
+                ok_vc["result"]["overallAssurance"].as_str(),
+                Some(expected_level),
+                "{good_flag}: {ok_vc}"
+            );
+        }
+
+        let metal_good = query_lean_native_core_worker("compile-metal", None).unwrap();
+        assert_eq!(
+            metal_good["result"]["lean_native_certified"].as_bool(),
+            Some(true)
+        );
+
+        let metal_bad =
+            query_lean_native_core_worker("compile-metal", Some(r#"{"uncert":true}"#)).unwrap();
+        assert_eq!(
+            metal_bad["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            metal_bad["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+
+        for heuristic_method in ["superopt", "plugins"] {
+            let h = query_lean_native_core_worker(heuristic_method, None).unwrap();
+            assert_eq!(
+                h["result"]["lean_native_certified"].as_bool(),
+                Some(false),
+                "{heuristic_method}: {h}"
+            );
+            assert_eq!(
+                h["result"]["overallAssurance"].as_str(),
+                Some("FallbackUnverified"),
+                "{heuristic_method}: {h}"
+            );
+        }
+
+        clear_zygote_pool();
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_lean_native_core_absent_from_empty_path_fails_closed() {
+        // Isolates `PATH` mutation into a child process so concurrent tests (e.g., `remote_prebuild`
+        // spawning `git`) never observe an empty `PATH`.
+        if run_in_isolated_child(
+            "test_lean_native_core_absent_from_empty_path_fails_closed",
+            "TURBO_LEAN_TEST_LNC_EMPTY_PATH_CHILD",
+        ) {
+            return;
+        }
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "tl_lnc_empty_path_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let empty_path_dir = tmp_dir.join("empty_bin");
+        fs::create_dir_all(&empty_path_dir).unwrap();
+
+        std::env::remove_var("LEAN_NATIVE_CORE_BIN");
+        std::env::set_var("PATH", &empty_path_dir);
+
+        let (absent_ok, _, absent_json) =
+            crate::gpu_fastcheck::certify_with_lean_native_core().unwrap();
+        assert!(!absent_ok, "{absent_json}");
+        assert_eq!(absent_json["lean_native_certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_json["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_json["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_json["lean_native_core_bin_digest"].is_null());
+
+        let genuine_extra = serde_json::json!({
+            "decl": "bad_u64_add",
+            "stmt_src": "theorem bad_u64_add (a : UInt64) : a + 1 = a := by sorry",
+            "bindings": [["a", "0"]],
+            "lhs": "1",
+            "rhs": "0",
+        })
+        .to_string();
+        let absent_cex = query_lean_native_core_worker("eval-cex", Some(&genuine_extra)).unwrap();
+        assert_eq!(absent_cex["result"]["certified"].as_bool(), Some(false));
+        assert_eq!(
+            absent_cex["result"]["lean_native_certified"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            absent_cex["result"]["overallAssurance"].as_str(),
+            Some("FallbackUnverified")
+        );
+        assert_eq!(
+            absent_cex["result"]["reason"].as_str(),
+            Some("lean_native_unavailable")
+        );
+        assert!(absent_cex["result"]["lean_native_core_bin_digest"].is_null());
+
+        let cluster_res = crate::cluster::auto_fastcheck_decl(
+            "buggy_de_morgan",
+            "(a b : Word256) : Word256.bitNot (Word256.bitAnd a b) = Word256.bitAnd (Word256.bitNot a) (Word256.bitNot b)",
+            "auto",
+        )
+        .unwrap();
+        assert_eq!(cluster_res["lean_native_certified"].as_bool(), Some(false));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

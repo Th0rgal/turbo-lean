@@ -51,6 +51,11 @@ const TURBO_EXPORTS: &[&str] = &[
     "turbo_spec_verify_receipt_provenance",
     "turbo_spec_verify_kernel_audit_admission",
     "turbo_spec_combined_step",
+    "turbo_spec_pack_slice_span_u64",
+    "turbo_spec_fastcheck_eval_u64_binop",
+    "turbo_spec_has_domain_hazard_u64",
+    "turbo_spec_fastcheck_rewrite_step",
+    "turbo_spec_certify_cex_witnesses",
     "leansys_verify_slice_bounds",
     "leansys_verify_wal_frame",
     "leansys_verify_cas_digest",
@@ -77,17 +82,6 @@ const TURBO_EXPORTS: &[&str] = &[
     "leansys_verify_page_aligned_buffer",
     "leansys_select_isa",
     "leansys_verify_isa_selection",
-    "leannative_pack_slice_span_u64",
-    "leannative_eval_u64_binop",
-    "leannative_has_domain_hazard_u64",
-    "leannative_fastcheck_rewrite_step",
-    "leannative_certify_cex_witnesses",
-    "leannative_verify_parfor_chunk_partition",
-    "leannative_verify_rc_mode_safe",
-    "leannative_verify_backend_choice",
-    "leannative_verify_zero_copy_slice_io",
-    "leannative_verify_e2e_gain_u64",
-    "lean_native_ntt_butterfly_fused_2layer_slice",
 ];
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
@@ -189,7 +183,8 @@ fn main() {
     println!("cargo:rerun-if-changed=../../lean/TurboLean/PolicyGates.lean");
     println!("cargo:rerun-if-changed=../../lean/TurboLean/Kernel.lean");
     println!("cargo:rerun-if-changed=../../lean/TurboLean/Spec.lean");
-    println!("cargo:rerun-if-changed=../../lean/LeanNative/Spec.lean");
+    println!("cargo:rerun-if-changed=../../lean/TurboLean/Blake3.lean");
+    println!("cargo:rerun-if-changed=../../lean/TurboLean/FastCheckCore.lean");
     println!("cargo:rerun-if-changed=../../lean/lean-toolchain");
     println!("cargo:rerun-if-changed=../../lean/lakefile.lean");
     println!("cargo:rerun-if-changed=../../lean/lake-manifest.json");
@@ -209,18 +204,25 @@ fn main() {
     let policy_gates_lean = lean_dir.join("TurboLean/PolicyGates.lean");
     let kernel_lean = lean_dir.join("TurboLean/Kernel.lean");
     let spec_lean = lean_dir.join("TurboLean/Spec.lean");
-    let leannative_spec_lean = lean_dir.join("LeanNative/Spec.lean");
+    let blake3_lean = lean_dir.join("TurboLean/Blake3.lean");
+    let fastcheck_core_lean = lean_dir.join("TurboLean/FastCheckCore.lean");
     let turbo_fastcheck_lean = lean_dir.join("TurboLean/FastCheck.lean");
 
     assert!(
-        policy_gates_lean.is_file() && kernel_lean.is_file() && spec_lean.is_file() && leannative_spec_lean.is_file() && turbo_fastcheck_lean.is_file(),
-        "missing TurboLean/PolicyGates.lean, TurboLean/Kernel.lean, TurboLean/Spec.lean, TurboLean/FastCheck.lean, or LeanNative/Spec.lean under {}",
+        policy_gates_lean.is_file()
+            && kernel_lean.is_file()
+            && spec_lean.is_file()
+            && blake3_lean.is_file()
+            && fastcheck_core_lean.is_file()
+            && turbo_fastcheck_lean.is_file(),
+        "missing TurboLean/PolicyGates.lean, TurboLean/Kernel.lean, TurboLean/Spec.lean, TurboLean/Blake3.lean, TurboLean/FastCheckCore.lean, or TurboLean/FastCheck.lean under {}",
         lean_dir.display()
     );
     let turbo_fc_src = fs::read_to_string(&turbo_fastcheck_lean).unwrap_or_default();
     assert!(
-        turbo_fc_src.contains("import LeanNative.Backend.FastCheck") && !turbo_fc_src.contains("structure Word256"),
-        "TurboLean/FastCheck.lean must import `LeanNative.Backend.FastCheck` and must not duplicate `structure Word256`"
+        turbo_fc_src.contains("import TurboLean.FastCheckCore")
+            && !turbo_fc_src.contains("structure Word256"),
+        "TurboLean/FastCheck.lean must import `TurboLean.FastCheckCore` and must not duplicate `structure Word256`"
     );
 
     let lean_bin = find_elan_tool("lean").unwrap_or_else(|| {
@@ -235,11 +237,13 @@ fn main() {
     let policy_gates_olean = turbo_olean_dir.join("PolicyGates.olean");
     let kernel_olean = turbo_olean_dir.join("Kernel.olean");
     let spec_olean = turbo_olean_dir.join("Spec.olean");
+    let blake3_olean = turbo_olean_dir.join("Blake3.olean");
+    let fastcheck_core_olean = turbo_olean_dir.join("FastCheckCore.olean");
     let kernel_c_path = out_dir.join("TurboLean_Kernel_generated.c");
+    let fastcheck_core_c_path = out_dir.join("TurboLean_FastCheckCore_generated.c");
 
     let mut lean_sys_lib = lean_dir.join(".lake/packages/lean-sys/.lake/build/lib/lean");
     let lean_sys_spec_c = lean_dir.join(".lake/packages/lean-sys/.lake/build/ir/LeanSys/Spec.c");
-    let leannative_spec_c = lean_dir.join(".lake/build/ir/LeanNative/Spec.c");
     let c_missing_expected_exports = |c_path: &std::path::Path, prefix: &str| -> bool {
         let Ok(src) = fs::read_to_string(c_path) else {
             return true;
@@ -251,14 +255,13 @@ fn main() {
     };
     if !lean_sys_lib.join("LeanSys.olean").is_file()
         || !lean_sys_lib.join("LeanSys/Gate.olean").is_file()
+        || !lean_sys_lib.join("LeanSys/Spec.olean").is_file()
         || c_missing_expected_exports(&lean_sys_spec_c, "leansys_")
-        || c_missing_expected_exports(&leannative_spec_c, "leannative_")
-        || c_missing_expected_exports(&leannative_spec_c, "lean_native_")
     {
         if let Some(lake_bin) = find_elan_tool("lake") {
             let _ = Command::new(&lake_bin)
                 .current_dir(&lean_dir)
-                .args(["build", "LeanSys", "LeanNative.Spec"])
+                .args(["build", "LeanSys"])
                 .status();
         }
     }
@@ -333,29 +336,65 @@ fn main() {
         "lean failed to typecheck proofs in TurboLean/Spec.lean"
     );
 
+    let blake3_status = Command::new(&lean_bin)
+        .current_dir(&lean_dir)
+        .env("LEAN_PATH", &spec_lean_path)
+        .arg("TurboLean/Blake3.lean")
+        .arg("-o")
+        .arg(&blake3_olean)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke lean on TurboLean/Blake3.lean: {e}"));
+    assert!(
+        blake3_status.success() && blake3_olean.is_file(),
+        "lean failed to compile TurboLean/Blake3.lean"
+    );
+
+    let fastcheck_core_status = Command::new(&lean_bin)
+        .current_dir(&lean_dir)
+        .env("LEAN_PATH", &spec_lean_path)
+        .arg("TurboLean/FastCheckCore.lean")
+        .arg("-o")
+        .arg(&fastcheck_core_olean)
+        .arg("-c")
+        .arg(&fastcheck_core_c_path)
+        .status()
+        .unwrap_or_else(|e| panic!("failed to invoke lean on TurboLean/FastCheckCore.lean: {e}"));
+    assert!(
+        fastcheck_core_status.success()
+            && fastcheck_core_olean.is_file()
+            && fastcheck_core_c_path.is_file(),
+        "lean failed to compile TurboLean/FastCheckCore.lean to C"
+    );
+
     let c_text = fs::read_to_string(&kernel_c_path)
         .unwrap_or_else(|e| panic!("failed to read generated C file: {e}"));
+    let fastcheck_core_c_text = fs::read_to_string(&fastcheck_core_c_path)
+        .unwrap_or_else(|e| panic!("failed to read generated FastCheckCore C file: {e}"));
     let leansys_c_text = fs::read_to_string(&lean_sys_spec_c)
         .unwrap_or_else(|e| panic!("failed to read LeanSys/Spec.c: {e}"));
-    let leannative_c_text = fs::read_to_string(&leannative_spec_c)
-        .unwrap_or_else(|e| panic!("failed to read LeanNative/Spec.c: {e}"));
     assert!(
         !c_text.lines().any(|l| {
             l.starts_with("LEAN_EXPORT ")
-                && (l.contains("leansys_")
-                    || l.contains("leannative_")
-                    || l.contains("lean_native_"))
+                && (l.contains("leansys_") || l.contains("lean_native_"))
         }),
-        "TurboLean/Kernel.lean must not redefine canonical `leansys_*`, `leannative_*`, or `lean_native_*` C-ABI exports"
+        "TurboLean/PolicyGates.lean must not redefine canonical `leansys_*` C-ABI exports"
+    );
+    assert!(
+        !fastcheck_core_c_text.lines().any(|l| {
+            l.starts_with("LEAN_EXPORT ")
+                && (l.contains("leansys_") || l.contains("lean_native_"))
+        }),
+        "TurboLean/FastCheckCore.lean must not redefine canonical `leansys_*` C-ABI exports"
     );
     for sym in TURBO_EXPORTS {
         let in_kernel = c_text.contains(sym);
+        let in_fastcheck_core = fastcheck_core_c_text.contains(sym);
         let in_leansys = leansys_c_text.contains(sym);
-        let in_leannative = leannative_c_text.contains(sym);
-        let owner_count = (in_kernel as u8) + (in_leansys as u8) + (in_leannative as u8);
+        let owner_count =
+            (in_kernel as u8) + (in_fastcheck_core as u8) + (in_leansys as u8);
         assert_eq!(
             owner_count, 1,
-            "C-ABI symbol `{sym}` must have a single canonical owner (in_kernel={in_kernel}, in_leansys={in_leansys}, in_leannative={in_leannative})"
+            "C-ABI symbol `{sym}` must have a single canonical owner (in_kernel={in_kernel}, in_fastcheck_core={in_fastcheck_core}, in_leansys={in_leansys})"
         );
     }
     let filter_exports = |src: &str| -> String {
@@ -375,15 +414,14 @@ fn main() {
     let filtered_c = filter_exports(&c_text);
     fs::write(&kernel_c_path, &filtered_c)
         .unwrap_or_else(|e| panic!("failed to write filtered C file: {e}"));
+    fs::write(
+        &fastcheck_core_c_path,
+        filter_exports(&fastcheck_core_c_text),
+    )
+    .unwrap_or_else(|e| panic!("failed to write filtered FastCheckCore C file: {e}"));
     let leansys_c_filtered_path = out_dir.join("LeanSys_Spec_generated.c");
     fs::write(&leansys_c_filtered_path, filter_exports(&leansys_c_text))
         .unwrap_or_else(|e| panic!("failed to write filtered LeanSys/Spec.c: {e}"));
-    let leannative_c_filtered_path = out_dir.join("LeanNative_Spec_generated.c");
-    fs::write(
-        &leannative_c_filtered_path,
-        filter_exports(&leannative_c_text),
-    )
-    .unwrap_or_else(|e| panic!("failed to write filtered LeanNative/Spec.c: {e}"));
 
     let lean_prefix = Command::new(&lean_bin)
         .current_dir(&lean_dir)
@@ -397,8 +435,8 @@ fn main() {
     let include = PathBuf::from(&prefix).join("include");
 
     let raw_obj_path = out_dir.join("TurboLean_Kernel_raw.o");
+    let fastcheck_core_raw_obj_path = out_dir.join("TurboLean_FastCheckCore_raw.o");
     let leansys_raw_obj_path = out_dir.join("LeanSys_Spec_raw.o");
-    let leannative_raw_obj_path = out_dir.join("LeanNative_Spec_raw.o");
     let gc_obj_path = out_dir.join("TurboLean_Kernel_gc.o");
     let lib_path = out_dir.join("libturbo_spec_cabi.a");
 
@@ -481,9 +519,9 @@ fn main() {
                 "-c",
             ])
             .arg(format!("-I{}", include.display()))
-            .arg(&leannative_c_filtered_path)
+            .arg(&fastcheck_core_c_path)
             .arg("-o")
-            .arg(&leannative_raw_obj_path)
+            .arg(&fastcheck_core_raw_obj_path)
             .status();
         if let (Ok(s1), Ok(s2), Ok(s3)) = (st1, st2, st3) {
             if s1.success()
@@ -491,7 +529,7 @@ fn main() {
                 && s3.success()
                 && raw_obj_path.is_file()
                 && leansys_raw_obj_path.is_file()
-                && leannative_raw_obj_path.is_file()
+                && fastcheck_core_raw_obj_path.is_file()
             {
                 compiled = true;
                 break;
@@ -500,7 +538,7 @@ fn main() {
     }
     assert!(
         compiled,
-        "failed to compile TurboLean/Kernel.c, LeanSys/Spec.c, and LeanNative/Spec.c with cc/clang/gcc"
+        "failed to compile TurboLean/PolicyGates.c, TurboLean/FastCheckCore.c, and LeanSys/Spec.c with cc/clang/gcc"
     );
 
     // Binutils follow the same env conventions (TOOL_<target>, TARGET_TOOL,
@@ -543,8 +581,8 @@ fn main() {
         let ld_status = Command::new(&ld_tool)
             .args(["-r"])
             .arg(&raw_obj_path)
+            .arg(&fastcheck_core_raw_obj_path)
             .arg(&leansys_raw_obj_path)
-            .arg(&leannative_raw_obj_path)
             .arg("-o")
             .arg(&gc_obj_path)
             .status()
@@ -563,8 +601,8 @@ fn main() {
             ld_args.push((*sym).to_string());
         }
         ld_args.push(raw_obj_path.display().to_string());
+        ld_args.push(fastcheck_core_raw_obj_path.display().to_string());
         ld_args.push(leansys_raw_obj_path.display().to_string());
-        ld_args.push(leannative_raw_obj_path.display().to_string());
         ld_args.push("-o".to_string());
         ld_args.push(gc_obj_path.display().to_string());
 
@@ -574,7 +612,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("ld -r --gc-sections failed: {e}"));
         assert!(
             ld_status.success() && gc_obj_path.is_file(),
-            "ld -r --gc-sections failed on TurboLean_Kernel_raw.o + LeanSys_Spec_raw.o"
+            "ld -r --gc-sections failed on TurboLean_Kernel_raw.o + TurboLean_FastCheckCore_raw.o + LeanSys_Spec_raw.o"
         );
 
         let strip_status = Command::new(&strip_tool)
@@ -673,11 +711,6 @@ fn main() {
     }
     for (tag, opt_path, rerun) in [
         (
-            "lean/LeanNative/Spec.lean",
-            Some(leannative_spec_lean.as_path()),
-            true,
-        ),
-        (
             "lean/lean-toolchain",
             Some(lean_dir.join("lean-toolchain").as_path()),
             true,
@@ -699,17 +732,23 @@ fn main() {
         ),
         ("out/Kernel.olean", Some(kernel_olean.as_path()), false),
         ("out/Spec.olean", Some(spec_olean.as_path()), false),
+        ("out/Blake3.olean", Some(blake3_olean.as_path()), false),
+        (
+            "out/FastCheckCore.olean",
+            Some(fastcheck_core_olean.as_path()),
+            false,
+        ),
         (
             "out/TurboLean_Kernel_generated.c",
             Some(kernel_c_path.as_path()),
             false,
         ),
-        ("lean/LeanSys/Spec.c", Some(lean_sys_spec_c.as_path()), true),
         (
-            "lean/LeanNative/Spec.c",
-            Some(leannative_spec_c.as_path()),
-            true,
+            "out/TurboLean_FastCheckCore_generated.c",
+            Some(fastcheck_core_c_path.as_path()),
+            false,
         ),
+        ("lean/LeanSys/Spec.c", Some(lean_sys_spec_c.as_path()), true),
         ("lean/LeanSys.olean", Some(lean_sys_olean.as_path()), true),
         (
             "lean/LeanSys/Gate.olean",

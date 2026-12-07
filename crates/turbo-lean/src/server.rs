@@ -753,7 +753,7 @@ pub fn serve_cas_http_with_auth(
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
-                                    "import LeanNative.Backend.FastCheck\nimport TurboLean.FastCheck\nnamespace TurboLean.FastCheck\nopen LeanNative.Backend.FastCheck\ntheorem _turbo_prewarm_fc_w1 (a : Word256) : (Word256.addWithCarry a Word256.zero).2 = false := addWithCarry_zero_right a\nend TurboLean.FastCheck",
+                                    "import TurboLean.FastCheck\nnamespace TurboLean.FastCheck\ntheorem _turbo_prewarm_fc_w1 (a : Word256) : (Word256.addWithCarry a Word256.zero).2 = false := addWithCarry_zero_right a\nend TurboLean.FastCheck",
                                     true,
                                 );
                             }
@@ -766,7 +766,7 @@ pub fn serve_cas_http_with_auth(
                                     lp_ref,
                                     env_ref,
                                     bin_ref,
-                                    "import LeanNative.Backend.FastCheck\nimport TurboLean.FastCheck\nnamespace TurboLean.FastCheck\nopen LeanNative.Backend.FastCheck\ntheorem _turbo_prewarm_fc_w2 (a b : Word256) : (Word256.addWithCarry a b).1.w0 = (Word256.addWithCarry b a).1.w0 := addWithCarry_comm_low a b\nend TurboLean.FastCheck",
+                                    "import TurboLean.FastCheck\nnamespace TurboLean.FastCheck\ntheorem _turbo_prewarm_fc_w2 (a b : Word256) : (Word256.addWithCarry a b).1.w0 = (Word256.addWithCarry b a).1.w0 := addWithCarry_comm_low a b\nend TurboLean.FastCheck",
                                     true,
                                 );
                             }

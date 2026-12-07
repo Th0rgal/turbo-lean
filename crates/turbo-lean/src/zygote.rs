@@ -13,4 +13,4 @@ pub use self::dispatch::*;
 pub use self::worker::*;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

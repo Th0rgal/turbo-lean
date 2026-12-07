@@ -103,22 +103,22 @@ fn milestone_m2_g1b_con_leche_contract_v4_and_olen_v1_model_disclosure() {
         "lean/TurboLean/ConLeche.lean must explicitly disclose the self-contained `OLEN` v1 (`0x4F4C454E`) model parser scope and preserve the real `leanprover/con-leche` H1/H3 goal distinction"
     );
 
-    let kernel_elab_lean = repo_root.join("lean/LeanNative/Proofs/KernelElabProofs.lean");
+    let kernel_elab_lean = repo_root.join("lean/TurboLean/Proofs/KernelElabProofs.lean");
     let kernel_elab_src = fs::read_to_string(&kernel_elab_lean)
-        .expect("read lean/LeanNative/Proofs/KernelElabProofs.lean");
+        .expect("read lean/TurboLean/Proofs/KernelElabProofs.lean");
     for bridge_decl in [
         "kernel_conLeche_olean_mmap_bridge_sound_bridge",
         "kernel_conLeche_verify_decl_sound_bridge",
     ] {
         assert!(
             kernel_elab_src.contains(bridge_decl),
-            "lean/LeanNative/Proofs/KernelElabProofs.lean must export `{bridge_decl}`"
+            "lean/TurboLean/Proofs/KernelElabProofs.lean must export `{bridge_decl}`"
         );
     }
 
-    let axiom_audit_lean = repo_root.join("lean/LeanNative/Proofs/AxiomAudit.lean");
+    let axiom_audit_lean = repo_root.join("lean/TurboLean/Proofs/AxiomAudit.lean");
     let axiom_audit_src =
-        fs::read_to_string(&axiom_audit_lean).expect("read lean/LeanNative/Proofs/AxiomAudit.lean");
+        fs::read_to_string(&axiom_audit_lean).expect("read lean/TurboLean/Proofs/AxiomAudit.lean");
     for audited_thm in [
         "``TurboLean.Kernel.ConLeche.verifyDeclsPrefix_append_singleton",
         "``TurboLean.Kernel.ConLeche.olean_mmap_bridge_sound",
@@ -127,7 +127,7 @@ fn milestone_m2_g1b_con_leche_contract_v4_and_olen_v1_model_disclosure() {
     ] {
         assert!(
             axiom_audit_src.contains(audited_thm),
-            "lean/LeanNative/Proofs/AxiomAudit.lean must register `{audited_thm}` in `auditedTheoremNames`"
+            "lean/TurboLean/Proofs/AxiomAudit.lean must register `{audited_thm}` in `auditedTheoremNames`"
         );
     }
 
