@@ -1,120 +1,129 @@
 # Trusted base (`docs/TRUSTED_BASE.md`)
 
-> **Purpose**: the statement of what the proofs in this repository rest on, as required by
-> [`roadmap/HORIZONS.md`](../roadmap/HORIZONS.md) ("A written trusted base (`docs/TRUSTED_BASE.md`):
-> Lean's kernel, the `LCNF` semantics, the `LNIR` semantics, the LLVM printer, LLVM, the Lean runtime.").
+> **Purpose**: the statement of what the verification guarantees in `turbo-lean` rest on, and where
+> the formal proofs stop and the Trusted Computing Base (TCB) begins. Nothing here weakens any
+> contract in [`roadmap/VALIDATION_CONTRACTS.md`](../roadmap/VALIDATION_CONTRACTS.md).
 >
-> **Provenance**: written by R0b from `main` at `2ede4dd` (2026-11-16). Every entry cites a file and
-> line, or a command whose output shows the claim. An entry that could not be supported from the
-> repository is marked **not yet inventoried**, with the reason. Nothing here changes any statement
-> in [`roadmap/VALIDATION_CONTRACTS.md`](../roadmap/VALIDATION_CONTRACTS.md).
+> **Scope after the standalone split**: verified native/SIMD/GPU/TPU code generation (`LCNF → LNIR`,
+> `LLVM`/`PTX`/`Metal`/`StableHLO` emitters, `HeapObj` ABI proofs, and the `lean-native` runtime
+> shims) lives in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native) (split landed at
+> `Th0rgal/lean-native@9d700f83d463`). This document inventories the TCB of standalone `turbo-lean`.
 
-## 1. Lean's kernel — trusted, upstream
+## 1. Upstream Lean 4 Kernel & Independent `con-leche` Auditor
 
-- The toolchain is pinned by `lean/lean-toolchain` (`cat lean/lean-toolchain` → `leanprover/lean4:v4.35.0`).
-  The kernel that finally accepts proofs is the upstream Lean 4 v4.35.0 kernel shipped by that toolchain.
-- `turbo-lean` wraps kernel *selection*, not the kernel itself: `crates/turbo-lean/src/kernel.rs`
-  (`parse_selection`, `resolve_kernel_engine_in_workspace` at `kernel.rs:281`), with the routing rule
-  defined and proved in Lean: `routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`.
-- Production routing today: `auto` is routed by PolicyGates to con-leche when `conLecheSupported` is
-  true (`routeKernelEngine`, `lean/TurboLean/PolicyGates.lean:113-118`), but the current Rust resolver
-  does not probe support for `auto` — `probe_con_leche_support_for_selection` probes only for explicit
-  `con-leche`/`both` selections and returns an unconditional `None` stub otherwise
-  (`crates/turbo-lean/src/kernel.rs:207-221`) — so production `auto` currently resolves to the
-  standard Lean kernel.
-- **Not yet inventoried**: end-to-end confirmation of the engine that executes for each CLI entrypoint
-  on a built binary (needs a build; none were run for this docs pass).
+- **Primary trusted kernel (upstream)**: the toolchain is pinned by [`lean/lean-toolchain`](../lean/lean-toolchain)
+  (`leanprover/lean4:v4.36.0`). The kernel that finally accepts Lean proofs is the upstream Lean 4
+  `v4.36.0` kernel shipped by that toolchain.
+- **Pluggable kernel routing (proved in Lean, C-ABI linked)**: `turbo-lean` wraps kernel *selection*,
+  not the kernel itself, in [`crates/turbo-lean/src/kernel.rs`](../crates/turbo-lean/src/kernel.rs)
+  (`parse_selection`, `resolve_kernel_engine_in_workspace`), backed by the C-ABI gate
+  `routeKernelEngine` in [`lean/TurboLean/PolicyGates.lean`](../lean/TurboLean/PolicyGates.lean).
+- **Independent `con-leche` second-kernel auditor (zero TCB expansion)**:
+  - Upstream `leanprover/con-leche` is pinned at commit `525bff7f8fc2eb65e0a5ea909cba43bdebb540a0`
+    in both [`crates/turbo-lean/src/kernel.rs`](../crates/turbo-lean/src/kernel.rs) and
+    [`verification/con-leche-bridge/`](../verification/con-leche-bridge/) (`31` audited bridge
+    theorems verified in CI by [`scripts/check_con_leche_bridge_sync.py`](../scripts/check_con_leche_bridge_sync.py),
+    with `0 sorryAx` and only standard axioms).
+  - Under `--kernel auto`, `PolicyGates.routeKernelEngine` routes to `con-leche` only when
+    `probe_con_leche_support_for_selection` succeeds (exact pinned toolchain match, checkout-boundary
+    check, single-pass SHA-256 digest verification with optional
+    `TURBO_CON_LECHE_REQUIRE_RECEIPT_SHA256=1` / `TURBO_CON_LECHE_ALLOWLIST_SHA256` pinning, and a
+    bounded 2 s `--help` capability probe verifying `--olean`, `--search-path`, `--verified`, and
+    `--jobs`), and falls back cleanly to `standard` otherwise.
+  - Execution sites re-verify the pinned binary SHA-256 immediately before spawn (blocking TOCTOU
+    swaps) and bind `con_leche_bin_digest` into CAS keys, CI action keys, and `schema_version = 2`
+    receipts. Exit `1` (`Rejected`) always hard-fails; exit `2` (`Declined`) under `auto` downgrades
+    provenance to `standard` without writing a `con-leche` cache key. Historical differential parity
+    evidence across the `Proofs/**` corpus is archived in
+    [`benchmarks/h3_con_leche_native_receipt.json`](../benchmarks/h3_con_leche_native_receipt.json).
 
-## 2. The `LCNF` semantics
+## 2. In-Kernel Axiom Gate, Statement Pinning & Elaboration Audit
 
-- `lean/LeanNative/IR/RealLCNFSemantics.lean` — an operational semantics of real
-  `Lean.Compiler.LCNF` declarations (namespace at `RealLCNFSemantics.lean:7`, section header at `:14`,
-  ends at `:872`).
-- Independence caveat, stated honestly: `lean/LeanNative/IR/RealLCNFBridge.lean:17` calls it the
-  "independent `RealLCNFSemantics` evaluator", while `roadmap/HORIZONS.md` ("What the review found")
-  records that it imports the lowerer's file and shares layout/type-lowering definitions. Both are
-  claims-in-files; whether the semantics is independent of the lowerer is **not yet established** —
-  that separation is leaf `H1.1` in the work graph (acceptance: shared definitions separated).
+- **In-kernel `.olean` & shard gate**: [`lean/TurboLean/ZygoteWorker.lean`](../lean/TurboLean/ZygoteWorker.lean),
+  [`lean/TurboLean/ZygoteWorker/KernelAudit.lean`](../lean/TurboLean/ZygoteWorker/KernelAudit.lean),
+  [`lean/TurboLean/Inspector.lean`](../lean/TurboLean/Inspector.lean), and
+  [`lean/TurboLean/Assembler.lean`](../lean/TurboLean/Assembler.lean) inspect kernel environments
+  for transitive axioms (`{propext, Quot.sound, Classical.choice}`), reject `sorryAx`,
+  `Lean.ofReduceBool` / `Lean.ofReduceNat` (`native_decide`), `Lean.trustCompiler`, `unsafe`,
+  unpaired `_unsafe_rec` hijacks, non-core nested inductives, unpinned `@[csimp]`, and unpinned
+  `@[extern]` / `@[implemented_by]` declarations.
+- **In-repo kernel soundness proofs**: [`lean/TurboLean/Proofs/AxiomAudit.lean`](../lean/TurboLean/Proofs/AxiomAudit.lean)
+  (`#verify_turbo_lean_axioms`, enforced by [`scripts/ci_verify.sh`](../scripts/ci_verify.sh))
+  mechanically audits all `26` registered theorems across [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean),
+  [`lean/TurboLean/ElabAudit.lean`](../lean/TurboLean/ElabAudit.lean),
+  [`lean/TurboLean/FastCheckCore.lean`](../lean/TurboLean/FastCheckCore.lean), and
+  [`lean/TurboLean/Proofs/KernelElabProofs.lean`](../lean/TurboLean/Proofs/KernelElabProofs.lean)
+  via `Lean.collectAxioms` (`0 sorryAx`, `0` non-standard axioms).
+- **Trusted elaboration & runtime components**: the upstream Lean 4 elaborator (`Lean.Elab`),
+  `libleanrt` runtime, and `lake` driver shipped by `leanprover/lean4:v4.36.0` remain part of the
+  trusted toolchain when producing `.olean` files; `turbo-lean` pins toolchain binary resolution and
+  validates Lake compiler flags against a strict static allowlist.
 
-## 3. The `LNIR` semantics
+## 3. Zero-Runtime C-ABI Specification Gates & `lean-sys`
 
-- `lean/LeanNative/Semantics/Eval.lean:561`: `def evalCode (fuel : Nat) : VarEnv → HeapState → LNIRCode
-  → Except UBError (Val × HeapState)` — the operational interpreter the proofs and conformance
-  harnesses target.
-- `LNIRCode` is defined at `lean/LeanNative/IR/AST.lean:92`.
-- **Not yet inventoried**: a constructor-level inventory of `Val` and the exact language coverage of
-  `evalCode` (closures, big `Nat`, strings) — `roadmap/HORIZONS.md` records the IR lacks them, but an
-  exhaustive constructor listing needs a full read of `IR/AST.lean`, which this pass did not do.
+- **Compiled Lean decision gates (`libturbo_spec_cabi.a`)**:
+  [`crates/turbo-lean/build.rs`](../crates/turbo-lean/build.rs) compiles `75` unboxed, zero-runtime
+  C-ABI symbols (`49 turbo_spec_*` + `26 leansys_*`) directly from
+  [`lean/TurboLean/Spec.lean`](../lean/TurboLean/Spec.lean) (`100/100` tight specs verified by
+  `turbo-lean --json audit-spec`), [`lean/TurboLean/PolicyGates.lean`](../lean/TurboLean/PolicyGates.lean),
+  [`lean/TurboLean/FastCheckCore.lean`](../lean/TurboLean/FastCheckCore.lean), and the exact
+  git-pinned [`lean-sys`](https://github.com/Th0rgal/lean-sys) dependency in
+  [`lean/lake-manifest.json`](../lean/lake-manifest.json), linked through
+  [`crates/turbo-lean/src/c_abi.rs`](../crates/turbo-lean/src/c_abi.rs) (`owner_count == 1`
+  verified via `nm`).
+- **Trusted compiler & linker chain**: the Lean-to-C emitter (`lean -c`), host C compiler (`cc`),
+  archiver (`ar`), and Rust compiler (`rustc` / `cargo --locked`) that compile and link
+  `libturbo_spec_cabi.a` and the `turbo-lean` binary are trusted, not formally verified.
 
-## 4. The proved bridge (what the above are used for)
+## 4. Untrusted PR Sandbox, CAS & `.tlpack` Provenance
 
-- `theorem lowerRealLCNFDecl_sound`, `lean/LeanNative/Proofs/RealLCNFBridgeProofs.lean:479` — the
-  statement `roadmap/HORIZONS.md` cites as the one proved `LCNF → LNIR` path.
-- Per-case proof modules: `lean/LeanNative/Proofs/RealLCNFBridge/{CtorIntrinsic,CtorScalarCall,JpTag,LetValue,Scalar}.lean`.
-- Static axiom scan (this pass, no build): `grep -c "^axiom"` returns **0** in
-  `Proofs/RealLCNFBridgeProofs.lean`, `IR/RealLCNFBridge.lean`, `IR/RealLCNFSemantics.lean`, and
-  `lean/TurboLean/ConLeche.lean`; `grep sorry` returns nothing in `RealLCNFBridgeProofs.lean`.
-- **Not yet inventoried**: the transitive axiom closure of the proved theorems (`#print axioms
-  lowerRealLCNFDecl_sound` and the audit over all theorems). The in-repo mechanism for that audit
-  exists — `lean/LeanNative/Proofs/AxiomAudit.lean:831-866` (`AxiomAuditReport`; "fails the build if
-  any theorem depends on `sorryAx`, `trustCompiler`, or non-standard axioms") — but running it
-  requires a Lean build, which this docs pass did not do.
+- **Untrusted PR isolation (`--mode untrusted`)**: untrusted Lean elaboration and reverse-dependent
+  re-verification execute inside a Linux `bubblewrap` (`bwrap`) sandbox with network and namespace
+  isolation. Policy tables (`[axioms] allow`, `[csimp] allow`, `[ffi] allow`, `[host_effects] trust`)
+  are read strictly from `--base`, never from the untrusted PR head. The Linux kernel namespace
+  implementation, `bwrap`, and the Git binary (`Git >= 2.46`, enforced by `trusted_tools::MIN_GIT`)
+  are trusted host primitives.
+- **Content-addressed storage & receipts**: BLAKE3 hashing (`blake3` crate + `TurboLean/Blake3.lean`),
+  SQLite metadata storage, optional Ed25519 receipt signatures (`ed25519-dalek`,
+  [`crates/turbo-lean/src/receipt.rs`](../crates/turbo-lean/src/receipt.rs)), and `.tlpack` archive
+  imports enforce trust-domain separation (`trusted` vs `untrusted`) and host-architecture matching
+  for native objects.
 
-## 5. The LLVM printer
+## 5. External Accelerators & Optional `lean-native-core` Worker (Zero TCB Expansion)
 
-- Typed-AST printer with proved properties: `lean/LeanNative/Backend/LLVMAst/`, e.g.
-  `theorem ppType_injective`, `lean/LeanNative/Backend/LLVMAst/RoundtripProofs.lean:212`.
-- Standalone string emitter (unverified, part of the trusted base): `lean/LeanNative/Backend/LLVM.lean`
-  — 2,661 LOC with 375 `s!` interpolation sites (`wc -l`; `grep -c 's!'`).
-- Which printer each production target uses is **not yet inventoried** (needs driver-level tracing;
-  the root `README.md:56` records `LLVM.lean` as separate from the optional `LLVMEmitVerify` path).
+- **Zero-TCB heuristic plugins ([`plugins/`](../plugins/))**: external JSONL-stdio tactic
+  accelerators and counterexample finders are completely untrusted; every candidate proof must replay
+  through the Lean 4 kernel in a prefix-truncated environment with zero target self-reference behind
+  `SpeculativeGate` (`untrusted_accelerator_kernel_replay_sound`).
+- **Optional external `lean-native-core` worker ([`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))**:
+  native code generation (`LCNF → LNIR → LLVM/PTX/Metal/StableHLO`), `HeapObj` ABI contracts, and
+  `lean-native` runtime shims are maintained and audited in `Th0rgal/lean-native`. When an optional
+  external `lean-native-core` binary is installed (`LEAN_NATIVE_CORE_BIN` or `PATH`),
+  [`crates/turbo-lean/src/zygote/worker.rs`](../crates/turbo-lean/src/zygote/worker.rs) treats it as
+  an untrusted out-of-process worker: requiring executable regular-file permissions, binding
+  uncached pre- and post-RPC SHA-256 binary digests, validating `LNIR_WIRE_V1` payloads fail-closed,
+  and never admitting uncertified outputs without real worker execution and provenance checks.
 
-## 6. LLVM — trusted, external
+## 6. Assumptions Register (Relied On, Not Proved In-Repo)
 
-- Used as the reference executor for differential checking: `scripts/run_llvm_lli_diff.py` runs the
-  emitted module under `lli --force-interpreter` (docstring, `run_llvm_lli_diff.py:2-5`); CI runs its
-  self-test at `.github/workflows/ci.yml:36`.
-- **Not yet inventoried**: the pinned LLVM version — no version pin was found in the workflows or
-  `crates/turbo-lean/Cargo.toml` (no `llvm-sys` dependency), so the exact LLVM the gate runs against
-  is whatever the CI image provides.
-
-## 7. The Lean runtime — trusted, upstream
-
-- The runtime that compiled/emitted code links against is the one shipped with the toolchain pinned in
-  `lean/lean-toolchain` (`leanprover/lean4:v4.35.0`).
-- **H3.1–H3.3 runtime table & fail-closed classifier (`#539`, `#556`, `#558`, `#561`, `#564`, `#565`, `#567`, `#568`)**:
-  external `Init` and runtime helpers are explicitly enumerated in `leanRuntimeTable` and classified
-  fail-closed by `initClassOf` (`lean/LeanNative/Runtime/InitCalls.lean`, refusing any `@[extern]` or
-  `@[implemented_by]` fallback onto a Lean body). C signatures against the pinned `lean.h` are
-  mechanically checked by `scripts/h3_runtime_sig_check.py`, while the pinned `libleanrt` / GMP
-  implementations, the generated `lean_native_rt.c` forwarding shim, opaque oracles and the H3.2-P1
-  `ptrAddrUnsafe` pointer-equality fusion with its `lean_ptr_addr` shim (`T1`–`T6` in
-  [`docs/H3_RUNTIME_OBJECTS.md`](./H3_RUNTIME_OBJECTS.md) §7) remain trusted and differentially tested
-  rather than proved.
-- **H3.4 second-kernel audit (`#575`)**: stock `con-leche --verified` re-checked all 117 `Proofs/`
-  `.olean`s (244,764 decls, `benchmarks/h3_con_leche_native_receipt.json`) as an independent auditor;
-  the upstream Lean v4.35.0 kernel in §1 remains the primary trusted kernel.
-- **H3.5 certified accelerator pass runner (`#571`) — zero TCB added**: untrusted `AccelProposer`
-  search is gated per site by the proved `RewriteCert` checker `checkClaim`
-  (`runAccelCode_sound` and `runAccelCode_rejected_id` in `lean/LeanNative/Proofs/H3/AccelCertSoundness.lean`,
-  audited in `Proofs/AxiomAudit.lean`); 0 accelerator passes are enabled in `defaultPasses`.
-- **Not yet inventoried**: the exact linkage of a shipped artifact (which runtime objects the produced
-  binaries import) — that needs `ldd`/`nm` on a build product, and no builds were run for this pass.
-
-## 8. Assumptions register (relied on, not proved in-repo)
-
-1. `RealLCNFSemantics` agrees with Lean's own evaluation — differential test not landed (`H1.1`,
-   acceptance `mismatch_count == 0`; no such test result exists yet).
-2. The H1 theorem statement is not frozen or hash-pinned yet (`H1.F` is an open leaf).
-3. The generated coverage matrix is not final (`H1.0` is an open leaf;
-   `scripts/lcnf_coverage_results.json` is committed).
-4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model — `ConLeche.lean`
-   says so in-file (module docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4
-   `.olean`"), as does the root `README.md:42`. Leaf `G1b` adds a real-`.olean` layer in the same
-   file (section "Real Lean 4 v4.35.0 `.olean` Header & Root-Bounds Validator"):
-   `parseRealOleanHeader` checks the 96-byte v4.35.0 header (magic `"olean"`, version `2`/`3`,
-   NUL-padded `"4.35.0"`, githash `eb6cafb7…`, little-endian `base_addr` and root pointer) and that
-   the root lands 8-aligned inside the object region; `parseRealOleanHeader_iff`,
+1. **Upstream toolchain & host OS TCB**: the Lean 4 `v4.36.0` kernel, `libleanrt`, host C/Rust
+   compilers (`cc`/`rustc`), `bwrap`, `git >= 2.46`, and Linux kernel isolation primitives behave
+   according to their specifications.
+2. **Host-effect trust declarations (`[host_effects] trust`)**: modules explicitly listed by a
+   downstream repository under `[host_effects] trust` (for clean git-pinned dependencies only) are
+   the project's own audited claim that those modules build host-independent `.olean` files;
+   `turbo-lean` binds the list into the kernel policy digest so verdicts are never reused across
+   different trust lists, but does not formally prove absence of host-state dependence inside those
+   listed dependency modules.
+3. **Cryptographic primitives**: BLAKE3 collision resistance and Ed25519 signature unforgeability
+   (for signed receipts and CAS keys) are standard cryptographic assumptions.
+4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model —
+   [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean) says so in-file (module
+   docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4 `.olean`"). Leaf `G1b` adds a
+   real-`.olean` layer in the same file (section "Real Lean 4 v4.36.0 `.olean` Header & Root-Bounds
+   Validator"): `parseRealOleanHeader` checks the 96-byte v4.36.0 header (magic `"olean"`, version
+   `2`/`3`, NUL-padded `"4.36.0"`, githash `611c117b…`, little-endian `base_addr` and root pointer)
+   and that the root lands 8-aligned inside the object region; `parseRealOleanHeader_iff`,
    `olen_shard_not_real_olean`, `real_olean_bridge_sound` and `real_olean_checkDecl_sound` are
    kernel-checked with `0 sorryAx` and only `propext`, `Quot.sound`, `Classical.choice`.
    **Trusted, not proved:** the compacted object region is decoded into declarations by Lean's C
@@ -122,9 +131,8 @@
    reader's output as the `decoded` argument of `parseRealOlean`; the theorems say those
    declarations are CIC-valid in the `ConLeche` model once the header passes, not that the reader
    decodes the region faithfully, nor that the `ConLeche` model is Lean's kernel. The header layout
-   was checked against all 2,546 `.olean` files of the v4.35.0 toolchain, not proved from Lean's C
-   sources. The kernel-backed witness of leaf `A2`
-   (`audit-spec --kernel`) reads real `.olean` files through Lean's own kernel replay, but it
-   trusts Lake's trace and `.hash` sidecars to bind the `.olean` to its source: an attacker who
-   rewrites the `.olean`, its sidecar and its trace consistently is caught only by the kernel
-   replay itself, not by the freshness check.
+   was checked against all 2,591 `.olean` files of the v4.36.0 toolchain, not proved from Lean's C
+   sources. The kernel-backed witness of leaf `A2` (`audit-spec --kernel`) reads real `.olean` files
+   through Lean's own kernel replay, but it trusts Lake's trace and `.hash` sidecars to bind the
+   `.olean` to its source: an attacker who rewrites the `.olean`, its sidecar and its trace
+   consistently is caught only by the kernel replay itself, not by the freshness check.

@@ -109,15 +109,45 @@ runs:
           SHA256_CMD="sha256sum"
           command -v sha256sum >/dev/null 2>&1 || SHA256_CMD="shasum -a 256"
           {
-            find Cargo.lock crates/turbo-lean/Cargo.toml crates/turbo-lean/build.rs crates/turbo-lean/src lean/lean-toolchain lean/lakefile.lean lean/lake-manifest.json lean/LeanNative/Spec.lean -type f -print0 2>/dev/null || true
-            find lean/TurboLean lean/LeanNative/Proofs -type f -name '*.lean' -print0 2>/dev/null || true
+            find Cargo.lock crates/turbo-lean/Cargo.toml crates/turbo-lean/build.rs crates/turbo-lean/src lean/lean-toolchain lean/lakefile.lean lean/lake-manifest.json -type f -print0 2>/dev/null || true
+            find lean/TurboLean -type f -name '*.lean' -print0 2>/dev/null || true
           } | LC_ALL=C sort -zu | { IFS= read -r -d '' first && { printf '%s\0' "$first"; cat; } | xargs -0 $SHA256_CMD || true; } | $SHA256_CMD | awk '{print $1}'
         )
         echo "src_hash=${SRC_HASH}" >> "$GITHUB_OUTPUT"
 
-    - name: Cache turbo-lean CLI binary
+    - name: Compute action trust predicate and Lean toolchain hash
+      id: cache-trust
+      shell: bash
+      env:
+        INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
+        GH_EVENT_NAME: ${{ github.event_name }}
+        GH_REF: ${{ github.ref }}
+        GH_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        GH_REPO_FORK: ${{ github.event.repository.fork }}
+      run: |
+        set -euo pipefail
+        TRUSTED_WRITE="false"
+        if [ "$GH_REPO_FORK" = "false" ] \
+          && [ -n "$GH_DEFAULT_BRANCH" ] \
+          && [ "$GH_REF" = "refs/heads/${GH_DEFAULT_BRANCH}" ] \
+          && { [ "$GH_EVENT_NAME" = "push" ] || [ "$GH_EVENT_NAME" = "schedule" ] || [ "$GH_EVENT_NAME" = "workflow_dispatch" ]; }; then
+          TRUSTED_WRITE="true"
+        fi
+        echo "trusted_cache_write=${TRUSTED_WRITE}" >> "$GITHUB_OUTPUT"
+
+        SHA256_CMD="sha256sum"
+        command -v sha256sum >/dev/null 2>&1 || SHA256_CMD="shasum -a 256"
+        TC_FILE="${INPUT_PROJECT_DIR%/}/lean-toolchain"
+        if [ -f "$TC_FILE" ]; then
+          TC_HASH=$($SHA256_CMD "$TC_FILE" | awk '{print $1}')
+        else
+          TC_HASH="no-toolchain"
+        fi
+        echo "toolchain_hash=${TC_HASH}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore turbo-lean CLI binary cache
       id: cache-bin
-      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ~/.cache/turbo-lean-action-bin
         key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ steps.action-hash.outputs.src_hash }}
@@ -136,8 +166,8 @@ runs:
           SHA256_CMD="sha256sum"
           command -v sha256sum >/dev/null 2>&1 || SHA256_CMD="shasum -a 256"
           {
-            find Cargo.lock crates/turbo-lean/Cargo.toml crates/turbo-lean/build.rs crates/turbo-lean/src lean/lean-toolchain lean/lakefile.lean lean/lake-manifest.json lean/LeanNative/Spec.lean -type f -print0 2>/dev/null || true
-            find lean/TurboLean lean/LeanNative/Proofs -type f -name '*.lean' -print0 2>/dev/null || true
+            find Cargo.lock crates/turbo-lean/Cargo.toml crates/turbo-lean/build.rs crates/turbo-lean/src lean/lean-toolchain lean/lakefile.lean lean/lake-manifest.json -type f -print0 2>/dev/null || true
+            find lean/TurboLean -type f -name '*.lean' -print0 2>/dev/null || true
           } | LC_ALL=C sort -zu | { IFS= read -r -d '' first && { printf '%s\0' "$first"; cat; } | xargs -0 $SHA256_CMD || true; } | $SHA256_CMD | awk '{print $1}'
         )
         ACTION_HEAD_SHA=$(git -C "$GITHUB_ACTION_PATH" rev-parse HEAD 2>/dev/null || true)
@@ -183,46 +213,74 @@ runs:
         echo "$BIN_DIR" >> "$GITHUB_PATH"
         "$BIN_DIR/turbo-lean" --version
 
+    - name: Save turbo-lean CLI binary cache (default branch only)
+      if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-bin.outputs.cache-hit != 'true' }}
+      uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+      with:
+        path: ~/.cache/turbo-lean-action-bin
+        key: turbo-lean-bin-${{ runner.os }}-${{ runner.arch }}-${{ steps.action-hash.outputs.src_hash }}
+
     - name: Restore portable turbo-lean CAS bundle (.tlpack)
+      id: cache-pack
       uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ runner.temp }}/.turbo-pack
-        key: ${{ inputs.cache-key-prefix }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir), format('{0}/**/*.lean', inputs.project-dir)) }}
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-trust.outputs.toolchain_hash }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lakefile.lean', inputs.project-dir), format('{0}/lakefile.toml', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir), format('{0}/**/*.lean', inputs.project-dir)) }}
         restore-keys: |
-          ${{ inputs.cache-key-prefix }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir)) }}-
-          ${{ inputs.cache-key-prefix }}-
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-trust.outputs.toolchain_hash }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lakefile.lean', inputs.project-dir), format('{0}/lakefile.toml', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir)) }}-
+          ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-trust.outputs.toolchain_hash }}-
 
     - name: Import .tlpack CAS bundle & optional remote sync
       shell: bash
       env:
         INPUT_MODE: ${{ inputs.mode }}
+        INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
         INPUT_REMOTE_SYNC_URL: ${{ inputs.remote-sync-url }}
-        GH_EVENT_NAME: ${{ github.event_name }}
+        TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
       run: |
         set -euo pipefail
         PACK_DIR="${RUNNER_TEMP}/.turbo-pack"
         mkdir -p "$PACK_DIR"
         IMPORT_MODE="$INPUT_MODE"
         if [ "$IMPORT_MODE" = "auto" ]; then
-          if [ "$GH_EVENT_NAME" = "pull_request" ]; then
-            IMPORT_MODE="untrusted"
-          else
+          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
             IMPORT_MODE="trusted"
+          else
+            IMPORT_MODE="untrusted"
           fi
         fi
         if [ -f "$PACK_DIR/cache.tlpack" ]; then
-          if [ "$IMPORT_MODE" = "trusted" ]; then
+          if [ "$IMPORT_MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
             turbo-lean --json import "$PACK_DIR/cache.tlpack" --allow-unattested-trusted
           else
             turbo-lean --json import "$PACK_DIR/cache.tlpack" --trust-domain untrusted
           fi
         fi
+        if [ -f "$PACK_DIR/delta.tlpack" ]; then
+          if [ "$IMPORT_MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            turbo-lean --json import "$PACK_DIR/delta.tlpack" --allow-unattested-trusted
+          else
+            turbo-lean --json import "$PACK_DIR/delta.tlpack" --trust-domain untrusted
+          fi
+        fi
         if [ -n "$INPUT_REMOTE_SYNC_URL" ]; then
-          if [ "$IMPORT_MODE" = "trusted" ]; then
+          if [ "$IMPORT_MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
             turbo-lean sync "$INPUT_REMOTE_SYNC_URL" --allow-unattested-trusted
           else
             turbo-lean sync "$INPUT_REMOTE_SYNC_URL" --trust-domain untrusted
           fi
+        fi
+        NO_WT_LINK="false"
+        case "${TURBO_LEAN_NO_WORKTREE_LINK:-}" in
+          1|true|TRUE|yes|YES|on|ON) NO_WT_LINK="true" ;;
+        esac
+        if [ "$NO_WT_LINK" = "false" ] \
+          && [ -d "${INPUT_PROJECT_DIR%/}/.lake/build" ] \
+          && [ -f "${INPUT_PROJECT_DIR%/}/lean-toolchain" ] \
+          && { [ -f "${INPUT_PROJECT_DIR%/}/lakefile.lean" ] || [ -f "${INPUT_PROJECT_DIR%/}/lakefile.toml" ]; } \
+          && { command -v lean >/dev/null 2>&1 || command -v elan >/dev/null 2>&1; }; then
+          turbo-lean --json hydrate-traces --project-dir "$INPUT_PROJECT_DIR" \
+            || echo "::warning::turbo-lean hydrate-traces skipped (worktree opt-out or toolchain skew)"
         fi
 
     - name: Execute turbo-lean
@@ -244,15 +302,15 @@ runs:
         INPUT_REMOTE_PREBUILD_OUTPUT: ${{ inputs.remote-prebuild-output }}
         INPUT_REMOTE_PREBUILD_FORMAT: ${{ inputs.remote-prebuild-format }}
         INPUT_REMOTE_PREBUILD_TIMEOUT: ${{ inputs.remote-prebuild-timeout-secs }}
-        GH_EVENT_NAME: ${{ github.event_name }}
+        TRUSTED_CACHE_WRITE: ${{ steps.cache-trust.outputs.trusted_cache_write }}
       run: |
         set -euo pipefail
         MODE="$INPUT_MODE"
         if [ "$MODE" = "auto" ]; then
-          if [ "$GH_EVENT_NAME" = "pull_request" ]; then
-            MODE="untrusted"
-          else
+          if [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
             MODE="trusted"
+          else
+            MODE="untrusted"
           fi
         fi
 
@@ -345,8 +403,28 @@ runs:
             sys.exit("Specification audit failed")
         PY
 
+    - name: Hydrate Lake .trace sidecars (post-execution)
+      if: ${{ success() && inputs.command != 'cache-only' }}
+      shell: bash
+      env:
+        INPUT_PROJECT_DIR: ${{ inputs.project-dir }}
+      run: |
+        set -euo pipefail
+        NO_WT_LINK="false"
+        case "${TURBO_LEAN_NO_WORKTREE_LINK:-}" in
+          1|true|TRUE|yes|YES|on|ON) NO_WT_LINK="true" ;;
+        esac
+        if [ "$NO_WT_LINK" = "false" ] \
+          && [ -d "${INPUT_PROJECT_DIR%/}/.lake/build" ] \
+          && [ -f "${INPUT_PROJECT_DIR%/}/lean-toolchain" ] \
+          && { [ -f "${INPUT_PROJECT_DIR%/}/lakefile.lean" ] || [ -f "${INPUT_PROJECT_DIR%/}/lakefile.toml" ]; } \
+          && { command -v lean >/dev/null 2>&1 || command -v elan >/dev/null 2>&1; }; then
+          turbo-lean --json hydrate-traces --project-dir "$INPUT_PROJECT_DIR" \
+            || echo "::warning::turbo-lean hydrate-traces skipped (worktree opt-out or toolchain skew)"
+        fi
+
     - name: Run Cost-Aware GDSF GC & Export .tlpack CAS bundle
-      if: always()
+      if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-pack.outputs.cache-hit != 'true' }}
       shell: bash
       env:
         INPUT_MAX_RECLAIMABLE_BYTES: ${{ inputs.max-reclaimable-bytes }}
@@ -354,13 +432,14 @@ runs:
         set -euo pipefail
         PACK_DIR="${RUNNER_TEMP}/.turbo-pack"
         mkdir -p "$PACK_DIR"
+        rm -f "$PACK_DIR/delta.tlpack"
         turbo-lean --json gc --max-reclaimable-bytes "$INPUT_MAX_RECLAIMABLE_BYTES"
         turbo-lean --json export -o "$PACK_DIR/cache.tlpack"
         turbo-lean --json status
 
     - name: Save portable turbo-lean CAS bundle (.tlpack)
-      if: always()
+      if: ${{ success() && steps.cache-trust.outputs.trusted_cache_write == 'true' && steps.cache-pack.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
       with:
         path: ${{ runner.temp }}/.turbo-pack
-        key: ${{ inputs.cache-key-prefix }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir), format('{0}/**/*.lean', inputs.project-dir)) }}
+        key: ${{ inputs.cache-key-prefix }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.cache-trust.outputs.toolchain_hash }}-${{ hashFiles(format('{0}/lean-toolchain', inputs.project-dir), format('{0}/lakefile.lean', inputs.project-dir), format('{0}/lakefile.toml', inputs.project-dir), format('{0}/lake-manifest.json', inputs.project-dir), format('{0}/**/*.lean', inputs.project-dir)) }}

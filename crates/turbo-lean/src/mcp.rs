@@ -1258,10 +1258,15 @@ pub fn compact_for_llm_with_proof_src(
         .get("violations")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    let explicitly_uncertified = verbose
-        .get("lean_native_certified")
+    let locally_recertified = verbose
+        .get("locally_recertified")
         .and_then(|v| v.as_bool())
-        == Some(false);
+        == Some(true);
+    let explicitly_uncertified = !locally_recertified
+        && verbose
+            .get("lean_native_certified")
+            .and_then(|v| v.as_bool())
+            == Some(false);
     let is_uncertified_violation = status == "uncertified_violation"
         || (explicitly_uncertified
             && (raw_violations > 0
@@ -4215,7 +4220,7 @@ fn mcp_tool_schema(
     serde_json::json!({ "name": name, "description": desc, "inputSchema": schema })
 }
 
-/// Return the MCP `"tools/list"` definitions for the 10 universal `turbo-lean` tools.
+/// Return the MCP `"tools/list"` definitions for the 14 universal `turbo-lean` tools.
 pub fn mcp_tools_list_value() -> serde_json::Value {
     use serde_json::json;
     json!({
@@ -4230,6 +4235,10 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
             mcp_tool_schema("turbo_cluster_status", "Return live multi-backend & federated cluster health, Law 15 optimal route selection, and the Lean C-ABI vs Rust speed audit.", json!({"bench_cabi":{"type":"boolean","default":true}}), &[]),
             mcp_tool_schema("turbo_agent_analytics", "Read or reset the shared `/dev/shm` multi-agent telemetry, token-savings, and declaration bottleneck ledger.", json!({"reset":{"type":"boolean","default":false}}), &[]),
+            mcp_tool_schema("pool.attach", "Attach a git worktree to the shared-RAM Copy-on-Write Zygote pool, warming one shared base worker per (toolchain_policy, base_label) and pre-forking a CoW child.", json!({"worktree":{"type":"string"},"lean_path":{"type":"string"}}), &["worktree"]),
+            mcp_tool_schema("pool.check", "Verify a Lean file or declaration inside an attached worktree via its CoW-forked child with verdict caching bound to (base_label, delta_label, policy_digest).", json!({"worktree":{"type":"string"},"file":{"type":"string"},"decl":{"type":"string"},"timeout_ms":{"type":"integer"}}), &["worktree", "file"]),
+            mcp_tool_schema("pool.stats", "Return live CoW Zygote pool base count, active forks, /proc/<pid>/smaps_rollup shared/private RSS bytes, and p50/p95 warm check latency.", json!({}), &[]),
+            mcp_tool_schema("pool.evict", "Evict a warmed CoW Zygote base or attached worktree (and its associated verdicts) by base_label, delta_label, worktree path, or '*'.", json!({"label":{"type":"string"}}), &["label"]),
         ]
     })
 }
@@ -4261,7 +4270,7 @@ pub fn handle_mcp_jsonrpc_request(
         && std::env::var_os("TURBO_LEAN_DAEMON").is_none()
         && !crate::zygote::daemon_disabled()
         && matches!(req.pointer("/params/name").and_then(|v| v.as_str()),
-            Some("turbo_check_decl" | "turbo_agent_step" | "turbo_try_candidates" | "turbo_auto_close" | "turbo_diagnose_file" | "turbo_audit_spec" | "turbo_fast_check" | "turbo_pr_verify"))
+            Some("turbo_check_decl" | "turbo_agent_step" | "turbo_try_candidates" | "turbo_auto_close" | "turbo_diagnose_file" | "turbo_audit_spec" | "turbo_fast_check" | "turbo_pr_verify" | "pool.attach" | "pool.check" | "pool.stats" | "pool.evict"))
     {
         let result = crate::zygote::forward_mcp_request(req, default_project_dir, cache_dir);
         return Some(result.unwrap_or_else(|error| serde_json::json!({
@@ -4670,6 +4679,101 @@ pub fn handle_mcp_jsonrpc_request(
                     }
                     (get_agent_analytics_report(), false)
                 }
+                "pool.attach" => {
+                    let wt_str = args.get("worktree").and_then(|v| v.as_str()).unwrap_or("");
+                    let lean_path = args.get("lean_path").and_then(|v| v.as_str());
+                    if wt_str.trim().is_empty() {
+                        (
+                            serde_json::json!({
+                                "ok": false,
+                                "status": "error",
+                                "error": "Missing required `worktree` argument"
+                            }),
+                            true,
+                        )
+                    } else {
+                        match crate::zygote::open_store_with_retry(cache_dir).and_then(|store| {
+                            crate::zygote::cow_pool_attach(
+                                &store,
+                                Path::new(wt_str),
+                                lean_path,
+                                &std::collections::HashMap::new(),
+                            )
+                        }) {
+                            Ok(val) => (val, false),
+                            Err(e) => (
+                                serde_json::json!({
+                                    "ok": false,
+                                    "status": "error",
+                                    "worktree": wt_str,
+                                    "error": format!("{e:#}")
+                                }),
+                                true,
+                            ),
+                        }
+                    }
+                }
+                "pool.check" => {
+                    let wt_str = args.get("worktree").and_then(|v| v.as_str()).unwrap_or("");
+                    let file_str = args.get("file").and_then(|v| v.as_str()).unwrap_or("");
+                    let decl = args.get("decl").and_then(|v| v.as_str());
+                    let timeout_ms = args
+                        .get("timeout_ms")
+                        .and_then(|v| v.as_u64())
+                        .or(guarded_timeout);
+                    if wt_str.trim().is_empty() || file_str.trim().is_empty() {
+                        (
+                            serde_json::json!({
+                                "ok": false,
+                                "status": "error",
+                                "error": "Missing required `worktree` or `file` argument"
+                            }),
+                            true,
+                        )
+                    } else {
+                        match crate::zygote::cow_pool_check_lazy(
+                            cache_dir,
+                            Path::new(wt_str),
+                            Path::new(file_str),
+                            decl,
+                            &std::collections::HashMap::new(),
+                            timeout_ms,
+                        ) {
+                            Ok(val) => {
+                                let is_err = val.get("status").and_then(|v| v.as_str())
+                                    == Some("error");
+                                (val, is_err)
+                            }
+                            Err(e) => (
+                                serde_json::json!({
+                                    "ok": false,
+                                    "verified": false,
+                                    "status": "error",
+                                    "worktree": wt_str,
+                                    "file": file_str,
+                                    "error": format!("{e:#}")
+                                }),
+                                true,
+                            ),
+                        }
+                    }
+                }
+                "pool.stats" => (crate::zygote::cow_pool_stats(), false),
+                "pool.evict" => {
+                    let label = args.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                    if label.trim().is_empty() {
+                        (
+                            serde_json::json!({
+                                "ok": false,
+                                "status": "error",
+                                "error": "Missing required `label` argument"
+                            }),
+                            true,
+                        )
+                    } else {
+                        (crate::zygote::cow_pool_evict(label), false)
+                    }
+                }
                 unknown => (
                     serde_json::json!({ "ok": false, "error": format!("Unknown MCP tool `{}`", unknown) }),
                     true,
@@ -4953,7 +5057,7 @@ mod tests {
         assert_eq!(response["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let response = handle_mcp_jsonrpc_request(&list, None, None).unwrap();
-        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(response["result"]["tools"].as_array().unwrap().len(), 14);
     }
 
     #[test]
@@ -4973,7 +5077,7 @@ mod tests {
         assert_eq!(init_resp["result"]["serverInfo"]["name"], "turbo-lean-mcp");
         assert_eq!(init_resp["result"]["serverInfo"]["version"], "0.5.0");
 
-        // 2. Test `tools/list` returns the 10 universal MCP tools
+        // 2. Test `tools/list` returns the 14 universal MCP tools
         let list_req =
             serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
         let list_resp = handle_mcp_jsonrpc_request(&list_req, None, None)
@@ -4981,7 +5085,7 @@ mod tests {
         let tools = list_resp["result"]["tools"]
             .as_array()
             .expect("tools array");
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 14);
         let tool_names: Vec<&str> = tools
             .iter()
             .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -4999,6 +5103,10 @@ mod tests {
                 "turbo_pr_verify",
                 "turbo_cluster_status",
                 "turbo_agent_analytics",
+                "pool.attach",
+                "pool.check",
+                "pool.stats",
+                "pool.evict",
             ]
         );
         assert_eq!(
@@ -5269,7 +5377,7 @@ mod tests {
         fs::create_dir_all(&repo_dir).unwrap();
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -5373,7 +5481,7 @@ mod tests {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
             root.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )
         .unwrap();
         fs::write(
@@ -6664,7 +6772,7 @@ theorem bad_arith_{diag_tag} (n : Nat) : n + 1 = n + 2 := by
         let split = crate::splitter::split_lean_source_fast_no_cone(&src, &[]);
         for sh in &split.shards {
             let shard_key = crate::lake_build::compute_shard_key_with_args(
-                "leanprover/lean4:v4.35.0",
+                "leanprover/lean4:v4.36.0",
                 sh,
                 &[],
                 None,

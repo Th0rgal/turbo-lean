@@ -1720,7 +1720,7 @@ fn kernel_fixture(name: &str) -> Option<AuditSpecFixture> {
         return None;
     }
     let fx = AuditSpecFixture::new(name);
-    fx.write("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+    fx.write("lean-toolchain", "leanprover/lean4:v4.36.0\n");
     fx.write("lakefile.toml", KERNEL_LAKEFILE);
     fx.write("App/Dep.lean", "def depVal : Nat := 3\n");
     fx.write(
@@ -1803,8 +1803,8 @@ fn kernel_mode_catches_obfuscated_bypasses_the_lexical_audit_accepts() {
         .output()
         .unwrap();
     let batch_json = assert_cli_fail_json(&batch, "kernel batch");
-    assert_eq!(batch_json["kernel_audit"]["files"].as_u64(), Some(2));
-    assert_eq!(batch_json["kernel_audit"]["rejected"].as_u64(), Some(1));
+    assert_eq!(batch_json["kernel_audit"]["files"].as_u64(), Some(2), "{batch_json}");
+    assert_eq!(batch_json["kernel_audit"]["rejected"].as_u64(), Some(1), "{batch_json}");
 }
 
 #[test]
@@ -1894,7 +1894,7 @@ fn kernel_mode_ignores_caller_allowlist_env_vars() {
         return;
     }
     let fx = AuditSpecFixture::new("kernel_env_override");
-    fx.write("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+    fx.write("lean-toolchain", "leanprover/lean4:v4.36.0\n");
     fx.write(
         "lakefile.toml",
         "name = \"env_pkg\"\ndefaultTargets = [\"EnvApp\"]\n[[lean_lib]]\nname = \"EnvApp\"\nroots = [\"EnvApp.Bypass\"]\n",

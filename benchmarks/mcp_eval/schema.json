@@ -21,7 +21,7 @@
         "description": "Stable unique id. Ordering of the file is the canonical order."
       },
       "category": {
-        "enum": ["scalar", "adt", "leannative", "minif2f"]
+        "enum": ["scalar", "adt", "turbolean", "minif2f"]
       },
       "difficulty": {
         "enum": ["easy", "medium", "hard"]
