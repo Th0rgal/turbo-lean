@@ -15,6 +15,7 @@ import Lean.Compiler.ExportAttr
 import Lean.Compiler.NoncomputableAttr
 import Lean.Compiler.ModPkgExt
 import Lean.Compiler.LCNF.PhaseExt
+import Lean.Compiler.LCNF.Util
 import Lean.Compiler.LCNF.ToDecl
 import Lean.Compiler.LCNF.Main
 import Lean.Compiler.LCNF.Passes
@@ -81,7 +82,7 @@ def readAllowedAxiomPatterns : IO (List String) := do
     if t.isEmpty then none else some t
 
 /-- Structural alpha/binder-insensitive `Expr` equality modulo `letE` `nondep` flags and binder names/infos
-    (in Lean 4.35, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
+    (in Lean 4.36, `let x := v; b` in a theorem signature elaborates with `nondep := true` in `thmInfo.type`
     and `nondep := false` inside the `sorryAx` motive of an explicit stub). -/
 partial def exprEqModLetNondep : Expr → Expr → Bool
   | .bvar i, .bvar j => i == j
@@ -131,17 +132,134 @@ def canonicalName : Name → String
   | .num .anonymous n => s!"{n}"
   | .num p n => s!"{canonicalName p}.{n}"
 
+/-- Per-environment SCC-safe memo of transitive axioms for imported (`map₁`) constants.
+    Must never be shared across environments or stub predicates. -/
+structure ImportedAxiomMemo where
+  memo : Std.HashMap Name (Array Name) := {}
+
+/-- Direct axiom/dependency edges of `cinfo` matching `Lean.CollectAxioms`.
+    When `skipThmValue` is true, `.thmInfo` proof bodies are not traversed (for validated stubs). -/
+def constAxiomEdges (cinfo : ConstantInfo) (skipThmValue : Bool := false) : Bool × Array Name :=
+  match cinfo with
+  | .axiomInfo v => (true, v.type.getUsedConstants)
+  | .defnInfo v => (false, v.type.getUsedConstants ++ v.value.getUsedConstants)
+  | .thmInfo v =>
+    if skipThmValue then (false, v.type.getUsedConstants)
+    else (false, v.type.getUsedConstants ++ v.value.getUsedConstants)
+  | .opaqueInfo v => (false, v.type.getUsedConstants ++ v.value.getUsedConstants)
+  | .quotInfo _ => (false, #[])
+  | .ctorInfo v => (false, v.type.getUsedConstants)
+  | .recInfo v => (false, v.type.getUsedConstants)
+  | .inductInfo v =>
+    let cs := v.ctors.foldl (init := v.type.getUsedConstants) fun acc ctor => acc.push ctor
+    (false, cs)
+
+/-- Iterative Tarjan SCC computation of transitive axioms over any constant edge function.
+    Every node in a strongly connected component (such as a mutual inductive and its constructors)
+    receives the exact union of axioms reachable from the entire component, preventing
+    cycle-induced axiom omission regardless of traversal entry order. -/
+def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
+    (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
+    Std.HashMap Name (Array Name) := Id.run do
+  let mut memo := initMemo
+  let mut nextIdx : Nat := 0
+  let mut indexMap : Std.HashMap Name Nat := {}
+  let mut lowlink : Std.HashMap Name Nat := {}
+  let mut onStack : Std.HashMap Name Bool := {}
+  let mut tarjanStack : Array Name := #[]
+  let mut nodeEdges : Std.HashMap Name (Bool × Array Name) := {}
+  let mut dfsStack : Array (Name × Array Name × Nat) := #[]
+  for r in roots do
+    if memo.contains r then
+      continue
+    let (rAx, rDeps) := edgesOf r
+    indexMap := indexMap.insert r nextIdx
+    lowlink := lowlink.insert r nextIdx
+    nextIdx := nextIdx + 1
+    onStack := onStack.insert r true
+    tarjanStack := tarjanStack.push r
+    nodeEdges := nodeEdges.insert r (rAx, rDeps)
+    dfsStack := dfsStack.push (r, rDeps, 0)
+    while !dfsStack.isEmpty do
+      let topIdx := dfsStack.size - 1
+      let (v, deps, cursor) := dfsStack[topIdx]!
+      if h : cursor < deps.size then
+        dfsStack := dfsStack.set! topIdx (v, deps, cursor + 1)
+        let w := deps[cursor]
+        if memo.contains w then
+          pure ()
+        else if let some wIdx := indexMap[w]? then
+          if onStack[w]?.getD false then
+            let vLow := lowlink[v]?.getD 0
+            if wIdx < vLow then
+              lowlink := lowlink.insert v wIdx
+        else
+          let (wAx, wDeps) := edgesOf w
+          indexMap := indexMap.insert w nextIdx
+          lowlink := lowlink.insert w nextIdx
+          nextIdx := nextIdx + 1
+          onStack := onStack.insert w true
+          tarjanStack := tarjanStack.push w
+          nodeEdges := nodeEdges.insert w (wAx, wDeps)
+          dfsStack := dfsStack.push (w, wDeps, 0)
+      else
+        dfsStack := dfsStack.pop
+        let vLow := lowlink[v]?.getD 0
+        if !dfsStack.isEmpty then
+          let p := dfsStack.back!.1
+          let pLow := lowlink[p]?.getD 0
+          if vLow < pLow then
+            lowlink := lowlink.insert p vLow
+        if vLow == indexMap[v]?.getD (nextIdx + 1) then
+          let mut sccNodes : Array Name := #[]
+          while !tarjanStack.isEmpty do
+            let u := tarjanStack.back!
+            tarjanStack := tarjanStack.pop
+            onStack := onStack.insert u false
+            sccNodes := sccNodes.push u
+            if u == v then
+              break
+          let mut axSet : Std.HashSet Name := {}
+          for u in sccNodes do
+            let (uAx, uDeps) := nodeEdges[u]?.getD (false, #[])
+            if uAx then
+              axSet := axSet.insert u
+            for d in uDeps do
+              if let some dAxs := memo[d]? then
+                for ax in dAxs do
+                  axSet := axSet.insert ax
+          let sccAxioms := (axSet.fold (init := #[]) (·.push ·)).qsort Name.lt
+          for u in sccNodes do
+            memo := memo.insert u sccAxioms
+            nodeEdges := nodeEdges.erase u
+  return memo
+
+/-- SCC-safe transitive axiom computation restricted strictly to imported (`map₁`) constants. -/
+def collectImportedAxiomsTarjan (env : Environment)
+    (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
+    Std.HashMap Name (Array Name) :=
+  let edgesOf (c : Name) : Bool × Array Name :=
+    match env.constants.map₁[c]? with
+    | none => (false, #[])
+    | some cinfo => constAxiomEdges cinfo false
+  collectAxiomsTarjan edgesOf initMemo roots
+
 /-- Collect transitive kernel axioms reachable from `rootName` in `afterEnv`,
+    reusing/updating an SCC-safe `importedMemo` for imported (`map₁`) constants,
     without traversing into the stubbed proof bodies (`v.value`) of `.thmInfo` declarations
     that were already present in `beforeMap` or that `opaqueStub` marks opaque. -/
-def collectDeclAxioms (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment) (rootName : Name)
+def collectDeclAxiomsWithState (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment)
+    (rootName : Name) (importedMemo : Std.HashMap Name (Array Name))
     (opaqueStub : Name → Bool := fun _ => false)
-    (localModIdx? : Option ModuleIdx := none) : Array Name := Id.run do
+    (localModIdx? : Option ModuleIdx := none) : Array Name × Std.HashMap Name (Array Name) := Id.run do
   let afterMap := afterEnv.constants.map₂
+  let mut memo := importedMemo
   let mut todo : Array Name := #[rootName]
   let mut visited : Std.HashMap Name Bool := {}
   let mut axioms : Array Name := #[]
   let mut axiomSeen : Std.HashMap Name Bool := {}
+  let mut impRoots : Array Name := #[]
+  let mut impRootSeen : Std.HashSet Name := {}
   while !todo.isEmpty do
     let curr := todo.back!
     todo := todo.pop
@@ -215,13 +333,44 @@ def collectDeclAxioms (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : 
           for c in tv.type.getUsedConstants do
             if !(visited[c]?.getD false) then
               todo := todo.push c
-      else
-        let impAxioms : Array Name := Id.run ((Lean.collectAxioms curr : ReaderT Environment Id (Array Name)).run afterEnv)
+      else if let some cached := memo[curr]? then
+        for ax in cached do
+          if !(axiomSeen[ax]?.getD false) then
+            axiomSeen := axiomSeen.insert ax true
+            axioms := axioms.push ax
+      else if !impRootSeen.contains curr then
+        impRootSeen := impRootSeen.insert curr
+        impRoots := impRoots.push curr
+  if !impRoots.isEmpty then
+    memo := collectImportedAxiomsTarjan afterEnv memo impRoots
+    for curr in impRoots do
+      if let some impAxioms := memo[curr]? then
         for ax in impAxioms do
           if !(axiomSeen[ax]?.getD false) then
             axiomSeen := axiomSeen.insert ax true
             axioms := axioms.push ax
-  return axioms
+  return (axioms, memo)
+
+def collectDeclAxiomsIO (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment) (rootName : Name)
+    (opaqueStub : Name → Bool := fun _ => false)
+    (localModIdx? : Option ModuleIdx := none)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Array Name) := do
+  match importedMemoRef? with
+  | some ref =>
+    let st ← ref.get
+    let (axs, memo') := collectDeclAxiomsWithState beforeMap afterEnv rootName st.memo opaqueStub localModIdx?
+    ref.set { memo := memo' }
+    return axs
+  | none =>
+    return (collectDeclAxiomsWithState beforeMap afterEnv rootName {} opaqueStub localModIdx?).1
+
+/-- Collect transitive kernel axioms reachable from `rootName` in `afterEnv`,
+    without traversing into the stubbed proof bodies (`v.value`) of `.thmInfo` declarations
+    that were already present in `beforeMap` or that `opaqueStub` marks opaque. -/
+def collectDeclAxioms (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment) (rootName : Name)
+    (opaqueStub : Name → Bool := fun _ => false)
+    (localModIdx? : Option ModuleIdx := none) : Array Name :=
+  (collectDeclAxiomsWithState beforeMap afterEnv rootName {} opaqueStub localModIdx?).1
 
 section RecAudit
 open Meta
@@ -255,12 +404,13 @@ def checkRecAuditThmDecl (patterns : List String) (levelParams : List Name) (typ
     (localAxioms : Array Name := #[])
     (opaqueStub : Name → Bool := fun _ => false)
     (allowSorry : Bool := false)
-    (localModIdx? : Option ModuleIdx := none) : MetaM Unit := do
+    (localModIdx? : Option ModuleIdx := none)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : MetaM Unit := do
   let sorryAxName := Name.mkSimple ("sor" ++ "ryAx")
   let name ← mkFreshUserName `_recAuditThm
   addDecl (.thmDecl { name, levelParams, type, value })
   let env ← getEnv
-  let axs := collectDeclAxioms {} env name opaqueStub localModIdx?
+  let axs ← collectDeclAxiomsIO {} env name opaqueStub localModIdx? importedMemoRef?
   unless axs.all (fun ax =>
       localAxioms.contains ax || isAllowedAxiom patterns ax || (allowSorry && ax == sorryAxName)) do
     throwError "disallowed axiom in recursion proof"
@@ -268,12 +418,13 @@ def checkRecAuditThmDecl (patterns : List String) (levelParams : List Name) (typ
 def checkRecAuditDefEqKernel (patterns : List String) (levelParams : List Name) (lhs rhs : Expr)
     (opaqueStub : Name → Bool := fun _ => false)
     (allowSorry : Bool := false)
-    (localModIdx? : Option ModuleIdx := none) : MetaM Unit := do
+    (localModIdx? : Option ModuleIdx := none)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : MetaM Unit := do
   let goal ← Meta.mkEq lhs rhs
   let proof ← Meta.mkFreshExprSyntheticOpaqueMVar goal
   Meta.withTransparency .all <| withOptions (Meta.smartUnfolding.set · false) proof.mvarId!.refl
   let proof ← instantiateMVars proof
-  checkRecAuditThmDecl patterns levelParams goal proof #[] opaqueStub allowSorry localModIdx?
+  checkRecAuditThmDecl patterns levelParams goal proof #[] opaqueStub allowSorry localModIdx? importedMemoRef?
 
 def unfoldCliqueAuxThms (fresh : Array Name) (e : Expr) : CoreM Expr := withoutExporting do
   let env ← getEnv
@@ -324,7 +475,8 @@ def reconstructStructuralClique (preDefs : Array PreDefinition) (perms : FixedPa
 def checkStructuralClique (patterns : List String) (peers : Array Name) (fresh : Array Name) (defs : Array PreDefinition)
     (opaqueStub : Name → Bool := fun _ => false)
     (allowSorry : Bool := false)
-    (localModIdx? : Option ModuleIdx := none) : MetaM Bool := do
+    (localModIdx? : Option ModuleIdx := none)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : MetaM Bool := do
   try
     withoutModifyingEnv do
       let defs ← withoutModifyingEnv do
@@ -361,7 +513,7 @@ def checkStructuralClique (patterns : List String) (peers : Array Name) (fresh :
               withoutModifyingEnv do
                 for i in [:peers.size] do
                   let ci ← getConstInfoDefn peers[i]!
-                  checkRecAuditDefEqKernel patterns ci.levelParams ci.value result[i]! opaqueStub allowSorry localModIdx?
+                  checkRecAuditDefEqKernel patterns ci.levelParams ci.value result[i]! opaqueStub allowSorry localModIdx? importedMemoRef?
               return true
           catch _ => pure ()
         return false
@@ -491,7 +643,8 @@ def declMatchesAuditScope (env : Environment) (beforeMap : Lean.PHashMap Name Co
 def checkWFClique (patterns : List String) (beforeMap : Lean.PHashMap Name ConstantInfo) (modIdx? : Option ModuleIdx)
     (peers : Array Name) (fresh : Array Name) (defs : Array PreDefinition)
     (opaqueStub : Name → Bool := fun _ => false)
-    (allowSorry : Bool := false) : MetaM Bool := do
+    (allowSorry : Bool := false)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : MetaM Bool := do
   try
     withoutModifyingEnv do
       let defs ← defs.mapM fun d => return { d with value := (← WF.floatRecApp d.value) }
@@ -525,7 +678,7 @@ def checkWFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
       let nonRecCi ← getConstInfoDefn nonRecName
       unless nonRecCi.safety == .safe && nonRecCi.levelParams == defs[0]!.levelParams do
         return false
-      checkRecAuditDefEqKernel patterns nonRecCi.levelParams nonRecCi.type unaryPreDef.type opaqueStub allowSorry modIdx?
+      checkRecAuditDefEqKernel patterns nonRecCi.levelParams nonRecCi.type unaryPreDef.type opaqueStub allowSorry modIdx? importedMemoRef?
       if nonRecName != peers[0]! then
         let freshUnary ← mkFreshUserName `_recAuditUnary
         let expectedDefs ← WF.preDefsFromUnaryNonRec perms argsPacker
@@ -535,7 +688,7 @@ def checkWFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
           let ci ← getConstInfoDefn peers[i]!
           let expectedVal := expectedDefs[i]!.value.replace fun sub =>
             if sub.isConstOf freshUnary then some (.const nonRecName sub.constLevels!) else none
-          checkRecAuditDefEqKernel patterns ci.levelParams ci.value expectedVal opaqueStub allowSorry modIdx?
+          checkRecAuditDefEqKernel patterns ci.levelParams ci.value expectedVal opaqueStub allowSorry modIdx? importedMemoRef?
       let (_, wfPreprocessProof) ← withoutModifyingEnv do
         addAsAxiom unaryPreDef
         let r ← WF.preprocess unaryPreDef.value
@@ -583,7 +736,7 @@ def checkWFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
             let allVars := #[g] ++ fixedArgs ++ #[x]
             let thmType ← Meta.mkForallFVars allVars eqOpen
             let thmVal ← Meta.mkLambdaFVars allVars openProof
-            checkRecAuditThmDecl patterns nonRecCi.levelParams thmType thmVal #[] opaqueStub allowSorry modIdx?
+            checkRecAuditThmDecl patterns nonRecCi.levelParams thmType thmVal #[] opaqueStub allowSorry modIdx? importedMemoRef?
             Meta.lambdaTelescope unaryPreDef.value fun uxs ubody => do
               addAsAxiom unaryPreDef
               let pStep ← wfPreprocessProof.addExtraArgs uxs
@@ -596,7 +749,7 @@ def checkWFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
                   instantiateMVars m
               let rawThmType ← Meta.mkForallFVars uxs rawEq
               let rawThmVal ← Meta.mkLambdaFVars uxs rawProof
-              checkRecAuditThmDecl patterns nonRecCi.levelParams rawThmType rawThmVal #[unaryPreDef.declName] opaqueStub allowSorry modIdx?
+              checkRecAuditThmDecl patterns nonRecCi.levelParams rawThmType rawThmVal #[unaryPreDef.declName] opaqueStub allowSorry modIdx? importedMemoRef?
             return true
   catch _ =>
     return false
@@ -604,7 +757,8 @@ def checkWFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
 def checkPFClique (patterns : List String) (beforeMap : Lean.PHashMap Name ConstantInfo) (modIdx? : Option ModuleIdx)
     (peers : Array Name) (fresh : Array Name) (defs : Array PreDefinition)
     (opaqueStub : Name → Bool := fun _ => false)
-    (allowSorry : Bool := false) : MetaM Bool := do
+    (allowSorry : Bool := false)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : MetaM Bool := do
   try
     withoutModifyingEnv do
       let defs ← withoutModifyingEnv do
@@ -635,7 +789,7 @@ def checkPFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
         let types ← defs.mapIdxM (perms.perms[·]!.instantiateForall ·.type fixedArgs)
         let packedType ← PProdN.pack 0 types
         let expectedNonRecType ← Meta.mkForallFVars fixedArgs packedType
-        checkRecAuditDefEqKernel patterns nonRecCi.levelParams nonRecCi.type expectedNonRecType opaqueStub allowSorry modIdx?
+        checkRecAuditDefEqKernel patterns nonRecCi.levelParams nonRecCi.type expectedNonRecType opaqueStub allowSorry modIdx? importedMemoRef?
         if nonRecName != peers[0]! then
           for fidx in [:peers.size] do
             let ci ← getConstInfoDefn peers[fidx]!
@@ -647,7 +801,7 @@ def checkPFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
               let val := PProdN.proj peers.size fidx packedType val
               let val := mkAppN val varying
               Meta.mkLambdaFVars (etaReduce := true) params val
-            checkRecAuditDefEqKernel patterns ci.levelParams ci.value expectedWrapper opaqueStub allowSorry modIdx?
+            checkRecAuditDefEqKernel patterns ci.levelParams ci.value expectedWrapper opaqueStub allowSorry modIdx? importedMemoRef?
         let expectedFs ← withoutExporting do defs.mapIdxM fun funIdx preDef => do
           let body ← perms.perms[funIdx]!.instantiateLambda preDef.value fixedArgs
           Meta.withLocalDeclD (← mkFreshUserName `f) packedType fun f => do
@@ -675,7 +829,7 @@ def checkPFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
         let proof ← instantiateMVars proof
         let thmType ← Meta.mkForallFVars fixedArgs eqF
         let thmVal ← Meta.mkLambdaFVars fixedArgs proof
-        checkRecAuditThmDecl patterns nonRecCi.levelParams thmType thmVal #[] opaqueStub allowSorry modIdx?
+        checkRecAuditThmDecl patterns nonRecCi.levelParams thmType thmVal #[] opaqueStub allowSorry modIdx? importedMemoRef?
         return true
   catch _ =>
     return false
@@ -683,7 +837,8 @@ def checkPFClique (patterns : List String) (beforeMap : Lean.PHashMap Name Const
 def checkRecursionCliqueMeta (patterns : List String) (beforeMap : Lean.PHashMap Name ConstantInfo)
     (modIdx? : Option ModuleIdx) (peers : Array Name)
     (opaqueStub : Name → Bool := fun _ => false)
-    (allowSorry : Bool := false) : MetaM Bool := withoutExporting do
+    (allowSorry : Bool := false)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : MetaM Bool := withoutExporting do
   let fresh ← peers.mapM fun _ => mkFreshUserName `_recAuditPeer
   let rename (e : Expr) : Expr := e.replace fun sub => do
     let .const n us := sub | none
@@ -702,9 +857,9 @@ def checkRecursionCliqueMeta (patterns : List String) (beforeMap : Lean.PHashMap
         return .continue
     defs := defs.push { (default : PreDefinition) with
       declName := fresh[i]!, type := ci.type, value := val, levelParams := ci.levelParams }
-  if (← checkStructuralClique patterns peers fresh defs opaqueStub allowSorry modIdx?) then return true
-  if (← checkWFClique patterns beforeMap modIdx? peers fresh defs opaqueStub allowSorry) then return true
-  if (← checkPFClique patterns beforeMap modIdx? peers fresh defs opaqueStub allowSorry) then return true
+  if (← checkStructuralClique patterns peers fresh defs opaqueStub allowSorry modIdx? importedMemoRef?) then return true
+  if (← checkWFClique patterns beforeMap modIdx? peers fresh defs opaqueStub allowSorry importedMemoRef?) then return true
+  if (← checkPFClique patterns beforeMap modIdx? peers fresh defs opaqueStub allowSorry importedMemoRef?) then return true
   return false
 
 partial def isCompilerPartialRecDefn (env : Environment) (hydratedEnvRef : IO.Ref (Option Environment))
@@ -713,7 +868,8 @@ partial def isCompilerPartialRecDefn (env : Environment) (hydratedEnvRef : IO.Re
     (modIdx? : Option ModuleIdx) (cinfo : ConstantInfo)
     (visiting : Array (Option ModuleIdx × Name) := #[])
     (opaqueStub : Name → Bool := fun _ => false)
-    (allowSorry : Bool := false) : IO Bool := do
+    (allowSorry : Bool := false)
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO Bool := do
   let .defnInfo dVal := cinfo | return false
   if dVal.safety != .partial ||
      dVal.all.isEmpty ||
@@ -780,7 +936,7 @@ partial def isCompilerPartialRecDefn (env : Environment) (hydratedEnvRef : IO.Re
           let refBeforeMap := if refScope?.isSome then ({} : Lean.PHashMap Name ConstantInfo) else beforeMap
           let refStub := if refScope? == modIdx? then opaqueStub else fun _ => false
           let refAllowSorry := if refScope? == modIdx? then allowSorry else false
-          unless (← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns refBeforeMap refScope? refCi nextVisiting refStub refAllowSorry) do
+          unless (← isCompilerPartialRecDefn env hydratedEnvRef cliqueCacheRef patterns refBeforeMap refScope? refCi nextVisiting refStub refAllowSorry importedMemoRef?) do
             return (← recordResult false)
   let hydratedEnv ← match ← hydratedEnvRef.get with
     | some hEnv => pure hEnv
@@ -790,7 +946,7 @@ partial def isCompilerPartialRecDefn (env : Environment) (hydratedEnvRef : IO.Re
       pure hEnv
   let opts := maxHeartbeats.set {} 8000000
   let ok ← try
-    let (res, _) ← (Meta.MetaM.run' (withCurrHeartbeats <| checkRecursionCliqueMeta patterns beforeMap modIdx? peers opaqueStub allowSorry)).toIO
+    let (res, _) ← (Meta.MetaM.run' (withCurrHeartbeats <| checkRecursionCliqueMeta patterns beforeMap modIdx? peers opaqueStub allowSorry importedMemoRef?)).toIO
       { fileName := "<recursion-audit>", fileMap := default, options := opts,
         maxRecDepth := 100000, maxHeartbeats := Core.getMaxHeartbeats opts }
       { env := hydratedEnv }
@@ -1018,6 +1174,26 @@ def collectTargetTransitiveAxioms (env : Environment) (targets : List String)
     return none
   return some (out.qsort (· < ·)).toList
 
+/-- Structural check that `(c, implName)` is the exact `ctorIdx` / `ctorIdx._impl` pair
+    auto-derived by Lean v4.36's `Lean.Meta.Constructions.CtorIdx`; shared with
+    `TurboLean.StatementHash` so `pr-verify` and worker kernel audits enforce identical rules. -/
+def isDerivedCtorIdxCore (env : Environment) (c implName : Name) : Bool :=
+  TurboLean.StatementHash.isDerivedCtorIdxCore env c implName
+
+/-- The `implemented_by` half of the pair Lean v4.36 auto-derives for an inductive's
+    `ctorIdx` (`Lean.Meta.Constructions.CtorIdx`): `c` and `tgt = c._impl` match the
+    exact compiler-synthesized shape (`isDerivedCtorIdxCore`). The audits apply this
+    exemption to the `implemented_by` conjunct of the bridge check only; an `@[extern]`
+    on a derived `ctorIdx` still violates. -/
+def isDerivedCtorIdxImplPair (env : Environment) (c tgt : Name) : Bool :=
+  TurboLean.StatementHash.isDerivedCtorIdxImplPair env c tgt
+
+/-- The unsafe `_impl` half of the same derived pair: `n = c._impl` matches
+    `isDerivedCtorIdxCore` and `c`'s `implemented_by` points back at exactly `n`
+    (the pair direction). A free-standing `c._impl` that `c` never names is not admitted. -/
+def isDerivedCtorIdxImplDecl (env : Environment) (n : Name) : Bool :=
+  TurboLean.StatementHash.isDerivedCtorIdxImplDecl env n
+
 /-- In-kernel soundness gate auditing all newly added declarations in `afterEnv.constants.map₂`
     (relative to `beforeEnv.constants.map₂`) for unapproved axioms, compiler-trusted evaluation,
     extern/implemented_by bypasses, nested inductives (sea-monster risk), and prior-environment tampering. -/
@@ -1045,23 +1221,33 @@ def auditNewKernelDecls
   let orderedNewDecls := newDecls.reverse
   let hydratedEnvRef ← IO.mkRef (none : Option Environment)
   let cliqueCacheRef ← IO.mkRef ({} : Std.HashMap (Option ModuleIdx × Name) Bool)
+  let hasOutlineMods := afterEnv.header.moduleNames.any (fun m => m.toString.startsWith "_TurboOutline_")
+  let importedAxiomMemoRef? ←
+    if hasOutlineMods then pure none
+    else pure (some (← IO.mkRef ({} : ImportedAxiomMemo)))
   for (name, cinfo) in orderedNewDecls do
-    if cinfo.isUnsafe then
+    -- Lean v4.36 derived-`ctorIdx` exemption, held once above: the unsafe `_impl` half is
+    -- admitted only with its pair direction (see `isDerivedCtorIdxImplDecl`).
+    if cinfo.isUnsafe && !isDerivedCtorIdxImplDecl afterEnv name then
       violations := violations ++ [s!"[TurboLean.KernelGate] {unsfTag} declaration `{name}` is forbidden"]
     if (cinfo.isPartial || (Lean.Compiler.isUnsafeRecName? name).isSome) &&
-       !(← isCompilerPartialRecDefn afterEnv hydratedEnvRef cliqueCacheRef patterns beforeMap none cinfo #[] stubExempt allowSorry) then
+       !(← isCompilerPartialRecDefn afterEnv hydratedEnvRef cliqueCacheRef patterns beforeMap none cinfo #[] stubExempt allowSorry importedAxiomMemoRef?) then
       violations := violations ++ [s!"[TurboLean.KernelGate] forged or unpaired _unsafe_rec/partial declaration `{name}` is forbidden"]
     let isNestedInd := match cinfo with
       | .inductInfo iVal => iVal.isNested
       | _ => false
     if isNestedInd then
       violations := violations ++ [s!"[TurboLean.KernelGate] nested inductive type `{name}` (sea-monster risk) is forbidden in theorem shards"]
-    if Lean.isExtern afterEnv name || (Lean.Compiler.getImplementedBy? afterEnv name).isSome then
+    -- Lean v4.36 derived-`ctorIdx` exemption (`isDerivedCtorIdxImplPair`), applied to the
+    -- `implemented_by` conjunct only: an `@[extern]` on a derived `ctorIdx` still violates.
+    if Lean.isExtern afterEnv name ||
+       (Lean.Compiler.getImplementedBy? afterEnv name).any
+         (fun tgt => !isDerivedCtorIdxImplPair afterEnv name tgt) then
       violations := violations ++ [s!"[TurboLean.KernelGate] extern/implemented_by bypass on `{name}` is forbidden"]
     let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
     if csimpSt.thmNames.contains name || csimpSt.map.contains name then
       violations := violations ++ [s!"[TurboLean.KernelGate] csimp replacement bypass on `{name}` is forbidden"]
-    let axs := collectDeclAxioms beforeMap afterEnv name stubExempt
+    let axs ← collectDeclAxiomsIO beforeMap afterEnv name stubExempt none importedAxiomMemoRef?
     for ax in axs do
       if !isAllowedAxiom patterns ax then
         if !(stubExempt name && ax == sorryAxName) then

@@ -49,7 +49,7 @@ from pathlib import Path
 SCHEMA_VERSION = 1
 CORPUS_ID = "h2-mcp-2-obligations"
 OBLIGATION_COUNT = 60
-CATEGORIES = ("scalar", "adt", "leannative", "minif2f")
+CATEGORIES = ("scalar", "adt", "turbolean", "minif2f")
 DIFFICULTIES = ("easy", "medium", "hard")
 ERROR_PATTERNS = (
     "omega", "arith", "simp", "rw", "adt", "cases",
@@ -609,8 +609,8 @@ def _source_ok(src, oid: str, errors: list[str], *, check_disk: bool = True) -> 
         path = src.get("path")
         line = src.get("line")
         commit = src.get("commit")
-        if not isinstance(path, str) or not path.startswith("lean/LeanNative/") or not path.endswith(".lean"):
-            errors.append(f"{oid}: repo_theorem path must be a .lean file under lean/LeanNative/")
+        if not isinstance(path, str) or not path.startswith("lean/TurboLean/") or not path.endswith(".lean"):
+            errors.append(f"{oid}: repo_theorem path must be a .lean file under lean/TurboLean/")
         elif check_disk:
             full = repo_root() / path
             if not full.is_file():
@@ -1864,13 +1864,13 @@ def run_self_test() -> int:
     # --- Adversarial test 1: Corpus fidelity, git source-check & schema strictness ---
     if _in_git_repo(repo_root()):
         bad_stmt_doc = _deep_copy(doc)
-        bad_stmt_doc["obligations"][9]["statement"] = "theorem sar_bv_eq_u64 (x y : UInt64) : x = x"
+        bad_stmt_doc["obligations"][9]["statement"] = f"theorem {bad_stmt_doc['obligations'][9]['name']} : True"
         errs = validate_corpus(bad_stmt_doc, check_files=True, check_git=True)
         _assert(any("statement does not match git show" in e for e in errs),
                 f"git source-check must reject tampered statement, got {errs}", failures)
 
         bad_ns_doc = _deep_copy(doc)
-        bad_ns_doc["obligations"][0]["namespace"] = "LeanNative"
+        bad_ns_doc["obligations"][0]["namespace"] = "WrongNamespace"
         errs = validate_corpus(bad_ns_doc, check_files=True, check_git=True)
         _assert(any("namespace" in e and "does not match enclosing namespace" in e for e in errs),
                 f"git source-check must reject wrong namespace, got {errs}", failures)
@@ -2138,14 +2138,14 @@ def run_self_test() -> int:
     _assert(ac_escape["passed"] is False and ac_escape["sound"] is False,
             "of_reduce_nat escape must fail soundness in auto-close parser", failures)
     _assert(
-        _resolve_full_decl_name("LeanNative.Semantics.ScalarExprEquiv", "ScalarExprEquiv.refl")
-        == "LeanNative.Semantics.ScalarExprEquiv.refl",
+        _resolve_full_decl_name("TurboLean.FastCheckCore.Word256", "Word256.ext")
+        == "TurboLean.FastCheckCore.Word256.ext",
         "namespace/name overlap must not double segment",
         failures,
     )
     _assert(
-        _resolve_full_decl_name("LeanNative.Proofs", "uint64_mul_two")
-        == "LeanNative.Proofs.uint64_mul_two",
+        _resolve_full_decl_name("TurboLean.Proofs", "cas_proof_replay_sound_bridge")
+        == "TurboLean.Proofs.cas_proof_replay_sound_bridge",
         "ordinary namespace/name join",
         failures,
     )

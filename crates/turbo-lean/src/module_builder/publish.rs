@@ -13,6 +13,8 @@ pub struct NativeBuildReport {
     #[serde(default)]
     pub cone_source_paths: Vec<PathBuf>,
     pub bwrap_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transitive_csimp_posture_digest: Option<String>,
     #[serde(skip)]
     pub staged_target_paths: Vec<PathBuf>,
 }
@@ -474,14 +476,16 @@ pub(crate) fn compile_overlay_modules_direct(
     fs::create_dir_all(&overlay_lib_dir)?;
     fs::create_dir_all(&overlay_ir_dir)?;
     let dirty_set: HashSet<&str> = dirty_mods.iter().map(String::as_str).collect();
+    let dag_top_roots: HashSet<&str> = dag
+        .nodes
+        .keys()
+        .filter_map(|m| m.split('.').next())
+        .collect();
     let mut overlay_dag = dag.clone();
-    for (mod_name, orig_node) in &dag.nodes {
-        if dirty_set.contains(mod_name.as_str()) {
-            continue;
-        }
+    let seed_olean_into_overlay = |mod_name: &str, src_olean: &Path| -> Result<PathBuf> {
         let rel_slash = module_name_to_rel_slash(mod_name);
         let dst_olean = overlay_lib_dir.join(format!("{rel_slash}.olean"));
-        for (_, src_art) in olean_artifact_paths(&orig_node.olean_path) {
+        for (_, src_art) in olean_artifact_paths(src_olean) {
             if src_art.is_file() {
                 let Some(file_name) = src_art.file_name() else {
                     continue;
@@ -498,6 +502,28 @@ pub(crate) fn compile_overlay_modules_direct(
                 }
             }
         }
+        Ok(dst_olean)
+    };
+    for (mod_name, orig_node) in &dag.nodes {
+        // Seed any sibling `external_olean_deps` sharing a top-level package root with `dag.nodes`
+        // (e.g. `DepPkg.Z` when `DepPkg.A` is in `dag.nodes`) so creating `overlay_lib_dir/DepPkg/`
+        // never shadows those sibling `.olean`s under Lean's package-root `findOLean` rule.
+        for (ext_mod, ext_path) in &orig_node.external_olean_deps {
+            if ext_mod
+                .split('.')
+                .next()
+                .is_some_and(|root| dag_top_roots.contains(root))
+                && !dag.nodes.contains_key(ext_mod)
+                && ext_path.is_file()
+            {
+                let _ = seed_olean_into_overlay(ext_mod, ext_path)?;
+            }
+        }
+        if dirty_set.contains(mod_name.as_str()) {
+            continue;
+        }
+        let rel_slash = module_name_to_rel_slash(mod_name);
+        let dst_olean = seed_olean_into_overlay(mod_name, &orig_node.olean_path)?;
         let mut seeded_node = orig_node.clone();
         seeded_node.pkg_root = overlay_root.to_path_buf();
         seeded_node.olean_path = dst_olean;
@@ -723,6 +749,7 @@ pub(super) fn wipe_existing_module_artifacts(node: &ModuleNode) {
 }
 
 pub(super) fn wipe_existing_module_artifacts_opts(node: &ModuleNode, preserve_c_obj: bool) {
+    clear_search_dir_canonical_memo();
     let srv_path = PathBuf::from(format!("{}.server", node.olean_path.display()));
     let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
     let ir_path = node.olean_path.with_extension("ir");
@@ -866,17 +893,18 @@ pub(super) fn verify_and_hash_artifact_bytes(
     check_existing_sidecar: bool,
     require_hash_file: bool,
 ) -> Result<u64> {
-    if !has_no_symlink_at(artifact_path) || !is_regular_nonempty_file(artifact_path) {
+    let Some(ast_checked) = path_regular_stat_sig_nofollow(artifact_path).filter(|s| s.size > 0)
+    else {
         anyhow::bail!(
             "Artifact `{}` is missing, empty, or a symlink",
             artifact_path.display()
         );
-    }
+    };
     let window = current_memo_window();
-    let art_stat = path_olean_stat_sig(artifact_path);
+    let art_stat = Some(ast_checked);
     let hash_path = PathBuf::from(format!("{}.hash", artifact_path.display()));
     let sidecar_stat = if check_existing_sidecar {
-        path_olean_stat_sig(&hash_path)
+        path_regular_stat_sig_nofollow(&hash_path)
     } else {
         None
     };
@@ -898,17 +926,62 @@ pub(super) fn verify_and_hash_artifact_bytes(
             }
         }
     }
+    let is_olean = artifact_path.extension().and_then(|s| s.to_str()) == Some("olean");
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active();
     let read_started_ns = crate::zygote::wall_clock_ns();
-    let (fd_pre, bytes, fd_post) = read_regular_file_bound_stat(artifact_path)?;
-    if artifact_path.extension().and_then(|s| s.to_str()) == Some("olean")
-        && (bytes.len() < 32 || !bytes.starts_with(b"olean"))
-    {
-        anyhow::bail!(
-            "Artifact `{}` lacks valid Lean 4 .olean header magic",
-            artifact_path.display()
-        );
-    }
-    let actual_h = lake_hash_bytes(&bytes);
+    // Consult unified per-file hash cache (`file_hash_v1` + in-process memo) before reading the
+    // full artifact bytes so warm checks skip re-reading 80+ MB of `.olean` / `.ilean` files.
+    let (actual_h, fd_stable, fd_post_opt) = if let Some(ast) = art_stat {
+        if let Some(cached) = lookup_cached_artifact_file_hash(artifact_path, ast, false, allow_shm)
+        {
+            if is_olean && !cached.olean_magic_ok {
+                anyhow::bail!(
+                    "Artifact `{}` lacks valid Lean 4 .olean header magic",
+                    artifact_path.display()
+                );
+            }
+            (cached.lake_hash, true, Some(ast))
+        } else {
+            let (fd_pre, bytes, fd_post) = read_regular_file_bound_stat(artifact_path)?;
+            let magic_ok = bytes.len() >= 32 && bytes.starts_with(b"olean");
+            if is_olean && !magic_ok {
+                anyhow::bail!(
+                    "Artifact `{}` lacks valid Lean 4 .olean header magic",
+                    artifact_path.display()
+                );
+            }
+            let lh = lake_hash_bytes(&bytes);
+            if fd_pre == fd_post && fd_pre == ast {
+                if let Some(canon_bytes) = canon_artifact_path_bytes(artifact_path) {
+                    let entry = CachedArtifactFileHash {
+                        canon_path_bytes: canon_bytes,
+                        stat: fd_post,
+                        blake3: *blake3::hash(&bytes).as_bytes(),
+                        lake_hash: lh,
+                        olean_magic_ok: magic_ok,
+                        olean_imports: if is_olean {
+                            parse_olean_binary_imports(&bytes)
+                        } else {
+                            None
+                        },
+                        sample_key: Some(compute_single_file_sample_key_bytes(&bytes)),
+                        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                    };
+                    store_cached_artifact_file_hash(artifact_path, entry, read_started_ns, allow_shm);
+                }
+            }
+            (lh, fd_pre == fd_post, Some(fd_post))
+        }
+    } else {
+        let (fd_pre, bytes, fd_post) = read_regular_file_bound_stat(artifact_path)?;
+        if is_olean && (bytes.len() < 32 || !bytes.starts_with(b"olean")) {
+            anyhow::bail!(
+                "Artifact `{}` lacks valid Lean 4 .olean header magic",
+                artifact_path.display()
+            );
+        }
+        (lake_hash_bytes(&bytes), fd_pre == fd_post, Some(fd_post))
+    };
     let mut sidecar_fd_ok = true;
     if check_existing_sidecar {
         match read_regular_file_bound_stat(&hash_path) {
@@ -942,10 +1015,12 @@ pub(super) fn verify_and_hash_artifact_bytes(
             Err(e) => return Err(e.into()),
         }
     }
-    if fd_pre == fd_post && sidecar_fd_ok {
-        if let Some(post_ast) = path_olean_stat_sig(artifact_path) {
+    if fd_stable && sidecar_fd_ok {
+        if let (Some(fd_post), Some(post_ast)) =
+            (fd_post_opt, path_regular_stat_sig_nofollow(artifact_path))
+        {
             let post_sst = if check_existing_sidecar {
-                path_olean_stat_sig(&hash_path)
+                path_regular_stat_sig_nofollow(&hash_path)
             } else {
                 None
             };
@@ -1055,8 +1130,17 @@ pub(super) fn compute_lake_export_info_opts(
     let srv_path = PathBuf::from(format!("{}.server", olean_path.display()));
     let dep_src_info = match src_opt {
         Some(ref sp) if sp.is_file() => {
-            let raw = fs::read_to_string(sp)?;
-            let hdr = parse_header_info(&raw);
+            let (src_lake_h, hdr) = if let Ok(an) = load_source_analysis_cached(sp) {
+                (an.lake_text_hash, an.header.clone())
+            } else if let Some((s, _, h)) =
+                crate::lake_build::read_source_text_blake3_and_header_cached(sp)
+            {
+                (lake_hash_text(s.as_ref()), h)
+            } else {
+                let s = fs::read_to_string(sp)?;
+                let h = parse_header_info(&s);
+                (lake_hash_text(&s), h)
+            };
             if let Some(ref herr) = hdr.header_error {
                 anyhow::bail!(
                     "Invalid module header in dependency `{}` ({}): {}",
@@ -1065,7 +1149,7 @@ pub(super) fn compute_lake_export_info_opts(
                     herr
                 );
             }
-            Some((sp.clone(), raw, hdr))
+            Some((sp.clone(), src_lake_h, hdr))
         }
         _ => None,
     };
@@ -1088,9 +1172,9 @@ pub(super) fn compute_lake_export_info_opts(
         );
     }
     if !(allow_stale_src_in_dag && is_in_dag) {
-        if let Some((_, ref src_raw, _)) = dep_src_info {
+        if let Some((_, src_lake_h, _)) = dep_src_info {
             if lake_trace_inputs(&tv).is_some() {
-                let expected_src_h = format!("{:016x}", lake_hash_text(src_raw));
+                let expected_src_h = format!("{:016x}", src_lake_h);
                 let src_matched = trace_recorded_src_hash(&tv) == Some(expected_src_h.as_str())
                     || tv
                         .pointer("/inputs/3/1")
@@ -1184,15 +1268,19 @@ pub(super) fn compute_lake_export_info_opts(
             }
         }
     } else {
-        let mut pb_cache = LakeClosureCache::for_project(cfg);
-        let pb_info = prebuilt_olean_export_info(cfg, false, &olean_path, &mut pb_cache)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
+        let pb_info = with_shared_lake_closure_cache(
+            cfg,
+            false,
+            !crate::lake_build::worktree_auto_link_disabled(&cfg.root_pkg.pkg_root),
+            |pb_cache| prebuilt_olean_export_info(cfg, false, &olean_path, pb_cache),
+        )
+        .ok_or_else(|| {
+            anyhow::anyhow!(
                 "Source-less dependency `{}` at {} failed transitive prebuilt trace verification",
                 mod_name,
                 olean_path.display()
             )
-            })?;
+        })?;
         visiting.remove(mod_name);
         memo.insert(memo_key, pb_info);
         return Ok(pb_info);
@@ -1399,13 +1487,40 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     let priv_path = PathBuf::from(format!("{}.private", node.olean_path.display()));
     let ir_path = node.olean_path.with_extension("ir");
     let ir_sig_path = PathBuf::from(format!("{}.sig", ir_path.display()));
-    let (src_raw, src_read_ok) = match fs::read_to_string(&node.src_path) {
-        Ok(s) => (s, true),
-        Err(_) => (String::new(), false),
-    };
-    let src_blake3_matches =
-        src_read_ok && blake3::hash(src_raw.as_bytes()).to_hex().as_str() == node.src_blake3;
-    let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&src_raw));
+    let (src_blake3_matches, hygiene, header, src_h) =
+        if let Ok(an) = load_source_analysis_cached(&node.src_path) {
+            (
+                blake3::Hash::from(an.blake3).to_hex().as_str() == node.src_blake3,
+                an.hygiene.clone(),
+                an.header.clone(),
+                an.lake_text_hash,
+            )
+        } else {
+            let (src_raw_arc, src_b3_opt, cached_hdr_opt, src_read_ok) =
+                match crate::lake_build::read_source_text_blake3_and_header_cached(&node.src_path) {
+                    Some((s, b3, h)) => (s, Some(b3), Some(h), true),
+                    None => match fs::read_to_string(&node.src_path) {
+                        Ok(s) => (std::sync::Arc::from(s), None, None, true),
+                        Err(_) => (std::sync::Arc::from(""), None, None, false),
+                    },
+                };
+            let src_raw: &str = src_raw_arc.as_ref();
+            let b3_ok = src_read_ok
+                && match src_b3_opt.as_deref() {
+                    Some(b3) => b3 == node.src_blake3,
+                    None => blake3::hash(src_raw.as_bytes()).to_hex().as_str() == node.src_blake3,
+                };
+            let hyg = if src_read_ok {
+                load_source_hygiene_cached(&node.src_path).unwrap_or_else(|_| {
+                    splitter::audit_hygiene(&splitter::strip_lean_comments(src_raw))
+                })
+            } else {
+                splitter::HygieneReport::default()
+            };
+            let hdr = cached_hdr_opt.unwrap_or_else(|| parse_header_info(src_raw));
+            let sh = lake_hash_text(src_raw);
+            (b3_ok, hyg, hdr, sh)
+        };
     let sorry_ok = !node.is_root_pkg || !hygiene.has_sorry;
     let axiom_ok = !hygiene.has_axiom
         || !node.is_root_pkg
@@ -1454,7 +1569,6 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
         && mod_companions_res
             .as_ref()
             .is_none_or(|(s, p, rs, r)| s.is_ok() && p.is_ok() && rs.is_ok() && r.is_ok());
-    let header = parse_header_info(&src_raw);
     let mut import_entries = Vec::new();
     let mut dep_trace_fresh = header.header_error.is_none() && header.is_module == node.is_module;
     let mut visiting = HashSet::new();
@@ -1503,7 +1617,6 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
             }
         }
     }
-    let src_h = lake_hash_text(&src_raw);
     let raw_imp_dynlibs = if node.platform_independent == Some(true) {
         Vec::new()
     } else {
@@ -1541,7 +1654,7 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
     let distinct_covered_shard_count = certified_shard_count;
     let expected_interface_digest = nonzero_blake3_u64(&node.src_blake3);
     let actual_interface_digest = if src_blake3_matches {
-        nonzero_blake3_u64(blake3::hash(src_raw.as_bytes()).to_hex().as_str())
+        expected_interface_digest
     } else {
         0
     };
@@ -1758,7 +1871,6 @@ pub(super) fn write_lake_module_hashes_and_trace_with_memo(
                 use std::os::unix::fs::PermissionsExt;
                 f.set_permissions(fs::Permissions::from_mode(0o644))?;
             }
-            f.sync_all()?;
             Ok(())
         })();
         if let Err(e) = write_res {
@@ -2169,9 +2281,13 @@ pub(super) fn build_setup_json(
             .map(|sp| sp.src_path);
         let (is_mod, specs) = match src_opt {
             Some(sp) if sp.is_file() => {
-                let raw = fs::read_to_string(&sp).unwrap_or_default();
-                let hdr = parse_header_info(&raw);
-                (hdr.is_module, hdr.import_specs)
+                if let Ok(an) = load_source_analysis_cached(&sp) {
+                    (an.header.is_module, an.header.import_specs.clone())
+                } else {
+                    let raw = fs::read_to_string(&sp).unwrap_or_default();
+                    let hdr = parse_header_info(&raw);
+                    (hdr.is_module, hdr.import_specs)
+                }
             }
             _ => (
                 PathBuf::from(format!("{}.server", olean_p.display())).is_file(),
@@ -2643,6 +2759,51 @@ pub(super) fn write_file_atomic(dst_p: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically write an ephemeral, rebuildable `.lake/build` sidecar (`.hash`, `.trace`,
+/// `.setup.json`, `.rsp`) via fresh temp file + `0o644` + `fs::rename`, omitting per-file
+/// `fsync`. Never use for durable store state, CAS blobs, SQLite, or `.turbo_verified_sources.json`
+/// manifests (which must continue using `write_file_atomic` with `sync_all()`).
+pub(super) fn write_ephemeral_sidecar_atomic(dst_p: &Path, content: &[u8]) -> Result<()> {
+    if regular_file_matches_bytes_0644(dst_p, content) {
+        return Ok(());
+    }
+    let Some(parent) = dst_p.parent() else {
+        anyhow::bail!("Sidecar destination `{}` has no parent", dst_p.display());
+    };
+    fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let seq = crate::pack::next_tmp_id();
+    let fname = dst_p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("sidecar");
+    let tmp_p = parent.join(format!(".turbo_stage_ephem_{}_{}_{}", pid, seq, fname));
+    let res: Result<()> = (|| {
+        use std::io::Write;
+        let mut f = create_fresh_file(&tmp_p)?;
+        f.write_all(content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_p);
+        return Err(e);
+    }
+    fs::rename(&tmp_p, dst_p).with_context(|| {
+        let _ = fs::remove_file(&tmp_p);
+        format!(
+            "Failed to atomically commit sidecar `{}` -> `{}`",
+            tmp_p.display(),
+            dst_p.display()
+        )
+    })?;
+    Ok(())
+}
+
 pub(super) fn write_rsp_file(rsp_path: &Path, args: &[String]) -> Result<()> {
     let mut body = String::new();
     for arg in args {
@@ -2651,7 +2812,7 @@ pub(super) fn write_rsp_file(rsp_path: &Path, args: &[String]) -> Result<()> {
         body.push_str(&escaped);
         body.push_str("\"\n");
     }
-    write_file_atomic(rsp_path, body.as_bytes())
+    write_ephemeral_sidecar_atomic(rsp_path, body.as_bytes())
 }
 
 pub(super) fn write_native_facet_trace(
@@ -2668,7 +2829,7 @@ pub(super) fn write_native_facet_trace(
         "inputs": inputs,
         "depHash": format!("{:016x}", dep_hash)
     });
-    write_file_atomic(trace_path, &serde_json::to_vec(&trace)?)
+    write_ephemeral_sidecar_atomic(trace_path, &serde_json::to_vec(&trace)?)
 }
 
 pub(super) fn build_module_co_export(cfg: &ProjectConfig, node: &ModuleNode) -> Result<PathBuf> {
@@ -2739,7 +2900,7 @@ pub(super) fn build_module_co_export(cfg: &ProjectConfig, node: &ModuleNode) -> 
     let _ = fs::remove_dir_all(&tmp_dir);
     let co_bytes = co_res?;
     let co_h = lake_hash_bytes(&co_bytes);
-    write_file_atomic(
+    write_ephemeral_sidecar_atomic(
         &PathBuf::from(format!("{}.hash", co_path.display())),
         format!("{:016x}", co_h).as_bytes(),
     )?;
@@ -2988,7 +3149,7 @@ pub(super) fn build_shared_object(
     let _ = fs::remove_dir_all(&tmp_dir);
     let so_bytes = link_res?;
     let so_h = lake_hash_bytes(&so_bytes);
-    write_file_atomic(
+    write_ephemeral_sidecar_atomic(
         &PathBuf::from(format!("{}.hash", so_path.display())),
         format!("{:016x}", so_h).as_bytes(),
     )?;
@@ -3137,6 +3298,9 @@ pub(super) fn acquire_publish_flock_mode(
     exclusive: bool,
     preserve_lake: bool,
 ) -> Result<crate::shm_cache::PublishFlockGuard> {
+    if exclusive {
+        clear_search_dir_canonical_memo();
+    }
     crate::shm_cache::acquire_publish_flock(pkg_root, exclusive, preserve_lake).with_context(|| {
         format!(
             "Failed to acquire publication flock for `{}`",
@@ -3364,6 +3528,7 @@ pub(super) fn publish_module_artifacts_atomic(
         .lock()
         .map_err(|_| anyhow::anyhow!("Module artifact publication mutex poisoned"))?;
     let _flock_guard = acquire_publish_flock(&node.pkg_root, false)?;
+    clear_search_dir_canonical_memo();
     let had_valid_pre_publish_set = validate_materialized_module_artifacts(node, false);
     let dst_srv = PathBuf::from(format!("{}.server", node.olean_path.display()));
     let dst_priv = PathBuf::from(format!("{}.private", node.olean_path.display()));
@@ -3864,6 +4029,9 @@ pub(super) fn resolve_dep_module_visibility_spec(
         })
         .map(|sp| sp.src_path);
     if let Some(sp) = src_opt.filter(|p| p.is_file()) {
+        if let Ok(an) = load_source_analysis_cached(&sp) {
+            return (an.header.is_module, Some(an.header.import_specs.clone()));
+        }
         if let Ok(raw) = fs::read_to_string(&sp) {
             let hdr = parse_header_info(&raw);
             return (hdr.is_module, Some(hdr.import_specs));
@@ -4105,13 +4273,73 @@ pub(super) fn gather_module_dep_digests_and_dynlibs(
     Ok((dep_digests_vec, raw_imp_dynlibs, dynlib_digests))
 }
 
+/// Compute the canonical transitive ancestor `@[csimp]` posture digest for `node` across
+/// both DAG dependencies and external `.olean` dependencies (including transitive external
+/// imports recorded in `active_obs`). Returns `None` when no reachable ancestor carries any
+/// `@[csimp]` / `@[scoped csimp]` entries.
+pub(super) fn compute_dep_csimp_posture_for_node(
+    dag: &ModuleDag,
+    node: &ModuleNode,
+    active_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
+) -> Option<String> {
+    let mut stack: Vec<&str> = node.direct_dag_deps.iter().map(String::as_str).collect();
+    for (ext_m, _) in &node.external_olean_deps {
+        stack.push(ext_m.as_str());
+    }
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut ancestor_map: BTreeMap<String, Vec<crate::kernel::CompiledCsimpObservation>> =
+        BTreeMap::new();
+    let mut any_non_empty = false;
+    while let Some(d) = stack.pop() {
+        if !visited.insert(d) {
+            continue;
+        }
+        if let Some(obs) = active_obs.get(d) {
+            if !obs.entries.is_empty() {
+                any_non_empty = true;
+            }
+            ancestor_map.insert(d.to_string(), obs.entries.clone());
+            for imp in &obs.imports {
+                if !visited.contains(imp.as_str()) {
+                    stack.push(imp.as_str());
+                }
+            }
+        }
+        if let Some(dn) = dag.nodes.get(d) {
+            for dd in &dn.direct_dag_deps {
+                if !visited.contains(dd.as_str()) {
+                    stack.push(dd.as_str());
+                }
+            }
+            for (ext_m, _) in &dn.external_olean_deps {
+                if !visited.contains(ext_m.as_str()) {
+                    stack.push(ext_m.as_str());
+                }
+            }
+        }
+    }
+    if any_non_empty {
+        Some(crate::kernel::compute_transitive_csimp_posture_digest(
+            &node.module_name,
+            &ancestor_map,
+        ))
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_compute_initial_module_action_keys(
+    store: &TurboStore,
     cfg: &ProjectConfig,
     dag: &ModuleDag,
     node: &ModuleNode,
+    trust_domain: &str,
     preserve_project: bool,
     ext_tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
+    ext_csimp_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
     memo_on_disk_digests: &mut HashMap<String, Option<ModuleArtifactTierDigests>>,
+    memo_on_disk_csimp: &mut BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
 ) -> Option<(String, Option<String>)> {
     let (vis_map, is_mod_map) = compute_node_dep_visibility_map(cfg, dag, node);
     let select_dig = |m: &str, tiers: &ModuleArtifactTierDigests| -> String {
@@ -4148,6 +4376,15 @@ pub(super) fn try_compute_initial_module_action_keys(
             computed
         };
         let tiers = tiers_opt?;
+        let dep_full_dig = tiers.full.clone();
+        if !memo_on_disk_csimp.contains_key(cur_dep) {
+            let ck = crate::zygote::csimp_observation_cache_action_key(&dep_full_dig);
+            if let Ok(Some(outs)) = store.get_cached_action(&ck, trust_domain) {
+                if let Ok(Some(obs)) = crate::zygote::read_cached_csimp_posture_blob(store, &outs) {
+                    memo_on_disk_csimp.insert(cur_dep.to_string(), obs);
+                }
+            }
+        }
         dep_digests_map.insert(cur_dep.to_string(), select_dig(cur_dep, &tiers));
         for sub_d in &dep_node.direct_dag_deps {
             if !dep_digests_map.contains_key(sub_d) {
@@ -4173,22 +4410,24 @@ pub(super) fn try_compute_initial_module_action_keys(
             .to_string();
         dynlib_digests.push((tag, blake3::hash(&bytes).to_hex().to_string()));
     }
-    let mod_key = compute_module_cas_key_with_dynlibs(
+    let mut combined_obs = ext_csimp_obs.clone();
+    for (k, v) in memo_on_disk_csimp.iter() {
+        combined_obs.insert(k.clone(), v.clone());
+    }
+    let dep_csimp_posture = compute_dep_csimp_posture_for_node(dag, node, &combined_obs);
+    compute_module_cas_key_pair_with_dynlibs_and_csimp(
         cfg,
         node,
         &dep_digests_vec,
         node.needs_c,
+        !node.needs_c,
         &dynlib_digests,
+        dep_csimp_posture.as_deref(),
     )
-    .ok()?;
-    let fallback_c_key = if !node.needs_c {
-        compute_module_cas_key_with_dynlibs(cfg, node, &dep_digests_vec, true, &dynlib_digests).ok()
-    } else {
-        None
-    };
-    Some((mod_key, fallback_c_key))
+    .ok()
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_module_b_levels(
     store: &TurboStore,
@@ -4200,19 +4439,51 @@ pub(super) fn compute_module_b_levels(
     preserve_project: bool,
     ext_tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
 ) -> HashMap<String, u64> {
+    let empty_ext_csimp = BTreeMap::new();
+    compute_module_b_levels_with_ext_csimp(
+        store,
+        cfg,
+        dag,
+        tainted_elab_host_effect_mods,
+        dependents,
+        trust_domain,
+        preserve_project,
+        ext_tier_digests,
+        &empty_ext_csimp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_module_b_levels_with_ext_csimp(
+    store: &TurboStore,
+    cfg: &ProjectConfig,
+    dag: &ModuleDag,
+    tainted_elab_host_effect_mods: &HashSet<String>,
+    dependents: &BTreeMap<String, Vec<String>>,
+    trust_domain: &str,
+    preserve_project: bool,
+    ext_tier_digests: &HashMap<String, ModuleArtifactTierDigests>,
+    ext_csimp_obs: &BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>,
+) -> HashMap<String, u64> {
     let mut memo_on_disk_digests: HashMap<String, Option<ModuleArtifactTierDigests>> =
         HashMap::new();
+    let mut memo_on_disk_csimp: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
+        BTreeMap::new();
     let mut weights: HashMap<String, u64> = HashMap::with_capacity(dag.nodes.len());
     for (mod_name, node) in &dag.nodes {
         let mut cached_dur: Option<u64> = None;
         if !tainted_elab_host_effect_mods.contains(mod_name) {
             if let Some((mod_key, fallback_c_key)) = try_compute_initial_module_action_keys(
+                store,
                 cfg,
                 dag,
                 node,
+                trust_domain,
                 preserve_project,
                 ext_tier_digests,
+                ext_csimp_obs,
                 &mut memo_on_disk_digests,
+                &mut memo_on_disk_csimp,
             ) {
                 cached_dur = store.get_cached_action_duration_ms(&mod_key, trust_domain);
                 if cached_dur.is_none() {
@@ -4785,6 +5056,94 @@ pub fn build_project_modules_native(
     )
 }
 
+pub(crate) struct NativeBuildHeartbeatCounters {
+    pub(crate) compiled: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) cached: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) total: usize,
+    pub(crate) tainted: usize,
+}
+
+/// Join-on-drop RAII guard for periodic native build progress heartbeats.
+///
+/// Dropping the guard signals the condvar and joins the heartbeat thread immediately so no
+/// orphan thread can outlive the native build scheduler.
+pub(crate) struct NativeBuildHeartbeatGuard {
+    stop_state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl NativeBuildHeartbeatGuard {
+    pub(crate) fn spawn_stderr(
+        interval: std::time::Duration,
+        counters: NativeBuildHeartbeatCounters,
+    ) -> Self {
+        Self::spawn_with_sink(interval, counters, |line| {
+            eprintln!("{line}");
+        })
+    }
+
+    pub(crate) fn spawn_with_sink<F>(
+        interval: std::time::Duration,
+        counters: NativeBuildHeartbeatCounters,
+        mut emit: F,
+    ) -> Self
+    where
+        F: FnMut(String) + Send + 'static,
+    {
+        let stop_state = std::sync::Arc::new((
+            std::sync::Mutex::new(false),
+            std::sync::Condvar::new(),
+        ));
+        let thread_stop = std::sync::Arc::clone(&stop_state);
+        let started = std::time::Instant::now();
+        let handle = std::thread::Builder::new()
+            .name("turbo-lean-heartbeat".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*thread_stop;
+                let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut next_tick = std::time::Instant::now() + interval;
+                loop {
+                    if *stopped {
+                        break;
+                    }
+                    let now = std::time::Instant::now();
+                    if now < next_tick {
+                        let wait_for = next_tick.saturating_duration_since(now);
+                        let (guard, _) = cv
+                            .wait_timeout(stopped, wait_for)
+                            .unwrap_or_else(|e| e.into_inner());
+                        stopped = guard;
+                        continue;
+                    }
+                    let compiled = counters.compiled.load(Ordering::Relaxed);
+                    let cached = counters.cached.load(Ordering::Relaxed);
+                    let elapsed_s = started.elapsed().as_secs();
+                    emit(format!(
+                        "[turbo-lean] native_build_progress: compiled={}/{}, cached={}, tainted={}, elapsed_s={}",
+                        compiled, counters.total, cached, counters.tainted, elapsed_s
+                    ));
+                    next_tick = std::time::Instant::now() + interval;
+                }
+            })
+            .ok();
+        Self { stop_state, handle }
+    }
+}
+
+impl Drop for NativeBuildHeartbeatGuard {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop_state;
+        {
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_project_modules_native_with_options(
     store: &mut TurboStore,
@@ -4798,9 +5157,9 @@ pub(crate) fn build_project_modules_native_with_options(
     emit_lake_sidecars: bool,
     allow_prebuilt_dep_pkgs: bool,
 ) -> Result<NativeBuildReport> {
-    let canon_dir = project_dir
-        .canonicalize()
-        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
+    let canon_dir = canonicalize_dir_cached(project_dir)
+        .unwrap_or_else(|| project_dir.to_path_buf());
     let project_name = canon_dir
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
@@ -4840,6 +5199,7 @@ pub(crate) fn build_project_modules_native_with_options(
         cached_modules: Vec::new(),
         cone_source_paths: dag.nodes.values().map(|n| n.src_path.clone()).collect(),
         bwrap_used: false,
+        transitive_csimp_posture_digest: None,
         staged_target_paths: Vec::new(),
     };
     if dag.nodes.is_empty() {
@@ -4905,7 +5265,7 @@ pub(crate) fn build_project_modules_native_with_options(
             }
         }
     }
-    if unique_ext_paths.len() >= 16 && max_jobs > 1 {
+    if unique_ext_paths.len() >= 2 && max_jobs > 1 {
         let workers = max_jobs.min(8).min(unique_ext_paths.len());
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
         let items_ref = unique_ext_paths.as_slice();
@@ -4962,46 +5322,203 @@ pub(crate) fn build_project_modules_native_with_options(
     }
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
     for node in dag.nodes.values() {
         for (ext_mod, ext_path) in &node.external_olean_deps {
-            if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone()))
-                && !replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
-            {
-                unverified_external_deps.insert(ext_mod.clone());
+            if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
+                if crate::splitter::module_has_allowed_ffi(ext_mod) {
+                    if !replay_batch.is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
+                    {
+                        unverified_external_audit_deps.insert(ext_mod.clone());
+                    }
+                } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
+                {
+                    unverified_external_deps.insert(ext_mod.clone());
+                }
             }
         }
     }
     let ext_digests_ms = t_ext.elapsed().as_millis();
     let t_ext_replay = std::time::Instant::now();
-    let unverified_ext_count = unverified_external_deps.len();
-    if !unverified_external_deps.is_empty() {
-        crate::zygote::kernel_replay_modules_with_zygote(
-            store,
-            &cfg,
-            &unverified_external_deps.into_iter().collect::<Vec<_>>(),
-            &lean_path_env,
-        )
-        .context("External dependency `.olean` failed independent kernel replay")?;
+    // Collect cached external `.olean` `@[csimp]` posture from `TurboStore`, and identify any
+    // external modules whose compiled `@[csimp]` posture is not yet cached.
+    let mut initial_ext_csimp_obs: BTreeMap<
+        String,
+        crate::kernel::CompiledModuleCsimpObservation,
+    > = BTreeMap::new();
+    let mut uncached_ext_csimp_mods: BTreeSet<String> = BTreeSet::new();
+    for (ext_mod, _) in &unique_ext_paths {
+        let cached = olean_digests.get(ext_mod).and_then(|dig| {
+            let ck = crate::zygote::csimp_observation_cache_action_key(dig);
+            store
+                .get_cached_action(&ck, trust_domain)
+                .ok()
+                .flatten()
+                .and_then(|outs| {
+                    crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                        .ok()
+                        .flatten()
+                })
+        });
+        if let Some(obs) = cached {
+            initial_ext_csimp_obs.insert(ext_mod.clone(), obs);
+        } else {
+            uncached_ext_csimp_mods.insert(ext_mod.clone());
+        }
     }
-    let ext_replay_ms = t_ext_replay.elapsed().as_millis();
+    let unverified_ext_count = unverified_external_deps.len() + unverified_external_audit_deps.len();
+    let need_ext_csimp_dump = !uncached_ext_csimp_mods.is_empty() && cfg.lean_bin.is_file();
+    // Pre-warm the Zygote kernel-reader binary synchronously ONLY when external `.olean` replay
+    // or uncached external `.olean` csimp observation needs it immediately; otherwise bootstrap it
+    // lazily on the single audit worker thread as soon as the first compile is dispatched.
+    let zygote_prewarmed = if unverified_ext_count > 0 || need_ext_csimp_dump {
+        crate::zygote::ensure_zygote_binary_at(
+            &store.root,
+            &cfg.lean_bin,
+            &crate::zygote::build_auditor_bootstrap_env(&cfg),
+        )?;
+        true
+    } else {
+        false
+    };
+
+    let dump_ext_csimp_observations = |target_store: &mut TurboStore,
+                                       ext_mods: &[String]|
+     -> Result<BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>> {
+        if ext_mods.is_empty() || !cfg.lean_bin.is_file() {
+            return Ok(BTreeMap::new());
+        }
+        let snap = crate::zygote::materialize_bound_audit_closure(&cfg, ext_mods, &lean_path_env)?;
+        let (snap_lp, _) =
+            crate::zygote::ensure_bound_audit_closure(&snap, "ext_csimp_dump_before")?;
+        let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(&snap);
+        let reply = crate::zygote::dump_module_csimp_with_zygote(
+            &target_store.root,
+            &cfg,
+            ext_mods,
+            &snap_lp,
+            &[],
+            false,
+            pinned_fd,
+        )?;
+        let _ = crate::zygote::ensure_bound_audit_closure(&snap, "ext_csimp_dump_after")?;
+        let parsed = crate::zygote::parse_dump_module_csimp_reply(&reply)?;
+        let mut out = BTreeMap::new();
+        for (m, (obs, raw)) in parsed {
+            if let Some(dig) = crate::zygote::snapshot_module_artifact_set_digest(&snap, &m) {
+                let _ = crate::zygote::store_compiled_module_csimp_observation(
+                    target_store,
+                    &cfg.toolchain,
+                    &dig,
+                    &obs.imports,
+                    &raw,
+                    trust_domain,
+                );
+            }
+            out.insert(m, obs);
+        }
+        Ok(out)
+    };
+
+    let (mut in_degree, dependents) = compute_dag_schedule_edges(&dag.nodes, &dag.shared_libs);
+    // Compute the exact subset of DAG nodes whose transitive closure touches any unverified
+    // external `.olean`. Modules outside `ext_blocked_mods` can start compiling immediately
+    // while background external kernel replay runs concurrently.
+    let mut ext_blocked_mods: HashSet<String> = HashSet::new();
+    if unverified_ext_count > 0 {
+        let mut q: VecDeque<String> = VecDeque::new();
+        for (mod_name, node) in &dag.nodes {
+            let touches_unverified = node.prebuilt_olean_deps.iter().any(|m| {
+                unverified_external_deps.contains(m) || unverified_external_audit_deps.contains(m)
+            }) || node.external_olean_deps.iter().any(|(m, _)| {
+                unverified_external_deps.contains(m) || unverified_external_audit_deps.contains(m)
+            });
+            if touches_unverified && ext_blocked_mods.insert(mod_name.clone()) {
+                q.push_back(mod_name.clone());
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(deps) = dependents.get(&cur) {
+                for child in deps {
+                    if ext_blocked_mods.insert(child.clone()) {
+                        q.push_back(child.clone());
+                    }
+                }
+            }
+        }
+    }
+    let overlap_ext_replay = unverified_ext_count > 0 && ext_blocked_mods.len() < dag.nodes.len();
+    let mut deferred_ext_replay: Option<(Vec<String>, Vec<String>, Vec<String>)> = None;
+    let mut ext_replay_ms: u128 = 0;
+    if unverified_ext_count > 0 {
+        let audit_vec: Vec<String> = unverified_external_audit_deps.into_iter().collect();
+        let replay_vec: Vec<String> = unverified_external_deps.into_iter().collect();
+        let mut dump_mods: BTreeSet<String> = uncached_ext_csimp_mods.clone();
+        dump_mods.extend(audit_vec.iter().cloned());
+        dump_mods.extend(replay_vec.iter().cloned());
+        let dump_vec: Vec<String> = dump_mods.into_iter().collect();
+        if overlap_ext_replay {
+            eprintln!(
+                "[turbo-lean] ext_replay_start (overlapped): unverified_ext={} blocked_mods={}/{}",
+                unverified_ext_count,
+                ext_blocked_mods.len(),
+                dag.nodes.len()
+            );
+            deferred_ext_replay = Some((audit_vec, replay_vec, dump_vec));
+        } else {
+            eprintln!(
+                "[turbo-lean] ext_replay_start: unverified_ext={}",
+                unverified_ext_count
+            );
+            let ext_replay_res = if !audit_vec.is_empty() {
+                crate::zygote::replay_and_audit_modules_with_zygote_snapshot(
+                    store,
+                    &cfg,
+                    &audit_vec,
+                    &replay_vec,
+                    &lean_path_env,
+                    None,
+                )
+                .map(|_| ())
+                .context("External dependency `.olean` failed independent kernel replay/audit")
+            } else {
+                crate::zygote::kernel_replay_modules_with_zygote(
+                    store,
+                    &cfg,
+                    &replay_vec,
+                    &lean_path_env,
+                )
+                .context("External dependency `.olean` failed independent kernel replay")
+            };
+            eprintln!(
+                "[turbo-lean] ext_replay_done: elapsed_s={:.1}",
+                t_ext_replay.elapsed().as_secs_f64()
+            );
+            ext_replay_res?;
+            for (m, obs) in dump_ext_csimp_observations(store, &dump_vec)? {
+                initial_ext_csimp_obs.insert(m, obs);
+            }
+            ext_blocked_mods.clear();
+            ext_replay_ms = t_ext_replay.elapsed().as_millis();
+        }
+    } else if need_ext_csimp_dump {
+        let dump_vec: Vec<String> = uncached_ext_csimp_mods.into_iter().collect();
+        if let Ok(ext_obs) = dump_ext_csimp_observations(store, &dump_vec) {
+            for (m, obs) in ext_obs {
+                initial_ext_csimp_obs.insert(m, obs);
+            }
+        }
+    }
     if profile_phases {
         eprintln!(
-            "[turbo-lean][profile] after_ext: ext_digests={}ms unique_ext={} ext_replay={}ms(n={})",
+            "[turbo-lean][profile] after_ext: ext_digests={}ms unique_ext={} ext_replay={}ms(n={}, overlapped={})",
             ext_digests_ms,
             olean_digests.len(),
             ext_replay_ms,
-            unverified_ext_count
+            unverified_ext_count,
+            overlap_ext_replay
         );
     }
-    // Pre-warm the Zygote kernel-reader binary on the caller thread before spawning background
-    // audit/replay workers so workers never race to bootstrap it.
-    crate::zygote::ensure_zygote_binary_at(
-        &store.root,
-        &cfg.lean_bin,
-        &crate::zygote::build_auditor_bootstrap_env(&cfg),
-    )?;
-
-    let (mut in_degree, dependents) = compute_dag_schedule_edges(&dag.nodes, &dag.shared_libs);
     let mut spec_in_degree = in_degree.clone();
     let mut probe_olean_digests = olean_digests.clone();
     let mut probe_tier_digests = tier_digests.clone();
@@ -5015,7 +5532,7 @@ pub(crate) fn build_project_modules_native_with_options(
         }
     }
     let tainted_elab_host_effect_mods = compute_tainted_elab_host_effect_modules(&cfg, &dag);
-    let b_levels = compute_module_b_levels(
+    let b_levels = compute_module_b_levels_with_ext_csimp(
         store,
         &cfg,
         &dag,
@@ -5024,6 +5541,7 @@ pub(crate) fn build_project_modules_native_with_options(
         trust_domain,
         preserve_project,
         &tier_digests,
+        &initial_ext_csimp_obs,
     );
     if profile_phases {
         eprintln!(
@@ -5037,6 +5555,8 @@ pub(crate) fn build_project_modules_native_with_options(
             dig: String,
             preserve_lake: bool,
             trace_log: Vec<serde_json::Value>,
+            csimp_obs: Option<crate::kernel::CompiledModuleCsimpObservation>,
+            csimp_posture_key: Option<String>,
         },
         WarmAdopted {
             dig: String,
@@ -5057,17 +5577,22 @@ pub(crate) fn build_project_modules_native_with_options(
         CompileFinished {
             mod_name: String,
             mod_key: String,
+            epoch: u64,
             res: Result<StagedModuleCompileOutput>,
         },
         AuditBatchFinished {
-            batch_mods: Vec<String>,
-            res: Result<AuditBatchWorkerOutcome>,
+            batch_mods: Vec<(String, u64)>,
+            res: Result<AuditBatchWorkerResult>,
         },
         CasHashFinished {
             mod_name: String,
             mod_key: String,
             dur_ms: i64,
             res: Result<StagedCasBlobItems>,
+        },
+        ExternalReplayFinished {
+            res: Result<BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>>,
+            elapsed_ms: u128,
         },
     }
 
@@ -5079,6 +5604,11 @@ pub(crate) fn build_project_modules_native_with_options(
     }
 
     let mut completed_mods: HashSet<String> = HashSet::new();
+    let mut compiled_csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
+        initial_ext_csimp_obs.clone();
+    let mut compiled_csimp_raw: HashMap<String, (Vec<String>, Vec<String>)> = HashMap::new();
+    let mut probe_csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
+        initial_ext_csimp_obs;
     let mut built_shared_libs: HashSet<(PathBuf, String)> = HashSet::new();
     let mut shared_exp_memo: HashMap<(String, bool), LakeModuleExportInfo> = HashMap::new();
     let mut probe_manifest_cache: HashMap<PathBuf, Option<Result<VerifiedDepManifest, ()>>> =
@@ -5087,16 +5617,41 @@ pub(crate) fn build_project_modules_native_with_options(
     let cached_ws_inputs_digest: Option<String> = workspace_lake_inputs_digest(&cfg).ok();
     let mut ready_to_evaluate: VecDeque<String> = VecDeque::new();
     for (mod_name, &deg) in &in_degree {
-        if deg == 0 {
+        if deg == 0 && !ext_blocked_mods.contains(mod_name) {
             ready_to_evaluate.push_back(mod_name.clone());
         }
     }
 
     let mut ready_compile_heap: BinaryHeap<(u64, Reverse<String>)> = BinaryHeap::new();
     let mut compile_keys: HashMap<String, String> = HashMap::new();
+    let mut module_epoch: HashMap<String, u64> = HashMap::new();
     let mut pending_audit_queue: VecDeque<String> = VecDeque::new();
     let mut pending_audit_meta: HashMap<String, PendingAuditOrigin> = HashMap::new();
     let mut audited_waiting_ancestors: HashMap<String, PerModuleAuditOutcome> = HashMap::new();
+    // Tracks every module with unverified on-disk artifacts (compiled, freshly materialized,
+    // or dispatched to compile) so any ancestor audit failure rolls back all speculative outputs.
+    let mut unverified_published_mods: HashSet<String> = HashSet::new();
+    // Modules whose speculative unlock descends from an unverified `WarmAdopted` or `CasRestored`
+    // module (or a `WarmAdopted` fallback recompile before it passes audit); we avoid speculative
+    // compiles beneath them so dependents never start before the ancestor passes audit.
+    let mut warm_spec_tainted: HashSet<String> = HashSet::new();
+    let max_lakefile_mtime = std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .flat_map(|pkg| {
+            [
+                "lakefile.lean",
+                "lakefile.toml",
+                "lake-manifest.json",
+                "lean-toolchain",
+            ]
+            .into_iter()
+            .filter_map(|name| {
+                fs::metadata(pkg.pkg_root.join(name))
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
+        })
+        .max();
     let remote_cache_url = crate::pack::resolve_remote_cache_url();
     let remote_cache_token = crate::pack::resolve_remote_cache_token();
     let mut remote_manifest_cache: Option<crate::pack::DeltaManifest> = None;
@@ -5121,10 +5676,13 @@ pub(crate) fn build_project_modules_native_with_options(
         Ok(())
     };
 
-    let wipe_unverified_candidates = |meta: &HashMap<String, PendingAuditOrigin>| {
+    let wipe_unverified_candidates = |meta: &HashMap<String, PendingAuditOrigin>,
+                                      unverified_mods: &HashSet<String>| {
         let lock = PUBLISH_LOCK.get_or_init(|| Mutex::new(()));
         if let Ok(_guard) = lock.lock() {
+            let mut wiped: HashSet<&str> = HashSet::new();
             for (cand_mod, origin) in meta {
+                wiped.insert(cand_mod.as_str());
                 let preserve_cand = match origin {
                     PendingAuditOrigin::CasRestored { preserve_lake, .. } => *preserve_lake,
                     PendingAuditOrigin::WarmAdopted { .. }
@@ -5144,28 +5702,50 @@ pub(crate) fn build_project_modules_native_with_options(
                     }
                 }
             }
+            for cand_mod in unverified_mods {
+                if !wiped.insert(cand_mod.as_str()) {
+                    continue;
+                }
+                let preserve_cand = preserve_project
+                    || dag
+                        .nodes
+                        .get(cand_mod)
+                        .is_some_and(|n| package_is_read_only(&canon_dir, &n.pkg_root));
+                if !preserve_cand {
+                    if let Some(node) = dag.nodes.get(cand_mod) {
+                        if let Ok(_flock) = acquire_publish_flock(&node.pkg_root, false) {
+                            wipe_existing_module_artifacts(node);
+                        }
+                    }
+                }
+            }
         }
     };
 
     let compile_pool_size = max_jobs.min(dag.nodes.len()).max(1);
-    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String)>> =
+    let compile_work_queue: std::sync::Mutex<VecDeque<(String, String, u64, usize, bool)>> =
         std::sync::Mutex::new(VecDeque::new());
     let compile_work_cv = std::sync::Condvar::new();
     let compile_shutdown = std::sync::atomic::AtomicBool::new(false);
+    let compile_cancel = std::sync::atomic::AtomicBool::new(false);
     let compile_work_queue_ref = &compile_work_queue;
     let compile_work_cv_ref = &compile_work_cv;
     let compile_shutdown_ref = &compile_shutdown;
+    let compile_cancel_ref = &compile_cancel;
 
     let explicit_audit_batch_cfg = std::env::var("TURBO_LEAN_AUDIT_BATCH_SIZE")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&v| v > 0);
-    let audit_pool_size = if is_untrusted || explicit_audit_batch_cfg.is_some() {
-        1
-    } else {
-        (max_jobs / 4).clamp(1, 2).min(dag.nodes.len()).max(1)
-    };
-    let audit_work_queue: std::sync::Mutex<VecDeque<Vec<String>>> =
+    // Keep a single active audit batch at a time; inside trusted mode, `audit.chunks`
+    // parallelizes within `replay_worker_budget_with_jobs` so total concurrent audit
+    // workers stay strictly memory-bounded without duplicate ClosureSnapshots.
+    let audit_pool_size = 1;
+    enum AuditWorkerJob {
+        PrewarmZygote,
+        Batch(Vec<(String, u64)>),
+    }
+    let audit_work_queue: std::sync::Mutex<VecDeque<AuditWorkerJob>> =
         std::sync::Mutex::new(VecDeque::new());
     let audit_work_cv = std::sync::Condvar::new();
     let audit_shutdown = std::sync::atomic::AtomicBool::new(false);
@@ -5174,6 +5754,17 @@ pub(crate) fn build_project_modules_native_with_options(
     let audit_shutdown_ref = &audit_shutdown;
 
     let t_sched = std::time::Instant::now();
+    let hb_compiled = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hb_cached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _heartbeat_guard = NativeBuildHeartbeatGuard::spawn_stderr(
+        std::time::Duration::from_secs(30),
+        NativeBuildHeartbeatCounters {
+            compiled: std::sync::Arc::clone(&hb_compiled),
+            cached: std::sync::Arc::clone(&hb_cached),
+            total: dag.nodes.len(),
+            tainted: tainted_elab_host_effect_mods.len(),
+        },
+    );
     let scheduler_res: Result<()> = std::thread::scope(|s| {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<SchedulerEvent>();
 
@@ -5196,13 +5787,25 @@ pub(crate) fn build_project_modules_native_with_options(
                         guard.pop_front()
                     }
                 };
-                let Some((mod_name, mod_key)) = job_opt else {
+                let Some((mod_name, mod_key, epoch, active_workers, is_critical_path)) = job_opt
+                else {
                     break;
                 };
+                if compile_cancel_ref.load(Ordering::SeqCst) {
+                    let _ = tx.send(SchedulerEvent::CompileFinished {
+                        mod_name,
+                        mod_key,
+                        epoch,
+                        res: Err(anyhow::anyhow!(
+                            "Compilation cancelled after ancestor audit or build failure"
+                        )),
+                    });
+                    continue;
+                }
                 let node = dag_ref.nodes.get(&mod_name).expect("node in dag");
                 let preserve_lake =
                     preserve_project || package_is_read_only(canon_dir_ref, &node.pkg_root);
-                let res = compile_single_module_staged(
+                let res = compile_single_module_staged_with_priority(
                     cfg_ref,
                     dag_ref,
                     node,
@@ -5211,11 +5814,13 @@ pub(crate) fn build_project_modules_native_with_options(
                     is_untrusted,
                     bwrap_ref,
                     preserve_lake,
-                    compile_pool_size,
+                    active_workers,
+                    is_critical_path,
                 );
                 let _ = tx.send(SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
+                    epoch,
                     res,
                 });
             });
@@ -5224,34 +5829,152 @@ pub(crate) fn build_project_modules_native_with_options(
         let result_tx = event_tx.clone();
         for _ in 0..audit_pool_size {
             let tx = event_tx.clone();
-            s.spawn(move || loop {
-                let job_opt = {
-                    let mut guard = audit_work_queue_ref
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    while guard.is_empty() && !audit_shutdown_ref.load(Ordering::SeqCst) {
-                        guard = audit_work_cv_ref
-                            .wait(guard)
+            s.spawn(move || {
+                let mut zygote_ready: Option<Result<()>> = if zygote_prewarmed {
+                    Some(Ok(()))
+                } else {
+                    None
+                };
+                let ensure_zygote = |state: &mut Option<Result<()>>| -> Result<()> {
+                    if state.is_none() {
+                        *state = Some(
+                            crate::zygote::ensure_zygote_binary_at(
+                                store_root_ref,
+                                &cfg_ref.lean_bin,
+                                &crate::zygote::build_auditor_bootstrap_env(cfg_ref),
+                            )
+                            .map(|_| ()),
+                        );
+                    }
+                    match state {
+                        Some(Ok(())) => Ok(()),
+                        Some(Err(e)) => Err(anyhow::anyhow!("{e:#}")),
+                        None => unreachable!(),
+                    }
+                };
+                let mut epoch_closure = crate::zygote::EpochAuditClosure::default();
+                loop {
+                    let job_opt = {
+                        let mut guard = audit_work_queue_ref
+                            .lock()
                             .unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() && !audit_shutdown_ref.load(Ordering::SeqCst) {
+                            guard = audit_work_cv_ref
+                                .wait(guard)
+                                .unwrap_or_else(|e| e.into_inner());
+                        }
+                        if audit_shutdown_ref.load(Ordering::SeqCst) && guard.is_empty() {
+                            None
+                        } else {
+                            guard.pop_front()
+                        }
+                    };
+                    let Some(job) = job_opt else {
+                        break;
+                    };
+                    match job {
+                        AuditWorkerJob::PrewarmZygote => {
+                            let _ = ensure_zygote(&mut zygote_ready);
+                        }
+                        AuditWorkerJob::Batch(batch_mods) => {
+                            let batch_names: Vec<String> =
+                                batch_mods.iter().map(|(m, _)| m.clone()).collect();
+                            let res = ensure_zygote(&mut zygote_ready).and_then(|()| {
+                                run_audit_or_replay_batch_worker_with_epoch(
+                                    store_root_ref,
+                                    cfg_ref,
+                                    dag_ref,
+                                    &batch_names,
+                                    lp_ref,
+                                    is_untrusted,
+                                    &mut epoch_closure,
+                                )
+                            });
+                            let _ = tx.send(SchedulerEvent::AuditBatchFinished { batch_mods, res });
+                        }
                     }
-                    if audit_shutdown_ref.load(Ordering::SeqCst) && guard.is_empty() {
-                        None
-                    } else {
-                        guard.pop_front()
-                    }
-                };
-                let Some(batch_mods) = job_opt else {
-                    break;
-                };
-                let res = run_audit_or_replay_batch_worker(
-                    store_root_ref,
-                    cfg_ref,
-                    dag_ref,
-                    &batch_mods,
-                    lp_ref,
-                    is_untrusted,
+                }
+            });
+        }
+
+        let mut in_flight_ext_replay = false;
+        if let Some((audit_vec, replay_vec, dump_vec)) = deferred_ext_replay.take() {
+            in_flight_ext_replay = true;
+            let tx = event_tx.clone();
+            s.spawn(move || {
+                let t_bg = std::time::Instant::now();
+                let res = TurboStore::open(Some(store_root_ref))
+                    .context("Failed to open TurboStore for overlapped external `.olean` replay")
+                    .and_then(|mut bg_store| {
+                        if !audit_vec.is_empty() {
+                            crate::zygote::replay_and_audit_modules_with_zygote_snapshot(
+                                &mut bg_store,
+                                cfg_ref,
+                                &audit_vec,
+                                &replay_vec,
+                                lp_ref,
+                                None,
+                            )
+                            .map(|_| ())
+                            .context("External dependency `.olean` failed independent kernel replay/audit")?;
+                        } else {
+                            crate::zygote::kernel_replay_modules_with_zygote(
+                                &mut bg_store,
+                                cfg_ref,
+                                &replay_vec,
+                                lp_ref,
+                            )
+                            .context("External dependency `.olean` failed independent kernel replay")?;
+                        }
+                        if dump_vec.is_empty() || !cfg_ref.lean_bin.is_file() {
+                            return Ok(BTreeMap::new());
+                        }
+                        let snap = crate::zygote::materialize_bound_audit_closure(
+                            cfg_ref, &dump_vec, lp_ref,
+                        )?;
+                        let (snap_lp, _) = crate::zygote::ensure_bound_audit_closure(
+                            &snap,
+                            "ext_csimp_dump_before",
+                        )?;
+                        let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(&snap);
+                        let reply = crate::zygote::dump_module_csimp_with_zygote(
+                            &bg_store.root,
+                            cfg_ref,
+                            &dump_vec,
+                            &snap_lp,
+                            &[],
+                            false,
+                            pinned_fd,
+                        )?;
+                        let _ = crate::zygote::ensure_bound_audit_closure(
+                            &snap,
+                            "ext_csimp_dump_after",
+                        )?;
+                        let parsed = crate::zygote::parse_dump_module_csimp_reply(&reply)?;
+                        let mut out = BTreeMap::new();
+                        for (m, (obs, raw)) in parsed {
+                            if let Some(dig) =
+                                crate::zygote::snapshot_module_artifact_set_digest(&snap, &m)
+                            {
+                                let _ = crate::zygote::store_compiled_module_csimp_observation(
+                                    &mut bg_store,
+                                    &cfg_ref.toolchain,
+                                    &dig,
+                                    &obs.imports,
+                                    &raw,
+                                    trust_domain,
+                                );
+                            }
+                            out.insert(m, obs);
+                        }
+                        Ok(out)
+                    });
+                let elapsed_ms = t_bg.elapsed().as_millis();
+                eprintln!(
+                    "[turbo-lean] ext_replay_done (overlapped): elapsed_s={:.1}",
+                    t_bg.elapsed().as_secs_f64()
                 );
-                let _ = tx.send(SchedulerEvent::AuditBatchFinished { batch_mods, res });
+                let _ = tx.send(SchedulerEvent::ExternalReplayFinished { res, elapsed_ms });
             });
         }
 
@@ -5265,7 +5988,9 @@ pub(crate) fn build_project_modules_native_with_options(
                         std::slice::from_ref(&job.mod_name),
                     );
                     for item in &mut job.raw_items {
-                        item.0 = blake3::hash(&item.1).to_hex().to_string();
+                        if item.0.is_empty() {
+                            item.0 = blake3::hash(&item.1).to_hex().to_string();
+                        }
                     }
                     record_scheduler_test_event(
                         "cas_hash_end",
@@ -5286,17 +6011,48 @@ pub(crate) fn build_project_modules_native_with_options(
         let mut in_flight_compiles: usize = 0;
         let mut in_flight_audits: usize = 0;
         let mut in_flight_cas: usize = 0;
+        let mut sent_zygote_prewarm: bool = zygote_prewarmed;
         let mut fatal_err: Option<anyhow::Error> = None;
+        let mut pending_csimp_obs: HashMap<
+            String,
+            (crate::kernel::CompiledModuleCsimpObservation, Vec<String>),
+        > = HashMap::new();
+
+        let compute_dep_csimp_posture = |node: &ModuleNode,
+                                         active_obs: &BTreeMap<
+            String,
+            crate::kernel::CompiledModuleCsimpObservation,
+        >|
+         -> Option<String> {
+            compute_dep_csimp_posture_for_node(&dag, node, active_obs)
+        };
 
         loop {
             if fatal_err.is_none() {
                 while let Some(mod_name) = ready_to_evaluate.pop_front() {
+                    if ext_blocked_mods.contains(&mod_name) {
+                        continue;
+                    }
+                    let verified_ready = in_degree.get(&mod_name).copied().unwrap_or(0) == 0;
+                    if !verified_ready {
+                        if spec_in_degree.get(&mod_name).copied().unwrap_or(0) != 0 {
+                            continue;
+                        }
+                        if let Some(node) = dag.nodes.get(&mod_name) {
+                            let all_upstream_probed = node
+                                .direct_dag_deps
+                                .iter()
+                                .all(|imp| probe_tier_digests.contains_key(imp));
+                            if !all_upstream_probed {
+                                continue;
+                            }
+                        }
+                    }
                     if !evaluated_mods.insert(mod_name.clone()) {
                         continue;
                     }
                     let eval_res: Result<()> = (|| {
                         let node = dag.nodes.get(&mod_name).expect("ready module in dag");
-                        let verified_ready = in_degree.get(&mod_name).copied().unwrap_or(0) == 0;
                         let preserve_lake =
                             preserve_project || package_is_read_only(&canon_dir, &node.pkg_root);
                         let (dep_digests_vec, raw_imp_dynlibs, dynlib_digests) = {
@@ -5307,31 +6063,42 @@ pub(crate) fn build_project_modules_native_with_options(
                             };
                             gather_module_dep_digests_and_dynlibs(&cfg, &dag, node, active_tiers)?
                         };
-                        let mod_key = compute_module_cas_key_with_dynlibs(
-                            &cfg,
-                            node,
-                            &dep_digests_vec,
-                            node.needs_c,
-                            &dynlib_digests,
-                        )?;
-                        let fallback_c_key_opt = if !node.needs_c {
-                            Some(compute_module_cas_key_with_dynlibs(
+                        let dep_csimp_posture_digest = {
+                            let active_obs = if verified_ready {
+                                &compiled_csimp_obs
+                            } else {
+                                &probe_csimp_obs
+                            };
+                            compute_dep_csimp_posture(node, active_obs)
+                        };
+                        let (mod_key, fallback_c_key_opt) =
+                            compute_module_cas_key_pair_with_dynlibs_and_csimp(
                                 &cfg,
                                 node,
                                 &dep_digests_vec,
-                                true,
+                                node.needs_c,
+                                !node.needs_c,
                                 &dynlib_digests,
-                            )?)
-                        } else {
-                            None
-                        };
+                                dep_csimp_posture_digest.as_deref(),
+                            )?;
                         let node_has_elab_host_effects = tainted_elab_host_effect_mods
                             .contains(&mod_name)
-                            || fs::read_to_string(&node.src_path)
-                                .map(|s| {
-                                    node_source_has_disallowed_elab_host_effects(&cfg, node, &s)
+                            || load_source_analysis_cached(&node.src_path)
+                                .ok()
+                                .map(|an| {
+                                    node_source_has_disallowed_elab_host_effects_from_analysis(
+                                        &cfg, node, &an,
+                                    )
                                 })
-                                .unwrap_or(true);
+                                .unwrap_or_else(|| {
+                                    fs::read_to_string(&node.src_path)
+                                        .map(|s| {
+                                            node_source_has_disallowed_elab_host_effects(
+                                                &cfg, node, &s,
+                                            )
+                                        })
+                                        .unwrap_or(true)
+                                });
                         let mut cas_hit_outputs: Option<Vec<BlobEntry>> = None;
                         if !node_has_elab_host_effects {
                             if let Some(outputs) =
@@ -5391,9 +6158,12 @@ pub(crate) fn build_project_modules_native_with_options(
                                 let _guard = lock.lock().map_err(|_| {
                                     anyhow::anyhow!("Module artifact publication mutex poisoned")
                                 })?;
-                                let _flock_guard = acquire_publish_flock_mode(
+                                // Acquire a shared flock first so no-op CAS hits that already match
+                                // on disk never take an exclusive flock or wipe in-process memos.
+                                // Only upgrade to an exclusive flock when materialization is needed.
+                                let mut _flock_guard = acquire_publish_flock_mode(
                                     &node.pkg_root,
-                                    !preserve_lake,
+                                    false,
                                     preserve_lake,
                                 )?;
                                 let mut cas_trace_log: Option<Vec<serde_json::Value>> =
@@ -5422,46 +6192,130 @@ pub(crate) fn build_project_modules_native_with_options(
                                         }
                                     }
                                 }
-                                if !preserve_lake && cas_trace_log.is_some() {
-                                    let preserve_c_obj = node.needs_c
-                                        && outputs.iter().find(|e| e.kind == "c").is_some_and(
-                                            |c_entry| {
-                                                fs::read(&node.c_path).is_ok_and(|b| {
-                                                    b.len() as u64 == c_entry.size_bytes
-                                                        && blake3::hash(&b).to_hex().as_str()
-                                                            == c_entry.blob_hash
-                                                })
-                                            },
-                                        );
-                                    wipe_existing_module_artifacts_opts(node, preserve_c_obj);
-                                    shared_exp_memo.remove(&(mod_name.clone(), false));
-                                    shared_exp_memo.remove(&(mod_name.clone(), true));
-                                    store.materialize_into_worktree(
-                                        target_root,
-                                        &project_name,
-                                        &outputs,
-                                    )?;
-                                    if !node.needs_c {
-                                        let _ = fs::remove_file(&node.c_path);
+                                // G1 fail-closed: validate `thm:csimp_posture` metadata blob if
+                                // present; any tampered, corrupt, or unparseable blob refuses the
+                                // CAS hit and forces a full rebuild + re-audit.
+                                let cas_csimp_obs: Option<
+                                    Option<crate::kernel::CompiledModuleCsimpObservation>,
+                                > = match crate::zygote::read_cached_csimp_posture_blob(
+                                    store, &outputs,
+                                ) {
+                                    Ok(obs_opt) => Some(obs_opt),
+                                    Err(_) => None,
+                                };
+                                let checked_outputs: Vec<BlobEntry> = outputs
+                                    .iter()
+                                    .filter(|e| {
+                                        !e.rel_path.starts_with("thm:")
+                                            && (node.needs_c || e.kind != "c")
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let allow_shm_hash =
+                                    !is_untrusted && !crate::shm_cache::is_untrusted_shm_bypass_active();
+                                let verify_on_disk_matches = || -> bool {
+                                    if !validate_materialized_module_artifacts(node, preserve_lake) {
+                                        return false;
+                                    }
+                                    if let Some(lm) = max_lakefile_mtime {
+                                        if fs::metadata(&node.olean_path)
+                                            .and_then(|m| m.modified())
+                                            .ok()
+                                            .is_none_or(|om| om < lm)
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    if !node.needs_c
+                                        && fs::symlink_metadata(&node.c_path).is_ok()
+                                    {
+                                        return false;
+                                    }
+                                    let expected_set: HashSet<PathBuf> = checked_outputs
+                                        .iter()
+                                        .map(|e| target_root.join(&e.rel_path))
+                                        .collect();
+                                    // Ensure no stale unexpected companion file exists on disk.
+                                    for (_, art_p) in olean_artifact_paths(&node.olean_path) {
+                                        if !expected_set.contains(&art_p)
+                                            && fs::symlink_metadata(&art_p).is_ok()
+                                        {
+                                            return false;
+                                        }
+                                    }
+                                    checked_outputs.iter().all(|entry| {
+                                        let p = target_root.join(&entry.rel_path);
+                                        hash_single_artifact_file_cached(&p, false, allow_shm_hash)
+                                            .is_ok_and(|h| {
+                                                h.stat.size == entry.size_bytes
+                                                    && blake3::Hash::from(h.blake3)
+                                                        .to_hex()
+                                                        .as_str()
+                                                        == entry.blob_hash
+                                            })
+                                    })
+                                };
+                                let mut materialized_freshly = false;
+                                if !preserve_lake && cas_trace_log.is_some() && cas_csimp_obs.is_some() {
+                                    // Skip destructive wipe + re-materialize when exact expected
+                                    // regular artifacts are already on disk (preserves ctime &
+                                    // avoids 500+ MB redundant I/O on no-op CAS builds).
+                                    if !verify_on_disk_matches() {
+                                        drop(_flock_guard);
+                                        _flock_guard = acquire_publish_flock_mode(
+                                            &node.pkg_root,
+                                            true,
+                                            preserve_lake,
+                                        )?;
+                                        if !verify_on_disk_matches() {
+                                            materialized_freshly = true;
+                                            let preserve_c_obj = node.needs_c
+                                                && outputs
+                                                    .iter()
+                                                    .find(|e| e.kind == "c")
+                                                    .is_some_and(|c_entry| {
+                                                        hash_single_artifact_file_cached(
+                                                            &node.c_path,
+                                                            false,
+                                                            allow_shm_hash,
+                                                        )
+                                                        .is_ok_and(|h| {
+                                                            h.stat.size == c_entry.size_bytes
+                                                                && blake3::Hash::from(h.blake3)
+                                                                    .to_hex()
+                                                                    .as_str()
+                                                                    == c_entry.blob_hash
+                                                        })
+                                                    });
+                                            wipe_existing_module_artifacts_opts(
+                                                node,
+                                                preserve_c_obj,
+                                            );
+                                            shared_exp_memo.remove(&(mod_name.clone(), false));
+                                            shared_exp_memo.remove(&(mod_name.clone(), true));
+                                            store.materialize_into_worktree(
+                                                target_root,
+                                                &project_name,
+                                                &outputs,
+                                            )?;
+                                            if !node.needs_c {
+                                                let _ = fs::remove_file(&node.c_path);
+                                            }
+                                        }
                                     }
                                 }
                                 let mut paths: Vec<_> = olean_artifact_paths(&node.olean_path)
                                     .into_iter()
                                     .map(|(_, p)| p)
                                     .collect();
-                                let checked_outputs: Vec<BlobEntry> = outputs
-                                    .into_iter()
-                                    .filter(|e| {
-                                        !e.rel_path.starts_with("thm:")
-                                            && (node.needs_c || e.kind != "c")
-                                    })
-                                    .collect();
                                 paths.extend(
                                     checked_outputs
                                         .iter()
                                         .map(|e| target_root.join(&e.rel_path)),
                                 );
-                                let restored = if let Some(trace_log) = cas_trace_log {
+                                let restored = if let (Some(trace_log), Some(csimp_obs)) =
+                                    (cas_trace_log, cas_csimp_obs)
+                                {
                                     _flock_guard.read_consistent(&paths, || {
                                         if preserve_lake {
                                             crate::db::reuse_worktree_outputs(
@@ -5473,20 +6327,26 @@ pub(crate) fn build_project_modules_native_with_options(
                                             node,
                                             preserve_lake,
                                         ) && checked_outputs.iter().all(|entry| {
-                                            fs::read(target_root.join(&entry.rel_path)).is_ok_and(
-                                                |bytes| {
-                                                    bytes.len() as u64 == entry.size_bytes
-                                                        && blake3::hash(&bytes).to_hex().as_str()
-                                                            == entry.blob_hash
-                                                },
+                                            let p = target_root.join(&entry.rel_path);
+                                            hash_single_artifact_file_cached(
+                                                &p,
+                                                false,
+                                                allow_shm_hash,
                                             )
+                                            .is_ok_and(|h| {
+                                                h.stat.size == entry.size_bytes
+                                                    && blake3::Hash::from(h.blake3)
+                                                        .to_hex()
+                                                        .as_str()
+                                                        == entry.blob_hash
+                                            })
                                         });
                                         if hashes_ok {
                                             compute_module_artifact_tier_digests_locked(
                                                 &node.olean_path,
                                                 Some(&_flock_guard),
                                             )
-                                            .map(|td| Some((td, trace_log)))
+                                            .map(|td| Some((td, trace_log, csimp_obs)))
                                         } else {
                                             Ok(None)
                                         }
@@ -5500,17 +6360,30 @@ pub(crate) fn build_project_modules_native_with_options(
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
                                 }
-                                restored
+                                (restored, materialized_freshly)
                             };
-                            if let Some((cas_tiers, trace_log)) = cas_restored_dig_opt {
-                                replay_batch.invalidate_memo();
+                            let (cas_restored_dig_opt, materialized_freshly) = cas_restored_dig_opt;
+                            if let Some((cas_tiers, trace_log, cas_csimp_obs)) =
+                                cas_restored_dig_opt
+                            {
+                                if materialized_freshly {
+                                    replay_batch.invalidate_memo();
+                                    unverified_published_mods.insert(mod_name.clone());
+                                }
                                 let dig = cas_tiers.full.clone();
+                                if let Some(ref obs) = cas_csimp_obs {
+                                    probe_csimp_obs.insert(mod_name.clone(), obs.clone());
+                                }
                                 if !is_untrusted && !shared_lib_local_mods.contains(&mod_name) {
                                     probe_olean_digests.insert(mod_name.clone(), dig.clone());
                                     probe_tier_digests.insert(mod_name.clone(), cas_tiers);
                                     spec_unlocked.insert(mod_name.clone());
+                                    warm_spec_tainted.insert(mod_name.clone());
                                     if let Some(deps) = dependents.get(&mod_name) {
                                         for dep_child in deps {
+                                            if ext_blocked_mods.contains(dep_child) {
+                                                continue;
+                                            }
                                             if let Some(sdeg) = spec_in_degree.get_mut(dep_child) {
                                                 *sdeg = sdeg.saturating_sub(1);
                                                 if *sdeg == 0 && !evaluated_mods.contains(dep_child)
@@ -5540,12 +6413,20 @@ pub(crate) fn build_project_modules_native_with_options(
                                         dig,
                                         preserve_lake,
                                         trace_log,
+                                        csimp_obs: cas_csimp_obs,
+                                        csimp_posture_key: dep_csimp_posture_digest,
                                     },
                                 );
                                 pending_audit_queue.push_back(mod_name);
                                 return Ok(());
                             }
-                            if !verified_ready {
+                            let can_spec_compile = !is_untrusted
+                                && !preserve_lake
+                                && !node
+                                    .direct_dag_deps
+                                    .iter()
+                                    .any(|d| warm_spec_tainted.contains(d));
+                            if !verified_ready && !can_spec_compile {
                                 evaluated_mods.remove(&mod_name);
                                 parked_for_compile.insert(mod_name);
                                 return Ok(());
@@ -5599,8 +6480,12 @@ pub(crate) fn build_project_modules_native_with_options(
                                                 .insert(mod_name.clone(), warm_dig.clone());
                                             probe_tier_digests.insert(mod_name.clone(), warm_tiers);
                                             spec_unlocked.insert(mod_name.clone());
+                                            warm_spec_tainted.insert(mod_name.clone());
                                             if let Some(deps) = dependents.get(&mod_name) {
                                                 for dep_child in deps {
+                                                    if ext_blocked_mods.contains(dep_child) {
+                                                        continue;
+                                                    }
                                                     if let Some(sdeg) =
                                                         spec_in_degree.get_mut(dep_child)
                                                     {
@@ -5643,7 +6528,13 @@ pub(crate) fn build_project_modules_native_with_options(
                                     return Ok(());
                                 }
                             }
-                            if !verified_ready {
+                            let can_spec_compile = !is_untrusted
+                                && !preserve_lake
+                                && !node
+                                    .direct_dag_deps
+                                    .iter()
+                                    .any(|d| warm_spec_tainted.contains(d));
+                            if !verified_ready && !can_spec_compile {
                                 evaluated_mods.remove(&mod_name);
                                 parked_for_compile.insert(mod_name);
                                 return Ok(());
@@ -5673,12 +6564,14 @@ pub(crate) fn build_project_modules_native_with_options(
 
             if fatal_err.is_none() {
                 while in_flight_compiles < max_jobs {
-                    let Some((_, Reverse(mod_name))) = ready_compile_heap.pop() else {
+                    let Some((prio, Reverse(mod_name))) = ready_compile_heap.pop() else {
                         break;
                     };
-                    let mod_key = compile_keys
-                        .remove(&mod_name)
-                        .expect("compile_keys contains ready module");
+                    let Some(mod_key) = compile_keys.remove(&mod_name) else {
+                        // Entry was invalidated/rolled back while queued in `ready_compile_heap`.
+                        continue;
+                    };
+                    let epoch = module_epoch.get(&mod_name).copied().unwrap_or(0);
                     if let Some(node) = dag
                         .nodes
                         .get(&mod_name)
@@ -5717,10 +6610,24 @@ pub(crate) fn build_project_modules_native_with_options(
                             t_total.elapsed().as_millis()
                         );
                     }
+                    unverified_published_mods.insert(mod_name.clone());
+                    let active_workers = (in_flight_compiles + 1 + ready_compile_heap.len())
+                        .min(compile_pool_size)
+                        .max(1);
+                    let next_prio = ready_compile_heap.peek().map_or(0, |(p, _)| *p);
+                    let is_critical_path =
+                        in_flight_compiles == 0 || ready_compile_heap.is_empty() || prio > next_prio;
+                    if !sent_zygote_prewarm {
+                        sent_zygote_prewarm = true;
+                        let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push_front(AuditWorkerJob::PrewarmZygote);
+                        drop(guard);
+                        audit_work_cv.notify_one();
+                    }
                     {
                         let mut guard =
                             compile_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push_back((mod_name, mod_key));
+                        guard.push_back((mod_name, mod_key, epoch, active_workers, is_critical_path));
                     }
                     compile_work_cv.notify_one();
                     in_flight_compiles += 1;
@@ -5733,11 +6640,20 @@ pub(crate) fn build_project_modules_native_with_options(
             {
                 let batch_limit = match explicit_audit_batch_cfg {
                     Some(sz) => sz,
-                    None if !is_untrusted => 128,
-                    None => scheduler_audit_batch_size(),
+                    None => adaptive_scheduler_audit_batch_size(
+                        pending_audit_queue.len(),
+                        ready_compile_heap.len(),
+                        in_flight_compiles,
+                        compile_pool_size,
+                        is_untrusted,
+                    ),
                 };
                 let mut batch_mods = Vec::with_capacity(pending_audit_queue.len().min(batch_limit));
-                let mut fast_verified_mods: Vec<(String, VerifiedFastStoreAuthority)> = Vec::new();
+                let mut fast_verified_mods: Vec<(
+                    String,
+                    VerifiedFastStoreAuthority,
+                    crate::kernel::CompiledModuleCsimpObservation,
+                )> = Vec::new();
                 let mut deferred_for_deps = Vec::new();
                 while batch_mods.len() < batch_limit {
                     let Some(m) = pending_audit_queue.pop_front() else {
@@ -5754,15 +6670,30 @@ pub(crate) fn build_project_modules_native_with_options(
                         }
                     }
                     if !is_untrusted && explicit_audit_batch_cfg.is_none() {
-                        let expected_origin_dig = match pending_audit_meta.get(&m) {
-                            Some(
-                                PendingAuditOrigin::CasRestored { dig, .. }
-                                | PendingAuditOrigin::WarmAdopted { dig, .. },
-                            ) => Some(dig.clone()),
+                        let expected_origin_dig_and_obs = match pending_audit_meta.get(&m) {
+                            Some(PendingAuditOrigin::CasRestored {
+                                dig,
+                                csimp_obs: Some(obs),
+                                ..
+                            }) => Some((dig.clone(), obs.clone())),
+                            Some(PendingAuditOrigin::WarmAdopted { dig, .. }) => {
+                                let action_key =
+                                    crate::zygote::csimp_observation_cache_action_key(dig);
+                                store
+                                    .get_cached_action(&action_key, trust_domain)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|outs| {
+                                        crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                                            .ok()
+                                            .flatten()
+                                    })
+                                    .map(|obs| (dig.clone(), obs))
+                            }
                             _ => None,
                         };
-                        if let (Some(expected_dig), Some(node)) =
-                            (expected_origin_dig, dag.nodes.get(&m))
+                        if let (Some((expected_dig, cached_obs)), Some(node)) =
+                            (expected_origin_dig_and_obs, dag.nodes.get(&m))
                         {
                             let preserve_lake = preserve_project
                                 || package_is_read_only(&canon_dir, &node.pkg_root);
@@ -5776,7 +6707,7 @@ pub(crate) fn build_project_modules_native_with_options(
                             let fast_auth_opt = if pre_dig_ok {
                                 let binds_policy =
                                     replay_batch.is_root_module_olean(&node.olean_path);
-                                if node.is_root_pkg {
+                                if node.is_root_pkg || crate::splitter::module_has_allowed_ffi(&m) {
                                     replay_batch.verify_audited_in_store_authority(
                                         store,
                                         &cfg,
@@ -5807,7 +6738,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     == Some(expected_dig.as_str())
                                     && replay_batch.verify_fast_store_authority(&fast_auth);
                                 if post_dig_ok {
-                                    fast_verified_mods.push((m, fast_auth));
+                                    fast_verified_mods.push((m, fast_auth, cached_obs));
                                     continue;
                                 }
                             }
@@ -5829,25 +6760,40 @@ pub(crate) fn build_project_modules_native_with_options(
                     }
                     let mut fast_outcomes: AuditBatchWorkerOutcome =
                         HashMap::with_capacity(fast_verified_mods.len());
+                    let mut fast_csimp_obs = HashMap::with_capacity(fast_verified_mods.len());
                     let mut fast_batch_names = Vec::with_capacity(fast_verified_mods.len());
-                    for (m, fast_auth) in fast_verified_mods {
+                    for (m, fast_auth, obs) in fast_verified_mods {
+                        let raw: Vec<String> = obs
+                            .entries
+                            .iter()
+                            .map(|e| match &e.scope {
+                                Some(s) => format!("scoped:{s}:{}->{}:{}", e.from, e.to, e.theorem),
+                                None => format!("global:{}->{}:{}", e.from, e.to, e.theorem),
+                            })
+                            .collect();
                         fast_outcomes.insert(
                             m.clone(),
                             (Ok(()), Some(ModuleAuditAuthority::FastStore(fast_auth))),
                         );
-                        fast_batch_names.push(m);
+                        fast_csimp_obs.insert(m.clone(), (obs, raw));
+                        let ep = module_epoch.get(&m).copied().unwrap_or(0);
+                        fast_batch_names.push((m, ep));
                     }
                     in_flight_audits += 1;
                     let _ = result_tx.send(SchedulerEvent::AuditBatchFinished {
                         batch_mods: fast_batch_names,
-                        res: Ok(fast_outcomes),
+                        res: Ok(AuditBatchWorkerResult {
+                            outcomes: fast_outcomes,
+                            csimp_observations: fast_csimp_obs,
+                        }),
                     });
                 }
                 if !batch_mods.is_empty() {
+                    let coalesce_min = 24usize.min(batch_limit);
                     let coalesce_snapshot = !is_untrusted
                         && explicit_audit_batch_cfg.is_none()
                         && (in_flight_compiles > 0 || !ready_compile_heap.is_empty())
-                        && batch_mods.len() < 64
+                        && batch_mods.len() < coalesce_min
                         && !(in_flight_compiles < compile_pool_size
                             && batch_mods
                                 .iter()
@@ -5866,8 +6812,15 @@ pub(crate) fn build_project_modules_native_with_options(
                         );
                     }
                     {
+                        let batch_with_epochs: Vec<(String, u64)> = batch_mods
+                            .into_iter()
+                            .map(|m| {
+                                let ep = module_epoch.get(&m).copied().unwrap_or(0);
+                                (m, ep)
+                            })
+                            .collect();
                         let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.push_back(batch_mods);
+                        guard.push_back(AuditWorkerJob::Batch(batch_with_epochs));
                     }
                     audit_work_cv.notify_one();
                     in_flight_audits += 1;
@@ -5877,6 +6830,7 @@ pub(crate) fn build_project_modules_native_with_options(
             }
 
             if fatal_err.is_some() {
+                compile_cancel.store(true, Ordering::SeqCst);
                 ready_to_evaluate.clear();
                 ready_compile_heap.clear();
                 compile_keys.clear();
@@ -5889,7 +6843,10 @@ pub(crate) fn build_project_modules_native_with_options(
                 }
                 {
                     let mut guard = audit_work_queue.lock().unwrap_or_else(|e| e.into_inner());
-                    let dropped = guard.len();
+                    let dropped = guard
+                        .iter()
+                        .filter(|j| matches!(j, AuditWorkerJob::Batch(_)))
+                        .count();
                     guard.clear();
                     in_flight_audits = in_flight_audits.saturating_sub(dropped);
                 }
@@ -5898,6 +6855,7 @@ pub(crate) fn build_project_modules_native_with_options(
             let all_idle = in_flight_compiles == 0
                 && in_flight_audits == 0
                 && in_flight_cas == 0
+                && !in_flight_ext_replay
                 && (fatal_err.is_some()
                     || (ready_to_evaluate.is_empty()
                         && ready_compile_heap.is_empty()
@@ -5922,10 +6880,17 @@ pub(crate) fn build_project_modules_native_with_options(
                 SchedulerEvent::CompileFinished {
                     mod_name,
                     mod_key,
+                    epoch,
                     res,
                 } => {
                     in_flight_compiles = in_flight_compiles.saturating_sub(1);
                     if fatal_err.is_some() {
+                        continue;
+                    }
+                    if module_epoch.get(&mod_name).copied().unwrap_or(0) != epoch {
+                        // Discard stale compile completed after `mod_name` was rolled back so it
+                        // never republishes artifacts, re-inserts into `spec_unlocked`, or
+                        // double-decrements `spec_in_degree`.
                         continue;
                     }
                     match res {
@@ -5936,6 +6901,74 @@ pub(crate) fn build_project_modules_native_with_options(
                                     shared_exp_memo.remove(&(mod_name.clone(), false));
                                     shared_exp_memo.remove(&(mod_name.clone(), true));
                                     replay_batch.invalidate_memo();
+                                    unverified_published_mods.insert(mod_name.clone());
+                                    // Trusted-mode speculative compile unlock: allow dependents to
+                                    // start evaluating/compiling immediately after atomic publish
+                                    // (locks already dropped) while keeping topological acceptance,
+                                    // CAS commit, sidecars, and manifest strictly gated on audit.
+                                    let preserve_lake = preserve_project
+                                        || package_is_read_only(&canon_dir, &node.pkg_root);
+                                    if !is_untrusted
+                                        && !preserve_lake
+                                        && !shared_lib_local_mods.contains(&mod_name)
+                                    {
+                                        if let Ok(compiled_tiers) =
+                                            compute_module_artifact_tier_digests_with_policy(
+                                                &node.olean_path,
+                                                preserve_lake,
+                                            )
+                                            .and_then(|td| {
+                                                anyhow::ensure!(
+                                                    td.full == dig,
+                                                    "compiled tier digest mismatch"
+                                                );
+                                                Ok(td)
+                                            })
+                                        {
+                                            probe_olean_digests
+                                                .insert(mod_name.clone(), dig.clone());
+                                            probe_tier_digests
+                                                .insert(mod_name.clone(), compiled_tiers);
+                                            spec_unlocked.insert(mod_name.clone());
+                                            if node
+                                                .direct_dag_deps
+                                                .iter()
+                                                .any(|d| warm_spec_tainted.contains(d))
+                                            {
+                                                warm_spec_tainted.insert(mod_name.clone());
+                                            }
+                                            if let Some(deps) = dependents.get(&mod_name) {
+                                                for dep_child in deps {
+                                                    if ext_blocked_mods.contains(dep_child) {
+                                                        continue;
+                                                    }
+                                                    if let Some(sdeg) =
+                                                        spec_in_degree.get_mut(dep_child)
+                                                    {
+                                                        *sdeg = sdeg.saturating_sub(1);
+                                                        if *sdeg == 0
+                                                            && !evaluated_mods.contains(dep_child)
+                                                        {
+                                                            let child_ok = dag
+                                                                .nodes
+                                                                .get(dep_child)
+                                                                .is_some_and(|cn| {
+                                                                    compute_module_raw_import_dynlibs(
+                                                                        &dag, cn,
+                                                                    )
+                                                                    .iter()
+                                                                    .all(|dp| dp.is_file())
+                                                                });
+                                                            if child_ok {
+                                                                ready_to_evaluate
+                                                                    .push_back(dep_child.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     pending_audit_meta.insert(
                                         mod_name.clone(),
                                         PendingAuditOrigin::Compiled {
@@ -5962,8 +6995,23 @@ pub(crate) fn build_project_modules_native_with_options(
                     if fatal_err.is_some() {
                         continue;
                     }
+                    let active_batch_mods: HashSet<String> = batch_mods
+                        .iter()
+                        .filter(|(m, ep)| module_epoch.get(m).copied().unwrap_or(0) == *ep)
+                        .map(|(m, _)| m.clone())
+                        .collect();
                     let mut per_mod_outcomes = match res {
-                        Ok(outcomes) => outcomes,
+                        Ok(batch_res) => {
+                            for (m, obs_pair) in batch_res.csimp_observations {
+                                if !dag.nodes.contains_key(&m) {
+                                    compiled_csimp_obs.insert(m.clone(), obs_pair.0.clone());
+                                    probe_csimp_obs.insert(m.clone(), obs_pair.0);
+                                } else if active_batch_mods.contains(&m) {
+                                    pending_csimp_obs.insert(m, obs_pair);
+                                }
+                            }
+                            batch_res.outcomes
+                        }
                         Err(e) => {
                             fatal_err = Some(e);
                             continue;
@@ -5975,8 +7023,10 @@ pub(crate) fn build_project_modules_native_with_options(
                     }
                     let mut finalize_queue: VecDeque<(String, PerModuleAuditOutcome)> =
                         VecDeque::with_capacity(batch_mods.len());
-                    for mod_name in batch_mods {
-                        if !pending_audit_meta.contains_key(&mod_name) {
+                    for (mod_name, ep) in batch_mods {
+                        if module_epoch.get(&mod_name).copied().unwrap_or(0) != ep
+                            || !pending_audit_meta.contains_key(&mod_name)
+                        {
                             continue;
                         }
                         let mod_outcome = per_mod_outcomes.remove(&mod_name).unwrap_or_else(|| {
@@ -6036,6 +7086,8 @@ pub(crate) fn build_project_modules_native_with_options(
                                 dig,
                                 preserve_lake: cas_preserve,
                                 trace_log,
+                                csimp_obs: cas_csimp_obs,
+                                csimp_posture_key,
                             } => (|| {
                                 if let Err(audit_err) = mod_audit_res {
                                     wipe_node_locked(node, cas_preserve)?;
@@ -6043,6 +7095,154 @@ pub(crate) fn build_project_modules_native_with_options(
                                             "In-kernel `.olean` audit rejected materialized CAS hit for module `{}`",
                                             mod_name
                                         )));
+                                }
+                                let verified_dep_posture =
+                                    compute_dep_csimp_posture(node, &compiled_csimp_obs);
+                                if verified_dep_posture != csimp_posture_key {
+                                    // Graceful fail-closed fallback: an upstream ancestor gained or
+                                    // revealed `@[csimp]` posture after this module was speculatively
+                                    // restored from CAS (e.g. legacy CAS entry without
+                                    // `thm:csimp_posture` or `WarmAdopted` upstream). Transitively
+                                    // roll back this module AND any speculatively restored/queued
+                                    // descendants (mirroring `WarmAdopted` rollback), recompute
+                                    // `spec_in_degree`, and re-evaluate cleanly with the exact
+                                    // verified posture instead of aborting the build.
+                                    let mut inv_stack: Vec<String> = vec![mod_name.clone()];
+                                    let mut seen_inv: HashSet<String> = HashSet::new();
+                                    seen_inv.insert(mod_name.clone());
+                                    let mut to_invalidate: Vec<String> = Vec::new();
+                                    while let Some(cur) = inv_stack.pop() {
+                                        if let Some(deps) = dependents.get(&cur) {
+                                            for d in deps {
+                                                if seen_inv.insert(d.clone()) {
+                                                    to_invalidate.push(d.clone());
+                                                    inv_stack.push(d.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    wipe_node_locked(node, cas_preserve)?;
+                                    shared_exp_memo.remove(&(mod_name.clone(), false));
+                                    shared_exp_memo.remove(&(mod_name.clone(), true));
+                                    replay_batch.invalidate_memo();
+                                    *module_epoch.entry(mod_name.clone()).or_insert(0) += 1;
+                                    compile_keys.remove(&mod_name);
+                                    spec_unlocked.remove(&mod_name);
+                                    warm_spec_tainted.remove(&mod_name);
+                                    unverified_published_mods.remove(&mod_name);
+                                    probe_olean_digests.remove(&mod_name);
+                                    probe_tier_digests.remove(&mod_name);
+                                    probe_csimp_obs.remove(&mod_name);
+                                    pending_csimp_obs.remove(&mod_name);
+                                    evaluated_mods.remove(&mod_name);
+                                    parked_for_compile.remove(&mod_name);
+                                    for d in &to_invalidate {
+                                        *module_epoch.entry(d.clone()).or_insert(0) += 1;
+                                        compile_keys.remove(d);
+                                        probe_olean_digests.remove(d);
+                                        probe_tier_digests.remove(d);
+                                        probe_csimp_obs.remove(d);
+                                        pending_csimp_obs.remove(d);
+                                        spec_unlocked.remove(d);
+                                        warm_spec_tainted.remove(d);
+                                        evaluated_mods.remove(d);
+                                        parked_for_compile.remove(d);
+                                        audited_waiting_ancestors.remove(d);
+                                        let had_unverified = unverified_published_mods.remove(d);
+                                        if let Some(d_orig) = pending_audit_meta.remove(d) {
+                                            let d_pres = match d_orig {
+                                                PendingAuditOrigin::CasRestored {
+                                                    preserve_lake: p,
+                                                    ..
+                                                } => p,
+                                                _ => {
+                                                    preserve_project
+                                                        || dag.nodes.get(d).is_some_and(|dn| {
+                                                            package_is_read_only(
+                                                                &canon_dir,
+                                                                &dn.pkg_root,
+                                                            )
+                                                        })
+                                                }
+                                            };
+                                            if let Some(dn) = dag.nodes.get(d) {
+                                                let _ = wipe_node_locked(dn, d_pres);
+                                            }
+                                            shared_exp_memo.remove(&(d.clone(), false));
+                                            shared_exp_memo.remove(&(d.clone(), true));
+                                        } else if had_unverified {
+                                            let d_pres = preserve_project
+                                                || dag.nodes.get(d).is_some_and(|dn| {
+                                                    package_is_read_only(
+                                                        &canon_dir,
+                                                        &dn.pkg_root,
+                                                    )
+                                                });
+                                            if let Some(dn) = dag.nodes.get(d) {
+                                                let _ = wipe_node_locked(dn, d_pres);
+                                            }
+                                            shared_exp_memo.remove(&(d.clone(), false));
+                                            shared_exp_memo.remove(&(d.clone(), true));
+                                        }
+                                    }
+                                    let mut inv_set: HashSet<&str> =
+                                        to_invalidate.iter().map(|s| s.as_str()).collect();
+                                    inv_set.insert(mod_name.as_str());
+                                    ready_compile_heap
+                                        .retain(|(_, Reverse(m))| !inv_set.contains(m.as_str()));
+                                    if !to_invalidate.is_empty() {
+                                        ready_to_evaluate
+                                            .retain(|m| !inv_set.contains(m.as_str()));
+                                        pending_audit_queue
+                                            .retain(|m| !inv_set.contains(m.as_str()));
+                                        finalize_queue
+                                            .retain(|(m, _)| !inv_set.contains(m.as_str()));
+                                    }
+                                    for (m_name, &vdeg) in &in_degree {
+                                        if !completed_mods.contains(m_name) {
+                                            let mut sdeg = vdeg;
+                                            for sp in &spec_unlocked {
+                                                if !completed_mods.contains(sp)
+                                                    && dependents
+                                                        .get(sp)
+                                                        .is_some_and(|l| l.contains(m_name))
+                                                {
+                                                    sdeg = sdeg.saturating_sub(1);
+                                                }
+                                            }
+                                            spec_in_degree.insert(m_name.clone(), sdeg);
+                                        }
+                                    }
+                                    let deg0 = in_degree.get(&mod_name).copied().unwrap_or(0) == 0;
+                                    let spec0_ready =
+                                        spec_in_degree.get(&mod_name).copied().unwrap_or(1) == 0
+                                            && node
+                                                .direct_dag_deps
+                                                .iter()
+                                                .all(|imp| probe_tier_digests.contains_key(imp));
+                                    if deg0 || spec0_ready {
+                                        ready_to_evaluate.push_back(mod_name.clone());
+                                    }
+                                    return Ok(None);
+                                }
+                                if let Some(obs) = cas_csimp_obs {
+                                    pending_csimp_obs.entry(mod_name.clone()).or_insert_with(|| {
+                                        let raw: Vec<String> = obs
+                                            .entries
+                                            .iter()
+                                            .map(|e| match &e.scope {
+                                                Some(s) => format!(
+                                                    "scoped:{s}:{}->{}:{}",
+                                                    e.from, e.to, e.theorem
+                                                ),
+                                                None => format!(
+                                                    "global:{}->{}:{}",
+                                                    e.from, e.to, e.theorem
+                                                ),
+                                            })
+                                            .collect();
+                                        (obs, raw)
+                                    });
                                 }
                                 let post_audit_dig = compute_olean_artifact_set_digest_with_policy(
                                     &node.olean_path,
@@ -6087,7 +7287,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                             cached_ws_inputs_digest.as_deref(),
                                         );
                                     }
-                                    write_file_atomic(
+                                    write_ephemeral_sidecar_atomic(
                                         &module_setup_json_path(node),
                                         &serde_json::to_vec(&build_setup_json(
                                             &cfg, &dag, node, None, None,
@@ -6095,6 +7295,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     )?;
                                 }
                                 report.modules_cached += 1;
+                                hb_cached.fetch_add(1, Ordering::Relaxed);
                                 report.cached_modules.push(mod_name.clone());
                                 Ok(Some((dig, None)))
                             })(),
@@ -6125,15 +7326,29 @@ pub(crate) fn build_project_modules_native_with_options(
                                                 }
                                             }
                                         }
+                                        *module_epoch.entry(mod_name.clone()).or_insert(0) += 1;
+                                        compile_keys.remove(&mod_name);
                                         probe_olean_digests.remove(&mod_name);
                                         probe_tier_digests.remove(&mod_name);
+                                        probe_csimp_obs.remove(&mod_name);
+                                        pending_csimp_obs.remove(&mod_name);
+                                        // Keep `mod_name` tainted across fallback recompilation until
+                                        // its rebuilt `.olean` passes in-kernel audit (`module_accepted`).
+                                        warm_spec_tainted.insert(mod_name.clone());
                                         for d in &to_invalidate {
+                                            *module_epoch.entry(d.clone()).or_insert(0) += 1;
+                                            compile_keys.remove(d);
                                             probe_olean_digests.remove(d);
                                             probe_tier_digests.remove(d);
+                                            probe_csimp_obs.remove(d);
+                                            pending_csimp_obs.remove(d);
                                             spec_unlocked.remove(d);
+                                            warm_spec_tainted.remove(d);
                                             evaluated_mods.remove(d);
                                             parked_for_compile.remove(d);
                                             audited_waiting_ancestors.remove(d);
+                                            let had_unverified =
+                                                unverified_published_mods.remove(d);
                                             if let Some(d_orig) = pending_audit_meta.remove(d) {
                                                 let d_pres = match d_orig {
                                                     PendingAuditOrigin::CasRestored {
@@ -6155,15 +7370,32 @@ pub(crate) fn build_project_modules_native_with_options(
                                                 }
                                                 shared_exp_memo.remove(&(d.clone(), false));
                                                 shared_exp_memo.remove(&(d.clone(), true));
+                                            } else if had_unverified {
+                                                let d_pres = preserve_project
+                                                    || dag.nodes.get(d).is_some_and(|dn| {
+                                                        package_is_read_only(
+                                                            &canon_dir,
+                                                            &dn.pkg_root,
+                                                        )
+                                                    });
+                                                if let Some(dn) = dag.nodes.get(d) {
+                                                    let _ = wipe_node_locked(dn, d_pres);
+                                                }
                                             }
                                         }
+                                        let mut inv_set: HashSet<&str> =
+                                            to_invalidate.iter().map(|s| s.as_str()).collect();
+                                        inv_set.insert(mod_name.as_str());
+                                        ready_compile_heap.retain(|(_, Reverse(m))| {
+                                            !inv_set.contains(m.as_str())
+                                        });
                                         if !to_invalidate.is_empty() {
-                                            let inv_set: HashSet<&str> =
-                                                to_invalidate.iter().map(|s| s.as_str()).collect();
                                             ready_to_evaluate
                                                 .retain(|m| !inv_set.contains(m.as_str()));
                                             pending_audit_queue
                                                 .retain(|m| !inv_set.contains(m.as_str()));
+                                            finalize_queue
+                                                .retain(|(m, _)| !inv_set.contains(m.as_str()));
                                         }
                                         for (m_name, &vdeg) in &in_degree {
                                             if !completed_mods.contains(m_name) {
@@ -6243,7 +7475,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                         true,
                                         cached_ws_inputs_digest.as_deref(),
                                     );
-                                    write_file_atomic(
+                                    write_ephemeral_sidecar_atomic(
                                         &module_setup_json_path(node),
                                         &serde_json::to_vec(&build_setup_json(
                                             &cfg, &dag, node, None, None,
@@ -6251,6 +7483,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     )?;
                                 }
                                 report.modules_up_to_date_reused += 1;
+                                hb_cached.fetch_add(1, Ordering::Relaxed);
                                 let warm_cas_store_opt = (!tainted_elab_host_effect_mods
                                     .contains(&mod_name))
                                 .then(|| {
@@ -6321,6 +7554,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                     }
                                 }
                                 report.modules_compiled += 1;
+                                hb_compiled.fetch_add(1, Ordering::Relaxed);
                                 report.compiled_modules.push(mod_name.clone());
                                 let cas_store_opt = (!tainted_elab_host_effect_mods
                                     .contains(&mod_name))
@@ -6376,16 +7610,93 @@ pub(crate) fn build_project_modules_native_with_options(
                                         }
                                     }
                                 }
-                                if let Some((cas_key, cas_dur_ms, cas_trace_log)) = cas_req_opt {
+                                let mod_csimp_obs_pair = pending_csimp_obs.remove(&mod_name);
+                                if let Some((ref obs, ref raw_entries)) = mod_csimp_obs_pair {
+                                    compiled_csimp_obs.insert(mod_name.clone(), obs.clone());
+                                    probe_csimp_obs.insert(mod_name.clone(), obs.clone());
+                                    compiled_csimp_raw.insert(
+                                        mod_name.clone(),
+                                        (obs.imports.clone(), raw_entries.clone()),
+                                    );
+                                    if !is_untrusted {
+                                        let _ = crate::zygote::store_compiled_module_csimp_observation(
+                                            store,
+                                            &cfg.toolchain,
+                                            &accepted_dig,
+                                            &obs.imports,
+                                            raw_entries,
+                                            trust_domain,
+                                        );
+                                    }
+                                }
+                                let mut precomputed_tiers: Option<ModuleArtifactTierDigests> = None;
+                                if let Some((mut cas_key, cas_dur_ms, cas_trace_log)) = cas_req_opt {
+                                    // Ensure CAS key reflects verified transitive ancestor `@[csimp]`
+                                    // posture even when `mod_name` was compiled speculatively before
+                                    // an ancestor carrying `@[csimp]` finished auditing.
+                                    let verified_dep_csimp =
+                                        compute_dep_csimp_posture(node, &compiled_csimp_obs);
+                                    if verified_dep_csimp.is_some() {
+                                        match gather_module_dep_digests_and_dynlibs(
+                                            &cfg,
+                                            &dag,
+                                            node,
+                                            &tier_digests,
+                                        )
+                                        .and_then(|(dep_digs, _, dyn_digs)| {
+                                            compute_module_cas_key_with_dynlibs_and_csimp(
+                                                &cfg,
+                                                node,
+                                                &dep_digs,
+                                                node.needs_c,
+                                                &dyn_digs,
+                                                verified_dep_csimp.as_deref(),
+                                            )
+                                        }) {
+                                            Ok(recomputed_key) => cas_key = recomputed_key,
+                                            Err(e) => {
+                                                fatal_err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
                                     match read_consistent_module_cas_blobs_locked(&canon_dir, node)
                                     {
                                         Ok(mut raw_items) => {
+                                            // Compute tier digests directly from the already-read
+                                            // staged bytes (eliminating redundant disk re-reads and
+                                            // pre-populating BLAKE3 hashes for `CasHashJob`).
+                                            match compute_module_artifact_tier_digests_from_staged_blobs(
+                                                &node.olean_path,
+                                                &mut raw_items,
+                                            ) {
+                                                Some(td) if td.full == accepted_dig => {
+                                                    precomputed_tiers = Some(td);
+                                                }
+                                                Some(_) => {
+                                                    fatal_err = Some(anyhow::anyhow!(
+                                                        "Artifact tier digest mismatch after audit for `{}`",
+                                                        mod_name
+                                                    ));
+                                                    break;
+                                                }
+                                                None => {
+                                                    fatal_err = Some(anyhow::anyhow!(
+                                                        "Missing `.olean` in staged CAS blobs after audit for `{}`",
+                                                        mod_name
+                                                    ));
+                                                    break;
+                                                }
+                                            }
                                             if !cas_trace_log.is_empty() {
                                                 match serde_json::to_vec(&cas_trace_log) {
                                                     Ok(log_bytes) => {
                                                         let sz = log_bytes.len() as u64;
+                                                        let h = blake3::hash(&log_bytes)
+                                                            .to_hex()
+                                                            .to_string();
                                                         raw_items.push((
-                                                            String::new(),
+                                                            h,
                                                             log_bytes,
                                                             "trace_log".to_string(),
                                                             "thm:trace_log".to_string(),
@@ -6394,6 +7705,32 @@ pub(crate) fn build_project_modules_native_with_options(
                                                     }
                                                     Err(e) => {
                                                         fatal_err = Some(e.into());
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if let Some((ref imps, ref raw_csimp)) =
+                                                compiled_csimp_raw.get(&mod_name)
+                                            {
+                                                match crate::kernel::serialize_compiled_csimp_observation_json(
+                                                    imps,
+                                                    raw_csimp,
+                                                ) {
+                                                    Ok(csimp_bytes) => {
+                                                        let sz = csimp_bytes.len() as u64;
+                                                        let h = blake3::hash(&csimp_bytes)
+                                                            .to_hex()
+                                                            .to_string();
+                                                        raw_items.push((
+                                                            h,
+                                                            csimp_bytes,
+                                                            "csimp_posture".to_string(),
+                                                            "thm:csimp_posture".to_string(),
+                                                            sz,
+                                                        ));
+                                                    }
+                                                    Err(e) => {
+                                                        fatal_err = Some(e);
                                                         break;
                                                     }
                                                 }
@@ -6421,7 +7758,9 @@ pub(crate) fn build_project_modules_native_with_options(
                                         }
                                     }
                                 }
-                                let accepted_tiers =
+                                let accepted_tiers = if let Some(td) = precomputed_tiers {
+                                    td
+                                } else {
                                     match compute_module_artifact_tier_digests_with_policy(
                                         &node.olean_path,
                                         preserve_lake,
@@ -6438,12 +7777,15 @@ pub(crate) fn build_project_modules_native_with_options(
                                             fatal_err = Some(e);
                                             break;
                                         }
-                                    };
+                                    }
+                                };
                                 olean_digests.insert(mod_name.clone(), accepted_dig.clone());
                                 probe_olean_digests.insert(mod_name.clone(), accepted_dig);
                                 tier_digests.insert(mod_name.clone(), accepted_tiers.clone());
                                 probe_tier_digests.insert(mod_name.clone(), accepted_tiers);
                                 let was_spec = spec_unlocked.remove(&mod_name);
+                                warm_spec_tainted.remove(&mod_name);
+                                unverified_published_mods.remove(&mod_name);
                                 completed_mods.insert(mod_name.clone());
                                 record_scheduler_test_event(
                                     "module_accepted",
@@ -6483,7 +7825,9 @@ pub(crate) fn build_project_modules_native_with_options(
                                                 {
                                                     finalize_queue
                                                         .push_back((dep_child.clone(), wait_res));
-                                                } else if !evaluated_mods.contains(dep_child) {
+                                                } else if !evaluated_mods.contains(dep_child)
+                                                    && !ext_blocked_mods.contains(dep_child)
+                                                {
                                                     ready_to_evaluate.push_back(dep_child.clone());
                                                 }
                                             } else if spec_in_degree
@@ -6493,6 +7837,7 @@ pub(crate) fn build_project_modules_native_with_options(
                                                 == 0
                                                 && !evaluated_mods.contains(dep_child)
                                                 && !parked_for_compile.contains(dep_child)
+                                                && !ext_blocked_mods.contains(dep_child)
                                             {
                                                 let child_ok =
                                                     dag.nodes.get(dep_child).is_some_and(|cn| {
@@ -6579,6 +7924,36 @@ pub(crate) fn build_project_modules_native_with_options(
                         }
                     }
                 }
+                SchedulerEvent::ExternalReplayFinished { res, elapsed_ms } => {
+                    in_flight_ext_replay = false;
+                    ext_replay_ms = elapsed_ms;
+                    if fatal_err.is_some() {
+                        continue;
+                    }
+                    match res {
+                        Ok(ext_obs) => {
+                            for (m, obs) in ext_obs {
+                                compiled_csimp_obs.insert(m.clone(), obs.clone());
+                                probe_csimp_obs.insert(m, obs);
+                            }
+                            replay_batch.invalidate_memo();
+                            let unblocked: Vec<String> = ext_blocked_mods.drain().collect();
+                            for mod_name in unblocked {
+                                let deg0 = in_degree.get(&mod_name).copied().unwrap_or(1) == 0;
+                                let sdeg0 =
+                                    spec_in_degree.get(&mod_name).copied().unwrap_or(1) == 0;
+                                if (deg0 || (sdeg0 && !parked_for_compile.contains(&mod_name)))
+                                    && !evaluated_mods.contains(&mod_name)
+                                {
+                                    ready_to_evaluate.push_back(mod_name);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            fatal_err = Some(e);
+                        }
+                    }
+                }
             }
         }
 
@@ -6603,10 +7978,11 @@ pub(crate) fn build_project_modules_native_with_options(
         }
         Ok(())
     });
+    drop(_heartbeat_guard);
 
     let sched_ms = t_sched.elapsed().as_millis();
     if let Err(err) = scheduler_res {
-        wipe_unverified_candidates(&pending_audit_meta);
+        wipe_unverified_candidates(&pending_audit_meta, &unverified_published_mods);
         return Err(err);
     }
     let t_staged_paths = std::time::Instant::now();
@@ -6683,6 +8059,46 @@ pub(crate) fn build_project_modules_native_with_options(
     report
         .cached_modules
         .sort_by_key(|m| topo_rank.get(m.as_str()).copied().unwrap_or(usize::MAX));
+    if !compiled_csimp_obs.is_empty() {
+        let mut root_mods: Vec<String> = dag.nodes.keys().cloned().collect();
+        root_mods.sort();
+        root_mods.dedup();
+        // Normalize `imports` to modules present in `compiled_csimp_obs` (excluding toolchain
+        // builtins already bound by `lean_bin`) so `compute_workspace_transitive_csimp_posture_digest`
+        // walks the exact non-sysroot compiled closure across DAG and external `.lake/packages/*`.
+        let known_mods: HashSet<String> = compiled_csimp_obs.keys().cloned().collect();
+        let closed_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
+            compiled_csimp_obs
+                .iter()
+                .map(|(m, obs)| {
+                    let imps = obs
+                        .imports
+                        .iter()
+                        .filter(|i| known_mods.contains(*i))
+                        .cloned()
+                        .collect();
+                    (
+                        m.clone(),
+                        crate::kernel::CompiledModuleCsimpObservation {
+                            imports: imps,
+                            entries: obs.entries.clone(),
+                        },
+                    )
+                })
+                .collect();
+        let present_roots: Vec<String> = root_mods
+            .into_iter()
+            .filter(|r| closed_obs.contains_key(r))
+            .collect();
+        if !present_roots.is_empty() {
+            report.transitive_csimp_posture_digest = Some(
+                crate::kernel::compute_workspace_transitive_csimp_posture_digest(
+                    &present_roots,
+                    &closed_obs,
+                )?,
+            );
+        }
+    }
     validate_materialized_artifacts(&cfg)?;
     if profile_phases {
         eprintln!(
@@ -6811,6 +8227,53 @@ pub fn build_cone_export_filter(
     let canon_dir = project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.to_path_buf());
+    // Apply project `turbo-lean.toml` policy settings (only for env vars not already set by the
+    // caller) so `--cone` CAS keys match those written by `turbo-lean build --project-dir`, and
+    // restore them on exit.
+    struct PolicyEnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for PolicyEnvRestore {
+        fn drop(&mut self) {
+            for (k, prev) in self.0.drain(..) {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+    let mut _policy_guard = PolicyEnvRestore(Vec::new());
+    if let Ok(Some(toml_txt)) = crate::splitter::read_project_config(&canon_dir, None) {
+        let mut set_if_unset = |env_key: &'static str, val: Option<String>| {
+            let prev = std::env::var_os(env_key);
+            let is_unset_or_empty = prev
+                .as_ref()
+                .map(|v| v.to_string_lossy().trim().is_empty())
+                .unwrap_or(true);
+            if is_unset_or_empty {
+                if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                    _policy_guard.0.push((env_key, prev));
+                    std::env::set_var(env_key, v);
+                }
+            }
+        };
+        for (sec, field, env_key) in [
+            ("axioms", "allow", crate::splitter::ALLOWED_AXIOMS_ENV),
+            ("csimp", "allow", "TURBO_LEAN_ALLOWED_CSIMP"),
+            ("unsafe", "allow", "TURBO_LEAN_ALLOWED_UNSAFE"),
+            ("implemented_by", "allow", "TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
+            ("ffi", "allow", "TURBO_LEAN_ALLOWED_FFI"),
+            ("host_effects", "trust", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
+            (
+                "host_effects",
+                "trust_pure_elab",
+                crate::splitter::TRUSTED_PURE_ELAB_ENV,
+            ),
+        ] {
+            let joined = crate::accelerators::toml_string_array(&toml_txt, sec, field)
+                .map(|xs| xs.join(","));
+            set_if_unset(env_key, joined);
+        }
+    }
     let cfg = resolve_project_config_with_trust(&canon_dir, false)?;
     // Use `is_untrusted = true` solely during cone DAG expansion so dependency-package
     // modules with fresh `.olean`s on disk are expanded as explicit `ModuleNode`s in
@@ -6820,9 +8283,49 @@ pub fn build_cone_export_filter(
     let preserve_project = crate::lake_build::worktree_auto_link_disabled(&canon_dir);
 
     let mut tier_digests: HashMap<String, ModuleArtifactTierDigests> = HashMap::new();
+    let mut cone_csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
+        BTreeMap::new();
     let mut allowed_actions: HashSet<String> = HashSet::new();
     let mut allowed_replay_modules: HashSet<String> = HashSet::new();
     let mut allowed_replay_artifact_digests: HashSet<String> = HashSet::new();
+
+    let (cone_lean_path_env, _) = build_lean_search_path(&cfg, false);
+    let dump_fallback_csimp_obs =
+        |target_mod: &str,
+         target_olean: &Path,
+         obs_map: &mut BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation>| {
+            if obs_map.contains_key(target_mod)
+                || !target_olean.is_file()
+                || !cfg.lean_bin.is_file()
+            {
+                return;
+            }
+            let req = vec![target_mod.to_string()];
+            if let Ok(snap) =
+                crate::zygote::materialize_bound_audit_closure(&cfg, &req, &cone_lean_path_env)
+            {
+                if let Ok((snap_lp, _)) =
+                    crate::zygote::ensure_bound_audit_closure(&snap, "cone_export_csimp_dump")
+                {
+                    let pinned_fd = crate::zygote::snapshot_pinned_dir_raw_fd(&snap);
+                    if let Ok(reply) = crate::zygote::dump_module_csimp_with_zygote(
+                        &store.root,
+                        &cfg,
+                        &req,
+                        &snap_lp,
+                        &[],
+                        false,
+                        pinned_fd,
+                    ) {
+                        if let Ok(parsed) = crate::zygote::parse_dump_module_csimp_reply(&reply) {
+                            for (m, (obs, _)) in parsed {
+                                obs_map.entry(m).or_insert(obs);
+                            }
+                        }
+                    }
+                }
+            }
+        };
 
     for node in dag.nodes.values() {
         allowed_replay_modules.insert(node.module_name.clone());
@@ -6833,6 +8336,15 @@ pub fn build_cone_export_filter(
                 if let Ok(td) =
                     compute_module_artifact_tier_digests_with_policy(ext_path, preserve_ext)
                 {
+                    let ck = crate::zygote::csimp_observation_cache_action_key(&td.full);
+                    if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {
+                        if let Ok(Some(obs)) =
+                            crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                        {
+                            cone_csimp_obs.insert(ext_mod.clone(), obs);
+                        }
+                    }
+                    dump_fallback_csimp_obs(ext_mod, ext_path, &mut cone_csimp_obs);
                     tier_digests.insert(ext_mod.clone(), td);
                 }
                 if let Ok(rd) = compute_replayed_olean_ilean_digest(ext_path) {
@@ -6855,6 +8367,15 @@ pub fn build_cone_export_filter(
             if let Ok(disk_td) =
                 compute_module_artifact_tier_digests_with_policy(&node.olean_path, preserve_node)
             {
+                let ck = crate::zygote::csimp_observation_cache_action_key(&disk_td.full);
+                if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {
+                    if let Ok(Some(obs)) =
+                        crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                    {
+                        cone_csimp_obs.insert(mod_name.clone(), obs);
+                    }
+                }
+                dump_fallback_csimp_obs(mod_name, &node.olean_path, &mut cone_csimp_obs);
                 tier_digests.insert(mod_name.clone(), disk_td);
             }
             if let Ok(rd) = compute_replayed_olean_ilean_digest(&node.olean_path) {
@@ -6862,25 +8383,27 @@ pub fn build_cone_export_filter(
             }
             continue;
         };
-        let key_no_c = compute_module_cas_key_with_dynlibs(
+        let dep_csimp_posture = compute_dep_csimp_posture_for_node(&dag, node, &cone_csimp_obs);
+        let (key_no_c, key_with_c_opt) = compute_module_cas_key_pair_with_dynlibs_and_csimp(
             &cfg,
             node,
             &dep_digests_vec,
             false,
-            &dynlib_digests,
-        )?;
-        let key_with_c = compute_module_cas_key_with_dynlibs(
-            &cfg,
-            node,
-            &dep_digests_vec,
             true,
             &dynlib_digests,
+            dep_csimp_posture.as_deref(),
         )?;
+        let key_with_c = key_with_c_opt.expect("also_compute_needs_c_true=true");
         let mut resolved_tiers: Option<ModuleArtifactTierDigests> = None;
         if !tainted_elab_host_effect_mods.contains(mod_name) {
             for cand_key in [&key_no_c, &key_with_c] {
                 if let Ok(Some(outputs)) = store.get_cached_action(cand_key, "trusted") {
                     allowed_actions.insert(cand_key.clone());
+                    if let Ok(Some(obs)) =
+                        crate::zygote::read_cached_csimp_posture_blob(store, &outputs)
+                    {
+                        cone_csimp_obs.insert(mod_name.clone(), obs);
+                    }
                     if let Some((art_tiers, rep_dig)) =
                         compute_cas_outputs_artifact_and_replay_digests(&outputs)
                     {
@@ -6893,11 +8416,30 @@ pub fn build_cone_export_filter(
                 }
             }
         }
+        // Populate `resolved_tiers` from on-disk artifacts BEFORE looking up `csimp_obs:<full>`
+        // so prebuilt external `.lake/packages/*` modules expanded into `dag.nodes` (which have
+        // `csimp_obs:<full>` in CAS but no `module_unit` action) resolve their `@[csimp]` posture
+        // before downstream root modules compute `dep_csimp_posture`.
         if resolved_tiers.is_none() {
             if let Ok(disk_td) =
                 compute_module_artifact_tier_digests_with_policy(&node.olean_path, preserve_node)
             {
                 resolved_tiers = Some(disk_td);
+            }
+        }
+        if !cone_csimp_obs.contains_key(mod_name) {
+            if let Some(ref td) = resolved_tiers {
+                let ck = crate::zygote::csimp_observation_cache_action_key(&td.full);
+                if let Ok(Some(outs)) = store.get_cached_action(&ck, "trusted") {
+                    if let Ok(Some(obs)) =
+                        crate::zygote::read_cached_csimp_posture_blob(store, &outs)
+                    {
+                        cone_csimp_obs.insert(mod_name.clone(), obs);
+                    }
+                }
+            }
+            if !cone_csimp_obs.contains_key(mod_name) {
+                dump_fallback_csimp_obs(mod_name, &node.olean_path, &mut cone_csimp_obs);
             }
         }
         if let Ok(rd) = compute_replayed_olean_ilean_digest(&node.olean_path) {

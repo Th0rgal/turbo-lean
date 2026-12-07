@@ -982,6 +982,289 @@ pub(crate) fn identity_cache_dir() -> Option<PathBuf> {
     Some(fallback)
 }
 
+/// Verified private persistent subdirectory directly under `persistent_cache_root()`
+/// (e.g. `lean_githash_v1`, `lake_mat_v1`), NEVER under a project directory or `.lake/`.
+/// When `create` is true, creates missing leaf with `0o700`; when false, never mutates permissions.
+pub(crate) fn persistent_store_private_subdir(subdir: &str, create: bool) -> Option<PathBuf> {
+    if !is_safe_single_shm_segment(subdir) {
+        return None;
+    }
+    let root = persistent_cache_root()?;
+    let dir = root.join(subdir);
+    #[cfg(unix)]
+    {
+        ensure_trusted_cache_root(&root)?;
+        verify_or_create_private_dir_one(&dir, create)?;
+    }
+    #[cfg(not(unix))]
+    {
+        if create {
+            fs::create_dir_all(&dir).ok()?;
+        } else if !dir.is_dir() {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Read `<persistent_cache_root>/<subdir>/<file_name>` fail-closed WITHOUT mutating permissions:
+/// returns `None` if root/subdir/file is missing, symlinked, foreign-owned, group/other readable,
+/// or multiply linked (`nlink != 1`).
+pub(crate) fn read_verified_private_store_file(subdir: &str, file_name: &str) -> Option<Vec<u8>> {
+    if !is_safe_single_shm_segment(subdir) || !is_safe_single_shm_segment(file_name) {
+        return None;
+    }
+    let dir = persistent_store_private_subdir(subdir, false)?;
+    let file_path = dir.join(file_name);
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let sym_meta = fs::symlink_metadata(&file_path).ok()?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_file() {
+            return None;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts.open(&file_path).ok()?;
+        let meta = f.metadata().ok()?;
+        let euid = unsafe { libc::geteuid() };
+        // Reject hardlinks (`nlink > 1`); allow `nlink == 0` when a concurrent atomic `rename`
+        // replaces the entry while our `O_NOFOLLOW` descriptor is open on the previous valid file.
+        if !meta.file_type().is_file()
+            || meta.nlink() > 1
+            || meta.uid() != euid
+            || (meta.mode() & 0o077) != 0
+        {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(meta.len() as usize);
+        f.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::read(&file_path).ok()
+    }
+}
+
+/// Atomically write `bytes` to `<persistent_cache_root>/<subdir>/<file_name>` with `0o600`
+/// permissions inside a verified `0o700` `euid`-owned directory using unique temp + `sync_all` +
+/// `rename`, refusing non-regular/symlink targets.
+pub(crate) fn write_verified_private_store_file(
+    subdir: &str,
+    file_name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    if !is_safe_single_shm_segment(subdir) || !is_safe_single_shm_segment(file_name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid persistent store segment",
+        ));
+    }
+    let dir = persistent_store_private_subdir(subdir, true).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "untrusted or unowned persistent_cache_root",
+        )
+    })?;
+    let target = dir.join(file_name);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing non-regular persistent cache target {}",
+                    target.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let (mut tmp_f, tmp_path) = open_unique_exclusive_tmp(&target, 0o600)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = tmp_f.set_permissions(fs::Permissions::from_mode(0o600)) {
+            drop(tmp_f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+    if let Err(e) = tmp_f.write_all(bytes).and_then(|()| tmp_f.sync_all()) {
+        drop(tmp_f);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(tmp_f);
+    match fs::symlink_metadata(&target) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing non-regular persistent cache target {}",
+                    target.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, &target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+thread_local! {
+    static UNTRUSTED_SHM_BYPASS_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FORCE_NON_LOCAL_FS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard that disables reading or writing new/widened shm digest caches while untrusted
+/// verification is active on this thread (P4-H3 C9 / M14).
+pub(crate) struct UntrustedShmBypassGuard;
+
+impl Drop for UntrustedShmBypassGuard {
+    fn drop(&mut self) {
+        UNTRUSTED_SHM_BYPASS_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+pub(crate) fn enter_untrusted_shm_bypass() -> UntrustedShmBypassGuard {
+    UNTRUSTED_SHM_BYPASS_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    UntrustedShmBypassGuard
+}
+
+#[inline]
+pub(crate) fn is_untrusted_shm_bypass_active() -> bool {
+    UNTRUSTED_SHM_BYPASS_DEPTH.with(|d| d.get() > 0)
+}
+
+#[cfg(test)]
+pub(crate) struct ForceNonLocalFsGuard(bool);
+
+#[cfg(test)]
+impl Drop for ForceNonLocalFsGuard {
+    fn drop(&mut self) {
+        FORCE_NON_LOCAL_FS_FOR_TEST.with(|f| f.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn force_non_local_fs_for_test() -> ForceNonLocalFsGuard {
+    let prev = FORCE_NON_LOCAL_FS_FOR_TEST.with(|f| {
+        let old = f.get();
+        f.set(true);
+        old
+    });
+    ForceNonLocalFsGuard(prev)
+}
+
+static LOCAL_FS_DEV_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+    std::sync::OnceLock::new();
+
+/// Local-filesystem allowlist for cross-process shm persistence (P4-H3 C12): returns `true` only
+/// when `statfs` confirms a local kernel filesystem (ext2/3/4, XFS, Btrfs, tmpfs, overlayfs, ZFS
+/// on Linux; `MNT_LOCAL` on macOS). Network / FUSE mounts (NFS, CIFS, SMB, FUSE, 9P) return
+/// `false` so callers restrict themselves to in-process memos only.
+pub(crate) fn path_is_on_local_fs(path: &Path) -> bool {
+    #[cfg(test)]
+    if FORCE_NON_LOCAL_FS_FOR_TEST.with(|f| f.get()) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let dev = meta.dev();
+        let cache = LOCAL_FS_DEV_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(g) = cache.lock() {
+            if let Some(&is_local) = g.get(&dev) {
+                return is_local;
+            }
+        }
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
+        if rc != 0 {
+            return false;
+        }
+        let ftype = st.f_type as u64;
+        let is_local = matches!(
+            ftype,
+            0xEF53       // EXT2/EXT3/EXT4_SUPER_MAGIC
+                | 0x58465342 // XFS_SUPER_MAGIC
+                | 0x9123683E // BTRFS_SUPER_MAGIC
+                | 0x01021994 // TMPFS_MAGIC
+                | 0x794C7630 // OVERLAYFS_SUPER_MAGIC
+                | 0x2FC12FC1 // ZFS_SUPER_MAGIC
+        );
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= 256 {
+                g.clear();
+            }
+            g.insert(dev, is_local);
+        }
+        is_local
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        let dev = meta.dev();
+        let cache = LOCAL_FS_DEV_CACHE
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(g) = cache.lock() {
+            if let Some(&is_local) = g.get(&dev) {
+                return is_local;
+            }
+        }
+        let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
+        if rc != 0 {
+            return false;
+        }
+        let is_local = (st.f_flags & (libc::MNT_LOCAL as u32)) != 0;
+        if let Ok(mut g) = cache.lock() {
+            if g.len() >= 256 {
+                g.clear();
+            }
+            g.insert(dev, is_local);
+        }
+        is_local
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Re-verify (without creating) the private directory chain a staging cache file lives in:
 /// `sub_path` itself, plus `staging_shm_dir()` when `sub_path` is inside it or the
 /// `<root>/staging` parent otherwise. Shared by the fail-closed reader and writer.
@@ -3188,9 +3471,13 @@ mod tests {
                 let om_key = &blake3::hash(olean_path.to_string_lossy().as_bytes())
                     .to_hex()
                     .to_string()[..28];
+                let fh_canon_bytes = crate::module_builder::canon_artifact_path_bytes(&olean_path)
+                    .expect("canon olean bytes");
                 let om_path = staging
-                    .join("olean_meta_v2")
-                    .join(format!("om_{om_key}.json"));
+                    .join(crate::module_builder::SHM_FILE_HASH_NAMESPACE)
+                    .join(crate::module_builder::shm_file_hash_cache_file_name(
+                        &fh_canon_bytes,
+                    ));
                 let oi_path = staging
                     .join("olean_iface_v2")
                     .join(format!("oi_{om_key}.json"));
@@ -3228,8 +3515,8 @@ mod tests {
 
                 let mut forged_om: serde_json::Value =
                     serde_json::from_slice(&fs::read(&om_path)?)?;
-                forged_om["digest"] = serde_json::json!("forged_meta_digest_0000");
-                forged_om["imports"] = serde_json::json!([[], false]);
+                forged_om["blake3"] = serde_json::json!(vec![0xEEu8; 32]);
+                forged_om["olean_imports"] = serde_json::json!([[], false]);
                 let forged_om_bytes = serde_json::to_vec(&forged_om)?;
 
                 let mut forged_oi: serde_json::Value =
@@ -3345,7 +3632,7 @@ mod tests {
                 fs::set_permissions(&ot_path, fs::Permissions::from_mode(0o600))?;
                 for sub in [
                     "src_hygiene_v2",
-                    "olean_meta_v2",
+                    crate::module_builder::SHM_FILE_HASH_NAMESPACE,
                     "olean_iface_v2",
                     crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE,
                     crate::module_builder::SHM_OLEAN_TIER_NAMESPACE,
@@ -3361,7 +3648,7 @@ mod tests {
                 assert_all_caches_miss_and_recompute_truth()?;
                 for sub in [
                     "src_hygiene_v2",
-                    "olean_meta_v2",
+                    crate::module_builder::SHM_FILE_HASH_NAMESPACE,
                     "olean_iface_v2",
                     crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE,
                     crate::module_builder::SHM_OLEAN_TIER_NAMESPACE,
@@ -5011,6 +5298,736 @@ mod tests {
         match prev_cache_dir {
             Some(v) => std::env::set_var("TURBO_LEAN_CACHE_DIR", v),
             None => std::env::remove_var("TURBO_LEAN_CACHE_DIR"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p4_h3_mutants_m1_to_m4_m6_m7_m13_m14_m16_per_file_cache_and_search_dir_memo()
+    -> anyhow::Result<()> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_staging = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "turbo_p4_h3_m1_m16_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+            let staging = root.join("staging");
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &staging);
+
+            // Create minimal valid-magic `.olean` + companions and age past 2s STAT_TRUST_WINDOW_NS.
+            let art_dir = root.join("arts");
+            fs::create_dir_all(&art_dir)?;
+            let olean = art_dir.join("Sample.olean");
+            let ilean = olean.with_extension("ilean");
+            let srv = PathBuf::from(format!("{}.server", olean.display()));
+            let ir = olean.with_extension("ir");
+            let ir_sig = PathBuf::from(format!("{}.sig", ir.display()));
+
+            let mut olean_bytes = vec![0x41u8; 4096];
+            olean_bytes[..5].copy_from_slice(b"olean");
+            fs::write(&olean, &olean_bytes)?;
+            fs::write(&ilean, b"{\"directImports\":[]}")?;
+            fs::write(&ir, b"ir-v1")?;
+            fs::write(&ir_sig, b"irsig-v1")?;
+            // Leave `.olean.server` absent initially (used for M3).
+
+            // Age past STAT_TRUST_WINDOW_NS (2s) once for all aged tests.
+            std::thread::sleep(std::time::Duration::from_millis(2200));
+
+            // --- M16: cached vs fresh uncached digest byte-identical across ALL 6 digest paths ---
+            // Measure cold `compute_single_olean_digest_and_imports_with_stats` FIRST (with empty
+            // in-process + shm caches) so cold-read vs in-process per-file hit vs shm per-file hit
+            // are all proven byte-identical (`olean-full:v3:` format parity).
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let comp = crate::lake_build::single_olean_companion_paths(&olean);
+            let (fresh_iface, _, _) =
+                crate::lake_build::compute_single_olean_digest_and_imports_with_stats(
+                    &olean,
+                    &comp,
+                    crate::lake_build::single_olean_stat_bundle(&olean, &comp),
+                )
+                .expect("fresh cold iface");
+            let fresh_replayed =
+                crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?;
+            let fresh_artset = crate::module_builder::compute_olean_artifact_set_digest(&olean)?;
+            let fresh_export = crate::module_builder::compute_dep_export_olean_digest(&olean)?;
+            let fresh_meta = crate::module_builder::compute_dep_meta_olean_digest(&olean)?;
+            let fresh_tiers =
+                crate::module_builder::compute_module_artifact_tier_digests_with_policy(
+                    &olean, false,
+                )?;
+            assert_eq!(fresh_tiers.full, fresh_artset);
+            assert_eq!(fresh_tiers.dep_export, fresh_export);
+            assert_eq!(fresh_tiers.dep_meta, fresh_meta);
+
+            // Warm in-process AND warm cross-process (via file_hash_v1 shm) must be byte-identical.
+            for reset in [false, true] {
+                if reset {
+                    crate::module_builder::reset_lake_inputs_tag_memo();
+                }
+                assert_eq!(
+                    crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?,
+                    fresh_replayed
+                );
+                assert_eq!(
+                    crate::module_builder::compute_olean_artifact_set_digest(&olean)?,
+                    fresh_artset
+                );
+                assert_eq!(
+                    crate::module_builder::compute_dep_export_olean_digest(&olean)?,
+                    fresh_export
+                );
+                assert_eq!(
+                    crate::module_builder::compute_dep_meta_olean_digest(&olean)?,
+                    fresh_meta
+                );
+                let tiers2 =
+                    crate::module_builder::compute_module_artifact_tier_digests_with_policy(
+                        &olean, false,
+                    )?;
+                assert_eq!(tiers2, fresh_tiers);
+                let (iface2, _, _) =
+                    crate::lake_build::compute_single_olean_digest_and_imports_with_stats(
+                        &olean,
+                        &comp,
+                        crate::lake_build::single_olean_stat_bundle(&olean, &comp),
+                    )
+                    .expect("cached iface");
+                assert_eq!(iface2, fresh_iface);
+            }
+
+            // --- M13 (+ C12): forged / 0644 / nlink=2 / symlink file_hash_v1 ignored + non-local FS ---
+            let canon_bytes = crate::module_builder::canon_artifact_path_bytes(&olean)
+                .expect("canon bytes");
+            let fh_name = crate::module_builder::shm_file_hash_cache_file_name(&canon_bytes);
+            let fh_path = staging
+                .join(crate::module_builder::SHM_FILE_HASH_NAMESPACE)
+                .join(&fh_name);
+            assert!(
+                fh_path.is_file(),
+                "M13: aged trusted file must populate file_hash_v1 shm"
+            );
+            assert_eq!(fs::symlink_metadata(&fh_path)?.mode() & 0o777, 0o600);
+            let mut forged: serde_json::Value = serde_json::from_slice(&fs::read(&fh_path)?)?;
+            forged["blake3"] = serde_json::json!(vec![0xEEu8; 32]);
+            let forged_bytes = serde_json::to_vec(&forged)?;
+            // 0644 mode -> rejected fail-closed.
+            fs::write(&fh_path, &forged_bytes)?;
+            fs::set_permissions(&fh_path, fs::Permissions::from_mode(0o644))?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            assert_eq!(
+                crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?,
+                fresh_replayed,
+                "M13: 0644 forged file_hash_v1 entry must be ignored"
+            );
+            // nlink == 2 -> rejected fail-closed.
+            let hl_src = root.join("hl_fh.json");
+            fs::write(&hl_src, &forged_bytes)?;
+            fs::set_permissions(&hl_src, fs::Permissions::from_mode(0o600))?;
+            let _ = fs::remove_file(&fh_path);
+            fs::hard_link(&hl_src, &fh_path)?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            assert_eq!(
+                crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?,
+                fresh_replayed,
+                "M13: nlink=2 forged file_hash_v1 entry must be ignored"
+            );
+            // Symlink -> rejected fail-closed.
+            let _ = fs::remove_file(&fh_path);
+            symlink(&hl_src, &fh_path)?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            assert_eq!(
+                crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?,
+                fresh_replayed,
+                "M13: symlinked file_hash_v1 entry must be ignored"
+            );
+            let _ = fs::remove_file(&fh_path);
+
+            // C12: non-local FS guard prevents reading or writing file_hash_v1 shm.
+            {
+                let _non_local = force_non_local_fs_for_test();
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                assert_eq!(
+                    crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?,
+                    fresh_replayed
+                );
+                assert!(
+                    !fh_path.exists(),
+                    "C12: non-local FS must never write file_hash_v1 shm"
+                );
+            }
+
+            // --- M14: untrusted mode neither reads nor writes shm ---
+            {
+                let untrusted_staging = root.join("untrusted_staging");
+                std::env::set_var("TURBO_LEAN_STAGING_DIR", &untrusted_staging);
+                let _untrusted = enter_untrusted_shm_bypass();
+                crate::module_builder::reset_lake_inputs_tag_memo();
+                assert_eq!(
+                    crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?,
+                    fresh_replayed
+                );
+                assert_eq!(
+                    crate::module_builder::compute_olean_artifact_set_digest(&olean)?,
+                    fresh_artset
+                );
+                let _ = crate::module_builder::compute_module_artifact_tier_digests_with_policy(
+                    &olean, false,
+                )?;
+                assert!(
+                    !untrusted_staging
+                        .join(crate::module_builder::SHM_FILE_HASH_NAMESPACE)
+                        .exists(),
+                    "M14: untrusted mode must never write file_hash_v1 shm"
+                );
+                assert!(
+                    !untrusted_staging
+                        .join(crate::module_builder::SHM_OLEAN_ARTSET_NAMESPACE)
+                        .exists(),
+                    "M14: untrusted mode must never write olean_artset_v1 shm"
+                );
+                assert!(
+                    !untrusted_staging
+                        .join(crate::module_builder::SHM_OLEAN_TIER_NAMESPACE)
+                        .exists(),
+                    "M14: untrusted mode must never write olean_tier_v1 shm"
+                );
+            }
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &staging);
+
+            // --- M1: same-size .olean rewrite + utimensat restoring exact mtime -> ctime miss ---
+            let meta_before = fs::metadata(&olean)?;
+            let (asec, ansec, msec, mnsec) = (
+                meta_before.atime(),
+                meta_before.atime_nsec(),
+                meta_before.mtime(),
+                meta_before.mtime_nsec(),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut olean_mut = olean_bytes.clone();
+            olean_mut[2048] ^= 0xFF;
+            fs::write(&olean, &olean_mut)?;
+            let cpath = CString::new(olean.as_os_str().as_bytes())?;
+            let times = [
+                libc::timespec {
+                    tv_sec: asec as libc::time_t,
+                    tv_nsec: ansec as libc::c_long,
+                },
+                libc::timespec {
+                    tv_sec: msec as libc::time_t,
+                    tv_nsec: mnsec as libc::c_long,
+                },
+            ];
+            anyhow::ensure!(
+                unsafe { libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), times.as_ptr(), 0) } == 0
+            );
+            let m1_replayed = crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?;
+            let m1_artset = crate::module_builder::compute_olean_artifact_set_digest(&olean)?;
+            let m1_export = crate::module_builder::compute_dep_export_olean_digest(&olean)?;
+            let m1_meta = crate::module_builder::compute_dep_meta_olean_digest(&olean)?;
+            let (m1_iface, _, _) =
+                crate::lake_build::compute_single_olean_digest_and_imports_with_stats(
+                    &olean,
+                    &comp,
+                    crate::lake_build::single_olean_stat_bundle(&olean, &comp),
+                )
+                .expect("m1 iface");
+            assert_ne!(m1_replayed, fresh_replayed, "M1: replayed digest must catch ctime change");
+            assert_ne!(m1_artset, fresh_artset, "M1: artset digest must catch ctime change");
+            assert_ne!(m1_export, fresh_export, "M1: dep_export digest must catch ctime change");
+            assert_ne!(m1_meta, fresh_meta, "M1: dep_meta digest must catch ctime change");
+            assert_ne!(m1_iface, fresh_iface, "M1: iface digest must catch ctime change");
+
+            // --- M2: modifying .ilean and .ir.sig (leaving .olean untouched) changes digests ---
+            fs::write(&ilean, b"{\"directImports\":[\"Init\"]}")?;
+            let m2_replayed = crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?;
+            let m2_artset = crate::module_builder::compute_olean_artifact_set_digest(&olean)?;
+            assert_ne!(m2_replayed, m1_replayed, "M2: .ilean change must change replayed digest");
+            assert_ne!(m2_artset, m1_artset, "M2: .ilean change must change artset digest");
+            fs::write(&ir_sig, b"irsig-v2-changed")?;
+            let m2_export = crate::module_builder::compute_dep_export_olean_digest(&olean)?;
+            let m2_meta = crate::module_builder::compute_dep_meta_olean_digest(&olean)?;
+            assert_ne!(m2_export, m1_export, "M2: .ir.sig change must change dep_export digest");
+            assert_ne!(m2_meta, m1_meta, "M2: .ir.sig change must change dep_meta digest");
+
+            // --- M3: absent -> present companion (.olean.server) causes miss & digest change ---
+            fs::write(&srv, b"srv-appeared-v1")?;
+            let m3_replayed = crate::module_builder::compute_replayed_olean_ilean_digest(&olean)?;
+            let m3_artset = crate::module_builder::compute_olean_artifact_set_digest(&olean)?;
+            assert_ne!(m3_replayed, m2_replayed, "M3: appearing .olean.server must change replayed");
+            assert_ne!(m3_artset, m2_artset, "M3: appearing .olean.server must change artset");
+
+            // --- M4: replacing .olean with a symlink fails closed ---
+            let target_olean = root.join("target_real.olean");
+            fs::write(&target_olean, &olean_mut)?;
+            fs::remove_file(&olean)?;
+            symlink(&target_olean, &olean)?;
+            assert!(
+                crate::module_builder::compute_replayed_olean_ilean_digest(&olean).is_err(),
+                "M4: symlinked .olean must fail closed in replayed digest"
+            );
+            assert!(
+                crate::module_builder::compute_olean_artifact_set_digest(&olean).is_err(),
+                "M4: symlinked .olean must fail closed in artset digest"
+            );
+            assert!(
+                crate::module_builder::compute_dep_export_olean_digest(&olean).is_err(),
+                "M4: symlinked .olean must fail closed in dep_export digest"
+            );
+            fs::remove_file(&olean)?;
+            fs::write(&olean, &olean_mut)?;
+
+            // --- M6 & M7: search-dir canonicalization memo cleared on publish / foreign exec ---
+            let d1 = root.join("dir_target_1");
+            let d2 = root.join("dir_target_2");
+            let link_dir = root.join("search_link");
+            fs::create_dir_all(&d1)?;
+            fs::create_dir_all(&d2)?;
+            symlink(&d1, &link_dir)?;
+            let c1 = crate::module_builder::canonicalize_dir_cached(&link_dir)
+                .expect("canon d1");
+            assert_eq!(c1, d1.canonicalize()?);
+            fs::remove_file(&link_dir)?;
+            symlink(&d2, &link_dir)?;
+            // Foreign exec invalidation (`invalidate_git_filter_memo`) clears search-dir & closure memos.
+            crate::trusted_tools::invalidate_git_filter_memo();
+            let c2 = crate::module_builder::canonicalize_dir_cached(&link_dir)
+                .expect("canon d2 after foreign exec");
+            assert_eq!(
+                c2,
+                d2.canonicalize()?,
+                "M6/M7: invalidate_git_filter_memo must clear search-dir canonicalization memo"
+            );
+            // Direct clear (as invoked on publish / exclusive flock) also observes retargeted symlink.
+            fs::remove_file(&link_dir)?;
+            symlink(&d1, &link_dir)?;
+            crate::module_builder::clear_search_dir_canonical_memo();
+            let c3 = crate::module_builder::canonicalize_dir_cached(&link_dir)
+                .expect("canon d1 after publish clear");
+            assert_eq!(c3, d1.canonicalize()?, "M7: publish clear must invalidate search-dir memo");
+
+            Ok(())
+        }));
+
+        match prev_staging {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn p4_h3_mutants_m8_m9_m10_m11_m12_source_closure_hygiene_and_prebuilt() -> anyhow::Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_staging = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let prev_axioms = std::env::var_os(crate::splitter::ALLOWED_AXIOMS_ENV);
+        let root = std::env::temp_dir().join(format!(
+            "turbo_p4_h3_m8_m12_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+            let staging = root.join("staging");
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &staging);
+
+            // --- M8: LakeClosureCache input_dep_memo catches transitive .lean edit with unchanged config ---
+            let proj = root.join("proj_m8");
+            fs::create_dir_all(proj.join("M8"))?;
+            fs::write(
+                proj.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage «m8»\nlean_lib «M8»\n",
+            )?;
+            fs::write(proj.join("M8/Leaf.lean"), "def leaf : Nat := 1\n")?;
+            fs::write(proj.join("M8/Top.lean"), "import M8.Leaf\ndef top : Nat := leaf\n")?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let top_spec =
+                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, "M8.Top")
+                    .expect("M8.Top spec");
+            let mut cache = crate::module_builder::LakeClosureCache::for_project(&cfg);
+            assert!(
+                !cache.module_closure_depends_on_lake_inputs(&cfg, &top_spec),
+                "M8: initially M8.Top closure does not use include_str/inputs"
+            );
+            // Edit M8/Leaf.lean (unchanged lakefile.lean!) to gain an `include_str` host/input dep.
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            fs::write(
+                proj.join("M8/Leaf.lean"),
+                "def leaf : String := include_str \"../lakefile.lean\"\n",
+            )?;
+            assert!(
+                cache.module_closure_depends_on_lake_inputs(&cfg, &top_spec),
+                "M8: editing transitive import with unchanged config must flip closure_depends_on_lake_inputs to true"
+            );
+
+            // --- M9: LEAN_PATH / prebuilt .olean change causes interface hash miss ---
+            let lp_dir = root.join("prebuilt_lib");
+            fs::create_dir_all(&lp_dir)?;
+            let pb_olean = lp_dir.join("PreMod.olean");
+            let mut pb_v1 = vec![0x11u8; 4096];
+            pb_v1[..5].copy_from_slice(b"olean");
+            fs::write(&pb_olean, &pb_v1)?;
+            let lp_str = lp_dir.to_string_lossy().to_string();
+            let h_v1 = crate::lake_build::compute_imported_olean_interface_hashes(
+                "import PreMod\ndef x := 1\n",
+                Path::new(""),
+                Some(&lp_str),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let mut pb_v2 = pb_v1.clone();
+            pb_v2[1000] = 0x22;
+            fs::write(&pb_olean, &pb_v2)?;
+            let h_v2 = crate::lake_build::compute_imported_olean_interface_hashes(
+                "import PreMod\ndef x := 1\n",
+                Path::new(""),
+                Some(&lp_str),
+            );
+            assert_ne!(
+                h_v1, h_v2,
+                "M9: LEAN_PATH prebuilt .olean change must immediately change interface hashes"
+            );
+
+            // --- M11: <= 64 KiB source written within 2s is NOT stored in PROJECT_SOURCE_BLAKE3_MEMO ---
+            let small_src = root.join("SmallFresh.lean");
+            fs::write(&small_src, "def x : Nat := 1\n")?;
+            let hb1 = crate::lake_build::compute_cached_source_blake3(&small_src).expect("hb1");
+            // Same-size rewrite immediately within <2s window: must NOT serve stale hash.
+            fs::write(&small_src, "def x : Nat := 2\n")?;
+            let hb2 = crate::lake_build::compute_cached_source_blake3(&small_src).expect("hb2");
+            assert_ne!(hb1, hb2, "M11: <=64 KiB source rewritten within 2s must not serve stale hash");
+
+            // --- M10: <= 64 KiB source on coarse-timestamp FS (1s granularity) -> NO reuse ---
+            crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(Some(1_000_000_000));
+            while crate::zygote::wall_clock_ns().rem_euclid(1_000_000_000) > 250_000_000 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let coarse_small = root.join("SmallCoarse.lean");
+            fs::write(&coarse_small, "def y : Nat := 100\n")?;
+            let ch1 = crate::lake_build::compute_cached_source_blake3(&coarse_small).expect("ch1");
+            fs::write(&coarse_small, "def y : Nat := 200\n")?;
+            let ch2 = crate::lake_build::compute_cached_source_blake3(&coarse_small).expect("ch2");
+            crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(None);
+            assert_ne!(ch1, ch2, "M10: <=64 KiB source on coarse FS must never reuse cached hash");
+
+            // --- M12: cached raw HygieneReport respects policy changes (allowed_axioms / allow_sorry) ---
+            let hyg_src = root.join("PolicyHygiene.lean");
+            fs::write(
+                &hyg_src,
+                "theorem t : True := by native_decide\n",
+            )?;
+            std::env::remove_var(crate::splitter::ALLOWED_AXIOMS_ENV);
+            let rep1 = crate::module_builder::load_source_hygiene_cached(&hyg_src)?;
+            assert!(
+                rep1.native_violation(),
+                "M12: native_decide must violate default axiom policy"
+            );
+            std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, "Lean.ofReduceBool");
+            let rep2 = crate::module_builder::load_source_hygiene_cached(&hyg_src)?;
+            assert!(
+                !rep2.native_violation(),
+                "M12: policy change must flip native_violation even when raw HygieneReport is cached"
+            );
+
+            Ok(())
+        }));
+
+        crate::zygote::digest_test_hooks::set_forced_ts_granularity_ns(None);
+        match prev_staging {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        match prev_axioms {
+            Some(v) => std::env::set_var(crate::splitter::ALLOWED_AXIOMS_ENV, v),
+            None => std::env::remove_var(crate::splitter::ALLOWED_AXIOMS_ENV),
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    /// P4-H3 M5: legacy first-publication race mid-digest fails closed, locked digest callers
+    /// holding an external/legacy exclusive flock never self-deadlock on `.turbo_publish.lock`,
+    /// and `clear_search_dir_canonical_memo` advances `current_memo_window()`.
+    #[cfg(unix)]
+    #[test]
+    fn p4_h3_mutant_m5_legacy_publication_mid_digest_and_no_self_deadlock() -> anyhow::Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_staging = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "turbo_p4_h3_m5_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+            let staging = root.join("staging");
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &staging);
+
+            let proj = root.join("pkg");
+            let lib_dir = proj.join(".lake/build/lib/lean");
+            fs::create_dir_all(&lib_dir)?;
+            let olean = lib_dir.join("Mod.olean");
+            let ilean = lib_dir.join("Mod.ilean");
+            let legacy_lock = proj.join(".lake/build/.turbo_publish.lock");
+
+            let mut olean_v1 = vec![0x31u8; 256];
+            olean_v1[..5].copy_from_slice(b"olean");
+            fs::write(&olean, &olean_v1)?;
+            fs::write(&ilean, b"{\"directImports\":[]}")?;
+
+            // (a) M5: read-only publication guard detects a legacy publisher that creates
+            // `.turbo_publish.lock` and rewrites `.olean`/`.ilean` mid-read.
+            let guard = acquire_publish_flock(&proj, false, true)?;
+            let watched = [olean.clone(), ilean.clone()];
+            let race_err = guard
+                .read_consistent(&watched, || {
+                    let _ = fs::read(&olean)?;
+                    // Simulate legacy binary creating `.turbo_publish.lock` & mutating artifacts mid-read.
+                    fs::write(&legacy_lock, b"")?;
+                    let mut olean_v2 = vec![0x32u8; 256];
+                    olean_v2[..5].copy_from_slice(b"olean");
+                    fs::write(&olean, &olean_v2)?;
+                    fs::write(&ilean, b"{\"directImports\":[\"Init\"]}")?;
+                    Ok(())
+                })
+                .expect_err("M5: legacy first-publication mid-digest must fail closed");
+            let err_msg = race_err.to_string();
+            assert!(
+                err_msg.contains("appeared or changed") || err_msg.contains("changed during"),
+                "M5: unexpected race error: {err_msg}"
+            );
+            drop(guard);
+
+            // (b) Bug 2 regression: when caller holds an exclusive legacy flock on
+            // `.turbo_publish.lock` and calls `compute_olean_artifact_set_digest_locked(..., None)`,
+            // `resolve_artifact_bundle_hashes` must NOT re-acquire a second flock (no self-deadlock).
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let legacy_excl = acquire_flock(&legacy_lock, true, false)?
+                .expect("exclusive legacy flock acquired");
+            let dig_locked =
+                crate::module_builder::compute_olean_artifact_set_digest_locked(&olean, None)?;
+            drop(legacy_excl);
+            let dig_unlocked =
+                crate::module_builder::compute_olean_artifact_set_digest(&olean)?;
+            assert_eq!(
+                dig_locked, dig_unlocked,
+                "M5: locked digest under external legacy flock must succeed without deadlock and match unlocked digest"
+            );
+
+            // (c) Bug 1A regression: `clear_search_dir_canonical_memo()` advances `current_memo_window()`
+            // so any in-flight memo capture cannot re-insert stale entries after clear.
+            let w_before = crate::module_builder::current_memo_window();
+            crate::module_builder::clear_search_dir_canonical_memo();
+            let w_after = crate::module_builder::current_memo_window();
+            assert!(
+                w_after > w_before,
+                "clear_search_dir_canonical_memo must advance current_memo_window ({w_before} -> {w_after})"
+            );
+
+            Ok(())
+        }));
+
+        match prev_staging {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    /// P4-H3 M15: manifest toolchain / lean_githash / pkg_config_digest skew is still caught by
+    /// `load_verified_project_manifest` and `identity_stale` in `ensure_project_imports_fresh`
+    /// even when per-file `file_hash_v1`, `src_analysis_v1`, and `PROJECT_CONFIG_MEMO` are warm.
+    #[cfg(unix)]
+    #[test]
+    fn p4_h3_mutant_m15_manifest_toolchain_skew_caught_by_identity_stale() -> anyhow::Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_staging = std::env::var_os("TURBO_LEAN_STAGING_DIR");
+        let root = std::env::temp_dir().join(format!(
+            "turbo_p4_h3_m15_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root)?;
+
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+            let staging = root.join("staging");
+            std::env::set_var("TURBO_LEAN_STAGING_DIR", &staging);
+
+            let proj = root.join("proj_m15");
+            fs::create_dir_all(proj.join("M15"))?;
+            fs::create_dir_all(proj.join(".lake/build/lib/lean/M15"))?;
+            fs::write(
+                proj.join("lakefile.toml"),
+                "name = \"m15\"\n[[lean_lib]]\nname = \"M15\"\n",
+            )?;
+            fs::write(proj.join("turbo-lean.toml"), "[worktree]\nauto_link = false\n")?;
+            let dep_src = proj.join("M15/Dep.lean");
+            let main_src = proj.join("M15/Main.lean");
+            let dep_text = "def depVal : Nat := 42\n";
+            fs::write(&dep_src, dep_text)?;
+            fs::write(&main_src, "import M15.Dep\ndef mainVal : Nat := depVal\n")?;
+
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let dep_olean = proj.join(".lake/build/lib/lean/M15/Dep.olean");
+            let dep_ilean = proj.join(".lake/build/lib/lean/M15/Dep.ilean");
+            let mut olean_bytes = vec![0x42u8; 256];
+            olean_bytes[..5].copy_from_slice(b"olean");
+            fs::write(&dep_olean, &olean_bytes)?;
+            fs::write(&dep_ilean, b"{\"directImports\":[]}")?;
+
+            // Warm per-file artifact hash + source analysis + project config caches.
+            let dep_dig = crate::module_builder::compute_olean_artifact_set_digest(&dep_olean)?;
+            let dep_an = crate::module_builder::load_source_analysis_cached(&dep_src)?;
+            let dep_src_b3 = blake3::Hash::from(dep_an.blake3).to_hex().to_string();
+            let _ = crate::module_builder::load_source_analysis_cached(&main_src)?;
+
+            let manifest_path = proj.join(".lake/build/.turbo_verified_sources.json");
+            let write_manifest = |tc: &str, gh: &str, pcd: &str| -> anyhow::Result<()> {
+                let mut modules = std::collections::BTreeMap::new();
+                modules.insert(
+                    "M15/Dep.lean".to_string(),
+                    crate::module_builder::VerifiedDepModuleEntry {
+                        src_blake3: dep_src_b3.clone(),
+                        olean_artifact_digest: dep_dig.clone(),
+                        lake_inputs_digest: String::new(),
+                        kernel_audited: true,
+                        import_olean_digests: std::collections::BTreeMap::new(),
+                        artifact_stat_fingerprint: String::new(),
+                        ..Default::default()
+                    },
+                );
+                let manifest = crate::module_builder::VerifiedDepManifest {
+                    pkg_name: cfg.root_pkg.name.clone(),
+                    toolchain: tc.to_string(),
+                    lean_githash: gh.to_string(),
+                    pkg_config_digest: pcd.to_string(),
+                    lake_inputs_digest: String::new(),
+                    workspace_config_digest: cfg.canonical_config_digest.clone(),
+                    allowed_axioms: crate::splitter::allowed_axioms(),
+                    kernel_policy_digest: crate::splitter::current_kernel_policy_digest(),
+                    modules,
+                    cfg: None,
+                    dep_import_memo: crate::module_builder::DepImportMemo::default(),
+                };
+                fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+                Ok(())
+            };
+
+            // Matching manifest identity -> accepted by `load_verified_project_manifest`.
+            write_manifest(&cfg.toolchain, &cfg.lean_githash, &cfg.root_pkg.config_digest)?;
+            assert!(
+                crate::lake_build::load_verified_project_manifest(&proj).is_some(),
+                "M15 setup: matching manifest identity must load cleanly"
+            );
+
+            // Skew 1: toolchain mismatch -> `load_verified_project_manifest` rejects AND
+            // `ensure_project_imports_fresh` catches `identity_stale` under opt-out (fail closed).
+            write_manifest(
+                "leanprover/lean4:v4.99.0-skew",
+                &cfg.lean_githash,
+                &cfg.root_pkg.config_digest,
+            )?;
+            assert!(
+                crate::lake_build::load_verified_project_manifest(&proj).is_none(),
+                "M15: skewed manifest toolchain must be rejected"
+            );
+            assert!(
+                crate::lake_build::ensure_project_imports_fresh(
+                    &proj,
+                    std::slice::from_ref(&main_src),
+                    None,
+                    false,
+                )
+                .is_err(),
+                "M15: toolchain skew must be caught by identity_stale even with warm file/source caches"
+            );
+
+            // Skew 2: lean_githash mismatch -> caught by `identity_stale`.
+            write_manifest(
+                &cfg.toolchain,
+                "0000000000000000000000000000000000000000",
+                &cfg.root_pkg.config_digest,
+            )?;
+            assert!(
+                crate::lake_build::load_verified_project_manifest(&proj).is_none(),
+                "M15: skewed manifest lean_githash must be rejected"
+            );
+            assert!(
+                crate::lake_build::ensure_project_imports_fresh(
+                    &proj,
+                    std::slice::from_ref(&main_src),
+                    None,
+                    false,
+                )
+                .is_err(),
+                "M15: lean_githash skew must be caught by identity_stale even with warm file/source caches"
+            );
+
+            // Skew 3: pkg_config_digest mismatch -> caught by `identity_stale`.
+            write_manifest(
+                &cfg.toolchain,
+                &cfg.lean_githash,
+                "deadbeefdeadbeefdeadbeefdeadbeef",
+            )?;
+            assert!(
+                crate::lake_build::load_verified_project_manifest(&proj).is_none(),
+                "M15: skewed manifest pkg_config_digest must be rejected"
+            );
+            assert!(
+                crate::lake_build::ensure_project_imports_fresh(
+                    &proj,
+                    std::slice::from_ref(&main_src),
+                    None,
+                    false,
+                )
+                .is_err(),
+                "M15: pkg_config_digest skew must be caught by identity_stale even with warm file/source caches"
+            );
+
+            Ok(())
+        }));
+
+        match prev_staging {
+            Some(v) => std::env::set_var("TURBO_LEAN_STAGING_DIR", v),
+            None => std::env::remove_var("TURBO_LEAN_STAGING_DIR"),
+        }
+        let _ = fs::remove_dir_all(&root);
+        match run {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
         }
     }
 }

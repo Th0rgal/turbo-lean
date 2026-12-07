@@ -368,6 +368,53 @@ impl LifecycleProcess {
             ) == 0
         }
     }
+
+    /// Send `signal` directly via the already-verified kernel `pidfd` without re-reading
+    /// `/proc/<pid>/{cmdline,environ}` (which the kernel empties as soon as a multi-threaded
+    /// thread-group leader enters `'Z'` while non-leader worker threads remain parked in `'S'`).
+    /// Because `open` already verified identity and `pidfd` is pinned to the original thread
+    /// group by the kernel (immune to PID reuse), this cannot signal an unrelated process.
+    pub(super) fn signal_verified_pidfd(&self, signal: i32) -> bool {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            ) == 0
+        }
+    }
+
+    /// Block up to `timeout` waiting for `POLLIN` on `self.pidfd`, which Linux raises only once
+    /// the ENTIRE thread group (`thread_group_empty`) has exited and is ready for `waitpid`.
+    pub(super) fn wait_exited(&self, timeout: std::time::Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            let mut fd = libc::pollfd {
+                fd: self.pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut fd, 1, remaining_ms) };
+            if rc > 0 {
+                return true;
+            }
+            if rc == 0 {
+                return false;
+            }
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1109,8 +1156,108 @@ pub(super) fn terminate_and_remove_daemon_state_file(state_file: &Path) {
     let _ = fs::remove_file(state_file);
 }
 
-pub(super) fn current_exe_daemon_paths(
-    store: &TurboStore,
+pub(super) static EXE_BLAKE3_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, i64, i64), [u8; 32]>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn binary_blake3_digest(exe: &Path) -> Option<[u8; 32]> {
+    let metadata = fs::metadata(exe).ok()?;
+    let (mtime_sec, mtime_nsec, _) = TurboStore::extract_file_stat_tuple(&metadata);
+    let key = (exe.to_path_buf(), metadata.len(), mtime_sec, mtime_nsec);
+    let memo = EXE_BLAKE3_MEMO.get_or_init(Default::default);
+    if let Ok(guard) = memo.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return Some(cached);
+        }
+    }
+    let mut file = fs::File::open(exe).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        use std::io::Read;
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = *hasher.finalize().as_bytes();
+    if let Ok(mut guard) = memo.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, digest);
+    }
+    Some(digest)
+}
+
+pub(crate) fn binary_digest_stamp(digest: &[u8; 32]) -> (i64, i64) {
+    let sec = i64::from_le_bytes(digest[0..8].try_into().expect("8 bytes"));
+    let nsec = i64::from_le_bytes(digest[8..16].try_into().expect("8 bytes"));
+    (sec, nsec)
+}
+
+pub(crate) fn current_exe_identity_stamp(exe: &Path) -> Option<(i64, i64)> {
+    let digest = binary_blake3_digest(exe)?;
+    Some(binary_digest_stamp(&digest))
+}
+
+pub(crate) fn resolved_toolchain_id() -> String {
+    if let Ok(tc) = std::env::var("ELAN_TOOLCHAIN") {
+        let trimmed = tc.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(proj) = std::env::var("TURBO_LEAN_PROJECT_DIR") {
+        let trimmed = proj.trim();
+        if !trimmed.is_empty() {
+            return crate::lake_build::detect_toolchain(Path::new(trimmed));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        return crate::lake_build::detect_toolchain(&cwd);
+    }
+    "leanprover/lean4:v4.36.0".to_string()
+}
+
+/// Deterministic daemon namespace tag `(exe_tag, stamp_sec, stamp_nsec)` keyed on
+/// `(binary_blake3_digest, build_epoch, resolved_toolchain_id, optional_cache_root)` rather than
+/// `(exe_path, size, mtime)`, so N worktrees invoking identical `turbo-lean` binaries against the
+/// same cache root share ONE daemon socket & worker pool while isolated `--cache-dir` /
+/// `TURBO_LEAN_HOME` tenants stay completely segregated.
+pub fn daemon_paths_key_for_binary(
+    exe: &Path,
+    toolchain_id: &str,
+) -> Option<(String, i64, i64)> {
+    daemon_paths_key_for_binary_and_cache(exe, toolchain_id, None)
+}
+
+pub(crate) fn daemon_paths_key_for_binary_and_cache(
+    exe: &Path,
+    toolchain_id: &str,
+    cache_root: Option<&Path>,
+) -> Option<(String, i64, i64)> {
+    let binary_digest = binary_blake3_digest(exe)?;
+    let (stamp_sec, stamp_nsec) = binary_digest_stamp(&binary_digest);
+    let mut exe_hasher = blake3::Hasher::new();
+    exe_hasher.update(b"turbo-lean-daemon-cas:v3:");
+    exe_hasher.update(&binary_digest);
+    exe_hasher.update(b":");
+    exe_hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+    exe_hasher.update(b":");
+    exe_hasher.update(toolchain_id.trim().as_bytes());
+    if let Some(root) = cache_root {
+        let norm_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        exe_hasher.update(b":");
+        exe_hasher.update(norm_root.as_os_str().as_encoded_bytes());
+    }
+    let exe_tag = exe_hasher.finalize().to_hex()[..12].to_string();
+    Some((exe_tag, stamp_sec, stamp_nsec))
+}
+
+pub(super) fn current_exe_daemon_paths_for_root(
+    cache_root: &Path,
 ) -> Option<(PathBuf, i64, i64, PathBuf, PathBuf)> {
     let mut current_exe = std::env::current_exe().ok()?;
     if current_exe.file_name().is_some_and(|n| n != "turbo-lean") {
@@ -1119,25 +1266,13 @@ pub(super) fn current_exe_daemon_paths(
             p.is_file().then_some(p)
         })?;
     }
-    let metadata = fs::metadata(&current_exe).ok()?;
-    let (exe_mtime_sec, exe_mtime_nsec, _) = TurboStore::extract_file_stat_tuple(&metadata);
-    let mut exe_hasher = blake3::Hasher::new();
-    exe_hasher.update(current_exe.as_os_str().as_encoded_bytes());
-    exe_hasher.update(&metadata.len().to_le_bytes());
-    exe_hasher.update(&exe_mtime_sec.to_le_bytes());
-    exe_hasher.update(&exe_mtime_nsec.to_le_bytes());
-    exe_hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
-    exe_hasher.update(b":");
-    exe_hasher.update(
-        std::env::var("ELAN_TOOLCHAIN")
-            .unwrap_or_else(|_| "leanprover/lean4:v4.35.0".into())
-            .as_bytes(),
-    );
-    let exe_tag = &exe_hasher.finalize().to_hex()[..12];
+    let tc_id = resolved_toolchain_id();
+    let (exe_tag, exe_stamp_sec, exe_stamp_nsec) =
+        daemon_paths_key_for_binary_and_cache(&current_exe, &tc_id, Some(cache_root))?;
     let name = format!("zygote_daemon_cas_{}", exe_tag);
     let daemon_cache_dir = private_staging_child(&name)
         .or_else(|_| {
-            let dir = store.root.join("staging").join(&name);
+            let dir = cache_root.join("staging").join(&name);
             crate::shm_cache::ensure_private_dir_all(&dir)?;
             Ok::<_, anyhow::Error>(dir)
         })
@@ -1145,11 +1280,17 @@ pub(super) fn current_exe_daemon_paths(
     let state_file = daemon_cache_dir.join("zygote_daemon.json");
     Some((
         current_exe,
-        exe_mtime_sec,
-        exe_mtime_nsec,
+        exe_stamp_sec,
+        exe_stamp_nsec,
         daemon_cache_dir,
         state_file,
     ))
+}
+
+pub(super) fn current_exe_daemon_paths(
+    store: &TurboStore,
+) -> Option<(PathBuf, i64, i64, PathBuf, PathBuf)> {
+    current_exe_daemon_paths_for_root(&store.root)
 }
 
 pub(super) fn check_existing_daemon_state(
@@ -1190,7 +1331,23 @@ pub(super) fn check_existing_daemon_state(
     }
     #[cfg(unix)]
     {
-        if info.pid > 0 && unsafe { libc::kill(info.pid as i32, 0) == 0 } {
+        let alive = if info.pid == 0 {
+            false
+        } else {
+            #[cfg(all(target_os = "linux", not(test)))]
+            {
+                owned_process_alive(info.pid) && owned_lifecycle_process(info.pid, None, None)
+            }
+            #[cfg(all(target_os = "linux", test))]
+            {
+                owned_process_alive(info.pid)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                portable_process_alive(info.pid)
+            }
+        };
+        if alive {
             remember_daemon_socket(&format!("http://{}", info.addr), path);
             return Some((format!("http://{}", info.addr), info.auth_token));
         }
@@ -1272,7 +1429,8 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
         let auth_token = generate_daemon_auth_token(std::process::id(), port);
 
         let mut cmd = Command::new(&current_exe);
-        cmd.arg("--cache-dir")
+        cmd.current_dir(&daemon_cache_dir)
+            .arg("--cache-dir")
             .arg(&daemon_cache_dir)
             .args(["serve", "--listen", &addr]);
         for (k, v) in env_vars {
@@ -1284,7 +1442,8 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
             }
         }
         cmd.env_remove("TURBO_LEAN_TIMEOUT_MS");
-        cmd.env("TURBO_LEAN_DAEMON", "1")
+        cmd.env("TURBO_LEAN_HOME", &store.root)
+            .env("TURBO_LEAN_DAEMON", "1")
             .env("TURBO_LEAN_DAEMON_TOKEN", &auth_token)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1397,34 +1556,63 @@ pub(super) fn wait_for_mcp_transport_child(
     }
 }
 
+/// Open `TurboStore` with bounded backoff retry on transient SQLite lock contention
+/// (`SQLITE_BUSY` / `database is locked`) when N concurrent worktree clients initialize
+/// a fresh shared cache directory simultaneously.
+pub(crate) fn open_store_with_retry(cache_dir: Option<&Path>) -> Result<TurboStore> {
+    let mut last_err = None;
+    for attempt in 0..40u64 {
+        match TurboStore::open(cache_dir) {
+            Ok(store) => return Ok(store),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let transient = msg.contains("database is locked")
+                    || msg.contains("database is busy")
+                    || msg.contains("Error code 5")
+                    || msg.contains("Error code 6");
+                if !transient || attempt == 39 {
+                    return Err(err);
+                }
+                last_err = Some(err);
+                let delay_ms = 10 + ((attempt * 7 + (std::process::id() as u64 % 13)) % 35);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed to open TurboStore")))
+}
+
 #[cfg(not(test))]
 pub(crate) fn forward_mcp_request(
     req: &serde_json::Value,
     project_dir: Option<&Path>,
     cache_dir: Option<&Path>,
 ) -> Result<serde_json::Value> {
-    let store = TurboStore::open(cache_dir)?;
-    let (_, sec, nsec, _, state_file) = current_exe_daemon_paths(&store).context("daemon paths")?;
-    let existing = check_existing_daemon_state(&state_file, sec, nsec, false).filter(|_| {
-        state_file
-            .parent()
-            .is_some_and(|p| p.join("daemon.sock").exists())
-    });
-    let (url, token) = existing
-        .or_else(|| {
+    let cache_root = cache_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::shm_cache::cache_root);
+    let (_, sec, nsec, _, state_file) =
+        current_exe_daemon_paths_for_root(&cache_root).context("daemon paths")?;
+    let socket_path = state_file
+        .parent()
+        .context("daemon directory")?
+        .join("daemon.sock");
+    let existing =
+        check_existing_daemon_state(&state_file, sec, nsec, false).filter(|_| socket_path.exists());
+    let (mut url, mut token, just_spawned) = match existing {
+        Some((u, t)) => (u, t, false),
+        None => {
+            let store = open_store_with_retry(cache_dir)?;
             let mut env = std::collections::HashMap::new();
             env.insert("TURBO_LEAN_REQUIRE_UNIX_DAEMON".into(), "1".into());
-            ensure_local_zygote_daemon_with_token(&store, &env)
-        })
-        .context("Shared daemon startup failed")?;
-    wait_for_mcp_transport(
-        &url,
-        &token,
-        &state_file
-            .parent()
-            .context("daemon directory")?
-            .join("daemon.sock"),
-    )?;
+            let (u, t) = ensure_local_zygote_daemon_with_token(&store, &env)
+                .context("Shared daemon startup failed")?;
+            (u, t, true)
+        }
+    };
+    if just_spawned {
+        wait_for_mcp_transport(&url, &token, &socket_path)?;
+    }
     let absolute = |path: &Path| -> Result<PathBuf> {
         Ok(if path.is_absolute() {
             path.to_path_buf()
@@ -1435,7 +1623,7 @@ pub(crate) fn forward_mcp_request(
     let body = serde_json::to_vec(&serde_json::json!({
         "request": req,
         "project_dir": project_dir.map(absolute).transpose()?,
-        "cache_dir": absolute(&store.root)?,
+        "cache_dir": absolute(&cache_root)?,
         "caller_cwd": std::env::current_dir()?,
         "policy_tags": mcp_caller_policy(),
         "timeout_ms": req.get("timeout_ms").and_then(|v| v.as_u64()).or_else(invocation_timeout_ms),
@@ -1445,6 +1633,7 @@ pub(crate) fn forward_mcp_request(
         .and_then(|v| v.as_u64())
         .or_else(invocation_timeout_ms);
     let started = std::time::Instant::now();
+    let mut respawns = 0u8;
     let bytes = loop {
         match http_request_with_timeout_and_token(
             "POST",
@@ -1459,8 +1648,40 @@ pub(crate) fn forward_mcp_request(
             Err(error)
                 if started.elapsed() < std::time::Duration::from_secs(10)
                     && (is_expired_daemon_transport_error(&error)
+                        || error.to_string().contains("(401)")
                         || error.to_string().contains("(404)")) =>
             {
+                let err_msg = error.to_string();
+                let auth_mismatch = err_msg.contains("(401)");
+                if respawns < 2 {
+                    // Check whether another client already respawned a healthy daemon with a new token.
+                    let refreshed = check_existing_daemon_state(&state_file, sec, nsec, false)
+                        .filter(|(u, t)| socket_path.exists() && (u != &url || t != &token));
+                    if let Some((new_u, new_t)) = refreshed {
+                        url = new_u;
+                        token = new_t;
+                        let _ = wait_for_mcp_transport(&url, &token, &socket_path);
+                        respawns += 1;
+                        continue;
+                    }
+                    if auth_mismatch || is_expired_daemon_transport_error(&error) {
+                        terminate_and_remove_daemon_state_file(&state_file);
+                        let _ = fs::remove_file(&socket_path);
+                    }
+                    if let Ok(store) = open_store_with_retry(cache_dir) {
+                        let mut env = std::collections::HashMap::new();
+                        env.insert("TURBO_LEAN_REQUIRE_UNIX_DAEMON".into(), "1".into());
+                        if let Some((new_u, new_t)) =
+                            ensure_local_zygote_daemon_with_token(&store, &env)
+                        {
+                            url = new_u;
+                            token = new_t;
+                            let _ = wait_for_mcp_transport(&url, &token, &socket_path);
+                            respawns += 1;
+                            continue;
+                        }
+                    }
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10))
             }
             Err(error) => return Err(error),
