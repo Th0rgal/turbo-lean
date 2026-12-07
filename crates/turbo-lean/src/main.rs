@@ -59,7 +59,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     name = "turbo-lean",
-    version,
+    version = env!("TURBO_LEAN_VERSION"),
     about = "High-performance, distributed build, verification, and counterexample tooling for Lean 4"
 )]
 pub(crate) struct Cli {
