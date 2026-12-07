@@ -434,7 +434,7 @@ pub(crate) fn run_check_command_inner(
     let (canon_dir, mut resolved_file) = resolve_check_project_and_target(&file, &project_dir);
     crate::module_builder::try_project_lake_inputs_tag(&canon_dir)?;
     let toolchain = detect_toolchain(&canon_dir);
-    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         emit_olean.then_some(canon_dir.as_path()),
@@ -499,9 +499,15 @@ pub(crate) fn run_check_command_inner(
     if canon_resolved_initial.is_file() {
         let hygiene_started = Instant::now();
         if !allow_sorry {
-            let source = fs::read_to_string(&canon_resolved_initial)?;
-            let hygiene = splitter::audit_hygiene(&splitter::strip_lean_comments(&source));
+            let hygiene = crate::module_builder::load_source_analysis_cached(&canon_resolved_initial)
+                .map(|an| an.hygiene.clone())
+                .or_else(|_| crate::module_builder::load_source_hygiene_cached(&canon_resolved_initial))
+                .or_else(|_| {
+                    let s = fs::read_to_string(&canon_resolved_initial)?;
+                    Ok::<_, anyhow::Error>(splitter::audit_hygiene(&splitter::strip_lean_comments(&s)))
+                })?;
             if !hygiene.is_clean_or_deferred_to_kernel_gate() {
+                let source = fs::read_to_string(&canon_resolved_initial)?;
                 let violations = if let Some(target) = decl.as_deref() {
                     let split = split_lean_source(&source, &[]);
                     if let Some(idx) = splitter::find_decl_shard_index(&split.shards, target)? {
@@ -785,6 +791,8 @@ pub(crate) fn run_check_command_inner(
                     "`--emit-olean` cannot be combined with `--allow-sorry`"
                 );
             }
+            let defer_con_leche_shards = emit_olean && kernel_prov.shard_cache_digest().is_some();
+            let mut deferred_shards: Vec<single_file::DeferredShardPublish> = Vec::new();
             let mut out_json = check_single_file(
                 store,
                 db_warm_on_open,
@@ -805,6 +813,7 @@ pub(crate) fn run_check_command_inner(
                 parallel_shards,
                 remote_http.as_deref(),
                 allow_sorry,
+                defer_con_leche_shards.then_some(&mut deferred_shards),
             )?;
             if emit_olean {
                 let emit_olean_started = Instant::now();
@@ -903,27 +912,52 @@ pub(crate) fn run_check_command_inner(
                     let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
                         .filter(|p| !p.as_os_str().is_empty())
                         .collect();
-                    let bin = crate::kernel::discover_con_leche_binary(Some(&canon_dir))?;
-                    let rep = crate::kernel::verify_olean_modules_with_con_leche(
-                        &bin,
+                    let ctx_label = format!("`--emit-olean` module `{}`", mod_spec.module_name);
+                    match crate::kernel::verify_and_run_con_leche_olean(
+                        &kernel_prov,
                         &search_paths,
                         std::slice::from_ref(&mod_spec.module_name),
                         &[],
                         None,
                         None,
-                    )?;
-                    match rep.verdict {
-                        crate::kernel::ConLecheVerdict::Accepted => {}
-                        crate::kernel::ConLecheVerdict::Rejected => anyhow::bail!(
-                            "`con-leche --verified` rejected `--emit-olean` module `{}` (exit 1): {}",
-                            mod_spec.module_name,
-                            rep.stderr.trim()
-                        ),
-                        crate::kernel::ConLecheVerdict::Declined => anyhow::bail!(
-                            "`con-leche --verified` declined `--emit-olean` module `{}` (exit 2): {}",
-                            mod_spec.module_name,
-                            rep.stderr.trim()
-                        ),
+                        &ctx_label,
+                    )? {
+                        crate::kernel::ConLecheExecutionOutcome::Accepted(_) => {
+                            if !deferred_shards.is_empty() {
+                                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
+                                    deferred_shards
+                                        .into_iter()
+                                        .map(|d| (d.con_leche_key, d.decl_name, d.receipt, d.dur_ms))
+                                        .collect();
+                                store.batch_publish_theorem_shards(
+                                    &toolchain,
+                                    "trusted",
+                                    &batch_items,
+                                )?;
+                            }
+                        }
+                        crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                            downgraded,
+                            ..
+                        } => {
+                            // Standard Lean kernel already built and verified the emitted `.olean`.
+                            // Publish deferred shards ONLY under their `Standard` keys (`digest = None`),
+                            // never under the declined `con-leche` key (kills M7).
+                            kernel_prov = downgraded;
+                            kernel_prov.insert_json_fields(&mut out_json);
+                            if !deferred_shards.is_empty() {
+                                let batch_items: Vec<(String, String, Vec<u8>, i64)> =
+                                    deferred_shards
+                                        .into_iter()
+                                        .map(|d| (d.standard_key, d.decl_name, d.receipt, d.dur_ms))
+                                        .collect();
+                                store.batch_publish_theorem_shards(
+                                    &toolchain,
+                                    "trusted",
+                                    &batch_items,
+                                )?;
+                            }
+                        }
                     }
                 }
                 let total_ms = t0.elapsed().as_millis() as i64;
@@ -943,6 +977,12 @@ pub(crate) fn run_check_command_inner(
                             build_rep.modules_cached > 0 && build_rep.modules_compiled == 0
                         ),
                     );
+                    if let Some(ref posture) = build_rep.transitive_csimp_posture_digest {
+                        obj.insert(
+                            "transitive_csimp_posture_digest".to_string(),
+                            serde_json::json!(posture),
+                        );
+                    }
                     obj.insert("elapsed_ms".to_string(), serde_json::json!(total_ms));
                 }
                 phase_timer.record_span_since("emit_olean", emit_olean_started);

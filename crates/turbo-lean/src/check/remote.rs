@@ -151,7 +151,7 @@ fn prepare_stateless_remote_file(
     )?;
     let toolchain = detect_toolchain(&canon_dir);
     let effective_tc = if toolchain.is_empty() || toolchain == "unknown" {
-        "leanprover/lean4:v4.35.0".to_string()
+        "leanprover/lean4:v4.36.0".to_string()
     } else {
         toolchain.clone()
     };
@@ -205,7 +205,12 @@ fn stateless_imports_replayed_in_store(
         ) {
             continue;
         }
-        if !replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path) {
+        let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
+            replay_batch.is_audited_in_store(ro_store, &cfg, local_lean_path, &m, &path)
+        } else {
+            replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path)
+        };
+        if !dep_ok {
             return false;
         }
         let Ok((imps, _)) = crate::module_builder::read_olean_binary_imports_cached(&path) else {

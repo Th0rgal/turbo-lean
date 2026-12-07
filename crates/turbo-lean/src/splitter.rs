@@ -72,15 +72,32 @@ pub const EXCLUDE_FROM_CONFIG_ENV: &str = "TURBO_LEAN_EXCLUDE_FROM_CONFIG";
 pub const CLI_EXCLUDE_ENV: &str = "TURBO_LEAN_CLI_EXCLUDE";
 pub const EXCLUDE_ROOT_ENV: &str = "TURBO_LEAN_EXCLUDE_ROOT";
 
+pub(crate) fn normalize_exclude_pattern(raw: &str) -> String {
+    let mut s = raw.trim().replace('\\', "/");
+    loop {
+        let trimmed = s.trim_start_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("./") {
+            s = rest.to_string();
+        } else {
+            s = trimmed.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    if s == "." {
+        return String::new();
+    }
+    s
+}
+
 pub fn configured_exclude_patterns(config_excludes: &[String]) -> Vec<String> {
     let mut out: Vec<String> = config_excludes
         .iter()
-        .map(|s| s.trim().replace('\\', "/").trim_matches('/').to_string())
+        .map(|s| normalize_exclude_pattern(s))
         .filter(|s| !s.is_empty())
         .collect();
     if let Ok(cli_raw) = std::env::var(CLI_EXCLUDE_ENV) {
         for p in cli_raw.split(',') {
-            let norm = p.trim().replace('\\', "/").trim_matches('/').to_string();
+            let norm = normalize_exclude_pattern(p);
             if !norm.is_empty() {
                 out.push(norm);
             }
@@ -96,7 +113,7 @@ pub fn active_exclude_patterns() -> Vec<String> {
     for key in [EXCLUDE_ENV, CLI_EXCLUDE_ENV] {
         if let Ok(raw) = std::env::var(key) {
             for p in raw.split(',') {
-                let norm = p.trim().replace('\\', "/").trim_matches('/').to_string();
+                let norm = normalize_exclude_pattern(p);
                 if !norm.is_empty() {
                     out.push(norm);
                 }
@@ -108,9 +125,35 @@ pub fn active_exclude_patterns() -> Vec<String> {
     out
 }
 
+/// Exclude patterns supplied strictly via operator CLI `--exclude` (`CLI_EXCLUDE_ENV`).
+/// Never reads `EXCLUDE_ENV` / `turbo-lean.toml` config excludes, so untrusted modes can
+/// honor trusted CI runner CLI excludes without allowing a PR's config to exclude targets.
+pub fn cli_exclude_patterns() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(raw) = std::env::var(CLI_EXCLUDE_ENV) {
+        for p in raw.split(',') {
+            let norm = normalize_exclude_pattern(p);
+            if !norm.is_empty() {
+                out.push(norm);
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub(crate) fn rel_path_excluded_by_cli(rel: &str) -> bool {
+    let patterns = cli_exclude_patterns();
+    !patterns.is_empty()
+        && patterns
+            .iter()
+            .any(|p| exclude_pattern_matches_rel_path(p, rel))
+}
+
 pub(crate) fn exclude_pattern_matches_rel_path(pat: &str, rel: &str) -> bool {
-    let pat = pat.trim().replace('\\', "/").trim_matches('/').to_string();
-    let rel = rel.trim().replace('\\', "/").trim_matches('/').to_string();
+    let pat = normalize_exclude_pattern(pat);
+    let rel = normalize_exclude_pattern(rel);
     if pat.is_empty() || rel.is_empty() || rel == "lakefile.lean" {
         return false;
     }
@@ -202,10 +245,197 @@ pub fn axiom_allowed_under(ax: &str, allowed: &[String]) -> bool {
     ax != "sorryAx" && ax != "Lean.trustCompiler" && allowed.iter().any(|p| glob_match(p, ax))
 }
 
+static READ_PROJECT_CONFIG_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, std::path::PathBuf, String), Option<String>>>,
+> = std::sync::OnceLock::new();
+
+#[derive(Clone)]
+struct RevOidMemoEntry {
+    epoch: u64,
+    watched: Vec<(std::path::PathBuf, crate::trusted_tools::ConfigFileStamp)>,
+    oid: String,
+}
+
+static READ_PROJECT_CONFIG_REV_MEMO: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(std::path::PathBuf, String), RevOidMemoEntry>>,
+> = std::sync::OnceLock::new();
+
+fn is_simple_memoizable_git_ref(rev: &str) -> bool {
+    !rev.is_empty()
+        && !rev.starts_with('-')
+        && !rev.contains("..")
+        && !rev.contains('@')
+        && !rev.contains('~')
+        && !rev.contains('^')
+        && !rev.contains(':')
+        && !rev.starts_with('/')
+        && !rev.ends_with('/')
+        && rev
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
+}
+
+fn build_rev_watched_stamps(
+    gitdir: &std::path::Path,
+    commondir: &std::path::Path,
+    rev: &str,
+) -> Option<Vec<(std::path::PathBuf, crate::trusted_tools::ConfigFileStamp)>> {
+    // Fail closed (disable rev memoization) if the repository uses the reftable backend.
+    if commondir.join("reftable").exists() || gitdir.join("reftable").exists() {
+        return None;
+    }
+
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    let mut queue: std::collections::VecDeque<(std::path::PathBuf, usize)> =
+        std::collections::VecDeque::new();
+    let mut seen_paths: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+
+    let push_path = |p: std::path::PathBuf,
+                     depth: usize,
+                     paths: &mut Vec<std::path::PathBuf>,
+                     queue: &mut std::collections::VecDeque<(std::path::PathBuf, usize)>,
+                     seen: &mut std::collections::HashSet<std::path::PathBuf>| {
+        if seen.insert(p.clone()) {
+            paths.push(p.clone());
+            queue.push_back((p, depth));
+        }
+    };
+
+    push_path(gitdir.join("HEAD"), 0, &mut paths, &mut queue, &mut seen_paths);
+    push_path(
+        commondir.join("packed-refs"),
+        0,
+        &mut paths,
+        &mut queue,
+        &mut seen_paths,
+    );
+
+    if rev.starts_with("refs/") {
+        push_path(
+            commondir.join(rev),
+            0,
+            &mut paths,
+            &mut queue,
+            &mut seen_paths,
+        );
+        if gitdir != commondir {
+            push_path(gitdir.join(rev), 0, &mut paths, &mut queue, &mut seen_paths);
+        }
+    } else {
+        if !rev.contains('/') {
+            push_path(gitdir.join(rev), 0, &mut paths, &mut queue, &mut seen_paths);
+            if commondir != gitdir {
+                push_path(
+                    commondir.join(rev),
+                    0,
+                    &mut paths,
+                    &mut queue,
+                    &mut seen_paths,
+                );
+            }
+        }
+        for candidate in [
+            commondir.join("refs").join(rev),
+            commondir.join("refs/tags").join(rev),
+            commondir.join("refs/heads").join(rev),
+            commondir.join("refs/remotes").join(rev),
+            commondir.join("refs/remotes").join(rev).join("HEAD"),
+        ] {
+            push_path(candidate, 0, &mut paths, &mut queue, &mut seen_paths);
+        }
+        if gitdir != commondir {
+            for candidate in [
+                gitdir.join("refs").join(rev),
+                gitdir.join("refs/heads").join(rev),
+                gitdir.join("refs/tags").join(rev),
+            ] {
+                push_path(candidate, 0, &mut paths, &mut queue, &mut seen_paths);
+            }
+        }
+    }
+
+    // Follow symbolic refs (`ref: <target>`) up to bounded depth 8; fail closed on cycles,
+    // unsafe targets, or unreadable existing ref files (kills G10).
+    let mut followed_targets: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while let Some((path, depth)) = queue.pop_front() {
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if meta.file_type().is_dir() {
+            continue;
+        }
+        if !(meta.file_type().is_file() || meta.file_type().is_symlink()) {
+            return None;
+        }
+        let raw = std::fs::read(&path).ok()?;
+        if let Some(rest_bytes) = raw.strip_prefix(b"ref:") {
+            if depth >= 8 {
+                return None;
+            }
+            let target = std::str::from_utf8(rest_bytes).ok()?.trim();
+            if !is_simple_memoizable_git_ref(target)
+                || target.starts_with('/')
+                || target.contains("..")
+            {
+                return None;
+            }
+            if !followed_targets.insert(target.to_string()) {
+                return None;
+            }
+            push_path(
+                commondir.join(target),
+                depth + 1,
+                &mut paths,
+                &mut queue,
+                &mut seen_paths,
+            );
+            if gitdir != commondir {
+                push_path(
+                    gitdir.join(target),
+                    depth + 1,
+                    &mut paths,
+                    &mut queue,
+                    &mut seen_paths,
+                );
+            }
+        }
+    }
+
+    Some(
+        paths
+            .into_iter()
+            .map(|p| {
+                let st = crate::trusted_tools::stat_config_file(&p);
+                (p, st)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn clear_read_project_config_memo_for_test() {
+    if let Some(m) = READ_PROJECT_CONFIG_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+    if let Some(m) = READ_PROJECT_CONFIG_REV_MEMO.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
 /// Text of the nearest `turbo-lean.toml` at or above `dir`, read at git revision `rev` when given
-/// (pr-verify uses `--base`, so a PR cannot change the policy it is checked under). A config the
-/// revision's tree names but whose blob is unreadable (e.g. a promised object of a partial clone,
-/// never lazily fetched) is an error, never a silently absent policy.
+/// (pr-verify uses `--base`, so a PR cannot change the policy it is checked under). When `rev` is
+/// given, the ancestor walk stops at the containing Git repository's top level (never leaking an
+/// outer repository's `turbo-lean.toml` across nested repo boundaries, and failing closed if `dir`
+/// is outside any Git repository). A config the revision's tree names but whose blob is unreadable
+/// (e.g. a promised object of a partial clone, never lazily fetched) is an error, never a silently
+/// absent policy.
 pub fn read_project_config(
     dir: &std::path::Path,
     rev: Option<&str>,
@@ -217,29 +447,167 @@ pub fn read_project_config(
             .find_map(|a| std::fs::read_to_string(a.join("turbo-lean.toml")).ok()));
     };
     anyhow::ensure!(!rev.starts_with('-'), "Invalid git revision `{rev}`");
-    let spec = format!("{rev}:./turbo-lean.toml");
-    for a in dir.ancestors() {
-        let git = |args: &[&str]| -> anyhow::Result<std::process::Output> {
-            Ok(crate::trusted_tools::git(&dir)?
-                .arg("-C")
-                .arg(a)
-                .args(args)
-                .output()?)
-        };
-        let shown = git(&["show", "--no-textconv", "--no-ext-diff", &spec])?;
-        if shown.status.success() {
-            return Ok(Some(String::from_utf8_lossy(&shown.stdout).into_owned()));
+
+    // 1. Resolve containing repository toplevel; fail closed if `dir` is outside any Git repo (G9).
+    let no_exec_dirs = crate::trusted_tools::resolve_repo_toplevel_and_gitdirs_no_exec(&dir);
+    let toplevel = if let Some((ref top, _, _)) = no_exec_dirs {
+        top.clone()
+    } else {
+        let top_out = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()?;
+        anyhow::ensure!(
+            top_out.status.success(),
+            "Cannot read `{rev}:./turbo-lean.toml`: `{}` is outside any Git repository ({})",
+            dir.display(),
+            String::from_utf8_lossy(&top_out.stderr).trim()
+        );
+        let top_raw = String::from_utf8(top_out.stdout)
+            .map_err(|e| anyhow::anyhow!("Invalid UTF-8 in git toplevel path: {e}"))?;
+        let t = std::path::PathBuf::from(top_raw.trim());
+        t.canonicalize().unwrap_or(t)
+    };
+    anyhow::ensure!(
+        dir.starts_with(&toplevel),
+        "Directory `{}` is not inside resolved Git toplevel `{}`",
+        dir.display(),
+        toplevel.display()
+    );
+
+    // 2. Resolve exact commit/tree OID for `rev` so per-process memo keys on immutable OID.
+    let epoch_before = crate::trusted_tools::current_foreign_exec_epoch();
+    let memoizable_ref = is_simple_memoizable_git_ref(rev);
+    let mut resolved_oid_opt: Option<String> = None;
+    if memoizable_ref {
+        if let Some((_, ref gitdir, ref commondir)) = no_exec_dirs {
+            let rev_memo = READ_PROJECT_CONFIG_REV_MEMO
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+            if let Ok(guard) = rev_memo.lock() {
+                if let Some(entry) = guard.get(&(toplevel.clone(), rev.to_string())) {
+                    if entry.epoch == epoch_before
+                        && entry
+                            .watched
+                            .iter()
+                            .all(|(p, st)| crate::trusted_tools::stat_config_file(p) == *st)
+                    {
+                        let _ = (gitdir, commondir);
+                        resolved_oid_opt = Some(entry.oid.clone());
+                    }
+                }
+            }
         }
-        // Present in the tree but unreadable: fail closed.
-        let named = git(&["rev-parse", "--verify", "-q", "--end-of-options", &spec])?;
+    }
+    let resolved_oid = if let Some(oid) = resolved_oid_opt {
+        oid
+    } else {
+        let oid_out = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["rev-parse", "--verify", "-q", "--end-of-options", rev])
+            .output()?;
+        anyhow::ensure!(
+            oid_out.status.success(),
+            "Cannot resolve git revision `{rev}` in `{}`: {}",
+            toplevel.display(),
+            String::from_utf8_lossy(&oid_out.stderr).trim()
+        );
+        let oid = String::from_utf8_lossy(&oid_out.stdout).trim().to_string();
+        anyhow::ensure!(
+            !oid.is_empty(),
+            "Empty object id for git revision `{rev}` in `{}`",
+            toplevel.display()
+        );
+        if memoizable_ref {
+            if let Some((_, ref gitdir, ref commondir)) = no_exec_dirs {
+                if let Some(watched) = build_rev_watched_stamps(gitdir, commondir, rev) {
+                    if crate::trusted_tools::current_foreign_exec_epoch() == epoch_before {
+                        let rev_memo = READ_PROJECT_CONFIG_REV_MEMO
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+                        if let Ok(mut g) = rev_memo.lock() {
+                            if g.len() >= 256 {
+                                g.clear();
+                            }
+                            g.insert(
+                                (toplevel.clone(), rev.to_string()),
+                                RevOidMemoEntry {
+                                    epoch: epoch_before,
+                                    watched,
+                                    oid: oid.clone(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        oid
+    };
+
+    let memo_key = (dir.clone(), toplevel.clone(), resolved_oid.clone());
+    if let Ok(guard) = READ_PROJECT_CONFIG_MEMO
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        if let Some(cached) = guard.get(&memo_key) {
+            return Ok(cached.clone());
+        }
+    }
+
+    // 3. Walk ancestors strictly within `[dir ..= toplevel]` (never escaping into an outer repo; G8).
+    let mut found: Option<String> = None;
+    for a in dir.ancestors() {
+        if !a.starts_with(&toplevel) {
+            break;
+        }
+        let rel = a.strip_prefix(&toplevel).unwrap_or(std::path::Path::new(""));
+        let spec = if rel.as_os_str().is_empty() {
+            format!("{resolved_oid}:turbo-lean.toml")
+        } else {
+            let rel_posix = rel
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("{resolved_oid}:{rel_posix}/turbo-lean.toml")
+        };
+        let shown = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["show", "--no-textconv", "--no-ext-diff", &spec])
+            .output()?;
+        if shown.status.success() {
+            found = Some(String::from_utf8_lossy(&shown.stdout).into_owned());
+            break;
+        }
+        // Present in the tree but unreadable: fail closed (never cache failure).
+        let named = crate::trusted_tools::git(&dir)?
+            .arg("-C")
+            .arg(&toplevel)
+            .args(["rev-parse", "--verify", "-q", "--end-of-options", &spec])
+            .output()?;
         anyhow::ensure!(
             !named.status.success(),
             "Cannot read `{spec}` in {}: {}",
             a.display(),
             String::from_utf8_lossy(&shown.stderr).trim()
         );
+        if a == toplevel {
+            break;
+        }
     }
-    Ok(None)
+
+    if let Ok(mut guard) = READ_PROJECT_CONFIG_MEMO
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+    {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(memo_key, found.clone());
+    }
+    Ok(found)
 }
 
 /// Kind of a hygiene item (`"L12: bv_decide"` -> `"bv_decide"`).
@@ -353,12 +721,41 @@ pub(crate) fn pure_elab_trusted(module: &str) -> bool {
         .any(|p| glob_match(p, module))
 }
 
+/// Transitive compiled-import `csimp` posture digest (`G1` Stage B) exported when an observed
+/// compiled dependency closure carries active `@[csimp]` / `local csimp` posture.
+pub(crate) const TRANSITIVE_CSIMP_POSTURE_DIGEST_ENV: &str =
+    "TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST";
+
+/// Active transitive compiled-import `csimp` posture digest from the environment, if set and
+/// non-empty.
+pub(crate) fn active_transitive_csimp_posture_digest() -> Option<String> {
+    std::env::var(TRANSITIVE_CSIMP_POSTURE_DIGEST_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub(crate) fn current_kernel_policy_digest() -> String {
+    let env_posture = active_transitive_csimp_posture_digest();
+    current_kernel_policy_digest_with_posture(env_posture.as_deref())
+}
+
+/// Canonical kernel-policy digest binding active allowlists plus an optional explicit
+/// `transitive_csimp_posture_digest` (`G1` Stage B). When `posture_override` is `None`,
+/// falls back to `TURBO_LEAN_TRANSITIVE_CSIMP_POSTURE_DIGEST` if set.
+pub(crate) fn current_kernel_policy_digest_with_posture(
+    posture_override: Option<&str>,
+) -> String {
     let mut axioms = extra_allowed_axiom_patterns();
     axioms.retain(|a| !STANDARD_AXIOMS.contains(&a.as_str()));
     axioms.sort();
     axioms.dedup();
     let csimp = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
+    let transitive_csimp = posture_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(active_transitive_csimp_posture_digest);
     let unsafe_decls = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_UNSAFE");
     let impl_by = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
@@ -367,6 +764,7 @@ pub(crate) fn current_kernel_policy_digest() -> String {
     let excludes = active_exclude_patterns();
     if axioms.is_empty()
         && csimp.is_empty()
+        && transitive_csimp.is_none()
         && unsafe_decls.is_empty()
         && impl_by.is_empty()
         && ffi.is_empty()
@@ -391,6 +789,12 @@ pub(crate) fn current_kernel_policy_digest() -> String {
             h.update(&(item.len() as u64).to_le_bytes());
             h.update(item.as_bytes());
         }
+        h.update(b"\n");
+    }
+    if let Some(ref posture_digest) = transitive_csimp {
+        h.update(b"transitive_csimp_posture:");
+        h.update(&(posture_digest.len() as u64).to_le_bytes());
+        h.update(posture_digest.as_bytes());
         h.update(b"\n");
     }
     if !excludes.is_empty() {
@@ -1555,27 +1959,94 @@ pub(crate) fn contains_lean_ident_segment(haystack: &str, seg: &str) -> bool {
     lean_word_ends(haystack, seg, false).next().is_some()
 }
 
+/// Scrub Lean guillemet identifiers `«...»` safely without ever exposing raw punctuation
+/// (`[](){},"'@#`) or fusing with adjacent tokens (`« »unsafe` -> `" _ unsafe"`, never
+/// `_unsafe`). Pure single-segment identifier guillemets (`is_lean_id_rest`, no `.`) like
+/// `«extern»` or `«getEnv»` unwrap with spaces on any non-dot boundary so dotted qualified
+/// names (`IO.«getEnv»`, `«IO».getEnv`, `IO.«Process».output`) remain intact while
+/// `«x»unsafe` -> `" x unsafe"` and `«IO.»unsafe` -> `" _ unsafe"`.
+/// Returns `(scrubbed, has_unterminated_guillemet)` and never panics on unterminated `«` at EOF.
+fn scrub_lean_guillemet_idents_checked(s: &str) -> (String, bool) {
+    if !s.contains('«') && !s.contains('»') {
+        return (s.to_string(), false);
+    }
+    let open_len = '«'.len_utf8();
+    let close_len = '»'.len_utf8();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut unterminated = false;
+    let mut i = 0usize;
+    while i < s.len() {
+        if let Some(end) = scan_lean_guillemet_ident_end(s, i) {
+            if s[..end].ends_with('»') && end >= i + open_len + close_len {
+                let inner = &s[i + open_len..end - close_len];
+                if !inner.is_empty() && inner.chars().all(is_lean_id_rest) {
+                    let prev_dot = s[..i].ends_with('.') && !s[..i].ends_with("..");
+                    let next_dot = s[end..].starts_with('.') && !s[end..].starts_with("..");
+                    if !prev_dot {
+                        out.push(' ');
+                    }
+                    out.push_str(inner);
+                    if !next_dot {
+                        out.push(' ');
+                    }
+                } else {
+                    out.push_str(" _ ");
+                }
+            } else {
+                unterminated = true;
+                out.push_str(" _ ");
+            }
+            i = end;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        if ch == '«' {
+            unterminated = true;
+            out.push_str(" _ ");
+        } else if ch == '»' {
+            out.push_str(" _ ");
+        } else {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    (out, unterminated)
+}
+
+fn scrub_lean_guillemet_idents(s: &str) -> String {
+    scrub_lean_guillemet_idents_checked(s).0
+}
+
+/// Find the first word-bounded `attribute [` command opening in `rest` (scanning past
+/// non-matching identifiers such as `attribute_x` that contain `"attribute"` as a prefix).
+fn find_attribute_kw_open(rest: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    while let Some(rel) = rest[offset..].find("attribute") {
+        let p = offset + rel;
+        let prev_ok = p == 0
+            || !rest[..p]
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_lean_id_rest(c) || c == '.');
+        let after_kw = p + "attribute".len();
+        let after = &rest[after_kw..];
+        let trimmed = after.trim_start();
+        if prev_ok
+            && (after.len() != trimmed.len() || after.starts_with('['))
+            && trimmed.starts_with('[')
+        {
+            return Some((p, rest.len() - trimmed.len() + 1));
+        }
+        offset = after_kw;
+    }
+    None
+}
+
 fn contains_lean_attribute_word(unquoted: &str, attrs: &[&str]) -> bool {
     let mut rest = unquoted;
     while !rest.is_empty() {
         let at_pos = rest.find("@[");
-        let kw_pos = rest.find("attribute").and_then(|p| {
-            let prev_ok = p == 0
-                || !rest[..p]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| is_lean_id_rest(c) || c == '.');
-            let after = &rest[p + "attribute".len()..];
-            let trimmed = after.trim_start();
-            if prev_ok
-                && (after.len() != trimmed.len() || after.starts_with('['))
-                && trimmed.starts_with('[')
-            {
-                Some((p, rest.len() - trimmed.len() + 1))
-            } else {
-                None
-            }
-        });
+        let kw_pos = find_attribute_kw_open(rest);
         let (advance_from, open_inner) = match (at_pos, kw_pos) {
             (Some(a), Some((k, _inner))) if a <= k => (a + 2, a + 2),
             (None, Some((_, inner))) => (inner, inner),
@@ -1688,7 +2159,10 @@ fn source_may_execute_elab_host_effects_inner(
 ) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     let forbidden_attrs: &[&str] = if allow_csimp {
         &["extern", "implemented_by"]
     } else {
@@ -1768,7 +2242,10 @@ pub(crate) fn source_violates_pure_elab_defense_in_depth(
     }
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     contains_lean_attribute_word(&unquoted, &["extern"])
         || [
             "unsafeIO",
@@ -1788,18 +2265,330 @@ pub(crate) fn source_violates_pure_elab_defense_in_depth(
 /// Returns true if `src` uses `@[extern]`, pure-escape `IO` (`unsafeIO` / `unsafeBaseIO` /
 /// `unsafePerformIO`), or unallowlisted `@[implemented_by]`/`@[csimp]` attributes on a
 /// root-package module.
-pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str) -> bool {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct RawRootRuntimeReplacementFlags {
+    pub has_extern_or_unsafe_io: bool,
+    pub has_implemented_by: bool,
+    pub has_csimp: bool,
+}
+
+impl RawRootRuntimeReplacementFlags {
+    pub(crate) fn is_disallowed_under_current_env(self) -> bool {
+        self.has_extern_or_unsafe_io
+            || (self.has_implemented_by
+                && !has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"))
+            || (self.has_csimp && !has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"))
+    }
+}
+
+pub(crate) fn scan_raw_root_runtime_replacement_flags(src: &str) -> RawRootRuntimeReplacementFlags {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
-    contains_lean_attribute_word(&unquoted, &["extern"])
-        || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
+    let unquoted = scrub_lean_guillemet_idents(&clean);
+    RawRootRuntimeReplacementFlags {
+        has_extern_or_unsafe_io: contains_lean_attribute_word(&unquoted, &["extern"])
+            || ["unsafeIO", "unsafeBaseIO", "unsafePerformIO"]
+                .iter()
+                .any(|w| contains_lean_ident_segment(&unquoted, w)),
+        has_implemented_by: contains_lean_attribute_word(&unquoted, &["implemented_by"]),
+        has_csimp: contains_lean_attribute_word(&unquoted, &["csimp"]),
+    }
+}
+
+pub(crate) fn source_has_disallowed_root_runtime_replacement_attribute(src: &str) -> bool {
+    scan_raw_root_runtime_replacement_flags(src).is_disallowed_under_current_env()
+}
+
+/// Extract the set of allowed C symbol names for `module_name` from `TURBO_LEAN_ALLOWED_FFI`
+/// (`Module=Decl=CSym` comma-separated triples, matching `zygote::audit::parse_project_ffi_allow`).
+fn allowed_ffi_c_symbols_for_module(module_name: &str) -> std::collections::HashSet<String> {
+    let raw = std::env::var("TURBO_LEAN_ALLOWED_FFI").unwrap_or_default();
+    raw.split(',')
+        .map(str::trim)
+        .filter_map(|entry| {
+            let mut parts = entry.split('=');
+            let (m, d, s) = (parts.next()?, parts.next()?, parts.next()?);
+            (parts.next().is_none()
+                && ![m, d, s].iter().any(|p| p.is_empty())
+                && m == module_name)
+                .then(|| s.to_string())
+        })
+        .collect()
+}
+
+/// Fast policy check: true iff `TURBO_LEAN_ALLOWED_FFI` contains at least one well-formed
+/// `Module=Decl=CSym` entry targeting `module_name`.
+pub(crate) fn module_has_allowed_ffi(module_name: &str) -> bool {
+    !allowed_ffi_c_symbols_for_module(module_name).is_empty()
+}
+
+/// Split a top-level comma-separated attribute list inside `@[...]` while respecting nested
+/// delimiters and Lean lexemes (comments, string/raw-string/char literals, guillemet idents).
+/// Returns `None` (fail-closed) if nested delimiters underflow, remain unclosed at EOF, or an
+/// unterminated lexeme is encountered.
+fn split_extern_attr_items(body: &str) -> Option<Vec<&str>> {
+    let bytes = body.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if let Some(span) = skip_lean_lexeme(body, i) {
+            if body[i..].starts_with('«') && !body[i..span.end].ends_with('»') {
+                return None;
+            }
+            i = span.end;
+            continue;
+        }
+        if bytes[i] == b'"'
+            || (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+            || body[i..].starts_with('«')
+        {
+            return None;
+        }
+        match bytes[i] {
+            b'[' | b'(' | b'{' => depth += 1,
+            b']' | b')' | b'}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => {
+                items.push(&body[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += body[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if depth != 0 {
+        return None;
+    }
+    items.push(&body[start..]);
+    Some(items)
+}
+
+/// Count every occurrence of identifier segment `attr` inside `@[...]` or `attribute [...]`
+/// blocks in an already comment- and literal-stripped, guillemet-scrubbed source string.
+fn count_lean_attribute_word_occurrences(unquoted: &str, attr: &str) -> usize {
+    let mut total = 0usize;
+    let mut rest = unquoted;
+    while !rest.is_empty() {
+        let at_pos = rest.find("@[");
+        let kw_pos = find_attribute_kw_open(rest);
+        let (advance_from, open_inner) = match (at_pos, kw_pos) {
+            (Some(a), Some((k, _inner))) if a <= k => (a + 2, a + 2),
+            (None, Some((_, inner))) => (inner, inner),
+            (_, Some((_, inner))) => (inner, inner),
+            (Some(a), None) => (a + 2, a + 2),
+            (None, None) => break,
+        };
+        let tail = &rest[open_inner..];
+        let mut depth = 1usize;
+        let mut close_idx = tail.len();
+        for (i, ch) in tail.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = i;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let inner = &tail[..close_idx];
+        let mut cur = inner;
+        while let Some(pos) = cur.find(attr) {
+            let before_ok = pos == 0
+                || !cur[..pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_lean_id_rest);
+            let after_idx = pos + attr.len();
+            let after_ok = after_idx == cur.len()
+                || !cur[after_idx..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_lean_id_rest);
+            if before_ok && after_ok {
+                total += 1;
+            }
+            cur = &cur[after_idx..];
+        }
+        let next = if close_idx < tail.len() {
+            open_inner + close_idx + 1
+        } else {
+            advance_from
+        };
+        rest = &rest[next..];
+    }
+    total
+}
+
+/// Parse all `@[...]` attribute blocks in `src` using `skip_lean_lexeme` (properly handling
+/// comments, string/raw-string literals including zero-hash `r"\"`, char literals like `'\"'`,
+/// and guillemet identifiers like `«a\"b»`, `«]»`, `«(»`) and verify that every `extern`
+/// attribute is a simple `@[extern "<sym>"]` whose `<sym>` is in `allowed_syms`. Returns
+/// `Some(extern_count)` on success or `None` (fail-closed) on any unallowlisted/malformed/
+/// unterminated `@[extern ...]` attribute or unterminated lexeme.
+fn count_allowlisted_extern_attrs(
+    src: &str,
+    allowed_syms: &std::collections::HashSet<String>,
+) -> Option<usize> {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut extern_count = 0usize;
+    while i < bytes.len() {
+        if let Some(span) = skip_lean_lexeme(src, i) {
+            if src[i..].starts_with('«') && !src[i..span.end].ends_with('»') {
+                return None;
+            }
+            i = span.end;
+            continue;
+        }
+        // Fail closed on unterminated string literals, block comments, or guillemet idents.
+        if bytes[i] == b'"'
+            || (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'-')
+            || src[i..].starts_with('«')
+        {
+            return None;
+        }
+        // Parse `@[...]` attribute block using skip_lean_lexeme inside brackets as well.
+        if bytes[i] == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            let body_start = i + 2;
+            let mut j = body_start;
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                if let Some(span) = skip_lean_lexeme(src, j) {
+                    if src[j..].starts_with('«') && !src[j..span.end].ends_with('»') {
+                        return None;
+                    }
+                    j = span.end;
+                    continue;
+                }
+                if bytes[j] == b'"'
+                    || (bytes[j] == b'/' && j + 1 < bytes.len() && bytes[j + 1] == b'-')
+                    || src[j..].starts_with('«')
+                {
+                    return None;
+                }
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += src[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            if depth != 0 {
+                return None;
+            }
+            let body = &src[body_start..j - 1];
+            for raw_item in split_extern_attr_items(body)? {
+                let cleaned_item = strip_lean_comments(raw_item);
+                let mut item = cleaned_item.trim();
+                for prefix in ["local", "scoped"] {
+                    if let Some(after) = item.strip_prefix(prefix) {
+                        if after.starts_with(char::is_whitespace) {
+                            item = after.trim_start();
+                        }
+                    }
+                }
+                let head_end = item
+                    .find(|c: char| c.is_whitespace() || c == '(' || c == '[' || c == '"')
+                    .unwrap_or(item.len());
+                let (head_scrubbed, head_unterm) =
+                    scrub_lean_guillemet_idents_checked(&item[..head_end]);
+                if head_unterm {
+                    return None;
+                }
+                let head = head_scrubbed.trim();
+                if head == "extern" {
+                    let rest = item[head_end..].trim();
+                    if !(rest.len() >= 3 && rest.starts_with('"') && rest.ends_with('"')) {
+                        return None;
+                    }
+                    let sym = &rest[1..rest.len() - 1];
+                    if sym.contains('"') || sym.contains('\\') || !allowed_syms.contains(sym) {
+                        return None;
+                    }
+                    extern_count += 1;
+                } else {
+                    let (item_unquoted, item_unterm) = scrub_lean_guillemet_idents_checked(
+                        &strip_string_literals_inner(&cleaned_item, true),
+                    );
+                    if item_unterm || contains_lean_ident_segment(&item_unquoted, "extern") {
+                        return None;
+                    }
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += src[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    Some(extern_count)
+}
+
+/// Fail-closed check for an external `type: "path"` dependency module that declares
+/// `TURBO_LEAN_ALLOWED_FFI`-allowlisted `@[extern "<sym>"]` bindings. Returns `false` (no
+/// disallowed elaboration host effects) ONLY when:
+/// - `TURBO_LEAN_ALLOWED_FFI` has explicit entries for `module_name`,
+/// - `src` has ZERO host-state reads, ZERO elaboration triggers, ZERO macros/macro_rules,
+///   ZERO `unsafe` / `unsafe*IO` / `unsafeCast` / `ptrAddrUnsafe` / `lcProof`, ZERO
+///   `@[implemented_by]` / `@[csimp]`, and ZERO `attribute [extern ...]` commands, AND
+/// - every `extern` attribute occurrence in the comment-and-literal-stripped token stream is
+///   accounted for 1-for-1 (`allowlisted_count == total_extern_occurrences`) by a simple
+///   `@[extern "<sym>"]` whose `<sym>` is explicitly listed for `module_name` in
+///   `TURBO_LEAN_ALLOWED_FFI`.
+/// Warm-adopted `.olean`s are still audited by `KernelGate`, which verifies the exact
+/// `(Module, Decl, CSym)` triple and safe `opaque` declaration kind in the kernel environment.
+pub(crate) fn source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+    module_name: &str,
+    src: &str,
+) -> bool {
+    let allowed_syms = allowed_ffi_c_symbols_for_module(module_name);
+    if allowed_syms.is_empty() || source_may_read_host_state(src) {
+        return true;
+    }
+    let comment_free = strip_lean_comments(src);
+    let clean = strip_string_literals_inner(&comment_free, true);
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet
+        || unquoted_has_elab_exec_trigger(&unquoted)
+        || contains_lean_word(&unquoted, "unsafe")
+        || [
+            "unsafeCast",
+            "unsafeIO",
+            "unsafeBaseIO",
+            "unsafePerformIO",
+            "ptrAddrUnsafe",
+            "lcProof",
+        ]
+        .iter()
+        .any(|w| contains_lean_ident_segment(&unquoted, w))
+        || contains_lean_attribute_word(&unquoted, &["implemented_by", "csimp", "macro", "macro_rules"])
+        || ["macro", "macro_rules"]
             .iter()
-            .any(|w| contains_lean_ident_segment(&unquoted, w))
-        || (!has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY")
-            && contains_lean_attribute_word(&unquoted, &["implemented_by"]))
-        || (!has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP")
-            && contains_lean_attribute_word(&unquoted, &["csimp"]))
+            .any(|w| contains_lean_word(&unquoted, w))
+        || (contains_lean_word(&unquoted, "attribute")
+            && contains_lean_attribute_word(&unquoted, &["extern"]))
+    {
+        return true;
+    }
+    let total_extern_occurrences = count_lean_attribute_word_occurrences(&unquoted, "extern");
+    match count_allowlisted_extern_attrs(src, &allowed_syms) {
+        Some(allowlisted_count)
+            if allowlisted_count == total_extern_occurrences
+                && (total_extern_occurrences == 0 || allowlisted_count > 0) =>
+        {
+            false
+        }
+        _ => true,
+    }
 }
 
 /// Returns true if comment- and string-stripped `src` references `include_dir`.
@@ -1893,9 +2682,14 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
         return true;
     }
     if contains_lean_ident_segment(unquoted, "getEnv") {
-        if lean_word_ends(&comment_free, "getEnv", false)
-            .any(|end| comment_free[end..].trim_start().starts_with('"'))
-        {
+        if lean_word_ends(comment_free, "getEnv", false).any(|end| {
+            let after_close = comment_free[end..]
+                .strip_prefix('»')
+                .unwrap_or(&comment_free[end..]);
+            let t = after_close.trim_start();
+            t.starts_with('"')
+                || (t.starts_with('r') && scan_lean_raw_string_end(t, 0).is_some())
+        }) {
             return true;
         }
     }
@@ -1910,7 +2704,10 @@ fn unquoted_has_host_read_tokens(comment_free: &str, unquoted: &str) -> bool {
 pub(crate) fn source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     if ["#eval", "#eval!"]
         .iter()
         .any(|w| contains_lean_word(&unquoted, w))
@@ -2158,7 +2955,10 @@ fn chunk_is_pure_linter_registration(chunk: &str) -> bool {
 pub(crate) fn pinned_dep_source_may_read_host_state(src: &str) -> bool {
     let comment_free = strip_lean_comments(src);
     let clean = strip_string_literals_inner(&comment_free, true);
-    let unquoted = clean.replace(['«', '»'], "");
+    let (unquoted, has_unterminated_guillemet) = scrub_lean_guillemet_idents_checked(&clean);
+    if has_unterminated_guillemet {
+        return true;
+    }
     // `#eval` can run imported host readers this single-file scan cannot see: always fail closed.
     if include_escapes_package(&comment_free, &unquoted)
         || ["#eval", "#eval!"]
@@ -15569,6 +16369,296 @@ public def api := by
     }
 
     #[test]
+    fn test_allowlisted_ffi_elab_host_effects_gate_fails_closed() {
+        let _env_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::set_var(
+            "TURBO_LEAN_ALLOWED_FFI",
+            "LeanSys.Posix=LeanSys.Posix.rawOpen=leansys_open,LeanSys.Posix=LeanSys.Posix.rawWrite=leansys_write",
+        );
+        let res = std::panic::catch_unwind(|| {
+            let ok_src = r#"
+import LeanSys.Spec
+@[extern "leansys_open"]
+opaque rawOpen (p : @& String) : IO UInt64
+@[inline, extern "leansys_write"]
+opaque rawWrite (fd : UInt32) : IO UInt64
+"#;
+            assert!(
+                !source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    ok_src
+                ),
+                "module with only allowlisted @[extern] must pass"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "Other.Module",
+                    ok_src
+                ),
+                "wrong module name must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n@[extern \"evil_fn\"] opaque evil : IO UInt64\n"
+                ),
+                "any unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern] opaque bareExtern : IO UInt64\n"
+                ),
+                "bare @[extern] without literal C symbol must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "opaque f : IO UInt64\nattribute [extern \"leansys_open\"] f\n"
+                ),
+                "attribute [extern ...] must fail closed"
+            );
+            assert!(
+                !source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def q : Char := '\\\"'\n@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\ndef «a\\\"b» : Nat := 1\n"
+                ),
+                "benign char literal '\\\"' and guillemet ident «a\\\"b» with allowlisted @[extern] must pass"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def c : Char := '\\\"'\n@[extern \"evil_sym\"] opaque e : IO Unit\ndef d : Char := '\\\"'\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "char literal '\\\"' quote-flipping smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def «a\\\"b» : Nat := 1\n@[extern \"evil_sym\"] opaque e : IO Unit\ndef «c\\\"d» : Nat := 2\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet ident «a\\\"b» quote-flipping smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inline, extern \"evil_sym\"] opaque e : IO Unit\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "multi-attribute @[inline, extern \"evil_sym\"] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\", extern \"evil_sym\"] opaque e : IO Unit\n"
+                ),
+                "multi-extern @[extern \"leansys_open\", extern \"evil_sym\"] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def s : String := r\"\\\"\n@[extern \"evil_sym\"] opaque e : IO Unit\ndef t : String := r\"\\\"\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "zero-hash raw string r\"\\\" quote-flipping smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\", inherit_doc «(», extern \"evil_sym\"] opaque e : IO Unit\n"
+                ),
+                "guillemet «(» comma-fusion smuggling unallowlisted @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», extern \"evil_sym\"] opaque e : IO Unit\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[extern] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», csimp] theorem t : 1 = 1 := rfl\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[csimp] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», implemented_by ok] def bad : IO UInt64 := pure 0\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[implemented_by] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[inherit_doc «]», command_elab sneaky] def elabFn : Nat := 0\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "guillemet «]» premature bracket close smuggling @[command_elab] must fail closed"
+            );
+            assert!(
+                source_may_read_host_state(
+                    "/-- doc -/ def «]» : Nat := 0\n@[inherit_doc «]», command_elab sneaky] def readHost := IO.FS.readFile \"/etc/passwd\"\n"
+                ),
+                "source_may_read_host_state must not be bypassed by guillemet «]» premature bracket close"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def attribute_x : Nat := 0\nopaque attrEvil : IO Unit\nattribute [extern \"evil_attr_sym\"] attrEvil\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "def attribute_x before `attribute [extern ...]` must not bypass contains_lean_attribute_word"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern 2 \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "non-literal arity @[extern 2 \"...\"] must fail closed"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern c inline \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "inline C @[extern c inline \"...\"] must fail closed"
+            );
+            // Multi-byte UTF-8 Lean syntax (→, ←, ℕ, α, ∀) must never panic on char boundaries.
+            assert!(
+                !source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\"] opaque rawOpen : @& String → IO UInt64\ndef idα {α : Type} (x : α) : α := x\ntheorem t : ∀ (n : ℕ), n = n := fun _ => rfl\n@[inline, extern \"leansys_write\"] opaque rawWrite : UInt32 → IO (UInt64 × UInt32)\n"
+                ),
+                "allowlisted @[extern] with multi-byte UTF-8 syntax (→, ℕ, α, ∀, ×) must pass without panic"
+            );
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "@[extern \"leansys_open\"] opaque rawOpen : @& String → IO UInt64\n@[extern \"evil_utf8\"] opaque evil : ∀ (n : ℕ), n → IO Unit\n"
+                ),
+                "unallowlisted @[extern] alongside multi-byte UTF-8 syntax must fail closed without panic"
+            );
+            // Closing `»` immediately ends a Lean token without trailing whitespace; scrubbed
+            // guillemets must NEVER fuse with adjacent tokens (`_unsafe`, `_attribute`, `_macro`).
+            for (label, bad_src) in [
+                ("« »unsafe", "def d := « »unsafe def evil : Nat := 1\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »attribute [extern]", "def d := « »attribute [extern \"evil\"] ok\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »attribute [csimp]", "def d := « »attribute [csimp] t\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »attribute [implemented_by]", "def d := « »attribute [implemented_by ok] f\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »macro", "def d := « »macro \"m\" : term => `(Nat)\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »elab", "def d := « »elab \"e\" : term => return .sort .zero\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+                ("« »run_cmd", "def d := « »run_cmd pure ()\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"),
+            ] {
+                assert!(
+                    source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                        "LeanSys.Posix",
+                        bad_src
+                    ),
+                    "guillemet token concatenation `{label}` must fail closed in allowlisted FFI gate"
+                );
+            }
+            // Also verify unallowlisted path-dep module (`source_may_execute_elab_host_effects`) catches
+            // `« »attribute [extern]` / `« »attribute [csimp]` / `« »elab` / `« »run_cmd` without fusing!
+            for (label, sneaky_src) in [
+                ("« »attribute [extern]", "def d := « »attribute [extern \"evil\"] f\n"),
+                ("« »attribute [csimp]", "def d := « »attribute [csimp] t\n"),
+                ("« »attribute [implemented_by]", "def d := « »attribute [implemented_by f] g\n"),
+                ("« »elab", "def d := « »elab \"e\" : term => return .sort .zero\n"),
+                ("« »run_cmd", "def d := « »run_cmd pure ()\n"),
+            ] {
+                assert!(
+                    source_may_execute_elab_host_effects(sneaky_src, false),
+                    "guillemet token concatenation `{label}` must fail closed in unallowlisted path-dep gate"
+                );
+            }
+            // Unterminated `«` at EOF must fail closed everywhere without panicking.
+            for unterm in ["«", "«a", "«→", "@[extern \"leansys_open\"] opaque ok : IO UInt64\n«→"] {
+                assert!(
+                    source_may_execute_elab_host_effects_allowing_allowlisted_ffi("LeanSys.Posix", unterm),
+                    "unterminated guillemet `{unterm}` must fail closed in allowlisted FFI gate"
+                );
+                assert!(
+                    source_may_execute_elab_host_effects(unterm, false),
+                    "unterminated guillemet `{unterm}` must fail closed in elab host effects gate"
+                );
+                assert!(
+                    source_may_read_host_state(unterm),
+                    "unterminated guillemet `{unterm}` must fail closed in source_may_read_host_state"
+                );
+                assert!(
+                    pinned_dep_source_may_read_host_state(unterm),
+                    "unterminated guillemet `{unterm}` must fail closed in pinned_dep_source_may_read_host_state"
+                );
+            }
+            // Dotted qualified host-read names with guillemet segments must stay intact across
+            // `source_may_read_host_state`, `source_violates_pure_elab_defense_in_depth`, and
+            // `pinned_dep_source_may_read_host_state`, while `«IO.»unsafe` and `«x»#eval` fail closed.
+            for (label, host_read_src) in [
+                ("IO.«getEnv»", "run_cmd do let _ ← IO.«getEnv» \"K\"\n"),
+                ("«IO».getEnv", "run_cmd do let k := \"K\"; let _ ← «IO».getEnv k\n"),
+                ("IO.«Process».output", "run_cmd do let _ ← IO.«Process».output { cmd := \"uname\" }\n"),
+                ("System.«getEnv»", "run_cmd do let _ ← System.«getEnv» \"K\"\n"),
+                ("System.«Process».output", "run_cmd do let _ ← System.«Process».output { cmd := \"uname\" }\n"),
+                ("IO.«rand»", "run_cmd do let _ ← IO.«rand» 0 9\n"),
+                ("DateTime.«now»", "run_cmd do let _ ← DateTime.«now»\n"),
+                ("ByteArray.«random»", "run_cmd do let _ ← ByteArray.«random» 16\n"),
+                ("«x»#eval", "def d := «x»#eval 1\n"),
+            ] {
+                assert!(
+                    source_may_read_host_state(host_read_src),
+                    "qualified guillemet host read `{label}` must be detected by source_may_read_host_state"
+                );
+                assert!(
+                    source_violates_pure_elab_defense_in_depth(host_read_src, true, true),
+                    "qualified guillemet host read `{label}` must be detected by source_violates_pure_elab_defense_in_depth"
+                );
+                assert!(
+                    pinned_dep_source_may_read_host_state(host_read_src),
+                    "qualified guillemet host read `{label}` must be detected by pinned_dep_source_may_read_host_state"
+                );
+            }
+            assert!(
+                source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                    "LeanSys.Posix",
+                    "def d := «IO.»unsafe def evil : Nat := 1\n@[extern \"leansys_open\"] opaque ok : IO UInt64\n"
+                ),
+                "«IO.»unsafe must scrub to ` _ unsafe` and fail closed"
+            );
+            assert!(
+                source_may_read_host_state("run_cmd do let _ ← «getEnv» \"K\"\n"),
+                "unqualified «getEnv» \"K\" must be detected directly on comment_free"
+            );
+            for (label, bad_src) in [
+                ("macro", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nmacro \"m\" : term => `(Nat)\n"),
+                ("elab", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nelab \"e\" : term => return .sort .zero\n"),
+                ("csimp", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n@[csimp] theorem t : 1 = 1 := rfl\n"),
+                ("unsafe", "@[extern \"leansys_open\"] unsafe opaque rawOpen : IO UInt64\n"),
+                ("implemented_by", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n@[implemented_by rawOpen] def f : IO UInt64 := pure 0\n"),
+                ("host_read_run_cmd", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\nrun_cmd do let _ ← IO.FS.readFile \"/etc/passwd\"\n"),
+                ("host_read_eval", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\n#eval 1 + 1\n"),
+                ("host_read_initialize", "@[extern \"leansys_open\"] opaque rawOpen : IO UInt64\ninitialize myRef : IO.Ref Nat ← IO.mkRef 0\n"),
+            ] {
+                assert!(
+                    source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                        "LeanSys.Posix",
+                        bad_src
+                    ),
+                    "allowlisted @[extern] combined with {label} must fail closed"
+                );
+            }
+        });
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[test]
     fn test_nested_doc_comment_marker_inside_block_comment_and_literals_does_not_split() {
         let cases = [
             (
@@ -16637,6 +17727,182 @@ public def api := by
         let host_effects_only = current_kernel_policy_digest();
         assert!(!host_effects_only.is_empty());
         assert_ne!(host_effects_only, with_host_effects);
+    }
+
+    #[test]
+    fn p4_h1_mutants_g8_g9_read_project_config_repo_boundary_and_outside_git() -> anyhow::Result<()> {
+        let root = std::path::Path::new("/tmp").join(format!(
+            "turbo-p4-h1-g8-g9-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&root)?
+        else {
+            let _ = std::fs::remove_dir_all(&root);
+            return Ok(());
+        };
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> anyhow::Result<()> {
+            let out = std::process::Command::new(&git_bin)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+
+        let res = (|| -> anyhow::Result<()> {
+            clear_read_project_config_memo_for_test();
+
+            // G8: outer repo has main:turbo-lean.toml; nested inner repo has main without it.
+            // read_project_config(&inner, Some("main")) must stop at inner's toplevel and return Ok(None).
+            let outer = root.join("outer");
+            std::fs::create_dir_all(&outer)?;
+            run_git(&outer, &["init", "-b", "main"])?;
+            run_git(&outer, &["config", "user.email", "test@example.invalid"])?;
+            run_git(&outer, &["config", "user.name", "Test"])?;
+            std::fs::write(outer.join("turbo-lean.toml"), "[axioms]\nallow = [\"Outer.Ax\"]\n")?;
+            run_git(&outer, &["add", "turbo-lean.toml"])?;
+            run_git(&outer, &["commit", "-m", "outer policy"])?;
+
+            let inner = outer.join("inner");
+            let inner_sub = inner.join("sub");
+            std::fs::create_dir_all(&inner_sub)?;
+            run_git(&inner, &["init", "-b", "main"])?;
+            run_git(&inner, &["config", "user.email", "test@example.invalid"])?;
+            run_git(&inner, &["config", "user.name", "Test"])?;
+            std::fs::write(inner_sub.join("A.lean"), "def a := 1\n")?;
+            run_git(&inner, &["add", "sub/A.lean"])?;
+            run_git(&inner, &["commit", "-m", "inner init"])?;
+
+            let outer_cfg = read_project_config(&outer, Some("main"))?;
+            assert!(
+                outer_cfg
+                    .as_deref()
+                    .is_some_and(|s| s.contains("Outer.Ax")),
+                "outer repo must read its own main:turbo-lean.toml"
+            );
+
+            let inner_cfg = read_project_config(&inner, Some("main"))?;
+            assert_eq!(
+                inner_cfg, None,
+                "G8: nested inner repo must NOT inherit outer repo's main:turbo-lean.toml"
+            );
+            let inner_sub_cfg = read_project_config(&inner_sub, Some("main"))?;
+            assert_eq!(
+                inner_sub_cfg, None,
+                "G8: nested inner/sub must stop at inner toplevel and NOT leak outer policy"
+            );
+            // Second call hits memo and returns identical None.
+            assert_eq!(read_project_config(&inner, Some("main"))?, None);
+
+            // G9: directory outside any Git repository must fail closed (Err) when rev is Some.
+            let non_git = root.join("non-git-dir");
+            std::fs::create_dir_all(&non_git)?;
+            let err = read_project_config(&non_git, Some("HEAD"))
+                .expect_err("G9: read_project_config outside any Git repo must fail closed");
+            assert!(
+                format!("{err:#}").contains("outside any Git repository"),
+                "G9: unexpected error message: {err:#}"
+            );
+
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
+    }
+
+    #[test]
+    fn p4_h1_mutant_g10_head_and_full_ref_observe_same_branch_commit() -> anyhow::Result<()> {
+        let root = std::path::Path::new("/tmp").join(format!(
+            "turbo-p4-h1-g10-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        std::fs::create_dir_all(&root)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&root)?
+        else {
+            let _ = std::fs::remove_dir_all(&root);
+            return Ok(());
+        };
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| -> anyhow::Result<()> {
+            let out = std::process::Command::new(&git_bin)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(())
+        };
+
+        let res = (|| -> anyhow::Result<()> {
+            let repo = root.join("repo");
+            std::fs::create_dir_all(&repo)?;
+            run_git(&repo, &["init", "-b", "main"])?;
+            run_git(&repo, &["config", "user.email", "test@example.invalid"])?;
+            run_git(&repo, &["config", "user.name", "Test"])?;
+            std::fs::write(repo.join("turbo-lean.toml"), "[axioms]\nallow = [\"V1.Ax\"]\n")?;
+            run_git(&repo, &["add", "turbo-lean.toml"])?;
+            run_git(&repo, &["commit", "-m", "v1 policy"])?;
+
+            // Prime per-process rev memo for both "HEAD" (symbolic ref -> refs/heads/main)
+            // and full ref name "refs/heads/main".
+            let head_v1 = read_project_config(&repo, Some("HEAD"))?;
+            let full_v1 = read_project_config(&repo, Some("refs/heads/main"))?;
+            assert!(head_v1.as_deref().is_some_and(|s| s.contains("V1.Ax")));
+            assert!(full_v1.as_deref().is_some_and(|s| s.contains("V1.Ax")));
+
+            // Commit a new policy on the SAME branch `main` (updates refs/heads/main without
+            // changing `.git/HEAD`, which still reads `ref: refs/heads/main`).
+            std::fs::write(repo.join("turbo-lean.toml"), "[axioms]\nallow = [\"V2.Ax\"]\n")?;
+            run_git(&repo, &["add", "turbo-lean.toml"])?;
+            run_git(&repo, &["commit", "-m", "v2 policy"])?;
+
+            let head_v2 = read_project_config(&repo, Some("HEAD"))?;
+            let full_v2 = read_project_config(&repo, Some("refs/heads/main"))?;
+            assert!(
+                head_v2.as_deref().is_some_and(|s| s.contains("V2.Ax") && !s.contains("V1.Ax")),
+                "G10: HEAD must immediately observe same-branch commit update, got {head_v2:?}"
+            );
+            assert!(
+                full_v2.as_deref().is_some_and(|s| s.contains("V2.Ax") && !s.contains("V1.Ax")),
+                "G10: refs/heads/main must immediately observe same-branch commit update, got {full_v2:?}"
+            );
+
+            // Symref cycle must fail closed to unmemoizable (`None`) rather than looping.
+            let cycle_dir = root.join("symref-cycle");
+            std::fs::create_dir_all(cycle_dir.join("refs/heads"))?;
+            std::fs::write(cycle_dir.join("HEAD"), "ref: refs/heads/a\n")?;
+            std::fs::write(cycle_dir.join("refs/heads/a"), "ref: refs/heads/b\n")?;
+            std::fs::write(cycle_dir.join("refs/heads/b"), "ref: refs/heads/a\n")?;
+            assert!(
+                build_rev_watched_stamps(&cycle_dir, &cycle_dir, "HEAD").is_none(),
+                "G10: symref cycle must fail closed to unmemoizable"
+            );
+
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&root);
+        res
     }
 }
 

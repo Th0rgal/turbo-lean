@@ -1,0 +1,56 @@
+{
+  "schema": "p5_delta_tlpack_v1",
+  "toolchain": "leanprover/lean4:v4.36.0",
+  "project": {
+    "modules_total": 20,
+    "edited_files": [
+      "BenchProj/Leaf.lean"
+    ],
+    "affected_modules": [
+      "BenchProj",
+      "BenchProj.Leaf",
+      "Main"
+    ],
+    "cone_arg": "BenchProj,BenchProj.Leaf,Main"
+  },
+  "full_store_tlpack": {
+    "exported_actions": 23,
+    "exported_blobs": 79,
+    "raw_bytes": 672938,
+    "archive_bytes": 713843,
+    "export_ms": 2690.92
+  },
+  "base_tlpack": {
+    "exported_actions": 20,
+    "exported_blobs": 76,
+    "raw_bytes": 655505,
+    "archive_bytes": 692572,
+    "export_ms": 2720.38,
+    "import_ms": 1359.07
+  },
+  "delta_tlpack": {
+    "exported_actions": 3,
+    "exported_blobs": 3,
+    "raw_bytes": 17433,
+    "archive_bytes": 21624,
+    "export_ms": 153.63,
+    "import_ms": 135.34,
+    "imported_actions": 3,
+    "imported_blobs": 3,
+    "base_attestation_present": true
+  },
+  "reduction": {
+    "archive_bytes_ratio": 0.0303,
+    "archive_bytes_reduction_pct": 96.97,
+    "blob_count_ratio": 0.038,
+    "blob_count_reduction_pct": 96.2
+  },
+  "impact_changed_from_ms": 44.08,
+  "hydrate_traces": {
+    "elapsed_ms": 122.34,
+    "lake_traces_hydrated": 20,
+    "entries_written": 20,
+    "lake_no_build_exit_zero": true,
+    "lake_no_build_ms": 174.78
+  }
+}

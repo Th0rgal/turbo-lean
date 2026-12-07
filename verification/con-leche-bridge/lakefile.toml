@@ -5,7 +5,7 @@ defaultTargets = ["ConLecheBridge"]
 [[require]]
 name = "con-leche"
 git = "https://github.com/leanprover/con-leche.git"
-rev = "501589f5680d9599dee1bcef30a420bc8924c490"
+rev = "525bff7f8fc2eb65e0a5ea909cba43bdebb540a0"
 
 [[lean_lib]]
 name = "ConLecheBridge"

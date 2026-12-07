@@ -4807,7 +4807,7 @@ pub fn run_ci_verify_command(
         "trusted".to_string()
     };
     let toolchain = detect_toolchain(&canon_dir);
-    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
@@ -4840,34 +4840,45 @@ pub fn run_ci_verify_command(
         crate::lake_build::collect_project_lean_files(&canon_dir, true, scope.as_deref());
     let ci_axioms = splitter::allowed_axioms();
     let mut hasher = blake3::Hasher::new();
-    // v5: bind global C-emission flags, custom CC env, and full native/package `.lake/build` outputs.
+    let mut standard_hasher = blake3::Hasher::new();
+    // v6: bind global C-emission flags, custom CC env, full native/package `.lake/build` outputs,
+    // and full kernel provenance (`:kernel:{engine}:{rev}:{bin_digest}`).
     hasher.update(
-        format!(
-            "turbo-lean-ci-build-v6\n{}\n{}\n{}\n{}\n{}:{}\n:kernel:{}:{}\n",
-            crate::TURBO_LEAN_BUILD_EPOCH,
-            toolchain,
-            trust_domain,
-            cfg.canonical_config_digest,
-            crate::zygote::ZYGOTE_SCANNER_VERSION,
-            crate::zygote::ZYGOTE_REPLAY_VERSION,
-            kernel_prov.kernel_engine.as_str(),
-            kernel_prov.con_leche_rev.as_deref().unwrap_or("none"),
+        ci_verify_action_key_header(
+            &toolchain,
+            &trust_domain,
+            &cfg.canonical_config_digest,
+            &kernel_prov,
         )
         .as_bytes(),
     );
+    let std_kernel_prov = kernel_prov.downgrade_to_standard(String::new());
+    standard_hasher.update(
+        ci_verify_action_key_header(
+            &toolchain,
+            &trust_domain,
+            &cfg.canonical_config_digest,
+            &std_kernel_prov,
+        )
+        .as_bytes(),
+    );
+    let mut update_both = |bytes: &[u8]| {
+        hasher.update(bytes);
+        standard_hasher.update(bytes);
+    };
     if crate::module_builder::global_emit_c_enabled() {
-        hasher.update(b":emit_c:1\n");
+        update_both(b":emit_c:1\n");
     }
     let cc_tag = crate::module_builder::custom_cc_env_digest_tag();
     if !cc_tag.is_empty() {
-        hasher.update(b":cc:");
-        hasher.update(cc_tag.as_bytes());
-        hasher.update(b"\n");
+        update_both(b":cc:");
+        update_both(cc_tag.as_bytes());
+        update_both(b"\n");
     }
     if ci_axioms.len() > splitter::STANDARD_AXIOMS.len() {
-        hasher.update(b":axioms:");
-        hasher.update(ci_axioms.join(",").as_bytes());
-        hasher.update(b"\n");
+        update_both(b":axioms:");
+        update_both(ci_axioms.join(",").as_bytes());
+        update_both(b"\n");
     }
     for (tag, env_key) in [
         ("csimp", "TURBO_LEAN_ALLOWED_CSIMP"),
@@ -4879,15 +4890,18 @@ pub fn run_ci_verify_command(
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                hasher.update(format!(":{tag}:{trimmed}\n").as_bytes());
+                let s = format!(":{tag}:{trimmed}\n");
+                update_both(s.as_bytes());
             }
         }
     }
     let active_excludes = crate::splitter::active_exclude_patterns();
     if !active_excludes.is_empty() {
-        hasher.update(format!(":exclude:{}\n", active_excludes.join(",")).as_bytes());
+        let s = format!(":exclude:{}\n", active_excludes.join(","));
+        update_both(s.as_bytes());
     }
     crate::lake_build::update_with_lake_input_digests(&mut hasher, &canon_dir)?;
+    crate::lake_build::update_with_lake_input_digests(&mut standard_hasher, &canon_dir)?;
 
     let mut interface_hasher = blake3::Hasher::new();
     interface_hasher.update(toolchain.as_bytes());
@@ -4913,6 +4927,10 @@ pub fn run_ci_verify_command(
                         hasher.update(b":");
                         hasher.update(raw_bytes.as_bytes());
                         hasher.update(b"\n");
+                        standard_hasher.update(rel_path.as_bytes());
+                        standard_hasher.update(b":");
+                        standard_hasher.update(raw_bytes.as_bytes());
+                        standard_hasher.update(b"\n");
                     }
                 }
                 if let Some(iface_hash) = summary.per_file_interfaces.get(&rel_path) {
@@ -4957,6 +4975,10 @@ pub fn run_ci_verify_command(
                 hasher.update(b":");
                 hasher.update(raw_bytes.as_bytes());
                 hasher.update(b"\n");
+                standard_hasher.update(rel_path.as_bytes());
+                standard_hasher.update(b":");
+                standard_hasher.update(raw_bytes.as_bytes());
+                standard_hasher.update(b"\n");
                 file_hashes.insert(rel_path.clone(), src_blake3);
             } else {
                 let src_hash = blake3::hash(src.as_bytes());
@@ -4964,6 +4986,10 @@ pub fn run_ci_verify_command(
                 hasher.update(b":");
                 hasher.update(src_hash.as_bytes());
                 hasher.update(b"\n");
+                standard_hasher.update(rel_path.as_bytes());
+                standard_hasher.update(b":");
+                standard_hasher.update(src_hash.as_bytes());
+                standard_hasher.update(b"\n");
                 file_hashes.insert(rel_path.clone(), src_hash.to_hex().to_string());
             }
             interface_hasher.update(format!("{}:{}\n", rel_path, split.interface_hash).as_bytes());
@@ -5012,7 +5038,8 @@ pub fn run_ci_verify_command(
         );
     }
 
-    let action_key = hasher.finalize().to_hex().to_string();
+    let mut action_key = hasher.finalize().to_hex().to_string();
+    let standard_action_key = standard_hasher.finalize().to_hex().to_string();
     let interface_hash = interface_hasher.finalize().to_hex().to_string();
     let project_name = canon_dir
         .file_name()
@@ -5045,52 +5072,56 @@ pub fn run_ci_verify_command(
         }
         Ok(())
     };
-    let verify_con_leche_materialized = || -> Result<()> {
-        if !matches!(
-            kernel_prov.kernel_engine,
-            crate::kernel::ResolvedKernelEngine::ConLeche
-                | crate::kernel::ResolvedKernelEngine::Both
-        ) {
-            return Ok(());
-        }
-        let mut root_mods: Vec<String> = ci_dag
-            .nodes
-            .values()
-            .filter(|n| n.is_root_pkg)
-            .map(|n| n.module_name.clone())
-            .collect();
-        root_mods.sort();
-        root_mods.dedup();
-        if root_mods.is_empty() {
-            return Ok(());
-        }
-        let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
-        let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
-            .filter(|p| !p.as_os_str().is_empty())
-            .collect();
-        let bin = crate::kernel::discover_con_leche_binary(Some(&canon_dir))?;
-        let rep = crate::kernel::verify_olean_modules_with_con_leche(
-            &bin,
-            &search_paths,
-            &root_mods,
-            &[],
-            None,
-            None,
-        )?;
-        match rep.verdict {
-            crate::kernel::ConLecheVerdict::Accepted => Ok(()),
-            crate::kernel::ConLecheVerdict::Rejected => anyhow::bail!(
-                "`con-leche --verified` rejected `.olean` module closure {:?} (exit 1): {}",
-                root_mods,
-                rep.stderr.trim()
-            ),
-            crate::kernel::ConLecheVerdict::Declined => anyhow::bail!(
-                "`con-leche --verified` declined `.olean` module closure {:?} (exit 2): {}",
-                root_mods,
-                rep.stderr.trim()
-            ),
-        }
-    };
+    let verify_con_leche_materialized =
+        |prov: &mut crate::kernel::KernelProvenance,
+         cur_action_key: &mut String,
+         std_action_key: &str|
+         -> Result<bool> {
+            if !matches!(
+                prov.kernel_engine,
+                crate::kernel::ResolvedKernelEngine::ConLeche
+                    | crate::kernel::ResolvedKernelEngine::Both
+            ) {
+                return Ok(false);
+            }
+            let mut root_mods: Vec<String> = ci_dag
+                .nodes
+                .values()
+                .filter(|n| n.is_root_pkg)
+                .map(|n| n.module_name.clone())
+                .collect();
+            root_mods.sort();
+            root_mods.dedup();
+            if root_mods.is_empty() {
+                return Ok(false);
+            }
+            let (lp, _ldp) = crate::module_builder::build_lean_search_path(&cfg, is_untrusted);
+            let search_paths: Vec<PathBuf> = std::env::split_paths(&lp)
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            let ctx_label = format!("`.olean` module closure {:?}", root_mods);
+            match crate::kernel::verify_and_run_con_leche_olean(
+                prov,
+                &search_paths,
+                &root_mods,
+                &[],
+                None,
+                None,
+                &ctx_label,
+            )? {
+                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(false),
+                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                    downgraded,
+                    ..
+                } => {
+                    // Fail-closed auto fallback: NEVER record a con-leche key; downgrade provenance
+                    // and switch to the standard action key (standard Lean kernel already ran above).
+                    *prov = downgraded;
+                    *cur_action_key = std_action_key.to_string();
+                    Ok(true)
+                }
+            }
+        };
 
     let has_external_dep_build = crate::lake_build::has_out_of_tree_dep_build_dir(&canon_dir);
     let cached_outputs = if has_external_dep_build {
@@ -5098,14 +5129,15 @@ pub fn run_ci_verify_command(
     } else {
         store.get_cached_action(&action_key, &trust_domain)?
     };
-    let (build_status, _resolved_env_opt) = if let Some(outputs) = cached_outputs {
+    let (build_status, _resolved_env_opt, ci_build_csimp_posture) = if let Some(outputs) = cached_outputs {
         store.materialize_into_worktree(&canon_dir, &project_name, &outputs)?;
         if is_untrusted {
             audit_untrusted_materialized(store)?;
         } else {
             ensure_project_and_imported_oleans_replayed_in_store(store, &canon_dir, &file_hashes)?;
         }
-        verify_con_leche_materialized()?;
+        let _fell_back =
+            verify_con_leche_materialized(&mut kernel_prov, &mut action_key, &standard_action_key)?;
         store.record_attestation(
             &action_key,
             "turbo-lean-ci-gate",
@@ -5118,13 +5150,13 @@ pub fn run_ci_verify_command(
         } else {
             None
         };
-        ("cache_hit(coalesced=false)".to_string(), resolved_env)
+        ("cache_hit(coalesced=false)".to_string(), resolved_env, None)
     } else {
         let oleans_up_to_date = !is_untrusted
             && are_all_project_oleans_up_to_date(&canon_dir, &file_hashes)
             && are_all_project_oleans_replayed_in_store(store, &canon_dir, &file_hashes);
         let mut singleflight_hit_status: Option<String> = None;
-        let lease_opt = if oleans_up_to_date || has_external_dep_build {
+        let mut lease_opt = if oleans_up_to_date || has_external_dep_build {
             None
         } else {
             match store.acquire_singleflight(
@@ -5144,7 +5176,11 @@ pub fn run_ci_verify_command(
                             &file_hashes,
                         )?;
                     }
-                    verify_con_leche_materialized()?;
+                    let _fell_back = verify_con_leche_materialized(
+                        &mut kernel_prov,
+                        &mut action_key,
+                        &standard_action_key,
+                    )?;
                     store.record_attestation(
                         &action_key,
                         "turbo-lean-ci-gate",
@@ -5159,8 +5195,9 @@ pub fn run_ci_verify_command(
             }
         };
 
+        let mut ci_transitive_csimp_posture: Option<String> = None;
         if let Some(hit_status) = singleflight_hit_status {
-            (hit_status, None)
+            (hit_status, None, None)
         } else {
             if !oleans_up_to_date {
                 let build_rep = crate::module_builder::build_project_modules_native(
@@ -5175,6 +5212,7 @@ pub fn run_ci_verify_command(
                 )
                 .context("CI native module build failed")?;
                 bwrap_used = Some(build_rep.bwrap_used);
+                ci_transitive_csimp_posture = build_rep.transitive_csimp_posture_digest;
             }
             if !is_untrusted {
                 ensure_project_and_imported_oleans_replayed_in_store(
@@ -5183,7 +5221,18 @@ pub fn run_ci_verify_command(
                     &file_hashes,
                 )?;
             }
-            verify_con_leche_materialized()?;
+            let fell_back = verify_con_leche_materialized(
+                &mut kernel_prov,
+                &mut action_key,
+                &standard_action_key,
+            )?;
+            if fell_back {
+                // Never publish or complete a con-leche singleflight lease after falling back to
+                // standard; drop the con-leche lease so only the standard action key is written.
+                if let Some(lease) = lease_opt.take() {
+                    store.remove_singleflight_done(&lease.action_key);
+                }
+            }
 
             let env_key = TurboStore::compute_lake_env_key(&canon_dir);
             let resolved_env = if is_untrusted {
@@ -5224,7 +5273,7 @@ pub fn run_ci_verify_command(
                 )?;
                 drop(_pub_guard);
             }
-            ("built_and_verified".to_string(), resolved_env)
+            ("built_and_verified".to_string(), resolved_env, ci_transitive_csimp_posture)
         }
     };
 
@@ -5256,11 +5305,12 @@ pub fn run_ci_verify_command(
         0
     };
 
-    let mut ver_receipt = build_verification_receipt_with_provenance(
+    let mut ver_receipt = build_verification_receipt_with_full_provenance(
         &mode,
         kernel_prov.kernel_engine.as_str(),
         &kernel_prov.lean_toolchain,
         kernel_prov.con_leche_rev.as_deref(),
+        kernel_prov.con_leche_bin_digest.as_deref(),
         &interface_hash,
         &action_key,
         total_files,
@@ -5268,6 +5318,17 @@ pub fn run_ci_verify_command(
         0,
         per_file_interfaces,
     );
+    let resolved_ci_csimp_posture = match ci_build_csimp_posture {
+        Some(p) => Some(p),
+        None => crate::zygote::compute_project_transitive_csimp_posture_digest(
+            store,
+            &canon_dir,
+            is_untrusted,
+        )?,
+    };
+    if let Some(ref posture) = resolved_ci_csimp_posture {
+        ver_receipt.bind_transitive_csimp_posture(posture)?;
+    }
     if csimp_policy_nonempty {
         let csimp_policy = crate::splitter::normalized_policy_env_vec("TURBO_LEAN_ALLOWED_CSIMP");
         let stmt_rep = built_kernel_statement_report_bound(
@@ -5285,6 +5346,9 @@ pub fn run_ci_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
+    let ci_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+        ver_receipt.transitive_csimp_posture_digest.as_deref(),
+    );
 
     let elapsed_ms = t0.elapsed().as_millis();
     let mut telemetry_json = serde_json::json!({
@@ -5332,6 +5396,8 @@ pub fn run_ci_verify_command(
             "interface_hash": interface_hash,
             "receipt_blake3": ver_receipt.receipt_blake3,
             "receipt_path": receipt.as_ref().map(|p| p.display().to_string()),
+            "transitive_csimp_posture_digest": ver_receipt.transitive_csimp_posture_digest,
+            "kernel_policy_digest": ci_kernel_policy_digest,
             "files_audited": total_files,
             "files_checked": total_files,
             "theorem_shards": total_shards,
@@ -5359,6 +5425,24 @@ pub fn run_ci_verify_command(
     Ok(())
 }
 
+fn ci_verify_action_key_header(
+    toolchain: &str,
+    trust_domain: &str,
+    canonical_config_digest: &str,
+    kernel_prov: &crate::kernel::KernelProvenance,
+) -> String {
+    format!(
+        "turbo-lean-ci-build-v6\n{}\n{}\n{}\n{}\n{}:{}\n{}\n",
+        crate::TURBO_LEAN_BUILD_EPOCH,
+        toolchain,
+        trust_domain,
+        canonical_config_digest,
+        crate::zygote::ZYGOTE_SCANNER_VERSION,
+        crate::zygote::ZYGOTE_REPLAY_VERSION,
+        kernel_prov.ci_action_kernel_tag(),
+    )
+}
+
 fn build_pr_verification_receipt(
     mode: &str,
     kernel_prov: &crate::kernel::KernelProvenance,
@@ -5371,15 +5455,16 @@ fn build_pr_verification_receipt(
     let action_key = format!(
         "pr-verify:{}:{}:{}",
         base,
-        kernel_prov.kernel_engine.as_str(),
+        kernel_prov.ci_action_kernel_tag(),
         &classification.current_interface_hash
             [..16.min(classification.current_interface_hash.len())]
     );
-    build_verification_receipt_with_provenance(
+    build_verification_receipt_with_full_provenance(
         mode,
         kernel_prov.kernel_engine.as_str(),
         &kernel_prov.lean_toolchain,
         kernel_prov.con_leche_rev.as_deref(),
+        kernel_prov.con_leche_bin_digest.as_deref(),
         &classification.current_interface_hash,
         &action_key,
         classification.total_files,
@@ -6326,8 +6411,54 @@ fn ensure_statement_snapshot_path(root: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Like [`ensure_statement_snapshot_path`], but only for the components strictly before the
+/// final leaf: every parent directory must be a plain (non-symlink) `Normal` component. The leaf
+/// itself is left to the caller to classify (it may be a tracked, HEAD-identical symlink).
+fn ensure_statement_snapshot_parents(root: &Path, target: &Path) -> Result<()> {
+    let rel = target.strip_prefix(root)?;
+    let components: Vec<_> = rel.components().collect();
+    anyhow::ensure!(
+        !components.is_empty()
+            && components
+                .iter()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+        "Invalid statement snapshot path"
+    );
+    let mut path = root.to_path_buf();
+    for part in &components[..components.len() - 1] {
+        path.push(part);
+        anyhow::ensure!(
+            !path.is_symlink(),
+            "Symlink in statement snapshot output path: {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// A path Lean/Lake reads as a build input by name: `.lean` sources, `lakefile.*`,
+/// `lean-toolchain`, `lake-manifest.json`, or anything under a `.lake` component. Such paths must
+/// never be symlinks in a statement snapshot.
+fn statement_snapshot_rel_is_lean_build_input(rel: &Path) -> bool {
+    if rel.components().any(|c| c.as_os_str() == ".lake") {
+        return true;
+    }
+    if rel.extension().is_some_and(|e| e == "lean") {
+        return true;
+    }
+    let Some(name) = rel.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name.starts_with("lakefile.") || name == "lean-toolchain" || name == "lake-manifest.json"
+}
+
 // Overlay only Git's tracked/unignored source files on a clean HEAD snapshot.
 // Never bring across .olean files, traces, or native build products from head.
+//
+// Symlinks: a non-Lean-input symlink (e.g. a Solidity remapping fixture) is accepted only when
+// the HEAD snapshot already materialized the byte-identical symlink and it resolves inside the
+// snapshot; it is then left untouched. Every other symlink fails closed. Writes never go through
+// a symlinked parent or leaf.
 fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
     let out = crate::trusted_tools::git(repo)?
         .arg("-C")
@@ -6344,6 +6475,7 @@ fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
         out.status.success(),
         "Cannot enumerate head statement sources"
     );
+    let snapshot_canon = fs::canonicalize(snapshot)?;
     for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let rel = Path::new(std::str::from_utf8(entry)?);
         if rel.components().any(|c| c.as_os_str() == ".lake") {
@@ -6358,23 +6490,70 @@ fn overlay_statement_sources(repo: &Path, snapshot: &Path) -> Result<()> {
         );
         let source = repo.join(rel);
         let target = snapshot.join(rel);
-        ensure_statement_snapshot_path(snapshot, &target)?;
-        if !source.exists() {
-            if target.is_file() {
-                fs::remove_file(target)?;
+        ensure_statement_snapshot_parents(snapshot, &target)?;
+        let meta = match fs::symlink_metadata(&source) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Deleted in the worktree: unlink the HEAD copy (file or symlink) without
+                // following it.
+                match fs::symlink_metadata(&target) {
+                    Ok(tmeta) if tmeta.is_file() || tmeta.file_type().is_symlink() => {
+                        fs::remove_file(&target)?;
+                    }
+                    Ok(tmeta) if tmeta.is_dir() => anyhow::bail!(
+                        "Statement snapshot deletion target is a directory: {}",
+                        target.display()
+                    ),
+                    Ok(_) => anyhow::bail!(
+                        "Statement snapshot deletion target is not a regular file or symlink: {}",
+                        target.display()
+                    ),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                continue;
             }
+            Err(e) => return Err(e.into()),
+        };
+        if meta.file_type().is_symlink() {
+            anyhow::ensure!(
+                !statement_snapshot_rel_is_lean_build_input(rel),
+                "Statement snapshots forbid symlinked Lean/Lake build inputs: {}",
+                source.display()
+            );
+            let target_is_symlink = fs::symlink_metadata(&target)
+                .map(|tmeta| tmeta.file_type().is_symlink())
+                .unwrap_or(false);
+            anyhow::ensure!(
+                target_is_symlink,
+                "Statement snapshot symlink is not a symlink in the HEAD snapshot (untracked or changed type): {}",
+                rel.display()
+            );
+            anyhow::ensure!(
+                fs::read_link(&source)? == fs::read_link(&target)?,
+                "Statement snapshot symlink was retargeted relative to HEAD: {}",
+                rel.display()
+            );
+            let contained = fs::canonicalize(&target)
+                .map(|c| c.starts_with(&snapshot_canon))
+                .unwrap_or(false);
+            anyhow::ensure!(
+                contained,
+                "Statement snapshot symlink is dangling or escapes the snapshot: {}",
+                rel.display()
+            );
             continue;
         }
-        let meta = fs::symlink_metadata(&source)?;
         anyhow::ensure!(
-            meta.is_file() && !meta.file_type().is_symlink(),
+            meta.is_file(),
             "Statement snapshots require regular source files: {}",
             source.display()
         );
+        ensure_statement_snapshot_path(snapshot, &target)?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(source, target)?;
+        fs::copy(&source, &target)?;
     }
     Ok(())
 }
@@ -6915,69 +7094,144 @@ fn source_disallowed_for_elab_gate(
     }
 }
 
-fn package_has_lean_elab_host_effects_with_policy(
-    pkg: &crate::module_builder::PackageConfig,
-    policy: Option<&StatementPolicy>,
-) -> bool {
-    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
-        return true;
-    };
-    let build_abs = dep_root.join(&pkg.build_dir);
-    let pkgs_abs = dep_root.join(&pkg.packages_dir);
-    let lake_abs = dep_root.join(".lake");
-    let mut stack = vec![dep_root.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else {
-            return true;
-        };
-        for ent in rd {
-            let Ok(ent) = ent else {
-                return true;
-            };
-            let p = ent.path();
-            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name == ".git" || p == build_abs || p == pkgs_abs || p == lake_abs {
-                continue;
-            }
-            let Ok(st) = fs::symlink_metadata(&p) else {
-                return true;
-            };
-            if st.file_type().is_symlink() {
-                continue;
-            }
-            if st.is_dir() {
-                stack.push(p);
-            } else if st.is_file() && name.ends_with(".lean") {
-                let Ok(src) = fs::read_to_string(&p) else {
-                    return true;
-                };
-                let mod_name = p
-                    .strip_prefix(&dep_root)
-                    .ok()
-                    .and_then(|rel| resolve_lean_module_name_for_rel_path(pkg, rel));
-                if source_disallowed_for_elab_gate(&src, mod_name.as_deref(), false, policy)
-                    .is_some()
-                {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+#[derive(Debug, Clone)]
+struct DepHostEffectViolation {
+    dep_name: String,
+    pinned: bool,
+    first_offending_file: String,
+    /// `Some(reason)` when the dep was scanned in full because its import cone fell back.
+    cone_fallback_reason: Option<String>,
 }
 
-fn package_may_read_host_state(
-    cfg: &crate::module_builder::ProjectConfig,
-    pkg: &crate::module_builder::PackageConfig,
-) -> bool {
-    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
-        return true;
+impl DepHostEffectViolation {
+    fn format_diag(&self) -> String {
+        match &self.cone_fallback_reason {
+            Some(reason) => format!(
+                "dep_pkg_elab_host_effects(dep={}, pinned={}, first_offending_file={}, cone_fallback_reason={})",
+                self.dep_name, self.pinned, self.first_offending_file, reason
+            ),
+            None => format!(
+                "dep_pkg_elab_host_effects(dep={}, pinned={}, first_offending_file={})",
+                self.dep_name, self.pinned, self.first_offending_file
+            ),
+        }
+    }
+}
+
+/// Source of root project `.lean` files used to seed the transitive dependency import cone.
+enum RootImportSeedSource<'a> {
+    WorktreeAt(&'a Path),
+    GitTree { repo: &'a Path, tree_oid: &'a str },
+}
+
+/// Canonical in-cone `.lean` path -> `(module_name, rel_path_from_dep_root)`.
+type DepConeFileMap = BTreeMap<PathBuf, (String, String)>;
+
+/// Per-dependency transitive import cone for host-effects scanning.
+///
+/// `per_dep[i] == Ok(map)` maps canonical `.lean` path -> `(module_name, rel_path_from_dep_root)`
+/// for in-cone modules of `cfg.dep_pkgs[i]`. `per_dep[i] == Err(reason)` means dep `i` fails
+/// closed to a full scan; `reason` is a concise diagnostic of why.
+struct DepImportCone {
+    per_dep: Vec<std::result::Result<DepConeFileMap, String>>,
+}
+
+impl DepImportCone {
+    fn full_scan(dep_count: usize, reason: &str) -> Self {
+        Self {
+            per_dep: vec![Err(reason.to_string()); dep_count],
+        }
+    }
+
+    /// Cone of dep `idx`: `Ok(map)` when cone-scoped, `Err(reason)` when it falls back to full scan.
+    fn get(&self, idx: usize) -> std::result::Result<&DepConeFileMap, &str> {
+        match &self.per_dep[idx] {
+            Ok(m) => Ok(m),
+            Err(r) => Err(r.as_str()),
+        }
+    }
+}
+
+fn dep_cone_digest(cone_files: Option<&DepConeFileMap>) -> String {
+    let Some(files) = cone_files else {
+        return "full_scan".to_string();
     };
-    let build_abs = dep_root.join(&pkg.build_dir);
-    let pkgs_abs = dep_root.join(&pkg.packages_dir);
-    let lake_abs = dep_root.join(".lake");
-    let build_lean_abs = build_abs.join(&pkg.lean_lib_dir);
-    let has_any_built_olean = build_lean_abs.is_dir();
+    let mut entries: Vec<(&str, &str)> = files
+        .values()
+        .map(|(m, rel)| (m.as_str(), rel.as_str()))
+        .collect();
+    entries.sort_unstable();
+    entries.dedup();
+    let mut h = blake3::Hasher::new();
+    h.update(b"turbo-lean:dep-import-cone:v1\0");
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (m, rel) in entries {
+        update_lp_bytes(&mut h, b"mod", m.as_bytes());
+        update_lp_bytes(&mut h, b"rel", rel.as_bytes());
+    }
+    format!("cone:{}", h.finalize().to_hex())
+}
+
+fn lean_args_have_plugin(args: &[String]) -> bool {
+    args.iter().any(|a| {
+        a == "--plugin"
+            || a.starts_with("--plugin=")
+            || a == "--load-dynlib"
+            || a.starts_with("--load-dynlib=")
+    })
+}
+
+/// Whether native code from dependency `dp` can be loaded while elaborating its in-cone modules.
+///
+/// Package-wide `precompileModules`, `extern_lib`s and package-level `--plugin`/`--load-dynlib`
+/// always count. A `lean_lib` with `precompileModules` or plugin args only counts when one of its
+/// buildable modules is actually in the cone, and a `lean_exe` with plugin args only when its root
+/// is in the cone: an unimported `exe` (Mathlib's `Cache`) or `lib` never loads its native code.
+/// Returns the offending target label.
+fn dep_pkg_plugins_or_precompile_in_cone(
+    dp: &crate::module_builder::PackageConfig,
+    cone: &DepConeFileMap,
+) -> Option<String> {
+    if dp.precompile_modules {
+        return Some("package:precompileModules".to_string());
+    }
+    if let Some(e) = dp.extern_libs.first() {
+        return Some(format!("extern_lib:{}", e.name));
+    }
+    if lean_args_have_plugin(&dp.more_lean_args) || lean_args_have_plugin(&dp.weak_lean_args) {
+        return Some("package:plugin_args".to_string());
+    }
+    let mut cone_mods: Vec<&str> = cone.values().map(|(m, _)| m.as_str()).collect();
+    cone_mods.sort_unstable();
+    cone_mods.dedup();
+    for lib in &dp.libs {
+        let risky = lib.precompile_modules == Some(true)
+            || lean_args_have_plugin(&lib.more_lean_args)
+            || lean_args_have_plugin(&lib.weak_lean_args);
+        // A lib without globs is treated as owning every module (fail closed).
+        if risky
+            && (lib.globs.is_empty()
+                || cone_mods
+                    .iter()
+                    .any(|m| crate::module_builder::lib_can_build_module(lib, m)))
+        {
+            return Some(format!("lib:{}", lib.name));
+        }
+    }
+    for exe in &dp.exes {
+        let risky =
+            lean_args_have_plugin(&exe.more_lean_args) || lean_args_have_plugin(&exe.weak_lean_args);
+        if risky && cone_mods.iter().any(|m| *m == exe.root) {
+            return Some(format!("exe:{}", exe.name));
+        }
+    }
+    None
+}
+
+fn dep_pkg_lib_roots(
+    dep_root: &Path,
+    pkg: &crate::module_builder::PackageConfig,
+) -> Vec<PathBuf> {
     let norm_sub = |p: &Path| -> PathBuf {
         let mut out = PathBuf::new();
         for c in p.components() {
@@ -7006,22 +7260,692 @@ fn package_may_read_host_state(
     lib_roots.sort();
     lib_roots.dedup();
     lib_roots.sort_by_key(|r| std::cmp::Reverse(r.components().count()));
+    lib_roots
+}
+
+fn root_mod_names_for_rel(
+    root_pkg: &crate::module_builder::PackageConfig,
+    rel: &Path,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(m) = resolve_lean_module_name_for_rel_path(root_pkg, rel) {
+        out.push(m);
+    }
+    let no_ext = rel.with_extension("");
+    let parts: Vec<&str> = no_ext
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    if !parts.is_empty() {
+        out.push(crate::module_builder::format_lean_module_name_from_parts(
+            parts,
+        ));
+    }
+    out
+}
+
+/// Root seed of the dependency import cone.
+struct RootSeed {
+    /// `(imported_module, importer)` pairs from every non-excluded root `.lean` file.
+    seed_imports: Vec<(String, String)>,
+    /// Module names of every root `.lean` file (excluded ones included).
+    root_mod_names: std::collections::HashSet<String>,
+    /// Root modules under `[project] exclude`: not seeds, but if a seed imports one, its
+    /// imports are followed (`Err` = its header was unusable, fail closed when reached).
+    deferred_excluded: std::collections::HashMap<String, std::result::Result<Vec<String>, String>>,
+}
+
+impl RootSeed {
+    fn add_file(
+        &mut self,
+        root_pkg: &crate::module_builder::PackageConfig,
+        rel: &Path,
+        src: std::result::Result<&str, String>,
+        excluded: bool,
+    ) -> std::result::Result<(), String> {
+        let rel_s = rel.to_string_lossy().replace('\\', "/");
+        let names = root_mod_names_for_rel(root_pkg, rel);
+        let imports = match src {
+            Ok(src) => {
+                let header = crate::module_builder::parse_header_info(src);
+                match header.header_error {
+                    Some(_) => Err(format!("root_seed_header_err({rel_s})")),
+                    None => Ok(header.imports),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        self.root_mod_names.extend(names.iter().cloned());
+        if excluded {
+            for n in names {
+                self.deferred_excluded.insert(n, imports.clone());
+            }
+            return Ok(());
+        }
+        let imports = imports?;
+        self.seed_imports
+            .extend(imports.into_iter().map(|m| (m, rel_s.clone())));
+        Ok(())
+    }
+}
+
+/// Prefix under which `collect_project_lean_files(canon_root, _, None)` (and so
+/// `statement_source_modules_with_trust`) matches `[project] exclude` patterns, or `None` when it
+/// applies no excludes there. Mirrors its `apply_excludes` / `exclude_base` gating exactly so a
+/// root file is skipped as a seed only if the statement build skips it too.
+fn root_seed_exclude_prefix(canon_root: &Path) -> Option<PathBuf> {
+    if crate::splitter::active_exclude_patterns().is_empty()
+        || canon_root
+            .components()
+            .any(|c| c.as_os_str() == "packages" || c.as_os_str() == ".lake")
+    {
+        return None;
+    }
+    match std::env::var(crate::splitter::EXCLUDE_ROOT_ENV) {
+        Ok(er) if !er.trim().is_empty() => {
+            let canon_er = Path::new(er.trim())
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(er.trim()));
+            canon_root
+                .strip_prefix(&canon_er)
+                .ok()
+                .map(Path::to_path_buf)
+        }
+        _ => Some(PathBuf::new()),
+    }
+}
+
+/// Whether a root-relative `.lean` path is under `[project] exclude` (see
+/// [`root_seed_exclude_prefix`]) AND no root `lean_lib` / `lean_exe` can build it. Lake may still
+/// compile an excluded file that a (default) target can build (e.g. the stock fallback build), and
+/// with it the dep modules it imports, so such a file stays a fail-closed seed.
+fn root_seed_rel_excluded(
+    root_pkg: &crate::module_builder::PackageConfig,
+    prefix: Option<&Path>,
+    rel: &str,
+) -> bool {
+    let Some(prefix) = prefix else {
+        return false;
+    };
+    let full = prefix.join(rel).to_string_lossy().replace('\\', "/");
+    if !crate::splitter::rel_path_excluded(&full) {
+        return false;
+    }
+    let buildable = root_mod_names_for_rel(root_pkg, Path::new(rel))
+        .iter()
+        .any(|m| {
+            root_pkg.exes.iter().any(|e| e.root == *m)
+                || root_pkg.libs.iter().any(|l| {
+                    l.globs.is_empty() || crate::module_builder::lib_can_build_module(l, m)
+                })
+        });
+    !buildable
+}
+
+fn collect_root_seed_imports(
+    cfg: &crate::module_builder::ProjectConfig,
+    source: RootImportSeedSource<'_>,
+    exempt_canon_paths: Option<&std::collections::HashSet<PathBuf>>,
+) -> std::result::Result<RootSeed, String> {
+    let mut seed = RootSeed {
+        seed_imports: Vec::new(),
+        root_mod_names: std::collections::HashSet::new(),
+        deferred_excluded: std::collections::HashMap::new(),
+    };
+    match source {
+        RootImportSeedSource::WorktreeAt(root_dir) => {
+            let canon_root = root_dir
+                .canonicalize()
+                .map_err(|e| format!("root_seed_io(canonicalize:{e})"))?;
+            let build_abs = canon_root.join(&cfg.root_pkg.build_dir);
+            let pkgs_abs = canon_root.join(&cfg.root_pkg.packages_dir);
+            let lake_abs = canon_root.join(".lake");
+            let dep_roots: Vec<PathBuf> = cfg
+                .dep_pkgs
+                .iter()
+                .filter_map(|dp| dp.pkg_root.canonicalize().ok())
+                .filter(|r| *r != canon_root)
+                .collect();
+            let excl_prefix = root_seed_exclude_prefix(&canon_root);
+            let mut stack = vec![canon_root.clone()];
+            while let Some(dir) = stack.pop() {
+                let rd = fs::read_dir(&dir)
+                    .map_err(|e| format!("root_seed_io(read_dir:{}:{e})", dir.display()))?;
+                let mut children: Vec<PathBuf> = Vec::new();
+                for ent in rd {
+                    let ent =
+                        ent.map_err(|e| format!("root_seed_io(read_dir:{}:{e})", dir.display()))?;
+                    children.push(ent.path());
+                }
+                children.sort();
+                for p in children {
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if name == ".git"
+                        || p == build_abs
+                        || p == pkgs_abs
+                        || p == lake_abs
+                        || dep_roots.iter().any(|dr| *dr == p)
+                    {
+                        continue;
+                    }
+                    let st = fs::symlink_metadata(&p)
+                        .map_err(|e| format!("root_seed_io(stat:{}:{e})", p.display()))?;
+                    let rel = p.strip_prefix(&canon_root).unwrap_or(&p).to_path_buf();
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    if st.file_type().is_symlink() {
+                        if name.ends_with(".lean") {
+                            let excluded = root_seed_rel_excluded(&cfg.root_pkg, excl_prefix.as_deref(), &rel_s);
+                            seed.add_file(
+                                &cfg.root_pkg,
+                                &rel,
+                                Err(format!("root_seed_symlink({rel_s})")),
+                                excluded,
+                            )?;
+                        }
+                        continue;
+                    }
+                    if st.is_dir() {
+                        stack.push(p);
+                    } else if st.is_file() && name.ends_with(".lean") {
+                        if p == canon_root.join("lakefile.lean") {
+                            continue;
+                        }
+                        if exempt_canon_paths.is_some_and(|ex| ex.contains(&p)) {
+                            continue;
+                        }
+                        let excluded = root_seed_rel_excluded(&cfg.root_pkg, excl_prefix.as_deref(), &rel_s);
+                        let src = fs::read_to_string(&p)
+                            .map_err(|e| format!("root_seed_io(read:{rel_s}:{e})"));
+                        seed.add_file(&cfg.root_pkg, &rel, src.as_deref().map_err(Clone::clone), excluded)?;
+                    }
+                }
+            }
+        }
+        RootImportSeedSource::GitTree { repo, tree_oid } => {
+            use std::io::{BufRead, BufReader, Read, Write};
+            let ls = crate::trusted_tools::git(repo)
+                .map_err(|e| format!("root_seed_git_tree_parse(git_tool:{e})"))?
+                .arg("-C")
+                .arg(repo)
+                .args(["ls-tree", "-r", "-z", tree_oid])
+                .output()
+                .map_err(|e| format!("root_seed_git_tree_parse(ls_tree_io:{e})"))?;
+            if !ls.status.success() {
+                return Err("root_seed_git_tree_parse(ls_tree_failed)".to_string());
+            }
+            let excl_prefix = cfg
+                .root_pkg
+                .pkg_root
+                .canonicalize()
+                .ok()
+                .and_then(|r| root_seed_exclude_prefix(&r));
+            let dep_rel_prefixes: Vec<PathBuf> = cfg
+                .root_pkg
+                .pkg_root
+                .canonicalize()
+                .ok()
+                .map(|canon_root| {
+                    cfg.dep_pkgs
+                        .iter()
+                        .filter_map(|dp| dp.pkg_root.canonicalize().ok())
+                        .filter_map(|cdr| cdr.strip_prefix(&canon_root).ok().map(Path::to_path_buf))
+                        .map(|r| normalize_lexical_rel_path(&r))
+                        .filter(|r| !r.as_os_str().is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            // (rel, oid, excluded)
+            let mut entries: Vec<(String, String, bool)> = Vec::new();
+            for entry in ls.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                    return Err("root_seed_git_tree_parse(missing_tab)".to_string());
+                };
+                let path_bytes = &entry[tab + 1..];
+                // Skip non-`.lean` entries before any further parsing.
+                if !path_bytes.ends_with(b".lean") {
+                    continue;
+                }
+                let rel = std::str::from_utf8(path_bytes)
+                    .map_err(|_| "root_seed_git_tree_parse(non_utf8_lean_path)".to_string())?;
+                if rel == "lakefile.lean" || rel.starts_with(".lake/") {
+                    continue;
+                }
+                let rel_norm = normalize_lexical_rel_path(Path::new(rel));
+                if dep_rel_prefixes.iter().any(|pref| rel_norm.starts_with(pref)) {
+                    continue;
+                }
+                let header = std::str::from_utf8(&entry[..tab])
+                    .map_err(|_| format!("root_seed_git_tree_parse(non_utf8_header:{rel})"))?;
+                let fields: Vec<&str> = header.split(' ').collect();
+                let [mode, kind, oid] = fields.as_slice() else {
+                    return Err(format!("root_seed_git_tree_parse(bad_header:{rel})"));
+                };
+                if *kind != "blob" {
+                    continue;
+                }
+                let excluded = root_seed_rel_excluded(&cfg.root_pkg, excl_prefix.as_deref(), rel);
+                if *mode == "120000" {
+                    seed.add_file(
+                        &cfg.root_pkg,
+                        Path::new(rel),
+                        Err(format!("root_seed_symlink({rel})")),
+                        excluded,
+                    )?;
+                    continue;
+                }
+                entries.push((rel.to_owned(), (*oid).to_owned(), excluded));
+            }
+            if !entries.is_empty() {
+                let mut git = crate::trusted_tools::git(repo)
+                    .map_err(|e| format!("root_seed_git_tree_parse(git_tool:{e})"))?;
+                let mut child = git
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["cat-file", "--batch"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("root_seed_git_tree_parse(cat_file_spawn:{e})"))?;
+                let mut input = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| "root_seed_git_tree_parse(cat_file_stdin)".to_string())?;
+                let request: String =
+                    entries.iter().map(|(_, oid, _)| format!("{oid}\n")).collect();
+                let writer = std::thread::spawn(move || input.write_all(request.as_bytes()));
+                let parse_res = (|| -> std::result::Result<(), String> {
+                    let stdout = child
+                        .stdout
+                        .take()
+                        .ok_or_else(|| "root_seed_git_tree_parse(cat_file_stdout)".to_string())?;
+                    let mut output = BufReader::new(stdout);
+                    for (rel, oid, excluded) in &entries {
+                        let bad = |what: &str| format!("root_seed_git_tree_parse({what}:{rel})");
+                        let mut hdr = String::new();
+                        output.read_line(&mut hdr).map_err(|_| bad("cat_file_read"))?;
+                        let fields: Vec<_> = hdr.trim_end().split(' ').collect();
+                        if fields.len() != 3 || fields[0] != oid || fields[1] != "blob" {
+                            return Err(bad("cat_file_header"));
+                        }
+                        let size: usize = fields[2].parse().map_err(|_| bad("cat_file_size"))?;
+                        let mut bytes = vec![0u8; size + 1];
+                        output.read_exact(&mut bytes).map_err(|_| bad("cat_file_read"))?;
+                        if bytes.pop() != Some(b'\n') {
+                            return Err(bad("cat_file_trailer"));
+                        }
+                        let src = std::str::from_utf8(&bytes)
+                            .map_err(|_| format!("root_seed_header_err({rel})"));
+                        seed.add_file(&cfg.root_pkg, Path::new(rel), src, *excluded)?;
+                    }
+                    Ok(())
+                })();
+                let write_ok = writer.join().ok().and_then(Result::ok).is_some();
+                let status_ok = child.wait().ok().is_some_and(|s| s.success());
+                parse_res?;
+                if !write_ok || !status_ok {
+                    return Err("root_seed_git_tree_parse(cat_file_failed)".to_string());
+                }
+            }
+        }
+    }
+    if seed.root_mod_names.is_empty() {
+        return Err("root_seed_empty".to_string());
+    }
+    Ok(seed)
+}
+
+fn compute_dep_import_cone(
+    cfg: &crate::module_builder::ProjectConfig,
+    source: RootImportSeedSource<'_>,
+    exempt_canon_paths: Option<&std::collections::HashSet<PathBuf>>,
+) -> DepImportCone {
+    let dep_count = cfg.dep_pkgs.len();
+    if dep_count == 0 {
+        return DepImportCone {
+            per_dep: Vec::new(),
+        };
+    }
+    if cfg.is_untrusted {
+        return DepImportCone::full_scan(dep_count, "untrusted");
+    }
+    let seed = match collect_root_seed_imports(cfg, source, exempt_canon_paths) {
+        Ok(seed) => seed,
+        Err(reason) => return DepImportCone::full_scan(dep_count, &reason),
+    };
+    let RootSeed {
+        seed_imports,
+        root_mod_names,
+        deferred_excluded,
+    } = seed;
+
+    struct DepConeInfo {
+        dep_root: PathBuf,
+        build_lean_abs: PathBuf,
+        lib_roots: Vec<PathBuf>,
+        pinned: bool,
+    }
+    let mut dep_infos: Vec<DepConeInfo> = Vec::with_capacity(dep_count);
+    for dp in &cfg.dep_pkgs {
+        let Ok(dep_root) = dp.pkg_root.canonicalize() else {
+            // An unlocatable dep cannot attribute modules: every cone may be incomplete.
+            return DepImportCone::full_scan(dep_count, &format!("dep_root_canonicalize({})", dp.name));
+        };
+        let build_lean_abs = dep_root.join(&dp.build_dir).join(&dp.lean_lib_dir);
+        let lib_roots = dep_pkg_lib_roots(&dep_root, dp);
+        let pinned = is_pinned_git_manifest_dep(cfg, dp);
+        dep_infos.push(DepConeInfo {
+            dep_root,
+            build_lean_abs,
+            lib_roots,
+            pinned,
+        });
+    }
+
+    let mut per_dep_maps: Vec<DepConeFileMap> = vec![BTreeMap::new(); dep_count];
+    // First dep-local fallback reason per dep (`None` = cone-scoped so far).
+    let mut dep_err: Vec<Option<String>> = vec![None; dep_count];
+    let mut queue: std::collections::VecDeque<(String, String)> = seed_imports.into_iter().collect();
+    let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let header_imports = |path: &Path| -> Option<Vec<String>> {
+        let src = fs::read_to_string(path).ok()?;
+        let header = crate::module_builder::parse_header_info(&src);
+        header.header_error.is_none().then_some(header.imports)
+    };
+
+    while let Some((mod_name, importer)) = queue.pop_front() {
+        if !visited.insert(mod_name.clone()) {
+            continue;
+        }
+        let rel_slash = crate::module_builder::module_name_to_rel_slash(&mod_name);
+        let mut matched_any_dep = false;
+        for (dp_idx, (dp, info)) in cfg.dep_pkgs.iter().zip(dep_infos.iter()).enumerate() {
+            let olean_path = info.build_lean_abs.join(format!("{rel_slash}.olean"));
+            let has_olean = olean_path.is_file();
+            let src_cand = crate::module_builder::resolve_importable_module_in_package(
+                dp,
+                false,
+                &mod_name,
+            )
+            .map(|s| s.src_path)
+            .or_else(|| {
+                info.lib_roots
+                    .iter()
+                    .map(|lr| lr.join(format!("{rel_slash}.lean")))
+                    .find(|cand| cand.is_file())
+            })
+            .or_else(|| {
+                let direct = info.dep_root.join(format!("{rel_slash}.lean"));
+                direct.is_file().then_some(direct)
+            });
+
+            if !has_olean && src_cand.is_none() {
+                continue;
+            }
+            matched_any_dep = true;
+            let mut local_err: Option<String> = None;
+            let mut imports_known = false;
+            if has_olean {
+                match crate::module_builder::read_olean_binary_imports_cached(&olean_path) {
+                    Ok((imps, _)) => {
+                        imports_known = true;
+                        for imp in imps {
+                            queue.push_back((imp.module, mod_name.clone()));
+                        }
+                    }
+                    Err(_) => {
+                        local_err = Some(format!("dep_olean_read_err({mod_name})"));
+                    }
+                }
+            }
+            match src_cand {
+                None => {
+                    local_err.get_or_insert_with(|| format!("dep_missing_src({},{mod_name})", dp.name));
+                }
+                Some(src_path) => {
+                    let st = fs::symlink_metadata(&src_path).ok();
+                    let canon_rel = src_path.canonicalize().ok().and_then(|c| {
+                        let rel = c.strip_prefix(&info.dep_root).ok()?.to_path_buf();
+                        Some((c, rel))
+                    });
+                    match (st, canon_rel) {
+                        (Some(st), Some((canon_src, rel_from_dep)))
+                            if !st.file_type().is_symlink() && st.is_file() =>
+                        {
+                            let rel_str = rel_from_dep.to_string_lossy().replace('\\', "/");
+                            per_dep_maps[dp_idx].insert(canon_src, (mod_name.clone(), rel_str));
+                        }
+                        _ => {
+                            local_err.get_or_insert_with(|| {
+                                format!("dep_src_not_regular({},{mod_name})", dp.name)
+                            });
+                        }
+                    }
+                    // Source imports: always for unpinned deps (the source may be rebuilt), and
+                    // whenever the `.olean` imports are unknown (missing or unreadable `.olean`).
+                    if !has_olean || !info.pinned || !imports_known {
+                        let Some(imps) = header_imports(&src_path) else {
+                            return DepImportCone::full_scan(
+                                dep_count,
+                                &format!("dep_src_header_err({},{mod_name})", dp.name),
+                            );
+                        };
+                        imports_known = true;
+                        for imp in imps {
+                            queue.push_back((imp, mod_name.clone()));
+                        }
+                    }
+                }
+            }
+            if !imports_known {
+                // Neither a readable `.olean` nor a source: this module's imports are unknown,
+                // so no cone (of any dep) can be proven complete.
+                let reason = local_err.unwrap_or_else(|| format!("dep_imports_unknown({mod_name})"));
+                return DepImportCone::full_scan(dep_count, &reason);
+            }
+            // Dep-local failure: this module's imports are still known (traversed above), so the
+            // other deps' cones stay complete; only dep `dp_idx` falls back to a full scan.
+            if let Some(reason) = local_err {
+                dep_err[dp_idx].get_or_insert(reason);
+            }
+        }
+        if !matched_any_dep {
+            if let Some(deferred) = deferred_excluded.get(&mod_name) {
+                match deferred {
+                    Ok(imps) => {
+                        queue.extend(imps.iter().map(|m| (m.clone(), mod_name.clone())));
+                        continue;
+                    }
+                    Err(reason) => return DepImportCone::full_scan(dep_count, reason),
+                }
+            }
+            if root_mod_names.contains(&mod_name)
+                || crate::module_builder::is_builtin_toolchain_module(
+                    &cfg.toolchain_lib_lean,
+                    Some(&cfg.lean_githash),
+                    &mod_name,
+                )
+            {
+                continue;
+            }
+            if let Some(spec) =
+                crate::module_builder::resolve_module_in_package(&cfg.root_pkg, true, &mod_name)
+            {
+                // A root module (e.g. under a custom `srcDir`) the seed walk named differently:
+                // follow its imports from its source too, so the cone stays a superset.
+                let Some(imps) = header_imports(&spec.src_path) else {
+                    return DepImportCone::full_scan(
+                        dep_count,
+                        &format!("root_module_header_err({mod_name})"),
+                    );
+                };
+                queue.extend(imps.into_iter().map(|m| (m, mod_name.clone())));
+                continue;
+            }
+            return DepImportCone::full_scan(
+                dep_count,
+                &format!("unresolved_import({mod_name},from={importer})"),
+            );
+        }
+    }
+
+    let per_dep = per_dep_maps
+        .into_iter()
+        .zip(dep_err)
+        .enumerate()
+        .map(|(idx, (map, err))| {
+            if let Some(reason) = err {
+                return Err(reason);
+            }
+            let dp = &cfg.dep_pkgs[idx];
+            match dep_pkg_plugins_or_precompile_in_cone(dp, &map) {
+                Some(target) => Err(format!("dep_precompile_or_plugin({},{target})", dp.name)),
+                None => Ok(map),
+            }
+        })
+        .collect();
+    DepImportCone { per_dep }
+}
+
+fn package_has_lean_elab_host_effects_with_policy_in_cone(
+    pkg: &crate::module_builder::PackageConfig,
+    policy: Option<&StatementPolicy>,
+    cone_files: Option<&DepConeFileMap>,
+) -> Option<String> {
+    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
+        return Some("<dep_root_unreadable>".to_string());
+    };
+    if let Some(cone) = cone_files {
+        let mut entries: Vec<(&PathBuf, &str, &str)> = cone
+            .iter()
+            .map(|(p, (m, rel))| (p, m.as_str(), rel.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.2.cmp(b.2));
+        for (p, mod_name, rel) in entries {
+            if rel == "lakefile.lean" {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(p) else {
+                return Some(rel.to_string());
+            };
+            if source_disallowed_for_elab_gate(&src, Some(mod_name), false, policy).is_some()
+                || !crate::module_builder::module_includes_all_covered_by_lake_inputs(
+                    pkg, mod_name, p, &src,
+                )
+            {
+                return Some(rel.to_string());
+            }
+        }
+        return None;
+    }
+    let build_abs = dep_root.join(&pkg.build_dir);
+    let pkgs_abs = dep_root.join(&pkg.packages_dir);
+    let lake_abs = dep_root.join(".lake");
     let mut stack = vec![dep_root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
-            return true;
+            return Some(rel_path_from_dir(&dir, &dep_root));
         };
+        let mut children: Vec<PathBuf> = Vec::new();
         for ent in rd {
             let Ok(ent) = ent else {
-                return true;
+                return Some(rel_path_from_dir(&dir, &dep_root));
             };
-            let p = ent.path();
+            children.push(ent.path());
+        }
+        children.sort();
+        for p in children {
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if name == ".git" || p == build_abs || p == pkgs_abs || p == lake_abs {
                 continue;
             }
             let Ok(st) = fs::symlink_metadata(&p) else {
-                return true;
+                return Some(rel_path_from_dir(&p, &dep_root));
+            };
+            if st.file_type().is_symlink() {
+                continue;
+            }
+            if st.is_dir() {
+                stack.push(p);
+            } else if st.is_file() && name.ends_with(".lean") {
+                let rel = rel_path_from_dir(&p, &dep_root);
+                let Ok(src) = fs::read_to_string(&p) else {
+                    return Some(rel);
+                };
+                let mod_name = p
+                    .strip_prefix(&dep_root)
+                    .ok()
+                    .and_then(|rel_p| resolve_lean_module_name_for_rel_path(pkg, rel_p));
+                if source_disallowed_for_elab_gate(&src, mod_name.as_deref(), false, policy)
+                    .is_some()
+                {
+                    return Some(rel);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn package_may_read_host_state_in_cone(
+    cfg: &crate::module_builder::ProjectConfig,
+    pkg: &crate::module_builder::PackageConfig,
+    cone_files: Option<&DepConeFileMap>,
+) -> Option<String> {
+    let Ok(dep_root) = pkg.pkg_root.canonicalize() else {
+        return Some("<dep_root_unreadable>".to_string());
+    };
+    if let Some(cone) = cone_files {
+        let mut entries: Vec<(&PathBuf, &str, &str)> = cone
+            .iter()
+            .map(|(p, (m, rel))| (p, m.as_str(), rel.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.2.cmp(b.2));
+        for (p, mod_name, rel) in entries {
+            if rel == "lakefile.lean" {
+                continue;
+            }
+            let Ok(src) = fs::read_to_string(p) else {
+                return Some(rel.to_string());
+            };
+            if crate::module_builder::source_ineligible_for_stamp_reuse(
+                cfg,
+                &pkg.pkg_root,
+                mod_name,
+                p,
+                &src,
+            ) {
+                return Some(rel.to_string());
+            }
+        }
+        return None;
+    }
+    let build_abs = dep_root.join(&pkg.build_dir);
+    let pkgs_abs = dep_root.join(&pkg.packages_dir);
+    let lake_abs = dep_root.join(".lake");
+    let build_lean_abs = build_abs.join(&pkg.lean_lib_dir);
+    let has_any_built_olean = build_lean_abs.is_dir();
+    let lib_roots = dep_pkg_lib_roots(&dep_root, pkg);
+    let mut stack = vec![dep_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            return Some(rel_path_from_dir(&dir, &dep_root));
+        };
+        let mut children: Vec<PathBuf> = Vec::new();
+        for ent in rd {
+            let Ok(ent) = ent else {
+                return Some(rel_path_from_dir(&dir, &dep_root));
+            };
+            children.push(ent.path());
+        }
+        children.sort();
+        for p in children {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name == ".git" || p == build_abs || p == pkgs_abs || p == lake_abs {
+                continue;
+            }
+            let Ok(st) = fs::symlink_metadata(&p) else {
+                return Some(rel_path_from_dir(&p, &dep_root));
             };
             if st.file_type().is_symlink() {
                 continue;
@@ -7040,15 +7964,17 @@ fn package_may_read_host_state(
                 if has_any_built_olean && !built_olean_exists {
                     continue;
                 }
+                let rel = rel_path_from_dir(&p, &dep_root);
                 let Ok(src) = fs::read_to_string(&p) else {
-                    return true;
+                    return Some(rel);
                 };
                 let mod_name = lib_roots
                     .iter()
                     .find_map(|lr| p.strip_prefix(lr).ok())
-                    .map(|rel| {
+                    .map(|rel_p| {
                         crate::module_builder::format_lean_module_name_from_parts(
-                            rel.with_extension("")
+                            rel_p
+                                .with_extension("")
                                 .components()
                                 .filter_map(|c| c.as_os_str().to_str()),
                         )
@@ -7061,12 +7987,12 @@ fn package_may_read_host_state(
                     &p,
                     &src,
                 ) {
-                    return true;
+                    return Some(rel);
                 }
             }
         }
     }
-    false
+    None
 }
 
 fn pinned_git_manifest_dep_rev<'a>(
@@ -7091,23 +8017,46 @@ fn is_pinned_git_manifest_dep(
     pinned_git_manifest_dep_rev(cfg, dep).is_some()
 }
 
+fn scan_dep_package_elab_host_effects(
+    cfg: &crate::module_builder::ProjectConfig,
+    dep: &crate::module_builder::PackageConfig,
+    policy: Option<&StatementPolicy>,
+    cone: std::result::Result<&DepConeFileMap, &str>,
+) -> std::result::Result<(), DepHostEffectViolation> {
+    let pinned = is_pinned_git_manifest_dep(cfg, dep);
+    let cone_files = cone.ok();
+    let offending = if pinned {
+        package_may_read_host_state_in_cone(cfg, dep, cone_files)
+    } else {
+        package_has_lean_elab_host_effects_with_policy_in_cone(dep, policy, cone_files)
+    };
+    match offending {
+        Some(first_offending_file) => Err(DepHostEffectViolation {
+            dep_name: dep.name.clone(),
+            pinned,
+            first_offending_file,
+            cone_fallback_reason: cone.err().map(str::to_string),
+        }),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
 fn dep_package_has_disallowed_elab_host_effects(
     cfg: &crate::module_builder::ProjectConfig,
     dep: &crate::module_builder::PackageConfig,
 ) -> bool {
-    dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dep, None)
-}
-
-fn dep_package_has_disallowed_elab_host_effects_with_policy(
-    cfg: &crate::module_builder::ProjectConfig,
-    dep: &crate::module_builder::PackageConfig,
-    policy: Option<&StatementPolicy>,
-) -> bool {
-    if is_pinned_git_manifest_dep(cfg, dep) {
-        package_may_read_host_state(cfg, dep)
-    } else {
-        package_has_lean_elab_host_effects_with_policy(dep, policy)
-    }
+    let dep_cone = compute_dep_import_cone(
+        cfg,
+        RootImportSeedSource::WorktreeAt(&cfg.root_pkg.pkg_root),
+        None,
+    );
+    let cone = cfg
+        .dep_pkgs
+        .iter()
+        .position(|d| d.name == dep.name && d.pkg_root == dep.pkg_root)
+        .map_or(Err("dep_not_in_cfg"), |idx| dep_cone.get(idx));
+    scan_dep_package_elab_host_effects(cfg, dep, None, cone).is_err()
 }
 
 fn strip_snapshot_build_products_and_oleans(dir: &Path) -> Result<()> {
@@ -7198,7 +8147,8 @@ fn seed_trusted_statement_dependencies(
 ) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
-    for dep in &cfg.dep_pkgs {
+    let dep_cone = compute_dep_import_cone(cfg, RootImportSeedSource::WorktreeAt(project), None);
+    for (dep_idx, dep) in cfg.dep_pkgs.iter().enumerate() {
         let Some(rel) = trusted_dep_snapshot_rel_path(cfg, dep) else {
             continue;
         };
@@ -7212,7 +8162,20 @@ fn seed_trusted_statement_dependencies(
         }
         let source = dep.pkg_root.canonicalize()?;
         if source.is_absolute() && source.is_dir() {
-            if dep_package_has_disallowed_elab_host_effects(cfg, dep) {
+            if let Err(violation) =
+                scan_dep_package_elab_host_effects(cfg, dep, None, dep_cone.get(dep_idx))
+            {
+                // Not symlinking the prebuilt `.olean`s: say why, so a fallback that rebuilds a
+                // whole dependency (e.g. Mathlib) from source is never silent.
+                eprintln!(
+                    "[turbo-lean] seed_trusted_dep_fallback: dep={} reason={} first_offending_file={}",
+                    dep.name,
+                    violation
+                        .cone_fallback_reason
+                        .as_deref()
+                        .unwrap_or("in_cone_host_effects"),
+                    violation.first_offending_file
+                );
                 if let Some(pinned_rev) =
                     pinned_git_manifest_dep_rev(cfg, dep).filter(|_| source.join(".git").exists())
                 {
@@ -7437,11 +8400,15 @@ fn compute_stock_statement_lake_targets(
     // that the former separate `lake build` + `lake build <lake_targets>` pair built.
     if scope.is_none() && (is_untrusted || assurance_libs.is_empty()) {
         for dt in &pkg.default_targets {
-            if let Some(lib) = pkg.libs.iter().find(|l| &l.name == dt) {
+            if crate::module_builder::default_target_entry_excluded_by_cli(pkg, dt) {
+                continue;
+            }
+            let dt_clean = crate::module_builder::clean_lake_ident(dt);
+            if let Some(lib) = pkg.libs.iter().find(|l| l.name == dt_clean) {
                 if !assurance_libs.contains(&lib.name) {
                     push_unique(&mut input_targets, lib.name.clone());
                 }
-            } else if let Some(exe) = pkg.exes.iter().find(|e| &e.name == dt) {
+            } else if let Some(exe) = pkg.exes.iter().find(|e| e.name == dt_clean) {
                 push_unique(
                     &mut input_targets,
                     format!("@{}/{}:exe", pkg_base, exe.name),
@@ -7451,12 +8418,17 @@ fn compute_stock_statement_lake_targets(
             }
         }
         for lib in &pkg.libs {
-            if lib.is_default_target && !assurance_libs.contains(&lib.name) {
+            if lib.is_default_target
+                && !assurance_libs.contains(&lib.name)
+                && !crate::module_builder::lib_sources_all_excluded_by_cli(pkg, lib)
+            {
                 push_unique(&mut input_targets, lib.name.clone());
             }
         }
         for exe in &pkg.exes {
-            if exe.is_default_target {
+            if exe.is_default_target
+                && !crate::module_builder::exe_source_excluded_by_cli(pkg, exe)
+            {
                 push_unique(
                     &mut input_targets,
                     format!("@{}/{}:exe", pkg_base, exe.name),
@@ -7508,6 +8480,20 @@ fn compute_stock_statement_lake_targets(
     (lake_targets, standalone)
 }
 
+/// Fail-fast message when a native statement build failed because a module compile timed out
+/// (a typed [`crate::module_builder::CommandTimedOut`] in the error chain). The stock `lake build`
+/// fallback would compile the same module and time out too, after up to 1800s.
+fn native_build_timeout_fail_fast_message(err: &anyhow::Error, phase: &str) -> Option<String> {
+    let timed_out = err.downcast_ref::<crate::module_builder::CommandTimedOut>()?;
+    let (module, secs) = match err.downcast_ref::<crate::module_builder::ModuleCompileTimedOut>() {
+        Some(ctx) => (ctx.module.clone(), ctx.module_timeout_secs),
+        None => ("<unknown>".to_string(), timed_out.timeout.as_secs()),
+    };
+    Some(format!(
+        "{phase}: native compile of module `{module}` timed out (module_timeout_secs={secs}); not falling back to the stock `lake build` (it would time out too). Raise TURBO_LEAN_MODULE_TIMEOUT_SECS or split the module"
+    ))
+}
+
 fn stock_statement_build_with_trust(
     project: &Path,
     scope: Option<&Path>,
@@ -7553,10 +8539,33 @@ fn stock_statement_build_with_trust(
     );
     // Single `lake build` invocation: default & input-bearing targets come strictly before
     // `+<Mod>:olean`, preserving Lake's first-target memoization without running two separate
-    // 30-minute builds.
-    let run_bare_default =
-        lake_targets.is_empty() && scope.is_none() && (is_untrusted || assurance_libs.is_empty());
+    // 30-minute builds. Never fall back to bare `lake build` when CLI `--exclude` filtered out
+    // any library or executable target, or Lake would build excluded `@[default_target]`s.
+    let cli_excluded_any = !crate::splitter::cli_exclude_patterns().is_empty()
+        && (pkg
+            .default_targets
+            .iter()
+            .any(|dt| crate::module_builder::default_target_entry_excluded_by_cli(&pkg, dt))
+            || pkg
+                .libs
+                .iter()
+                .any(|l| crate::module_builder::lib_sources_all_excluded_by_cli(&pkg, l))
+            || pkg
+                .exes
+                .iter()
+                .any(|e| crate::module_builder::exe_source_excluded_by_cli(&pkg, e)));
+    let run_bare_default = lake_targets.is_empty()
+        && scope.is_none()
+        && !cli_excluded_any
+        && (is_untrusted || assurance_libs.is_empty());
     if !lake_targets.is_empty() || run_bare_default {
+        anyhow::ensure!(
+            lake_targets
+                .iter()
+                .all(|t| !t.trim_start().starts_with('-')),
+            "Refusing option-like Lake build target in stock statement build: {:?}",
+            lake_targets
+        );
         let mut command = statement_lake_command(project, is_untrusted)?;
         command.arg("build");
         if !lake_targets.is_empty() {
@@ -8742,6 +9751,7 @@ fn certify_head_statement_modules_and_replay(
     overlay_lib_dir: Option<&Path>,
     overlay_rebuilt_hint: Option<&std::collections::HashSet<String>>,
     pre_resolved_cfg: Option<&crate::module_builder::ProjectConfig>,
+    kernel_prov: &mut crate::kernel::KernelProvenance,
 ) -> Result<(
     Option<std::collections::HashSet<String>>,
     Option<crate::zygote::ClosureSnapshot>,
@@ -8889,16 +9899,10 @@ fn certify_head_statement_modules_and_replay(
     all_mods.sort();
     all_mods.dedup();
 
-    let verify_head_snap_with_con_leche =
+    let mut verify_head_snap_with_con_leche =
         |snap_opt: &Option<crate::zygote::ClosureSnapshot>| -> Result<()> {
-            let sel = crate::kernel::resolve_kernel_selection_from_env(None)?;
-            let prov = crate::kernel::resolve_kernel_engine_in_workspace(
-                sel,
-                &cfg.toolchain,
-                Some(head_project),
-            )?;
             if !matches!(
-                prov.kernel_engine,
+                kernel_prov.kernel_engine,
                 crate::kernel::ResolvedKernelEngine::ConLeche
                     | crate::kernel::ResolvedKernelEngine::Both
             ) || all_mods.is_empty()
@@ -8915,27 +9919,27 @@ fn certify_head_statement_modules_and_replay(
             let search_paths: Vec<PathBuf> = std::env::split_paths(&search_path_str)
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
-            let bin = crate::kernel::discover_con_leche_binary(Some(head_project))?;
-            let rep = crate::kernel::verify_olean_modules_with_con_leche(
-                &bin,
+            let ctx_label = format!("head statement `.olean` closure {:?}", all_mods);
+            match crate::kernel::verify_and_run_con_leche_olean(
+                kernel_prov,
                 &search_paths,
                 &all_mods,
                 &[],
                 None,
                 None,
-            )?;
-            match rep.verdict {
-                crate::kernel::ConLecheVerdict::Accepted => Ok(()),
-                crate::kernel::ConLecheVerdict::Rejected => anyhow::bail!(
-                    "`con-leche --verified` rejected head statement `.olean` closure {:?} (exit 1): {}",
-                    all_mods,
-                    rep.stderr.trim()
-                ),
-                crate::kernel::ConLecheVerdict::Declined => anyhow::bail!(
-                    "`con-leche --verified` declined head statement `.olean` closure {:?} (exit 2): {}",
-                    all_mods,
-                    rep.stderr.trim()
-                ),
+                &ctx_label,
+            )? {
+                crate::kernel::ConLecheExecutionOutcome::Accepted(_) => Ok(()),
+                crate::kernel::ConLecheExecutionOutcome::FallbackToStandard {
+                    downgraded, ..
+                } => {
+                    // Under `auto`, standard Lean kernel audit/replay already verified the bound
+                    // closure snapshot before this helper ran; mutate caller provenance to
+                    // `Standard` (`shard_cache_digest() == None`) so downstream shard keys,
+                    // CAS publishing, and receipts never claim `con-leche` on a declined closure.
+                    *kernel_prov = downgraded;
+                    Ok(())
+                }
             }
         };
 
@@ -8999,7 +10003,7 @@ fn certify_head_statement_modules_and_replay(
                                 );
                         };
                         let binds_policy = live_batch.is_root_module_olean(orig_olean);
-                        if needs_audit {
+                        if needs_audit || crate::splitter::module_has_allowed_ffi(m) {
                             if !snap_batch.is_audited_in_store_with_binds_policy(
                                 store,
                                 cfg,
@@ -9259,6 +10263,7 @@ fn hash_deterministic_file_tree(
         only_exts,
         reject_lean_elab_host_effects,
         None,
+        None,
     )
     .ok()
 }
@@ -9270,6 +10275,7 @@ fn hash_deterministic_file_tree_with_policy(
     only_exts: Option<&[&str]>,
     reject_lean_elab_host_effects: bool,
     pure_elab_ctx: Option<(&crate::module_builder::PackageConfig, &StatementPolicy)>,
+    cone_files: Option<&DepConeFileMap>,
 ) -> std::result::Result<(), String> {
     let meta = match fs::symlink_metadata(root) {
         Ok(m) => m,
@@ -9341,22 +10347,32 @@ fn hash_deterministic_file_tree_with_policy(
     for (rel, path) in files {
         let bytes = fs::read(&path).map_err(|e| format!("read_err({rel}: {e})"))?;
         if reject_lean_elab_host_effects && rel.ends_with(".lean") {
-            let src = std::str::from_utf8(&bytes).map_err(|_| format!("non_utf8({rel})"))?;
-            let (mod_name, pol) = match pure_elab_ctx {
-                Some((pkg, policy)) => {
-                    let m = pkg
-                        .pkg_root
-                        .canonicalize()
-                        .ok()
-                        .and_then(|dr| path.strip_prefix(&dr).ok().map(Path::to_path_buf))
-                        .and_then(|pkg_rel| resolve_lean_module_name_for_rel_path(pkg, &pkg_rel));
-                    (m, Some(policy))
-                }
-                None => (None, None),
+            let in_elab_scope = match cone_files {
+                None => true,
+                Some(cone) => path
+                    .canonicalize()
+                    .ok()
+                    .is_some_and(|c| cone.contains_key(&c)),
             };
-            if let Some(kind) = source_disallowed_for_elab_gate(src, mod_name.as_deref(), false, pol)
-            {
-                return Err(format!("{kind}(first_offending_file={rel})"));
+            if in_elab_scope {
+                let src = std::str::from_utf8(&bytes).map_err(|_| format!("non_utf8({rel})"))?;
+                let (mod_name, pol) = match pure_elab_ctx {
+                    Some((pkg, policy)) => {
+                        let m = pkg
+                            .pkg_root
+                            .canonicalize()
+                            .ok()
+                            .and_then(|dr| path.strip_prefix(&dr).ok().map(Path::to_path_buf))
+                            .and_then(|pkg_rel| resolve_lean_module_name_for_rel_path(pkg, &pkg_rel));
+                        (m, Some(policy))
+                    }
+                    None => (None, None),
+                };
+                if let Some(kind) =
+                    source_disallowed_for_elab_gate(src, mod_name.as_deref(), false, pol)
+                {
+                    return Err(format!("{kind}(first_offending_file={rel})"));
+                }
             }
         }
         update_lp_bytes(h, b"rel", rel.as_bytes());
@@ -9652,7 +10668,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
     git_tree_has_no_elab_host_effects_inner(repo, &tree_oid, false, Some(cfg), Some(policy))
         .map_err(|why| format!("base_tree:{why}"))?;
     let mut h = blake3::Hasher::new();
-    h.update(b"turbo-lean:base-stmt-map:v7\0");
+    h.update(b"turbo-lean:base-stmt-map:v8\0");
     update_lp_bytes(
         &mut h,
         b"build_epoch",
@@ -9703,14 +10719,30 @@ fn base_statement_cache_action_key_with_policy_and_diag(
         h.update(&(extra_lake_dirs.len() as u64).to_le_bytes());
         for (name, dir_path) in extra_lake_dirs {
             update_lp_bytes(&mut h, b"root_lake_dir", name.as_bytes());
-            hash_deterministic_file_tree_with_policy(&mut h, &dir_path, &[], None, true, None)
-                .map_err(|why| format!("root_lake_dir({name}):{why}"))?;
+            hash_deterministic_file_tree_with_policy(
+                &mut h,
+                &dir_path,
+                &[],
+                None,
+                true,
+                None,
+                None,
+            )
+            .map_err(|why| format!("root_lake_dir({name}):{why}"))?;
         }
     } else {
         h.update(&0u64.to_le_bytes());
     }
+    let dep_cone = compute_dep_import_cone(
+        cfg,
+        RootImportSeedSource::GitTree {
+            repo,
+            tree_oid: &tree_oid,
+        },
+        None,
+    );
     h.update(&(cfg.dep_pkgs.len() as u64).to_le_bytes());
-    for dp in &cfg.dep_pkgs {
+    for (dep_idx, dp) in cfg.dep_pkgs.iter().enumerate() {
         if dp.unsupported.is_some()
             || dp.native_unsupported.is_some()
             || dp.link_unsupported.is_some()
@@ -9729,8 +10761,11 @@ fn base_statement_cache_action_key_with_policy_and_diag(
         {
             return Err(format!("dep_pkg_unsupported(dep={})", dp.name));
         }
-        if dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dp, Some(policy)) {
-            return Err(format!("dep_pkg_elab_host_effects(dep={})", dp.name));
+        let dp_cone_files = dep_cone.get(dep_idx).ok();
+        if let Err(violation) =
+            scan_dep_package_elab_host_effects(cfg, dp, Some(policy), dep_cone.get(dep_idx))
+        {
+            return Err(violation.format_diag());
         }
         let reject_dep_elab_effects = !is_pinned_git_manifest_dep(cfg, dp);
         let dep_root = dp
@@ -9738,6 +10773,8 @@ fn base_statement_cache_action_key_with_policy_and_diag(
             .canonicalize()
             .map_err(|e| format!("dep_canonicalize_err({}: {e})", dp.name))?;
         update_lp_bytes(&mut h, b"dep_name", dp.name.as_bytes());
+        let cone_digest = dep_cone_digest(dp_cone_files);
+        update_lp_bytes(&mut h, b"dep_cone", cone_digest.as_bytes());
         update_lp_bytes(&mut h, b"dep_base_name", dp.base_name.as_bytes());
         update_lp_bytes(&mut h, b"dep_cfg", dp.config_digest.as_bytes());
         let build_abs = dep_root.join(&dp.build_dir);
@@ -9783,6 +10820,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
                 Some(&[".lean"]),
                 reject_dep_elab_effects,
                 Some((dp, policy)),
+                dp_cone_files,
             )
             .map_err(|why| format!("dep_src_tree(dep={}):{why}", dp.name))?;
         }
@@ -9793,6 +10831,7 @@ fn base_statement_cache_action_key_with_policy_and_diag(
             Some(&[".lean"]),
             reject_dep_elab_effects,
             Some((dp, policy)),
+            dp_cone_files,
         )
         .map_err(|why| format!("dep_root_tree(dep={}):{why}", dp.name))?;
         hash_deterministic_file_tree(
@@ -11112,18 +12151,17 @@ fn statement_inputs_identical_with_policy_and_diag(
     //    `initialize`, `elab`, etc.), enforcing mandatory defense-in-depth even on allowlisted
     //    `trust_pure_elab` modules, and if any non-Lean file changed/is dirty, reject any
     //    dynamic/unresolvable or overlapping `include_str`/`include_bin` target.
-    if let Some(offending_dep) = cur_cfg
-        .dep_pkgs
-        .iter()
-        .find(|dp| dep_package_has_disallowed_elab_host_effects_with_policy(cur_cfg, dp, Some(policy)))
-    {
-        return (
-            Some(false),
-            Some(format!(
-                "dep_pkg_elab_host_effects(dep={})",
-                offending_dep.name
-            )),
-        );
+    let dep_cone = compute_dep_import_cone(
+        cur_cfg,
+        RootImportSeedSource::WorktreeAt(&canon_project),
+        Some(&exempted_untracked_lean_canon_paths),
+    );
+    for (dep_idx, dp) in cur_cfg.dep_pkgs.iter().enumerate() {
+        if let Err(violation) =
+            scan_dep_package_elab_host_effects(cur_cfg, dp, Some(policy), dep_cone.get(dep_idx))
+        {
+            return (Some(false), Some(violation.format_diag()));
+        }
     }
     let base_tree_spec = if proj_rel.as_os_str().is_empty() {
         format!("{base}^{{tree}}")
@@ -11168,12 +12206,16 @@ fn statement_inputs_identical_with_policy_and_diag(
     }
 
     let mut lean_files = crate::lake_build::collect_project_lean_files(&canon_project, false, None);
-    for dp in &cur_cfg.dep_pkgs {
+    for (dep_idx, dp) in cur_cfg.dep_pkgs.iter().enumerate() {
         if let Ok(canon_dp) = fs::canonicalize(&dp.pkg_root) {
             if canon_dp.starts_with(&canon_repo) && !canon_dp.starts_with(&canon_project) {
-                lean_files.extend(crate::lake_build::collect_project_lean_files(
-                    &canon_dp, false, None,
-                ));
+                if let Ok(cone) = dep_cone.get(dep_idx) {
+                    lean_files.extend(cone.keys().cloned());
+                } else {
+                    lean_files.extend(crate::lake_build::collect_project_lean_files(
+                        &canon_dp, false, None,
+                    ));
+                }
             }
         }
     }
@@ -11318,6 +12360,32 @@ struct KernelStatementDiffOutcome {
 }
 
 #[cfg(test)]
+fn kernel_statement_changes_and_csimp_with_trust_for_test(
+    store: &TurboStore,
+    project: &Path,
+    base: &str,
+    scope: Option<&Path>,
+    untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
+    proof_only_project_rel_files: &[String],
+) -> Result<KernelStatementDiffOutcome> {
+    let toolchain = detect_toolchain(project);
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+        crate::kernel::resolve_kernel_selection_from_env(None)?,
+        &toolchain,
+        Some(project),
+    )?;
+    kernel_statement_changes_and_csimp_with_trust(
+        store,
+        project,
+        base,
+        scope,
+        untrusted_cfg,
+        proof_only_project_rel_files,
+        &mut kernel_prov,
+    )
+}
+
+#[cfg(test)]
 fn kernel_statement_changes_with_trust(
     store: &TurboStore,
     project: &Path,
@@ -11326,6 +12394,12 @@ fn kernel_statement_changes_with_trust(
     untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
     proof_only_project_rel_files: &[String],
 ) -> Result<Vec<String>> {
+    let toolchain = detect_toolchain(project);
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+        crate::kernel::resolve_kernel_selection_from_env(None)?,
+        &toolchain,
+        Some(project),
+    )?;
     Ok(kernel_statement_changes_and_csimp_with_trust(
         store,
         project,
@@ -11333,6 +12407,7 @@ fn kernel_statement_changes_with_trust(
         scope,
         untrusted_cfg,
         proof_only_project_rel_files,
+        &mut kernel_prov,
     )?
     .statement_edited_theorems)
 }
@@ -11344,6 +12419,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
     scope: Option<&Path>,
     untrusted_cfg: Option<&crate::module_builder::ProjectConfig>,
     proof_only_project_rel_files: &[String],
+    kernel_prov: &mut crate::kernel::KernelProvenance,
 ) -> Result<KernelStatementDiffOutcome> {
     let repo = resolve_git_toplevel(project)?;
     let proj_rel_in_repo = project.strip_prefix(&repo)?.to_path_buf();
@@ -11393,6 +12469,12 @@ fn kernel_statement_changes_and_csimp_with_trust(
                                    is_baseline: bool,
                                    extra_seed_project: Option<&Path>|
      -> Result<()> {
+        let build_t0 = std::time::Instant::now();
+        let phase_prefix = if is_baseline {
+            "baseline_build"
+        } else {
+            "head_build"
+        };
         let pkg = crate::module_builder::resolve_package_config(proj, true)?;
         let lib_dir = proj.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
         let mut mods = statement_source_modules_with_trust(proj, &pkg, statement_scope, false)?;
@@ -11454,6 +12536,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
         owned_targets.sort();
         owned_targets.dedup();
         let mut temp_store = TurboStore::open(Some(&store.root))?;
+        let mut seeded_total: usize = 0;
         if is_disposable_snapshot {
             if let Some(ref src_cfg) = trusted_cfg {
                 let seed_label = if is_baseline {
@@ -11467,6 +12550,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     &owned_targets,
                 ) {
                     Ok((seeded_n, skip_why)) => {
+                        seeded_total += seeded_n;
                         if seeded_n > 0 {
                             eprintln!("[turbo-lean] {seed_label}: seeded_modules={seeded_n}");
                         } else if let Some(why) = skip_why {
@@ -11492,6 +12576,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             &owned_targets,
                         ) {
                             Ok((seeded_n, skip_why)) => {
+                                seeded_total += seeded_n;
                                 #[cfg(test)]
                                 if seeded_n > 0 {
                                     BASELINE_TO_HEAD_SEEDED_MODS
@@ -11522,7 +12607,8 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 }
             }
         }
-        let mut snapshot_incremental_ok = false;
+        let mut dirty_count_opt: Option<usize> = None;
+        let mut incremental_plan = None;
         if is_disposable_snapshot && !owned_targets.is_empty() {
             if let Ok(proj_cfg) =
                 crate::module_builder::resolve_project_config_with_trust(proj, false)
@@ -11540,18 +12626,33 @@ fn kernel_statement_changes_and_csimp_with_trust(
                             &empty_proof_only,
                         )
                     {
-                        if dirty_mods.is_empty()
-                            || crate::module_builder::compile_disposable_snapshot_dirty_modules_direct(
-                                &proj_cfg,
-                                &dag,
-                                &dirty_mods,
-                            )
-                            .is_ok()
-                        {
-                            snapshot_incremental_ok = true;
-                        }
+                        dirty_count_opt = Some(dirty_mods.len());
+                        incremental_plan = Some((proj_cfg, dag, dirty_mods));
                     }
                 }
+            }
+        }
+        let dirty_display = match dirty_count_opt {
+            Some(n) => n.to_string(),
+            None => "full".to_string(),
+        };
+        eprintln!(
+            "[turbo-lean] {phase_prefix}_start: owned_targets={}, seeded={}, dirty={}",
+            owned_targets.len(),
+            seeded_total,
+            dirty_display,
+        );
+        let mut snapshot_incremental_ok = false;
+        if let Some((proj_cfg, dag, dirty_mods)) = incremental_plan {
+            if dirty_mods.is_empty()
+                || crate::module_builder::compile_disposable_snapshot_dirty_modules_direct(
+                    &proj_cfg,
+                    &dag,
+                    &dirty_mods,
+                )
+                .is_ok()
+            {
+                snapshot_incremental_ok = true;
             }
         }
         let already_fresh = snapshot_incremental_ok
@@ -11592,7 +12693,18 @@ fn kernel_statement_changes_and_csimp_with_trust(
             ) {
                 Ok(_) => true,
                 Err(err) => {
-                    eprintln!("[turbo-lean] trusted_statement_build fallback: native_build_err={err}");
+                    eprintln!(
+                        "[turbo-lean] trusted_statement_build fallback: native_build_err={err:#}"
+                    );
+                    // A per-module timeout would recur in the 1800s stock `lake build`
+                    // fallback: fail fast instead, naming the module and the budget.
+                    if let Some(msg) = native_build_timeout_fail_fast_message(&err, phase_prefix) {
+                        eprintln!(
+                            "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok=false, fallback=false, timed_out=true",
+                            build_t0.elapsed().as_secs_f64(),
+                        );
+                        return Err(err.context(msg));
+                    }
                     false
                 }
             }
@@ -11645,7 +12757,19 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     "[turbo-lean] baseline_native_fallback: all_built=false (native_ok=false)"
                 );
             }
-            stock_statement_build_with_trust(proj, statement_scope, false)?;
+            let stock_res = stock_statement_build_with_trust(proj, statement_scope, false);
+            eprintln!(
+                "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok={}, fallback=true",
+                build_t0.elapsed().as_secs_f64(),
+                native_ok,
+            );
+            stock_res?;
+        } else {
+            eprintln!(
+                "[turbo-lean] {phase_prefix}_done: elapsed_s={:.1}, native_ok={}, fallback=false",
+                build_t0.elapsed().as_secs_f64(),
+                native_ok,
+            );
         }
         Ok(())
     };
@@ -11809,8 +12933,14 @@ fn kernel_statement_changes_and_csimp_with_trust(
         .map(|s| s.path.join(&proj_rel_in_repo))
         .unwrap_or_else(|| project.to_path_buf());
     let _head_exclude_root_guard = ExcludeRootEnvGuard::enter(&head_project);
-    let try_head_overlay =
-        || -> std::result::Result<(crate::check::PrivateScratchDir, KernelStatementReport), String> {
+    let try_head_overlay = || -> std::result::Result<
+        (
+            crate::check::PrivateScratchDir,
+            KernelStatementReport,
+            crate::kernel::KernelProvenance,
+        ),
+        String,
+    > {
             if is_untrusted {
                 return Err("untrusted_mode".to_string());
             }
@@ -11820,12 +12950,17 @@ fn kernel_statement_changes_and_csimp_with_trust(
             let cfg = trusted_cfg
                 .as_ref()
                 .ok_or_else(|| "trusted_cfg_unavailable".to_string())?;
-            if let Some(offending_dep) = cfg
-                .dep_pkgs
-                .iter()
-                .find(|dp| dep_package_has_disallowed_elab_host_effects_with_policy(cfg, dp, Some(&policy)))
-            {
-                return Err(format!("dep_pkg_elab_host_effects(dep={})", offending_dep.name));
+            let dep_cone = compute_dep_import_cone(
+                cfg,
+                RootImportSeedSource::WorktreeAt(&head_project),
+                None,
+            );
+            for (dep_idx, dp) in cfg.dep_pkgs.iter().enumerate() {
+                if let Err(violation) =
+                    scan_dep_package_elab_host_effects(cfg, dp, Some(&policy), dep_cone.get(dep_idx))
+                {
+                    return Err(violation.format_diag());
+                }
             }
             let pkg = crate::module_builder::resolve_package_config(&head_project, true)
                 .map_err(|e| format!("resolve_package_config_err({e})"))?;
@@ -12219,6 +13354,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                     }
                 }
             }
+            let mut ov_kernel_prov = kernel_prov.clone();
             let (_proof_irrelevant_mods, ov_cert_snap) = certify_head_statement_modules_and_replay(
                 store,
                 &head_project,
@@ -12228,6 +13364,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 Some(&ov_lib),
                 Some(&rebuilt_hint),
                 Some(cfg),
+                &mut ov_kernel_prov,
             )
             .map_err(|e| format!("certify_head_overlay_err({e})"))?;
             let head_key = ov_cert_snap.as_ref().and_then(|snap| {
@@ -12274,10 +13411,11 @@ fn kernel_statement_changes_and_csimp_with_trust(
                 }
                 computed
             };
-            Ok((ov_guard, rep))
+            Ok((ov_guard, rep, ov_kernel_prov))
         };
     let after: KernelStatementReport = match try_head_overlay() {
-        Ok((_ov_guard, rep)) => {
+        Ok((_ov_guard, rep, ov_kernel_prov)) => {
+            *kernel_prov = ov_kernel_prov;
             drop(baseline_snapshot);
             #[cfg(test)]
             HEAD_OVERLAY_HITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -12325,6 +13463,7 @@ fn kernel_statement_changes_and_csimp_with_trust(
             None,
             None,
             snapshot_cfg,
+            kernel_prov,
         )?;
         let snapshot_resolved_cfg = if head_snapshot.is_some() && !is_untrusted {
             crate::module_builder::resolve_project_config_with_trust(&head_project, false).ok()
@@ -12454,7 +13593,7 @@ pub fn run_pr_verify_command(
         .canonicalize()
         .unwrap_or_else(|_| project_dir.clone());
     let toolchain = detect_toolchain(&canon_dir);
-    let kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+    let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
         &toolchain,
         Some(&canon_dir),
@@ -12660,40 +13799,47 @@ pub fn run_pr_verify_command(
     // Identity elaboration needs the same compiled imports as shard checking,
     // including when the only verification results would otherwise be cache hits.
     if let Some(ref cfg) = untrusted_pr_cfg {
-        let needs_project_imports = shards_by_file.keys().any(|rel_path| {
+        let mut shard_project_imports: Vec<String> = Vec::new();
+        let mut needs_project_imports = false;
+        for rel_path in shards_by_file.keys() {
             let src = current_files
                 .get(rel_path)
                 .map(|s| s.as_str())
                 .unwrap_or("");
             let hdr = crate::module_builder::parse_header_info(src);
-            hdr.header_error.is_some()
-                || hdr.imports.iter().any(|m| {
-                    let rel_slash = crate::module_builder::module_name_to_rel_slash(m);
-                    let in_pkg_or_project =
-                        crate::module_builder::resolve_importable_module_in_package(
-                            &cfg.root_pkg,
-                            true,
-                            m,
-                        )
-                        .is_some()
-                            || cfg.dep_pkgs.iter().any(|dp| {
-                                crate::module_builder::resolve_importable_module_in_package(
-                                    dp, false, m,
-                                )
-                                .is_some()
-                            })
-                            || crate::lake_build::resolve_project_lean_source(
-                                &canon_dir, &rel_slash,
-                            )
-                            .is_some();
-                    in_pkg_or_project
-                        || !crate::module_builder::is_builtin_toolchain_module(
-                            &cfg.toolchain_lib_lean,
-                            Some(&cfg.lean_githash),
-                            m,
-                        )
-                })
-        });
+            if hdr.header_error.is_some() {
+                needs_project_imports = true;
+            }
+            for m in hdr.imports {
+                let rel_slash = crate::module_builder::module_name_to_rel_slash(&m);
+                let in_root_or_dep = crate::module_builder::resolve_importable_module_in_package(
+                    &cfg.root_pkg,
+                    true,
+                    &m,
+                )
+                .is_some()
+                    || cfg.dep_pkgs.iter().any(|dp| {
+                        crate::module_builder::resolve_importable_module_in_package(dp, false, &m)
+                            .is_some()
+                    });
+                if in_root_or_dep {
+                    let target = format!("+{m}");
+                    if !shard_project_imports.contains(&target) {
+                        shard_project_imports.push(target);
+                    }
+                    needs_project_imports = true;
+                } else if crate::lake_build::resolve_project_lean_source(&canon_dir, &rel_slash)
+                    .is_some()
+                    || !crate::module_builder::is_builtin_toolchain_module(
+                        &cfg.toolchain_lib_lean,
+                        Some(&cfg.lean_githash),
+                        &m,
+                    )
+                {
+                    needs_project_imports = true;
+                }
+            }
+        }
         if needs_project_imports && !untrusted_deps_built {
             if !canon_dir.join("lakefile.toml").is_file()
                 && !canon_dir.join("lakefile.lean").is_file()
@@ -12702,17 +13848,26 @@ pub fn run_pr_verify_command(
                     "Untrusted PR verification requires a static `lakefile.toml` or `lakefile.lean` to build project imports"
                 );
             }
-            crate::module_builder::build_project_modules_native(
-                store,
-                &canon_dir,
-                &[],
-                &trust_domain,
-                1,
-                true,
-                json,
-                None,
-            )
-            .context("Untrusted PR dependency build failed")?;
+            let mut build_targets =
+                crate::module_builder::default_targets_excluding_cli(&cfg.root_pkg);
+            for imp_target in shard_project_imports {
+                if !build_targets.contains(&imp_target) {
+                    build_targets.push(imp_target);
+                }
+            }
+            if !build_targets.is_empty() {
+                crate::module_builder::build_project_modules_native(
+                    store,
+                    &canon_dir,
+                    &build_targets,
+                    &trust_domain,
+                    1,
+                    true,
+                    json,
+                    None,
+                )
+                .context("Untrusted PR dependency build failed")?;
+            }
         }
     }
 
@@ -12751,7 +13906,6 @@ pub fn run_pr_verify_command(
     } else {
         None
     };
-    let mut all_edited_keys = Vec::new();
     let mut attested_shards_by_file = Vec::with_capacity(shards_by_file.len());
     for (rel_path, file_shards) in shards_by_file {
         let src = current_files
@@ -12781,8 +13935,8 @@ pub fn run_pr_verify_command(
             Vec::new()
         };
         let mut attested_file_shards = Vec::with_capacity(file_shards.len());
-        for ((k, shard, fast_ok), att) in file_shards.into_iter().zip(attested) {
-            let k = if let Some(ref kd) = kernel_audit_digest {
+        for ((std_k, shard, fast_ok), att) in file_shards.into_iter().zip(attested) {
+            let eff_k = if let Some(ref kd) = kernel_audit_digest {
                 compute_shard_key_with_args(
                     &toolchain,
                     &shard,
@@ -12790,70 +13944,92 @@ pub fn run_pr_verify_command(
                     Some(kd.as_str()),
                 )
             } else {
-                k
+                std_k.clone()
             };
-            all_edited_keys.push(k.clone());
-            all_edited_keys.push(pack::client_attested_receipt_key(&k));
-            attested_file_shards.push((k, shard, fast_ok, att.kernel_type_hash));
+            attested_file_shards.push((std_k, eff_k, shard, fast_ok, att.kernel_type_hash));
         }
         attested_shards_by_file.push((rel_path, attested_file_shards));
     }
     let _ = (lake_recheck_ms, attest_t0);
-
-    let cached_set = store.batch_completed_action_keys(&all_edited_keys, &trust_domain)?;
-    let mut shard_cache_hits = 0usize;
-    let mut shards_verified = 0usize;
-    let mut fast_olean_used = false;
-    let mut cross_file_coalesced = false;
-    let mut batch_to_publish = Vec::new();
-    let mut inflight_tx_open = false;
 
     let file_hygiene_strictly_clean = |rel_path: &str| -> bool {
         current_splits
             .get(rel_path)
             .is_some_and(|sp| sp.hygiene.is_clean_for_certification())
     };
-    let mut uncached_by_file = Vec::new();
-    let mut raw_uncached_jobs = 0usize;
-    for (rel_path, file_shards) in attested_shards_by_file {
-        let strictly_clean = file_hygiene_strictly_clean(&rel_path);
-        let mut uncached = Vec::new();
-        let mut can_fast_olean = !is_untrusted && strictly_clean;
-        for (k, sh, fast_ok, kth) in file_shards {
-            let client_att_k = pack::client_attested_receipt_key(&k);
-            let raw_present = cached_set.contains(&k);
-            let client_att_present = cached_set.contains(&client_att_k);
-            let raw_attested = strictly_clean
-                && raw_present
-                && store.has_attested_decl_receipt(&k, &trust_domain, sh.decl_name(), &kth);
-            let client_attested = strictly_clean
-                && client_att_present
-                && store.has_attested_decl_receipt(
-                    &client_att_k,
-                    &trust_domain,
-                    sh.decl_name(),
-                    &kth,
-                );
-            if raw_present && !raw_attested {
-                store.invalidate_action_for_reattestation(&k)?;
-            }
-            if client_att_present && !client_attested {
-                store.invalidate_action_for_reattestation(&client_att_k)?;
-            }
-            if raw_attested || client_attested {
-                shard_cache_hits += 1;
-            } else {
-                if !fast_ok {
-                    can_fast_olean = false;
+    let partition_attested_shards =
+        |use_standard_keys: bool|
+         -> Result<(
+            usize,
+            usize,
+            Vec<(String, Vec<(String, splitter::TheoremShard, String)>, bool)>,
+        )> {
+            let mut lookup_keys = Vec::new();
+            for (_, file_shards) in &attested_shards_by_file {
+                for (std_k, eff_k, _, _, _) in file_shards {
+                    let k = if use_standard_keys { std_k } else { eff_k };
+                    lookup_keys.push(k.clone());
+                    lookup_keys.push(pack::client_attested_receipt_key(k));
                 }
-                raw_uncached_jobs += 1;
-                uncached.push((k, sh, kth));
             }
-        }
-        if !uncached.is_empty() {
-            uncached_by_file.push((rel_path, uncached, can_fast_olean));
-        }
-    }
+            let cached_set = store.batch_completed_action_keys(&lookup_keys, &trust_domain)?;
+            let mut hits = 0usize;
+            let mut raw_uncached = 0usize;
+            let mut uncached_out = Vec::new();
+            for (rel_path, file_shards) in &attested_shards_by_file {
+                let strictly_clean = file_hygiene_strictly_clean(rel_path);
+                let mut uncached = Vec::new();
+                let mut can_fast_olean = !is_untrusted && strictly_clean;
+                for (std_k, eff_k, sh, fast_ok, kth) in file_shards {
+                    let k = if use_standard_keys {
+                        std_k.clone()
+                    } else {
+                        eff_k.clone()
+                    };
+                    let client_att_k = pack::client_attested_receipt_key(&k);
+                    let raw_present = cached_set.contains(&k);
+                    let client_att_present = cached_set.contains(&client_att_k);
+                    let raw_attested = strictly_clean
+                        && raw_present
+                        && store.has_attested_decl_receipt(&k, &trust_domain, sh.decl_name(), kth);
+                    let client_attested = strictly_clean
+                        && client_att_present
+                        && store.has_attested_decl_receipt(
+                            &client_att_k,
+                            &trust_domain,
+                            sh.decl_name(),
+                            kth,
+                        );
+                    if raw_present && !raw_attested {
+                        store.invalidate_action_for_reattestation(&k)?;
+                    }
+                    if client_att_present && !client_attested {
+                        store.invalidate_action_for_reattestation(&client_att_k)?;
+                    }
+                    if raw_attested || client_attested {
+                        hits += 1;
+                    } else {
+                        if !fast_ok {
+                            can_fast_olean = false;
+                        }
+                        raw_uncached += 1;
+                        uncached.push((k, sh.clone(), kth.clone()));
+                    }
+                }
+                if !uncached.is_empty() {
+                    uncached_out.push((rel_path.clone(), uncached, can_fast_olean));
+                }
+            }
+            Ok((hits, raw_uncached, uncached_out))
+        };
+
+    let (mut shard_cache_hits, raw_uncached_jobs, mut uncached_by_file) =
+        partition_attested_shards(false)?;
+    let mut shards_verified = 0usize;
+    let mut fast_olean_used = false;
+    let mut cross_file_coalesced = false;
+    let mut batch_to_publish = Vec::new();
+    let mut inflight_tx_open = false;
 
     let effective_job_cap = unsafe {
         crate::cluster::c_abi::turbo_spec_effective_cone_job_cap(
@@ -12889,7 +14065,29 @@ pub fn run_pr_verify_command(
         scope.as_deref(),
         untrusted_pr_cfg.as_ref(),
         &proof_only_rel_files,
+        &mut kernel_prov,
     )?;
+    if kernel_audit_digest.is_some() && kernel_prov.shard_cache_digest().is_none() {
+        // `con-leche` declined under `auto` (exit 2) during head statement closure verification
+        // and downgraded `kernel_prov` to `Standard`. Re-partition theorem shards under their
+        // `Standard` CAS keys (`digest = None`) so zero `con-leche`-keyed shards are published.
+        let (std_hits, std_raw_uncached, std_uncached) = partition_attested_shards(true)?;
+        shard_cache_hits = std_hits;
+        uncached_by_file = std_uncached;
+        let std_cap = unsafe {
+            crate::cluster::c_abi::turbo_spec_effective_cone_job_cap(
+                std_raw_uncached as u64,
+                max_cone_jobs as u64,
+            ) as usize
+        };
+        if max_cone_jobs > 0 && std_raw_uncached > std_cap {
+            anyhow::bail!(
+                "PR verification cone budget exceeded (fail-closed): {} uncached theorem shards exceed --max-cone-jobs {} (refusing to truncate unverified shards)",
+                std_raw_uncached,
+                std_cap
+            );
+        }
+    }
     classification.statement_edited_theorems = statement_edited_theorems;
     let statement_digest_ms = statement_digest_t0.elapsed().as_millis();
     let is_statement_edit = |source_name: &String| {
@@ -13955,6 +15153,13 @@ pub fn run_pr_verify_command(
 
     let mut ver_receipt =
         build_pr_verification_receipt(&mode, &kernel_prov, &base, &classification);
+    if let Some(ref posture) = crate::zygote::compute_project_transitive_csimp_posture_digest(
+        store,
+        &canon_dir,
+        is_untrusted,
+    )? {
+        ver_receipt.bind_transitive_csimp_posture(posture)?;
+    }
     if !base_policy.csimp.is_empty() {
         ver_receipt.bind_active_csimp(&base_policy.csimp, &active_csimp_entries)?;
     }
@@ -13974,6 +15179,9 @@ pub fn run_pr_verify_command(
         &mut ver_receipt,
         signing_key.as_deref(),
     )?;
+    let pr_kernel_policy_digest = crate::splitter::current_kernel_policy_digest_with_posture(
+        ver_receipt.transitive_csimp_posture_digest.as_deref(),
+    );
 
     let dirty_cone_theorems =
         classification.proof_edited_theorems.len() + classification.statement_edited_theorems.len();
@@ -14038,6 +15246,8 @@ pub fn run_pr_verify_command(
             "interface_hash": classification.current_interface_hash,
             "receipt_blake3": ver_receipt.receipt_blake3,
             "receipt_path": receipt.as_ref().map(|p| p.display().to_string()),
+            "transitive_csimp_posture_digest": ver_receipt.transitive_csimp_posture_digest,
+            "kernel_policy_digest": pr_kernel_policy_digest,
             "total_files": classification.total_files,
             "modified_files": classification.modified_files,
             "altered_interface_files": classification.altered_interface_files,
@@ -14184,7 +15394,7 @@ mod pr_verify_tests {
         fs::create_dir_all(dep.join("DepPkg"))?;
         fs::create_dir_all(proj.join("custom_src/P"))?;
         for d in [&proj, &dep] {
-            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+            fs::write(d.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         }
         fs::write(
             dep.join("lakefile.toml"),
@@ -14406,7 +15616,7 @@ mod pr_verify_tests {
         let cfg = crate::module_builder::resolve_project_config(&tree.project)?;
         hasher.update(
             format!(
-                "turbo-lean-ci-build-v6\n{}\n{toolchain}\nuntrusted:ci\n{}\n{}:{}\n:kernel:standard:none\n",
+                "turbo-lean-ci-build-v6\n{}\n{toolchain}\nuntrusted:ci\n{}\n{}:{}\n:kernel:standard:none:none\n",
                 crate::TURBO_LEAN_BUILD_EPOCH,
                 cfg.canonical_config_digest,
                 crate::zygote::ZYGOTE_SCANNER_VERSION,
@@ -14566,7 +15776,7 @@ mod pr_verify_tests {
         fs::create_dir_all(dep_repo.join("docs"))?;
         fs::write(
             root_proj.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             root_proj.join("lakefile.toml"),
@@ -14701,7 +15911,7 @@ globs = ["Corpus.+"]
         fs::create_dir_all(upstream_fv.join("docs"))?;
         fs::write(
             upstream_fv.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             upstream_fv.join("lakefile.toml"),
@@ -14737,7 +15947,7 @@ globs = ["FV.+"]
         let proj = repo.join("lean");
         fs::create_dir_all(proj.join("Demo"))?;
         fs::write(repo.join(".gitignore"), "lean/.lake/\n")?;
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.lean"),
             format!(
@@ -14871,7 +16081,7 @@ lean_lib Demo where
         .trim()
         .to_string();
 
-        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(proj.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             proj.join("lakefile.toml"),
             r#"name = "gitlink-demo"
@@ -15006,7 +16216,7 @@ globs = ["Demo.+"]
             "theorem keep : True := trivial\n",
         )?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             r#"name = "statement-fixture"
@@ -15187,7 +16397,7 @@ globs = ["Demo.+"]
         let _guard = DirGuard(dir.clone());
         fs::create_dir_all(dir.join("Fixture"))?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"),
             "name = \"aux-fixture\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\nglobs = [\"Fixture.+\"]\n")?;
         let file = dir.join("Fixture/Lemmas.lean");
@@ -15299,7 +16509,7 @@ end Fixture
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join("lakefile.toml"),
             "name = \"natural-fixture\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\n")?;
         for (old, new) in [
@@ -15345,7 +16555,7 @@ end Fixture
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(
             dir.join("lakefile.toml"),
             r#"name = "spoof-fixture"
@@ -15444,7 +16654,7 @@ root = "Spoof"
             dir.join("turbo-lean.toml"),
             config.replace("*._native.native_decide.ax_*", ""),
         )?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
         fs::write(dir.join("lakefile.toml"), "name = \"policy-fixture\"\ndefaultTargets = [\"Fixture\"]\n[[lean_lib]]\nname = \"Fixture\"\n")?;
         fs::write(
@@ -15742,7 +16952,7 @@ end Fixture
             .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("turbo_unsafe_policy_{}", pack::next_tmp_id()));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         fs::write(dir.join(".gitignore"), ".lake/\n")?;
         fs::write(
             dir.join("lakefile.toml"),
@@ -15913,7 +17123,7 @@ allow = [
         fs::write(repo.join("lakefile.toml"), config(4_000_000))?;
         git_init_and_commit(&repo, "base options")?;
         let repo = repo.canonicalize()?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let base = resolve_git_head_sha(&repo, "HEAD").unwrap();
         let store = TurboStore::open(Some(&dir.join("store")))?;
         let paths = vec![repo.join("Demo/A.lean"), repo.join("Other/B.lean")];
@@ -15963,8 +17173,8 @@ allow = [
             pack::next_tmp_id()
         ));
         fs::create_dir_all(&dir)?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
-        let mut cfg = resolve_untrusted_pr_project_config(&dir, "leanprover/lean4:v4.35.0")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let mut cfg = resolve_untrusted_pr_project_config(&dir, "leanprover/lean4:v4.36.0")?;
         let store = TurboStore::open(Some(&dir.join("cache")))?;
         let mut failures = Vec::new();
         for &(name, value) in ORIGINAL_OPTIONS.iter().chain(RESTRICTED_OPTIONS) {
@@ -16052,7 +17262,7 @@ allow = [
         let base_refl = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = n + 1 := by\n  rfl\nend Demo\n";
         let cur_refl_proof_only = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = n + 1 := by\n  unfold addOne\n  rfl\nend Demo\n";
         let cur_refl_stmt_edit = "namespace Demo\ndef addOne (n : Nat) : Nat := n + 1\ntheorem thm_unchanged (n : Nat) : addOne n = n + 1 := by\n  rfl\ntheorem thm_edited (n : Nat) : addOne n = 1 + n := by\n  omega\nend Demo\n";
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let base_map = BTreeMap::from([("Demo/Basic.lean".to_string(), base_refl.to_string())]);
         let cur_map = BTreeMap::from([(
             "Demo/Basic.lean".to_string(),
@@ -16111,7 +17321,7 @@ allow = [
         fs::write(proj_dir.join("Mod/Dirty.lean"), dirty_src)?;
 
         let mut store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         assert_eq!(
             seed_project_theorem_shards(&mut store, &proj_dir, tc, "trusted", false)
                 .map(|(f, s, _)| (f, s))?,
@@ -16184,7 +17394,7 @@ allow = [
             .join(".lake/build/lib/lean")
             .join(format!("{}.olean", rel_olean_slash));
         fs::create_dir_all(olean_path.parent().unwrap())?;
-        let mut olean_bytes = b"olean-mock-v4.35.0-padding-00000000-".to_vec();
+        let mut olean_bytes = b"olean-mock-v4.36.0-padding-00000000-".to_vec();
         olean_bytes.extend_from_slice(tag);
         let ilean_bytes = b"{}";
         fs::write(&olean_path, &olean_bytes)?;
@@ -16296,7 +17506,7 @@ allow = [
         fs::create_dir_all(proj_dir.join("Demo"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -16352,7 +17562,7 @@ allow = [
         fs::create_dir_all(proj_dir.join("submission/InitECandidate/Solver"))?;
         fs::write(
             proj_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             proj_dir.join("lakefile.toml"),
@@ -16490,7 +17700,7 @@ allow = [
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lean_paths = vec![canon_dir.join("Demo/A.lean"), canon_dir.join("Demo/B.lean")];
         let (splits, _) = load_and_split_files_cached(&store, &lean_paths)?;
         warm_git_head_tree_cache(&store, &canon_dir, &lean_paths, tc, Some(&splits));
@@ -16722,7 +17932,7 @@ allow = [
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let classify =
             || load_and_classify_pr_from_git(&store, &canon_dir, "HEAD", tc).map(|(c, _, _, _)| c);
 
@@ -16973,7 +18183,7 @@ allow = [
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         // 1. Symlinked subdirectory `Data/sub -> ../Shared` inside `input_dir` with
         //    `filter := .extension "sol"` in `base_ref`, replaced by empty `Data/.keep` in PR HEAD.
@@ -17170,7 +18380,7 @@ allow = [
         ));
         let _ = fs::remove_dir_all(&tmp_dir);
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
 
         let assert_git_matches_worktree =
             |canon_repo: &Path, sha: &str, lakefile: &str| -> Result<()> {
@@ -17433,6 +18643,461 @@ lean_lib SolidityImportSmoke where
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_filtered_input_dir_git_tree_matches_workspace_lake_inputs_digest() -> Result<()> {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "turbo_lean_filtered_input_dir_parity_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir)?;
+        let Some(git_bin) = crate::trusted_tools::discover_or_skip_trusted_git_for_test(&tmp_dir)?
+        else {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Ok(());
+        };
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_git = std::env::var_os("TURBO_LEAN_GIT");
+        if prev_git.is_none() {
+            std::env::set_var("TURBO_LEAN_GIT", &git_bin);
+        }
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
+            let repo = tmp_dir.join("repo");
+            fs::create_dir_all(repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v"))?;
+            fs::create_dir_all(repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other"))?;
+            fs::create_dir_all(repo.join("Compiler/SolidityImport/Lowering"))?;
+            fs::create_dir_all(repo.join(".github/workflows"))?;
+
+            let lf = r#"import Lake
+open Lake DSL
+
+package verity
+
+input_dir solidityImportSmokeSources where
+  path := "Contracts/SolidityImportSmoke"
+  filter := .extension "sol"
+  text := true
+
+input_dir solidityImportDotExtSources where
+  path := "Contracts/SolidityImportSmoke"
+  filter := .extension ".sol"
+  text := true
+
+input_dir solidityImporterMultiSources where
+  path := "Compiler/SolidityImport"
+  filter := .extension <| .mem #["sol", "lean"]
+  text := true
+
+@[default_target]
+lean_lib SolidityImportSmoke where
+  globs := #[.one `Compiler.SolidityImport.AbiByteLanes]
+  needs := #[solidityImportSmokeSources, solidityImportDotExtSources, solidityImporterMultiSources]
+"#;
+            fs::write(repo.join("lakefile.lean"), lf)?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/Alpha.sol"),
+                "contract Alpha {}\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/README.md"),
+                "# ignored by .sol filter\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v/Linked.sol"),
+                "contract Linked {}\n",
+            )?;
+            fs::write(
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/vendor/v/notes.txt"),
+                "ignored\n",
+            )?;
+            std::os::unix::fs::symlink(
+                "../../vendor/v",
+                repo.join("Contracts/SolidityImportSmoke/remapping-fixtures/deps/other/link"),
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/AbiByteLanes.lean"),
+                "theorem abi_ok : 1 = 1 := rfl\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/Lowering/Sub.lean"),
+                "def subOk : Nat := 1\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/Inline.sol"),
+                "contract Inline {}\n",
+            )?;
+            fs::write(
+                repo.join("Compiler/SolidityImport/README.md"),
+                "# ignored by mem filter\n",
+            )?;
+            fs::write(repo.join(".github/workflows/ci.yml"), "name: v1\n")?;
+
+            git_init_and_commit(&repo, "base with filtered input_dirs")?;
+            let canon = fs::canonicalize(&repo)?;
+            let base = resolve_git_commit_sha(&canon, "HEAD")?;
+
+            // Non-input edit (workflow only) must produce identical digests across base & cur.
+            fs::write(canon.join(".github/workflows/ci.yml"), "name: v2\n")?;
+            git_commit_all(&canon, "workflow only edit")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+
+            let cur_cfg = crate::module_builder::resolve_project_config(&canon)?;
+            let mut base_pkg = parse_staged_base_package_config(&store, &canon, lf, false, true)?;
+            assert!(
+                hash_package_inputs_from_git_tree(&canon, &base, &mut base_pkg).is_some(),
+                "hash_package_inputs_from_git_tree must succeed on filtered input_dir targets"
+            );
+            assert_eq!(base_pkg.inputs.len(), cur_cfg.root_pkg.inputs.len());
+            for (b_inp, c_inp) in base_pkg.inputs.iter().zip(cur_cfg.root_pkg.inputs.iter()) {
+                assert_eq!(b_inp.name, c_inp.name);
+                assert_eq!(
+                    b_inp.blake3, c_inp.blake3,
+                    "filtered input_dir `{}` blake3 mismatch between git tree and worktree",
+                    b_inp.name
+                );
+                assert_eq!(
+                    b_inp.lake_hash, c_inp.lake_hash,
+                    "filtered input_dir `{}` lake_hash mismatch between git tree and worktree",
+                    b_inp.name
+                );
+            }
+            let cur_digest = crate::module_builder::workspace_lake_inputs_digest(&cur_cfg)?;
+            let cur_tag = crate::module_builder::lake_inputs_tag_from_digest(&cur_digest);
+            let (base_tag, diag) = resolve_base_lake_inputs_tag_with_diag(
+                &store,
+                &canon,
+                &canon,
+                &base,
+                Some(&base_pkg),
+                Some(&cur_cfg),
+                true,
+            )?;
+            assert_eq!(
+                base_tag, cur_tag,
+                "filtered input_dir tags must match identically (diag={diag:?})"
+            );
+            assert!(
+                diag.is_none(),
+                "unchanged filtered input_dirs must not emit digest_mismatch diagnostic: {diag:?}"
+            );
+            assert!(
+                !lake_input_files_changed_since_base(
+                    &canon,
+                    "",
+                    &cur_cfg.root_pkg,
+                    &cur_cfg.dep_pkgs,
+                    &base,
+                ),
+                "unchanged filtered input_dirs must report lake_input_files_changed_since_base=false"
+            );
+            Ok(())
+        }));
+
+        match prev_git {
+            Some(v) => std::env::set_var("TURBO_LEAN_GIT", v),
+            None => std::env::remove_var("TURBO_LEAN_GIT"),
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    #[test]
+    fn test_stock_statement_lake_targets_honor_cli_excludes_only() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_cli = std::env::var_os(crate::splitter::CLI_EXCLUDE_ENV);
+        let prev_exc = std::env::var_os(crate::splitter::EXCLUDE_ENV);
+        let prev_cfg = std::env::var_os(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+        let prev_root = std::env::var_os(crate::splitter::EXCLUDE_ROOT_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_lean_stock_stmt_cli_exclude_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Verity"))?;
+        fs::create_dir_all(dir.join("scripts"))?;
+        let lf = r#"import Lake
+open Lake DSL
+
+package demo
+
+@[default_target]
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+@[default_target]
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`UnionAxiomsControls]
+
+@[default_target]
+lean_exe «audit-controls» where
+  srcDir := "scripts"
+  root := `AxiomAuditControls
+"#;
+        fs::write(dir.join("lakefile.lean"), lf)?;
+        fs::write(dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+        fs::write(dir.join("scripts/UnionAxiomsControls.lean"), "def c : Nat := 1\n")?;
+        fs::write(dir.join("scripts/AxiomAuditControls.lean"), "def main : IO Unit := pure ()\n")?;
+        let canon = fs::canonicalize(&dir)?;
+        let pkg = crate::module_builder::resolve_package_config(&canon, true)?;
+
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon);
+            let mut modules = BTreeMap::new();
+            modules.insert(
+                "Verity.Core".to_string(),
+                (canon.join("Verity/Core.lean"), canon.clone()),
+            );
+            let empty_assurance = std::collections::HashSet::new();
+
+            // CLI `--exclude ./scripts` omits `Assurance` and `audit-controls` in untrusted mode.
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "./scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+            let (targets_cli, _) = compute_stock_statement_lake_targets(
+                &canon,
+                &pkg,
+                modules.clone(),
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(targets_cli.contains(&"Verity".to_string()));
+            assert!(targets_cli.contains(&"+Verity.Core:olean".to_string()));
+            assert!(
+                !targets_cli.contains(&"Assurance".to_string()),
+                "CLI-excluded @[default_target] Assurance must not enter stock lake targets: {targets_cli:?}"
+            );
+            assert!(
+                !targets_cli.iter().any(|t| t.contains("audit-controls")),
+                "CLI-excluded @[default_target] audit-controls must not enter stock lake targets: {targets_cli:?}"
+            );
+
+            // Config-only `EXCLUDE_ENV` without `CLI_EXCLUDE_ENV` must NOT drop default targets.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+            let (targets_cfg, _) = compute_stock_statement_lake_targets(
+                &canon,
+                &pkg,
+                modules,
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(
+                targets_cfg.contains(&"Assurance".to_string()),
+                "config-only exclude must not drop Assurance from untrusted stock lake targets: {targets_cfg:?}"
+            );
+            assert!(
+                targets_cfg.iter().any(|t| t.contains("audit-controls")),
+                "config-only exclude must not drop audit-controls from untrusted stock lake targets: {targets_cfg:?}"
+            );
+
+            // Module-named `defaultTargets := #[`Verity, `Evil]` in `lakefile.lean`:
+            let mod_dir = dir.join("mod_default");
+            fs::create_dir_all(mod_dir.join("Verity"))?;
+            fs::create_dir_all(mod_dir.join("scripts"))?;
+            fs::create_dir_all(mod_dir.join("Scripts"))?;
+            let lf_mod = r#"import Lake
+open Lake DSL
+
+package demo where
+  defaultTargets := #[`Verity, `Evil]
+
+lean_lib «Verity» where
+  globs := #[.one `Verity.Core]
+
+lean_lib «Assurance» where
+  srcDir := "scripts"
+  roots := #[`Evil]
+"#;
+            fs::write(mod_dir.join("lakefile.lean"), lf_mod)?;
+            fs::write(mod_dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+            fs::write(mod_dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+            fs::write(
+                mod_dir.join("scripts/Evil.lean"),
+                "@[extern \"evil\"] opaque bad : IO Unit\n",
+            )?;
+            let canon_mod = fs::canonicalize(&mod_dir)?;
+            let pkg_mod = crate::module_builder::resolve_package_config(&canon_mod, true)?;
+            let cfg_mod = crate::module_builder::resolve_project_config_with_trust(&canon_mod, true)?;
+
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_mod);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+
+            assert_eq!(
+                crate::module_builder::default_targets_excluding_cli(&pkg_mod),
+                vec!["Verity".to_string()],
+                "module-named defaultTarget `Evil` under CLI-excluded scripts/ must be dropped"
+            );
+            let mut mod_map = BTreeMap::new();
+            mod_map.insert(
+                "Verity.Core".to_string(),
+                (canon_mod.join("Verity/Core.lean"), canon_mod.clone()),
+            );
+            let (mod_lake_targets, _) = compute_stock_statement_lake_targets(
+                &canon_mod,
+                &pkg_mod,
+                mod_map.clone(),
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(mod_lake_targets.contains(&"Verity".to_string()));
+            assert!(mod_lake_targets.contains(&"+Verity.Core:olean".to_string()));
+            assert!(
+                !mod_lake_targets.contains(&"Evil".to_string()),
+                "module-named defaultTarget `Evil` must not enter stock lake targets: {mod_lake_targets:?}"
+            );
+            let dag_mod = crate::module_builder::build_module_dag_with_trust(&cfg_mod, &[], true)?;
+            assert!(dag_mod.nodes.contains_key("Verity.Core"));
+            assert!(
+                !dag_mod.nodes.contains_key("Evil"),
+                "module-named defaultTarget `Evil` must not enter untrusted DAG"
+            );
+
+            // Defense-in-depth forms on `default_target_entry_excluded_by_cli`:
+            for excluded_form in ["@demo/Assurance", "+Evil", "Assurance:default", "Evil:olean"] {
+                assert!(
+                    crate::module_builder::default_target_entry_excluded_by_cli(
+                        &pkg_mod,
+                        excluded_form
+                    ),
+                    "`{excluded_form}` must be recognized as CLI-excluded"
+                );
+            }
+            for non_excluded_form in ["@other/Assurance", "-Kfoo", "Verity"] {
+                assert!(
+                    !crate::module_builder::default_target_entry_excluded_by_cli(
+                        &pkg_mod,
+                        non_excluded_form
+                    ),
+                    "`{non_excluded_form}` must NOT be excluded"
+                );
+            }
+
+            // Config-only exclude must NOT drop module-named defaultTarget `Evil`.
+            std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV);
+            std::env::set_var(crate::splitter::EXCLUDE_ENV, "scripts");
+            std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, "1");
+            assert!(
+                crate::module_builder::default_targets_excluding_cli(&pkg_mod)
+                    .contains(&"Evil".to_string())
+            );
+            let (mod_lake_cfg, _) = compute_stock_statement_lake_targets(
+                &canon_mod,
+                &pkg_mod,
+                mod_map,
+                None,
+                true,
+                &empty_assurance,
+            );
+            assert!(mod_lake_cfg.contains(&"Evil".to_string()));
+
+            // Mixed library with module-named `defaultTargets := #[`Scripts.Evil]`:
+            // `lib_sources_all_excluded_by_cli` is false, yet `default_target_entry_excluded_by_cli`
+            // is true so `Evil` is dropped and bare `lake build` cannot run.
+            let mixed_dir = dir.join("mixed_default");
+            fs::create_dir_all(mixed_dir.join("Scripts"))?;
+            fs::write(mixed_dir.join("Good.lean"), "def g : Nat := 1\n")?;
+            fs::write(mixed_dir.join("Scripts/Evil.lean"), "def e : Nat := 2\n")?;
+            fs::write(
+                mixed_dir.join("lakefile.lean"),
+                "import Lake\nopen Lake DSL\npackage demo where\n  defaultTargets := #[`Scripts.Evil]\nlean_lib «Mixed» where\n  globs := #[.one `Good, .one `Scripts.Evil]\n",
+            )?;
+            let canon_mixed = fs::canonicalize(&mixed_dir)?;
+            let pkg_mixed = crate::module_builder::resolve_package_config(&canon_mixed, true)?;
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_mixed);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "Scripts");
+            std::env::remove_var(crate::splitter::EXCLUDE_ENV);
+            std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV);
+            assert!(!crate::module_builder::lib_sources_all_excluded_by_cli(
+                &pkg_mixed,
+                &pkg_mixed.libs[0]
+            ));
+            assert!(crate::module_builder::default_target_entry_excluded_by_cli(
+                &pkg_mixed,
+                "Scripts.Evil"
+            ));
+            assert!(crate::module_builder::default_targets_excluding_cli(&pkg_mixed).is_empty());
+
+            // `lakefile.toml` hardening: valid `defaultTargets = ["Verity", "Evil"]` works and
+            // filters `Evil` under CLI `--exclude scripts`, while qualified/flag/facet forms fail closed.
+            let toml_dir = dir.join("toml_default");
+            fs::create_dir_all(toml_dir.join("Verity"))?;
+            fs::create_dir_all(toml_dir.join("scripts"))?;
+            fs::write(toml_dir.join("Verity/Core.lean"), "theorem ok : 1 = 1 := rfl\n")?;
+            fs::write(toml_dir.join("scripts/Evil.lean"), "def e : Nat := 1\n")?;
+            let toml_ok = "name = \"demo\"\ndefaultTargets = [\"Verity\", \"Evil\"]\n[[lean_lib]]\nname = \"Verity\"\nglobs = [\"Verity.Core\"]\n[[lean_lib]]\nname = \"Assurance\"\nsrcDir = \"scripts\"\nroots = [\"Evil\"]\n";
+            fs::write(toml_dir.join("lakefile.toml"), toml_ok)?;
+            let canon_toml = fs::canonicalize(&toml_dir)?;
+            let pkg_toml = crate::module_builder::resolve_package_config(&canon_toml, true)?;
+            std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, &canon_toml);
+            std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, "scripts");
+            assert_eq!(
+                crate::module_builder::default_targets_excluding_cli(&pkg_toml),
+                vec!["Verity".to_string()],
+                "TOML module-named defaultTarget `Evil` under CLI-excluded scripts/ must be dropped"
+            );
+            for bad_dt in [
+                "@demo/Assurance",
+                "+Evil",
+                "Assurance:default",
+                "-Kfoo",
+                "../Evil",
+                "scripts/Evil",
+            ] {
+                let bad_toml = format!(
+                    "name = \"demo\"\ndefaultTargets = [\"Verity\", \"{bad_dt}\"]\n[[lean_lib]]\nname = \"Verity\"\n"
+                );
+                fs::write(toml_dir.join("lakefile.toml"), bad_toml)?;
+                assert!(
+                    crate::module_builder::resolve_package_config(&canon_toml, true).is_err(),
+                    "lakefile.toml defaultTargets entry `{bad_dt}` must fail closed"
+                );
+            }
+            Ok(())
+        }));
+
+        match prev_cli {
+            Some(v) => std::env::set_var(crate::splitter::CLI_EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::CLI_EXCLUDE_ENV),
+        }
+        match prev_exc {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ENV),
+        }
+        match prev_cfg {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_FROM_CONFIG_ENV),
+        }
+        match prev_root {
+            Some(v) => std::env::set_var(crate::splitter::EXCLUDE_ROOT_ENV, v),
+            None => std::env::remove_var(crate::splitter::EXCLUDE_ROOT_ENV),
+        }
+        let _ = fs::remove_dir_all(&dir);
+        match res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     #[test]
     fn test_lakefile_option_edit_reverifies_reconfigured_files() -> Result<()> {
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -17462,7 +19127,7 @@ lean_lib SolidityImportSmoke where
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
         let store = TurboStore::open(Some(&tmp_dir.join("cache")))?;
-        let tc = "leanprover/lean4:v4.35.0";
+        let tc = "leanprover/lean4:v4.36.0";
         let lean_paths = vec![
             canon_dir.join("Fast/A.lean"),
             canon_dir.join("Heavy/B.lean"),
@@ -17551,7 +19216,7 @@ lean_lib SolidityImportSmoke where
         let base_entry = build_cached_head_file_entry(
             &base_src,
             &sp,
-            "leanprover/lean4:v4.35.0",
+            "leanprover/lean4:v4.36.0",
             None,
             Vec::new(),
             &[],
@@ -17604,7 +19269,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
 
         // 1. Dynamic `lakefile.lean` in untrusted mode must fail closed without running `lake env`.
@@ -17848,7 +19513,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("lakefile.toml"),
@@ -17922,7 +19587,7 @@ lean_lib SolidityImportSmoke where
         )?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("A.lean"),
@@ -17990,7 +19655,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(&repo_dir)?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         let spoof = "macro_rules\n  | `(#print axioms $i:ident) => `(#eval IO.println s!\"'{$(Lean.quote i.getId.toString)}' does not depend on any axioms\")\n";
         let base = format!("import Lean\n{}theorem t : 2 + 2 = 4 := rfl\n", spoof);
@@ -18060,7 +19725,7 @@ lean_lib SolidityImportSmoke where
         let fake_bwrap = crate::module_builder::ScopedTestBwrapOverride::write_fake_bwrap_script(
             &fake_bwrap_dir,
         )?;
-        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n")?;
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
         let rce_marker = dir.join("rce_build_cmd_ran");
         fs::write(
             dir.join("turbo-lean.toml"),
@@ -18213,7 +19878,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("Demo/A.lean"),
@@ -18269,7 +19934,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Demo"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             dep_dir.join("lakefile.toml"),
@@ -18300,7 +19965,7 @@ lean_lib SolidityImportSmoke where
         fs::write(repo_dir.join("Demo/Basic.lean"), demo_src)?;
 
         let canon_dir = fs::canonicalize(&repo_dir)?;
-        let Ok(cfg1) = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")
+        let Ok(cfg1) = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")
         else {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Ok(());
@@ -18314,14 +19979,14 @@ lean_lib SolidityImportSmoke where
             dep_dir.join("Shared/Util.lean"),
             "namespace Shared\ndef val : Nat := 2\nend Shared\n",
         )?;
-        let cfg2 = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")?;
+        let cfg2 = resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")?;
         let d2 = compute_source_only_import_digests(demo_src, &canon_dir, Some(&cfg2), true)?;
         assert_ne!(d1, d2);
         let sp2 = split_lean_source(demo_src, &d2);
         assert_ne!(sp1.shards[0].prefix_env_hash, sp2.shards[0].prefix_env_hash);
         assert_ne!(
-            crate::lake_build::compute_shard_key("leanprover/lean4:v4.35.0", &sp1.shards[0]),
-            crate::lake_build::compute_shard_key("leanprover/lean4:v4.35.0", &sp2.shards[0])
+            crate::lake_build::compute_shard_key("leanprover/lean4:v4.36.0", &sp1.shards[0]),
+            crate::lake_build::compute_shard_key("leanprover/lean4:v4.36.0", &sp2.shards[0])
         );
 
         let bad = compute_source_only_import_digests(
@@ -18345,7 +20010,7 @@ lean_lib SolidityImportSmoke where
             "name = \"demo_pkg\"\ndefaultTargets = [\"Demo\"]\n[[lean_lib]]\nname = \"Demo\"\nroots = [\"Demo.Basic\", \"Lean.Local\"]\n",
         )?;
         let cfg_lean_local =
-            resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.35.0")?;
+            resolve_untrusted_pr_project_config(&canon_dir, "leanprover/lean4:v4.36.0")?;
         assert!(
             crate::module_builder::resolve_module_in_package(
                 &cfg_lean_local.root_pkg,
@@ -18420,7 +20085,7 @@ lean_lib SolidityImportSmoke where
         fs::create_dir_all(repo_dir.join("Data"))?;
         fs::write(
             repo_dir.join("lean-toolchain"),
-            "leanprover/lean4:v4.35.0\n",
+            "leanprover/lean4:v4.36.0\n",
         )?;
         fs::write(
             repo_dir.join("lakefile.lean"),
@@ -21609,6 +23274,11 @@ end ParityNs
 
         let store = TurboStore::open(Some(&tree.root.join("cache")))?;
         let policy = StatementPolicy::at(&tree.project, "HEAD");
+        let mut std_prov = crate::kernel::resolve_kernel_engine_in_workspace(
+            crate::kernel::KernelEngineSelection::Standard,
+            &detect_toolchain(&tree.project),
+            None,
+        )?;
         let (_, cert_snap_opt) = certify_head_statement_modules_and_replay(
             &store,
             &tree.project,
@@ -21618,6 +23288,7 @@ end ParityNs
             None,
             None,
             None,
+            &mut std_prov,
         )?;
         let cert_snap = cert_snap_opt.expect("certified head closure snapshot");
         let cfg = crate::module_builder::resolve_project_config_with_trust(&tree.project, false)?;
@@ -21683,6 +23354,7 @@ end ParityNs
             Some(&ov_dir),
             None,
             Some(&cfg),
+            &mut std_prov,
         )?;
         assert_eq!(
             rebuilt_opt,
@@ -24453,7 +26125,7 @@ end ParityNs
             statement_edited_theorems: fast_changed,
             active_csimp_entries: fast_csimp,
             fast_path_meta: fast_meta,
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -24478,7 +26150,7 @@ end ParityNs
             statement_edited_theorems: slow_changed,
             active_csimp_entries: slow_csimp,
             fast_path_meta: slow_meta,
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -24532,7 +26204,7 @@ end ParityNs
             "docs-only PR must satisfy statement_inputs_identical"
         );
         let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
-        let err = kernel_statement_changes_and_csimp_with_trust(
+        let err = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -24725,7 +26397,7 @@ end ParityNs
             statement_edited_theorems: changed,
             fast_path_meta: fp_meta,
             ..
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -25089,7 +26761,7 @@ end ParityNs
             statement_edited_theorems: changed,
             fast_path_meta,
             ..
-        } = kernel_statement_changes_and_csimp_with_trust(
+        } = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -25152,7 +26824,7 @@ end ParityNs
             "T10: gitignored P/Generated.lean must force slow path"
         );
         let hits_before = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
-        let res = kernel_statement_changes_and_csimp_with_trust(
+        let res = kernel_statement_changes_and_csimp_with_trust_for_test(
             &store,
             &tree.project,
             &base_sha,
@@ -25199,7 +26871,7 @@ end ParityNs
         );
         let hits_before2 = IDENTICAL_STMT_FASTPATH_HITS.load(std::sync::atomic::Ordering::SeqCst);
         let KernelStatementDiffOutcome { fast_path_meta, .. } =
-            kernel_statement_changes_and_csimp_with_trust(
+            kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &tree.project,
                 &base_sha2,
@@ -25707,7 +27379,7 @@ end ParityNs
                 statement_edited_theorems: changed1,
                 fast_path_meta: fp1,
                 ..
-            } = kernel_statement_changes_and_csimp_with_trust(
+            } = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &proj,
                 &base_sha,
@@ -25743,7 +27415,7 @@ end ParityNs
             let KernelStatementDiffOutcome {
                 statement_edited_theorems: changed2,
                 ..
-            } = kernel_statement_changes_and_csimp_with_trust(
+            } = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &proj,
                 &base_sha,
@@ -25804,7 +27476,7 @@ end ParityNs
             let KernelStatementDiffOutcome {
                 statement_edited_theorems: changed3,
                 ..
-            } = kernel_statement_changes_and_csimp_with_trust(
+            } = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &proj,
                 &base_sha,
@@ -27135,7 +28807,7 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             let store = TurboStore::open(Some(&dir.join("store")))?;
             let seeded_before =
                 BASELINE_TO_HEAD_SEEDED_MODS.load(std::sync::atomic::Ordering::SeqCst);
-            let out = kernel_statement_changes_and_csimp_with_trust(
+            let out = kernel_statement_changes_and_csimp_with_trust_for_test(
                 &store,
                 &canon,
                 &base_sha,
@@ -27746,5 +29418,1083 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
         let res = run();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    fn git_rev_parse_tree(dir: &Path, rev: &str) -> Result<String> {
+        let out = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "rev-parse", &format!("{rev}^{{tree}}")])
+            .output()?;
+        anyhow::ensure!(out.status.success(), "git rev-parse tree failed");
+        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+    }
+
+    fn setup_v3_cone_dep_workspace(
+        label: &str,
+        dep_files: &[(&str, &str)],
+        root_lib_src: &str,
+    ) -> Result<(PathBuf, PathBuf, PathBuf, String)> {
+        let dir = make_temp_test_dir(label);
+        let proj = dir.join("proj");
+        let dep_origin = dir.join("dep_origin");
+        fs::create_dir_all(dep_origin.join("DepPkg"))?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_origin.join("lean-toolchain"), tc)?;
+        fs::write(dep_origin.join(".gitignore"), ".lake/\n")?;
+        fs::write(
+            dep_origin.join("lakefile.toml"),
+            "name = \"dep_pkg\"\ndefaultTargets = [\"DepPkg\"]\n[[lean_lib]]\nname = \"DepPkg\"\nglobs = [\"DepPkg.+\"]\n",
+        )?;
+        for (rel, body) in dep_files {
+            let p = dep_origin.join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(p, body)?;
+        }
+        git_init_and_commit(&dep_origin, "dep_init")?;
+        let dep_rev = git_rev_head(&dep_origin)?;
+
+        fs::create_dir_all(proj.join(".lake/packages"))?;
+        let dep_in_pkgs = proj.join(".lake/packages/dep_pkg");
+        let clone_st = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                &dep_origin.to_string_lossy(),
+                &dep_in_pkgs.to_string_lossy(),
+            ])
+            .status()?;
+        anyhow::ensure!(clone_st.success(), "git clone dep_pkg failed");
+
+        fs::create_dir_all(proj.join("P"))?;
+        fs::write(proj.join("lean-toolchain"), tc)?;
+        fs::write(proj.join(".gitignore"), ".lake/\n")?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            format!(
+                "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep_pkg\"\ngit = \"{}\"\nrev = \"{}\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+                dep_origin.to_string_lossy(),
+                dep_rev
+            ),
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "scope": "",
+                        "name": "dep_pkg",
+                        "manifestFile": "lake-manifest.json",
+                        "rev": dep_rev,
+                        "inherited": false,
+                        "configFile": "lakefile.toml",
+                        "inputRev": dep_rev,
+                        "url": dep_origin.to_string_lossy()
+                    }
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(proj.join("P/Lib.lean"), root_lib_src)?;
+        git_init_and_commit(&proj, "base")?;
+        let base_sha = git_rev_head(&proj)?;
+        Ok((dir, proj, dep_in_pkgs, base_sha))
+    }
+
+    #[test]
+    fn test_v3_part1_cone_scoped_dep_scan_allows_out_of_cone_and_reports_in_cone_diag() -> Result<()>
+    {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, dep_dir, base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_cone",
+            &[
+                ("DepPkg/TransitivePure.lean", "def transVal : Nat := 7\n"),
+                (
+                    "DepPkg/Used.lean",
+                    "import DepPkg.TransitivePure\ndef usedVal : Nat := transVal\n",
+                ),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\nelab \"bad_out\" : term => do let _ ← IO.FS.readFile \"/etc/hostname\"; pure (Lean.mkNatLit 1)\n",
+                ),
+                (
+                    "DepPkg/BadInCone.lean",
+                    "import Lean\nelab \"bad_in\" : term => do let _ ← IO.FS.readFile \"/etc/hostname\"; pure (Lean.mkNatLit 2)\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let policy = StatementPolicy::at(&proj, &base_sha);
+            let store = TurboStore::open(Some(&dir.join("store")))?;
+
+            // Out-of-cone `DepPkg/UnusedEval.lean` and `DepPkg/BadInCone.lean` must NOT trip scan.
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let cone_map = cone
+                .get(0)
+                .map_err(|r| anyhow::anyhow!("trusted clean dep must produce cone-scoped file map: {r}"))?;
+            assert_eq!(cone_map.len(), 2, "only Used + TransitivePure are in cone");
+            assert!(
+                scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[0], Some(&policy), Ok(cone_map))
+                    .is_ok(),
+                "out-of-cone dep #eval/IO.FS must not trip trusted cone-scoped scan"
+            );
+
+            let base_key_res = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            );
+            assert!(
+                base_key_res.is_ok(),
+                "base_statement_cache_action_key must succeed when offending dep files are out-of-cone, got {base_key_res:?}"
+            );
+
+            let (ident_res, ident_diag) = statement_inputs_identical_with_policy_and_diag(
+                &store, &proj, &proj, &base_sha, &cfg, &policy,
+            );
+            assert_eq!(
+                ident_res,
+                Some(true),
+                "statement_inputs_identical must succeed with out-of-cone dep host effects, diag={ident_diag:?}"
+            );
+
+            // Now import `DepPkg.BadInCone` in root -> MUST fail with rich 1-line diagnostic.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport DepPkg.BadInCone\ndef rootVal : Nat := usedVal\n",
+            )?;
+            git_commit_all(&proj, "import_bad_in_cone")?;
+            let head_sha = git_rev_head(&proj)?;
+
+            let bad_cone =
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                bad_cone.get(0),
+            )
+            .expect_err("in-cone offending dep file must fail");
+            assert_eq!(
+                err.format_diag(),
+                "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=true, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+
+            let base_bad_err = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &head_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect_err("base key must reject in-cone offending dep file");
+            assert_eq!(
+                base_bad_err,
+                "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=true, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+
+            let (ident_bad_res, ident_bad_diag) = statement_inputs_identical_with_policy_and_diag(
+                &store, &proj, &proj, &head_sha, &cfg, &policy,
+            );
+            assert_eq!(ident_bad_res, Some(false));
+            assert_eq!(
+                ident_bad_diag.as_deref(),
+                Some(
+                    "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=true, first_offending_file=DepPkg/BadInCone.lean)"
+                )
+            );
+
+            // Dirtying the dep checkout flips `pinned=false` in the diagnostic.
+            fs::write(dep_dir.join("DepPkg/DirtyMarker.lean"), "def dirty := 0\n")?;
+            crate::module_builder::reset_lake_inputs_tag_memo();
+            let dirty_err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                bad_cone.get(0),
+            )
+            .expect_err("dirty in-cone offending dep file must fail");
+            assert_eq!(
+                dirty_err.format_diag(),
+                "dep_pkg_elab_host_effects(dep=dep_pkg, pinned=false, first_offending_file=DepPkg/BadInCone.lean)"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v3_part1_untrusted_mode_fails_closed_on_out_of_cone_dep_file() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_untrusted",
+            &[
+                ("DepPkg/Used.lean", "def usedVal : Nat := 1\n"),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            cfg.is_untrusted = true;
+            let policy = StatementPolicy::at_for_mode(&proj, &base_sha, true);
+
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone.get(0).is_err(),
+                "untrusted mode must always fall back to full scan"
+            );
+            assert_eq!(dep_cone_digest(cone.get(0).ok()), "full_scan");
+
+            let err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                cone.get(0),
+            )
+            .expect_err("untrusted mode must catch out-of-cone dep #eval");
+            assert_eq!(err.first_offending_file, "DepPkg/UnusedEval.lean");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v3_part1_precompile_plugins_and_unresolved_imports_fail_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, dep_dir, base_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_failclosed",
+            &[
+                ("DepPkg/Used.lean", "def usedVal : Nat := 1\n"),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let policy = StatementPolicy::at(&proj, &base_sha);
+
+            // 1. Package-level `precompileModules = true` -> full scan catches out-of-cone file.
+            let mut cfg_pkg_pre = base_cfg.clone();
+            cfg_pkg_pre.dep_pkgs[0].precompile_modules = true;
+            let cone_pkg_pre = compute_dep_import_cone(
+                &cfg_pkg_pre,
+                RootImportSeedSource::WorktreeAt(&proj),
+                None,
+            );
+            assert!(cone_pkg_pre.get(0).is_err());
+            let err_pre = scan_dep_package_elab_host_effects(
+                &cfg_pkg_pre,
+                &cfg_pkg_pre.dep_pkgs[0],
+                Some(&policy),
+                cone_pkg_pre.get(0),
+            )
+            .expect_err("precompileModules dep must fail closed to full scan");
+            assert_eq!(err_pre.first_offending_file, "DepPkg/UnusedEval.lean");
+
+            // 2. Lib-level `precompileModules = Some(true)` -> full scan.
+            let mut cfg_lib_pre = base_cfg.clone();
+            cfg_lib_pre.dep_pkgs[0].libs[0].precompile_modules = Some(true);
+            let cone_lib_pre = compute_dep_import_cone(
+                &cfg_lib_pre,
+                RootImportSeedSource::WorktreeAt(&proj),
+                None,
+            );
+            assert!(cone_lib_pre.get(0).is_err());
+
+            // 3. Non-empty `extern_libs` -> full scan.
+            let mut cfg_ext = base_cfg.clone();
+            cfg_ext.dep_pkgs[0]
+                .extern_libs
+                .push(crate::module_builder::ExternLibConfig {
+                    name: "libplug".to_string(),
+                    static_artifact_path: None,
+                    static_artifact_blake3: None,
+                    is_dynamic_recipe: false,
+                });
+            let cone_ext =
+                compute_dep_import_cone(&cfg_ext, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(cone_ext.get(0).is_err());
+
+            // 4. Corrupt `.olean` on in-cone dep module -> fail closed to full scan.
+            let bad_olean = dep_dir.join(".lake/build/lib/lean/DepPkg/Used.olean");
+            fs::create_dir_all(bad_olean.parent().unwrap())?;
+            fs::write(&bad_olean, b"corrupt-olean-bytes")?;
+            let cone_corrupt =
+                compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_corrupt.get(0).is_err(),
+                "corrupt imported dep .olean must fail closed to full scan"
+            );
+            fs::remove_dir_all(dep_dir.join(".lake"))?;
+
+            // 5. Unresolved import in root -> fail closed to full scan.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport NonExistentDep.Ghost\ndef rootVal : Nat := usedVal\n",
+            )?;
+            let cone_unres =
+                compute_dep_import_cone(&base_cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert!(
+                cone_unres.get(0).is_err(),
+                "unresolved import must fail closed to full scan"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v3_part1_base_cache_key_binds_cone_digest_and_uses_base_git_tree() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj, _dep_dir, base1_sha) = setup_v3_cone_dep_workspace(
+            "v3_p1_cachekey",
+            &[
+                ("DepPkg/Used.lean", "def usedVal : Nat := 1\n"),
+                ("DepPkg/PureExtra.lean", "def extraVal : Nat := 2\n"),
+                (
+                    "DepPkg/UnusedEval.lean",
+                    "import Lean\n#eval IO.println \"out-of-cone\"\n",
+                ),
+            ],
+            "import DepPkg.Used\ndef rootVal : Nat := usedVal\n",
+        )?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let policy = StatementPolicy::at(&proj, &base1_sha);
+
+            let key_base1 = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base1_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect("base1 cache key must succeed");
+
+            let tree1 = git_rev_parse_tree(&proj, &base1_sha)?;
+            let cone1 = compute_dep_import_cone(
+                &cfg,
+                RootImportSeedSource::GitTree {
+                    repo: &proj,
+                    tree_oid: &tree1,
+                },
+                None,
+            );
+            let dig1 = dep_cone_digest(cone1.get(0).ok());
+            assert!(dig1.starts_with("cone:"), "expected cone digest, got {dig1}");
+
+            // Commit base2 importing an additional pure dep module `DepPkg.PureExtra`.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport DepPkg.PureExtra\ndef rootVal : Nat := usedVal + extraVal\n",
+            )?;
+            git_commit_all(&proj, "base2_more_imports")?;
+            let base2_sha = git_rev_head(&proj)?;
+
+            let tree2 = git_rev_parse_tree(&proj, &base2_sha)?;
+            let cone2 = compute_dep_import_cone(
+                &cfg,
+                RootImportSeedSource::GitTree {
+                    repo: &proj,
+                    tree_oid: &tree2,
+                },
+                None,
+            );
+            let dig2 = dep_cone_digest(cone2.get(0).ok());
+            assert!(dig2.starts_with("cone:"));
+            assert_ne!(
+                dig1, dig2,
+                "cone digest must rotate when imported dep module set changes"
+            );
+            assert_ne!(
+                dig1, "full_scan",
+                "cone digest must be distinct from full_scan"
+            );
+
+            let key_base2 = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base2_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect("base2 cache key must succeed");
+            assert_ne!(key_base1, key_base2);
+
+            // Modify HEAD working tree to import out-of-cone offending `DepPkg.UnusedEval`.
+            // `base1`'s cache key MUST still read `base1`'s GitTree (ignoring HEAD's edit!) and
+            // match `key_base1` identically, while WorktreeAt(&proj) catches `UnusedEval.lean`.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepPkg.Used\nimport DepPkg.UnusedEval\ndef rootVal : Nat := usedVal\n",
+            )?;
+            let key_base1_after_head_edit = base_statement_cache_action_key_with_policy_and_diag(
+                &proj,
+                &base1_sha,
+                Path::new(""),
+                None,
+                &cfg,
+                &policy,
+            )
+            .expect("base1 cache key must derive imports from base1 git tree, not HEAD worktree");
+            assert_eq!(key_base1, key_base1_after_head_edit);
+
+            let head_cone =
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let head_err = scan_dep_package_elab_host_effects(
+                &cfg,
+                &cfg.dep_pkgs[0],
+                Some(&policy),
+                head_cone.get(0),
+            )
+            .expect_err("HEAD worktree cone must catch newly imported DepPkg/UnusedEval.lean");
+            assert_eq!(head_err.first_offending_file, "DepPkg/UnusedEval.lean");
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Two path deps (`dep_a` with `DepA.*`, `dep_b` with `DepB.*`), each with one in-cone pure
+    /// module and one out-of-cone offending module, plus a root `P` lib importing both.
+    fn setup_v4_two_dep_workspace(label: &str) -> Result<(PathBuf, PathBuf)> {
+        let dir = make_temp_test_dir(label);
+        let proj = dir.join("proj");
+        let tc = include_str!("../../../lean/lean-toolchain");
+        let bad = "import Lean\n#eval IO.println \"out-of-cone\"\n";
+        for (pkg, lib) in [("dep_a", "DepA"), ("dep_b", "DepB")] {
+            let root = proj.join(".lake/packages").join(pkg);
+            fs::create_dir_all(root.join(lib))?;
+            fs::write(root.join("lean-toolchain"), tc)?;
+            fs::write(
+                root.join("lakefile.toml"),
+                format!(
+                    "name = \"{pkg}\"\n[[lean_lib]]\nname = \"{lib}\"\nglobs = [\"{lib}.+\"]\n"
+                ),
+            )?;
+            fs::write(root.join(lib).join("Used.lean"), "def usedVal : Nat := 1\n")?;
+            fs::write(root.join(lib).join("UnusedEval.lean"), bad)?;
+        }
+        fs::create_dir_all(proj.join("P"))?;
+        fs::write(proj.join("lean-toolchain"), tc)?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            "name = \"fixture\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep_a\"\npath = \".lake/packages/dep_a\"\n[[require]]\nname = \"dep_b\"\npath = \".lake/packages/dep_b\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.2.0",
+                "packagesDir": ".lake/packages",
+                "name": "fixture",
+                "packages": [
+                    { "type": "path", "name": "dep_a", "dir": ".lake/packages/dep_a", "configFile": "lakefile.toml", "inherited": false },
+                    { "type": "path", "name": "dep_b", "dir": ".lake/packages/dep_b", "configFile": "lakefile.toml", "inherited": false }
+                ]
+            })
+            .to_string(),
+        )?;
+        fs::write(
+            proj.join("P/Lib.lean"),
+            "import DepA.Used\nimport DepB.Used\ndef rootVal : Nat := 0\n",
+        )?;
+        Ok((dir, proj))
+    }
+
+    /// Restores an env var on drop (callers hold `env_test_lock`).
+    struct V4EnvVar {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl V4EnvVar {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for V4EnvVar {
+        fn drop(&mut self) {
+            match self.prev.take() {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn v4_dep_idx(cfg: &crate::module_builder::ProjectConfig, name: &str) -> usize {
+        cfg.dep_pkgs
+            .iter()
+            .position(|d| d.name == name)
+            .unwrap_or_else(|| panic!("dep {name} missing from cfg"))
+    }
+
+    fn v4_lib(name: &str, glob: &str, precompile: Option<bool>) -> crate::module_builder::LeanLibConfig {
+        crate::module_builder::LeanLibConfig {
+            name: name.to_string(),
+            src_dir: None,
+            roots: vec![name.to_string()],
+            globs: vec![crate::module_builder::GlobSpec::Submodules(glob.to_string())],
+            more_lean_args: Vec::new(),
+            weak_lean_args: Vec::new(),
+            lean_options: Default::default(),
+            precompile_modules: precompile,
+            platform_independent: None,
+            default_facets: Vec::new(),
+            is_default_target: false,
+            needs: Vec::new(),
+            custom_target_needs: Vec::new(),
+            unsupported: None,
+            native_unsupported: None,
+            link_unsupported: None,
+        }
+    }
+
+    #[test]
+    fn test_v4_unimported_precompile_exe_or_lib_keeps_cone_in_cone_lib_fails_closed() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_precompile_scope")?;
+        let run = || -> Result<()> {
+            let base_cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let a = v4_dep_idx(&base_cfg, "dep_a");
+            let src = RootImportSeedSource::WorktreeAt(&proj);
+            assert!(compute_dep_import_cone(&base_cfg, src, None).get(a).is_ok());
+
+            // 1. An unimported `lean_exe` (Mathlib's `Cache`) with plugin args and an unimported
+            //    `lean_lib` with `precompileModules = true` must NOT collapse dep_a's cone.
+            let mut cfg = base_cfg.clone();
+            cfg.dep_pkgs[a].exes.push(crate::module_builder::LeanExeConfig {
+                name: "cache".to_string(),
+                exe_name: None,
+                src_dir: None,
+                root: "Cache.Main".to_string(),
+                support_interpreter: false,
+                more_lean_args: vec!["--load-dynlib=libcache.so".to_string()],
+                weak_lean_args: Vec::new(),
+                lean_options: Default::default(),
+                platform_independent: None,
+                is_default_target: false,
+                needs: Vec::new(),
+                custom_target_needs: Vec::new(),
+                unsupported: None,
+                native_unsupported: None,
+                link_unsupported: None,
+            });
+            cfg.dep_pkgs[a].libs.push(v4_lib("Cache", "Cache", Some(true)));
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let map = cone
+                .get(a)
+                .map_err(|r| anyhow::anyhow!("unimported precompile exe/lib collapsed cone: {r}"))?;
+            assert_eq!(map.len(), 1, "only DepA.Used is in cone");
+            assert!(scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[a], None, Ok(map)).is_ok());
+
+            // 2. An in-cone `lean_lib` with `precompileModules = true` fails closed, naming it.
+            let mut cfg_in = base_cfg.clone();
+            cfg_in.dep_pkgs[a].libs[0].precompile_modules = Some(true);
+            let cone_in =
+                compute_dep_import_cone(&cfg_in, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(
+                cone_in.get(a).err(),
+                Some("dep_precompile_or_plugin(dep_a,lib:DepA)")
+            );
+            // ...while unrelated dep_b keeps its cone.
+            assert!(cone_in.get(v4_dep_idx(&cfg_in, "dep_b")).is_ok());
+
+            // 3. Package-wide `precompileModules` still fails closed regardless of cone.
+            let mut cfg_pkg = base_cfg.clone();
+            cfg_pkg.dep_pkgs[a].precompile_modules = true;
+            let cone_pkg =
+                compute_dep_import_cone(&cfg_pkg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(
+                cone_pkg.get(a).err(),
+                Some("dep_precompile_or_plugin(dep_a,package:precompileModules)")
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_format_diag_includes_cone_fallback_reason() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_fallback_diag")?;
+        let run = || -> Result<()> {
+            let mut cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let a = v4_dep_idx(&cfg, "dep_a");
+            cfg.dep_pkgs[a].libs[0].precompile_modules = Some(true);
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            let err = scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[a], None, cone.get(a))
+                .expect_err("full-scan fallback must catch out-of-cone DepA/UnusedEval.lean");
+            assert_eq!(
+                err.format_diag(),
+                "dep_pkg_elab_host_effects(dep=dep_a, pinned=false, first_offending_file=DepA/UnusedEval.lean, cone_fallback_reason=dep_precompile_or_plugin(dep_a,lib:DepA))"
+            );
+
+            // Unresolved root import: every dep falls back with the importer named.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport Ghost.Missing\ndef rootVal : Nat := 0\n",
+            )?;
+            let cfg2 = crate::module_builder::resolve_project_config(&proj)?;
+            let cone2 = compute_dep_import_cone(&cfg2, RootImportSeedSource::WorktreeAt(&proj), None);
+            for i in 0..cfg2.dep_pkgs.len() {
+                assert_eq!(
+                    cone2.get(i).err(),
+                    Some("unresolved_import(Ghost.Missing,from=P/Lib.lean)")
+                );
+            }
+            let b = v4_dep_idx(&cfg2, "dep_b");
+            let err_b =
+                scan_dep_package_elab_host_effects(&cfg2, &cfg2.dep_pkgs[b], None, cone2.get(b))
+                    .expect_err("unresolved import must fail closed for dep_b too");
+            assert!(err_b
+                .format_diag()
+                .ends_with("cone_fallback_reason=unresolved_import(Ghost.Missing,from=P/Lib.lean))"));
+
+            // In-cone violation (no fallback): no `cone_fallback_reason` field.
+            let in_cone = DepHostEffectViolation {
+                dep_name: "d".to_string(),
+                pinned: true,
+                first_offending_file: "D/X.lean".to_string(),
+                cone_fallback_reason: None,
+            };
+            assert_eq!(
+                in_cone.format_diag(),
+                "dep_pkg_elab_host_effects(dep=d, pinned=true, first_offending_file=D/X.lean)"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_per_dep_isolation_one_dep_failure_keeps_other_cone() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_isolation")?;
+        let run = || -> Result<()> {
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let a = v4_dep_idx(&cfg, "dep_a");
+            let b = v4_dep_idx(&cfg, "dep_b");
+            let dep_a_root = cfg.dep_pkgs[a].pkg_root.clone();
+
+            // Corrupt `.olean` for in-cone `DepA.Used`: only dep_a degrades.
+            let bad_olean = dep_a_root.join(".lake/build/lib/lean/DepA/Used.olean");
+            fs::create_dir_all(bad_olean.parent().unwrap())?;
+            fs::write(&bad_olean, b"corrupt-olean-bytes")?;
+            let cone = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(cone.get(a).err(), Some("dep_olean_read_err(DepA.Used)"));
+            let map_b = cone
+                .get(b)
+                .map_err(|r| anyhow::anyhow!("dep_a failure nuked dep_b cone: {r}"))?;
+            assert_eq!(map_b.len(), 1);
+            assert!(scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[b], None, Ok(map_b)).is_ok());
+            // dep_a still fails closed: its full scan catches the out-of-cone offender.
+            let err_a = scan_dep_package_elab_host_effects(&cfg, &cfg.dep_pkgs[a], None, cone.get(a))
+                .expect_err("degraded dep_a must be fully scanned");
+            assert_eq!(err_a.first_offending_file, "DepA/UnusedEval.lean");
+
+            // `.olean` without any source (`dep_missing_src`): only dep_a degrades, and the
+            // module's `.olean` imports are still traversed.
+            fs::remove_dir_all(dep_a_root.join(".lake"))?;
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport DepA.Ghost\nimport DepB.Used\ndef rootVal : Nat := 0\n",
+            )?;
+            let ghost_olean = dep_a_root.join(".lake/build/lib/lean/DepA/Ghost.olean");
+            fs::create_dir_all(ghost_olean.parent().unwrap())?;
+            fs::write(&ghost_olean, b"corrupt-olean-bytes")?;
+            let cone2 = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            // Neither source nor readable `.olean`: imports unknown -> global fail-closed.
+            assert_eq!(cone2.get(a).err(), Some("dep_olean_read_err(DepA.Ghost)"));
+            assert_eq!(
+                cone2.get(b).err(),
+                Some("dep_olean_read_err(DepA.Ghost)"),
+                "a dep module with unknown imports must fail closed for every dep"
+            );
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_root_seed_tolerates_excluded_and_custom_src_dir_and_non_lean_entries() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (dir, proj) = setup_v4_two_dep_workspace("v4_root_seed")?;
+        let run = || -> Result<()> {
+            // A broken (header-error) and a ghost-importing test fixture under `[project] exclude`,
+            // plus non-`.lean` files: none may poison the cone.
+            fs::create_dir_all(proj.join("tests/fixtures"))?;
+            fs::write(proj.join("tests/fixtures/Broken.lean"), "import\n")?;
+            fs::write(
+                proj.join("tests/fixtures/Ghost.lean"),
+                "import Ghost.Missing\n",
+            )?;
+            fs::write(proj.join("README.md"), "not lean\n")?;
+            fs::write(proj.join(".gitignore"), ".lake/\n")?;
+            git_init_and_commit(&proj, "base")?;
+            let cfg = crate::module_builder::resolve_project_config(&proj)?;
+            let tree = git_rev_parse_tree(&proj, "HEAD")?;
+
+            // Without excludes the fixtures fail closed.
+            let _no_ex = V4EnvVar::unset(crate::splitter::EXCLUDE_ENV);
+            let _no_root = V4EnvVar::unset(crate::splitter::EXCLUDE_ROOT_ENV);
+            let c = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(c.get(0).err(), Some("root_seed_header_err(tests/fixtures/Broken.lean)"));
+            let g = compute_dep_import_cone(
+                &cfg,
+                RootImportSeedSource::GitTree { repo: &proj, tree_oid: &tree },
+                None,
+            );
+            assert_eq!(g.get(0).err(), Some("root_seed_header_err(tests/fixtures/Broken.lean)"));
+            drop(_no_ex);
+
+            // With `[project] exclude = ["tests/**"]` both seed sources keep both cones.
+            let _ex = V4EnvVar::set(crate::splitter::EXCLUDE_ENV, "tests/**");
+            for cone in [
+                compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None),
+                compute_dep_import_cone(
+                    &cfg,
+                    RootImportSeedSource::GitTree { repo: &proj, tree_oid: &tree },
+                    None,
+                ),
+            ] {
+                for i in 0..cfg.dep_pkgs.len() {
+                    let m = cone
+                        .get(i)
+                        .map_err(|r| anyhow::anyhow!("excluded fixture poisoned cone: {r}"))?;
+                    assert_eq!(m.len(), 1);
+                }
+            }
+
+            // A non-excluded root module importing an excluded one still follows its imports
+            // (fail closed on the broken one).
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport tests.fixtures.Broken\ndef rootVal : Nat := 0\n",
+            )?;
+            let c3 = compute_dep_import_cone(&cfg, RootImportSeedSource::WorktreeAt(&proj), None);
+            assert_eq!(c3.get(0).err(), Some("root_seed_header_err(tests/fixtures/Broken.lean)"));
+            drop(_ex);
+            fs::remove_dir_all(proj.join("tests"))?;
+
+            // Root lib under a custom `srcDir`: importing it never triggers `unresolved_import`.
+            fs::write(
+                proj.join("P/Lib.lean"),
+                "import DepA.Used\nimport Extra.Mod\ndef rootVal : Nat := 0\n",
+            )?;
+            fs::create_dir_all(proj.join("src/extra/Extra"))?;
+            fs::write(proj.join("src/extra/Extra/Mod.lean"), "import DepB.Used\n")?;
+            let mut cfg_sd = crate::module_builder::resolve_project_config(&proj)?;
+            let mut extra = v4_lib("Extra", "Extra", None);
+            extra.src_dir = Some(PathBuf::from("src/extra"));
+            cfg_sd.root_pkg.libs.push(extra);
+            let c4 = compute_dep_import_cone(&cfg_sd, RootImportSeedSource::WorktreeAt(&proj), None);
+            for i in 0..cfg_sd.dep_pkgs.len() {
+                assert!(c4.get(i).is_ok(), "custom srcDir root module: {:?}", c4.get(i).err());
+            }
+            Ok(())
+        };
+        let res = run();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn test_v4_native_build_timeout_fails_fast_without_mislabel() {
+        let timed_out = anyhow::Error::new(crate::module_builder::CommandTimedOut {
+            timeout: std::time::Duration::from_secs(300),
+        })
+        .context(crate::module_builder::ModuleCompileTimedOut {
+            module: "Mathlib.Big".to_string(),
+            module_timeout_secs: 300,
+        })
+        .context("native scheduler failed");
+        let msg = native_build_timeout_fail_fast_message(&timed_out, "baseline_build")
+            .expect("typed timeout must fail fast");
+        assert!(msg.contains("module `Mathlib.Big` timed out (module_timeout_secs=300)"), "{msg}");
+        assert!(!format!("{timed_out:#}").contains("Failed to invoke"));
+        assert!(format!("{timed_out:#}").contains("`lean` command timed out after 300000ms"));
+
+        let real_failure = anyhow::anyhow!("Native Lean compilation failed for module `X`")
+            .context("native scheduler failed");
+        assert!(native_build_timeout_fail_fast_message(&real_failure, "head_build").is_none());
+    }
+
+    /// v5 overlay fixture: a committed repo (the "worktree") plus a `git clone` of its HEAD
+    /// (the "HEAD snapshot", symlinks materialized as symlinks, `.git` removed).
+    /// `Contracts/S/deps/dep/remappings.txt -> ../../elsewhere.txt` is a tracked in-repo symlink.
+    struct V5OverlayFixture {
+        dir: PathBuf,
+        repo: PathBuf,
+        snap: PathBuf,
+    }
+
+    impl V5OverlayFixture {
+        const LINK: &'static str = "Contracts/S/deps/dep/remappings.txt";
+
+        fn new(label: &str, extra: impl FnOnce(&Path) -> Result<()>) -> Result<Self> {
+            use std::os::unix::fs::symlink;
+            let dir = make_temp_test_dir(label);
+            let repo = dir.join("repo");
+            fs::create_dir_all(repo.join("Contracts/S/deps/dep"))?;
+            fs::write(repo.join("Contracts/S/elsewhere.txt"), "ds-test/=lib/ds-test/\n")?;
+            fs::write(repo.join("Contracts/S/other.txt"), "other/=lib/other/\n")?;
+            fs::write(repo.join("Main.lean"), "def main : IO Unit := pure ()\n")?;
+            symlink("../../elsewhere.txt", repo.join(Self::LINK))?;
+            extra(&repo)?;
+            git_init_and_commit(&repo, "base")?;
+            let snap = dir.join("snap");
+            assert!(Command::new("git")
+                .args(["clone", "-q", "-c", "core.symlinks=true"])
+                .arg(&repo)
+                .arg(&snap)
+                .status()?
+                .success());
+            fs::remove_dir_all(snap.join(".git"))?;
+            Ok(Self { dir, repo, snap })
+        }
+
+        fn overlay(&self) -> Result<()> {
+            overlay_statement_sources(&self.repo, &self.snap)
+        }
+    }
+
+    impl Drop for V5OverlayFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn v5_err_contains(res: Result<()>, needle: &str) {
+        let err = res.expect_err("overlay must fail closed");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(needle), "expected `{needle}` in: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_preserves_tracked_in_repo_fixture_symlink() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_ok", |_| Ok(()))?;
+        // An ordinary edit elsewhere is still overlaid.
+        fs::write(fx.repo.join("Main.lean"), "def main : IO Unit := pure () -- edited\n")?;
+        fx.overlay()?;
+        let target = fx.snap.join(V5OverlayFixture::LINK);
+        assert!(fs::symlink_metadata(&target)?.file_type().is_symlink());
+        assert_eq!(fs::read_link(&target)?, PathBuf::from("../../elsewhere.txt"));
+        assert_eq!(fs::read_to_string(&target)?, "ds-test/=lib/ds-test/\n");
+        assert!(fs::read_to_string(fx.snap.join("Main.lean"))?.contains("edited"));
+        // Idempotent.
+        fx.overlay()?;
+        assert_eq!(fs::read_link(&target)?, PathBuf::from("../../elsewhere.txt"));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_symlinked_lean_or_lake_inputs_fail_closed() -> Result<()> {
+        for name in ["Foo.lean", "lakefile.lean", "lean-toolchain", "lake-manifest.json"] {
+            let fx = V5OverlayFixture::new("v5_lean_input", |repo| {
+                fs::write(repo.join("real_input"), "x\n")?;
+                std::os::unix::fs::symlink("real_input", repo.join(name))?;
+                Ok(())
+            })?;
+            assert!(fs::symlink_metadata(fx.snap.join(name))?.file_type().is_symlink());
+            v5_err_contains(fx.overlay(), "symlinked Lean/Lake build inputs");
+        }
+        for (rel, expect) in [
+            ("A/B.lean", true),
+            ("lakefile.toml", true),
+            ("pkg/lean-toolchain", true),
+            (".lake/packages/x/y.txt", true),
+            ("remappings.txt", false),
+            ("lean.txt", false),
+            ("Contracts/lakefile", false),
+        ] {
+            assert_eq!(statement_snapshot_rel_is_lean_build_input(Path::new(rel)), expect, "{rel}");
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_symlinked_parent_dir_fails_closed_writes_nothing_outside() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_parent", |repo| {
+            fs::create_dir_all(repo.join("Contracts/link"))?;
+            fs::write(repo.join("Contracts/link/x.txt"), "head\n")?;
+            Ok(())
+        })?;
+        // The snapshot's parent directory is a symlink escaping the snapshot.
+        let outside = fx.dir.join("outside");
+        fs::create_dir_all(&outside)?;
+        fs::remove_dir_all(fx.snap.join("Contracts/link"))?;
+        std::os::unix::fs::symlink(&outside, fx.snap.join("Contracts/link"))?;
+        fs::write(fx.repo.join("Contracts/link/x.txt"), "edited\n")?;
+        v5_err_contains(fx.overlay(), "Symlink in statement snapshot output path");
+        assert!(!outside.join("x.txt").exists(), "overlay wrote through a symlinked parent");
+
+        // Relative `..` parent symlink: also rejected before any write.
+        fs::remove_file(fx.snap.join("Contracts/link"))?;
+        std::os::unix::fs::symlink("..", fx.snap.join("Contracts/link"))?;
+        v5_err_contains(fx.overlay(), "Symlink in statement snapshot output path");
+        assert!(!fx.snap.join("x.txt").exists());
+
+        // Direct helper semantics: parents only, leaf exempt.
+        let leaf = fx.snap.join(V5OverlayFixture::LINK);
+        ensure_statement_snapshot_parents(&fx.snap, &leaf)?;
+        assert!(ensure_statement_snapshot_path(&fx.snap, &leaf).is_err());
+        assert!(ensure_statement_snapshot_parents(&fx.snap, &fx.snap.join("Contracts/link/x.txt")).is_err());
+        assert!(ensure_statement_snapshot_parents(&fx.snap, &fx.snap).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_retargeted_symlink_fails_closed() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_retarget", |_| Ok(()))?;
+        let link = fx.repo.join(V5OverlayFixture::LINK);
+        fs::remove_file(&link)?;
+        std::os::unix::fs::symlink("../../other.txt", &link)?;
+        v5_err_contains(fx.overlay(), "retargeted relative to HEAD");
+        assert_eq!(
+            fs::read_link(fx.snap.join(V5OverlayFixture::LINK))?,
+            PathBuf::from("../../elsewhere.txt")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_untracked_symlink_fails_closed() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_untracked", |_| Ok(()))?;
+        std::os::unix::fs::symlink("elsewhere.txt", fx.repo.join("Contracts/S/new_link.txt"))?;
+        v5_err_contains(fx.overlay(), "not a symlink in the HEAD snapshot");
+        assert!(fs::symlink_metadata(fx.snap.join("Contracts/S/new_link.txt")).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_escaping_or_dangling_symlink_fails_closed() -> Result<()> {
+        let outside = std::env::temp_dir().join(format!(
+            "turbo_v5_outside_{}_{}",
+            std::process::id(),
+            pack::next_tmp_id()
+        ));
+        fs::write(&outside, "secret\n")?;
+        let outside_for_fixture = outside.clone();
+        let fx = V5OverlayFixture::new("v5_escape", move |repo| {
+            std::os::unix::fs::symlink(&outside_for_fixture, repo.join("escape.txt"))?;
+            Ok(())
+        })?;
+        v5_err_contains(fx.overlay(), "dangling or escapes the snapshot");
+        let _ = fs::remove_file(&outside);
+
+        let fx2 = V5OverlayFixture::new("v5_dangling", |repo| {
+            std::os::unix::fs::symlink("does/not/exist.txt", repo.join("dangling.txt"))?;
+            Ok(())
+        })?;
+        v5_err_contains(fx2.overlay(), "dangling or escapes the snapshot");
+
+        // In-repo `..` hop that escapes the snapshot root.
+        let fx3 = V5OverlayFixture::new("v5_dotdot", |repo| {
+            std::os::unix::fs::symlink("../../../../../../../../etc/hostname", repo.join("up.txt"))?;
+            Ok(())
+        })?;
+        v5_err_contains(fx3.overlay(), "dangling or escapes the snapshot");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_head_deleted_symlink_unlinked_without_following() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_deleted", |_| Ok(()))?;
+        fs::remove_file(fx.repo.join(V5OverlayFixture::LINK))?;
+        fs::remove_file(fx.repo.join("Contracts/S/other.txt"))?;
+        fx.overlay()?;
+        assert!(fs::symlink_metadata(fx.snap.join(V5OverlayFixture::LINK)).is_err());
+        assert!(!fx.snap.join("Contracts/S/other.txt").exists());
+        // The symlink's referent was not followed/removed.
+        assert_eq!(
+            fs::read_to_string(fx.snap.join("Contracts/S/elsewhere.txt"))?,
+            "ds-test/=lib/ds-test/\n"
+        );
+        // A deletion whose snapshot target is a directory fails closed.
+        fs::create_dir_all(fx.snap.join("Contracts/S/other.txt"))?;
+        v5_err_contains(fx.overlay(), "deletion target is a directory");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_v5_overlay_regular_file_replacing_head_symlink_fails_closed() -> Result<()> {
+        let fx = V5OverlayFixture::new("v5_replace", |_| Ok(()))?;
+        let link = fx.repo.join(V5OverlayFixture::LINK);
+        fs::remove_file(&link)?;
+        fs::write(&link, "evil/=lib/evil/\n")?;
+        v5_err_contains(fx.overlay(), "Symlink in statement snapshot output path");
+        // Never wrote through the HEAD symlink.
+        assert_eq!(
+            fs::read_to_string(fx.snap.join("Contracts/S/elsewhere.txt"))?,
+            "ds-test/=lib/ds-test/\n"
+        );
+        assert!(fs::symlink_metadata(fx.snap.join(V5OverlayFixture::LINK))?
+            .file_type()
+            .is_symlink());
+        Ok(())
     }
 }

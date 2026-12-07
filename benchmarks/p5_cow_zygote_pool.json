@@ -1,0 +1,81 @@
+{
+  "benchmark": "p5_cow_zygote_pool",
+  "host_arch": "x86_64",
+  "host_os": "linux",
+  "phase": "Phase 5 Lane 2: Shared-RAM Copy-on-Write Multi-Agent Zygote Pool over MCP",
+  "scenarios": {
+    "n4": {
+      "base_label": "429e1c84700a77ab5ffddcca069d07874dfae357bd9b4b43beaf5650fc30aac1",
+      "bases": 1,
+      "forks": 4,
+      "isolation_verified": true,
+      "latency_ms": {
+        "concurrent_pool_stats_ms": 26.019,
+        "daemon_stats_p50_ms": 9.676,
+        "daemon_stats_p95_ms": 15.303,
+        "passed": true,
+        "target_p95_ms": 100.0,
+        "warm_all_p50_ms": 3.095,
+        "warm_all_p95_ms": 14.393,
+        "warm_fresh_edit_p50_ms": 13.076,
+        "warm_fresh_edit_p95_ms": 15.089
+      },
+      "shared_daemon_pid": 3292451,
+      "smaps_rollup_bytes": {
+        "avg_fork_delta_bytes": 6609920,
+        "base_private_dirty_bytes": 2584576,
+        "base_pss_bytes": 392791040,
+        "base_rss_bytes": 487735296,
+        "base_shared_clean_bytes": 82669568,
+        "cow_bound_bytes": 591301223,
+        "private_rss_bytes": 393113600,
+        "ram_savings_vs_unshared_pct": 73.4,
+        "shared_rss_bytes": 125133824,
+        "sum_fork_delta_bytes": 26439680,
+        "total_private_dirty_bytes": 28041216,
+        "total_pss_bytes": 518247424,
+        "total_shared_clean_bytes": 410910720,
+        "unshared_n_workers_est_bytes": 1950941184,
+        "within_cow_bound": true
+      },
+      "worktrees": 4
+    },
+    "n8": {
+      "base_label": "429e1c84700a77ab5ffddcca069d07874dfae357bd9b4b43beaf5650fc30aac1",
+      "bases": 1,
+      "forks": 8,
+      "isolation_verified": true,
+      "latency_ms": {
+        "concurrent_pool_stats_ms": 79.307,
+        "daemon_stats_p50_ms": 9.333,
+        "daemon_stats_p95_ms": 14.503,
+        "passed": true,
+        "target_p95_ms": 100.0,
+        "warm_all_p50_ms": 3.163,
+        "warm_all_p95_ms": 13.765,
+        "warm_fresh_edit_p50_ms": 11.545,
+        "warm_fresh_edit_p95_ms": 14.856
+      },
+      "shared_daemon_pid": 3292451,
+      "smaps_rollup_bytes": {
+        "avg_fork_delta_bytes": 6417408,
+        "base_private_dirty_bytes": 2576384,
+        "base_pss_bytes": 199649280,
+        "base_rss_bytes": 487710720,
+        "base_shared_clean_bytes": 444112896,
+        "cow_bound_bytes": 619907482,
+        "private_rss_bytes": 56537088,
+        "ram_savings_vs_unshared_pct": 91.0,
+        "shared_rss_bytes": 296339456,
+        "sum_fork_delta_bytes": 51339264,
+        "total_private_dirty_bytes": 53325824,
+        "total_pss_bytes": 352876544,
+        "total_shared_clean_bytes": 1100304384,
+        "unshared_n_workers_est_bytes": 3901685760,
+        "within_cow_bound": true
+      },
+      "worktrees": 8
+    }
+  },
+  "toolchain": "leanprover/lean4:v4.36.0"
+}

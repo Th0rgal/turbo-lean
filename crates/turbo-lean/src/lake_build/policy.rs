@@ -74,11 +74,11 @@ pub(crate) fn scrape_csimp_theorems(src: &str) -> Vec<String> {
     scrape_csimp_theorems_for_module(None, src)
 }
 
-pub(crate) fn scrape_csimp_theorems_for_module(module: Option<&str>, src: &str) -> Vec<String> {
+pub(crate) fn scrape_raw_csimp_decls(src: &str) -> Vec<(String, bool)> {
     let comment_free = crate::splitter::strip_lean_comments(src);
     let clean = crate::splitter::strip_string_literals(&comment_free);
     let clean: &str = clean.as_ref();
-    let mut out = BTreeSet::new();
+    let mut out: BTreeSet<(String, bool)> = BTreeSet::new();
     let mut scopes: Vec<LeanScope> = Vec::new();
     let mut private_decls: HashSet<String> = HashSet::new();
     let mut pos = 0usize;
@@ -100,7 +100,7 @@ pub(crate) fn scrape_csimp_theorems_for_module(module: Option<&str>, src: &str) 
                 for name in clean[pos..line_end].split_whitespace() {
                     if let Some(full) = qualify_plain_name(&scopes, name) {
                         let is_priv = private_decls.contains(&full);
-                        out.insert(format_csimp_name(module, &full, is_priv));
+                        out.insert((full, is_priv));
                     }
                 }
                 pos = line_end;
@@ -109,7 +109,7 @@ pub(crate) fn scrape_csimp_theorems_for_module(module: Option<&str>, src: &str) 
                     if private {
                         private_decls.insert(full.clone());
                     }
-                    out.insert(format_csimp_name(module, &full, private));
+                    out.insert((full, private));
                 }
             }
             continue;
@@ -168,6 +168,18 @@ pub(crate) fn scrape_csimp_theorems_for_module(module: Option<&str>, src: &str) 
         }
     }
     out.into_iter().collect()
+}
+
+pub(crate) fn format_scraped_csimp_decls(module: Option<&str>, raw: &[(String, bool)]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for (full, is_priv) in raw {
+        out.insert(format_csimp_name(module, full, *is_priv));
+    }
+    out.into_iter().collect()
+}
+
+pub(crate) fn scrape_csimp_theorems_for_module(module: Option<&str>, src: &str) -> Vec<String> {
+    format_scraped_csimp_decls(module, &scrape_raw_csimp_decls(src))
 }
 
 /// Pop matching namespace/section frames for `end <ident>` (handling partial closes like
@@ -384,7 +396,7 @@ fn target_file_module_name(
     let candidates: [&Path; 2] = [tf, canon_tf.as_deref().unwrap_or(tf)];
     if let Some(cfg) = root_cfg {
         let src_base = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.src_dir);
-        let canon_src_base = src_base.canonicalize().ok();
+        let canon_src_base = crate::module_builder::canonicalize_dir_cached(&src_base);
         for base in [Some(src_base.as_path()), canon_src_base.as_deref()]
             .into_iter()
             .flatten()
@@ -451,11 +463,22 @@ fn collect_target_csimp_entries(
         if let Some(module_dots) = target_file_module_name(canon_dir, tf, root_cfg) {
             owned_modules.insert(module_dots.clone());
             visited.insert(module_dots.clone());
-            if let Some(src) = read_scrape_src(&mut src_memo, tf) {
+            if let Ok(an) = crate::module_builder::load_source_analysis_cached(tf) {
+                for t in format_scraped_csimp_decls(Some(&module_dots), &an.csimp_decls) {
+                    entries.push((module_dots.clone(), t));
+                }
+                if an.header.header_error.is_none() {
+                    worklist.extend(an.header.imports.iter().cloned());
+                }
+            } else if let Some(src) = read_scrape_src(&mut src_memo, tf) {
                 entries.extend(scrape_module_csimp_theorems(&module_dots, &src));
                 if let Some(hdr) = parse_header(&src) {
                     worklist.extend(hdr.imports);
                 }
+            }
+        } else if let Ok(an) = crate::module_builder::load_source_analysis_cached(tf) {
+            if an.header.header_error.is_none() {
+                worklist.extend(an.header.imports.iter().cloned());
             }
         } else if let Some(src) = read_scrape_src(&mut src_memo, tf) {
             if let Some(hdr) = parse_header(&src) {
@@ -471,6 +494,21 @@ fn collect_target_csimp_entries(
         let Some((owner, src_path)) = classify_module(canon_dir, root_cfg, &mod_name) else {
             continue;
         };
+        if let Ok(an) = crate::module_builder::load_source_analysis_cached(&src_path) {
+            match owner {
+                ModuleOwner::Project => {
+                    owned_modules.insert(mod_name.clone());
+                }
+                ModuleOwner::Dependency => {}
+            }
+            for t in format_scraped_csimp_decls(Some(&mod_name), &an.csimp_decls) {
+                entries.push((mod_name.clone(), t));
+            }
+            if an.header.header_error.is_none() {
+                worklist.extend(an.header.imports.iter().cloned());
+            }
+            continue;
+        }
         let Some(src) = read_scrape_src(&mut src_memo, &src_path) else {
             continue;
         };
@@ -545,7 +583,9 @@ fn read_scrape_src(memo: &mut HashMap<PathBuf, Option<String>>, path: &Path) -> 
     if let Some(hit) = memo.get(path) {
         return hit.clone();
     }
-    let read = fs::read_to_string(path).ok();
+    let read = super::read_source_text_and_blake3_cached(path)
+        .map(|(s, _)| s)
+        .or_else(|| fs::read_to_string(path).ok());
     memo.insert(path.to_path_buf(), read.clone());
     read
 }
@@ -792,7 +832,7 @@ attribute [csimp] late_priv
                 "nested_attr_eq".to_string(),
                 "pub_eq".to_string(),
             ],
-            "scraper must handle Lean 4.35 modifiers, stacked/nested attrs, binders/univs, partial end, and module-scoped private names"
+            "scraper must handle Lean 4.36 modifiers, stacked/nested attrs, binders/univs, partial end, and module-scoped private names"
         );
     }
 

@@ -84,7 +84,7 @@ impl Fixture {
         let staging = Path::new("/dev/shm").join(format!("turbo-lifecycle-{tag}"));
         fs::create_dir_all(root.join("home")).unwrap();
         fs::create_dir_all(&staging).unwrap();
-        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n").unwrap();
         fs::write(
             root.join("lakefile.toml"),
             "name = \"lifecycle\"\nversion = \"0.1.0\"\n",
@@ -816,7 +816,7 @@ fn crashed_zygote_worker_fails_closed_without_stock_lean_fallback() {
     seed.env("TMPDIR", &private_tmp);
     seed.args(["--decl", "quick", "--no-daemon"]);
     assert!(f.run(seed).status.success());
-    for elan_tc in [None, Some("leanprover/lean4:v4.35.0")] {
+    for elan_tc in [None, Some("leanprover/lean4:v4.36.0")] {
         let mut seed_eval = f.command();
         seed_eval.env("TMPDIR", &private_tmp);
         if let Some(tc) = elan_tc {

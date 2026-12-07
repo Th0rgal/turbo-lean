@@ -5252,7 +5252,22 @@ mod lexer_tests {
 
     #[test]
     fn cert_checker_diagnostic_is_not_a_theorem() {
-        let src = include_str!("../../../lean/LeanNative/Proofs/CertChecker.lean");
+        let src = r#"
+/-!
+Checker fixture: comments and diagnostics mentioning `theorem` / `lemma`
+(e.g. `the referenced formal theorem or validation rule`) must not be lexed
+as top-level theorem declarations.
+-/
+def checkTheoremRef (ref : String) (registered : Bool) : Except String Unit :=
+  if registered then
+    .ok ()
+  else
+    .error s!"certificate claims verified status, but theorem '{ref}' is not in verifiedTheoremRegistry"
+
+/-- Emit a complete zero-dependency theorem declaration and JSON receipt. -/
+def formatReceipt (name : String) : String :=
+  s!"theorem {name} : True := by trivial"
+"#;
         assert!(extract_all_lean_theorems(src, None).is_empty());
     }
 
