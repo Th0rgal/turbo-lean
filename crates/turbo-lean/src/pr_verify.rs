@@ -9953,7 +9953,7 @@ fn certify_head_statement_modules_and_replay(
                                 );
                         };
                         let binds_policy = live_batch.is_root_module_olean(orig_olean);
-                        if needs_audit {
+                        if needs_audit || crate::splitter::module_has_allowed_ffi(m) {
                             if !snap_batch.is_audited_in_store_with_binds_policy(
                                 store,
                                 cfg,

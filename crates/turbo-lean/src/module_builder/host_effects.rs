@@ -322,8 +322,20 @@ pub(super) fn source_has_disallowed_elab_host_effects_from_analysis(
         analysis.root_runtime_flags.is_disallowed_under_current_env()
     } else if is_git_pinned {
         false
+    } else if !analysis.elab_host_effects_allow_pure_macros {
+        false
+    } else if !cfg.is_untrusted
+        && crate::splitter::module_has_allowed_ffi(module_name)
+        && fs::read_to_string(src_path).is_ok_and(|src_raw| {
+            !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+                module_name,
+                &src_raw,
+            )
+        })
+    {
+        false
     } else {
-        analysis.elab_host_effects_allow_pure_macros
+        true
     }
 }
 
@@ -388,8 +400,18 @@ pub(super) fn source_has_disallowed_elab_host_effects_for_module(
             crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_CSIMP"),
             crate::splitter::has_nonempty_policy_env("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY"),
         )
+    } else if !crate::splitter::source_may_execute_elab_host_effects(src_raw, false) {
+        false
+    } else if !cfg.is_untrusted
+        && crate::splitter::module_has_allowed_ffi(module_name)
+        && !crate::splitter::source_may_execute_elab_host_effects_allowing_allowlisted_ffi(
+            module_name,
+            src_raw,
+        )
+    {
+        false
     } else {
-        crate::splitter::source_may_execute_elab_host_effects(src_raw, false)
+        true
     }
 }
 
@@ -1539,7 +1561,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
         "Soundness hygiene violation (trustCompiler) in imported module `{mod_name}` ({})",
         spec.src_path.display()
     );
-    Ok(spec.is_root_pkg)
+    Ok(spec.is_root_pkg || crate::splitter::module_has_allowed_ffi(mod_name))
 }
 
 pub(crate) fn ensure_imported_oleans_replayed(
@@ -2224,7 +2246,11 @@ pub(super) fn run_audit_or_replay_batch_worker_bound(
     let (mut audit, replay): (Vec<String>, Vec<String>) = mod_names
         .iter()
         .cloned()
-        .partition(|m| is_untrusted || dag.nodes.get(m).is_none_or(|n| n.is_root_pkg));
+        .partition(|m| {
+            is_untrusted
+                || dag.nodes.get(m).is_none_or(|n| n.is_root_pkg)
+                || crate::splitter::module_has_allowed_ffi(m)
+        });
     audit.sort();
     audit.dedup();
     let mut replay_sorted = replay;

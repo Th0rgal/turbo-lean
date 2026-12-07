@@ -4760,6 +4760,283 @@ lean_lib Smoke where
         Ok(())
     }
 
+    #[test]
+    fn test_p7_external_path_dep_honors_allowlisted_ffi_and_fails_closed_otherwise() -> Result<()> {
+        let _guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_ffi_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(&app_root)?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        let ok_src = "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\n";
+        let unallowlisted_src =
+            "@[extern \"ext_dep_evil\"]\nopaque rawEvil (p : @& String) : IO UInt64\n";
+        let macro_src =
+            "@[extern \"ext_dep_open\"]\nopaque rawOpen (p : @& String) : IO UInt64\nmacro \"m\" : term => `(Nat)\n";
+        let ok_path = dep_root.join("ExtDep/Posix.lean");
+        let evil_path = dep_root.join("ExtDep/Evil.lean");
+        let macro_path = dep_root.join("ExtDep/Macro.lean");
+        fs::write(&ok_path, ok_src)?;
+        fs::write(&evil_path, unallowlisted_src)?;
+        fs::write(&macro_path, macro_src)?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(
+            app_root.join("lake-manifest.json"),
+            r#"{"version":"1.1.0","packagesDir":".lake/packages","packages":[{"type":"path","scope":"","name":"ext-dep","manifestFile":"lake-manifest.json","inherited":false,"dir":"../ext_dep","configFile":"lakefile.toml"}],"name":"app","lakeDir":".lake"}"#,
+        )?;
+        fs::write(app_root.join("App.lean"), "import ExtDep.Posix\ndef x : Nat := 1\n")?;
+
+        let mut cfg = resolve_project_config(&app_root)?;
+        let ok_an = load_source_analysis_cached(&ok_path)?;
+        let evil_an = load_source_analysis_cached(&evil_path)?;
+        let macro_an = load_source_analysis_cached(&macro_path)?;
+
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::remove_var("TURBO_LEAN_ALLOWED_FFI");
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Without TURBO_LEAN_ALLOWED_FFI: external path dep @[extern] fails closed.
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+
+            // With TURBO_LEAN_ALLOWED_FFI: allowlisted @[extern] passes in trusted mode,
+            // while unallowlisted @[extern] and macro combinations still fail closed.
+            std::env::set_var(
+                "TURBO_LEAN_ALLOWED_FFI",
+                "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open,ExtDep.Macro=ExtDep.Macro.rawOpen=ext_dep_open",
+            );
+            assert!(!source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(!source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Evil", &evil_path, &evil_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Evil", &evil_path, unallowlisted_src
+            ));
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, &macro_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Macro", &macro_path, macro_src
+            ));
+
+            // Dotted qualified guillemet host reads and `«IO.»unsafe` / `«x»#eval` must all
+            // fail closed through `spec_source_has_disallowed_elab_host_effects` as well.
+            let ok_spec = resolve_module_in_package(&cfg.dep_pkgs[0], false, "ExtDep.Posix")
+                .expect("resolve ExtDep.Posix in dep_pkgs[0]");
+            assert!(!spec_source_has_disallowed_elab_host_effects(&cfg, &ok_spec, ok_src));
+            for (label, sneaky_src) in [
+                ("IO.«getEnv»", "run_cmd do let _ ← IO.«getEnv» \"K\"\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«IO».getEnv", "run_cmd do let k := \"K\"; let _ ← «IO».getEnv k\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("IO.«Process».output", "run_cmd do let _ ← IO.«Process».output { cmd := \"uname\" }\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("System.«getEnv»", "run_cmd do let _ ← System.«getEnv» \"K\"\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("System.«Process».output", "run_cmd do let _ ← System.«Process».output { cmd := \"uname\" }\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("IO.«rand»", "run_cmd do let _ ← IO.«rand» 0 9\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("DateTime.«now»", "run_cmd do let _ ← DateTime.«now»\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("ByteArray.«random»", "run_cmd do let _ ← ByteArray.«random» 16\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«IO.»unsafe", "def d := «IO.»unsafe def evil : Nat := 1\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+                ("«x»#eval", "def d := «x»#eval 1\n@[extern \"ext_dep_open\"] opaque rawOpen : IO UInt64\n"),
+            ] {
+                assert!(
+                    spec_source_has_disallowed_elab_host_effects(&cfg, &ok_spec, sneaky_src),
+                    "spec_source_has_disallowed_elab_host_effects must reject `{label}`"
+                );
+            }
+
+            // In untrusted mode, even allowlisted @[extern] on an external path dep fails closed.
+            cfg.is_untrusted = true;
+            assert!(source_has_disallowed_elab_host_effects_from_analysis(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, &ok_an
+            ));
+            assert!(source_has_disallowed_elab_host_effects_for_module(
+                &cfg, &dep_root, false, false, "ExtDep.Posix", &ok_path, ok_src
+            ));
+        }));
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        if let Err(payload) = test_res {
+            std::panic::resume_unwind(payload);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_p7_external_path_dep_warm_adopt_runs_full_kernel_gate_on_allowed_ffi() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _bwrap_guard = crate::module_builder::BWRAP_TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "turbo_lean_path_dep_kgate_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _clean = CleanDir(tmp_root.clone());
+        let dep_root = tmp_root.join("ext_dep");
+        let app_root = tmp_root.join("app");
+        fs::create_dir_all(dep_root.join("ExtDep"))?;
+        fs::create_dir_all(&app_root)?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep_root.join("lakefile.toml"),
+            "name = \"ext-dep\"\ndefaultTargets = [\"ExtDep\"]\n[[lean_lib]]\nname = \"ExtDep\"\n",
+        )?;
+        fs::write(app_root.join("lean-toolchain"), tc)?;
+        fs::write(
+            app_root.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"ext-dep\"\npath = \"../ext_dep\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+
+        let prev = std::env::var_os("TURBO_LEAN_ALLOWED_FFI");
+        std::env::set_var(
+            "TURBO_LEAN_ALLOWED_FFI",
+            "ExtDep.Posix=ExtDep.Posix.rawOpen=ext_dep_open",
+        );
+
+        let test_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+            // 1) Wrong declaration name & non-opaque `def` using the allowlisted C symbol must be
+            //    REJECTED fail-closed by KernelGate during warm-adoption of the external path dep.
+            fs::write(
+                dep_root.join("ExtDep/Posix.lean"),
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] def wrongDeclNotRawOpen (p : @& String) : UInt64 := 0\nend ExtDep.Posix\n",
+            )?;
+            fs::write(
+                app_root.join("App.lean"),
+                "import ExtDep.Posix\ndef appOk : Nat := 1\n",
+            )?;
+            let out = Command::new("lake")
+                .args(["build", "ExtDep.Posix"])
+                .current_dir(&dep_root)
+                .output()?;
+            anyhow::ensure!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let out_manifest = Command::new("lake")
+                .args(["update"])
+                .current_dir(&app_root)
+                .output()?;
+            anyhow::ensure!(
+                out_manifest.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out_manifest.stderr)
+            );
+            let mut store = TurboStore::open(Some(&tmp_root.join("cache_bad")))?;
+            let targets = vec!["App".to_string()];
+            let bad_res = build_project_modules_native(
+                &mut store,
+                &app_root,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            );
+            assert!(
+                bad_res.is_err(),
+                "wrong-decl non-opaque @[extern] in warm-adopted path dep MUST be rejected by KernelGate"
+            );
+            // Also verify `ensure_imported_oleans_replayed` (used by `check`/`lake_build`)
+            // routes `ExtDep.Posix` through full KernelGate audit and fails closed on wrong-decl `def`.
+            let store_replayed = TurboStore::open(Some(&tmp_root.join("cache_bad_imp")))?;
+            let imp_bad = ensure_imported_oleans_replayed(
+                &store_replayed,
+                &app_root,
+                &[app_root.join("App.lean")],
+            );
+            assert!(
+                imp_bad.is_err(),
+                "ensure_imported_oleans_replayed MUST reject wrong-decl non-opaque @[extern] in allowlisted path dep"
+            );
+
+            // 2) Valid `opaque rawOpen` (including UTF-8 `→`) matching
+            //    `(ExtDep.Posix, ExtDep.Posix.rawOpen, ext_dep_open)` must pass both
+            //    `ensure_imported_oleans_replayed` and `build_project_modules_native`.
+            fs::write(
+                dep_root.join("ExtDep/Posix.lean"),
+                "namespace ExtDep.Posix\n@[extern \"ext_dep_open\"] opaque rawOpen : @& String → IO UInt64\nend ExtDep.Posix\n",
+            )?;
+            let out2 = Command::new("lake")
+                .args(["build", "ExtDep.Posix"])
+                .current_dir(&dep_root)
+                .output()?;
+            anyhow::ensure!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+            let mut store_ok = TurboStore::open(Some(&tmp_root.join("cache_ok")))?;
+            let imp_ok = ensure_imported_oleans_replayed(
+                &store_ok,
+                &app_root,
+                &[app_root.join("App.lean")],
+            )?;
+            assert!(imp_ok >= 1, "valid allowlisted path dep must pass KernelGate audit");
+            let report = build_project_modules_native(
+                &mut store_ok,
+                &app_root,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            )?;
+            assert_eq!(report.modules_compiled, 1, "only App should compile; ExtDep.Posix warm-adopts");
+            Ok(())
+        }));
+
+        match prev {
+            Some(v) => std::env::set_var("TURBO_LEAN_ALLOWED_FFI", v),
+            None => std::env::remove_var("TURBO_LEAN_ALLOWED_FFI"),
+        }
+        match test_res {
+            Ok(inner) => inner,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
     /// `#436` regression: warm-adopt of an external path dependency with a stale manifest,
     /// `hydrate_project_traces`, and direct `record_verified_dep_source` must never write,
     /// overwrite, or delete `.turbo_verified_sources.json`, lock files, or directories inside

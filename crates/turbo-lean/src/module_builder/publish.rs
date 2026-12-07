@@ -5192,30 +5192,52 @@ pub(crate) fn build_project_modules_native_with_options(
     }
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
+    let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
     for node in dag.nodes.values() {
         for (ext_mod, ext_path) in &node.external_olean_deps {
-            if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone()))
-                && !replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
-            {
-                unverified_external_deps.insert(ext_mod.clone());
+            if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
+                if crate::splitter::module_has_allowed_ffi(ext_mod) {
+                    if !replay_batch.is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
+                    {
+                        unverified_external_audit_deps.insert(ext_mod.clone());
+                    }
+                } else if !replay_batch.is_replayed_in_store(store, &cfg, &lean_path_env, ext_path)
+                {
+                    unverified_external_deps.insert(ext_mod.clone());
+                }
             }
         }
     }
     let ext_digests_ms = t_ext.elapsed().as_millis();
     let t_ext_replay = std::time::Instant::now();
-    let unverified_ext_count = unverified_external_deps.len();
-    if !unverified_external_deps.is_empty() {
+    let unverified_ext_count = unverified_external_deps.len() + unverified_external_audit_deps.len();
+    if !unverified_external_deps.is_empty() || !unverified_external_audit_deps.is_empty() {
         eprintln!(
             "[turbo-lean] ext_replay_start: unverified_ext={}",
             unverified_ext_count
         );
-        let ext_replay_res = crate::zygote::kernel_replay_modules_with_zygote(
-            store,
-            &cfg,
-            &unverified_external_deps.into_iter().collect::<Vec<_>>(),
-            &lean_path_env,
-        )
-        .context("External dependency `.olean` failed independent kernel replay");
+        let ext_replay_res = if !unverified_external_audit_deps.is_empty() {
+            let audit_vec: Vec<String> = unverified_external_audit_deps.into_iter().collect();
+            let replay_vec: Vec<String> = unverified_external_deps.into_iter().collect();
+            crate::zygote::replay_and_audit_modules_with_zygote_snapshot(
+                store,
+                &cfg,
+                &audit_vec,
+                &replay_vec,
+                &lean_path_env,
+                None,
+            )
+            .map(|_| ())
+            .context("External dependency `.olean` failed independent kernel replay/audit")
+        } else {
+            crate::zygote::kernel_replay_modules_with_zygote(
+                store,
+                &cfg,
+                &unverified_external_deps.into_iter().collect::<Vec<_>>(),
+                &lean_path_env,
+            )
+            .context("External dependency `.olean` failed independent kernel replay")
+        };
         eprintln!(
             "[turbo-lean] ext_replay_done: elapsed_s={:.1}",
             t_ext_replay.elapsed().as_secs_f64()
@@ -6191,7 +6213,7 @@ pub(crate) fn build_project_modules_native_with_options(
                             let fast_auth_opt = if pre_dig_ok {
                                 let binds_policy =
                                     replay_batch.is_root_module_olean(&node.olean_path);
-                                if node.is_root_pkg {
+                                if node.is_root_pkg || crate::splitter::module_has_allowed_ffi(&m) {
                                     replay_batch.verify_audited_in_store_authority(
                                         store,
                                         &cfg,
