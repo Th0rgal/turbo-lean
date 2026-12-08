@@ -1167,6 +1167,26 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nopen Lean\ndef z : MacroM Syntax := `(term| 1 + + run_cmd do IO.FS.writeFile {:?} \"pwn_malformed\")\ntheorem b_ok : 1 = 1 := rfl\n",
         cross_call_marker.to_string_lossy()
     );
+    let malformed_semicolon_src = format!(
+        "import Lean\nopen Lean\ndef z : MacroM Syntax := `(1 + + ; run_cmd do IO.FS.writeFile {:?} \"pwn_semi\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let malformed_eval_semi_src = format!(
+        "import Lean\nopen Lean\ndef z : MacroM Syntax := `(#eval 1; run_cmd do IO.FS.writeFile {:?} \"pwn_eval_semi\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let malformed_multiline_decl_src = format!(
+        "import Lean\nopen Lean\ndef z : MacroM Syntax := `(def a := 1 + + 2\n  run_cmd do IO.FS.writeFile {:?} \"pwn_multiline\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let malformed_in_sep_src = format!(
+        "import Lean\nopen Lean\ndef z : MacroM Syntax := `(def a := (1 +) in run_cmd do IO.FS.writeFile {:?} \"pwn_in\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let malformed_pre_quot_parse_err_src = format!(
+        "import Lean\nopen Lean\ndef z : := 1 + + `(run_cmd do IO.FS.writeFile {:?} \"pwn_pre_quot\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1215,6 +1235,26 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "malformed_term_quotation_parse_recovery",
             malformed_quot_src.as_str(),
+        ),
+        (
+            "malformed_semicolon_quotation_parse_recovery",
+            malformed_semicolon_src.as_str(),
+        ),
+        (
+            "malformed_eval_semicolon_quotation_parse_recovery",
+            malformed_eval_semi_src.as_str(),
+        ),
+        (
+            "malformed_multiline_decl_quotation_parse_recovery",
+            malformed_multiline_decl_src.as_str(),
+        ),
+        (
+            "malformed_in_separator_quotation_parse_recovery",
+            malformed_in_sep_src.as_str(),
+        ),
+        (
+            "malformed_pre_quotation_parse_error_layer2",
+            malformed_pre_quot_parse_err_src.as_str(),
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();

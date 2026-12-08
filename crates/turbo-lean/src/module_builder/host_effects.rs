@@ -1288,6 +1288,55 @@ pub(super) fn build_module_compile_command_with_priority(
         scrub_untrusted_env(&mut c);
         c
     } else {
+        if crate::splitter::allow_macro_cmd_enabled()
+            && !node_is_git_pinned_manifest_package(cfg, node)
+        {
+            let raw_src = fs::read_to_string(&node.src_path).with_context(|| {
+                format!(
+                    "Failed to read `{}` before `--allow-macro-cmd` compilation gate",
+                    node.src_path.display()
+                )
+            })?;
+            if raw_src.contains("run_cmd")
+                || raw_src.contains("run_elab")
+                || raw_src.contains("run_meta")
+            {
+                splitter::reject_checking_weakening(&raw_src)?;
+                let tools = ToolchainExecutables::from_lean(&cfg.lean_bin)?;
+                let mut boot_env = HashMap::new();
+                tools.apply_env(&mut boot_env);
+                boot_env.insert("LEAN_PATH".to_string(), lean_path_env.to_string());
+                boot_env.insert(
+                    "LD_LIBRARY_PATH".to_string(),
+                    ld_library_path_env.to_string(),
+                );
+                let zygote = crate::zygote::ensure_zygote_binary_at(
+                    &crate::shm_cache::cache_root(),
+                    &cfg.lean_bin,
+                    &boot_env,
+                )?;
+                let mut gate_cmd = Command::new(zygote);
+                gate_cmd
+                    .current_dir(&node.pkg_root)
+                    .env("PATH", verifier_path(&cfg.lean_bin))
+                    .env("LEAN", &cfg.lean_bin)
+                    .env("LEAN_PATH", lean_path_env)
+                    .env("LD_LIBRARY_PATH", ld_library_path_env)
+                    .arg("--check-quoted-macro-cmd")
+                    .arg(&node.src_path);
+                let timeout_ms = module_compile_timeout_secs(false).saturating_mul(1000);
+                let gate_out = crate::zygote::run_lean_command(&mut gate_cmd, Some(timeout_ms))
+                    .context("Failed to run `--check-quoted-macro-cmd` module compile gate")?;
+                if !gate_out.status.success() {
+                    anyhow::bail!(
+                        "Soundness hygiene violation in `{}`: {}{}",
+                        node.src_path.display(),
+                        String::from_utf8_lossy(&gate_out.stdout),
+                        String::from_utf8_lossy(&gate_out.stderr)
+                    );
+                }
+            }
+        }
         let mut c = Command::new(&cfg.lean_bin);
         c.current_dir(&node.pkg_root)
             .env("PATH", verifier_path(&cfg.lean_bin))
@@ -1866,19 +1915,50 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
 
     for (idx, tf) in target_files.iter().enumerate() {
         let inline_opt = if idx == 0 { inline_first_src } else { None };
+        let is_target_git_pinned = cfg.is_some_and(|c| {
+            tf.canonicalize().ok().is_some_and(|canon_tf| {
+                c.dep_pkgs.iter().any(|dp| {
+                    dp.pkg_root.canonicalize().ok().is_some_and(|canon_dp| {
+                        canon_tf.starts_with(&canon_dp)
+                            && pkg_root_is_clean_git_pinned_dep(c, &canon_dp)
+                    })
+                })
+            })
+        });
         let (imports, target_has_quoted_cmd): (Vec<String>, bool) = if let Some(s) = inline_opt {
             let hyg = splitter::audit_hygiene(&splitter::strip_lean_comments(s));
+            if !is_target_git_pinned && hyg.effective_has_checking_weakening() {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}",
+                    tf.display(),
+                    hyg.disallowed_items().join(", ")
+                );
+            }
             (
                 parse_header_info(s).imports,
                 hyg.has_quoted_checking_weakening_cmd,
             )
         } else if let Ok(an) = load_source_analysis_cached(tf) {
+            if !is_target_git_pinned && an.hygiene.effective_has_checking_weakening() {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}",
+                    tf.display(),
+                    an.hygiene.disallowed_items().join(", ")
+                );
+            }
             (
                 an.header.imports.clone(),
                 an.hygiene.has_quoted_checking_weakening_cmd,
             )
         } else if let Ok(s) = fs::read_to_string(tf) {
             let hyg = splitter::audit_hygiene(&splitter::strip_lean_comments(&s));
+            if !is_target_git_pinned && hyg.effective_has_checking_weakening() {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}",
+                    tf.display(),
+                    hyg.disallowed_items().join(", ")
+                );
+            }
             (
                 parse_header_info(&s).imports,
                 hyg.has_quoted_checking_weakening_cmd,
@@ -1886,6 +1966,75 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
         } else {
             continue;
         };
+        if !is_target_git_pinned
+            && target_has_quoted_cmd
+            && crate::splitter::allow_macro_cmd_enabled()
+        {
+            if let Some(c) = cfg {
+                if !c.lean_bin.as_os_str().is_empty() {
+                    let (lp, ld) = match lean_path_opt {
+                        Some(custom_lp) => {
+                            let (_, def_ld) = build_lean_search_path(c, false);
+                            (custom_lp.to_string(), def_ld)
+                        }
+                        None => build_lean_search_path(c, false),
+                    };
+                    if let Ok(tools) = ToolchainExecutables::from_lean(&c.lean_bin) {
+                        let mut boot_env = HashMap::new();
+                        tools.apply_env(&mut boot_env);
+                        boot_env.insert("LEAN_PATH".to_string(), lp.clone());
+                        boot_env.insert("LD_LIBRARY_PATH".to_string(), ld.clone());
+                        if let Ok(zygote) = crate::zygote::ensure_zygote_binary_at(
+                            &crate::shm_cache::cache_root(),
+                            &c.lean_bin,
+                            &boot_env,
+                        ) {
+                            let tmp_inline;
+                            let check_path: &Path = if let Some(inline_s) = inline_opt {
+                                tmp_inline = std::env::temp_dir().join(format!(
+                                    "turbo_qparse_{}_{}.lean",
+                                    std::process::id(),
+                                    crate::pack::next_tmp_id()
+                                ));
+                                fs::write(&tmp_inline, inline_s)?;
+                                &tmp_inline
+                            } else {
+                                tmp_inline = PathBuf::new();
+                                tf.as_path()
+                            };
+                            let mut gate_cmd = Command::new(zygote);
+                            gate_cmd
+                                .current_dir(&c.root_pkg.pkg_root)
+                                .env("PATH", verifier_path(&c.lean_bin))
+                                .env("LEAN", &c.lean_bin)
+                                .env("LEAN_PATH", &lp)
+                                .env("LD_LIBRARY_PATH", &ld)
+                                .arg("--check-quoted-macro-cmd")
+                                .arg(check_path);
+                            let gate_res =
+                                crate::zygote::run_lean_command(&mut gate_cmd, Some(60_000));
+                            if !tmp_inline.as_os_str().is_empty() {
+                                let _ = fs::remove_file(&tmp_inline);
+                            }
+                            if let Ok(gate_out) = gate_res {
+                                // Exit code 3 means an upstream workspace `.olean` is not built yet
+                                // (deferred to `build_module_lean_command` once upstream DAG nodes
+                                // compile); exit code 2 (or any other failure) is a parse/hygiene
+                                // violation and fails closed immediately before Lake/Lean spawns!
+                                if !gate_out.status.success() && gate_out.status.code() != Some(3) {
+                                    anyhow::bail!(
+                                        "Soundness hygiene violation in `{}`: {}{}",
+                                        tf.display(),
+                                        String::from_utf8_lossy(&gate_out.stdout),
+                                        String::from_utf8_lossy(&gate_out.stderr)
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if imports.is_empty() {
             continue;
         }

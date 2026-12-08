@@ -2890,18 +2890,20 @@ fn scrub_attr_and_syntax_meta_headers(masked_span: &str) -> String {
 ///    the same file!
 fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
     let bytes = clean_span.as_bytes();
-    // (open_depth, optional_category, body_start_offset)
+    // Exact stack of expected closing brackets (`b')'`, `b']'`, `b'}'`).
+    let mut delim_stack: Vec<u8> = Vec::new();
+    // (stack_len_at_open, optional_category, body_start_offset)
     let mut quot_stack: Vec<(usize, Option<&str>, usize)> = Vec::new();
     let mut anti_depths: Vec<usize> = Vec::new();
-    let mut depth = 0usize;
     let mut i = 0usize;
 
     while i < bytes.len() {
         if i + 1 < bytes.len() && bytes[i] == b'$' && matches!(bytes[i + 1], b'(' | b'[') {
+            let depth = delim_stack.len();
             if !quot_stack.is_empty() {
                 anti_depths.push(depth);
             }
-            depth += 1;
+            delim_stack.push(if bytes[i + 1] == b'(' { b')' } else { b']' });
             i += 2;
             continue;
         }
@@ -2910,6 +2912,7 @@ fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
             && bytes[i + 1] == b'('
             && (i == 0 || !matches!(bytes[i - 1], b'`' | b'$'))
         {
+            let depth = delim_stack.len();
             let after_open = i + 2;
             let rem = &clean_span[after_open..];
             let ws_len = rem.len() - rem.trim_start().len();
@@ -2927,18 +2930,31 @@ fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
                     (None, after_open)
                 };
             quot_stack.push((depth, cat_opt, body_start));
-            depth += 1;
+            delim_stack.push(b')');
             i += 2;
             continue;
         }
         match bytes[i] {
-            b'(' | b'[' | b'{' => {
-                depth += 1;
+            b'(' => {
+                delim_stack.push(b')');
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                delim_stack.push(b']');
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                delim_stack.push(b'}');
                 i += 1;
                 continue;
             }
             b')' | b']' | b'}' => {
-                depth = depth.saturating_sub(1);
+                if delim_stack.pop() != Some(bytes[i]) {
+                    return true;
+                }
+                let depth = delim_stack.len();
                 if anti_depths.last() == Some(&depth) {
                     anti_depths.pop();
                 }
@@ -2970,42 +2986,21 @@ fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
                             .next()
                             .is_some_and(|c| is_lean_id_rest(c) || c == '.');
                         if !next_id {
+                            // `run_cmd` / `run_elab` / `run_meta` is ONLY permitted at offset 0
+                            // (whitespace-only prefix) of a top-level untyped or `command|`
+                            // syntax quotation — never after `;`, `in`, `\n` following another
+                            // token, inside a `term|`/`tactic|` quotation, or nested quotation.
+                            if quot_stack.len() != 1 {
+                                return true;
+                            }
                             let &(_, cat_opt, body_start) = quot_stack.last().unwrap();
                             if let Some(cat) = cat_opt {
-                                if !matches!(cat, "command" | "commands") {
+                                if cat != "command" {
                                     return true;
                                 }
                             }
-                            let prefix_in_quot = &clean_span[body_start..i];
-                            if !prefix_in_quot.trim().is_empty() {
-                                let trimmed_before =
-                                    prefix_in_quot.trim_end_matches([' ', '\t', '\r']);
-                                let after_in = trimmed_before.ends_with("in")
-                                    && trimmed_before[..trimmed_before.len() - 2]
-                                        .chars()
-                                        .next_back()
-                                        .is_none_or(|c| !is_lean_id_rest(c));
-                                if trimmed_before.ends_with(';') || after_in {
-                                    // Valid inline command separator inside quotation.
-                                } else if trimmed_before.ends_with('\n') {
-                                    let prev_line = trimmed_before
-                                        .lines()
-                                        .rev()
-                                        .map(str::trim)
-                                        .find(|l| !l.is_empty())
-                                        .unwrap_or("");
-                                    if [
-                                        "+", "-", "*", "/", "=", ":=", ",", "←", "->", "→", "&&",
-                                        "||", "<|", "|>", "$",
-                                    ]
-                                    .iter()
-                                    .any(|op| prev_line.ends_with(op))
-                                    {
-                                        return true;
-                                    }
-                                } else {
-                                    return true;
-                                }
+                            if !clean_span[body_start..i].trim().is_empty() {
+                                return true;
                             }
                         }
                     }
@@ -3014,7 +3009,7 @@ fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
         }
         i += clean_span[i..].chars().next().map_or(1, char::len_utf8);
     }
-    false
+    !delim_stack.is_empty()
 }
 
 fn analyze_quoted_macro_cmd_triggers(
@@ -19655,12 +19650,18 @@ opaque rawWrite (fd : UInt32) : IO UInt64
             "un-invoked multi-hop syntax + macro_rules + mkAtom must be allowed and export `step2`: {rep_multi_syntax:?}"
         );
 
-        // Malformed syntax quotations (`(term| 1 + + run_cmd ...)` and `(1 + + run_cmd ...)`) where
-        // Lean parser recovery could resume at `run_cmd` as a top-level command MUST fail closed!
+        // Malformed syntax quotations (`(term| 1 + + run_cmd ...)`, `(1 + + ; run_cmd ...)`,
+        // `(def a := 1 + + 2\n  run_cmd ...)`, `(def a := (1 +) in run_cmd ...)`, and
+        // `(#eval 1; run_cmd ...)`) where Lean parser recovery could resume at `run_cmd`
+        // as a top-level command MUST fail closed!
         for bad_quot in [
             "def z : Lean.MacroM Lean.Syntax := `(term| 1 + + run_cmd pure ())\n",
             "def z : Lean.MacroM Lean.Syntax := `(1 + + run_cmd pure ())\n",
             "def z : Lean.MacroM Lean.Syntax := `(def a := 1 +\n  run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(1 + + ; run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(def a := 1 + + 2\n  run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(def a := (1 +) in run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(#eval 1; run_cmd pure ())\n",
         ] {
             let rep_bad = audit_hygiene(bad_quot);
             assert!(

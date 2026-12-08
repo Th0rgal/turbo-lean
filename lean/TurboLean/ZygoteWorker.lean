@@ -415,6 +415,84 @@ partial def loopCommandsChecked (savedMsgs : IO.Ref MessageLog) : Frontend.Front
   let done ← processCommandChecked savedMsgs
   if !done then loopCommandsChecked savedMsgs
 
+def isSafeParserRegistrationCommand (cmd : Syntax) : Bool :=
+  let k := cmd.getKind
+  k == `Lean.Parser.Command.syntax ||
+  k == `Lean.Parser.Command.syntaxAbbrev ||
+  k == `Lean.Parser.Command.cat ||
+  k == `Lean.Parser.Command.macro ||
+  k == `Lean.Parser.Command.elab ||
+  k == `Lean.Parser.Command.notation ||
+  k == `Lean.Parser.Command.mixfix ||
+  k == `Lean.Parser.Command.namespace ||
+  k == `Lean.Parser.Command.section ||
+  k == `Lean.Parser.Command.end ||
+  k == `Lean.Parser.Command.open
+
+partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.FrontendM (Option String) := do
+  Frontend.updateCmdPos
+  let cmdState ← Frontend.getCommandState
+  let pstate ← Frontend.getParserState
+  let scope := cmdState.scopes.head!
+  let pmctx : Parser.ParserModuleContext := {
+    env := cmdState.env
+    options := scope.opts
+    currNamespace := scope.currNamespace
+    openDecls := scope.openDecls
+  }
+  let (cmd, ps, parseMsgs) := Parser.parseCommand ictx pmctx pstate {}
+  Frontend.setParserState ps
+  if parseMsgs.hasErrors then
+    return some "[TurboLean.KernelGate] syntax parse error inside --allow-macro-cmd module (parse-recovery forbidden)"
+  let rawBad := stxHasUnquotedCheckingWeakeningCmd false cmd
+  let expBad ← if rawBad then pure true else
+    Frontend.runCommandElabM do
+      try
+        let exp ← liftMacroM (expandMacros cmd)
+        pure (stxHasUnquotedCheckingWeakeningCmd false exp)
+      catch _ =>
+        pure false
+  if rawBad || expBad then
+    return some "[TurboLean.KernelGate] top-level checking-weakening command is forbidden"
+  if Parser.isTerminalCommand cmd then
+    return none
+  if isSafeParserRegistrationCommand cmd then
+    try
+      Frontend.elabCommandAtFrontend cmd
+    catch _ =>
+      pure ()
+    Frontend.setMessages {}
+  loopVerifyQuotedParse ictx
+
+inductive QuotedParseVerdict where
+  | ok
+  | importMissing (msg : String)
+  | violation (msg : String)
+
+def verifyQuotedMacroCmdFile (filePath : String) : IO QuotedParseVerdict := do
+  let src ← IO.FS.readFile (System.FilePath.mk filePath)
+  let inputCtx := Parser.mkInputContext src filePath
+  let (header, parserState, messages) ← Parser.parseHeader inputCtx
+  if messages.hasErrors then
+    return .violation "[TurboLean.KernelGate] module header parse error under --allow-macro-cmd"
+  let isMod := !header.raw[0].isNone
+  let level : OLeanLevel := if isMod then .exported else .private
+  let imports := Elab.headerToImports header
+  try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
+  let env ← try
+    Lean.importModules imports {} 1025 #[] false true level
+  catch e =>
+    return .importMissing s!"[TurboLean.KernelGate] failed to import header under --allow-macro-cmd: {e}"
+  let initState := Command.mkState env {} {}
+  let (errOpt, _) ← (loopVerifyQuotedParse inputCtx { inputCtx }).run {
+    commandState := initState
+    parserState := parserState
+    cmdPos := parserState.pos
+  }
+  match errOpt with
+  | some err => return .violation err
+  | none => return .ok
+
 def processCommandsChecked (inputCtx : Parser.InputContext) (initState : Command.State) : IO Frontend.State := do
   let savedMsgs ← IO.mkRef ({} : MessageLog)
   let (_, st) ← (loopCommandsChecked savedMsgs { inputCtx }).run {
@@ -3585,6 +3663,17 @@ def main (args : List String) : IO Unit := do
           else none
       else none
     IO.println s!"\{\"decls\":[{String.intercalate "," entries.toList}]}"
+    return
+  | ["--check-quoted-macro-cmd", filePath] =>
+    match (← TurboLean.ZygoteWorker.verifyQuotedMacroCmdFile filePath) with
+    | .violation err =>
+      IO.eprintln err
+      IO.Process.exit 2
+    | .importMissing err =>
+      IO.eprintln err
+      IO.Process.exit 3
+    | .ok =>
+      IO.println "{\"ok\":true}"
     return
   | _ => pure ()
   try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
