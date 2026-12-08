@@ -2303,27 +2303,42 @@ pub(crate) fn line_contains_trigger_token(line: &str, trig: &str) -> bool {
     if trig.is_empty() {
         return false;
     }
-    if trig.chars().all(is_lean_id_rest) {
-        return contains_lean_ident_segment(line, trig);
+    let is_pure_lean_ident = trig.chars().next().is_some_and(is_lean_id_first)
+        && trig.chars().all(is_lean_id_rest);
+    if !is_pure_lean_ident {
+        // Lean registers any non-pure-identifier syntax atom (e.g. `#pwn`, `⊢pwn`, `!pwn`)
+        // in the parser's `TokenTable` (`Trie`), which matches by longest prefix without
+        // requiring identifier boundaries before (`rfl#pwn`, `x#pwn`) or after (`#pwnx`).
+        return line.contains(trig);
     }
-    let starts_id_or_hash = trig
-        .chars()
-        .next()
-        .is_some_and(|c| is_lean_id_rest(c) || c == '#');
-    let ends_id = trig.chars().next_back().is_some_and(is_lean_id_rest);
-    for (pos, _) in line.match_indices(trig) {
-        let before_ok = !starts_id_or_hash
-            || !line[..pos]
+    for (i, _) in line.match_indices(trig) {
+        let end = i + trig.len();
+        // A pure-identifier trigger is absorbed into a longer Lean identifier iff:
+        // - a valid identifier started before `i` (a contiguous `is_lean_id_rest` prefix whose
+        //   first character satisfies `is_lean_id_first`, or a closing `»`), or
+        // - `is_lean_id_rest` (or opening `«`) immediately continues after `end`.
+        // Note: `!do_pwn` or `?do_pwn` has `!`/`?` before `i`, which is `is_lean_id_rest`
+        // but NOT `is_lean_id_first`, so Lean tokenizes `!` and `do_pwn` separately.
+        let absorbed_before = if line[..i].ends_with('»') {
+            true
+        } else {
+            let run_len: usize = line[..i]
                 .chars()
-                .next_back()
-                .is_some_and(is_lean_id_rest);
-        let after_idx = pos + trig.len();
-        let after_ok = !ends_id
-            || !line[after_idx..]
-                .chars()
-                .next()
-                .is_some_and(is_lean_id_rest);
-        if before_ok && after_ok {
+                .rev()
+                .take_while(|&c| is_lean_id_rest(c))
+                .map(char::len_utf8)
+                .sum();
+            run_len > 0
+                && line[i - run_len..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_lean_id_first)
+        };
+        let absorbed_after = line[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| is_lean_id_rest(c) || c == '«');
+        if !absorbed_before && !absorbed_after {
             return true;
         }
     }
@@ -2543,12 +2558,18 @@ fn extract_rule_string_heads(
             if !in_rhs && !recorded_in_rule && outer_depth == 0 {
                 let payload = decode_lean_string_token_payload(&orig_after_kw[i..end]);
                 if let Some(tok) = payload.split_whitespace().next() {
-                    if !tok.is_empty() && !is_disallowed_core_macro_head(tok) {
+                    if !tok.is_empty()
+                        && !tok.contains('«')
+                        && !tok.contains('»')
+                        && !is_disallowed_core_macro_head(tok)
+                    {
                         heads.push(tok.to_string());
                         recorded_in_rule = true;
                     } else {
                         missing_or_bad = true;
                     }
+                } else {
+                    missing_or_bad = true;
                 }
             }
             i = end;
@@ -2675,7 +2696,11 @@ fn extract_quot_pattern_head_token(pat_inside_quot: &str) -> Option<String> {
     } else {
         return None;
     };
-    (!tok.is_empty() && !is_disallowed_core_macro_head(tok)).then(|| tok.to_string())
+    (!tok.is_empty()
+        && !tok.contains('«')
+        && !tok.contains('»')
+        && !is_disallowed_core_macro_head(tok))
+    .then(|| tok.to_string())
 }
 
 fn extract_macro_rules_arm_heads(orig_after_kw: &str) -> (Vec<String>, bool) {
@@ -2962,9 +2987,10 @@ fn analyze_quoted_macro_cmd_triggers(
         let masked_raw = mask_syntax_quotations_preserving_antiquotes(sp.clean_text);
         let (masked_guil, _) = scrub_lean_guillemet_idents_checked(&masked_raw);
         let masked_unquoted = scrub_attr_and_syntax_meta_headers(&masked_guil);
-        let has_direct_quoted_cmd = ["run_cmd", "run_elab", "run_meta"]
-            .iter()
-            .any(|cmd| contains_lean_word(&clean_scrubbed, cmd));
+        let has_direct_quoted_cmd = sp.clean_text.contains("`(")
+            && ["run_cmd", "run_elab", "run_meta"]
+                .iter()
+                .any(|cmd| contains_lean_word(&clean_scrubbed, cmd));
         let (attr_kinds, attr_malformed) = extract_elab_or_macro_attr_kinds(&clean_scrubbed);
         let (after_prefix, prefix_off) = skip_leading_attrs_and_modifiers(sp.clean_text);
         let first_word = after_prefix
@@ -3030,7 +3056,7 @@ fn analyze_quoted_macro_cmd_triggers(
                     missing_or_wildcard = true;
                 } else {
                     for n in hdr.names {
-                        if is_disallowed_core_macro_head(&n) {
+                        if n == "_" || is_disallowed_core_macro_head(&n) {
                             missing_or_wildcard = true;
                         } else {
                             helper_names.push(n);
@@ -3370,7 +3396,7 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         }
     }
 
-    if report.has_quoted_checking_weakening_cmd && !report.has_unquoted_checking_weakening_cmd {
+    if report.has_quoted_checking_weakening_cmd {
         let (triggers, violations) =
             analyze_quoted_macro_cmd_triggers(comment_stripped.as_ref(), clean_src);
         report.quoted_macro_trigger_tokens = triggers;
@@ -19377,6 +19403,43 @@ opaque rawWrite (fd : UInt32) : IO UInt64
         })();
         let _ = std::fs::remove_dir_all(&root);
         res
+    }
+
+    #[test]
+    fn trigger_token_matching_handles_lean_fused_symbols_and_mixed_pinned_macros() {
+        // Non-pure-identifier triggers (`#pwn`, `⊢pwn`) are matched in Lean's TokenTable without
+        // identifier boundaries before (`rfl#pwn`, `x#pwn`) or after (`#pwnx`).
+        assert!(line_contains_trigger_token("theorem t : 1 = 1 := rfl#pwn", "#pwn"));
+        assert!(line_contains_trigger_token("#check x#pwn", "#pwn"));
+        assert!(line_contains_trigger_token("#pwnx", "#pwn"));
+        assert!(line_contains_trigger_token("theorem t : 1 = 1 := rfl⊢pwn", "⊢pwn"));
+        assert!(line_contains_trigger_token("⊢pwnx", "⊢pwn"));
+        // Pure-identifier triggers (`do_pwn`) match after non-id-first punctuation like `!do_pwn`
+        // and `?do_pwn`, while avoiding false positives inside genuine longer identifiers.
+        assert!(line_contains_trigger_token("!do_pwn", "do_pwn"));
+        assert!(line_contains_trigger_token("!!do_pwn", "do_pwn"));
+        assert!(line_contains_trigger_token("?do_pwn", "do_pwn"));
+        assert!(!line_contains_trigger_token("my_do_pwn", "do_pwn"));
+        assert!(!line_contains_trigger_token("do_pwn_helper", "do_pwn"));
+
+        // Same-file fused `rfl#pwn` invocation must violate `--allow-macro-cmd` hygiene!
+        let same_file_fused = "macro \"#pwn\" : command => `(run_cmd pure ())\ntheorem t : 1 = 1 := rfl#pwn\n";
+        let rep_fused = audit_hygiene(same_file_fused);
+        assert!(
+            rep_fused.has_unquoted_checking_weakening_cmd,
+            "same-file rfl#pwn must fail closed: {rep_fused:?}"
+        );
+
+        // Git-pinned module with BOTH an unquoted `run_cmd` AND a quoted `macro "#pwn"` must still
+        // populate `quoted_macro_trigger_tokens` so downstream importers cannot invoke `#pwn`.
+        let mixed_pinned = "run_cmd pure ()\nmacro \"#pwn\" : command => `(run_cmd pure ())\n";
+        let rep_mixed = audit_hygiene(mixed_pinned);
+        assert!(
+            rep_mixed
+                .quoted_macro_trigger_tokens
+                .contains(&"#pwn".to_string()),
+            "mixed unquoted + quoted macro module must still record `#pwn`: {rep_mixed:?}"
+        );
     }
 }
 

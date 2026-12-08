@@ -604,8 +604,8 @@ pub(super) fn load_cached_pkg_manifest<'a>(
                         && m.pkg_config_digest == spec.pkg_config_digest
                         && m.lake_inputs_digest == expected_lake_inputs
                         && (!strict_policy
-                            || !spec.is_root_pkg
-                            || (m.workspace_config_digest == cfg.canonical_config_digest
+                            || ((!spec.is_root_pkg
+                                || m.workspace_config_digest == cfg.canonical_config_digest)
                                 && m.allowed_axioms == crate::splitter::allowed_axioms()
                                 && m.kernel_policy_digest
                                     == crate::splitter::current_kernel_policy_digest())) =>
@@ -2629,7 +2629,9 @@ pub(super) fn lake_closure_export_info_inner(
         let expected_lake_inputs = cache.workspace_lake_inputs_digest_cached(cfg).ok()?;
         let rel_src = spec_rel_src(spec);
         let allow_stale_hydration = cache.allow_stale_manifest_hydration && !strict_policy;
-        let allow_dep_input_independent = allow_stale_hydration || !spec.is_root_pkg;
+        let dep_closure_input_free = !spec.is_root_pkg
+            && !cache.module_closure_depends_on_lake_inputs(cfg, spec);
+        let allow_dep_input_independent = allow_stale_hydration || dep_closure_input_free;
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, mut manifest_entry) = {
             let cached_manifest = load_cached_pkg_manifest(
                 &mut cache.manifests,
@@ -2649,7 +2651,11 @@ pub(super) fn lake_closure_export_info_inner(
                         if m.pkg_name == spec.pkg_name
                             && m.toolchain == cfg.toolchain
                             && m.lean_githash == cfg.lean_githash
-                            && m.pkg_config_digest == spec.pkg_config_digest =>
+                            && m.pkg_config_digest == spec.pkg_config_digest
+                            && (!strict_policy
+                                || (m.allowed_axioms == crate::splitter::allowed_axioms()
+                                    && m.kernel_policy_digest
+                                        == crate::splitter::current_kernel_policy_digest())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -3185,6 +3191,8 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             continue;
         }
         let rel_src = spec_rel_src(&cur);
+        let dep_closure_input_free = !cur.is_root_pkg
+            && !cache.module_closure_depends_on_lake_inputs(cfg, &cur);
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, validated_entry) = {
             let Some(cached_manifest) = load_cached_pkg_manifest(
                 &mut cache.manifests,
@@ -3201,7 +3209,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             );
             let raw_some = cached_manifest.raw.is_some();
             let raw_matched = if (!strict_policy && cache.allow_stale_manifest_hydration)
-                || !cur.is_root_pkg
+                || dep_closure_input_free
             {
                 match (
                     cached_manifest.raw.as_ref(),
@@ -3211,7 +3219,11 @@ pub(crate) fn dep_pkg_import_pins_consistent(
                         if m.pkg_name == pkg.name
                             && m.toolchain == cfg.toolchain
                             && m.lean_githash == cfg.lean_githash
-                            && m.pkg_config_digest == pkg.config_digest =>
+                            && m.pkg_config_digest == pkg.config_digest
+                            && (!strict_policy
+                                || (m.allowed_axioms == crate::splitter::allowed_axioms()
+                                    && m.kernel_policy_digest
+                                        == crate::splitter::current_kernel_policy_digest())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -3339,7 +3351,9 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             continue;
         }
         let entry_inputs_ok = entry.lake_inputs_digest == expected_lake_inputs
-            || (((!strict_policy && cache.allow_stale_manifest_hydration) || !cur.is_root_pkg)
+            || dep_closure_input_free
+            || (!strict_policy
+                && cache.allow_stale_manifest_hydration
                 && !cache.module_closure_depends_on_lake_inputs(cfg, &cur));
         let artifacts_ok = (!strict_policy || !cur.is_root_pkg || entry.kernel_audited)
             && entry_inputs_ok
@@ -4623,7 +4637,10 @@ pub(super) fn is_dep_olean_fresh(
                 if m.pkg_name == spec.pkg_name
                     && m.toolchain == cfg.toolchain
                     && m.lean_githash == cfg.lean_githash
-                    && m.pkg_config_digest == spec.pkg_config_digest =>
+                    && m.pkg_config_digest == spec.pkg_config_digest
+                    && m.allowed_axioms == crate::splitter::allowed_axioms()
+                    && m.kernel_policy_digest
+                        == crate::splitter::current_kernel_policy_digest() =>
             {
                 m
             }
@@ -8493,10 +8510,9 @@ pub(super) fn probe_warm_on_disk_module_candidate(
             && m.lean_githash == cfg.lean_githash
             && m.pkg_config_digest == node.pkg_config_digest
             && (m.lake_inputs_digest == expected_ws_inputs || dep_closure_input_free)
-            && (!node.is_root_pkg
-                || (m.workspace_config_digest == cfg.canonical_config_digest
-                    && m.allowed_axioms == crate::splitter::allowed_axioms()
-                    && m.kernel_policy_digest == crate::splitter::current_kernel_policy_digest()))
+            && (!node.is_root_pkg || m.workspace_config_digest == cfg.canonical_config_digest)
+            && m.allowed_axioms == crate::splitter::allowed_axioms()
+            && m.kernel_policy_digest == crate::splitter::current_kernel_policy_digest()
         {
             m.modules.get(&rel_src)
         } else {

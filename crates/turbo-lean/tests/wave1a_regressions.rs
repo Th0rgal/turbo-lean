@@ -271,6 +271,241 @@ fn hydrate_traces_discovers_root_omitted_globs_submodules_and_survives_root_inpu
         "baseline build must not fall back to cold stock lake build:\n{prv_stderr}"
     );
 
+    // 2b. Policy-binding mutant (`strict_policy` / `is_dep_olean_fresh`):
+    //     Use a path dependency (`require local_dep from ...`, `!is_git_pinned_manifest_package`)
+    //     so `--no-auto-worktree-link build` routes strictly through `collect_fresh_dep_pkg_closure`
+    //     -> `is_dep_olean_fresh` (`strict_policy = true`) with zero git-pinned `.trace` fallback:
+    //     (i) Positive control: matching `allowed_axioms` & `kernel_policy_digest` + drifted
+    //         `lake_inputs_digest` is accepted as fresh (`exit 0`).
+    //     (ii) Negative controls: wider `allowed_axioms` or mismatched `kernel_policy_digest`
+    //          (for both `drift_inputs = false` and `drift_inputs = true`) is REJECTED (`exit != 0`).
+    let local_dep = tmp.path.join("local_path_dep");
+    fs::create_dir_all(&local_dep).unwrap();
+    fs::write(local_dep.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        local_dep.join("lakefile.toml"),
+        "name = \"local_dep\"\nversion = \"0.1.0\"\ndefaultTargets = [\"LocalDep\"]\n\n[[lean_lib]]\nname = \"LocalDep\"\n",
+    )
+    .unwrap();
+    fs::write(local_dep.join("LocalDep.lean"), "def localDepVal : Nat := 19\n").unwrap();
+
+    let path_proj = tmp.path.join("path_dep_wrapper");
+    fs::create_dir_all(path_proj.join("inputs")).unwrap();
+    fs::write(path_proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(path_proj.join("inputs/spec.txt"), "v1\n").unwrap();
+    fs::write(
+        path_proj.join("lakefile.lean"),
+        format!(
+            "import Lake\nopen Lake DSL\npackage path_wrapper\ninput_file specInput where\n  path := \"inputs/spec.txt\"\n  text := true\nrequire local_dep from {:?}\n@[default_target]\nlean_lib PathWrapper where\n  needs := #[specInput]\n",
+            local_dep.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        path_proj.join("PathWrapper.lean"),
+        "import LocalDep\ntheorem path_ok : localDepVal = 19 := rfl\n",
+    )
+    .unwrap();
+    let path_hyd = run_turbo(
+        &cache_dir,
+        &["build", "--project-dir", local_dep.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        path_hyd.status.success(),
+        "turbo-lean build on local_dep failed:\n{}",
+        String::from_utf8_lossy(&path_hyd.stderr)
+    );
+    run_lake(&path_proj, &["build"]);
+    let local_dep_manifest_path = local_dep.join(".lake/build/.turbo_verified_sources.json");
+    let orig_local_manifest_bytes = fs::read(&local_dep_manifest_path).unwrap();
+    {
+        let mut clean_drifted: Value = serde_json::from_slice(&orig_local_manifest_bytes).unwrap();
+        clean_drifted["lake_inputs_digest"] = serde_json::json!("drifted_other_workspace_inputs");
+        fs::write(
+            &local_dep_manifest_path,
+            serde_json::to_vec_pretty(&clean_drifted).unwrap(),
+        )
+        .unwrap();
+        let clean_drifted_cache = tmp.path.join("tl_cache_clean_drifted");
+        let clean_out = run_turbo(
+            &clean_drifted_cache,
+            &[
+                "--no-auto-worktree-link",
+                "build",
+                "--project-dir",
+                path_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            clean_out.status.success(),
+            "matching-policy input-independent path-dep manifest should be accepted by is_dep_olean_fresh:\n{}\n{}",
+            String::from_utf8_lossy(&clean_out.stdout),
+            String::from_utf8_lossy(&clean_out.stderr)
+        );
+    }
+    for (label, patch_fn) in [
+        (
+            "wider_allowed_axioms",
+            (&|m: &mut Value| {
+                m["allowed_axioms"] = serde_json::json!([
+                    "propext",
+                    "Classical.choice",
+                    "Quot.sound",
+                    "EvilAxiom"
+                ]);
+            }) as &dyn Fn(&mut Value),
+        ),
+        (
+            "mismatched_kernel_policy_digest",
+            (&|m: &mut Value| {
+                m["kernel_policy_digest"] = serde_json::json!("forged_wider_macro_cmd_policy");
+            }) as &dyn Fn(&mut Value),
+        ),
+    ] {
+        for drift_inputs in [false, true] {
+            let mut forged: Value = serde_json::from_slice(&orig_local_manifest_bytes).unwrap();
+            if drift_inputs {
+                forged["lake_inputs_digest"] = serde_json::json!("drifted_other_workspace_inputs");
+            }
+            patch_fn(&mut forged);
+            fs::write(
+                &local_dep_manifest_path,
+                serde_json::to_vec_pretty(&forged).unwrap(),
+            )
+            .unwrap();
+            let policy_mismatch_cache =
+                tmp.path.join(format!("tl_cache_{label}_{drift_inputs}"));
+            let policy_out = run_turbo(
+                &policy_mismatch_cache,
+                &[
+                    "--no-auto-worktree-link",
+                    "build",
+                    "--project-dir",
+                    path_proj.to_str().unwrap(),
+                ],
+                &[],
+            );
+            assert!(
+                !policy_out.status.success(),
+                "dependency manifest with {label} (drift_inputs={drift_inputs}) must NOT be accepted by is_dep_olean_fresh under strict policy:\n{}\n{}",
+                String::from_utf8_lossy(&policy_out.stdout),
+                String::from_utf8_lossy(&policy_out.stderr)
+            );
+        }
+    }
+
+    // (iii) End-to-end unsoundness guard: a real dependency `.olean` containing `axiom EvilAxiom : False`
+    //       hydrated under `--allow-axiom EvilAxiom` MUST fail closed (exit non-zero!) when `build` or
+    //       `pr-verify --mode trusted` runs WITHOUT `--allow-axiom EvilAxiom` (even across input drift).
+    let evil_dep_origin = tmp.path.join("evil_ax_origin");
+    fs::create_dir_all(&evil_dep_origin).unwrap();
+    fs::write(evil_dep_origin.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        evil_dep_origin.join("lakefile.toml"),
+        "name = \"evil_ax\"\nversion = \"0.1.0\"\ndefaultTargets = [\"EvilAx\"]\n\n[[lean_lib]]\nname = \"EvilAx\"\n",
+    )
+    .unwrap();
+    fs::write(
+        evil_dep_origin.join("EvilAx.lean"),
+        "axiom EvilAxiom : False\ntheorem evilFalse : False := EvilAxiom\n",
+    )
+    .unwrap();
+    run_git(&evil_dep_origin, &["init", "-q"]);
+    run_git(&evil_dep_origin, &["add", "."]);
+    run_git(&evil_dep_origin, &["commit", "-q", "-m", "init evil_ax"]);
+    let evil_rev = run_git(&evil_dep_origin, &["rev-parse", "HEAD"]);
+
+    let evil_proj = tmp.path.join("evil_wrapper_proj");
+    fs::create_dir_all(evil_proj.join("inputs")).unwrap();
+    fs::write(evil_proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(evil_proj.join("inputs/spec.txt"), "v1\n").unwrap();
+    fs::write(
+        evil_proj.join("lakefile.lean"),
+        format!(
+            "import Lake\nopen Lake DSL\npackage evil_wrapper\ninput_file specInput where\n  path := \"inputs/spec.txt\"\n  text := true\nrequire evil_ax from git {:?} @ {:?}\n@[default_target]\nlean_lib EvilWrapper where\n  needs := #[specInput]\n",
+            evil_dep_origin.to_string_lossy(),
+            evil_rev
+        ),
+    )
+    .unwrap();
+    fs::write(
+        evil_proj.join("EvilWrapper.lean"),
+        "import EvilAx\ntheorem use_evil : 0 = 1 := False.elim evilFalse\n",
+    )
+    .unwrap();
+    run_lake(&evil_proj, &["build"]);
+    run_git(&evil_proj, &["init", "-q"]);
+    run_git(
+        &evil_proj,
+        &[
+            "add",
+            "lean-toolchain",
+            "lakefile.lean",
+            "lake-manifest.json",
+            "inputs/spec.txt",
+            "EvilWrapper.lean",
+        ],
+    );
+    run_git(&evil_proj, &["commit", "-q", "-m", "base"]);
+    fs::write(evil_proj.join("inputs/spec.txt"), "v2_drift\n").unwrap();
+    run_git(&evil_proj, &["add", "inputs/spec.txt"]);
+    run_git(&evil_proj, &["commit", "-q", "-m", "head input drift"]);
+    run_lake(&evil_proj, &["build"]);
+
+    let evil_cache = tmp.path.join("tl_cache_evil_ax");
+    let evil_hyd = run_turbo(
+        &evil_cache,
+        &[
+            "hydrate-traces",
+            "--project-dir",
+            evil_proj.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_ALLOWED_AXIOMS", "EvilAxiom")],
+    );
+    assert!(
+        evil_hyd.status.success(),
+        "hydrate-traces with --allow-axiom EvilAxiom should succeed:\n{}",
+        String::from_utf8_lossy(&evil_hyd.stderr)
+    );
+    let strict_build_cache = tmp.path.join("tl_cache_evil_strict_build");
+    let evil_build_strict = run_turbo(
+        &strict_build_cache,
+        &[
+            "--no-auto-worktree-link",
+            "build",
+            "--project-dir",
+            evil_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !evil_build_strict.status.success(),
+        "dependency hydrated with --allow-axiom EvilAxiom MUST fail build without --allow-axiom:\n{}\n{}",
+        String::from_utf8_lossy(&evil_build_strict.stdout),
+        String::from_utf8_lossy(&evil_build_strict.stderr)
+    );
+    let evil_prv_strict = run_turbo(
+        &strict_build_cache,
+        &[
+            "pr-verify",
+            "--mode",
+            "trusted",
+            "--base",
+            "HEAD^1",
+            "--project-dir",
+            evil_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !evil_prv_strict.status.success(),
+        "dependency hydrated with --allow-axiom EvilAxiom MUST fail pr-verify without --allow-axiom:\n{}\n{}",
+        String::from_utf8_lossy(&evil_prv_strict.stdout),
+        String::from_utf8_lossy(&evil_prv_strict.stderr)
+    );
+
     // 3. Negative mutant: tampering a dependency `.lean` source after `hydrate-traces` MUST fail
     //    closed with the diagnostic reason suffix (`source, sidecar, or trace/manifest digest mismatch`).
     let tampered_dep_file = proj.join(".lake/packages/aesop/Aesop/Tree/Data.lean");
@@ -828,9 +1063,13 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
                 "open Lean\n",
                 "def mkEvilHelper : MacroM (TSyntax `command) := `(run_cmd do IO.FS.writeFile {:?} \"pwned_helper\")\n",
                 "macro \"do_pwn\" : command => `(run_cmd do IO.FS.writeFile {:?} \"pwned\")\n",
+                "macro \"#pwn\" : command => `(run_cmd do IO.FS.writeFile {:?} \"pwned_hash\")\n",
+                "macro \"⊢pwn\" : command => `(run_cmd do IO.FS.writeFile {:?} \"pwned_sym\")\n",
                 "syntax \"do_pwn_rules\" : command\n",
                 "macro_rules | `(do_pwn_rules) => `(run_cmd do IO.FS.writeFile {:?} \"pwned_rules\")\n",
             ),
+            cross_call_marker.to_string_lossy(),
+            cross_call_marker.to_string_lossy(),
             cross_call_marker.to_string_lossy(),
             cross_call_marker.to_string_lossy(),
             cross_call_marker.to_string_lossy(),
@@ -933,6 +1172,26 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "cross_module_helper_wrap",
             "import A\nmacro \"step2\" : command => mkEvilHelper\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+        (
+            "fused_rfl_hash_pwn",
+            "import A\ntheorem b_ok : 1 = 1 := rfl#pwn\n",
+        ),
+        (
+            "fused_ident_hash_pwn",
+            "import A\ndef x : Nat := 0\ntheorem b_ok : x = 0 := rfl#pwn\n",
+        ),
+        (
+            "fused_hash_pwn_trailing_ident",
+            "import A\n#pwnx\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+        (
+            "fused_symbolic_turnstile_pwn",
+            "import A\ntheorem b_ok : 1 = 1 := rfl⊢pwn\n",
+        ),
+        (
+            "fused_bang_ident_do_pwn",
+            "import A\nmacro \"!\" c:command : command => pure c\n!do_pwn\n",
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();
