@@ -1065,6 +1065,7 @@ class GhRunner:
         paginate: bool = False,
         payload: dict[str, Any] | None = None,
         allow_404: bool = False,
+        allow_403: bool = False,
     ) -> Any:
         cmd = ["api", "--method", method]
         if paginate:
@@ -1079,6 +1080,8 @@ class GhRunner:
         if res.returncode != 0:
             stderr = (res.stderr or "") + (res.stdout or "")
             if allow_404 and ("404" in stderr or "Not Found" in stderr):
+                return None
+            if allow_403 and ("403" in stderr or "Resource not accessible by integration" in stderr):
                 return None
             raise RuntimeError(f"`gh {' '.join(cmd)}` failed ({res.returncode}): {res.stderr.strip()}")
         out = res.stdout.strip()
@@ -1373,10 +1376,11 @@ def execute_live_pr_triage(
     else:
         merge_status = "manual review required (see flags/overlaps below)"
 
-    viewer = gh.api_json("user", allow_404=True)
     trusted_logins = {"github-actions[bot]"}
-    if isinstance(viewer, dict) and isinstance(viewer.get("login"), str):
-        trusted_logins.add(viewer["login"])
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() != "true":
+        viewer = gh.api_json("user", allow_404=True, allow_403=True)
+        if isinstance(viewer, dict) and isinstance(viewer.get("login"), str):
+            trusted_logins.add(viewer["login"])
 
     comment_body = render_triage_comment(decision, auto_merge_status=merge_status)
     comment_action = upsert_sticky_comment(
@@ -1631,6 +1635,7 @@ class FakeGhRunner(GhRunner):
         existing_comments: list[dict[str, Any]] | None = None,
         merge_succeeds: bool = True,
         merge_error: str = "GraphQL: Pull request Auto merge is not allowed for this repository",
+        user_403: bool = False,
     ) -> None:
         self.pr = pr
         self.pr_files = pr_files
@@ -1646,6 +1651,7 @@ class FakeGhRunner(GhRunner):
         self.comments: list[dict[str, Any]] = [dict(c) for c in (existing_comments or [])]
         self.merge_succeeds = merge_succeeds
         self.merge_error = merge_error
+        self.user_403 = user_403
         self.merge_calls: list[list[str]] = []
         self.api_calls: list[tuple[str, str]] = []
 
@@ -1666,6 +1672,7 @@ class FakeGhRunner(GhRunner):
         paginate: bool = False,
         payload: dict[str, Any] | None = None,
         allow_404: bool = False,
+        allow_403: bool = False,
     ) -> Any:
         del paginate
         self.api_calls.append((method, endpoint))
@@ -1673,6 +1680,10 @@ class FakeGhRunner(GhRunner):
         pr_num = int(self.pr["number"])
 
         if method == "GET" and endpoint == "user":
+            if self.user_403:
+                if allow_403:
+                    return None
+                raise RuntimeError("`gh api --method GET user` failed (1): gh: Resource not accessible by integration (HTTP 403)")
             return {"login": "github-actions[bot]", "type": "Bot"}
         if method == "GET" and endpoint == f"repos/{repo}/pulls/{pr_num}":
             out = dict(self.pr)
@@ -1993,6 +2004,7 @@ class PrTriageSelfTests(unittest.TestCase):
                 }
             ],
             merge_succeeds=False,  # Exercise graceful warning when repo auto-merge setting is off!
+            user_403=True,  # Simulate GitHub Actions GITHUB_TOKEN 403 on `GET /user`!
         )
         warnings: list[str] = []
         rep = execute_live_pr_triage(

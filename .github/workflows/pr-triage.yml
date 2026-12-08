@@ -1102,6 +1102,7 @@ jobs:
                   paginate: bool = False,
                   payload: dict[str, Any] | None = None,
                   allow_404: bool = False,
+                  allow_403: bool = False,
               ) -> Any:
                   cmd = ["api", "--method", method]
                   if paginate:
@@ -1116,6 +1117,8 @@ jobs:
                   if res.returncode != 0:
                       stderr = (res.stderr or "") + (res.stdout or "")
                       if allow_404 and ("404" in stderr or "Not Found" in stderr):
+                          return None
+                      if allow_403 and ("403" in stderr or "Resource not accessible by integration" in stderr):
                           return None
                       raise RuntimeError(f"`gh {' '.join(cmd)}` failed ({res.returncode}): {res.stderr.strip()}")
                   out = res.stdout.strip()
@@ -1410,10 +1413,11 @@ jobs:
               else:
                   merge_status = "manual review required (see flags/overlaps below)"
 
-              viewer = gh.api_json("user", allow_404=True)
               trusted_logins = {"github-actions[bot]"}
-              if isinstance(viewer, dict) and isinstance(viewer.get("login"), str):
-                  trusted_logins.add(viewer["login"])
+              if os.environ.get("GITHUB_ACTIONS", "").strip().lower() != "true":
+                  viewer = gh.api_json("user", allow_404=True, allow_403=True)
+                  if isinstance(viewer, dict) and isinstance(viewer.get("login"), str):
+                      trusted_logins.add(viewer["login"])
 
               comment_body = render_triage_comment(decision, auto_merge_status=merge_status)
               comment_action = upsert_sticky_comment(
