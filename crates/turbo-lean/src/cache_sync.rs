@@ -2148,6 +2148,7 @@ fn outputs_stay_within_node_artifacts(
 /// Resolve the Lake project at `canon_dir` and its module DAG over every root lib/exe target.
 fn load_project_dag(
     canon_dir: &Path,
+    expand_dependency_packages: bool,
 ) -> Option<(
     crate::module_builder::ProjectConfig,
     crate::module_builder::ModuleDag,
@@ -2169,7 +2170,8 @@ fn load_project_dag(
             targets.push(t);
         }
     }
-    let dag = crate::module_builder::build_module_dag_with_trust(&cfg, &targets, false)
+    let dag =
+        crate::module_builder::build_module_dag_with_trust(&cfg, &targets, expand_dependency_packages)
         .or_else(|_| crate::module_builder::build_module_dag(&cfg, &[]))
         .ok()?;
     Some((cfg, dag))
@@ -2201,7 +2203,7 @@ pub fn hydrate_lake_build_from_cas(
             return summary;
         }
     }
-    let Some((cfg, dag)) = load_project_dag(&canon_dir) else {
+    let Some((cfg, dag)) = load_project_dag(&canon_dir, false) else {
         return summary;
     };
     let project_name = canon_dir
@@ -3320,10 +3322,12 @@ fn resolve_cas_url(
         }
     }
     if let Some(raw) = read_proxy_url() {
-        return Ok(Some(CasEndpoint::new(
-            validate_cas_url(&raw)?,
-            CasUrlSource::Env,
-        )));
+        match validate_cas_url(&raw) {
+            Ok(url) => return Ok(Some(CasEndpoint::new(url, CasUrlSource::Env))),
+            Err(e) => {
+                eprintln!("[turbo-lean] warning: ignoring LEANCI_CACHE_PROXY_URL for /v1/cas: {e}")
+            }
+        }
     }
     Ok(cfg.url.clone().map(|url| {
         let source = if config_rev.is_some() {
@@ -3633,9 +3637,12 @@ impl CasClient {
                     return None;
                 }
                 self.static_token().or_else(|| {
+                    // The audience override (e.g. an alias of cas.lean.ci) is honoured only for
+                    // operator-chosen endpoints; a PR-controlled url gets its own origin.
                     let aud = std::env::var("LEANCI_CAS_OIDC_AUDIENCE")
                         .ok()
                         .filter(|s| !s.trim().is_empty())
+                        .filter(|_| self.endpoint.source != CasUrlSource::WorkingTreeConfig)
                         .unwrap_or_else(|| self.endpoint.origin());
                     github_actions_oidc_token(&aud).unwrap_or_else(|e| {
                         eprintln!("[turbo-lean] warning: {e}");
@@ -4007,24 +4014,27 @@ fn cas_push(
     })?;
 
     // 3. Publish the manifest (the server re-checks every blob and rolls `latest.json`).
-    let dag_deps: Option<HashMap<String, Vec<String>>> = lean_dir
-        .canonicalize()
-        .ok()
-        .and_then(|d| load_project_dag(&d))
-        .map(|(_, dag)| {
-            dag.nodes
-                .values()
-                .map(|n| {
-                    let mut d = n.direct_dag_deps.clone();
-                    d.extend(n.external_olean_deps.iter().map(|(m, _)| m.clone()));
-                    d.sort();
-                    d.dedup();
-                    (n.module_name.clone(), d)
-                })
-                .collect()
-        });
-    let deps_complete = dag_deps.as_ref().is_some_and(|d| !d.is_empty());
-    let deps = dag_deps.unwrap_or_default();
+    // Import edges from the project DAG, plus the dependency-package-expanding DAG that
+    // `build_cone_export_filter` uses, so dependency modules in the manifest get edges too.
+    let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    if let Ok(canon) = lean_dir.canonicalize() {
+        for expand in [false, true] {
+            if let Some((_, dag)) = load_project_dag(&canon, expand) {
+                for n in dag.nodes.values() {
+                    let entry = deps.entry(n.module_name.clone()).or_default();
+                    entry.extend(n.direct_dag_deps.iter().cloned());
+                    entry.extend(n.external_olean_deps.iter().map(|(m, _)| m.clone()));
+                    entry.sort();
+                    entry.dedup();
+                }
+            }
+        }
+    }
+    // `--cone` slicing is only sound if every published module's edges are known.
+    let deps_complete = actions.iter().all(|a| {
+        let module = cas_module_name(&a.outputs);
+        module.is_empty() || deps.contains_key(&module)
+    });
     let modules: Vec<CasModule> = actions
         .iter()
         .map(|a| {
@@ -4118,6 +4128,7 @@ fn cas_fetch_blob(client: &CasClient, hash: &str, size: u64, dest: &Path) -> Res
     let mut counted = CountingReader {
         inner: resp.into_reader().take(MAX_CAS_BLOB_BYTES + 1),
         count: 0,
+        transport_failed: false,
     };
     let res = (|| -> Result<()> {
         let mut decoder = zstd::stream::read::Decoder::new(&mut counted)
@@ -4151,19 +4162,36 @@ fn cas_fetch_blob(client: &CasClient, hash: &str, size: u64, dest: &Path) -> Res
     if res.is_err() {
         let _ = fs::remove_file(dest);
     }
-    res.map(|()| counted.count)
+    match res {
+        Ok(()) => Ok(counted.count),
+        // A broken connection is a transport failure (fall back), not tampering.
+        Err(e) if counted.transport_failed => Err(anyhow::anyhow!(
+            "CAS blob {hash}: download interrupted: {e:#}"
+        )),
+        Err(e) => Err(e),
+    }
 }
 
+/// Counts bytes read and remembers whether the *transport* (not the decoder) failed, so a
+/// dropped connection falls back instead of being reported as tampering.
 struct CountingReader<R> {
     inner: R,
     count: u64,
+    transport_failed: bool,
 }
 
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.count += n as u64;
-        Ok(n)
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.count += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                self.transport_failed = true;
+                Err(e)
+            }
+        }
     }
 }
 

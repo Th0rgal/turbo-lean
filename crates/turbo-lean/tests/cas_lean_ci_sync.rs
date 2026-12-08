@@ -193,6 +193,10 @@ struct CasState {
     require_read_auth: bool,
     /// Requests that carried `Authorization`.
     authed_requests: usize,
+    /// Cut this blob's response off halfway (a dropped connection).
+    truncate_blob: Option<String>,
+    /// Audiences requested from the mock Actions OIDC endpoint.
+    oidc_audiences: Vec<String>,
 }
 
 struct MockCas {
@@ -234,6 +238,16 @@ fn handle(
     if st.unsupported {
         return (404, b"{}".to_vec());
     }
+    let (path, q) = split_query(target);
+    if path == "/oidc" {
+        let aud = q
+            .get("audience")
+            .cloned()
+            .unwrap_or_default()
+            .replace("%3A", ":");
+        st.oidc_audiences.push(aud);
+        return (200, br#"{"value":"oidc-token"}"#.to_vec());
+    }
     if auth.is_some() {
         st.authed_requests += 1;
     }
@@ -241,9 +255,11 @@ fn handle(
     if method == "GET" && st.require_read_auth && !authed {
         return (401, b"{}".to_vec());
     }
-    let (path, q) = split_query(target);
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
+        ("GET", ["v1", "cas", "blobs", h]) if st.truncate_blob.as_deref() == Some(*h) => {
+            (599, st.blobs[*h].clone())
+        }
         ("GET", ["v1", "cas", "blobs", h]) => match st.blobs.get(*h) {
             Some(data) if st.tamper_blob.as_deref() == Some(*h) => {
                 let _ = data;
@@ -381,6 +397,17 @@ fn serve_one(mut stream: TcpStream, state: &Mutex<CasState>) {
         let _ = reader.read_exact(&mut body);
     }
     let (code, resp) = handle(state, &method, &target, auth, body);
+    if code == 599 {
+        // Promise the full body, send half, hang up.
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            resp.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(&resp[..resp.len() / 2]);
+        let _ = stream.flush();
+        return;
+    }
     respond(&mut stream, code, &resp);
 }
 
@@ -1018,4 +1045,79 @@ elif a[1] == "upload":
             .contains("401"),
         "{fallback}"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn audience_override_never_applies_to_working_tree_urls_and_drops_fall_back() {
+    let tmp = TempDir::new("aud");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+    push(&warm, &repo, &cas);
+
+    // Working-tree `[cache] url` + Actions OIDC + an audience override for cas.lean.ci:
+    // the token minted for this endpoint is scoped to *its* origin, never cas.lean.ci.
+    cas.state.lock().unwrap().require_read_auth = true;
+    let cold = tmp.path.join("cold");
+    clone_cold(&repo, &cold);
+    write_file(
+        &cold.join("turbo-lean.toml"),
+        &format!("[cache]\nrepo = \"{REPO}\"\nurl = \"{}\"\n", cas.url),
+    );
+    let oidc_url = format!("{}/oidc", cas.url);
+    let _ = run_turbo(
+        &tmp.path.join("c1"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--project-dir",
+            cold.to_str().unwrap(),
+        ],
+        &[
+            ("ACTIONS_ID_TOKEN_REQUEST_URL", &oidc_url),
+            ("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "req"),
+            ("LEANCI_CAS_OIDC_AUDIENCE", "https://cas.lean.ci"),
+        ],
+    );
+    let auds = cas.state.lock().unwrap().oidc_audiences.clone();
+    assert!(
+        !auds.is_empty(),
+        "OIDC token should be requested after the 401"
+    );
+    assert!(
+        auds.iter().all(|a| a == &cas.url),
+        "audience must be the endpoint origin, got {auds:?}"
+    );
+
+    // A connection dropped mid-blob is a transport failure: fall back, don't cry tamper.
+    {
+        let mut st = cas.state.lock().unwrap();
+        st.require_read_auth = false;
+        st.truncate_blob = st.blobs.keys().next().cloned();
+    }
+    let cold2 = tmp.path.join("cold2");
+    clone_cold(&repo, &cold2);
+    let out = run_turbo(
+        &tmp.path.join("c2"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold2.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("download interrupted"), "{stderr}");
+    assert!(!stderr.contains("BLAKE3 integrity mismatch"), "{stderr}");
 }
