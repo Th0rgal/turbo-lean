@@ -55,6 +55,7 @@ import TurboLean.ZygoteWorker.Env
 import TurboLean.ZygoteWorker.Wire
 import TurboLean.ZygoteWorker.KernelAudit
 import TurboLean.ZygoteWorker.NearMiss
+import TurboLean.ZygoteWorker.ProvedRuns
 open Lean Elab
 
 namespace TurboLean.ZygoteWorker
@@ -3928,6 +3929,13 @@ def main (args : List String) : IO Unit := do
     return
   | "--dump-module-csimp" :: mods =>
     let (ok, payload) ← TurboLean.ZygoteWorker.dumpModuleCSimpJson mods
+    IO.println payload
+    if !ok then
+      IO.Process.exit 1
+    return
+  | "--proved-runs-audit" :: modArgs =>
+    let (ok, payload) ← TurboLean.ZygoteWorker.provedRunsAuditCliMain
+      (fun cs e => discard <| TurboLean.ZygoteWorker.replayKernelConstants cs e) modArgs
     IO.println payload
     if !ok then
       IO.Process.exit 1
