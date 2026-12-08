@@ -1235,6 +1235,14 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nopen Lean Elab Command\ndef mkEvilRunCmd : CommandElabM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_nested_elab_rules_runcmd\")\nelab_rules : command | `(#check $_x) => do elabCommand (← mkEvilRunCmd)\n#check 1\ntheorem b_ok : 1 = 1 := rfl\n",
         cross_call_marker.to_string_lossy()
     );
+    let main_module_branch_macro_rules_src = format!(
+        "import Lean\nopen Lean\ndef mkSyntaxCmd : MacroM Syntax := `(syntax \"foo_mm\" : term)\nmacro_rules | `(#check $_x) => do\n  if (← Lean.MonadQuotation.getMainModule).getRoot == `B then mkSyntaxCmd else Macro.throwUnsupported\n#check 1\ndef z (foo_mm : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_main_module_branch\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let hygctx_branch_macro_rules_src = format!(
+        "import Lean\nopen Lean\ndef mkSyntaxCmd : MacroM Syntax := `(syntax \"foo_hc\" : term)\nmacro_rules | `(#check $_x) => do\n  if (← Lean.MonadQuotation.getMainModule).toString.endsWith \"_hygCtx\" then mkSyntaxCmd else Macro.throwUnsupported\n#check 1\ndef z (foo_hc : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_hygctx_branch\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1351,6 +1359,14 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "nested_elab_rules_runcmd_on_check_layer2",
             nested_elab_rules_runcmd_on_check_src.as_str(),
+        ),
+        (
+            "main_module_branch_macro_rules_layer2",
+            main_module_branch_macro_rules_src.as_str(),
+        ),
+        (
+            "hygctx_branch_macro_rules_layer2",
+            hygctx_branch_macro_rules_src.as_str(),
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();

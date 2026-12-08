@@ -1323,7 +1323,8 @@ pub(super) fn build_module_compile_command_with_priority(
                     .env("LEAN_PATH", lean_path_env)
                     .env("LD_LIBRARY_PATH", ld_library_path_env)
                     .arg("--check-quoted-macro-cmd")
-                    .arg(&node.src_path);
+                    .arg(&node.src_path)
+                    .arg(&node.src_root);
                 let timeout_ms = module_compile_timeout_secs(false).saturating_mul(1000);
                 let gate_out = crate::zygote::run_lean_command(&mut gate_cmd, Some(timeout_ms))
                     .context("Failed to run `--check-quoted-macro-cmd` module compile gate")?;
@@ -2007,18 +2008,68 @@ fn verify_target_quoted_macro_cmd_parse(
         )
         .context("Failed to build `turbo-zygote` for `--allow-macro-cmd` parser gate")?;
 
+        let infer_src_root_for_target = |target: &Path| -> PathBuf {
+            if let Some(c) = cfg {
+                let canon_t = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+                for pkg in std::iter::once(&c.root_pkg).chain(c.dep_pkgs.iter()) {
+                    let base = pkg.pkg_root.join(&pkg.src_dir);
+                    let mut roots: Vec<PathBuf> = pkg
+                        .libs
+                        .iter()
+                        .filter_map(|l| l.src_dir.as_ref().map(|d| base.join(d)))
+                        .chain(
+                            pkg.exes
+                                .iter()
+                                .filter_map(|e| e.src_dir.as_ref().map(|d| base.join(d))),
+                        )
+                        .collect();
+                    roots.push(base);
+                    for r in roots {
+                        let canon_r = r.canonicalize().unwrap_or_else(|_| r.clone());
+                        if canon_t.starts_with(&canon_r) {
+                            return canon_r;
+                        }
+                    }
+                }
+            }
+            let canon_w = work_dir.canonicalize().unwrap_or_else(|_| work_dir.clone());
+            let canon_t = target.canonicalize().unwrap_or_else(|_| target.to_path_buf());
+            if canon_t.starts_with(&canon_w) {
+                canon_w
+            } else {
+                target.parent().unwrap_or(&work_dir).to_path_buf()
+            }
+        };
+
         let mut scratch_opt = None;
-        let check_path: PathBuf = if let Some(inline_s) = inline_opt {
+        let orig_root_dir = infer_src_root_for_target(tf);
+        let (check_path, check_root_dir): (PathBuf, PathBuf) = if let Some(inline_s) = inline_opt {
             let scratch = crate::check::PrivateScratchDir::create(
                 &crate::check::verified_private_temp_scratch_base()?,
                 "turbo_qparse",
             )?;
-            let p = scratch.path.join("InlineQuotedMacroProbe.lean");
+            let canon_t = tf.canonicalize().unwrap_or_else(|_| tf.to_path_buf());
+            let rel_path = canon_t
+                .strip_prefix(&orig_root_dir)
+                .ok()
+                .filter(|r| !r.as_os_str().is_empty() && r.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    PathBuf::from(
+                        tf.file_name()
+                            .unwrap_or_else(|| std::ffi::OsStr::new("InlineQuotedMacroProbe.lean")),
+                    )
+                });
+            let p = scratch.path.join(&rel_path);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent)?;
+            }
             crate::check::create_readonly_private_file(&p, inline_s.as_bytes())?;
+            let root = scratch.path.clone();
             scratch_opt = Some(scratch);
-            p
+            (p, root)
         } else {
-            tf.to_path_buf()
+            (tf.to_path_buf(), orig_root_dir)
         };
 
         let run_gate_once = |cur_lp: &str, cur_ld: &str| -> Result<std::process::Output> {
@@ -2030,7 +2081,8 @@ fn verify_target_quoted_macro_cmd_parse(
                 .env("LEAN_PATH", cur_lp)
                 .env("LD_LIBRARY_PATH", cur_ld)
                 .arg("--check-quoted-macro-cmd")
-                .arg(&check_path);
+                .arg(&check_path)
+                .arg(&check_root_dir);
             crate::zygote::run_lean_command(&mut gate_cmd, Some(60_000))
                 .context("Failed to execute `--check-quoted-macro-cmd` parser gate")
         };

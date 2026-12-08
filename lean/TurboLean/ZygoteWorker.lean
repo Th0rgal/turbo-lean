@@ -430,14 +430,95 @@ def installPoisonGateElabs (includeEval : Bool) (env : Environment) (poisonFlag 
     baseKinds ++ [`Lean.Parser.Command.eval, `Lean.Parser.Command.evalBang, `Lean.Parser.Command.exit]
   else
     baseKinds
+  -- `addLocalEntry` prepends to `stateStack`'s runtime lookup table without appending to
+  -- `newEntries`, so zero fake `OLeanEntry` records are ever serialized into `.olean` artifacts
+  -- emitted by `emit_olean`, `emit_outline_olean`, or `compactPrefix?`.
   kinds.foldl
-    (fun e k => Command.commandElabAttribute.ext.addEntry e {
+    (fun e k => Command.commandElabAttribute.ext.addLocalEntry e {
       key := k
       declName := `TurboLean.KernelGate.poisonGateElab
       value := fn
       isBuiltin := false
     })
     env
+
+def isGrammarDeclKindName (k : Name) : Bool :=
+  k == `Lean.Parser.Command.syntax ||
+  k == `Lean.Parser.Command.syntaxAbbrev ||
+  k == `Lean.Parser.Command.syntaxCat ||
+  k == `Lean.Parser.Command.catBehavior ||
+  k == `Lean.Parser.Command.binderPredicate ||
+  k == `Lean.Parser.Command.notation ||
+  k == `Lean.Parser.Command.mixfix ||
+  k == `Lean.Parser.Command.infix ||
+  k == `Lean.Parser.Command.infixl ||
+  k == `Lean.Parser.Command.infixr ||
+  k == `Lean.Parser.Command.prefix ||
+  k == `Lean.Parser.Command.postfix ||
+  k == `Lean.Parser.Command.macro ||
+  k == `Lean.Parser.Command.macro_rules ||
+  k == `Lean.Parser.Command.elab ||
+  k == `Lean.Parser.Command.elab_rules ||
+  k == `Lean.Parser.Command.registerSimpAttr ||
+  k == `Lean.Parser.Command.registerLabelAttr ||
+  k == `Lean.Parser.Command.registerGrindAttr ||
+  k == `Lean.Parser.Command.registerSymSimpAttr ||
+  k == `Lean.Parser.Command.registerTryTactic ||
+  k == `Lean.Parser.Command.register_tactic_tag ||
+  k == `Lean.Parser.Command.tactic_extension
+
+partial def isStaticTopLevelGrammarDecl (cmd : Syntax) : Bool :=
+  let k := cmd.getKind
+  if isGrammarDeclKindName k then true
+  else if k == `Lean.Parser.Command.in then
+    match cmd.getArgs.back? with
+    | some inner => isStaticTopLevelGrammarDecl inner
+    | none => false
+  else false
+
+partial def stxContainsGrammarDeclKind : Syntax → Bool
+  | .node _ k args => isGrammarDeclKindName k || args.any stxContainsGrammarDeclKind
+  | _ => false
+
+def isQuotedGrammarKeywordAtom (t : String) : Bool :=
+  t == "syntax" ||
+  t == "declare_syntax_cat" ||
+  t == "notation" ||
+  t == "infix" ||
+  t == "infixl" ||
+  t == "infixr" ||
+  t == "prefix" ||
+  t == "postfix" ||
+  t == "binder_predicate"
+
+def isDynamicParserApiIdent (s : String) : Bool :=
+  s.endsWith "addParserTokens" ||
+  s.endsWith "registerParserCategory" ||
+  s.endsWith "registerParserAttribute" ||
+  s.endsWith "registerBuiltinParserAttribute" ||
+  s.endsWith "parserExtension" ||
+  s.endsWith "Parser.Command.syntax" ||
+  s.endsWith "Parser.Command.syntaxAbbrev" ||
+  s.endsWith "Parser.Command.syntaxCat" ||
+  s.endsWith "Parser.Command.notation" ||
+  s.endsWith "Parser.Command.mixfix"
+
+partial def stxHasDynamicGrammarPayload (inQuot : Bool) (s : Syntax) : Bool :=
+  match s with
+  | .atom _ v =>
+      inQuot && isQuotedGrammarKeywordAtom v.trimAscii.toString
+  | .ident _ _ n _ =>
+      isDynamicParserApiIdent n.toString
+  | .node _ k args =>
+      if inQuot && isGrammarDeclKindName k then
+        true
+      else if s.isAntiquot || s.isAntiquotSplice || k == `antiquotNestedExpr then
+        args.any (stxHasDynamicGrammarPayload false)
+      else if s.isQuot || k == `Lean.Parser.Term.quot || k == `Lean.Parser.Term.dynamicQuot then
+        args.any (stxHasDynamicGrammarPayload true)
+      else
+        args.any (stxHasDynamicGrammarPayload inQuot)
+  | _ => false
 
 def isLowLevelSyntaxHookAttrName (raw : String) : Bool :=
   let seg := (raw.splitOn ".").getLastD raw
@@ -570,6 +651,8 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) (poisonFlag : IO.
     return some "[TurboLean.KernelGate] top-level checking-weakening or #eval/#exit command is forbidden under --allow-macro-cmd"
   if stxHasLowLevelSyntaxHookAttr false cmd then
     return some "[TurboLean.KernelGate] low-level @[macro/elab/..._parser] attribute cannot be combined with macro-quoted checking-weakening command"
+  if stxHasDynamicGrammarPayload false cmd then
+    return some "[TurboLean.KernelGate] quoted/dynamic syntax or parser-table registration cannot be combined with macro-quoted checking-weakening command"
   if Parser.isTerminalCommand cmd then
     return none
   let expOpt ← Frontend.runCommandElabM do
@@ -584,19 +667,29 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) (poisonFlag : IO.
     return some "[TurboLean.KernelGate] top-level checking-weakening or #eval/#exit command is forbidden under --allow-macro-cmd"
   if stxHasLowLevelSyntaxHookAttr false exp then
     return some "[TurboLean.KernelGate] low-level @[macro/elab/..._parser] attribute cannot be combined with macro-quoted checking-weakening command"
+  if stxHasDynamicGrammarPayload false exp then
+    return some "[TurboLean.KernelGate] quoted/dynamic syntax or parser-table registration cannot be combined with macro-quoted checking-weakening command"
+  let staticGrammarCmd := isStaticTopLevelGrammarDecl cmd
+  if exp != cmd && !staticGrammarCmd && stxContainsGrammarDeclKind exp then
+    return some "[TurboLean.KernelGate] macro-generated grammar declaration is forbidden under --allow-macro-cmd"
   poisonFlag.set false
   let curCs ← Frontend.getCommandState
+  let preParserEntries := (Parser.parserExtension.ext.getState (asyncMode := .local) curCs.env).newEntries.length
   Frontend.setCommandState { curCs with env := installPoisonGateElabs true curCs.env poisonFlag }
   let threw ← try
     Frontend.elabCommandAtFrontend cmd
     pure false
   catch _ =>
     pure true
+  let postCs ← Frontend.getCommandState
+  let postParserEntries := (Parser.parserExtension.ext.getState (asyncMode := .local) postCs.env).newEntries.length
   Frontend.setMessages {}
   if (← poisonFlag.get) then
     return some "[TurboLean.KernelGate] dynamic checking-weakening or #eval/#exit command execution is forbidden under --allow-macro-cmd"
   if threw then
     return some "[TurboLean.KernelGate] command elaboration threw unhandled exception under --allow-macro-cmd"
+  if !staticGrammarCmd && postParserEntries != preParserEntries then
+    return some "[TurboLean.KernelGate] dynamic runtime parser-extension mutation is forbidden under --allow-macro-cmd"
   loopVerifyQuotedParse ictx poisonFlag
 
 inductive QuotedParseVerdict where
@@ -604,7 +697,7 @@ inductive QuotedParseVerdict where
   | importMissing (msg : String)
   | violation (msg : String)
 
-def verifyQuotedMacroCmdFile (filePath : String) : IO QuotedParseVerdict := do
+def verifyQuotedMacroCmdFile (filePath : String) (rootDirOpt : Option String := none) : IO QuotedParseVerdict := do
   let src ← IO.FS.readFile (System.FilePath.mk filePath)
   let inputCtx := Parser.mkInputContext src filePath
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
@@ -618,9 +711,18 @@ def verifyQuotedMacroCmdFile (filePath : String) : IO QuotedParseVerdict := do
     Lean.importModules imports {} 1025 #[] false true level
   catch e =>
     return .importMissing s!"[TurboLean.KernelGate] failed to import header under --allow-macro-cmd: {e}"
+  let modName ← try
+    match rootDirOpt.filter (!·.trimAscii.toString.isEmpty) with
+    | some rd => Lean.moduleNameOfFileName (System.FilePath.mk filePath) (some (System.FilePath.mk rd))
+    | none => Lean.moduleNameOfFileName (System.FilePath.mk filePath) none
+  catch _ =>
+    pure `_check_input
   let poisonFlag ← IO.mkRef false
-  let env := installPoisonGateElabs true env0 poisonFlag
-  let initState := Command.mkState env {} {}
+  let env := (installPoisonGateElabs true env0 poisonFlag).setMainModule modName
+  let stockOpts := ({} : Options)
+    |>.setBool `Elab.async true
+    |>.setBool `internal.cmdlineSnapshots true
+  let initState := Command.mkState env {} stockOpts
   let (errOpt, _) ← (loopVerifyQuotedParse inputCtx poisonFlag { inputCtx }).run {
     commandState := initState
     parserState := parserState
@@ -3804,7 +3906,18 @@ def main (args : List String) : IO Unit := do
     IO.println s!"\{\"decls\":[{String.intercalate "," entries.toList}]}"
     return
   | ["--check-quoted-macro-cmd", filePath] =>
-    match (← TurboLean.ZygoteWorker.verifyQuotedMacroCmdFile filePath) with
+    match (← TurboLean.ZygoteWorker.verifyQuotedMacroCmdFile filePath none) with
+    | .violation err =>
+      IO.eprintln err
+      IO.Process.exit 2
+    | .importMissing err =>
+      IO.eprintln err
+      IO.Process.exit 3
+    | .ok =>
+      IO.println "{\"ok\":true}"
+    return
+  | ["--check-quoted-macro-cmd", filePath, rootDir] =>
+    match (← TurboLean.ZygoteWorker.verifyQuotedMacroCmdFile filePath (some rootDir)) with
     | .violation err =>
       IO.eprintln err
       IO.Process.exit 2

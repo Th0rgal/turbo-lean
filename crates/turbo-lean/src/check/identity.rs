@@ -264,7 +264,8 @@ fn verify_quoted_macro_cmd_via_zygote(
             ),
         )
         .arg("--check-quoted-macro-cmd")
-        .arg(source_file);
+        .arg(source_file)
+        .arg(source_file.parent().unwrap_or(project_dir));
     let budget_ms = crate::zygote::decl_identity_reader_budget_ms(false, request_started);
     let out = crate::zygote::run_lean_command(&mut cmd, Some(budget_ms))
         .context("Failed to run `--check-quoted-macro-cmd` parser gate")?;

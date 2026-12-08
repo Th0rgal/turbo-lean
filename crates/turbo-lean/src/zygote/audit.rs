@@ -3275,6 +3275,68 @@ fn run_audited_lean_shard_impl(
         crate::check::freeze_private_dir(&src_dir.path)?;
         (lf, src_dir.path.clone(), None)
     };
+    if crate::splitter::allow_macro_cmd_enabled()
+        && (source.contains("run_cmd")
+            || source.contains("run_elab")
+            || source.contains("run_meta"))
+    {
+        let shard_hyg =
+            crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(source));
+        anyhow::ensure!(
+            !shard_hyg.has_unquoted_checking_weakening_cmd && !shard_hyg.has_delimiter_syntax_atom,
+            "Soundness hygiene violation in audited shard: {}",
+            shard_hyg.flagged_items.join(", ")
+        );
+        let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
+        let mut boot_env = env_vars.clone();
+        tools.apply_env(&mut boot_env);
+        let zygote = ensure_zygote_binary_at(store_root, &tools.lean, &boot_env)?;
+        let mut prefix_cmd = crate::module_builder::verifier_command(&tools.lean, &boot_env)?;
+        prefix_cmd.arg("--print-prefix");
+        let prefix_out = prefix_cmd
+            .output()
+            .context("Failed to query Lean toolchain prefix for shard `--allow-macro-cmd` gate")?;
+        anyhow::ensure!(prefix_out.status.success(), "`lean --print-prefix` failed");
+        let prefix = PathBuf::from(String::from_utf8_lossy(&prefix_out.stdout).trim());
+        let gate_lp = boot_env
+            .get("LEAN_PATH")
+            .cloned()
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .chain(std::iter::once(
+                prefix.join("lib/lean").display().to_string(),
+            ))
+            .collect::<Vec<_>>()
+            .join(":");
+        let gate_ld = format!(
+            "{}:{}",
+            prefix.join("lib/lean").display(),
+            prefix.join("lib").display()
+        );
+        let mut gate_cmd = Command::new(&zygote);
+        gate_cmd
+            .envs(&boot_env)
+            .env("PATH", crate::module_builder::verifier_path(&tools.lean))
+            .env("LEAN", &tools.lean)
+            .env("LEAN_PATH", &gate_lp)
+            .env("LD_LIBRARY_PATH", &gate_ld)
+            .arg("--check-quoted-macro-cmd")
+            .arg(&lean_file)
+            .arg(&root_dir);
+        if let Some(dir) = cwd {
+            gate_cmd.current_dir(dir);
+        }
+        let gate_out = run_lean_command(&mut gate_cmd, timeout_ms)
+            .context("Failed to run `--check-quoted-macro-cmd` shard compile gate")?;
+        if !gate_out.status.success() {
+            anyhow::bail!(
+                "Soundness hygiene violation in `{}`: {}{}",
+                lean_file.display(),
+                String::from_utf8_lossy(&gate_out.stdout),
+                String::from_utf8_lossy(&gate_out.stderr)
+            );
+        }
+    }
     let out_olean = out_dir.path.join(format!("{}.olean", mod_name));
     let reader_olean = reader_dir.path.join(format!("{}.olean", mod_name));
     let nonce_env_val = format!("shard_{}", nonce);
