@@ -53,7 +53,7 @@ structure VerifiedTVPassContract where
   run   : LNIRDecl → Option LNIRDecl
   sound : ∀ (d d' : LNIRDecl), run d = some d' → CodeRefines d.body d'.body
 ```
-- The compiler pipeline in `LeanNative/Transform/Pass.lean` *(in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* must accept **only** `List (VerifiedTransformContract ⊕ VerifiedTVPassContract)`.
+- The compiler pipeline in `LeanNative/Transform/Pass.lean` *(removed from this repository in the `lean-native` split cleanup, `#665`)* must accept **only** `List (VerifiedTransformContract ⊕ VerifiedTVPassContract)`.
 - Stringly-typed `OptimizationCert.theoremRef : String` and `verifiedTheoremRegistry : List String` in `CertChecker.lean` are **deleted**. If a pass is not wrapped in `VerifiedTransformContract` or `VerifiedTVPassContract` with a machine-checked proof of `CodeRefines` on its exact `run` function, **it does not typecheck**.
 
 ---

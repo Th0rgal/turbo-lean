@@ -99,8 +99,8 @@ Typed Target IRs Grounded in Official External Semantics (G3.3):
 
 ### Historical Motivation & Ratchet Baseline
 Early feature waves accumulated substantial structural duplication across the repository (subsequently ratcheted down by CI gates `Bridge.lean <= 350 LOC` and `CoreCLI.lean <= 1000 LOC`, with backend string-emitter unification continuing below):
-- `lean/LeanNative/Driver/CoreCLI.lean` *(now in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* had grown to **~7,500 LOC** of embedded C/SIMD/Metal source strings (now gated at `<= 1,000 LOC`).
-- `lean/LeanNative/IR/Bridge.lean` *(now in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* had grown to **~2,000 LOC** of ad-hoc Wave 15–32 AST matchers (now gated at `<= 350 LOC`).
+- `lean/LeanNative/Driver/CoreCLI.lean` *(removed from this repository in the `lean-native` split cleanup, `#665`)* had grown to **~7,500 LOC** of embedded C/SIMD/Metal source strings (now gated at `<= 1,000 LOC`).
+- `lean/LeanNative/IR/Bridge.lean` *(removed from this repository in the `lean-native` split cleanup, `#665`)* had grown to **~2,000 LOC** of ad-hoc Wave 15–32 AST matchers (now gated at `<= 350 LOC`).
 - `lean/LeanNative/Spec.lean` *(now in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))* and `lean/TurboLean/Spec.lean` accumulated repetitive 4-field boolean `MetaGateSpec` blocks suitable for higher-order combinator factoring.
 
 ### Target Architecture (Compress Maintained LOC by $\ge 50\%$ While Increasing Coverage)
@@ -124,7 +124,7 @@ Early feature waves accumulated substantial structural duplication across the re
 
 ### Target Architecture
 Even with machine-checked proofs, specification blind spots (e.g., mismatched FFI calling conventions, unmodeled runtime closures, or ABI alignment edge cases) can only be caught by executing real programs end-to-end.
-- Establish the automated **3-Way Differential Conformance Harness** defined in [`CONFORMANCE_SUITE.md`](https://github.com/Th0rgal/lean-native/blob/main/roadmap/CONFORMANCE_SUITE.md) *(maintained in [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native))*, requiring **100% bitwise output parity and zero RC heap leaks** across:
+- Establish the automated **3-Way Differential Conformance Harness** defined in `CONFORMANCE_SUITE.md` *(removed from this repository in the `lean-native` split cleanup, `#665`)*, requiring **100% bitwise output parity and zero RC heap leaks** across:
   1. Stock Lean 4 C compiler (`lean -c`),
   2. Formal `LNIR` operational interpreter (`evalDecl`), and
   3. `LeanNative` compiled native/SIMD/GPU binaries
