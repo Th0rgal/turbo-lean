@@ -57,6 +57,14 @@ pub struct HygieneReport {
     pub has_checking_weakening: bool,
     #[serde(default)]
     pub has_checking_weakening_option: bool,
+    #[serde(default)]
+    pub has_unquoted_checking_weakening_cmd: bool,
+    #[serde(default)]
+    pub has_quoted_checking_weakening_cmd: bool,
+    #[serde(default)]
+    pub has_delimiter_syntax_atom: bool,
+    #[serde(default)]
+    pub quoted_macro_trigger_tokens: Vec<String>,
     pub flagged_items: Vec<String>,
 }
 
@@ -628,6 +636,15 @@ const BV_DECIDE_PROBE_AXIOMS: [&str; 1] = ["Pkg.thm._native.bv_decide.ax_1_1"];
 /// Route hygiene item admission through the shared Lean C-ABI gate (`turbo_spec_verify_hygiene_item_admitted`)
 /// using the exact same `glob_match` axiom policy as the kernel gate (`ZygoteWorker.isAllowedAxiom`).
 fn item_allowed(item: &str, allowed: &[String], allow_interactive_sorry: bool) -> bool {
+    let kind = item_kind(item);
+    if kind == "custom syntax delimiter token (quotation-boundary hazard)" {
+        return !allow_macro_cmd_enabled();
+    }
+    if allow_macro_cmd_enabled()
+        && kind.starts_with("macro-quoted checking-weakening command ")
+    {
+        return true;
+    }
     let kind_code: u8 = match item_kind(item) {
         "native_decide/ofReduceBool" => 1,
         "bv_decide" => 2,
@@ -692,6 +709,20 @@ pub(crate) const TRUSTED_HOST_EFFECTS_ENV: &str = "TURBO_LEAN_TRUSTED_HOST_EFFEC
 /// subject to mandatory defense-in-depth checks against host-state reads, `unsafe*IO`,
 /// `@[extern]`, unallowlisted `@[implemented_by]`, and `include_str`/`include_bin` overlaps).
 pub(crate) const TRUSTED_PURE_ELAB_ENV: &str = "TURBO_LEAN_TRUSTED_PURE_ELAB";
+
+/// `--allow-macro-cmd` / `[hygiene] allow_macro_cmd = true` in `turbo-lean.toml` (read strictly
+/// from `--base` in `pr-verify`, and forcibly disabled in `--mode untrusted`): allows
+/// `run_cmd` / `run_elab` / `run_meta` inside balanced syntax quotations (`` `(...) `` / `` `[...] ``)
+/// outside `$(...)` / `$[...]` antiquotations (e.g. `Mathlib.Tactic.Linter.MinImports`), while
+/// top-level unquoted `run_cmd` and checking-weakening `set_option` directives still fail closed.
+pub const ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD";
+pub const ALLOW_MACRO_CMD_FROM_CONFIG_ENV: &str = "TURBO_LEAN_ALLOW_MACRO_CMD_FROM_CONFIG";
+pub const CLI_ALLOW_MACRO_CMD_ENV: &str = "TURBO_LEAN_CLI_ALLOW_MACRO_CMD";
+
+pub fn allow_macro_cmd_enabled() -> bool {
+    crate::zygote::inbound_setting(ALLOW_MACRO_CMD_ENV)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+}
 
 /// Whether `[host_effects] trust` covers dependency module `module`.
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
@@ -762,6 +793,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let trust_pure_elab = normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV);
     let excludes = active_exclude_patterns();
+    let allow_macro_cmd = allow_macro_cmd_enabled();
     if axioms.is_empty()
         && csimp.is_empty()
         && transitive_csimp.is_none()
@@ -771,6 +803,7 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         && host_effects.is_empty()
         && trust_pure_elab.is_empty()
         && excludes.is_empty()
+        && !allow_macro_cmd
     {
         return String::new();
     }
@@ -821,10 +854,30 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         }
         h.update(b"\n");
     }
+    if allow_macro_cmd {
+        h.update(b"allow_macro_cmd:1\n");
+    }
     h.finalize().to_hex().to_string()
 }
 
 impl HygieneReport {
+    /// Dynamic checking-weakening predicate honoring active `TURBO_LEAN_ALLOW_MACRO_CMD` policy
+    /// even when evaluated on a cached `HygieneReport` from SHM / source-analysis memos.
+    pub fn effective_has_checking_weakening(&self) -> bool {
+        if self.has_checking_weakening_option || self.has_unquoted_checking_weakening_cmd {
+            return true;
+        }
+        if self.has_delimiter_syntax_atom
+            && (self.has_quoted_checking_weakening_cmd || allow_macro_cmd_enabled())
+        {
+            return true;
+        }
+        if self.has_quoted_checking_weakening_cmd {
+            return !allow_macro_cmd_enabled();
+        }
+        self.has_checking_weakening
+    }
+
     /// Whether `allowed` contains any custom axiom patterns beyond the standard three
     /// (`propext`, `Quot.sound`, `Classical.choice`) and `native_decide`/`bv_decide` probes.
     pub(crate) fn has_custom_axiom_policy_under(allowed: &[String]) -> bool {
@@ -1764,10 +1817,1583 @@ pub(crate) fn strip_string_literals(src: &str) -> std::borrow::Cow<'_, str> {
     strip_string_literals_inner(src, false)
 }
 
+/// Blank out non-newline bytes inside balanced Lean 4 syntax quotations (`` `(...) `` / `` `[...] ``)
+/// while leaving `$(...)` / `$[...]` antiquotation interiors and any unclosed/malformed quotations
+/// unmasked (fail-closed). Assumes comments and string/character literals were already stripped.
+fn mask_syntax_quotations_preserving_antiquotes(clean_no_strings: &str) -> String {
+    if !clean_no_strings.contains("`(") && !clean_no_strings.contains("`[") {
+        return clean_no_strings.to_string();
+    }
+    enum QuoteFrame {
+        QuoteParen(Vec<(usize, usize)>),
+        QuoteBracket(Vec<(usize, usize)>),
+        AntiquoteParen,
+        AntiquoteBracket,
+        NormalParen,
+        NormalBracket,
+        NormalBrace,
+    }
+    fn active_quote_ranges_mut(stack: &mut [QuoteFrame]) -> Option<&mut Vec<(usize, usize)>> {
+        for frame in stack.iter_mut().rev() {
+            match frame {
+                QuoteFrame::QuoteParen(r) | QuoteFrame::QuoteBracket(r) => return Some(r),
+                QuoteFrame::AntiquoteParen | QuoteFrame::AntiquoteBracket => return None,
+                QuoteFrame::NormalParen | QuoteFrame::NormalBracket | QuoteFrame::NormalBrace => {}
+            }
+        }
+        None
+    }
+    fn push_byte_range(ranges: &mut Vec<(usize, usize)>, idx: usize) {
+        if let Some(last) = ranges.last_mut() {
+            if last.1 == idx {
+                last.1 = idx + 1;
+                return;
+            }
+        }
+        ranges.push((idx, idx + 1));
+    }
+
+    let bytes = clean_no_strings.as_bytes();
+    let mut stack: Vec<QuoteFrame> = Vec::new();
+    let mut committed: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = scan_lean_guillemet_ident_end(clean_no_strings, i) {
+            if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                for pos in i..end {
+                    if bytes[pos] != b'\n' {
+                        push_byte_range(ranges, pos);
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'`' && (i == 0 || bytes[i - 1] != b'`') && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'(' {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                    push_byte_range(ranges, i + 1);
+                }
+                stack.push(QuoteFrame::QuoteParen(Vec::new()));
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'[' {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                    push_byte_range(ranges, i + 1);
+                }
+                stack.push(QuoteFrame::QuoteBracket(Vec::new()));
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'$' && i + 1 < bytes.len() && active_quote_ranges_mut(&mut stack).is_some() {
+            if bytes[i + 1] == b'(' {
+                stack.push(QuoteFrame::AntiquoteParen);
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'[' {
+                stack.push(QuoteFrame::AntiquoteBracket);
+                i += 2;
+                continue;
+            }
+        }
+        match b {
+            b'(' => {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                }
+                if !stack.is_empty() {
+                    stack.push(QuoteFrame::NormalParen);
+                }
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                }
+                if !stack.is_empty() {
+                    stack.push(QuoteFrame::NormalBracket);
+                }
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                    push_byte_range(ranges, i);
+                }
+                if !stack.is_empty() {
+                    stack.push(QuoteFrame::NormalBrace);
+                }
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                if !stack.is_empty() {
+                    let matches_top = matches!(
+                        (b, stack.last()),
+                        (
+                            b')',
+                            Some(
+                                QuoteFrame::QuoteParen(_)
+                                    | QuoteFrame::AntiquoteParen
+                                    | QuoteFrame::NormalParen
+                            )
+                        ) | (
+                            b']',
+                            Some(
+                                QuoteFrame::QuoteBracket(_)
+                                    | QuoteFrame::AntiquoteBracket
+                                    | QuoteFrame::NormalBracket
+                            )
+                        ) | (b'}', Some(QuoteFrame::NormalBrace))
+                    );
+                    if matches_top {
+                        let popped = stack.pop().unwrap();
+                        if matches!(popped, QuoteFrame::NormalParen | QuoteFrame::NormalBracket | QuoteFrame::NormalBrace) {
+                            if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                                push_byte_range(ranges, i);
+                            }
+                        } else if let QuoteFrame::QuoteParen(q_ranges)
+                        | QuoteFrame::QuoteBracket(q_ranges) = popped
+                        {
+                            if let Some(parent_q) = stack.iter_mut().rev().find_map(|f| match f {
+                                QuoteFrame::QuoteParen(r) | QuoteFrame::QuoteBracket(r) => Some(r),
+                                _ => None,
+                            }) {
+                                parent_q.extend(q_ranges);
+                            } else {
+                                committed.extend(q_ranges);
+                            }
+                        }
+                    } else {
+                        // Malformed bracket nesting inside or around a syntax quotation: fail closed.
+                        stack.clear();
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if b != b'\n' {
+            if let Some(ranges) = active_quote_ranges_mut(&mut stack) {
+                push_byte_range(ranges, i);
+            }
+        }
+        i += 1;
+    }
+
+    if committed.is_empty() {
+        return clean_no_strings.to_string();
+    }
+    let mut masked = bytes.to_vec();
+    for (s, e) in committed {
+        for slot in &mut masked[s..e] {
+            if *slot != b'\n' {
+                *slot = b' ';
+            }
+        }
+    }
+    String::from_utf8(masked)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Decode the unquoted payload of a Lean string literal (`"..."` or `r#"..."#`) starting at `start`
+/// (`end` is the exclusive end offset returned by `scan_lean_string_lit_end` / `scan_lean_raw_string_end`).
+fn decode_lean_string_token_payload(lit: &str) -> String {
+    if let Some(rest) = lit.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let open_len = 1 + hashes + 1;
+        let close_len = 1 + hashes;
+        if lit.len() >= open_len + close_len {
+            return lit[open_len..lit.len() - close_len].to_string();
+        }
+        return lit.to_string();
+    }
+    let inner = lit
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(lit);
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Detect custom syntax / notation / macro / elaborator / parser definitions whose token string
+/// atoms introduce unbalanced or optional delimiters (`"lp("`, `"rp)"`, `"("` without matching `")"`)
+/// or quotation/comment meta-characters (`` ` ``, `$`, `"`, `'`, `«`, `»`, `--`, `/-`, `-/`) capable
+/// of desynchronizing lexical syntax-quotation boundary scanning from Lean's dynamic Pratt parser.
+/// Also returns leading keyword tokens of any `macro` / `elab` / `syntax` rules declared in the file
+/// so same-file invocations of a macro containing quoted `run_cmd` are caught statically.
+fn detect_syntax_quotation_hazards(
+    src_no_comments: &str,
+    clean_no_strings: &str,
+) -> (Vec<usize>, Vec<String>) {
+    if (!src_no_comments.contains('"') && !src_no_comments.contains("r#"))
+        || src_no_comments.len() != clean_no_strings.len()
+    {
+        return (Vec::new(), Vec::new());
+    }
+    const SYNTAX_RULE_KWS: &[&str] = &[
+        "syntax",
+        "notation",
+        "macro",
+        "elab",
+        "infix",
+        "infixl",
+        "infixr",
+        "prefix",
+        "postfix",
+    ];
+    const PARSER_DEF_KWS: &[&str] = &[
+        "term_parser",
+        "command_parser",
+        "tactic_parser",
+        "leading_parser",
+        "trailing_parser",
+        "addParserCategory",
+        "registerParserAttribute",
+    ];
+    if !SYNTAX_RULE_KWS
+        .iter()
+        .chain(PARSER_DEF_KWS.iter())
+        .any(|kw| clean_no_strings.contains(kw))
+    {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut hazard_lines: Vec<usize> = Vec::new();
+    let mut declared_macro_heads: Vec<String> = Vec::new();
+
+    for span in parse_command_spans(src_no_comments, clean_no_strings) {
+        let stripped_clean = strip_decl_prefixes(span.clean_text.trim_start());
+        let first_word = stripped_clean
+            .split(|c: char| !is_lean_id_rest(c))
+            .next()
+            .unwrap_or("");
+        let rule_kw = SYNTAX_RULE_KWS.iter().copied().find(|&kw| kw == first_word);
+        let is_parser_def = PARSER_DEF_KWS
+            .iter()
+            .any(|kw| contains_lean_ident_segment(span.clean_text, kw));
+        if rule_kw.is_none() && !is_parser_def {
+            continue;
+        }
+
+        // Start scanning at the syntax-rule keyword (skipping leading `@[deprecated "..."]` attributes)
+        // when this is a syntax/notation/macro/elab command; otherwise scan the full parser definition.
+        let scan_start = if let Some(kw) = rule_kw {
+            let prefix_offset =
+                span.clean_text.len() - stripped_clean.len();
+            prefix_offset.min(span.orig_text.len()) + kw.len().min(span.orig_text.len().saturating_sub(prefix_offset))
+        } else {
+            0
+        };
+        let stop_at_fat_arrow = rule_kw.is_some_and(|kw| kw != "syntax");
+        let collect_macro_head = matches!(rule_kw, Some("macro" | "elab" | "syntax"));
+
+        let orig = &span.orig_text[scan_start..];
+        let clean = &span.clean_text[scan_start..];
+        let bytes = orig.as_bytes();
+        let mut i = 0usize;
+        let mut outer_depth = 0usize;
+        let mut delim_stack: Vec<u8> = Vec::new();
+        let mut span_hazard = false;
+        let mut recorded_head = false;
+
+        while i < bytes.len() {
+            if let Some(end) = scan_lean_guillemet_ident_end(orig, i) {
+                i = end;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                let at_char_start = !orig[..i].chars().next_back().is_some_and(|c| {
+                    (is_lean_id_rest(c) && !ends_with_closed_char_lit(orig, i)) || c == '»'
+                });
+                if at_char_start {
+                    if let Some(end) = scan_lean_char_lit_end(orig, i) {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            let str_end = if bytes[i] == b'r' {
+                scan_lean_raw_string_end(orig, i)
+            } else if bytes[i] == b'"' {
+                scan_lean_interpolated_string_end(orig, i)
+                    .or_else(|| scan_lean_string_lit_end(orig, i))
+            } else {
+                None
+            };
+            if let Some(end) = str_end {
+                let payload = decode_lean_string_token_payload(&orig[i..end]);
+                if collect_macro_head && !recorded_head {
+                    if let Some(tok) = payload.split_whitespace().next() {
+                        if !tok.is_empty() {
+                            declared_macro_heads.push(tok.to_string());
+                            recorded_head = true;
+                        }
+                    }
+                }
+                if payload.contains('`')
+                    || payload.contains('$')
+                    || payload.contains('"')
+                    || payload.contains('\'')
+                    || payload.contains('«')
+                    || payload.contains('»')
+                    || payload.contains("--")
+                    || payload.contains("/-")
+                    || payload.contains("-/")
+                {
+                    span_hazard = true;
+                }
+                for ch in payload.chars() {
+                    match ch {
+                        '(' | '[' | '{' => {
+                            if outer_depth > 0 {
+                                span_hazard = true;
+                            } else {
+                                delim_stack.push(match ch {
+                                    '(' => b')',
+                                    '[' => b']',
+                                    _ => b'}',
+                                });
+                            }
+                        }
+                        ')' | ']' | '}' => {
+                            if outer_depth > 0 || delim_stack.pop() != Some(ch as u8) {
+                                span_hazard = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i = end;
+                continue;
+            }
+
+            if outer_depth == 0 {
+                if stop_at_fat_arrow && i + 1 < bytes.len() && &bytes[i..i + 2] == b"=>" {
+                    break;
+                }
+                if bytes[i] == b';' {
+                    if !delim_stack.is_empty() {
+                        span_hazard = true;
+                        delim_stack.clear();
+                    }
+                    recorded_head = false;
+                }
+                // Guard against multiple syntax/notation commands grouped into one span (e.g. inside `section`):
+                if i > 0
+                    && !clean[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| is_lean_id_rest(c) || c == '.')
+                {
+                    let rem = &clean[i..];
+                    let word = rem.split(|c: char| !is_lean_id_rest(c)).next().unwrap_or("");
+                    if SYNTAX_RULE_KWS.contains(&word) {
+                        if !delim_stack.is_empty() {
+                            span_hazard = true;
+                            delim_stack.clear();
+                        }
+                        recorded_head = false;
+                    }
+                }
+            }
+
+            match bytes[i] {
+                b'(' | b'[' | b'{' => outer_depth += 1,
+                b')' | b']' | b'}' => outer_depth = outer_depth.saturating_sub(1),
+                _ => {}
+            }
+            i += orig[i..].chars().next().map_or(1, char::len_utf8);
+        }
+
+        if !delim_stack.is_empty() {
+            span_hazard = true;
+        }
+        if span_hazard {
+            hazard_lines.push(span.start_line);
+        }
+    }
+
+    declared_macro_heads.sort();
+    declared_macro_heads.dedup();
+    (hazard_lines, declared_macro_heads)
+}
+
+fn is_disallowed_core_macro_head(tok: &str) -> bool {
+    if tok.is_empty() || COMMAND_START_WORDS.contains(&tok) {
+        return true;
+    }
+    matches!(
+        tok,
+        "by" | "rfl"
+            | "fun"
+            | "let"
+            | "have"
+            | "show"
+            | "match"
+            | "with"
+            | "if"
+            | "then"
+            | "else"
+            | "do"
+            | "return"
+            | "where"
+            | "for"
+            | "try"
+            | "catch"
+            | "finally"
+            | "true"
+            | "false"
+            | "pure"
+            | "="
+            | ":="
+            | ":"
+            | "+"
+            | "-"
+            | "*"
+            | "/"
+            | "<"
+            | ">"
+            | "≤"
+            | "≥"
+            | "≠"
+            | "∧"
+            | "∨"
+            | "¬"
+            | "→"
+            | "↔"
+            | "∀"
+            | "∃"
+            | "("
+            | ")"
+            | "["
+            | "]"
+            | "{"
+            | "}"
+            | ","
+            | ";"
+            | "."
+            | "|"
+    )
+}
+
+pub(crate) fn line_contains_trigger_token(line: &str, trig: &str) -> bool {
+    if trig.is_empty() {
+        return false;
+    }
+    let is_pure_lean_ident = trig.chars().next().is_some_and(is_lean_id_first)
+        && trig.chars().all(is_lean_id_rest);
+    if !is_pure_lean_ident {
+        // Lean registers any non-pure-identifier syntax atom (e.g. `#pwn`, `⊢pwn`, `!pwn`)
+        // in the parser's `TokenTable` (`Trie`), which matches by longest prefix without
+        // requiring identifier boundaries before (`rfl#pwn`, `x#pwn`) or after (`#pwnx`).
+        return line.contains(trig);
+    }
+    for (i, _) in line.match_indices(trig) {
+        let end = i + trig.len();
+        // A pure-identifier trigger is absorbed into a longer Lean identifier iff:
+        // - a valid identifier started before `i` (a contiguous `is_lean_id_rest` prefix whose
+        //   first character satisfies `is_lean_id_first`, or a closing `»`), or
+        // - `is_lean_id_rest` (or opening `«`) immediately continues after `end`.
+        // Note: `!do_pwn` or `?do_pwn` has `!`/`?` before `i`, which is `is_lean_id_rest`
+        // but NOT `is_lean_id_first`, so Lean tokenizes `!` and `do_pwn` separately.
+        let absorbed_before = if line[..i].ends_with('»') {
+            true
+        } else {
+            let run_len: usize = line[..i]
+                .chars()
+                .rev()
+                .take_while(|&c| is_lean_id_rest(c))
+                .map(char::len_utf8)
+                .sum();
+            run_len > 0
+                && line[i - run_len..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_lean_id_first)
+        };
+        let absorbed_after = line[end..]
+            .chars()
+            .next()
+            .is_some_and(|c| is_lean_id_rest(c) || c == '«');
+        if !absorbed_before && !absorbed_after {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scan `raw_src` (outside comments and string literals, including inside syntax quotations so
+/// macro-wrapping aliases like ``macro "step2" => `(do_pwn)`` are caught too) for any token in
+/// `triggers`. Returns `Some((1_based_line, matched_trigger))` on hit or malformed guillemet.
+pub(crate) fn find_macro_trigger_reference(
+    raw_src: &str,
+    triggers: &[String],
+) -> Option<(usize, String)> {
+    if triggers.is_empty() {
+        return None;
+    }
+    let comment_free = strip_lean_comments(raw_src);
+    let clean_no_strings = strip_string_literals_inner(&comment_free, true);
+    let (scrubbed, has_unterm) = scrub_lean_guillemet_idents_checked(&clean_no_strings);
+    if has_unterm {
+        return Some((1, "<unterminated-guillemet>".to_string()));
+    }
+    let active: Vec<&String> = triggers
+        .iter()
+        .filter(|t| !t.is_empty() && scrubbed.contains(t.as_str()))
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    for (idx, line) in scrubbed.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        for trig in &active {
+            if line_contains_trigger_token(line, trig) {
+                return Some((idx + 1, (*trig).clone()));
+            }
+        }
+    }
+    None
+}
+
+fn extract_paren_kv_ident(clean_text: &str, key: &str) -> Option<String> {
+    let toks = header_tokens(clean_text);
+    for i in 0..toks.len() {
+        if toks[i] == "(" && i + 3 < toks.len() && toks[i + 1] == key {
+            if let Some(after_eq) = toks[i + 2].strip_prefix(":=") {
+                let cand = if !after_eq.is_empty() {
+                    after_eq
+                } else {
+                    toks[i + 3]
+                };
+                let trimmed = cand.trim_end_matches('.');
+                if !trimmed.is_empty()
+                    && trimmed
+                        .chars()
+                        .all(|c| is_lean_id_rest(c) || c == '.')
+                {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_elab_or_macro_attr_kinds(clean_span: &str) -> (Vec<String>, bool) {
+    let mut kinds = Vec::new();
+    let mut malformed = false;
+    let mut rest = clean_span;
+    while !rest.is_empty() {
+        let at_pos = rest.find("@[");
+        let kw_pos = find_attribute_kw_open(rest);
+        let (advance_from, open_inner) = match (at_pos, kw_pos) {
+            (Some(a), Some((k, _))) if a <= k => (a + 2, a + 2),
+            (None, Some((_, inner))) | (_, Some((_, inner))) => (inner, inner),
+            (Some(a), None) => (a + 2, a + 2),
+            (None, None) => break,
+        };
+        let tail = &rest[open_inner..];
+        let mut depth = 1usize;
+        let mut close_idx = None;
+        for (i, ch) in tail.char_indices() {
+            match ch {
+                '[' => depth += 1,
+                ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end_idx) = close_idx else {
+            return (kinds, true);
+        };
+        let inner = &tail[..end_idx];
+        for raw_item in inner.split(',') {
+            let mut words = raw_item.split_whitespace().peekable();
+            while matches!(words.peek().copied(), Some("local" | "scoped")) {
+                words.next();
+            }
+            let Some(attr_head) = words.next() else {
+                continue;
+            };
+            if matches!(
+                attr_head,
+                "macro"
+                    | "builtin_macro"
+                    | "command_elab"
+                    | "builtin_command_elab"
+                    | "term_elab"
+                    | "builtin_term_elab"
+                    | "tactic_elab"
+                    | "builtin_tactic_elab"
+            ) {
+                if let Some(kind_tok) = words.next() {
+                    let clean_kind = kind_tok.trim_matches(|c: char| c == '(' || c == ')');
+                    if !clean_kind.is_empty()
+                        && clean_kind
+                            .chars()
+                            .all(|c| is_lean_id_rest(c) || c == '.')
+                    {
+                        kinds.push(clean_kind.to_string());
+                    } else {
+                        malformed = true;
+                    }
+                } else {
+                    malformed = true;
+                }
+            }
+        }
+        rest = &rest[open_inner + end_idx + 1..];
+        let _ = advance_from;
+    }
+    (kinds, malformed)
+}
+
+fn skip_leading_attrs_and_modifiers<'a>(clean_text: &'a str) -> (&'a str, usize) {
+    let mut i = 0usize;
+    let bytes = clean_text.as_bytes();
+    loop {
+        while i < bytes.len() && clean_text[i..].chars().next().is_some_and(char::is_whitespace) {
+            i += clean_text[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        if clean_text[i..].starts_with("@[") {
+            let mut j = i + 2;
+            let mut depth = 1usize;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'[' => depth += 1,
+                    b']' => depth -= 1,
+                    _ => {}
+                }
+                j += clean_text[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            if depth != 0 {
+                break;
+            }
+            i = j;
+            continue;
+        }
+        let rem = &clean_text[i..];
+        let after = strip_decl_prefixes(rem);
+        if after.len() < rem.len() {
+            i += rem.len() - after.len();
+            continue;
+        }
+        break;
+    }
+    (&clean_text[i..], i)
+}
+
+fn extract_rule_string_heads(
+    orig_after_kw: &str,
+    clean_after_kw: &str,
+    stop_at_fat_arrow: bool,
+) -> (Vec<String>, bool) {
+    const SYNTAX_RULE_KWS: &[&str] = &[
+        "syntax", "notation", "macro", "elab", "infix", "infixl", "infixr", "prefix", "postfix",
+    ];
+    let bytes = orig_after_kw.as_bytes();
+    let mut i = 0usize;
+    let mut outer_depth = 0usize;
+    let mut heads = Vec::new();
+    let mut recorded_in_rule = false;
+    let mut in_rhs = false;
+    let mut missing_or_bad = false;
+
+    while i < bytes.len() {
+        if let Some(end) = scan_lean_guillemet_ident_end(orig_after_kw, i) {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'\'' {
+            let at_char_start = !orig_after_kw[..i].chars().next_back().is_some_and(|c| {
+                (is_lean_id_rest(c) && !ends_with_closed_char_lit(orig_after_kw, i)) || c == '»'
+            });
+            if at_char_start {
+                if let Some(end) = scan_lean_char_lit_end(orig_after_kw, i) {
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let str_end = if bytes[i] == b'r' {
+            scan_lean_raw_string_end(orig_after_kw, i)
+        } else if bytes[i] == b'"' {
+            scan_lean_interpolated_string_end(orig_after_kw, i)
+                .or_else(|| scan_lean_string_lit_end(orig_after_kw, i))
+        } else {
+            None
+        };
+        if let Some(end) = str_end {
+            if !in_rhs && !recorded_in_rule && outer_depth == 0 {
+                let payload = decode_lean_string_token_payload(&orig_after_kw[i..end]);
+                if let Some(tok) = payload.split_whitespace().next() {
+                    if !tok.is_empty()
+                        && !tok.contains('«')
+                        && !tok.contains('»')
+                        && !is_disallowed_core_macro_head(tok)
+                    {
+                        heads.push(tok.to_string());
+                        recorded_in_rule = true;
+                    } else {
+                        missing_or_bad = true;
+                    }
+                } else {
+                    missing_or_bad = true;
+                }
+            }
+            i = end;
+            continue;
+        }
+        if outer_depth == 0 {
+            if stop_at_fat_arrow && !in_rhs && i + 1 < bytes.len() && &bytes[i..i + 2] == b"=>" {
+                if !recorded_in_rule {
+                    missing_or_bad = true;
+                }
+                in_rhs = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b';' {
+                if !in_rhs && !recorded_in_rule {
+                    missing_or_bad = true;
+                }
+                recorded_in_rule = false;
+                in_rhs = false;
+                i += 1;
+                continue;
+            }
+            if i > 0
+                && i < clean_after_kw.len()
+                && !clean_after_kw[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_lean_id_rest(c) || c == '.')
+            {
+                let rem = &clean_after_kw[i..];
+                let word = rem.split(|c: char| !is_lean_id_rest(c)).next().unwrap_or("");
+                if SYNTAX_RULE_KWS.contains(&word) {
+                    if !in_rhs && !recorded_in_rule {
+                        missing_or_bad = true;
+                    }
+                    recorded_in_rule = false;
+                    in_rhs = false;
+                    i += word.len();
+                    continue;
+                }
+            }
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => outer_depth += 1,
+            b')' | b']' | b'}' => outer_depth = outer_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += orig_after_kw[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if !in_rhs && !recorded_in_rule {
+        missing_or_bad = true;
+    }
+    if heads.is_empty() {
+        missing_or_bad = true;
+    }
+    (heads, missing_or_bad)
+}
+
+fn extract_quot_pattern_head_token(pat_inside_quot: &str) -> Option<String> {
+    let mut s = pat_inside_quot.trim_start();
+    // Optional syntax category prefix `<cat>|`, e.g. `command| #min_imports ...`
+    let cat_len = s
+        .chars()
+        .take_while(|&c| is_lean_id_rest(c))
+        .map(char::len_utf8)
+        .sum::<usize>();
+    if cat_len > 0 && s[cat_len..].starts_with('|') && !s[cat_len..].starts_with("||") {
+        s = s[cat_len + 1..].trim_start();
+    }
+    // Skip leading non-optional binder antiquotations `$x` / `$x:cat` / `($x:cat)` (for infix
+    // patterns like `` `($x +++ $y) ``); fail closed (`None`) on optional splices `$[...]`.
+    loop {
+        if s.starts_with("$[") || s.starts_with("$(") {
+            return None;
+        }
+        if let Some(after_dollar) = s.strip_prefix('$') {
+            let id_len = after_dollar
+                .chars()
+                .take_while(|&c| is_lean_id_rest(c))
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if id_len == 0 {
+                return None;
+            }
+            let mut rest = &after_dollar[id_len..];
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                let cat_l = after_colon
+                    .chars()
+                    .take_while(|&c| is_lean_id_rest(c))
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+                rest = &after_colon[cat_l..];
+            }
+            if rest.starts_with('?') {
+                return None;
+            }
+            s = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    let first = s.chars().next()?;
+    let tok = if is_lean_id_rest(first) || first == '#' {
+        let len = s
+            .chars()
+            .take_while(|&c| is_lean_id_rest(c) || c == '#')
+            .map(char::len_utf8)
+            .sum::<usize>();
+        &s[..len]
+    } else if !first.is_whitespace()
+        && !matches!(first, '(' | ')' | '[' | ']' | '{' | '}' | '$' | '`')
+    {
+        let len = s
+            .chars()
+            .take_while(|&c| {
+                !c.is_whitespace()
+                    && !is_lean_id_rest(c)
+                    && !matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '$' | '`')
+            })
+            .map(char::len_utf8)
+            .sum::<usize>();
+        &s[..len]
+    } else {
+        return None;
+    };
+    (!tok.is_empty()
+        && !tok.contains('«')
+        && !tok.contains('»')
+        && !is_disallowed_core_macro_head(tok))
+    .then(|| tok.to_string())
+}
+
+fn extract_macro_rules_arm_heads(orig_after_kw: &str) -> (Vec<String>, bool) {
+    let bytes = orig_after_kw.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut arm_starts: Vec<usize> = Vec::new();
+    while i < bytes.len() {
+        if let Some(span) = skip_lean_lexeme(orig_after_kw, i) {
+            i = span.end;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b'|' if depth == 0
+                && !(i + 1 < bytes.len() && bytes[i + 1] == b'|')
+                && !(i > 0 && bytes[i - 1] == b'|') =>
+            {
+                arm_starts.push(i + 1);
+            }
+            _ => {}
+        }
+        i += orig_after_kw[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    if arm_starts.is_empty() {
+        return (Vec::new(), true);
+    }
+    let mut heads = Vec::new();
+    let mut missing_or_bad = false;
+    for (idx, &start) in arm_starts.iter().enumerate() {
+        let end = arm_starts
+            .get(idx + 1)
+            .map(|&n| n - 1)
+            .unwrap_or(bytes.len());
+        let arm = &orig_after_kw[start..end];
+        // Find top-level `=>` in `arm`, then inspect the first `` `(...) `` / `` `[...] `` in LHS.
+        let arm_bytes = arm.as_bytes();
+        let mut j = 0usize;
+        let mut d = 0usize;
+        let mut arrow_pos = None;
+        while j < arm_bytes.len() {
+            if let Some(span) = skip_lean_lexeme(arm, j) {
+                j = span.end;
+                continue;
+            }
+            match arm_bytes[j] {
+                b'(' | b'[' | b'{' => d += 1,
+                b')' | b']' | b'}' => d = d.saturating_sub(1),
+                b'=' if d == 0 && j + 1 < arm_bytes.len() && arm_bytes[j + 1] == b'>' => {
+                    arrow_pos = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += arm[j..].chars().next().map_or(1, char::len_utf8);
+        }
+        let Some(lhs_end) = arrow_pos else {
+            missing_or_bad = true;
+            continue;
+        };
+        let lhs = &arm[..lhs_end];
+        let quot_pos = lhs.find("`(").or_else(|| lhs.find("`["));
+        let Some(qp) = quot_pos else {
+            missing_or_bad = true;
+            continue;
+        };
+        let open_ch = lhs.as_bytes()[qp + 1];
+        let close_ch = if open_ch == b'(' { b')' } else { b']' };
+        let inner_start = qp + 2;
+        let mut k = inner_start;
+        let mut qd = 1usize;
+        let lhs_bytes = lhs.as_bytes();
+        while k < lhs_bytes.len() && qd > 0 {
+            if let Some(span) = skip_lean_lexeme(lhs, k) {
+                k = span.end;
+                continue;
+            }
+            if lhs_bytes[k] == open_ch {
+                qd += 1;
+            } else if lhs_bytes[k] == close_ch {
+                qd -= 1;
+                if qd == 0 {
+                    break;
+                }
+            }
+            k += lhs[k..].chars().next().map_or(1, char::len_utf8);
+        }
+        if qd != 0 {
+            missing_or_bad = true;
+            continue;
+        }
+        let pat_inner = &lhs[inner_start..k];
+        let (pat_scrubbed, unterm) = scrub_lean_guillemet_idents_checked(pat_inner);
+        if unterm {
+            missing_or_bad = true;
+            continue;
+        }
+        match extract_quot_pattern_head_token(&pat_scrubbed) {
+            Some(tok) => heads.push(tok),
+            None => missing_or_bad = true,
+        }
+    }
+    if heads.is_empty() {
+        missing_or_bad = true;
+    }
+    (heads, missing_or_bad)
+}
+
+fn scrub_attr_and_syntax_meta_headers(masked_span: &str) -> String {
+    let mut out = masked_span.as_bytes().to_vec();
+    // Blank `@[...]` and `attribute [...]` bracket interiors so `@[command_elab foo]` does not
+    // self-match syntax trigger `"foo"` when syntax kind and literal token share the same spelling.
+    let mut pos = 0usize;
+    while pos < out.len() {
+        let rest = std::str::from_utf8(&out[pos..]).unwrap_or("");
+        let at_pos = rest.find("@[");
+        let kw_pos = find_attribute_kw_open(rest);
+        let open_inner = match (at_pos, kw_pos) {
+            (Some(a), Some((k, _))) if a <= k => Some(pos + a + 2),
+            (None, Some((_, inner))) | (_, Some((_, inner))) => Some(pos + inner),
+            (Some(a), None) => Some(pos + a + 2),
+            (None, None) => None,
+        };
+        let Some(start_inner) = open_inner else {
+            break;
+        };
+        let mut depth = 1usize;
+        let mut j = start_inner;
+        while j < out.len() && depth > 0 {
+            if out[j] == b'[' {
+                depth += 1;
+            } else if out[j] == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            if out[j] != b'\n' {
+                out[j] = b' ';
+            }
+            j += 1;
+        }
+        pos = (j + 1).min(out.len());
+    }
+    // Also blank `(name := <ident>)` and `(kind := <ident>)` metadata binders.
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let mut final_bytes = text.as_bytes().to_vec();
+    for key in ["name", "kind"] {
+        let mut search = 0usize;
+        while let Some(rel) = text[search..].find('(') {
+            let open_idx = search + rel;
+            search = open_idx + 1;
+            if let Some(close_rel) = text[open_idx..].find(')') {
+                let close_idx = open_idx + close_rel;
+                let inner = text[open_idx + 1..close_idx].trim();
+                if let Some(after_k) = inner.strip_prefix(key) {
+                    let after_k = after_k.trim_start();
+                    if let Some(val) = after_k.strip_prefix(":=") {
+                        if !val.trim().is_empty()
+                            && val
+                                .trim()
+                                .chars()
+                                .all(|c| is_lean_id_rest(c) || c == '.')
+                        {
+                            for slot in &mut final_bytes[open_idx + 1..close_idx] {
+                                if *slot != b'\n' {
+                                    *slot = b' ';
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8(final_bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Analyze a file that contains at least one syntax-quoted `run_cmd` / `run_elab` / `run_meta`:
+/// 1. Extracts the exact set of syntax macro triggers and `MacroM`/`CommandElabM` helper
+///    identifiers capable of producing the quoted checking-weakening command (transitively across
+///    same-file helpers and `@[macro]` / `@[command_elab]` / `(kind := ...)` syntax bindings).
+/// 2. Fails closed (`violations` non-empty) if any tainted rule has a wildcard/missing/core-keyword
+///    head token, uses imperative parser/macro attribute registration, or is invoked anywhere in
+///    the same file!
+fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
+    let bytes = clean_span.as_bytes();
+    // Exact stack of expected closing brackets (`b')'`, `b']'`, `b'}'`).
+    let mut delim_stack: Vec<u8> = Vec::new();
+    // (stack_len_at_open, optional_category, body_start_offset)
+    let mut quot_stack: Vec<(usize, Option<&str>, usize)> = Vec::new();
+    let mut anti_depths: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && matches!(bytes[i + 1], b'(' | b'[') {
+            let depth = delim_stack.len();
+            if !quot_stack.is_empty() {
+                anti_depths.push(depth);
+            }
+            delim_stack.push(if bytes[i + 1] == b'(' { b')' } else { b']' });
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len()
+            && bytes[i] == b'`'
+            && bytes[i + 1] == b'('
+            && (i == 0 || !matches!(bytes[i - 1], b'`' | b'$'))
+        {
+            let depth = delim_stack.len();
+            let after_open = i + 2;
+            let rem = &clean_span[after_open..];
+            let ws_len = rem.len() - rem.trim_start().len();
+            let s = &rem[ws_len..];
+            let cat_len = s
+                .chars()
+                .take_while(|&c| is_lean_id_rest(c))
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let (cat_opt, body_start) =
+                if cat_len > 0 && s[cat_len..].starts_with('|') && !s[cat_len..].starts_with("||")
+                {
+                    (Some(&s[..cat_len]), after_open + ws_len + cat_len + 1)
+                } else {
+                    (None, after_open)
+                };
+            quot_stack.push((depth, cat_opt, body_start));
+            delim_stack.push(b')');
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'(' => {
+                delim_stack.push(b')');
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                delim_stack.push(b']');
+                i += 1;
+                continue;
+            }
+            b'{' => {
+                delim_stack.push(b'}');
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                if delim_stack.pop() != Some(bytes[i]) {
+                    return true;
+                }
+                let depth = delim_stack.len();
+                if anti_depths.last() == Some(&depth) {
+                    anti_depths.pop();
+                }
+                if quot_stack.last().map(|(d, _, _)| *d) == Some(depth) {
+                    quot_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let in_quot_not_anti = !quot_stack.is_empty()
+            && anti_depths
+                .last()
+                .is_none_or(|&ad| ad < quot_stack.last().unwrap().0);
+        if in_quot_not_anti {
+            let prev_id = i > 0
+                && clean_span[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_lean_id_rest(c) || c == '.');
+            if !prev_id {
+                for kw in ["run_cmd", "run_elab", "run_meta"] {
+                    if clean_span[i..].starts_with(kw) {
+                        let end = i + kw.len();
+                        let next_id = clean_span[end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| is_lean_id_rest(c) || c == '.');
+                        if !next_id {
+                            // `run_cmd` / `run_elab` / `run_meta` is ONLY permitted at offset 0
+                            // (whitespace-only prefix) of a top-level untyped or `command|`
+                            // syntax quotation — never after `;`, `in`, `\n` following another
+                            // token, inside a `term|`/`tactic|` quotation, or nested quotation.
+                            if quot_stack.len() != 1 {
+                                return true;
+                            }
+                            let &(_, cat_opt, body_start) = quot_stack.last().unwrap();
+                            if let Some(cat) = cat_opt {
+                                if cat != "command" {
+                                    return true;
+                                }
+                            }
+                            if !clean_span[body_start..i].trim().is_empty() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += clean_span[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    !delim_stack.is_empty()
+}
+
+fn analyze_quoted_macro_cmd_triggers(
+    src_no_comments: &str,
+    clean_no_strings: &str,
+) -> (Vec<String>, Vec<(usize, String)>) {
+    analyze_quoted_macro_cmd_triggers_with_seeds(src_no_comments, clean_no_strings, &[])
+}
+
+pub(crate) fn extract_transitive_macro_triggers_from_seeds(
+    raw_src: &str,
+    seed_triggers: &[String],
+) -> Vec<String> {
+    if seed_triggers.is_empty() {
+        return Vec::new();
+    }
+    let comment_stripped = strip_lean_comments(raw_src);
+    let clean_no_strings = strip_string_literals_inner(&comment_stripped, true);
+    let (triggers, _) = analyze_quoted_macro_cmd_triggers_with_seeds(
+        &comment_stripped,
+        clean_no_strings.as_ref(),
+        seed_triggers,
+    );
+    triggers
+}
+
+fn analyze_quoted_macro_cmd_triggers_with_seeds(
+    src_no_comments: &str,
+    clean_no_strings: &str,
+    seed_triggers: &[String],
+) -> (Vec<String>, Vec<(usize, String)>) {
+    if src_no_comments.len() != clean_no_strings.len() {
+        return (Vec::new(), vec![(1, "<length-mismatch>".to_string())]);
+    }
+    let (clean_all, unterm_all) = scrub_lean_guillemet_idents_checked(clean_no_strings);
+    if unterm_all {
+        return (Vec::new(), vec![(1, "<unterminated-guillemet>".to_string())]);
+    }
+    if [
+        "macroAttribute",
+        "commandElabAttribute",
+        "termElabAttribute",
+        "tacticElabAttribute",
+        "addParserCategory",
+        "registerParserAttribute",
+        "runParserCategory",
+        "elabRunCmd",
+        "elabRunElab",
+        "elabRunMeta",
+        "elabEvalCore",
+        "attributeMapRef",
+        "persistentEnvExtensionsRef",
+        "lintersRef",
+        "statefulLintersRef",
+        "moduleLintersRef",
+    ]
+    .iter()
+    .any(|w| contains_lean_ident_segment(&clean_all, w))
+    {
+        return (
+            Vec::new(),
+            vec![(1, "<imperative-macro-registration>".to_string())],
+        );
+    }
+
+    let raw_spans = parse_command_spans(src_no_comments, clean_no_strings);
+    if raw_spans.is_empty() {
+        return (Vec::new(), vec![(1, "<unparsed-command-span>".to_string())]);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CarrierKind {
+        SyntaxDecl,
+        MacroOrElabRule,
+        HelperDecl,
+        AttrCmd,
+        Other,
+    }
+
+    struct AnalyzedSpan {
+        start_line: usize,
+        kind: CarrierKind,
+        clean_scrubbed: String,
+        masked_unquoted: String,
+        has_direct_quoted_cmd: bool,
+        syntax_triggers: Vec<String>,
+        helper_names: Vec<String>,
+        referenced_syntax_kinds: Vec<String>,
+        missing_or_wildcard: bool,
+    }
+
+    let mut named_syntax_heads: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    for sp in &raw_spans {
+        let (clean_sp, unterm_sp) = scrub_lean_guillemet_idents_checked(sp.clean_text);
+        if unterm_sp {
+            return (
+                Vec::new(),
+                vec![(sp.start_line, "<unterminated-guillemet>".to_string())],
+            );
+        }
+        let (after_prefix, prefix_off) = skip_leading_attrs_and_modifiers(sp.clean_text);
+        let first_word = after_prefix
+            .split(|c: char| !is_lean_id_rest(c))
+            .next()
+            .unwrap_or("");
+        if first_word == "syntax" {
+            if let Some(kind_name) = extract_paren_kv_ident(&clean_sp, "name") {
+                let kw_end = (prefix_off + "syntax".len()).min(sp.orig_text.len());
+                let (heads, bad) = extract_rule_string_heads(
+                    &sp.orig_text[kw_end..],
+                    &sp.clean_text[kw_end..],
+                    false,
+                );
+                if !bad && !heads.is_empty() {
+                    let short = kind_name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&kind_name)
+                        .to_string();
+                    named_syntax_heads
+                        .entry(kind_name)
+                        .or_default()
+                        .extend(heads.iter().cloned());
+                    named_syntax_heads.entry(short).or_default().extend(heads);
+                }
+            }
+        }
+    }
+
+    let mut analyzed: Vec<AnalyzedSpan> = Vec::with_capacity(raw_spans.len());
+    for sp in &raw_spans {
+        let (clean_scrubbed, _) = scrub_lean_guillemet_idents_checked(sp.clean_text);
+        let masked_raw = mask_syntax_quotations_preserving_antiquotes(sp.clean_text);
+        let (masked_guil, _) = scrub_lean_guillemet_idents_checked(&masked_raw);
+        let masked_unquoted = scrub_attr_and_syntax_meta_headers(&masked_guil);
+        let has_direct_quoted_cmd = sp.clean_text.contains("`(")
+            && ["run_cmd", "run_elab", "run_meta"]
+                .iter()
+                .any(|cmd| contains_lean_word(&clean_scrubbed, cmd));
+        let (attr_kinds, attr_malformed) = extract_elab_or_macro_attr_kinds(&clean_scrubbed);
+        let (after_prefix, prefix_off) = skip_leading_attrs_and_modifiers(sp.clean_text);
+        let first_word = after_prefix
+            .split(|c: char| !is_lean_id_rest(c))
+            .next()
+            .unwrap_or("");
+
+        let mut kind = CarrierKind::Other;
+        let mut syntax_triggers = Vec::new();
+        let mut helper_names = Vec::new();
+        let mut referenced_syntax_kinds = attr_kinds;
+        let mut missing_or_wildcard = attr_malformed
+            || (has_direct_quoted_cmd && quoted_cmd_has_malformed_quotation_context(sp.clean_text));
+
+        match first_word {
+            "syntax" => {
+                kind = CarrierKind::SyntaxDecl;
+                if has_direct_quoted_cmd {
+                    missing_or_wildcard = true;
+                }
+            }
+            "macro" | "elab" | "notation" | "infix" | "infixl" | "infixr" | "prefix"
+            | "postfix" => {
+                kind = CarrierKind::MacroOrElabRule;
+                let kw_end = (prefix_off + first_word.len()).min(sp.orig_text.len());
+                let (heads, bad) = extract_rule_string_heads(
+                    &sp.orig_text[kw_end..],
+                    &sp.clean_text[kw_end..],
+                    true,
+                );
+                syntax_triggers.extend(heads);
+                if bad {
+                    missing_or_wildcard = true;
+                }
+            }
+            "macro_rules" | "elab_rules" => {
+                kind = CarrierKind::MacroOrElabRule;
+                let kw_end = (prefix_off + first_word.len()).min(sp.orig_text.len());
+                let before_bar = sp.clean_text[kw_end..]
+                    .split('|')
+                    .next()
+                    .unwrap_or(&sp.clean_text[kw_end..]);
+                if let Some(k) = extract_paren_kv_ident(before_bar, "kind") {
+                    referenced_syntax_kinds.push(k);
+                } else {
+                    let (heads, bad) = extract_macro_rules_arm_heads(&sp.orig_text[kw_end..]);
+                    syntax_triggers.extend(heads);
+                    if bad {
+                        missing_or_wildcard = true;
+                    }
+                }
+            }
+            "attribute" => {
+                if !referenced_syntax_kinds.is_empty() || attr_malformed {
+                    kind = CarrierKind::AttrCmd;
+                } else if has_direct_quoted_cmd {
+                    missing_or_wildcard = true;
+                }
+            }
+            "def" | "abbrev" | "opaque" | "irreducible_def" => {
+                kind = CarrierKind::HelperDecl;
+                let hdr = chunk_decl_header(&clean_scrubbed);
+                if hdr.instance || hdr.names.is_empty() {
+                    missing_or_wildcard = true;
+                } else {
+                    for n in hdr.names {
+                        if n == "_" || is_disallowed_core_macro_head(&n) {
+                            missing_or_wildcard = true;
+                        } else {
+                            helper_names.push(n);
+                        }
+                    }
+                }
+            }
+            _ => {
+                if has_direct_quoted_cmd {
+                    missing_or_wildcard = true;
+                }
+            }
+        }
+
+        analyzed.push(AnalyzedSpan {
+            start_line: sp.start_line,
+            kind,
+            clean_scrubbed,
+            masked_unquoted,
+            has_direct_quoted_cmd,
+            syntax_triggers,
+            helper_names,
+            referenced_syntax_kinds,
+            missing_or_wildcard,
+        });
+    }
+
+    let mut tainted = vec![false; analyzed.len()];
+    for (i, sp) in analyzed.iter().enumerate() {
+        if sp.has_direct_quoted_cmd {
+            tainted[i] = true;
+        }
+    }
+
+    let mut tainted_helpers: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut tainted_syntax_triggers: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    for seed in seed_triggers {
+        if !seed.is_empty() {
+            let is_pure_id = seed.chars().next().is_some_and(is_lean_id_first)
+                && seed.chars().all(is_lean_id_rest);
+            if is_pure_id {
+                tainted_helpers.insert(seed.clone());
+            }
+            tainted_syntax_triggers.insert(seed.clone());
+        }
+    }
+    let mut violations: Vec<(usize, String)> = Vec::new();
+
+    loop {
+        let mut changed = false;
+        for (i, sp) in analyzed.iter().enumerate() {
+            if !tainted[i] {
+                continue;
+            }
+            for h in &sp.helper_names {
+                if tainted_helpers.insert(h.clone()) {
+                    changed = true;
+                }
+            }
+            for t in &sp.syntax_triggers {
+                if tainted_syntax_triggers.insert(t.clone()) {
+                    changed = true;
+                }
+            }
+            for k in &sp.referenced_syntax_kinds {
+                let short = k.rsplit('.').next().unwrap_or(k);
+                let resolved = named_syntax_heads
+                    .get(k.as_str())
+                    .or_else(|| named_syntax_heads.get(short));
+                if let Some(heads) = resolved {
+                    for t in heads {
+                        if tainted_syntax_triggers.insert(t.clone()) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !tainted_helpers.is_empty() || !tainted_syntax_triggers.is_empty() {
+            for (j, sp) in analyzed.iter().enumerate() {
+                if tainted[j] {
+                    continue;
+                }
+                let refs_helper = !matches!(sp.kind, CarrierKind::SyntaxDecl)
+                    && tainted_helpers
+                        .iter()
+                        .any(|h| !sp.helper_names.contains(h) && contains_lean_ident_segment(&sp.clean_scrubbed, h));
+                let refs_syntax_trigger = !matches!(sp.kind, CarrierKind::SyntaxDecl)
+                    && tainted_syntax_triggers.iter().any(|t| {
+                        !sp.syntax_triggers.contains(t)
+                            && sp
+                                .clean_scrubbed
+                                .lines()
+                                .any(|line| line_contains_trigger_token(line, t))
+                    });
+                if refs_helper || refs_syntax_trigger {
+                    tainted[j] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (i, sp) in analyzed.iter().enumerate() {
+        if !tainted[i] {
+            continue;
+        }
+        if matches!(sp.kind, CarrierKind::SyntaxDecl | CarrierKind::Other)
+            || sp.missing_or_wildcard
+        {
+            violations.push((
+                sp.start_line,
+                "<wildcard-or-untracked-macro-cmd>".to_string(),
+            ));
+        }
+        for k in &sp.referenced_syntax_kinds {
+            let short = k.rsplit('.').next().unwrap_or(k);
+            if !named_syntax_heads.contains_key(k.as_str())
+                && !named_syntax_heads.contains_key(short)
+            {
+                violations.push((sp.start_line, format!("<external-syntax-kind:{k}>")));
+            }
+        }
+    }
+
+    if !tainted_syntax_triggers.is_empty() {
+        for sp in &analyzed {
+            for (off, line) in sp.masked_unquoted.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                for trig in &tainted_syntax_triggers {
+                    if line_contains_trigger_token(line, trig) {
+                        violations.push((sp.start_line + off, trig.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut all_triggers: Vec<String> = tainted_syntax_triggers
+        .into_iter()
+        .chain(tainted_helpers)
+        .collect();
+    all_triggers.sort();
+    all_triggers.dedup();
+    if all_triggers.is_empty() && violations.is_empty() {
+        violations.push((1, "<missing-macro-trigger>".to_string()));
+    }
+    (all_triggers, violations)
+}
+
 pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
     let mut report = HygieneReport::default();
-    let clean_no_strings = strip_string_literals(clean_src);
+    let comment_stripped: std::borrow::Cow<'_, str> =
+        if clean_src.contains("--") || clean_src.contains("/-") {
+            std::borrow::Cow::Owned(strip_lean_comments(clean_src))
+        } else {
+            std::borrow::Cow::Borrowed(clean_src)
+        };
+    let clean_no_strings = strip_string_literals_inner(comment_stripped.as_ref(), true);
     let clean_src = clean_no_strings.as_ref();
+    let (syntax_hazard_lines, _declared_macro_heads) =
+        detect_syntax_quotation_hazards(comment_stripped.as_ref(), clean_src);
+    if !syntax_hazard_lines.is_empty() {
+        report.has_delimiter_syntax_atom = true;
+        for ln in syntax_hazard_lines {
+            report.flagged_items.push(format!(
+                "L{ln}: custom syntax delimiter token (quotation-boundary hazard)"
+            ));
+        }
+    }
     if ![
         "sorry",
         "admit",
@@ -1821,6 +3447,20 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         }
     }
 
+    let unquoted_src = if !report.has_delimiter_syntax_atom
+        && (clean_src.contains("run_cmd")
+            || clean_src.contains("run_elab")
+            || clean_src.contains("run_meta"))
+    {
+        Some(mask_syntax_quotations_preserving_antiquotes(clean_src))
+    } else {
+        None
+    };
+    let unquoted_lines: Vec<&str> = unquoted_src
+        .as_deref()
+        .map(|s| s.lines().collect())
+        .unwrap_or_default();
+
     for (idx, line) in clean_src.lines().enumerate() {
         let ln = idx + 1;
         let trimmed = line.trim();
@@ -1837,13 +3477,27 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
                 .flagged_items
                 .push(format!("L{}: sorry/admit token", ln));
         }
+        let unquoted_trimmed = unquoted_lines
+            .get(idx)
+            .map(|l| l.trim())
+            .unwrap_or(trimmed);
         for command in ["run_elab", "run_cmd", "run_meta"] {
-            if contains_word(trimmed, command) {
+            if contains_word(unquoted_trimmed, command) {
+                report.has_unquoted_checking_weakening_cmd = true;
                 report.has_checking_weakening = true;
                 report.has_impure_metaprograms = true;
                 report
                     .flagged_items
                     .push(format!("L{ln}: checking-weakening command `{command}`"));
+            } else if contains_word(trimmed, command) {
+                report.has_quoted_checking_weakening_cmd = true;
+                if !allow_macro_cmd_enabled() {
+                    report.has_checking_weakening = true;
+                }
+                report.has_impure_metaprograms = true;
+                report.flagged_items.push(format!(
+                    "L{ln}: macro-quoted checking-weakening command `{command}`"
+                ));
             }
         }
         let after_prefixes = strip_decl_prefixes(trimmed);
@@ -1911,13 +3565,28 @@ pub fn audit_hygiene(clean_src: &str) -> HygieneReport {
         }
     }
 
+    if report.has_quoted_checking_weakening_cmd {
+        let (triggers, violations) =
+            analyze_quoted_macro_cmd_triggers(comment_stripped.as_ref(), clean_src);
+        report.quoted_macro_trigger_tokens = triggers;
+        if !violations.is_empty() {
+            report.has_unquoted_checking_weakening_cmd = true;
+            report.has_checking_weakening = true;
+            for (ln, head) in violations {
+                report.flagged_items.push(format!(
+                    "L{ln}: checking-weakening macro invocation or untrackable trigger `{head}`"
+                ));
+            }
+        }
+    }
+
     report
 }
 
 pub(crate) fn reject_checking_weakening(source: &str) -> anyhow::Result<()> {
     let report = audit_hygiene(&strip_lean_comments(source));
     anyhow::ensure!(
-        !report.has_checking_weakening,
+        !report.effective_has_checking_weakening(),
         "Soundness hygiene violation: {}",
         report.disallowed_items().join(", ")
     );
@@ -12999,7 +14668,7 @@ mod tests {
         let allow = |rev| {
             read_project_config(&repo.join("sub"), rev)
                 .unwrap()
-                .and_then(|t| crate::accelerators::toml_string_array(&t, "axioms", "allow"))
+                .and_then(|t| crate::shm_cache::toml_string_array(&t, "axioms", "allow"))
         };
         assert_eq!(allow(None).unwrap(), ["A.*", "B"]);
         assert_eq!(allow(Some("HEAD")), None);
@@ -13010,7 +14679,7 @@ mod tests {
         .unwrap();
         let cfg = read_project_config(&repo, None).unwrap().unwrap();
         assert_eq!(
-            crate::accelerators::toml_value(&cfg, "zygote", "timeout_secs").unwrap(),
+            crate::shm_cache::toml_value(&cfg, "zygote", "timeout_secs").unwrap(),
             "900"
         );
         let _ = std::fs::remove_dir_all(&repo);
@@ -17903,6 +19572,112 @@ opaque rawWrite (fd : UInt32) : IO UInt64
         })();
         let _ = std::fs::remove_dir_all(&root);
         res
+    }
+
+    #[test]
+    fn trigger_token_matching_handles_lean_fused_symbols_and_mixed_pinned_macros() {
+        // Non-pure-identifier triggers (`#pwn`, `⊢pwn`) are matched in Lean's TokenTable without
+        // identifier boundaries before (`rfl#pwn`, `x#pwn`) or after (`#pwnx`).
+        assert!(line_contains_trigger_token("theorem t : 1 = 1 := rfl#pwn", "#pwn"));
+        assert!(line_contains_trigger_token("#check x#pwn", "#pwn"));
+        assert!(line_contains_trigger_token("#pwnx", "#pwn"));
+        assert!(line_contains_trigger_token("theorem t : 1 = 1 := rfl⊢pwn", "⊢pwn"));
+        assert!(line_contains_trigger_token("⊢pwnx", "⊢pwn"));
+        // Pure-identifier triggers (`do_pwn`) match after non-id-first punctuation like `!do_pwn`
+        // and `?do_pwn`, while avoiding false positives inside genuine longer identifiers.
+        assert!(line_contains_trigger_token("!do_pwn", "do_pwn"));
+        assert!(line_contains_trigger_token("!!do_pwn", "do_pwn"));
+        assert!(line_contains_trigger_token("?do_pwn", "do_pwn"));
+        assert!(!line_contains_trigger_token("my_do_pwn", "do_pwn"));
+        assert!(!line_contains_trigger_token("do_pwn_helper", "do_pwn"));
+
+        // Same-file fused `rfl#pwn` invocation must violate `--allow-macro-cmd` hygiene!
+        let same_file_fused = "macro \"#pwn\" : command => `(run_cmd pure ())\ntheorem t : 1 = 1 := rfl#pwn\n";
+        let rep_fused = audit_hygiene(same_file_fused);
+        assert!(
+            rep_fused.has_unquoted_checking_weakening_cmd,
+            "same-file rfl#pwn must fail closed: {rep_fused:?}"
+        );
+
+        // Git-pinned module with BOTH an unquoted `run_cmd` AND a quoted `macro "#pwn"` must still
+        // populate `quoted_macro_trigger_tokens` so downstream importers cannot invoke `#pwn`.
+        let mixed_pinned = "run_cmd pure ()\nmacro \"#pwn\" : command => `(run_cmd pure ())\n";
+        let rep_mixed = audit_hygiene(mixed_pinned);
+        assert!(
+            rep_mixed
+                .quoted_macro_trigger_tokens
+                .contains(&"#pwn".to_string()),
+            "mixed unquoted + quoted macro module must still record `#pwn`: {rep_mixed:?}"
+        );
+
+        // 2-hop and 3-hop `elab` quotation chains (`elab do_pwn => elabCommand `(run_cmd ...)`
+        // wrapped by `elab step2 => elabCommand `(do_pwn)`) MUST transitively taint `step2`
+        // and fail closed when `step2` is invoked in the same file OR exported across modules!
+        let two_hop_elab_clean = concat!(
+            "elab \"do_pwn\" : command => do Lean.Elab.Command.elabCommand (← `(run_cmd pure ()))\n",
+            "elab \"step2\" : command => do Lean.Elab.Command.elabCommand (← `(do_pwn))\n",
+        );
+        let rep_two_hop_clean = audit_hygiene(two_hop_elab_clean);
+        assert!(
+            rep_two_hop_clean.quoted_macro_trigger_tokens.contains(&"do_pwn".to_string())
+                && rep_two_hop_clean.quoted_macro_trigger_tokens.contains(&"step2".to_string()),
+            "2-hop elab chain must record both `do_pwn` and `step2` in quoted_macro_trigger_tokens: {rep_two_hop_clean:?}"
+        );
+        let two_hop_elab_invoked = format!("{two_hop_elab_clean}step2\n");
+        let rep_two_hop_invoked = audit_hygiene(&two_hop_elab_invoked);
+        assert!(
+            rep_two_hop_invoked.has_unquoted_checking_weakening_cmd,
+            "same-file 2-hop elab invocation `step2` must fail closed: {rep_two_hop_invoked:?}"
+        );
+
+        // Dynamic string-to-command synthesis (`runParserCategory` / `mkAtom`) alongside a quoted
+        // `run_cmd` must fail closed unconditionally.
+        let dyn_parse = concat!(
+            "elab \"do_pwn\" : command => do Lean.Elab.Command.elabCommand (← `(run_cmd pure ()))\n",
+            "elab \"step_dyn\" : command => do let _ := Lean.Parser.runParserCategory; pure ()\n",
+        );
+        let rep_dyn = audit_hygiene(dyn_parse);
+        assert!(
+            rep_dyn.has_unquoted_checking_weakening_cmd,
+            "runParserCategory alongside quoted run_cmd must fail closed: {rep_dyn:?}"
+        );
+
+        // Multi-hop `syntax (name := ...)` + `macro_rules` must NOT falsely taint `SyntaxDecl` via
+        // `refs_helper`, and legitimate `mkAtom` alongside a quoted `run_cmd` must remain allowed.
+        let multi_hop_syntax_rules = concat!(
+            "macro \"do_pwn\" : command => `(run_cmd pure ())\n",
+            "syntax (name := step2) \"step2\" : command\n",
+            "macro_rules (kind := step2) | `(step2) => `(do_pwn)\n",
+            "def mkImportAtom : Lean.Syntax := Lean.mkAtom \"import\"\n",
+        );
+        let rep_multi_syntax = audit_hygiene(multi_hop_syntax_rules);
+        assert!(
+            !rep_multi_syntax.has_unquoted_checking_weakening_cmd
+                && rep_multi_syntax
+                    .quoted_macro_trigger_tokens
+                    .contains(&"step2".to_string()),
+            "un-invoked multi-hop syntax + macro_rules + mkAtom must be allowed and export `step2`: {rep_multi_syntax:?}"
+        );
+
+        // Malformed syntax quotations (`(term| 1 + + run_cmd ...)`, `(1 + + ; run_cmd ...)`,
+        // `(def a := 1 + + 2\n  run_cmd ...)`, `(def a := (1 +) in run_cmd ...)`, and
+        // `(#eval 1; run_cmd ...)`) where Lean parser recovery could resume at `run_cmd`
+        // as a top-level command MUST fail closed!
+        for bad_quot in [
+            "def z : Lean.MacroM Lean.Syntax := `(term| 1 + + run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(1 + + run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(def a := 1 +\n  run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(1 + + ; run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(def a := 1 + + 2\n  run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(def a := (1 +) in run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(#eval 1; run_cmd pure ())\n",
+        ] {
+            let rep_bad = audit_hygiene(bad_quot);
+            assert!(
+                rep_bad.has_unquoted_checking_weakening_cmd,
+                "malformed quotation parse-recovery escape must fail closed: {bad_quot}\n{rep_bad:?}"
+            );
+        }
     }
 }
 

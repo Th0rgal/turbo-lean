@@ -413,7 +413,7 @@ fn test_race_candidates_single_roundtrip_speculative_tactic_replay() {
 
 #[test]
 fn test_law15_c_abi_routing_and_prng_exports() {
-    use crate::cluster::*;
+    use crate::c_abi::*;
 
     unsafe {
         assert_eq!(turbo_spec_node_effective_cost(0, 0, 420, 1), 420);
@@ -490,7 +490,7 @@ fn test_stage1_qualified_decl_selection_cli_and_stateful() {
             let cache = dir.join(format!("cache{order}"));
             let mut store = TurboStore::open(Some(&dir.join(format!("stateful{order}")))).unwrap();
             for target in ["A.same", "same", "B.same", "Other.A.same", "Literal.same"] {
-                let stateful = crate::gpu_fastcheck::evaluate_agent_step_value(
+                let stateful = crate::fast_check::evaluate_agent_step_value(
                     &mut store,
                     &file,
                     Some(target),
@@ -659,7 +659,7 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
     )
     .unwrap();
     assert_eq!(warm["status"], "theorem_cache_hit");
-    let agent = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let agent = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &file,
         Some("A.same"),
@@ -670,7 +670,7 @@ fn test_check_qualified_decl_rebuilds_legacy_stat_split() {
     .unwrap();
     assert_eq!(agent["status"], "theorem_cache_hit");
     assert_eq!(agent["shard_hits"], 1);
-    let ambiguous = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let ambiguous = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &file,
         Some("same"),
@@ -837,7 +837,7 @@ fn test_fission_store_key_namespaces_axiom_allowlist_and_mcp_rechecks_dependents
     )
     .unwrap();
     let mut store = TurboStore::open(Some(&dir.join(".cache"))).unwrap();
-    assert!(crate::gpu_fastcheck::evaluate_agent_step_value(
+    assert!(crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &dir.join("P/A.lean"),
         Some("t"),
@@ -1032,7 +1032,7 @@ fn literal_and_layout_edits_miss_warm_check_and_agent_step_caches() -> Result<()
     assert_eq!(warm_check["status"], "all_shards_cached");
     assert_eq!(warm_check["shard_hits"], 3);
 
-    let warm_step = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let warm_step = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &file,
         Some("t_str"),
@@ -1069,7 +1069,7 @@ fn literal_and_layout_edits_miss_warm_check_and_agent_step_caches() -> Result<()
                 "expected check failure for {decl}"
             );
             assert!(
-                crate::gpu_fastcheck::evaluate_agent_step_value(
+                crate::fast_check::evaluate_agent_step_value(
                     &mut store,
                     &file,
                     Some(decl),
@@ -1118,7 +1118,7 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
     }
     let cache_dir = dir.join(".cache");
     let mut store = TurboStore::open(Some(&cache_dir)).unwrap();
-    let cold = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let cold = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &c_file,
         Some("c_ok"),
@@ -1128,7 +1128,7 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
     )
     .unwrap();
     assert_eq!(cold["verified"], true);
-    let warm = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let warm = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &c_file,
         Some("c_ok"),
@@ -1147,7 +1147,7 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
         "[worktree]\nauto_link = false\n",
     )
     .unwrap();
-    let trace_err = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let trace_err = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &c_file,
         Some("c_ok"),
@@ -1165,7 +1165,7 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(proj.join("P/A.lean"), "def k : Nat := 2\n").unwrap();
     assert!(run_lake(&["build", "P.A"]));
-    let opt_err = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let opt_err = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &c_file,
         Some("c_ok"),
@@ -1180,7 +1180,7 @@ fn agent_step_warm_cache_invalidates_on_rebuilt_transitive_import_and_stale_trac
     );
     fs::remove_file(proj.join("turbo-lean.toml")).unwrap();
     assert!(
-        crate::gpu_fastcheck::evaluate_agent_step_value(
+        crate::fast_check::evaluate_agent_step_value(
             &mut store,
             &c_file,
             Some("c_ok"),
@@ -1605,7 +1605,7 @@ fn test_agent_step_rejects_unattested_or_mislabeled_cached_receipt_and_reattests
     )?;
     // Untargeted (`None`) and `"auto"` must NOT accept the unattested receipt as a `stage0_cas_hit`:
     // they must invalidate it, run Stage-2 kernel verification, and write an attested receipt.
-    let v_cold = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let v_cold = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &file,
         Some("auto"),
@@ -1620,7 +1620,7 @@ fn test_agent_step_rejects_unattested_or_mislabeled_cached_receipt_and_reattests
     );
     assert_eq!(v_cold["shard_hits"], 0, "{v_cold}");
     // Subsequent untargeted call now hits the freshly attested receipt.
-    let v_warm = crate::gpu_fastcheck::evaluate_agent_step_value(
+    let v_warm = crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &file,
         None,
@@ -1657,7 +1657,7 @@ fn test_agent_step_rejects_unattested_or_mislabeled_cached_receipt_and_reattests
             1,
         )],
     )?;
-    assert!(crate::gpu_fastcheck::evaluate_agent_step_value(
+    assert!(crate::fast_check::evaluate_agent_step_value(
         &mut store,
         &file,
         None,

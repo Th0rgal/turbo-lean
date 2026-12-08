@@ -4931,7 +4931,7 @@ fn hygiene_flags(hygiene: &crate::splitter::HygieneReport) -> Vec<String> {
     if hygiene.has_impure_metaprograms {
         flags.push("impure_metaprogram".to_string());
     }
-    if hygiene.has_checking_weakening {
+    if hygiene.effective_has_checking_weakening() {
         flags.push("checking_weakening".to_string());
     }
     flags

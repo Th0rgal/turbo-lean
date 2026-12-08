@@ -549,7 +549,7 @@ use super::*;
             );
             fs::write(tree.project.join("P/A.lean"), src)?;
             assert_eq!(
-                crate::gpu_fastcheck::kernel_audit_olean_state_label_for_test(
+                crate::fast_check::kernel_audit_olean_state_label_for_test(
                     &tree.project.join("P/A.lean")
                 ),
                 "stale",

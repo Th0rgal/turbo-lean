@@ -604,7 +604,8 @@ pub(super) fn load_cached_pkg_manifest<'a>(
                         && m.pkg_config_digest == spec.pkg_config_digest
                         && m.lake_inputs_digest == expected_lake_inputs
                         && (!strict_policy
-                            || (m.workspace_config_digest == cfg.canonical_config_digest
+                            || ((!spec.is_root_pkg
+                                || m.workspace_config_digest == cfg.canonical_config_digest)
                                 && m.allowed_axioms == crate::splitter::allowed_axioms()
                                 && m.kernel_policy_digest
                                     == crate::splitter::current_kernel_policy_digest())) =>
@@ -1908,6 +1909,14 @@ pub(crate) fn mark_trusted_snapshot_git_pinned_dir(pkg_root: &Path, expected_rev
     }
 }
 
+pub(crate) fn clear_clean_git_pin_memo() {
+    if let Some(memo) = CLEAN_GIT_PIN_MEMO.get() {
+        if let Ok(mut g) = memo.lock() {
+            g.clear();
+        }
+    }
+}
+
 pub(crate) fn unmark_trusted_snapshot_root(snapshot_root: &Path) {
     let canon = snapshot_root
         .canonicalize()
@@ -2620,6 +2629,9 @@ pub(super) fn lake_closure_export_info_inner(
         let expected_lake_inputs = cache.workspace_lake_inputs_digest_cached(cfg).ok()?;
         let rel_src = spec_rel_src(spec);
         let allow_stale_hydration = cache.allow_stale_manifest_hydration && !strict_policy;
+        let dep_closure_input_free = !spec.is_root_pkg
+            && !cache.module_closure_depends_on_lake_inputs(cfg, spec);
+        let allow_dep_input_independent = allow_stale_hydration || dep_closure_input_free;
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, mut manifest_entry) = {
             let cached_manifest = load_cached_pkg_manifest(
                 &mut cache.manifests,
@@ -2633,13 +2645,17 @@ pub(super) fn lake_closure_export_info_inner(
                 Some(Ok(m)) if m.modules.contains_key(&rel_src)
             );
             let raw_some = cached_manifest.raw.is_some();
-            let raw_matched = if allow_stale_hydration {
+            let raw_matched = if allow_dep_input_independent {
                 match cached_manifest.raw.as_ref() {
                     Some(Ok(m))
                         if m.pkg_name == spec.pkg_name
                             && m.toolchain == cfg.toolchain
                             && m.lean_githash == cfg.lean_githash
-                            && m.pkg_config_digest == spec.pkg_config_digest =>
+                            && m.pkg_config_digest == spec.pkg_config_digest
+                            && (!strict_policy
+                                || (m.allowed_axioms == crate::splitter::allowed_axioms()
+                                    && m.kernel_policy_digest
+                                        == crate::splitter::current_kernel_policy_digest())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -2655,7 +2671,7 @@ pub(super) fn lake_closure_export_info_inner(
                 .cloned();
             (raw_has, raw_some, raw_matched, validated_entry)
         };
-        if allow_stale_hydration && manifest_entry.is_none() {
+        if allow_dep_input_independent && manifest_entry.is_none() {
             if let Some(raw_entry) = raw_pkg_matched_entry {
                 if !cache.module_closure_depends_on_lake_inputs(cfg, spec) {
                     manifest_entry = Some(raw_entry);
@@ -2695,7 +2711,7 @@ pub(super) fn lake_closure_export_info_inner(
         let src_b3 = blake3::Hash::from(analysis.blake3).to_hex().to_string();
         let has_valid_turbo_entry = if let Some(ref entry) = manifest_entry {
             let entry_inputs_ok = entry.lake_inputs_digest == expected_lake_inputs
-                || (allow_stale_hydration
+                || (allow_dep_input_independent
                     && !cache.module_closure_depends_on_lake_inputs(cfg, spec));
             if (strict_policy && spec.is_root_pkg && !entry.kernel_audited)
                 || !entry_inputs_ok
@@ -3175,6 +3191,8 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             continue;
         }
         let rel_src = spec_rel_src(&cur);
+        let dep_closure_input_free = !cur.is_root_pkg
+            && !cache.module_closure_depends_on_lake_inputs(cfg, &cur);
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, validated_entry) = {
             let Some(cached_manifest) = load_cached_pkg_manifest(
                 &mut cache.manifests,
@@ -3190,7 +3208,9 @@ pub(crate) fn dep_pkg_import_pins_consistent(
                 Some(Ok(m)) if m.modules.contains_key(&rel_src)
             );
             let raw_some = cached_manifest.raw.is_some();
-            let raw_matched = if !strict_policy && cache.allow_stale_manifest_hydration {
+            let raw_matched = if (!strict_policy && cache.allow_stale_manifest_hydration)
+                || dep_closure_input_free
+            {
                 match (
                     cached_manifest.raw.as_ref(),
                     package_by_root(cfg, &cur.pkg_root),
@@ -3199,7 +3219,11 @@ pub(crate) fn dep_pkg_import_pins_consistent(
                         if m.pkg_name == pkg.name
                             && m.toolchain == cfg.toolchain
                             && m.lean_githash == cfg.lean_githash
-                            && m.pkg_config_digest == pkg.config_digest =>
+                            && m.pkg_config_digest == pkg.config_digest
+                            && (!strict_policy
+                                || (m.allowed_axioms == crate::splitter::allowed_axioms()
+                                    && m.kernel_policy_digest
+                                        == crate::splitter::current_kernel_policy_digest())) =>
                     {
                         m.modules.get(&rel_src).cloned()
                     }
@@ -3327,6 +3351,7 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             continue;
         }
         let entry_inputs_ok = entry.lake_inputs_digest == expected_lake_inputs
+            || dep_closure_input_free
             || (!strict_policy
                 && cache.allow_stale_manifest_hydration
                 && !cache.module_closure_depends_on_lake_inputs(cfg, &cur));
@@ -4598,10 +4623,32 @@ pub(super) fn is_dep_olean_fresh(
     // accept pre-existing checkout `.olean` files without host `TurboStore` CAS verification).
     // Fail closed (`None`) when the manifest or audited module entry is absent or stale.
     let expected_lake_inputs = memo.expected_lake_inputs.as_deref()?;
-    let manifest =
-        load_cached_pkg_manifest(&mut memo.manifests, cfg, spec, true, expected_lake_inputs)?
-            .validated
-            .as_ref()?;
+    let dep_closure_input_free = !spec.is_root_pkg
+        && !memo
+            .lake_closure_cache
+            .module_closure_depends_on_lake_inputs(cfg, spec);
+    let cached_manifest =
+        load_cached_pkg_manifest(&mut memo.manifests, cfg, spec, true, expected_lake_inputs)?;
+    let manifest = if let Some(ref m) = cached_manifest.validated {
+        m
+    } else if dep_closure_input_free {
+        match cached_manifest.raw.as_ref() {
+            Some(Ok(m))
+                if m.pkg_name == spec.pkg_name
+                    && m.toolchain == cfg.toolchain
+                    && m.lean_githash == cfg.lean_githash
+                    && m.pkg_config_digest == spec.pkg_config_digest
+                    && m.allowed_axioms == crate::splitter::allowed_axioms()
+                    && m.kernel_policy_digest
+                        == crate::splitter::current_kernel_policy_digest() =>
+            {
+                m
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
     let rel_src = src_path
         .strip_prefix(pkg_root)
         .unwrap_or(src_path)
@@ -4609,9 +4656,9 @@ pub(super) fn is_dep_olean_fresh(
         .replace('\\', "/");
     let entry = manifest.modules.get(&rel_src)?;
     // The entry answers for itself, so re-stamping the header above cannot promote an entry
-    // recorded against older input bytes (an entry written before this field existed reads as the
-    // empty string and is only accepted for a workspace that declares no inputs).
-    if entry.lake_inputs_digest != expected_lake_inputs {
+    // recorded against older input bytes unless `spec` is a non-root dependency package whose
+    // entire transitive import closure is independent of Lake `input_file` / `input_dir` / `include_str`.
+    if entry.lake_inputs_digest != expected_lake_inputs && !dep_closure_input_free {
         return None;
     }
     let actual_src_hash = blake3::hash(src_content.as_bytes()).to_hex().to_string();
@@ -7984,6 +8031,9 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
                 update_lp(&mut h, b"pure_elab_trust", pat.as_bytes());
             }
         }
+        if !cfg.is_untrusted && crate::splitter::allow_macro_cmd_enabled() {
+            update_lp(&mut h, b"allow_macro_cmd", b"1");
+        }
         // G1 Stage B: bind the transitive compiled-import `csimp` posture digest when active so
         // an upstream dependency gaining/changing `@[csimp]` invalidates downstream module CAS
         // entries even when the downstream `.lean` source is byte-identical.
@@ -8367,7 +8417,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     let checking_weakening_ok = if node_is_git_pinned_manifest_package(cfg, node) {
         !hygiene.has_checking_weakening_option
     } else {
-        !hygiene.has_checking_weakening
+        !hygiene.effective_has_checking_weakening()
     };
     if !sorry_ok
         || !axiom_ok
@@ -8445,16 +8495,24 @@ pub(super) fn probe_warm_on_disk_module_candidate(
         None => None,
     };
     let raw_has_entry = raw_manifest_opt.is_some_and(|m| m.modules.contains_key(&rel_src));
+    let dep_closure_input_free = !node.is_root_pkg
+        && raw_has_entry
+        && raw_manifest_opt.is_some_and(|m| m.lake_inputs_digest != expected_ws_inputs)
+        && package_by_root(cfg, &node.pkg_root)
+            .and_then(|pkg| resolve_module_in_package(pkg, false, &node.module_name))
+            .is_some_and(|spec| {
+                !LakeClosureCache::for_project(cfg)
+                    .module_closure_depends_on_lake_inputs(cfg, &spec)
+            });
     let validated_entry = raw_manifest_opt.and_then(|m| {
         if m.pkg_name == node.pkg_name
             && m.toolchain == cfg.toolchain
             && m.lean_githash == cfg.lean_githash
             && m.pkg_config_digest == node.pkg_config_digest
-            && m.lake_inputs_digest == expected_ws_inputs
-            && (!node.is_root_pkg
-                || (m.workspace_config_digest == cfg.canonical_config_digest
-                    && m.allowed_axioms == crate::splitter::allowed_axioms()
-                    && m.kernel_policy_digest == crate::splitter::current_kernel_policy_digest()))
+            && (m.lake_inputs_digest == expected_ws_inputs || dep_closure_input_free)
+            && (!node.is_root_pkg || m.workspace_config_digest == cfg.canonical_config_digest)
+            && m.allowed_axioms == crate::splitter::allowed_axioms()
+            && m.kernel_policy_digest == crate::splitter::current_kernel_policy_digest()
         {
             m.modules.get(&rel_src)
         } else {
@@ -8463,7 +8521,7 @@ pub(super) fn probe_warm_on_disk_module_candidate(
     });
     let manifest_matched = if let Some(entry) = validated_entry {
         if raw_imp_dynlibs.is_empty()
-            && entry.lake_inputs_digest == expected_ws_inputs
+            && (entry.lake_inputs_digest == expected_ws_inputs || dep_closure_input_free)
             && entry.src_blake3 == node.src_blake3
             && entry.olean_artifact_digest == actual_olean_digest
         {

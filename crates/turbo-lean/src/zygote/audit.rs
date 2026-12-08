@@ -3275,6 +3275,27 @@ fn run_audited_lean_shard_impl(
         crate::check::freeze_private_dir(&src_dir.path)?;
         (lf, src_dir.path.clone(), None)
     };
+    let mentions_macro_cmd = source.contains("run_cmd")
+        || source.contains("run_elab")
+        || source.contains("run_meta");
+    let mut poison_eval = false;
+    if crate::splitter::allow_macro_cmd_enabled() && mentions_macro_cmd {
+        let shard_hyg =
+            crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(source));
+        anyhow::ensure!(
+            !shard_hyg.has_unquoted_checking_weakening_cmd && !shard_hyg.has_delimiter_syntax_atom,
+            "Soundness hygiene violation in audited shard: {}",
+            shard_hyg.flagged_items.join(", ")
+        );
+        poison_eval = true;
+    }
+    let poison_plugin = resolve_stock_lean_poison_plugin(
+        store_root,
+        lean_bin,
+        env_vars,
+        poison_eval,
+        poison_eval || crate::splitter::allow_macro_cmd_enabled(),
+    )?;
     let out_olean = out_dir.path.join(format!("{}.olean", mod_name));
     let reader_olean = reader_dir.path.join(format!("{}.olean", mod_name));
     let nonce_env_val = format!("shard_{}", nonce);
@@ -3286,8 +3307,11 @@ fn run_audited_lean_shard_impl(
         .or_else(|| std::env::var("LEAN_STACK_SIZE_KB").ok())
         .unwrap_or_else(|| "262144".to_string());
     cmd.env("LEAN_STACK_SIZE_KB", default_stack);
-    cmd.args(crate::module_builder::filter_allowed_lean_args(lean_args))
-        .arg("-Dwarn.sorry=true")
+    cmd.args(crate::module_builder::filter_allowed_lean_args(lean_args));
+    if let Some(ref plugin) = poison_plugin {
+        cmd.arg(format!("--plugin={}", plugin.display()));
+    }
+    cmd.arg("-Dwarn.sorry=true")
         .arg("-Ddebug.skipKernelTC=false")
         .arg("-R")
         .arg(&root_dir)
