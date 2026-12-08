@@ -3361,7 +3361,7 @@ pub(crate) fn compute_poison_gate_plugin_key(
     poison_eval: bool,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"turbo-poison-gate-plugin:v2:ptr-csprng:");
+    hasher.update(b"turbo-poison-gate-plugin:v3:inductive-wrap-all-elabs:");
     hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
     hasher.update(b":");
     hasher.update(std::env::consts::OS.as_bytes());

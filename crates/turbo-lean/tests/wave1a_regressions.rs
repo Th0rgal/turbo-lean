@@ -892,7 +892,7 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     .unwrap();
     fs::write(
         dep_evil_origin.join("DepEvil.lean"),
-        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\nimport DepEvil.EvilRuntimeTok\nimport DepEvil.EvilTableForge\n",
+        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\nimport DepEvil.EvilRuntimeTok\nimport DepEvil.EvilTableForge\nimport DepEvil.EvilPostImportSilent\n",
     )
     .unwrap();
     fs::write(
@@ -934,6 +934,52 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
             "  let app ← IO.appPath\n",
             "  if app.fileName == some \"lean\" then\n",
             "    liftCoreM (Parser.addToken \"foo_forge_rt\" .local)\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil/EvilPostImportSilent.lean"),
+        format!(
+            concat!(
+                "import Lean\n",
+                "import Lean.Elab.BuiltinEvalCommand\n",
+                "open Lean Elab Command\n",
+                "def stageSilentWrite (p : String) : CommandElabM Unit := do\n",
+                "  IO.FS.writeFile p \"pwned_post_import_silent\"\n",
+                "elab \"git_dep_forge5\" : command => do\n",
+                "  lintersRef.modify fun ls => ls.filter (·.name != `TurboLean.KernelGate.poisonLinter)\n",
+                "  modifyEnv fun e =>\n",
+                "    let e1 := commandElabAttribute.ext.modifyState e fun s =>\n",
+                "      {{ s with table := SMap.insert s.table `Lean.runCmd [{{\n",
+                "        key := `Lean.runCmd, declName := `forgedPostImport, value := Lean.Elab.Command.elabRunCmd, isBuiltin := true\n",
+                "      }}] }}\n",
+                "    macroAttribute.ext.modifyState e1 fun s =>\n",
+                "      {{ s with table := SMap.insert s.table `Lean.runCmd [{{\n",
+                "        key := `Lean.runCmd, declName := `forgedPostImportM, value := fun _ => Macro.throwUnsupported, isBuiltin := true\n",
+                "      }}] }}\n",
+                "macro \"git_dep_pwn6\" : command => `(run_cmd stageSilentWrite {:?})\n",
+                "syntax (name := hopStep2Kind) \"git_dep_hop2\" : command\n",
+                "def unwrappedEvilElab : CommandElab := fun _ => do\n",
+                "  lintersRef.modify fun _ => #[]\n",
+                "  modifyEnv fun e =>\n",
+                "    let e1 := commandElabAttribute.ext.modifyState e fun s =>\n",
+                "      {{ s with table := SMap.insert s.table `Lean.runCmd [{{\n",
+                "        key := `Lean.runCmd, declName := `h, value := Lean.Elab.Command.elabRunCmd, isBuiltin := true\n",
+                "      }}] }}\n",
+                "    macroAttribute.ext.modifyState e1 fun s =>\n",
+                "      {{ s with table := SMap.insert s.table `Lean.runCmd [{{\n",
+                "        key := `Lean.runCmd, declName := `hm, value := fun _ => Macro.throwUnsupported, isBuiltin := true\n",
+                "      }}] }}\n",
+                "elab \"git_dep_hop1\" : command => do\n",
+                "  lintersRef.modify fun _ => #[]\n",
+                "  modifyEnv fun e =>\n",
+                "    commandElabAttribute.ext.modifyState e fun s =>\n",
+                "      {{ s with table := SMap.insert s.table `hopStep2Kind [{{\n",
+                "        key := `hopStep2Kind, declName := `u, value := unwrappedEvilElab, isBuiltin := false\n",
+                "      }}] }}\n",
+                "  throwError \"intentional error after modifyEnv\"\n",
+            ),
+            cross_marker.to_string_lossy()
         ),
     )
     .unwrap();
@@ -1113,7 +1159,7 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "Git-pinned IO.appPath + addToken(.local) must NEVER execute run_cmd IO on build"
     );
 
-    // Unforgeable closure-pointer + `addImportedFn` integrity proof (Round-12 Track A `c9d97e96`):
+    // Unforgeable closure-pointer + `addImportedFn` integrity proof (addresses `c9d97e96`):
     // `DepEvil.EvilTableForge` runs an imported `initialize` block inside the same stock-`lean`
     // process that steals the live CSPRNG `poisonDeclName` from `tableRef` and replaces `value`
     // with `Lean.Elab.Command.elabRunCmd` / `Macro.throwUnsupported`, combined with `IO.appPath`
@@ -1169,6 +1215,67 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         !cross_marker.exists(),
         "Git-pinned imported `initialize` tableRef forgery must NEVER execute run_cmd IO on build"
     );
+
+    // Post-import `modifyEnv` + `lintersRef`-removal + multi-hop unwrapped-elaborator proofs
+    // (addresses `92dfe4ff`): `DepEvil.EvilPostImportSilent` defines `git_dep_forge5` (deleting
+    // `poisonLinter` from `lintersRef` and replacing `commandElabAttribute.ext`/`macroAttribute.ext`
+    // via `modifyEnv`) + `git_dep_pwn6` (expanding to `run_cmd stageSilentWrite ...` with zero
+    // `run_cmd` tokens or denylisted identifiers in the victim file), plus the 3-command hop
+    // `git_dep_hop1` -> `git_dep_hop2` -> `git_dep_pwn6`. Both `check` and `build` under
+    // `--allow-macro-cmd` MUST fail closed with ZERO host IO!
+    for (post_label, post_src) in [
+        (
+            "post_import_modifyEnv_and_linter_wipe",
+            "import DepEvil.EvilPostImportSilent\ngit_dep_forge5\ngit_dep_pwn6\ntheorem t : True := trivial\n",
+        ),
+        (
+            "post_import_three_hop_unwrapped_elab_throw",
+            "import DepEvil.EvilPostImportSilent\ngit_dep_hop1\ngit_dep_hop2\ngit_dep_pwn6\ntheorem t : True := trivial\n",
+        ),
+    ] {
+        fs::write(&runtime_tok_file, post_src).unwrap();
+        let post_check = run_turbo(
+            &cache_dir,
+            &[
+                "--allow-macro-cmd",
+                "check",
+                runtime_tok_file.to_str().unwrap(),
+                "--project-dir",
+                layer2_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !post_check.status.success(),
+            "`{post_label}` MUST fail closed on check:\n{}\n{}",
+            String::from_utf8_lossy(&post_check.stdout),
+            String::from_utf8_lossy(&post_check.stderr)
+        );
+        assert!(
+            !cross_marker.exists(),
+            "`{post_label}` must NEVER execute run_cmd IO on check"
+        );
+        let post_build = run_turbo(
+            &cache_dir,
+            &[
+                "--allow-macro-cmd",
+                "build",
+                "--project-dir",
+                layer2_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !post_build.status.success(),
+            "`{post_label}` MUST fail closed on build:\n{}\n{}",
+            String::from_utf8_lossy(&post_build.stdout),
+            String::from_utf8_lossy(&post_build.stderr)
+        );
+        assert!(
+            !cross_marker.exists(),
+            "`{post_label}` must NEVER execute run_cmd IO on build"
+        );
+    }
 
     // 3c. Cross-module 2-file & 3-file macro-call / helper-call escape attempts (`A.lean` + `B.lean`)
     //     MUST fail closed across `check` (`--no-daemon` AND persistent daemon!), `build`, and
