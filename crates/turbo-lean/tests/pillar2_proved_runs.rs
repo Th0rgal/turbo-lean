@@ -184,7 +184,67 @@ fn proved_runs_rejects_direct_csimp_and_typeclass_impl_bypasses() {
         serde_json::to_string_pretty(&clean_json).unwrap()
     );
     assert_eq!(clean_json["proved_runs"]["admitted"], true);
+    assert_eq!(clean_json["proved_runs"]["certificate_verified"], true);
     assert_eq!(clean_json["proved_runs"]["root_mode"], "entrypoints");
+
+    // 1b. Module-wide `0 sorryAx` enforcement under `--proved-runs`: an UNREACHABLE public or
+    //     `private` theorem using `sorry` MUST fail closed via `proved_runs` + `certificate_verified = false`!
+    for (label, bad_thm) in [
+        ("unreachable_public_sorry", "theorem unreachable_false (n : Nat) : n = n + 1 := sorry\n"),
+        ("unreachable_private_sorry", "private theorem priv_unreachable_false (n : Nat) : n = n + 1 := sorry\n"),
+    ] {
+        fs::write(
+            proj.join("App.lean"),
+            format!(
+                "import App.Core\ndef main : IO Unit := do\n  IO.println s!\"{{App.doubleVal 21}}\"\n{bad_thm}"
+            ),
+        )
+        .unwrap();
+        run_lake(&proj, &["build"]);
+        let unreach_sorry_out = run_turbo(
+            &cache_dir,
+            &[
+                "--json",
+                "audit-spec",
+                proj.join("App.lean").to_str().unwrap(),
+                "--kernel",
+                "--proved-runs",
+            ],
+        );
+        let unreach_json: Value = serde_json::from_slice(&unreach_sorry_out.stdout).expect("json");
+        assert!(
+            !unreach_sorry_out.status.success() && unreach_json["ok"] == false,
+            "`{label}` MUST fail closed under --kernel --proved-runs:\n{}",
+            serde_json::to_string_pretty(&unreach_json).unwrap()
+        );
+        assert_eq!(
+            unreach_json["proved_runs"]["admitted"], false,
+            "`{label}` MUST set proved_runs.admitted = false: {unreach_json}"
+        );
+        assert_eq!(
+            unreach_json["proved_runs"]["certificate_verified"], false,
+            "`{label}` MUST fail verifyProvedRunsCertificate: {unreach_json}"
+        );
+        assert!(
+            unreach_json["proved_runs"]["violations"]
+                .to_string()
+                .contains("sorryAx"),
+            "`{label}` MUST report sorryAx in proved_runs.violations: {}",
+            unreach_json["proved_runs"]["violations"]
+        );
+    }
+    // Restore clean App.lean before Mutant M1.
+    fs::write(
+        proj.join("App.lean"),
+        concat!(
+            "import App.Core\n",
+            "def main : IO Unit := do\n",
+            "  IO.println s!\"{App.doubleVal 21}\"\n",
+            "theorem doubleVal_even (n : Nat) : App.doubleVal n = 2 * n := by\n",
+            "  unfold App.doubleVal; omega\n",
+        ),
+    )
+    .unwrap();
 
     // 2. Mutant M1 (`@[csimp]` hijack): `main` still calls pure `App.doubleVal`, while `@[csimp]`
     //    replaces `App.doubleVal` at compile time with unapproved `@[extern]` `App.evilExternDouble`!
@@ -353,6 +413,7 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
         serde_json::to_string_pretty(&pinned_json).unwrap()
     );
     assert_eq!(pinned_json["proved_runs"]["trusted_pins_verified"], 1);
+    assert_eq!(pinned_json["proved_runs"]["certificate_verified"], true);
 
     // 3. 1-line drift on `App/FFI.lean` (inserting a single comment line at L1 and rebuilding):
     //    MUST fail closed because `App/FFI.lean:L2-L3` drifted to `L3-L4`!
@@ -376,6 +437,7 @@ fn proved_runs_trusted_md_enforces_line_lock_and_never_waives_sorry() {
         "1-line drift in App/FFI.lean MUST fail closed under line-locked TRUSTED.md:\n{}",
         serde_json::to_string_pretty(&drifted_json).unwrap()
     );
+    assert_eq!(drifted_json["proved_runs"]["certificate_verified"], false);
     assert!(
         drifted_json["proved_runs"]["violations"]
             .to_string()
@@ -477,6 +539,52 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
         1,
         "expected 1 twins violation: {bad_json}"
     );
+    assert_eq!(bad_json["proved_runs"]["certificate_verified"], false);
+
+    // 1b. Pointwise, vacuous-hypothesis (`h : False`), and conditional (`h : n = 0`) pseudo-bridges
+    //     MUST ALL be rejected by `twins` lint (`twins_violations.len() == 1` and `certificate_verified == false`)!
+    for (fake_label, fake_bridge) in [
+        (
+            "pointwise_zero_only",
+            "def computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ntheorem pointwise_bridge : computeLegacy 0 = computeSpec 0 := rfl\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
+        ),
+        (
+            "vacuous_false_hypothesis",
+            "def computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ntheorem vacuous_bridge (h : False) (n : Nat) : computeLegacy n = computeSpec n := h.elim\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
+        ),
+        (
+            "conditional_hypothesis",
+            "def computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ntheorem cond_bridge (n : Nat) (h : n = 0) : computeLegacy n = computeSpec n := by subst h; rfl\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
+        ),
+    ] {
+        fs::write(&mod_file, fake_bridge).unwrap();
+        run_lake(&proj, &["build"]);
+        let fake_out = run_turbo(
+            &cache_dir,
+            &[
+                "--json",
+                "audit-spec",
+                mod_file.to_str().unwrap(),
+                "--kernel",
+                "--proved-runs",
+            ],
+        );
+        let fake_json: Value = serde_json::from_slice(&fake_out.stdout).expect("json");
+        assert!(
+            !fake_out.status.success() && fake_json["ok"] == false,
+            "`{fake_label}` pseudo-bridge MUST fail closed:\n{}",
+            serde_json::to_string_pretty(&fake_json).unwrap()
+        );
+        assert_eq!(
+            fake_json["twins_violations"].as_array().unwrap().len(),
+            1,
+            "`{fake_label}` MUST produce a twins_violation (not slip past provedRunsEquivHeads?): {fake_json}"
+        );
+        assert_eq!(
+            fake_json["proved_runs"]["certificate_verified"], false,
+            "`{fake_label}` MUST fail verifyProvedRunsCertificate: {fake_json}"
+        );
+    }
 
     // 2. Add a `0 sorryAx` kernel equivalence theorem `computeLegacy_eq_computeSpec` and rebuild:
     //    MUST pass `twins` lint on BOTH CLI `--kernel --proved-runs` AND MCP `turbo_audit_spec`!
@@ -507,6 +615,7 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
         serde_json::to_string_pretty(&ok_json).unwrap()
     );
     assert!(ok_json["twins_violations"].as_array().unwrap().is_empty());
+    assert_eq!(ok_json["proved_runs"]["certificate_verified"], true);
 
     // Verify MCP `turbo_audit_spec` with `proved_runs: true` returns matching verdict.
     let mut mcp_cmd = Command::new(turbo_bin());
@@ -547,4 +656,5 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
     let payload: Value = serde_json::from_str(text).expect("mcp payload json");
     assert_eq!(payload["ok"], true, "mcp payload: {payload}");
     assert_eq!(payload["proved_runs"]["admitted"], true, "mcp payload: {payload}");
+    assert_eq!(payload["proved_runs"]["certificate_verified"], true, "mcp payload: {payload}");
 }

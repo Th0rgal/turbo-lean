@@ -4268,9 +4268,18 @@ fn compute_normalized_line_slice_hash(lines: &[&str], start_line: usize, end_lin
 fn parse_and_verify_trusted_manifest(
     project_root: &Path,
     manifest_path: &Path,
-) -> (Vec<TrustedManifestPin>, Vec<String>) {
+) -> (
+    Vec<TrustedManifestPin>,
+    Vec<String>,
+    bool,
+    Vec<crate::zygote::ProvedRunsCertPinInput>,
+    Vec<crate::zygote::ProvedRunsCertSliceInput>,
+) {
     let mut valid_pins = Vec::new();
     let mut violations = Vec::new();
+    let mut cert_pins = Vec::new();
+    let mut cert_slices = Vec::new();
+    let mut manifest_parse_ok = true;
     let raw = match fs::read_to_string(manifest_path) {
         Ok(s) => s,
         Err(e) => {
@@ -4278,7 +4287,7 @@ fn parse_and_verify_trusted_manifest(
                 "[TurboLean.ProvedRuns] cannot read TRUSTED.md manifest `{}`: {e}",
                 manifest_path.display()
             ));
-            return (valid_pins, violations);
+            return (valid_pins, violations, false, cert_pins, cert_slices);
         }
     };
 
@@ -4298,6 +4307,7 @@ fn parse_and_verify_trusted_manifest(
             .collect();
         if cols.len() < 4 {
             if in_table {
+                manifest_parse_ok = false;
                 violations.push(format!(
                     "[TurboLean.ProvedRuns] malformed TRUSTED.md table row at {}:L{ln} (expected >= 4 columns: Decl | Kind | Location | Hash)",
                     manifest_path.display()
@@ -4321,6 +4331,7 @@ fn parse_and_verify_trusted_manifest(
         let loc = cols[2].clone();
         let hash_spec = cols[3].to_ascii_lowercase();
         if decl.is_empty() {
+            manifest_parse_ok = false;
             violations.push(format!(
                 "[TurboLean.ProvedRuns] empty Decl in TRUSTED.md at {}:L{ln}",
                 manifest_path.display()
@@ -4328,6 +4339,7 @@ fn parse_and_verify_trusted_manifest(
             continue;
         }
         if !ALLOWED_PIN_KINDS.contains(&kind.as_str()) {
+            manifest_parse_ok = false;
             violations.push(format!(
                 "[TurboLean.ProvedRuns] invalid or unwaiverable Kind `{kind}` for `{decl}` in TRUSTED.md at {}:L{ln} (allowed: extern, implemented_by, unsafe, partial, axiom)",
                 manifest_path.display()
@@ -4335,6 +4347,7 @@ fn parse_and_verify_trusted_manifest(
             continue;
         }
         let Some((rel_raw, line_spec)) = loc.rsplit_once(":L") else {
+            manifest_parse_ok = false;
             violations.push(format!(
                 "[TurboLean.ProvedRuns] invalid Location `{loc}` for `{decl}` in TRUSTED.md at {}:L{ln} (expected `<rel_path>:L<start>-L<end>`)",
                 manifest_path.display()
@@ -4348,6 +4361,7 @@ fn parse_and_verify_trusted_manifest(
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
         {
+            manifest_parse_ok = false;
             violations.push(format!(
                 "[TurboLean.ProvedRuns] unsafe path `{rel_file}` in TRUSTED.md at {}:L{ln}",
                 manifest_path.display()
@@ -4366,6 +4380,7 @@ fn parse_and_verify_trusted_manifest(
             }
         };
         if start_line == 0 || end_line < start_line {
+            manifest_parse_ok = false;
             violations.push(format!(
                 "[TurboLean.ProvedRuns] invalid line span `:L{line_spec}` for `{decl}` in TRUSTED.md at {}:L{ln}",
                 manifest_path.display()
@@ -4380,12 +4395,25 @@ fn parse_and_verify_trusted_manifest(
             ("blake3".to_string(), hash_spec.trim().to_string())
         };
         if expected_hash.len() != 64 || !expected_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            manifest_parse_ok = false;
             violations.push(format!(
                 "[TurboLean.ProvedRuns] malformed 64-hex digest `{hash_spec}` for `{decl}` in TRUSTED.md at {}:L{ln}",
                 manifest_path.display()
             ));
             continue;
         }
+
+        // Record the syntactically well-formed pin in `cert_pins` so the runtime-executed
+        // `TurboLean.ProvedRuns.verifyProvedRunsCertificate` checks `pinFreshOnDisk` and
+        // `pinMatchesDecl` directly against the live `cert_slices` observed on disk!
+        cert_pins.push(crate::zygote::ProvedRunsCertPinInput {
+            decl: decl.clone(),
+            kind: kind.clone(),
+            rel_file: rel_file.clone(),
+            start_line,
+            end_line,
+            expected_hash: format!("{hash_algo}:{expected_hash}"),
+        });
 
         let target_path = project_root.join(&rel_file);
         let Ok(file_text) = fs::read_to_string(&target_path) else {
@@ -4410,12 +4438,6 @@ fn parse_and_verify_trusted_manifest(
         }
         let actual_hash =
             compute_normalized_line_slice_hash(&file_lines[..effective_len], start_line, end_line, &hash_algo);
-        if actual_hash != expected_hash {
-            violations.push(format!(
-                "[TurboLean.ProvedRuns] TRUSTED.md line-lock hash drift for `{decl}` at `{rel_file}:L{start_line}-L{end_line}`: expected {hash_algo}:{expected_hash}, actual {hash_algo}:{actual_hash}"
-            ));
-            continue;
-        }
         let mut raw_slice = String::new();
         for l in &file_lines[start_line - 1..end_line] {
             raw_slice.push_str(l);
@@ -4423,7 +4445,25 @@ fn parse_and_verify_trusted_manifest(
         }
         let clean_slice = strip_audit_comments(&raw_slice);
         let short_decl = decl.rsplit('.').next().unwrap_or(decl.as_str());
-        if short_decl.is_empty() || !clean_slice.contains(short_decl) {
+        let mentions_decl = !short_decl.is_empty() && clean_slice.contains(short_decl);
+        cert_slices.push(crate::zygote::ProvedRunsCertSliceInput {
+            rel_file: rel_file.clone(),
+            start_line,
+            end_line,
+            actual_hash: format!("{hash_algo}:{actual_hash}"),
+            mentioned_decls: if mentions_decl {
+                vec![decl.clone()]
+            } else {
+                Vec::new()
+            },
+        });
+        if actual_hash != expected_hash {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] TRUSTED.md line-lock hash drift for `{decl}` at `{rel_file}:L{start_line}-L{end_line}`: expected {hash_algo}:{expected_hash}, actual {hash_algo}:{actual_hash}"
+            ));
+            continue;
+        }
+        if !mentions_decl {
             violations.push(format!(
                 "[TurboLean.ProvedRuns] TRUSTED.md stale or spoofed pin for `{decl}`: `{short_decl}` not found in `{rel_file}:L{start_line}-L{end_line}`"
             ));
@@ -4438,7 +4478,7 @@ fn parse_and_verify_trusted_manifest(
             end_line,
         });
     }
-    (valid_pins, violations)
+    (valid_pins, violations, manifest_parse_ok, cert_pins, cert_slices)
 }
 
 fn extract_audited_computational_decl_names(src_raw: &str) -> Vec<String> {
@@ -4565,6 +4605,33 @@ fn split_twin_stem(short_name: &str) -> (String, Option<&'static str>) {
     (short_name.to_ascii_lowercase(), None)
 }
 
+fn extract_twin_pair_candidates(src_raw: &str) -> Vec<(String, String)> {
+    let decls = extract_audited_computational_decl_names(src_raw);
+    if decls.len() < 2 {
+        return Vec::new();
+    }
+    let mut pairs = Vec::new();
+    for i in 0..decls.len() {
+        for j in (i + 1)..decls.len() {
+            let d1 = &decls[i];
+            let d2 = &decls[j];
+            let ns1 = d1.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            let ns2 = d2.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            if ns1 != ns2 {
+                continue;
+            }
+            let s1 = d1.rsplit('.').next().unwrap_or(d1.as_str());
+            let s2 = d2.rsplit('.').next().unwrap_or(d2.as_str());
+            let (stem1, suf1) = split_twin_stem(s1);
+            let (stem2, suf2) = split_twin_stem(s2);
+            if stem1 == stem2 && (suf1.is_some() || suf2.is_some()) {
+                pairs.push((d1.clone(), d2.clone()));
+            }
+        }
+    }
+    pairs
+}
+
 fn detect_unbridged_twins(
     rel_label: &str,
     mod_name: &str,
@@ -4572,8 +4639,8 @@ fn detect_unbridged_twins(
     csimp_pairs: &[(String, String, String)],
     equiv_bridges: &[(String, String, String)],
 ) -> Vec<String> {
-    let decls = extract_audited_computational_decl_names(src_raw);
-    if decls.len() < 2 {
+    let pairs = extract_twin_pair_candidates(src_raw);
+    if pairs.is_empty() {
         return Vec::new();
     }
     // Build symmetric + transitive equivalence graph over canonical & short names.
@@ -4628,24 +4695,11 @@ fn detect_unbridged_twins(
     };
 
     let mut violations = Vec::new();
-    for i in 0..decls.len() {
-        for j in (i + 1)..decls.len() {
-            let d1 = &decls[i];
-            let d2 = &decls[j];
-            let ns1 = d1.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-            let ns2 = d2.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-            if ns1 != ns2 {
-                continue;
-            }
-            let s1 = d1.rsplit('.').next().unwrap_or(d1.as_str());
-            let s2 = d2.rsplit('.').next().unwrap_or(d2.as_str());
-            let (stem1, suf1) = split_twin_stem(s1);
-            let (stem2, suf2) = split_twin_stem(s2);
-            if stem1 == stem2 && (suf1.is_some() || suf2.is_some()) && !are_bridged(d1, d2) {
-                violations.push(format!(
-                    "[TurboLean.ProvedRuns] twins lint: disconnected sibling declarations `{d1}` and `{d2}` in `{rel_label}` lack an in-kernel equivalence theorem or `@[csimp]` bridge"
-                ));
-            }
+    for (d1, d2) in &pairs {
+        if !are_bridged(d1, d2) {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] twins lint: disconnected sibling declarations `{d1}` and `{d2}` in `{rel_label}` lack a universal extensional in-kernel equivalence theorem or `@[csimp]` bridge"
+            ));
         }
     }
     violations
@@ -4656,6 +4710,7 @@ struct ProvedRunsAuditOutcome {
     olean: Option<PathBuf>,
     state: crate::c_abi::KernelAuditOleanState,
     reader_ok: bool,
+    certificate_verified: bool,
     root_mode: String,
     entry_roots: Vec<String>,
     reachable_count: usize,
@@ -4673,6 +4728,7 @@ impl ProvedRunsAuditOutcome {
             olean: None,
             state: crate::c_abi::KernelAuditOleanState::Missing,
             reader_ok: false,
+            certificate_verified: false,
             root_mode: String::new(),
             entry_roots: Vec::new(),
             reachable_count: 0,
@@ -4687,6 +4743,7 @@ impl ProvedRunsAuditOutcome {
     fn admitted(&self) -> bool {
         matches!(self.state, crate::c_abi::KernelAuditOleanState::Fresh)
             && self.reader_ok
+            && self.certificate_verified
             && self.error.is_none()
             && self.violations.is_empty()
             && self.twins_violations.is_empty()
@@ -4712,6 +4769,7 @@ impl ProvedRunsAuditOutcome {
             "root_mode": self.root_mode,
             "entry_roots": self.entry_roots,
             "reachable_count": self.reachable_count,
+            "certificate_verified": self.certificate_verified,
             "trusted_manifest": self.trusted_manifest_path.as_ref().map(|p| p.display().to_string()),
             "trusted_pins_verified": self.trusted_pins_verified,
             "violations": self.violations,
@@ -4811,6 +4869,7 @@ fn proved_runs_audit_compiled_file(
         olean: Some(olean_path),
         state: S::Missing,
         reader_ok: false,
+        certificate_verified: false,
         root_mode: String::new(),
         entry_roots: Vec::new(),
         reachable_count: 0,
@@ -4898,28 +4957,9 @@ fn proved_runs_audit_compiled_file(
             return out;
         }
     };
-    let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
-    let reply = match crate::zygote::read_proved_runs_kernel_audit_reply(
-        &store,
-        &cfg,
-        std::slice::from_ref(&spec.module_name),
-        &cert_mods,
-        &lean_path_env,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            out.error = Some(format!("{e:#}"));
-            return out;
-        }
-    };
-
-    out.reader_ok = true;
-    out.root_mode = reply.root_mode.clone();
-    out.entry_roots = reply.entry_roots.clone();
-    out.reachable_count = reply.reachable_count;
-    out.violations.extend(reply.unwaiverable_violations.clone());
-
-    // Resolve and verify line-locked `TRUSTED.md` manifest when present or explicitly configured.
+    // Resolve and verify line-locked `TRUSTED.md` manifest BEFORE invoking `--proved-runs-audit`
+    // so the concrete pins, live disk slices, and twin candidates are passed directly into Lean's
+    // runtime-executed `TurboLean.ProvedRuns.verifyProvedRunsCertificate` decision procedure!
     let resolved_manifest: Option<(PathBuf, bool)> = match &policy.trusted_manifest {
         Some(explicit) => {
             let p = if explicit.is_absolute() {
@@ -4936,16 +4976,58 @@ fn proved_runs_audit_compiled_file(
             default_md.exists().then_some((default_md, false))
         }
     };
-    let valid_pins = if let Some((manifest_path, _)) = resolved_manifest {
-        out.trusted_manifest_path = Some(manifest_path.clone());
-        let (pins, pin_violations) =
-            parse_and_verify_trusted_manifest(&canon_proj_root, &manifest_path);
-        out.trusted_pins_verified = pins.len();
-        out.violations.extend(pin_violations);
-        pins
-    } else {
-        Vec::new()
+    let (valid_pins, pin_violations, manifest_parse_ok, cert_pins, cert_slices) =
+        if let Some((manifest_path, _)) = resolved_manifest {
+            out.trusted_manifest_path = Some(manifest_path.clone());
+            let (pins, p_viols, parse_ok, c_pins, c_slices) =
+                parse_and_verify_trusted_manifest(&canon_proj_root, &manifest_path);
+            out.trusted_pins_verified = pins.len();
+            (pins, p_viols, parse_ok, c_pins, c_slices)
+        } else {
+            (Vec::new(), Vec::new(), true, Vec::new(), Vec::new())
+        };
+
+    let twin_candidates = extract_twin_pair_candidates(&src_raw);
+    let cert_ctx = crate::zygote::ProvedRunsCertInputContext {
+        manifest_parse_ok,
+        mod_files: mod_to_rel_file
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        pins: cert_pins,
+        slices: cert_slices,
+        twin_pairs: twin_candidates
+            .iter()
+            .map(|(b, t)| crate::zygote::ProvedRunsCertTwinInput {
+                base_decl: b.clone(),
+                twin_decl: t.clone(),
+            })
+            .collect(),
     };
+
+    let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+    let reply = match crate::zygote::read_proved_runs_kernel_audit_reply(
+        &store,
+        &cfg,
+        std::slice::from_ref(&spec.module_name),
+        &cert_mods,
+        &cert_ctx,
+        &lean_path_env,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            out.error = Some(format!("{e:#}"));
+            return out;
+        }
+    };
+
+    out.reader_ok = true;
+    out.certificate_verified = reply.certificate_verified;
+    out.root_mode = reply.root_mode.clone();
+    out.entry_roots = reply.entry_roots.clone();
+    out.reachable_count = reply.reachable_count;
+    out.violations.extend(reply.unwaiverable_violations.clone());
+    out.violations.extend(pin_violations);
 
     for b in &reply.trust_bypasses {
         let expected_rel = mod_to_rel_file.get(&b.module).map(String::as_str);
@@ -4958,19 +5040,20 @@ fn proved_runs_audit_compiled_file(
             if pin.kind != b.kind {
                 return false;
             }
-            if let Some(exp_rel) = expected_rel {
-                if pin.rel_file != exp_rel {
-                    return false;
-                }
+            let Some(exp_rel) = expected_rel else {
+                return false;
+            };
+            if pin.rel_file != exp_rel {
+                return false;
             }
             let name_ok = pin.decl == b.user_decl
                 || pin.decl == b.decl
                 || pin.decl == format!("{}.{}", b.module, b.user_decl)
-                || (expected_rel == Some(pin.rel_file.as_str()) && pin.decl == short_user);
+                || pin.decl == short_user;
             if !name_ok {
                 return false;
             }
-            if b.line > 0 && !(pin.start_line <= b.line && b.line <= pin.end_line) {
+            if b.line == 0 || !(pin.start_line <= b.line && b.line <= pin.end_line) {
                 return false;
             }
             true
@@ -4978,7 +5061,7 @@ fn proved_runs_audit_compiled_file(
         if !matched {
             let loc_hint = match (expected_rel, b.line) {
                 (Some(r), ln) if ln > 0 => format!(" at `{r}:L{ln}`"),
-                (Some(r), _) => format!(" in `{r}`"),
+                (Some(r), _) => format!(" in `{r}` (missing kernel source line range)"),
                 _ => format!(" in module `{}`", b.module),
             };
             let detail_suffix = if b.detail.is_empty() {
@@ -5004,6 +5087,13 @@ fn proved_runs_audit_compiled_file(
         &reply.csimp_pairs,
         &reply.equiv_bridges,
     );
+
+    if !out.certificate_verified && out.violations.is_empty() && out.twins_violations.is_empty() {
+        out.violations.push(
+            "[TurboLean.ProvedRuns] formal ProvedRuns certificate verifier (`TurboLean.ProvedRuns.verifyProvedRunsCertificate`) rejected the extracted environment snapshot"
+                .to_string(),
+        );
+    }
 
     out
 }
@@ -5361,6 +5451,7 @@ fn aggregate_audit_spec_reports(
     let mut kernel_violations: Vec<serde_json::Value> = Vec::new();
     let mut proved_runs_files = 0usize;
     let mut proved_runs_rejected = 0usize;
+    let mut proved_runs_all_certs_verified = true;
     let mut proved_runs_root_mode = String::new();
     let mut proved_runs_entry_roots: Vec<serde_json::Value> = Vec::new();
     let mut proved_runs_reachable_max = 0usize;
@@ -5405,6 +5496,9 @@ fn aggregate_audit_spec_reports(
             proved_runs_files += 1;
             if pr["admitted"].as_bool() != Some(true) {
                 proved_runs_rejected += 1;
+            }
+            if pr["certificate_verified"].as_bool() != Some(true) {
+                proved_runs_all_certs_verified = false;
             }
             if let Some(rm) = pr["root_mode"].as_str() {
                 if proved_runs_root_mode.is_empty() || rm == "entrypoints" {
@@ -5570,10 +5664,11 @@ fn aggregate_audit_spec_reports(
             "root_mode": proved_runs_root_mode,
             "entry_roots": proved_runs_entry_roots,
             "reachable_count": proved_runs_reachable_max,
+            "certificate_verified": proved_runs_all_certs_verified,
             "trusted_pins_verified": proved_runs_pins_max,
             "violations": proved_runs_violations,
             "twins_violations": twins_violations,
-            "admitted": proved_runs_rejected == 0 && twins_violations.is_empty(),
+            "admitted": proved_runs_rejected == 0 && proved_runs_all_certs_verified && twins_violations.is_empty(),
         });
         out["twins_violations"] = serde_json::json!(twins_violations);
     }

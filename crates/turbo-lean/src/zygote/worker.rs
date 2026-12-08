@@ -88,6 +88,13 @@ pub(crate) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
         c_opt: "-O0",
     },
     EmbeddedZygoteModule {
+        module: "TurboLean.ProvedRuns",
+        rel_path: "TurboLean/ProvedRuns.lean",
+        src: include_str!("../../../../lean/TurboLean/ProvedRuns.lean"),
+        emit_olean: true,
+        c_opt: "-O0",
+    },
+    EmbeddedZygoteModule {
         module: "TurboLean.ZygoteWorker.ProvedRuns",
         rel_path: "TurboLean/ZygoteWorker/ProvedRuns.lean",
         src: include_str!("../../../../lean/TurboLean/ZygoteWorker/ProvedRuns.lean"),
@@ -4157,6 +4164,7 @@ mod worker_embed_tests {
                 } else if p.extension().and_then(|s| s.to_str()) == Some("lean") {
                     let rel = p.strip_prefix(&repo_lean).unwrap().to_string_lossy().replace('\\', "/");
                     if rel == "TurboLean/Blake3.lean"
+                        || rel == "TurboLean/ProvedRuns.lean"
                         || rel == "TurboLean/StatementHash.lean"
                         || rel == "TurboLean/ZygoteFork.lean"
                         || rel == "TurboLean/ZygoteWorker.lean"

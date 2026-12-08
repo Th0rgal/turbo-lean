@@ -47,6 +47,41 @@ pub(crate) struct DumpModuleCsimpReply {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProvedRunsCertPinInput {
+    pub decl: String,
+    pub kind: String,
+    pub rel_file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub expected_hash: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProvedRunsCertSliceInput {
+    pub rel_file: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub actual_hash: String,
+    #[serde(default)]
+    pub mentioned_decls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProvedRunsCertTwinInput {
+    pub base_decl: String,
+    pub twin_decl: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProvedRunsCertInputContext {
+    pub manifest_parse_ok: bool,
+    pub mod_files: std::collections::BTreeMap<String, String>,
+    pub pins: Vec<ProvedRunsCertPinInput>,
+    pub slices: Vec<ProvedRunsCertSliceInput>,
+    pub twin_pairs: Vec<ProvedRunsCertTwinInput>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ProvedRunsTrustBypassEntry {
     pub module: String,
     pub decl: String,
@@ -71,6 +106,8 @@ pub(crate) struct ProvedRunsAuditReply {
     pub entry_roots: Vec<String>,
     #[serde(default)]
     pub reachable_count: usize,
+    #[serde(default)]
+    pub certificate_verified: bool,
     #[serde(default)]
     pub unwaiverable_violations: Vec<String>,
     #[serde(default)]
@@ -712,6 +749,7 @@ pub(crate) fn read_proved_runs_kernel_audit_reply(
     cfg: &crate::module_builder::ProjectConfig,
     mod_names: &[String],
     cert_mods: &[String],
+    cert_ctx: &ProvedRunsCertInputContext,
     lean_path_env: &str,
 ) -> Result<ProvedRunsAuditReply> {
     anyhow::ensure!(
@@ -723,6 +761,13 @@ pub(crate) fn read_proved_runs_kernel_audit_reply(
         if !cm.trim().is_empty() && !closure_mods.contains(cm) {
             closure_mods.push(cm.clone());
         }
+    }
+    let ctx_json = serde_json::to_vec(cert_ctx)
+        .context("Failed to serialize ProvedRuns certificate context")?;
+    let mut ctx_hex = String::with_capacity(ctx_json.len() * 2);
+    for b in &ctx_json {
+        use std::fmt::Write;
+        let _ = write!(&mut ctx_hex, "{b:02x}");
     }
     let snap = materialize_bound_audit_closure(cfg, &closure_mods, lean_path_env)?;
     let (snap_lp, _) = ensure_bound_audit_closure(&snap, "proved_runs_audit_before")?;
@@ -738,6 +783,7 @@ pub(crate) fn read_proved_runs_kernel_audit_reply(
         }
     }
     cmd.arg("--proved-runs-audit");
+    cmd.arg(format!("--cert-ctx-hex={ctx_hex}"));
     for cm in cert_mods {
         if !cm.trim().is_empty() {
             cmd.arg(format!("--cert-mod={}", cm.trim()));

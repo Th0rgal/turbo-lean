@@ -16,10 +16,11 @@ theorem provedRuns_certificate_sound_bridge
     (reachableSet : List String)
     (h_ok : TurboLean.ProvedRuns.verifyProvedRunsCertificate env slices pins reachableSet = true) :
     env.entryRoots ≠ [] ∧
+    (∀ d ∈ env.decls, d.unwaiverable = []) ∧
     (∀ c, TurboLean.ProvedRuns.ExecReachable env c →
       ∃ d, TurboLean.ProvedRuns.lookupDecl env.decls c = some d ∧
         d.unwaiverable = [] ∧
-        (∀ k, d.trustBoundary = some k →
+        (∀ k ∈ d.trustBoundaries,
           ∃ pin ∈ pins, TurboLean.ProvedRuns.pinMatchesDecl slices d k pin = true)) ∧
     (∀ pin ∈ pins, TurboLean.ProvedRuns.pinFreshOnDisk slices pin = true) ∧
     (∀ tp ∈ env.twinPairs, TurboLean.ProvedRuns.twinPairBridged env tp = true) :=
@@ -71,15 +72,15 @@ theorem provedRuns_mutant_unlocked_pin_killed_bridge :
     let driftedDecl : TurboLean.ProvedRuns.ProvedRunsDecl := {
       name := "ffiHash", relFile := "FFI.lean", declLine := 13,
       directDeps := [], lcnfIrDeps := [], implByTarget := none,
-      unwaiverable := [], trustBoundary := some .externAttr
+      unwaiverable := [], trustBoundaries := [.externAttr]
     }
     let lockedPin : TurboLean.ProvedRuns.TrustedPin := {
       declName := "ffiHash", kind := .externAttr, relFile := "FFI.lean",
-      startLine := 10, endLine := 12, expectedHash := 1001
+      startLine := 10, endLine := 12, expectedHash := "blake3:1001"
     }
     let liveSlice : TurboLean.ProvedRuns.DiskSlice := {
       relFile := "FFI.lean", startLine := 10, endLine := 12,
-      actualHash := 9999, mentionsDecl := fun nm => nm == "ffiHash"
+      actualHash := "blake3:9999", mentionedDecls := ["ffiHash"]
     }
     TurboLean.ProvedRuns.mutantPinMatchesUnlocked driftedDecl .externAttr lockedPin = true ∧
     TurboLean.ProvedRuns.pinMatchesDecl [liveSlice] driftedDecl .externAttr lockedPin = false :=

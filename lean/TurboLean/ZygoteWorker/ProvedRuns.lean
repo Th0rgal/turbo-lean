@@ -1,4 +1,5 @@
 import Lean.Elab.Command
+import Lean.Data.Json
 import Lean.Compiler.ImplementedByAttr
 import Lean.Compiler.ExternAttr
 import Lean.Compiler.CSimpAttr
@@ -6,6 +7,7 @@ import Lean.Compiler.ExportAttr
 import Lean.Compiler.LCNF.PhaseExt
 import Lean.Compiler.IR.CompilerM
 import Lean.Util.CollectAxioms
+import TurboLean.ProvedRuns
 import TurboLean.ZygoteWorker.Env
 import TurboLean.ZygoteWorker.Wire
 import TurboLean.ZygoteWorker.KernelAudit
@@ -22,17 +24,119 @@ structure ProvedRunsTrustBypass where
   line : Nat
   detail : String
 
-def provedRunsIsForbiddenUnwaiverableAxiom (ax : Name) : Option String :=
+structure ProvedRunsCertContext where
+  manifestParseOk : Bool := true
+  modFiles : Std.HashMap String String := {}
+  pins : List TurboLean.ProvedRuns.TrustedPin := []
+  slices : List TurboLean.ProvedRuns.DiskSlice := []
+  twinPairs : List TurboLean.ProvedRuns.TwinPair := []
+
+def provedRunsHexNibble? (c : Char) : Option UInt8 :=
+  if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat).toUInt8
+  else if 'a' ≤ c && c ≤ 'f' then some (c.toNat - 'a'.toNat + 10).toUInt8
+  else if 'A' ≤ c && c ≤ 'F' then some (c.toNat - 'A'.toNat + 10).toUInt8
+  else none
+
+def provedRunsDecodeHexUtf8? (hex : String) : Option String := Id.run do
+  let chars := hex.toList.toArray
+  if chars.size % 2 != 0 then
+    return none
+  let mut bytes := ByteArray.emptyWithCapacity (chars.size / 2)
+  let mut i : Nat := 0
+  while i + 1 < chars.size do
+    match provedRunsHexNibble? chars[i]!, provedRunsHexNibble? chars[i + 1]! with
+    | some hi, some lo =>
+      bytes := bytes.push ((hi <<< 4) ||| lo)
+      i := i + 2
+    | _, _ =>
+      return none
+  String.fromUTF8? bytes
+
+def provedRunsParseTrustBoundaryKind? (s : String) : Option TurboLean.ProvedRuns.TrustBoundaryKind :=
+  match s with
+  | "extern" => some .externAttr
+  | "implemented_by" => some .implementedBy
+  | "unsafe" => some .unsafeDecl
+  | "partial" => some .partialDecl
+  | "axiom" => some .customAxiom
+  | _ => none
+
+def provedRunsParseCertContextHex (hex : String) : Except String ProvedRunsCertContext := do
+  let some rawJson := provedRunsDecodeHexUtf8? hex
+    | throw "invalid hex in `--cert-ctx-hex`"
+  let j ← Lean.Json.parse rawJson
+  let manifestOk := match j.getObjValAs? Bool "manifest_parse_ok" with
+    | .ok b => b
+    | .error _ => false
+  let mut modFiles : Std.HashMap String String := {}
+  if let .ok (.obj kvs) := j.getObjVal? "mod_files" then
+    for (k, v) in kvs.toList do
+      if let .ok s := v.getStr? then
+        modFiles := modFiles.insert k s
+  let mut pins : List TurboLean.ProvedRuns.TrustedPin := []
+  if let .ok (.arr pArr) := j.getObjVal? "pins" then
+    for pj in pArr do
+      let decl ← pj.getObjValAs? String "decl"
+      let kindStr ← pj.getObjValAs? String "kind"
+      let some kind := provedRunsParseTrustBoundaryKind? kindStr
+        | throw s!"invalid pin kind `{kindStr}` in cert context"
+      let relFile ← pj.getObjValAs? String "rel_file"
+      let startLine ← pj.getObjValAs? Nat "start_line"
+      let endLine ← pj.getObjValAs? Nat "end_line"
+      let expectedHash ← pj.getObjValAs? String "expected_hash"
+      pins := pins ++ [{
+        declName := decl
+        kind := kind
+        relFile := relFile
+        startLine := startLine
+        endLine := endLine
+        expectedHash := expectedHash
+      }]
+  let mut slices : List TurboLean.ProvedRuns.DiskSlice := []
+  if let .ok (.arr sArr) := j.getObjVal? "slices" then
+    for sj in sArr do
+      let relFile ← sj.getObjValAs? String "rel_file"
+      let startLine ← sj.getObjValAs? Nat "start_line"
+      let endLine ← sj.getObjValAs? Nat "end_line"
+      let actualHash ← sj.getObjValAs? String "actual_hash"
+      let mut mentioned : List String := []
+      if let .ok (.arr mArr) := sj.getObjVal? "mentioned_decls" then
+        for mj in mArr do
+          if let .ok ms := mj.getStr? then
+            mentioned := mentioned ++ [ms]
+      slices := slices ++ [{
+        relFile := relFile
+        startLine := startLine
+        endLine := endLine
+        actualHash := actualHash
+        mentionedDecls := mentioned
+      }]
+  let mut twinPairs : List TurboLean.ProvedRuns.TwinPair := []
+  if let .ok (.arr tArr) := j.getObjVal? "twin_pairs" then
+    for tj in tArr do
+      let baseDecl ← tj.getObjValAs? String "base_decl"
+      let twinDecl ← tj.getObjValAs? String "twin_decl"
+      twinPairs := twinPairs ++ [{ baseDecl := baseDecl, twinDecl := twinDecl }]
+  return {
+    manifestParseOk := manifestOk
+    modFiles := modFiles
+    pins := pins
+    slices := slices
+    twinPairs := twinPairs
+  }
+
+def provedRunsIsForbiddenUnwaiverableAxiom (ax : Name) :
+    Option (String × TurboLean.ProvedRuns.UnwaiverableBypass) :=
   let s := ax.toString
   if ax == Name.mkSimple ("sor" ++ "ryAx") then
-    some "sorryAx"
+    some ("sorryAx", .incompleteProofAx)
   else if ax == Name.mkStr2 "Lean" ("trust" ++ "Compiler") then
-    some "trustCompiler"
+    some ("trustCompiler", .compilerTrustAx)
   else if ax == Name.mkStr2 "Lean" ("ofReduce" ++ "Bool") ||
           ax == Name.mkStr2 "Lean" ("ofReduce" ++ "Nat") ||
           (s.splitOn "._native.native_decide.").length > 1 ||
           (s.splitOn "._native.bv_decide.").length > 1 then
-    some "native_decide"
+    some ("native_decide", .nativeDecideAx)
   else
     none
 
@@ -85,32 +189,63 @@ def provedRunsIsMainEntry (c : Name) : Bool :=
   | .str _ "main" => true
   | _ => false
 
-partial def provedRunsStripForall (e : Expr) : Expr :=
+partial def provedRunsCleanExpr (e : Expr) : Expr :=
   match e with
-  | .forallE _ _ b _ => provedRunsStripForall b
-  | .letE _ _ _ b _ => provedRunsStripForall b
-  | .mdata _ inner => provedRunsStripForall inner
+  | .mdata _ inner => provedRunsCleanExpr inner
   | _ => e
 
-def provedRunsHeadConst? (e : Expr) : Option Name :=
-  match (provedRunsStripForall e).getAppFn with
-  | .const nm _ => some nm
-  | _ => none
+partial def provedRunsPeelForall (e : Expr) (numBinders : Nat := 0) : Nat × Expr :=
+  match e with
+  | .forallE _ _ b _ => provedRunsPeelForall b (numBinders + 1)
+  | .mdata _ inner => provedRunsPeelForall inner numBinders
+  | _ => (numBinders, e)
 
+/-- Extract `(lhsHead, rhsHead)` iff `ty` is a genuine universal extensional equivalence
+    `∀ x₀ ... x_{k-1}, @Eq τ (f a₀ ... a_{k-1}) (g a₀ ... a_{k-1})` (or `Iff`), where:
+    1. `f != g` are distinct constants,
+    2. `lhsArgs == rhsArgs` (identical argument spine in the exact same order on both sides),
+    3. Every argument `a_i` is a distinct bound variable `.bvar b_i` with `b_i < k`, and
+    4. `lhsArgs.size == k` (every outer binder `0 .. k-1` is consumed as an argument to `f` and `g`,
+       rejecting propositional hypotheses like `(h : False)` or `(h : n = 0)`, pointwise constants
+       like `computeLegacy 0 = computeSpec 0`, and diagonalized arguments `f x x = g x x`). -/
 def provedRunsEquivHeads? (ty : Expr) : Option (Name × Name) :=
-  let concl := provedRunsStripForall ty
+  let (k, concl0) := provedRunsPeelForall ty 0
+  let concl := provedRunsCleanExpr concl0
   let fn := concl.getAppFn
   let args := concl.getAppArgs
-  if fn.isConstOf ``Eq && args.size == 3 then
-    match provedRunsHeadConst? args[1]!, provedRunsHeadConst? args[2]! with
-    | some f, some g => if f != g then some (f, g) else none
+  let pair? : Option (Expr × Expr) :=
+    if fn.isConstOf ``Eq && args.size == 3 then some (args[1]!, args[2]!)
+    else if fn.isConstOf ``Iff && args.size == 2 then some (args[0]!, args[1]!)
+    else none
+  match pair? with
+  | none => none
+  | some (lhs0, rhs0) =>
+    let lhs := provedRunsCleanExpr lhs0
+    let rhs := provedRunsCleanExpr rhs0
+    match lhs.getAppFn, rhs.getAppFn with
+    | .const f _, .const g _ =>
+      if f == g then
+        none
+      else
+        let lArgs := lhs.getAppArgs.map provedRunsCleanExpr
+        let rArgs := rhs.getAppArgs.map provedRunsCleanExpr
+        if lArgs.size != k || rArgs.size != k || lArgs != rArgs then
+          none
+        else
+          Id.run do
+            let mut seen : Std.HashSet Nat := {}
+            let mut ok := true
+            for a in lArgs do
+              match a with
+              | .bvar idx =>
+                if idx >= k || seen.contains idx then
+                  ok := false
+                else
+                  seen := seen.insert idx
+              | _ =>
+                ok := false
+            if ok && seen.size == k then some (f, g) else none
     | _, _ => none
-  else if fn.isConstOf ``Iff && args.size == 2 then
-    match provedRunsHeadConst? args[0]!, provedRunsHeadConst? args[1]! with
-    | some f, some g => if f != g then some (f, g) else none
-    | _, _ => none
-  else
-    none
 
 def provedRunsDeclLine (env : Environment) (c : Name) : Nat :=
   match Lean.declRangeExt.find? (level := .server) env c with
@@ -163,11 +298,61 @@ def provedRunsReplayModule
 def provedRunsTrustBypassToJson (b : ProvedRunsTrustBypass) : String :=
   s!"\{\"module\":\"{jsonEscape b.modName}\",\"decl\":\"{jsonEscape b.declName}\",\"user_decl\":\"{jsonEscape b.userDecl}\",\"kind\":\"{jsonEscape b.kind}\",\"line\":{b.line},\"detail\":\"{jsonEscape b.detail}\"}"
 
+def provedRunsShortDeclSegment (s : String) : String :=
+  match (s.splitOn ".").reverse with
+  | h :: _ => h
+  | [] => s
+
+def provedRunsComputeTransitiveTwinBridges
+    (modNames : List String)
+    (rawPairs : List (String × String))
+    (candidates : List TurboLean.ProvedRuns.TwinPair) :
+    List (String × String) := Id.run do
+  let mut adj : Std.HashMap String (Array String) := {}
+  let insertEdge (u v : String) (m : Std.HashMap String (Array String)) :
+      Std.HashMap String (Array String) :=
+    if u.isEmpty || v.isEmpty || u == v then m
+    else
+      let curU := m[u]?.getD #[]
+      let m1 := if curU.contains v then m else m.insert u (curU.push v)
+      let curV := m1[v]?.getD #[]
+      if curV.contains u then m1 else m1.insert v (curV.push u)
+  for (a, b) in rawPairs do
+    for x in [a, provedRunsShortDeclSegment a] do
+      for y in [b, provedRunsShortDeclSegment b] do
+        adj := insertEdge x y adj
+  let isConnected (d1 d2 : String) : Bool := Id.run do
+    let mut seeds : Array String := #[d1, provedRunsShortDeclSegment d1]
+    for m in modNames do
+      seeds := seeds.push s!"{m}.{d1}"
+    let mut targets : Std.HashSet String := ({} : Std.HashSet String).insert d2 |>.insert (provedRunsShortDeclSegment d2)
+    for m in modNames do
+      targets := targets.insert s!"{m}.{d2}"
+    let mut vis : Std.HashSet String := {}
+    let mut stk : Array String := seeds
+    while !stk.isEmpty do
+      let cur := stk.back!
+      stk := stk.pop
+      if targets.contains cur then
+        return true
+      if !vis.contains cur then
+        vis := vis.insert cur
+        for nxt in adj[cur]?.getD #[] do
+          if !vis.contains nxt then
+            stk := stk.push nxt
+    return false
+  let mut out : List (String × String) := []
+  for tp in candidates do
+    if isConnected tp.baseDecl tp.twinDecl then
+      out := (tp.baseDecl, tp.twinDecl) :: out
+  return out
+
 def provedRunsAuditCliMain
     (replayFn : Std.HashMap Name ConstantInfo → Environment → IO Unit)
     (rawArgs : List String) : IO (Bool × String) := do
   let mut explicitCertMods : Std.HashSet Name := {}
   let mut targetMods : Array (String × Name) := #[]
+  let mut certCtx : ProvedRunsCertContext := {}
   for raw in rawArgs do
     let t := raw.trimAscii.toString
     if t.isEmpty then
@@ -176,6 +361,12 @@ def provedRunsAuditCliMain
       let cm := parseModuleName (t.drop 11).toString
       if !cm.isAnonymous then
         explicitCertMods := explicitCertMods.insert cm
+    else if t.startsWith "--cert-ctx-hex=" then
+      let hex := (t.drop 15).toString
+      match provedRunsParseCertContextHex hex with
+      | .ok parsed => certCtx := parsed
+      | .error err =>
+        return (false, s!"\{\"ok\":false,\"error\":\"{jsonEscape err}\"}")
     else if t.startsWith "--" then
       return (false, s!"\{\"ok\":false,\"error\":\"unknown flag `{jsonEscape t}`\"}")
     else
@@ -235,29 +426,33 @@ def provedRunsAuditCliMain
 
   -- Index all global and scoped `@[csimp]` rules + pre-index LCNF/IR call edges for non-sysroot modules.
   let mut csimpMap : Std.HashMap Name (Array (Name × Name)) := {}
+  let mut csimpRawEdges : Array (Name × Name × Name) := #[]
   let mut csimpTriples : Array (String × String × String) := #[]
   let mut seenCSimp : Std.HashSet (Name × Name × Name) := {}
   let addCSimp (fromD toD thmD : Name)
       (m : Std.HashMap Name (Array (Name × Name)))
+      (raws : Array (Name × Name × Name))
       (ts : Array (String × String × String))
       (sn : Std.HashSet (Name × Name × Name)) :
-      Std.HashMap Name (Array (Name × Name)) × Array (String × String × String) × Std.HashSet (Name × Name × Name) :=
-    if sn.contains (fromD, toD, thmD) then (m, ts, sn)
+      Std.HashMap Name (Array (Name × Name)) × Array (Name × Name × Name) × Array (String × String × String) × Std.HashSet (Name × Name × Name) :=
+    if sn.contains (fromD, toD, thmD) then (m, raws, ts, sn)
     else
       let cur := m[fromD]?.getD #[]
       let m' := m.insert fromD (cur.push (toD, thmD))
+      let raws' := raws.push (fromD, toD, thmD)
       let ts' := ts.push (
         canonicalName (Lean.privateToUserName fromD),
         canonicalName (Lean.privateToUserName toD),
         canonicalName (Lean.privateToUserName thmD)
       )
-      (m', ts', sn.insert (fromD, toD, thmD))
+      (m', raws', ts', sn.insert (fromD, toD, thmD))
 
   let csimpGlobalSt := Lean.Compiler.CSimp.ext.getState env
   for (fromD, entry) in csimpGlobalSt.map.toList do
     if isNonSysrootConst fromD || isNonSysrootConst entry.toDeclName then
-      let (m', ts', sn') := addCSimp fromD entry.toDeclName entry.thmName csimpMap csimpTriples seenCSimp
+      let (m', raws', ts', sn') := addCSimp fromD entry.toDeclName entry.thmName csimpMap csimpRawEdges csimpTriples seenCSimp
       csimpMap := m'
+      csimpRawEdges := raws'
       csimpTriples := ts'
       seenCSimp := sn'
 
@@ -268,8 +463,19 @@ def provedRunsAuditCliMain
   let mut fallbackModuleRoots : Array Name := #[]
   let mut fallbackRootSet : Std.HashSet Name := {}
   let mut equivBridges : Array (String × String × String) := #[]
+  let mut allNonSysConsts : Array Name := #[]
+  let mut allNonSysConstSet : Std.HashSet Name := {}
+  let mut unwaiverable : Array String := replayErrors
+  let mut seenUnwaiverable : Std.HashSet String := replayErrors.foldl (·.insert ·) {}
+  let mut declUnwaiverableMap : Std.HashMap Name (List TurboLean.ProvedRuns.UnwaiverableBypass) := {}
+  let recordDeclUnwaiverable (c : Name) (b : TurboLean.ProvedRuns.UnwaiverableBypass)
+      (mp : Std.HashMap Name (List TurboLean.ProvedRuns.UnwaiverableBypass)) :
+      Std.HashMap Name (List TurboLean.ProvedRuns.UnwaiverableBypass) :=
+    let cur := mp[c]?.getD []
+    if cur.contains b then mp else mp.insert c (cur ++ [b])
 
   let targetModSet : Std.HashSet Name := targetMods.foldl (fun s (_, nm) => s.insert nm) {}
+  let mut theoremReferencedCustomAxioms : Array Name := #[]
 
   for i in [:env.header.moduleData.size] do
     if nonSysrootIdx.contains i then
@@ -280,10 +486,12 @@ def provedRunsAuditCliMain
 
       for scEntry in Lean.Compiler.CSimp.ext.ext.getModuleEntries env mIdx do
         let e := match scEntry with | .global e | .scoped _ e => e
-        let (m', ts', sn') := addCSimp e.fromDeclName e.toDeclName e.thmName csimpMap csimpTriples seenCSimp
-        csimpMap := m'
-        csimpTriples := ts'
-        seenCSimp := sn'
+        if isNonSysrootConst e.fromDeclName || isNonSysrootConst e.toDeclName then
+          let (m', raws', ts', sn') := addCSimp e.fromDeclName e.toDeclName e.thmName csimpMap csimpRawEdges csimpTriples seenCSimp
+          csimpMap := m'
+          csimpRawEdges := raws'
+          csimpTriples := ts'
+          seenCSimp := sn'
 
       for entries in #[
         Lean.Compiler.LCNF.baseExt.getModuleEntries env mIdx,
@@ -308,6 +516,31 @@ def provedRunsAuditCliMain
 
       for ci in env.header.moduleData[i]!.constants do
         let c := ci.name
+        if !allNonSysConstSet.contains c then
+          allNonSysConstSet := allNonSysConstSet.insert c
+          allNonSysConsts := allNonSysConsts.push c
+
+        -- Module-wide `0 sorryAx` / `0 native_decide` / `0 trustCompiler` across ALL declarations
+        -- (public or private, reachable or unreachable) so `--proved-runs` is strictly stronger than
+        -- `--kernel` on proof soundness!
+        if let some (badKind, badTag) := provedRunsIsForbiddenUnwaiverableAxiom c then
+          declUnwaiverableMap := recordDeclUnwaiverable c badTag declUnwaiverableMap
+          let msg := s!"[TurboLean.ProvedRuns] module `{modNm}` contains forbidden soundness bypass `{canonicalName c}` ({badKind})"
+          if !seenUnwaiverable.contains msg then
+            seenUnwaiverable := seenUnwaiverable.insert msg
+            unwaiverable := unwaiverable.push msg
+        let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+        for ax in axs do
+          if let some (badKind, badTag) := provedRunsIsForbiddenUnwaiverableAxiom ax then
+            declUnwaiverableMap := recordDeclUnwaiverable c badTag declUnwaiverableMap
+            let msg := s!"[TurboLean.ProvedRuns] module `{modNm}` declaration `{canonicalName (Lean.privateToUserName c)}` depends on forbidden `{canonicalName ax}` ({badKind})"
+            if !seenUnwaiverable.contains msg then
+              seenUnwaiverable := seenUnwaiverable.insert msg
+              unwaiverable := unwaiverable.push msg
+          else if isRequestedMod && (ci matches .thmInfo _ || ci matches .axiomInfo _) && !isAllowedStandardAxiom ax then
+            if !theoremReferencedCustomAxioms.contains ax then
+              theoremReferencedCustomAxioms := theoremReferencedCustomAxioms.push ax
+
         if let some expSym := Lean.getExportNameFor? env c then
           let sym := expSym.toString
           cSymbolOwners := cSymbolOwners.insert sym ((cSymbolOwners[sym]?.getD #[]).push c)
@@ -325,22 +558,40 @@ def provedRunsAuditCliMain
           fallbackModuleRoots := fallbackModuleRoots.push c
         if let .thmInfo tv := ci then
           if let some (lhsH, rhsH) := provedRunsEquivHeads? tv.type then
-            let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
-            let hasBadAx := axs.any fun ax => (provedRunsIsForbiddenUnwaiverableAxiom ax).isSome
-            if !hasBadAx then
+            let pureStandardAxioms := axs.all isAllowedStandardAxiom
+            if pureStandardAxioms then
               equivBridges := equivBridges.push (
                 canonicalName (Lean.privateToUserName lhsH),
                 canonicalName (Lean.privateToUserName rhsH),
                 canonicalName (Lean.privateToUserName c)
               )
 
-  let (rootMode, entryRoots) :=
+  let (rootMode, baseEntryRoots) :=
     if !explicitRoots.isEmpty then ("entrypoints", explicitRoots)
     else ("module_decls", fallbackModuleRoots)
 
-  -- Transitive BFS reachability across `ConstantInfo` `Expr`, `@[csimp]`, `@[implemented_by]`, and LCNF/IR.
+  -- Include any custom axiom declared or referenced by a theorem in `targetMods` as an audit root
+  -- so unpinned custom axioms on unreachable theorems also require a line-locked `TRUSTED.md` pin.
+  let mut entryRoots := baseEntryRoots
+  for ax in theoremReferencedCustomAxioms do
+    if isNonSysrootConst ax && !entryRoots.contains ax then
+      entryRoots := entryRoots.push ax
+
+  let shouldVisitDep (dep : Name) : Bool :=
+    isNonSysrootConst dep ||
+    (provedRunsIsForbiddenUnwaiverableAxiom dep).isSome ||
+    dep == ``unsafeCast ||
+    csimpMap.contains dep ||
+    (Lean.Compiler.getImplementedBy? env dep).any isNonSysrootConst
+
+  -- Transitive BFS reachability across `ConstantInfo` `Expr`, `@[csimp]`, `@[implemented_by]`, and LCNF/IR,
+  -- simultaneously recording exact per-node graph edges for `TurboLean.ProvedRuns.verifyProvedRunsCertificate`.
   let mut visited : Std.HashSet Name := {}
   let mut queue : Array Name := #[]
+  let mut nodeDirectDeps : Std.HashMap Name (List String) := {}
+  let mut nodeLcnfIrDeps : Std.HashMap Name (List String) := {}
+  let mut nodeImplTarget : Std.HashMap Name (Option String) := {}
+
   for r in entryRoots do
     if !visited.contains r then
       visited := visited.insert r
@@ -351,56 +602,76 @@ def provedRunsAuditCliMain
     let c := queue[qIdx]
     qIdx := qIdx + 1
     let cNonSys := isNonSysrootConst c
+    let mut cDirect : Array String := #[]
+    let mut cLcnfIr : Array String := #[]
+    let mut cImpl : Option String := none
 
     -- 1. `@[csimp]` replacement & equivalence-proof edges (followed even on sysroot `c` if target is non-sysroot!).
     if let some targets := csimpMap[c]? then
       for (toD, thmD) in targets do
-        if (cNonSys || isNonSysrootConst toD) && !visited.contains toD then
-          visited := visited.insert toD
-          queue := queue.push toD
-        if !thmD.isAnonymous && (cNonSys || isNonSysrootConst thmD) && !visited.contains thmD then
-          visited := visited.insert thmD
-          queue := queue.push thmD
+        if cNonSys || isNonSysrootConst toD then
+          if !visited.contains toD then
+            visited := visited.insert toD
+            queue := queue.push toD
+        if !thmD.isAnonymous && (cNonSys || isNonSysrootConst thmD) then
+          if !visited.contains thmD then
+            visited := visited.insert thmD
+            queue := queue.push thmD
 
     -- 2. `@[implemented_by]` replacement edge.
     if let some implTgt := Lean.Compiler.getImplementedBy? env c then
       if (cNonSys || isNonSysrootConst implTgt) &&
-         !isDerivedCtorIdxImplPair env c implTgt &&
-         !visited.contains implTgt then
-        visited := visited.insert implTgt
-        queue := queue.push implTgt
+         !isDerivedCtorIdxImplPair env c implTgt then
+        cImpl := some (canonicalName implTgt)
+        if !visited.contains implTgt then
+          visited := visited.insert implTgt
+          queue := queue.push implTgt
 
     -- 3. Non-sysroot kernel `Expr` + `_unsafe_rec` + compiled LCNF/IR call edges.
     if cNonSys then
       let unsafeTwin := Lean.Compiler.mkUnsafeRecName c
-      if (env.find? unsafeTwin).isSome && !visited.contains unsafeTwin then
-        visited := visited.insert unsafeTwin
-        queue := queue.push unsafeTwin
+      if (env.find? unsafeTwin).isSome then
+        let utStr := canonicalName unsafeTwin
+        if !cDirect.contains utStr then
+          cDirect := cDirect.push utStr
+        if !visited.contains unsafeTwin then
+          visited := visited.insert unsafeTwin
+          queue := queue.push unsafeTwin
       if let some ci := env.find? c then
         let (_, exprDeps) := constAxiomEdges ci false
         for dep in exprDeps do
-          if (isNonSysrootConst dep || (provedRunsIsForbiddenUnwaiverableAxiom dep).isSome || dep == ``unsafeCast) &&
-             !visited.contains dep then
-            visited := visited.insert dep
-            queue := queue.push dep
+          if shouldVisitDep dep then
+            let dStr := canonicalName dep
+            if !cDirect.contains dStr then
+              cDirect := cDirect.push dStr
+            if !visited.contains dep then
+              visited := visited.insert dep
+              queue := queue.push dep
       for codeKey in #[c, unsafeTwin] do
         if let some cDeps := lcnfIrEdges[codeKey]? then
           for dep in cDeps do
-            if (isNonSysrootConst dep || (provedRunsIsForbiddenUnwaiverableAxiom dep).isSome || dep == ``unsafeCast) &&
-               !visited.contains dep then
-              visited := visited.insert dep
-              queue := queue.push dep
+            if shouldVisitDep dep then
+              let dStr := canonicalName dep
+              if !cLcnfIr.contains dStr then
+                cLcnfIr := cLcnfIr.push dStr
+              if !visited.contains dep then
+                visited := visited.insert dep
+                queue := queue.push dep
         if let some d := Lean.IR.findEnvDecl env codeKey then
           if let .fdecl (body := body) .. := d then
             for dep in provedRunsCollectIrCalls body do
-              if (isNonSysrootConst dep || (provedRunsIsForbiddenUnwaiverableAxiom dep).isSome || dep == ``unsafeCast) &&
-                 !visited.contains dep then
-                visited := visited.insert dep
-                queue := queue.push dep
+              if shouldVisitDep dep then
+                let dStr := canonicalName dep
+                if !cLcnfIr.contains dStr then
+                  cLcnfIr := cLcnfIr.push dStr
+                if !visited.contains dep then
+                  visited := visited.insert dep
+                  queue := queue.push dep
 
-  -- Classify reachable constants into unwaiverable violations and `TRUSTED.md`-gated items.
-  let mut unwaiverable : Array String := replayErrors
-  let mut seenUnwaiverable : Std.HashSet String := replayErrors.foldl (·.insert ·) {}
+    nodeDirectDeps := nodeDirectDeps.insert c cDirect.toList
+    nodeLcnfIrDeps := nodeLcnfIrDeps.insert c cLcnfIr.toList
+    nodeImplTarget := nodeImplTarget.insert c cImpl
+
   let mut trustBypasses : Array ProvedRunsTrustBypass := #[]
   let mut seenBypassKey : Std.HashSet String := {}
 
@@ -413,14 +684,39 @@ def provedRunsAuditCliMain
       if !dedupOwners.contains o then
         dedupOwners := dedupOwners.push o
     if dedupOwners.size > 1 && dedupOwners.any visited.contains then
+      for o in dedupOwners do
+        declUnwaiverableMap := recordDeclUnwaiverable o .symbolCollision declUnwaiverableMap
       let names := dedupOwners.toList.map (canonicalName ∘ Lean.privateToUserName)
       let msg := s!"[TurboLean.ProvedRuns] C symbol collision on `{sym}` across {String.intercalate ", " names}"
       if !seenUnwaiverable.contains msg then
         seenUnwaiverable := seenUnwaiverable.insert msg
         unwaiverable := unwaiverable.push msg
 
+  let computeTrustBoundariesFor (c : Name) : List TurboLean.ProvedRuns.TrustBoundaryKind :=
+    if !isNonSysrootConst c then
+      []
+    else Id.run do
+      let mut kinds : List TurboLean.ProvedRuns.TrustBoundaryKind := []
+      if Lean.isExtern env c then
+        kinds := kinds ++ [.externAttr]
+      if let some implTgt := Lean.Compiler.getImplementedBy? env c then
+        if !isDerivedCtorIdxImplPair env c implTgt then
+          kinds := kinds ++ [.implementedBy]
+      if let some ci := env.find? c then
+        if ci.isUnsafe && !isDerivedCtorIdxImplDecl env c && (Lean.Compiler.isUnsafeRecName? c).isNone then
+          kinds := kinds ++ [.unsafeDecl]
+        if ci.isPartial && (Lean.Compiler.isUnsafeRecName? c).isNone then
+          kinds := kinds ++ [.partialDecl]
+        if ci matches .axiomInfo _ then
+          let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+          let isRealAxiom := axs.contains c
+          if isRealAxiom && !isAllowedStandardAxiom c && (provedRunsIsForbiddenUnwaiverableAxiom c).isNone then
+            kinds := kinds ++ [.customAxiom]
+      return kinds
+
   for c in queue do
-    if let some badKind := provedRunsIsForbiddenUnwaiverableAxiom c then
+    if let some (badKind, badTag) := provedRunsIsForbiddenUnwaiverableAxiom c then
+      declUnwaiverableMap := recordDeclUnwaiverable c badTag declUnwaiverableMap
       let msg := s!"[TurboLean.ProvedRuns] reachable forbidden soundness bypass `{canonicalName c}` ({badKind})"
       if !seenUnwaiverable.contains msg then
         seenUnwaiverable := seenUnwaiverable.insert msg
@@ -428,7 +724,8 @@ def provedRunsAuditCliMain
     if isNonSysrootConst c then
       let axs : Array Name := Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
       for ax in axs do
-        if let some badKind := provedRunsIsForbiddenUnwaiverableAxiom ax then
+        if let some (badKind, badTag) := provedRunsIsForbiddenUnwaiverableAxiom ax then
+          declUnwaiverableMap := recordDeclUnwaiverable c badTag declUnwaiverableMap
           let msg := s!"[TurboLean.ProvedRuns] reachable declaration `{canonicalName (Lean.privateToUserName c)}` depends on forbidden `{canonicalName ax}` ({badKind})"
           if !seenUnwaiverable.contains msg then
             seenUnwaiverable := seenUnwaiverable.insert msg
@@ -474,15 +771,86 @@ def provedRunsAuditCliMain
             trustBypasses := tb'
             seenBypassKey := sk'
 
+  -- Construct the concrete `TurboLean.ProvedRuns.ProvedRunsEnv` snapshot and execute the
+  -- proven `TurboLean.ProvedRuns.verifyProvedRunsCertificate` decision procedure in-process!
+  let mut certConstOrder : Array Name := allNonSysConsts
+  let mut certConstSeen : Std.HashSet Name := allNonSysConstSet
+  for c in queue do
+    if !certConstSeen.contains c then
+      certConstSeen := certConstSeen.insert c
+      certConstOrder := certConstOrder.push c
+
+  let mut certDecls : Array TurboLean.ProvedRuns.ProvedRunsDecl := #[]
+  let mut seenCertDeclName : Std.HashSet String := {}
+  for c in certConstOrder do
+    let nmStr := canonicalName c
+    if !seenCertDeclName.contains nmStr then
+      seenCertDeclName := seenCertDeclName.insert nmStr
+      let modStr := (ownerModName c).toString
+      let relFile := certCtx.modFiles[modStr]?.getD ""
+      let userStr := canonicalName (Lean.privateToUserName c)
+      let shortUser := provedRunsShortDeclSegment userStr
+      let mut alts : List String := [userStr, s!"{modStr}.{userStr}"]
+      if !relFile.isEmpty then
+        alts := alts ++ [shortUser]
+      let declNode : TurboLean.ProvedRuns.ProvedRunsDecl := {
+        name := nmStr
+        altNames := alts
+        relFile := relFile
+        declLine := provedRunsDeclLine env c
+        directDeps := nodeDirectDeps[c]?.getD []
+        lcnfIrDeps := nodeLcnfIrDeps[c]?.getD []
+        implByTarget := nodeImplTarget[c]?.getD none
+        unwaiverable := declUnwaiverableMap[c]?.getD []
+        trustBoundaries := computeTrustBoundariesFor c
+      }
+      certDecls := certDecls.push declNode
+
+  let certCSimpEdges : List TurboLean.ProvedRuns.CSimpEdge :=
+    csimpRawEdges.toList.map fun (fromD, toD, thmD) =>
+      let cNonSys := isNonSysrootConst fromD
+      let thmStr :=
+        if !thmD.isAnonymous && (cNonSys || isNonSysrootConst thmD) then canonicalName thmD
+        else ""
+      { fromDecl := canonicalName fromD, toDecl := canonicalName toD, thmDecl := thmStr }
+
   let auditedList := (targetMods.map (·.1)).toList
-  let rootsList := (entryRoots.map (canonicalName ∘ Lean.privateToUserName)).toList
+  let mut rawTwinBridgePairs : List (String × String) := []
+  for (l, r, _) in equivBridges do
+    rawTwinBridgePairs := (l, r) :: rawTwinBridgePairs
+  for (fromD, toD, thmD) in csimpRawEdges do
+    let thmPure :=
+      if thmD.isAnonymous then true
+      else
+        let axs : Array Name := Id.run ((Lean.collectAxioms thmD : ReaderT Environment Id (Array Name)).run env)
+        axs.all fun ax => (provedRunsIsForbiddenUnwaiverableAxiom ax).isNone
+    if thmPure then
+      rawTwinBridgePairs :=
+        (canonicalName (Lean.privateToUserName fromD), canonicalName (Lean.privateToUserName toD)) :: rawTwinBridgePairs
+
+  let certEquivBridges := provedRunsComputeTransitiveTwinBridges auditedList rawTwinBridgePairs certCtx.twinPairs
+  let certReachable : List String := (queue.map canonicalName).toList
+  let certEnv : TurboLean.ProvedRuns.ProvedRunsEnv := {
+    entryRoots := (entryRoots.map canonicalName).toList
+    decls := certDecls.toList
+    csimpEdges := certCSimpEdges
+    equivBridges := certEquivBridges
+    twinPairs := certCtx.twinPairs
+  }
+  let certVerified : Bool :=
+    certCtx.manifestParseOk &&
+    replayErrors.isEmpty &&
+    TurboLean.ProvedRuns.verifyProvedRunsCertificate certEnv certCtx.slices certCtx.pins certReachable
+
+  let rootsList := (baseEntryRoots.map (canonicalName ∘ Lean.privateToUserName)).toList
   let bypassJson := String.intercalate "," (trustBypasses.toList.map provedRunsTrustBypassToJson)
   let csimpJson := String.intercalate "," (csimpTriples.toList.map fun (f, t, th) =>
     s!"[\"{jsonEscape f}\",\"{jsonEscape t}\",\"{jsonEscape th}\"]")
   let bridgesJson := String.intercalate "," (equivBridges.toList.map fun (l, r, th) =>
     s!"[\"{jsonEscape l}\",\"{jsonEscape r}\",\"{jsonEscape th}\"]")
+  let certBoolJson := if certVerified then "true" else "false"
   let payload :=
-    s!"\{\"ok\":true,\"audited\":[{jsonStrList auditedList}],\"root_mode\":\"{jsonEscape rootMode}\",\"entry_roots\":[{jsonStrList rootsList}],\"reachable_count\":{queue.size},\"unwaiverable_violations\":[{jsonStrList unwaiverable.toList}],\"trust_bypasses\":[{bypassJson}],\"csimp_pairs\":[{csimpJson}],\"equiv_bridges\":[{bridgesJson}]}"
+    s!"\{\"ok\":true,\"audited\":[{jsonStrList auditedList}],\"root_mode\":\"{jsonEscape rootMode}\",\"entry_roots\":[{jsonStrList rootsList}],\"reachable_count\":{queue.size},\"certificate_verified\":{certBoolJson},\"unwaiverable_violations\":[{jsonStrList unwaiverable.toList}],\"trust_bypasses\":[{bypassJson}],\"csimp_pairs\":[{csimpJson}],\"equiv_bridges\":[{bridgesJson}]}"
   return (true, payload)
 
 end TurboLean.ZygoteWorker

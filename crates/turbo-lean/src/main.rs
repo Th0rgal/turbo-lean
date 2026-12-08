@@ -467,8 +467,10 @@ enum Commands {
         #[arg(long)]
         kernel: bool,
         /// Enforce `--proved-runs` executable reachability from `main`/`@[export]`/`certs/`
-        /// across `@[csimp]`, `@[implemented_by]`, and compiled LCNF/IR, plus the `twins`
-        /// anti-legacy lint and line-locked `TRUSTED.md` gate (implies `--kernel`)
+        /// across `@[csimp]`, `@[implemented_by]`, and compiled LCNF/IR (with line-locked
+        /// `TRUSTED.md` pins for reachable runtime boundaries, module-wide `0 sorryAx` /
+        /// `0 native_decide` / `0 trustCompiler` across all declarations, universal extensional
+        /// `twins` lint, and in-process `TurboLean.ProvedRuns.verifyProvedRunsCertificate`)
         #[arg(long)]
         proved_runs: bool,
         /// Explicit path to a line-locked `TRUSTED.md` waiver manifest for `--proved-runs`
