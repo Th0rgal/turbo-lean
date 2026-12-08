@@ -1742,11 +1742,11 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
       | none =>
         pure (collectImportedAxiomsTarjan env {} roots)
     else
-      let edgesOf (c : Name) : Bool × Array Name :=
+      let edgesOf (c : Name) : Bool × Array Name × Array Name :=
         match env.find? c with
-        | none => (false, #[])
-        | some cinfo => constAxiomEdges cinfo (opaqueStubs.contains c)
-      pure (collectAxiomsTarjan edgesOf {} roots)
+        | none => (false, #[], #[])
+        | some cinfo => constAxiomEdgesInEnv env cinfo (opaqueStubs.contains c)
+      pure (collectAxiomsTarjanWithDirect edgesOf {} roots)
   let mut forbidden : Std.HashMap Name (Array Name) := {}
   for r in roots do
     if let some axs := fullMemo[r]? then
@@ -1758,11 +1758,11 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
 
 def collectForbiddenAxiomsByDecl (env : Environment) (roots : Array Name) (patterns : List String := [])
     (opaqueStubs : Std.HashSet Name := {}) : Std.HashMap Name (Array Name) :=
-  let edgesOf (c : Name) : Bool × Array Name :=
+  let edgesOf (c : Name) : Bool × Array Name × Array Name :=
     match env.find? c with
-    | none => (false, #[])
-    | some cinfo => constAxiomEdges cinfo (opaqueStubs.contains c)
-  let fullMemo := collectAxiomsTarjan edgesOf {} roots
+    | none => (false, #[], #[])
+    | some cinfo => constAxiomEdgesInEnv env cinfo (opaqueStubs.contains c)
+  let fullMemo := collectAxiomsTarjanWithDirect edgesOf {} roots
   Id.run do
     let mut forbidden : Std.HashMap Name (Array Name) := {}
     for r in roots do

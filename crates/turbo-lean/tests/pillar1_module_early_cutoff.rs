@@ -735,4 +735,396 @@ public theorem leafExposed : exposedConst = 999 := midExposed
             "Zygote CoW `base_label` MUST change when `@[expose] public def` changes!"
         );
     }
+
+    // 4. Public theorem statement/signature edit on `module` MUST invalidate downstream `build` and `check`!
+    fs::write(
+        fx.proj_dir.join("ModA.lean"),
+        r#"module
+
+@[expose] public def exposedConst : Nat := 999
+public def opaqueConst : Nat := 7
+public theorem pubThm : 2 + 2 = 4 := by exact rfl
+private def secretHelper : Nat := 99
+private theorem privThm : 1 + 1 = 2 := by exact rfl
+"#,
+    )
+    .unwrap();
+    let b_sig_break = fx.run_turbo(&["build"]);
+    assert!(
+        !b_sig_break.status.success(),
+        "changing `public theorem pubThm` statement MUST recompile and fail downstream ModB!"
+    );
+    let chk_sig_break = fx.run_turbo(&["check", "ModB.lean"]);
+    assert!(
+        !chk_sig_break.status.success(),
+        "ModB theorem-shard cache MUST invalidate when upstream `public theorem` statement changes!"
+    );
+
+    // 5. Private helper `sorry` smuggled into unchanged `public theorem` statement MUST fail closed!
+    fs::write(
+        fx.proj_dir.join("ModA.lean"),
+        r#"module
+
+@[expose] public def exposedConst : Nat := 999
+public def opaqueConst : Nat := 7
+private theorem secretSorry : 1 + 1 = 2 := sorry
+public theorem pubThm : 1 + 1 = 2 := secretSorry
+private def secretHelper : Nat := 99
+private theorem privThm : 1 + 1 = 2 := by exact rfl
+"#,
+    )
+    .unwrap();
+    let b_sorry_smuggle = fx.run_turbo(&["build"]);
+    assert!(
+        !b_sorry_smuggle.status.success(),
+        "`turbo-lean build` MUST reject `module` smuggling `sorryAx` via a private helper!"
+    );
+    let chk_a_sorry = fx.run_turbo(&["check", "ModA.lean"]);
+    assert!(
+        !chk_a_sorry.status.success(),
+        "`turbo-lean check ModA.lean` MUST reject `sorryAx` in private helper!"
+    );
+}
+
+#[test]
+fn module_early_cutoff_catches_prebuilt_private_and_hidden_axioms_and_keeps_legacy_non_module_full_invalidation(
+) {
+    // Part A: Prebuilt external git-pinned `module` package smuggling:
+    //   1) `CleanMod`: pure `public theorem cleanPub` using `private def` -> MUST PASS (positive control)
+    //   2) `PrivAxMod`: `private axiom badPriv` -> `public theorem smugglePrivAx` -> MUST FAIL CLOSED
+    //      even though `_private.*.badPriv` is absent from the importer's `env.constants.map₁`!
+    //   3) `HiddenImpMod`: private `import EvilDep.HiddenAxSrc` (`public axiom badHidden`) ->
+    //      `public theorem smuggleHiddenAx` -> MUST FAIL CLOSED even though `badHidden` is absent
+    //      from the importer's `env.constants.map₁`!
+    let fx = Pillar1Fixture::new("axiom_and_legacy_controls");
+    let dep_src_repo = fx.root.join("evildep_origin");
+    fs::create_dir_all(dep_src_repo.join("EvilDep")).unwrap();
+    fs::write(dep_src_repo.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        dep_src_repo.join("lakefile.toml"),
+        r#"name = "evildep"
+version = "0.1.0"
+defaultTargets = ["EvilDep"]
+
+[[lean_lib]]
+name = "EvilDep"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep_src_repo.join("EvilDep.lean"),
+        "module\npublic import EvilDep.CleanMod\npublic import EvilDep.PrivAxMod\npublic import EvilDep.HiddenImpMod\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_src_repo.join("EvilDep/CleanMod.lean"),
+        r#"module
+
+private def secretOne : Nat := 1
+public theorem cleanPub : (1 : Nat) = 1 := by
+  have _ : Nat := secretOne
+  rfl
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep_src_repo.join("EvilDep/PrivAxMod.lean"),
+        r#"module
+
+private axiom badPriv : (1 : Nat) = 2
+public theorem smugglePrivAx : (1 : Nat) = 2 := badPriv
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep_src_repo.join("EvilDep/HiddenAxSrc.lean"),
+        r#"module
+
+public axiom badHidden : (1 : Nat) = 2
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dep_src_repo.join("EvilDep/HiddenImpMod.lean"),
+        r#"module
+
+import EvilDep.HiddenAxSrc
+
+public theorem smuggleHiddenAx : (1 : Nat) = 2 := badHidden
+"#,
+    )
+    .unwrap();
+
+    let git = resolve_git_bin().unwrap_or_else(|| PathBuf::from("git"));
+    for args in [
+        &["init", "-q"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "init evildep"][..],
+    ] {
+        let out = Command::new(&git)
+            .arg("-C")
+            .arg(&dep_src_repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "evildep git init failed");
+    }
+    let dep_rev = String::from_utf8(
+        Command::new(&git)
+            .arg("-C")
+            .arg(&dep_src_repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+
+    let pkg_dir = fx.proj_dir.join(".lake/packages/evildep");
+    fs::create_dir_all(pkg_dir.parent().unwrap()).unwrap();
+    let clone_out = Command::new(&git)
+        .args([
+            "clone",
+            "-q",
+            &dep_src_repo.to_string_lossy(),
+            &pkg_dir.to_string_lossy(),
+        ])
+        .output()
+        .unwrap();
+    assert!(clone_out.status.success(), "clone evildep failed");
+
+    // Prebuild `evildep` with stock `lake build` so `.olean` artifacts exist in `.lake/packages/evildep/.lake/build/lib/lean`
+    // (simulating a prehydrated Lake dependency whose exported `.olean`s omit private constants from `map₁`).
+    let mut lake_cmd = Command::new("lake");
+    fx.apply_env(&mut lake_cmd);
+    let lake_out = lake_cmd
+        .current_dir(&pkg_dir)
+        .arg("build")
+        .output()
+        .expect("run lake build on evildep");
+    assert!(
+        lake_out.status.success(),
+        "lake build evildep failed:\n{}\n{}",
+        String::from_utf8_lossy(&lake_out.stdout),
+        String::from_utf8_lossy(&lake_out.stderr)
+    );
+
+    fs::write(fx.proj_dir.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(fx.proj_dir.join(".gitignore"), "/.lake\n").unwrap();
+    fs::write(
+        fx.proj_dir.join("lakefile.toml"),
+        r#"name = "consumer_proj"
+version = "0.1.0"
+defaultTargets = ["UseClean"]
+
+[[require]]
+name = "evildep"
+path = ".lake/packages/evildep"
+
+[[lean_lib]]
+name = "UseClean"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fx.proj_dir.join("lake-manifest.json"),
+        serde_json::to_string_pretty(&json!({
+            "version": "1.1.0",
+            "packagesDir": ".lake/packages",
+            "lakeDir": ".lake",
+            "name": "consumer_proj",
+            "packages": [{
+                "type": "git",
+                "scope": "",
+                "name": "evildep",
+                "url": dep_src_repo.to_string_lossy(),
+                "rev": dep_rev,
+                "inputRev": "HEAD",
+                "subDir": null,
+                "inherited": false,
+                "configFile": "lakefile.toml"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        fx.proj_dir.join("UseClean.lean"),
+        r#"module
+
+import EvilDep.CleanMod
+
+public theorem ok1 : (1 : Nat) = 1 := cleanPub
+public theorem ok2 : (2 : Nat) = 2 := rfl
+"#,
+    )
+    .unwrap();
+    fx.run_git(&["init", "-q"]);
+    fx.run_git(&["add", "."]);
+    fx.run_git(&["commit", "-q", "-m", "init consumer"]);
+
+    // Positive control: pure exported `module` theorem in prebuilt package MUST pass!
+    let clean_chk = fx.run_turbo(&["check", "UseClean.lean"]);
+    assert!(
+        clean_chk.status.success(),
+        "positive control `UseClean.lean` importing pure `module` theorem MUST succeed:\n{}\n{}",
+        String::from_utf8_lossy(&clean_chk.stdout),
+        String::from_utf8_lossy(&clean_chk.stderr)
+    );
+
+    // Negative control 1 (reproduces Track A `b1de41c2` Case 1):
+    // `private axiom badPriv` inside `EvilDep.PrivAxMod` is NOT in `env.constants.map₁` at `.exported`
+    // import level, yet MUST be retained from `exportedAxiomsExt` and rejected on BOTH 1-theorem
+    // (whole-module) and 2-theorem (sharded) checks!
+    for (case_label, victim_src, expected_ax) in [
+        (
+            "private_axiom_single_thm",
+            "module\n\nimport EvilDep.PrivAxMod\n\npublic theorem pwn1 : (1 : Nat) = 2 := smugglePrivAx\n",
+            "badPriv",
+        ),
+        (
+            "private_axiom_multi_thm_sharded",
+            "module\n\nimport EvilDep.PrivAxMod\n\npublic theorem helperOk : True := trivial\npublic theorem pwn1 : (1 : Nat) = 2 := smugglePrivAx\n",
+            "badPriv",
+        ),
+        (
+            "privately_imported_axiom_single_thm",
+            "module\n\nimport EvilDep.HiddenImpMod\n\npublic theorem pwn2 : (1 : Nat) = 2 := smuggleHiddenAx\n",
+            "badHidden",
+        ),
+        (
+            "privately_imported_axiom_multi_thm_sharded",
+            "module\n\nimport EvilDep.HiddenImpMod\n\npublic theorem helperOk : True := trivial\npublic theorem pwn2 : (1 : Nat) = 2 := smuggleHiddenAx\n",
+            "badHidden",
+        ),
+    ] {
+        let victim_file = fx.proj_dir.join("Victim.lean");
+        fs::write(&victim_file, victim_src).unwrap();
+        let out = fx.run_turbo(&["check", "Victim.lean"]);
+        let diag = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "`{case_label}` MUST fail closed via KernelAudit when exported `module` theorem smuggles `{expected_ax}`:\n{diag}"
+        );
+        assert!(
+            diag.contains(expected_ax),
+            "`{case_label}` diagnostic MUST report smuggled axiom `{expected_ax}`, got:\n{diag}"
+        );
+        let _ = fs::remove_file(&victim_file);
+    }
+
+    // Part B: Legacy non-`module` private proof/body edit MUST NOT early-cutoff (fail-closed full invalidation)!
+    let fx_leg = Pillar1Fixture::new("legacy_non_module_control");
+    fs::write(fx_leg.proj_dir.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(fx_leg.proj_dir.join(".gitignore"), "/.lake\n").unwrap();
+    fs::write(
+        fx_leg.proj_dir.join("lakefile.toml"),
+        r#"name = "legacy_proj"
+version = "0.1.0"
+defaultTargets = ["LegacyB"]
+
+[[lean_lib]]
+name = "LegacyA"
+
+[[lean_lib]]
+name = "LegacyB"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fx_leg.proj_dir.join("LegacyA.lean"),
+        r#"theorem legPub : 1 + 1 = 2 := by exact rfl
+private theorem legPriv : 2 + 2 = 4 := by exact rfl
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fx_leg.proj_dir.join("LegacyB.lean"),
+        r#"import LegacyA
+
+theorem legDown1 : 1 + 1 = 2 := legPub
+theorem legDown2 : 3 + 3 = 6 := rfl
+"#,
+    )
+    .unwrap();
+    fx_leg.run_git(&["init", "-q"]);
+    fx_leg.run_git(&["add", "."]);
+    fx_leg.run_git(&["commit", "-q", "-m", "init legacy chain"]);
+
+    let lb1 = fx_leg.run_turbo(&["--json", "build"]);
+    assert!(lb1.status.success(), "initial legacy build failed");
+    let lchk1 = fx_leg.run_turbo(&["--json", "check", "LegacyB.lean"]);
+    assert!(lchk1.status.success(), "initial LegacyB check failed");
+
+    #[cfg(target_os = "linux")]
+    let mut leg_mcp = McpClient::spawn(&fx_leg);
+    #[cfg(target_os = "linux")]
+    let leg_base_before = {
+        let att = leg_mcp.call_tool(
+            "pool.attach",
+            json!({ "worktree": fx_leg.proj_dir.to_string_lossy() }),
+        );
+        assert_eq!(att["ok"], true);
+        att["base_label"].as_str().unwrap().to_string()
+    };
+
+    // Edit ONLY the `private theorem legPriv` proof in non-`module` `LegacyA.lean`:
+    // because `LegacyA.lean` has NO `module` header, downstream `LegacyB` MUST recompile (no early-cutoff),
+    // `LegacyB` shards MUST re-verify (`shard_misses > 0`), and `base_label` MUST change!
+    fs::write(
+        fx_leg.proj_dir.join("LegacyA.lean"),
+        r#"theorem legPub : 1 + 1 = 2 := by exact rfl
+private theorem legPriv : 2 + 2 = 4 := by
+  have h : 2 + 2 = 4 := rfl
+  exact h
+"#,
+    )
+    .unwrap();
+    let lb2 = fx_leg.run_turbo(&["--json", "build"]);
+    assert!(lb2.status.success(), "second legacy build failed");
+    let lb2_json = parse_json_stdout(&lb2, "legacy build 2");
+    assert_eq!(
+        lb2_json["modules_compiled"].as_u64(),
+        Some(2),
+        "legacy non-`module` private edit MUST recompile both LegacyA and LegacyB (modules_compiled == 2): {lb2_json}"
+    );
+    assert_eq!(
+        lb2_json["modules_cached"].as_u64(),
+        Some(0),
+        "legacy non-`module` private edit MUST NOT cache LegacyB (modules_cached == 0): {lb2_json}"
+    );
+    let lchk2 = fx_leg.run_turbo(&["--json", "check", "LegacyB.lean"]);
+    assert!(lchk2.status.success(), "second LegacyB check failed");
+    let lchk2_json = parse_json_stdout(&lchk2, "legacy check 2");
+    assert_ne!(
+        lchk2_json["mode"].as_str(),
+        Some("all_shards_cached"),
+        "legacy non-`module` private edit MUST invalidate downstream theorem-shard cache: {lchk2_json}"
+    );
+
+    fx_leg.run_git(&["add", "LegacyA.lean"]);
+    fx_leg.run_git(&["commit", "-q", "-m", "edit private proof in legacy non-module file"]);
+    #[cfg(target_os = "linux")]
+    {
+        let att_after = leg_mcp.call_tool(
+            "pool.attach",
+            json!({ "worktree": fx_leg.proj_dir.to_string_lossy() }),
+        );
+        assert_eq!(att_after["ok"], true);
+        assert_ne!(
+            att_after["base_label"].as_str().unwrap(),
+            leg_base_before,
+            "legacy non-`module` private edit MUST change Zygote CoW `base_label`!"
+        );
+    }
 }

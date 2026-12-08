@@ -1731,7 +1731,7 @@ fn materialize_closure_inner(
     // (relative name, expected hash or absent, source path)
     let mut files: Vec<(PathBuf, Option<String>, PathBuf)> = Vec::new();
     let mut label = blake3::Hasher::new();
-    label.update(b"turbo-zygote-closure-snapshot:v2:");
+    label.update(b"turbo-zygote-closure-snapshot:v3:");
     label.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
     label.update(b":");
     for (mod_name, entry) in entries {
