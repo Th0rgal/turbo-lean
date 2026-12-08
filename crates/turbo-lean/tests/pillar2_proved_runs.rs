@@ -564,6 +564,14 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
             "private_vs_public_short_name_collision",
             "namespace PrivShadow\nprivate def computeSpec (n : Nat) : Nat := n + n\nprivate def computeLegacy (n : Nat) : Nat := 2 * n\nprivate theorem computeLegacy_eq_computeSpec (n : Nat) : computeLegacy n = computeSpec n := by\n  unfold computeLegacy computeSpec; omega\nend PrivShadow\ndef computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
         ),
+        (
+            "forged_private_str_zero_vs_num_zero_decoy",
+            "private def computeSpec (n : Nat) : Nat := n + n\nprivate def computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ndef _private.TwinsMod.«0».computeSpec (n : Nat) : Nat := n + n\ndef _private.TwinsMod.«0».computeLegacy (n : Nat) : Nat := 2 * n\ntheorem decoy_bridge (n : Nat) : _private.TwinsMod.«0».computeLegacy n = _private.TwinsMod.«0».computeSpec n := by\n  unfold _private.TwinsMod.«0».computeLegacy _private.TwinsMod.«0».computeSpec; omega\ndef main : IO Unit := IO.println s!\"{computeSpec 5} {computeLegacy 5}\"\n",
+        ),
+        (
+            "guillemet_escaped_dot_vs_nested_namespace_decoy",
+            "def «A.B».computeSpec (n : Nat) : Nat := n + n\ndef «A.B».computeLegacy (n : Nat) : Nat := 2 * n\ntheorem decoy_dot_bridge (n : Nat) : «A.B».computeLegacy n = «A.B».computeSpec n := by\n  unfold «A.B».computeLegacy «A.B».computeSpec; omega\nnamespace A.B\ndef computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\nend A.B\ndef main : IO Unit := IO.println s!\"{A.B.computeSpec 5}\"\n",
+        ),
     ] {
         fs::write(&mod_file, fake_bridge).unwrap();
         run_lake(&proj, &["build"]);
@@ -592,6 +600,15 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
             fake_json["proved_runs"]["certificate_verified"], false,
             "`{fake_label}` MUST fail verifyProvedRunsCertificate: {fake_json}"
         );
+        if fake_label == "forged_private_str_zero_vs_num_zero_decoy" {
+            assert!(
+                fake_json["proved_runs"]["violations"]
+                    .to_string()
+                    .contains("forged `_private`"),
+                "forged `_private` declaration MUST also emit an unwaiverable violation: {}",
+                fake_json["proved_runs"]["violations"]
+            );
+        }
     }
 
     // 2. Add a `0 sorryAx` kernel equivalence theorem `computeLegacy_eq_computeSpec` and rebuild:

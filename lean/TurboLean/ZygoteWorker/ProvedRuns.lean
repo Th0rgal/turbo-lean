@@ -298,6 +298,16 @@ def provedRunsReplayModule
 def provedRunsTrustBypassToJson (b : ProvedRunsTrustBypass) : String :=
   s!"\{\"module\":\"{jsonEscape b.modName}\",\"decl\":\"{jsonEscape b.declName}\",\"user_decl\":\"{jsonEscape b.userDecl}\",\"kind\":\"{jsonEscape b.kind}\",\"line\":{b.line},\"detail\":\"{jsonEscape b.detail}\"}"
 
+/-- Strictly injective length-prefixed encoding of Lean kernel `Name`s
+    (`provedRunsNodeId a == provedRunsNodeId b ↔ a == b`).
+    Distinguishes `.num p 0` (compiler-generated `_private.M.0.f` -> `.../n:0/...`) from
+    `.str p "0"` (user-written `_private.M.«0».f` -> `.../s:1:0/...`) as well as multi-segment
+    namespaces `A.B` (`.../s:1:A/s:1:B`) from guillemet-escaped `«A.B»` (`.../s:3:A.B`). -/
+def provedRunsNodeId : Name → String
+  | .anonymous => ""
+  | .str p s => s!"{provedRunsNodeId p}/s:{s.utf8ByteSize}:{s}"
+  | .num p n => s!"{provedRunsNodeId p}/n:{n}"
+
 def provedRunsTwinSuffixes : List String := [
   "_unverified", "Unverified",
   "_legacy", "Legacy",
@@ -322,14 +332,9 @@ def provedRunsSplitTwinStem (shortName : String) : String × Bool := Id.run do
           return (stem.toLower, true)
   return (shortName.toLower, false)
 
-def provedRunsShortDeclSegment (s : String) : String :=
-  match (s.splitOn ".").reverse with
-  | h :: _ => h
-  | [] => s
-
-/-- Compute transitive equivalence closure strictly over EXACT canonical kernel names (never
-    stripping namespaces or module prefixes to short segments, preventing `Shadow.f = Shadow.g`
-    or imported bridges from aliasing unrelated `f` / `g` sibling pairs). -/
+/-- Compute transitive equivalence closure strictly over injective `provedRunsNodeId` kernel keys
+    (never stripping namespaces, `_private` prefixes, `.num` vs `.str` constructors, or guillemet
+    segment boundaries). -/
 def provedRunsComputeTransitiveTwinBridges
     (rawPairs : List (String × String))
     (candidates : List TurboLean.ProvedRuns.TwinPair) :
@@ -461,9 +466,9 @@ def provedRunsAuditCliMain
       let m' := m.insert fromD (cur.push (toD, thmD))
       let raws' := raws.push (fromD, toD, thmD)
       let ts' := ts.push (
-        canonicalName fromD,
-        canonicalName toD,
-        canonicalName thmD
+        provedRunsNodeId fromD,
+        provedRunsNodeId toD,
+        provedRunsNodeId thmD
       )
       (m', raws', ts', sn.insert (fromD, toD, thmD))
 
@@ -541,6 +546,15 @@ def provedRunsAuditCliMain
           allNonSysConstSet := allNonSysConstSet.insert c
           allNonSysConsts := allNonSysConsts.push c
 
+        -- Reject forged user-written `_private.*` declarations (`c.getRoot == `_private` whose
+        -- prefix is not the compiler-assigned `mkPrivateName modNm` `.num 0` prefix).
+        if c.getRoot == `_private && Lean.privatePrefix? c != some modNm then
+          declUnwaiverableMap := recordDeclUnwaiverable c .symbolCollision declUnwaiverableMap
+          let msg := s!"[TurboLean.ProvedRuns] module `{modNm}` contains forged `_private` namespace declaration `{canonicalName c}`"
+          if !seenUnwaiverable.contains msg then
+            seenUnwaiverable := seenUnwaiverable.insert msg
+            unwaiverable := unwaiverable.push msg
+
         -- Module-wide `0 sorryAx` / `0 native_decide` / `0 trustCompiler` across ALL declarations
         -- (public or private, reachable or unreachable) so `--proved-runs` is strictly stronger than
         -- `--kernel` on proof soundness!
@@ -591,9 +605,9 @@ def provedRunsAuditCliMain
             let pureStandardAxioms := axs.all isAllowedStandardAxiom
             if pureStandardAxioms then
               equivBridges := equivBridges.push (
-                canonicalName lhsH,
-                canonicalName rhsH,
-                canonicalName c
+                provedRunsNodeId lhsH,
+                provedRunsNodeId rhsH,
+                provedRunsNodeId c
               )
 
   let (rootMode, baseEntryRoots) :=
@@ -652,7 +666,7 @@ def provedRunsAuditCliMain
     if let some implTgt := Lean.Compiler.getImplementedBy? env c then
       if (cNonSys || isNonSysrootConst implTgt) &&
          !isDerivedCtorIdxImplPair env c implTgt then
-        cImpl := some (canonicalName implTgt)
+        cImpl := some (provedRunsNodeId implTgt)
         if !visited.contains implTgt then
           visited := visited.insert implTgt
           queue := queue.push implTgt
@@ -661,7 +675,7 @@ def provedRunsAuditCliMain
     if cNonSys then
       let unsafeTwin := Lean.Compiler.mkUnsafeRecName c
       if (env.find? unsafeTwin).isSome then
-        let utStr := canonicalName unsafeTwin
+        let utStr := provedRunsNodeId unsafeTwin
         if !cDirect.contains utStr then
           cDirect := cDirect.push utStr
         if !visited.contains unsafeTwin then
@@ -671,7 +685,7 @@ def provedRunsAuditCliMain
         let (_, exprDeps) := constAxiomEdges ci false
         for dep in exprDeps do
           if shouldVisitDep dep then
-            let dStr := canonicalName dep
+            let dStr := provedRunsNodeId dep
             if !cDirect.contains dStr then
               cDirect := cDirect.push dStr
             if !visited.contains dep then
@@ -681,7 +695,7 @@ def provedRunsAuditCliMain
         if let some cDeps := lcnfIrEdges[codeKey]? then
           for dep in cDeps do
             if shouldVisitDep dep then
-              let dStr := canonicalName dep
+              let dStr := provedRunsNodeId dep
               if !cLcnfIr.contains dStr then
                 cLcnfIr := cLcnfIr.push dStr
               if !visited.contains dep then
@@ -691,7 +705,7 @@ def provedRunsAuditCliMain
           if let .fdecl (body := body) .. := d then
             for dep in provedRunsCollectIrCalls body do
               if shouldVisitDep dep then
-                let dStr := canonicalName dep
+                let dStr := provedRunsNodeId dep
                 if !cLcnfIr.contains dStr then
                   cLcnfIr := cLcnfIr.push dStr
                 if !visited.contains dep then
@@ -762,12 +776,13 @@ def provedRunsAuditCliMain
             unwaiverable := unwaiverable.push msg
 
       let modStr := (ownerModName c).toString
+      let nodeId := provedRunsNodeId c
       let declStr := canonicalName c
       let userStr := canonicalName (Lean.privateToUserName c)
       let ln := provedRunsDeclLine env c
       let pushBypass (kind detail : String) (tb : Array ProvedRunsTrustBypass) (sk : Std.HashSet String) :
           Array ProvedRunsTrustBypass × Std.HashSet String :=
-        let key := s!"{modStr}:{userStr}:{kind}"
+        let key := s!"{nodeId}:{kind}"
         if sk.contains key then (tb, sk)
         else
           (tb.push { modName := modStr, declName := declStr, userDecl := userStr, kind := kind, line := ln, detail := detail },
@@ -813,16 +828,17 @@ def provedRunsAuditCliMain
   let mut certDecls : Array TurboLean.ProvedRuns.ProvedRunsDecl := #[]
   let mut seenCertDeclName : Std.HashSet String := {}
   for c in certConstOrder do
-    let nmStr := canonicalName c
+    let nmStr := provedRunsNodeId c
     if !seenCertDeclName.contains nmStr then
       seenCertDeclName := seenCertDeclName.insert nmStr
       let modStr := (ownerModName c).toString
       let relFile := certCtx.modFiles[modStr]?.getD ""
       let userStr := canonicalName (Lean.privateToUserName c)
-      let shortUser := provedRunsShortDeclSegment userStr
-      let mut alts : List String := [userStr, s!"{modStr}.{userStr}"]
-      if !relFile.isEmpty then
-        alts := alts ++ [shortUser]
+      let isGenuinePrivate := Lean.privatePrefix? c == some (ownerModName c)
+      let isForgedPrivate := c.getRoot == `_private && !isGenuinePrivate
+      let alts : List String :=
+        if isForgedPrivate then []
+        else [canonicalName c, userStr, s!"{modStr}.{userStr}"]
       let declNode : TurboLean.ProvedRuns.ProvedRunsDecl := {
         name := nmStr
         altNames := alts
@@ -840,9 +856,9 @@ def provedRunsAuditCliMain
     csimpRawEdges.toList.map fun (fromD, toD, thmD) =>
       let cNonSys := isNonSysrootConst fromD
       let thmStr :=
-        if !thmD.isAnonymous && (cNonSys || isNonSysrootConst thmD) then canonicalName thmD
+        if !thmD.isAnonymous && (cNonSys || isNonSysrootConst thmD) then provedRunsNodeId thmD
         else ""
-      { fromDecl := canonicalName fromD, toDecl := canonicalName toD, thmDecl := thmStr }
+      { fromDecl := provedRunsNodeId fromD, toDecl := provedRunsNodeId toD, thmDecl := thmStr }
 
   let auditedList := (targetMods.map (·.1)).toList
   let mut rawTwinBridgePairs : List (String × String) := []
@@ -856,14 +872,13 @@ def provedRunsAuditCliMain
         axs.all isAllowedStandardAxiom
     if thmPure then
       rawTwinBridgePairs :=
-        (canonicalName fromD, canonicalName toD) :: rawTwinBridgePairs
+        (provedRunsNodeId fromD, provedRunsNodeId toD) :: rawTwinBridgePairs
 
-  -- Combine kernel-discovered twin pairs (exact `(module, isPrivate, userNamespace)` grouping over
-  -- raw unique kernel `canonicalName`) with any public lexical `certCtx.twinPairs`.
+  -- Discover sibling twin pairs directly from the compiled `.olean` `Environment`, keyed strictly
+  -- by injective `provedRunsNodeId` (`Name.num` vs `Name.str` and `A.B` vs `«A.B»` never collide).
   let mut kernelTwinEntries : Array (String × String × String × String) := #[]
   let mut allTwinPairs : List TurboLean.ProvedRuns.TwinPair := []
   let mut seenTwinKey : Std.HashSet String := {}
-  let mut coveredUserPairs : Std.HashSet String := {}
   for idx1 in [:requestedCompDecls.size] do
     let (m1, c1, priv1, ns1, s1) := requestedCompDecls[idx1]!
     let (stem1, hasSuf1) := provedRunsSplitTwinStem s1
@@ -872,29 +887,20 @@ def provedRunsAuditCliMain
       if m1 == m2 && priv1 == priv2 && ns1 == ns2 && c1 != c2 then
         let (stem2, hasSuf2) := provedRunsSplitTwinStem s2
         if stem1 == stem2 && (hasSuf1 || hasSuf2) then
-          let bCanon := canonicalName c1
-          let tCanon := canonicalName c2
+          let bId := provedRunsNodeId c1
+          let tId := provedRunsNodeId c2
           let bUser := canonicalName (Lean.privateToUserName c1)
           let tUser := canonicalName (Lean.privateToUserName c2)
-          let key := if bCanon ≤ tCanon then s!"{bCanon}|{tCanon}" else s!"{tCanon}|{bCanon}"
+          let key := if bId ≤ tId then s!"{bId}|{tId}" else s!"{tId}|{bId}"
           if !seenTwinKey.contains key then
             seenTwinKey := seenTwinKey.insert key
-            let uKey := if bUser ≤ tUser then s!"{bUser}|{tUser}" else s!"{tUser}|{bUser}"
-            coveredUserPairs := coveredUserPairs.insert uKey
-            kernelTwinEntries := kernelTwinEntries.push (bCanon, tCanon, bUser, tUser)
-            allTwinPairs := allTwinPairs ++ [{ baseDecl := bCanon, twinDecl := tCanon }]
-  for tp in certCtx.twinPairs do
-    let uKey :=
-      if tp.baseDecl ≤ tp.twinDecl then s!"{tp.baseDecl}|{tp.twinDecl}"
-      else s!"{tp.twinDecl}|{tp.baseDecl}"
-    if !coveredUserPairs.contains uKey && !seenTwinKey.contains uKey then
-      seenTwinKey := seenTwinKey.insert uKey
-      allTwinPairs := allTwinPairs ++ [tp]
+            kernelTwinEntries := kernelTwinEntries.push (bId, tId, bUser, tUser)
+            allTwinPairs := allTwinPairs ++ [{ baseDecl := bId, twinDecl := tId }]
 
   let certEquivBridges := provedRunsComputeTransitiveTwinBridges rawTwinBridgePairs allTwinPairs
-  let certReachable : List String := (queue.map canonicalName).toList
+  let certReachable : List String := (queue.map provedRunsNodeId).toList
   let certEnv : TurboLean.ProvedRuns.ProvedRunsEnv := {
-    entryRoots := (entryRoots.map canonicalName).toList
+    entryRoots := (entryRoots.map provedRunsNodeId).toList
     decls := certDecls.toList
     csimpEdges := certCSimpEdges
     equivBridges := certEquivBridges

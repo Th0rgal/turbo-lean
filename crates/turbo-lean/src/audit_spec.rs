@@ -4481,171 +4481,17 @@ fn parse_and_verify_trusted_manifest(
     (valid_pins, violations, manifest_parse_ok, cert_pins, cert_slices)
 }
 
-fn extract_audited_computational_decl_names(src_raw: &str) -> Vec<String> {
-    let clean = crate::splitter::strip_lean_comments(src_raw);
-    let clean_no_str = crate::splitter::strip_string_literals(&clean);
-    let mut ns_stack: Vec<(bool, String)> = Vec::new();
-    let mut decls: Vec<String> = Vec::new();
-    for line in clean_no_str.lines() {
-        let t = line.trim();
-        if t.is_empty() {
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("namespace ") {
-            let ns = rest.split_whitespace().next().unwrap_or("").trim();
-            if !ns.is_empty() {
-                ns_stack.push((true, ns.to_string()));
-            }
-            continue;
-        }
-        if let Some(rest) = t.strip_prefix("section") {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                let sec = rest.split_whitespace().next().unwrap_or("").trim().to_string();
-                ns_stack.push((false, sec));
-                continue;
-            }
-        }
-        if t == "end" || t.starts_with("end ") {
-            let _ = ns_stack.pop();
-            continue;
-        }
-        // Strip leading attributes / modifiers (`@[...]`, `public`, `private`, `protected`, `partial`, `unsafe`, `noncomputable`, `scoped`, `local`).
-        let mut cur = t;
-        while cur.starts_with("@[") {
-            if let Some(idx) = cur.find(']') {
-                cur = cur[idx + 1..].trim_start();
-            } else {
-                break;
-            }
-        }
-        loop {
-            let mut stripped_any = false;
-            for kw in [
-                "public ",
-                "private ",
-                "protected ",
-                "partial ",
-                "unsafe ",
-                "noncomputable ",
-                "scoped ",
-                "local ",
-                "meta ",
-            ] {
-                if let Some(r) = cur.strip_prefix(kw) {
-                    cur = r.trim_start();
-                    stripped_any = true;
-                }
-            }
-            if !stripped_any {
-                break;
-            }
-        }
-        for decl_kw in ["def ", "abbrev ", "opaque ", "axiom "] {
-            if let Some(after) = cur.strip_prefix(decl_kw) {
-                let raw_nm: String = after
-                    .trim_start()
-                    .chars()
-                    .take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '.' | '!' | '?'))
-                    .collect();
-                let raw_nm = raw_nm.trim_matches('.').to_string();
-                if !raw_nm.is_empty() {
-                    let ns_prefix: Vec<&str> = ns_stack
-                        .iter()
-                        .filter(|(is_ns, s)| *is_ns && !s.is_empty())
-                        .map(|(_, s)| s.as_str())
-                        .collect();
-                    let full = if ns_prefix.is_empty() {
-                        raw_nm
-                    } else {
-                        format!("{}.{}", ns_prefix.join("."), raw_nm)
-                    };
-                    if !decls.contains(&full) {
-                        decls.push(full);
-                    }
-                }
-                break;
-            }
-        }
-    }
-    decls
-}
-
-fn split_twin_stem(short_name: &str) -> (String, Option<&'static str>) {
-    const TWIN_SUFFIXES: &[&str] = &[
-        "_unverified",
-        "Unverified",
-        "_legacy",
-        "Legacy",
-        "_fast",
-        "Fast",
-        "_slow",
-        "Slow",
-        "_impl",
-        "Impl",
-        "_spec",
-        "Spec",
-        "_old",
-        "Old",
-        "_new",
-        "New",
-        "_ref",
-        "Ref",
-        "_v1",
-        "V1",
-        "_v2",
-        "V2",
-    ];
-    for &suf in TWIN_SUFFIXES {
-        if let Some(stem) = short_name.strip_suffix(suf) {
-            if !stem.is_empty() && stem != "ctorIdx" {
-                return (stem.to_ascii_lowercase(), Some(suf));
-            }
-        }
-    }
-    (short_name.to_ascii_lowercase(), None)
-}
-
-fn extract_twin_pair_candidates(src_raw: &str) -> Vec<(String, String)> {
-    let decls = extract_audited_computational_decl_names(src_raw);
-    if decls.len() < 2 {
-        return Vec::new();
-    }
-    let mut pairs = Vec::new();
-    for i in 0..decls.len() {
-        for j in (i + 1)..decls.len() {
-            let d1 = &decls[i];
-            let d2 = &decls[j];
-            let ns1 = d1.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-            let ns2 = d2.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-            if ns1 != ns2 {
-                continue;
-            }
-            let s1 = d1.rsplit('.').next().unwrap_or(d1.as_str());
-            let s2 = d2.rsplit('.').next().unwrap_or(d2.as_str());
-            let (stem1, suf1) = split_twin_stem(s1);
-            let (stem2, suf2) = split_twin_stem(s2);
-            if stem1 == stem2 && (suf1.is_some() || suf2.is_some()) {
-                pairs.push((d1.clone(), d2.clone()));
-            }
-        }
-    }
-    pairs
-}
-
 fn detect_unbridged_twins(
     rel_label: &str,
-    src_raw: &str,
     kernel_twin_pairs: &[(String, String, String, String)],
     csimp_pairs: &[(String, String, String)],
     equiv_bridges: &[(String, String, String)],
 ) -> Vec<String> {
-    let lexical_pairs = extract_twin_pair_candidates(src_raw);
-    if kernel_twin_pairs.is_empty() && lexical_pairs.is_empty() {
+    if kernel_twin_pairs.is_empty() {
         return Vec::new();
     }
-    // Build symmetric + transitive equivalence graph strictly over EXACT canonical kernel names
-    // (never stripping namespaces or module prefixes to short segments, so `Shadow.f = Shadow.g`
-    // or an imported bridge can never satisfy an unrelated `f` / `g` sibling pair).
+    // Build symmetric + transitive equivalence graph strictly over injective `provedRunsNodeId`
+    // kernel keys (`Name.num` vs `Name.str` and `A.B` vs `«A.B»` are structurally distinct).
     let mut adj: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut add_edge = |a: &str, b: &str| {
         if !a.is_empty() && !b.is_empty() && a != b {
@@ -4683,41 +4529,16 @@ fn detect_unbridged_twins(
         false
     };
 
-    let mut all_pairs: Vec<(String, String, String, String)> = Vec::new();
-    let mut covered_user: std::collections::HashSet<(String, String)> =
-        std::collections::HashSet::new();
     let mut seen_canon: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
-    for (bc, tc, bu, tu) in kernel_twin_pairs {
-        let c_key = if bc <= tc {
-            (bc.clone(), tc.clone())
-        } else {
-            (tc.clone(), bc.clone())
-        };
-        if seen_canon.insert(c_key) {
-            let u_key = if bu <= tu {
-                (bu.clone(), tu.clone())
-            } else {
-                (tu.clone(), bu.clone())
-            };
-            covered_user.insert(u_key);
-            all_pairs.push((bc.clone(), tc.clone(), bu.clone(), tu.clone()));
-        }
-    }
-    for (d1, d2) in &lexical_pairs {
-        let u_key = if d1 <= d2 {
-            (d1.clone(), d2.clone())
-        } else {
-            (d2.clone(), d1.clone())
-        };
-        if !covered_user.contains(&u_key) && seen_canon.insert(u_key) {
-            all_pairs.push((d1.clone(), d2.clone(), d1.clone(), d2.clone()));
-        }
-    }
-
     let mut violations = Vec::new();
-    for (b_canon, t_canon, b_disp, t_disp) in &all_pairs {
-        if !are_bridged(b_canon, t_canon) {
+    for (b_id, t_id, b_disp, t_disp) in kernel_twin_pairs {
+        let c_key = if b_id <= t_id {
+            (b_id.clone(), t_id.clone())
+        } else {
+            (t_id.clone(), b_id.clone())
+        };
+        if seen_canon.insert(c_key) && !are_bridged(b_id, t_id) {
             violations.push(format!(
                 "[TurboLean.ProvedRuns] twins lint: disconnected sibling declarations `{b_disp}` and `{t_disp}` in `{rel_label}` lack a universal extensional in-kernel equivalence theorem or `@[csimp]` bridge"
             ));
@@ -4862,9 +4683,9 @@ fn proved_runs_audit_compiled_file(
     policy: &AuditSpecPolicyConfig,
 ) -> ProvedRunsAuditOutcome {
     use crate::c_abi::KernelAuditOleanState as S;
-    let Ok(src_raw) = fs::read_to_string(file) else {
+    if fs::read_to_string(file).is_err() {
         return ProvedRunsAuditOutcome::unresolved(format!("cannot read {}", file.display()));
-    };
+    }
     let root = crate::lake_build::find_project_root(file);
     let cfg = match crate::module_builder::resolve_project_config(&root) {
         Ok(c) => c,
@@ -5008,7 +4829,6 @@ fn proved_runs_audit_compiled_file(
             (Vec::new(), Vec::new(), true, Vec::new(), Vec::new())
         };
 
-    let twin_candidates = extract_twin_pair_candidates(&src_raw);
     let cert_ctx = crate::zygote::ProvedRunsCertInputContext {
         manifest_parse_ok,
         mod_files: mod_to_rel_file
@@ -5017,13 +4837,7 @@ fn proved_runs_audit_compiled_file(
             .collect(),
         pins: cert_pins,
         slices: cert_slices,
-        twin_pairs: twin_candidates
-            .iter()
-            .map(|(b, t)| crate::zygote::ProvedRunsCertTwinInput {
-                base_decl: b.clone(),
-                twin_decl: t.clone(),
-            })
-            .collect(),
+        twin_pairs: Vec::new(),
     };
 
     let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
@@ -5052,11 +4866,6 @@ fn proved_runs_audit_compiled_file(
 
     for b in &reply.trust_bypasses {
         let expected_rel = mod_to_rel_file.get(&b.module).map(String::as_str);
-        let short_user = b
-            .user_decl
-            .rsplit('.')
-            .next()
-            .unwrap_or(b.user_decl.as_str());
         let matched = valid_pins.iter().any(|pin| {
             if pin.kind != b.kind {
                 return false;
@@ -5069,8 +4878,7 @@ fn proved_runs_audit_compiled_file(
             }
             let name_ok = pin.decl == b.user_decl
                 || pin.decl == b.decl
-                || pin.decl == format!("{}.{}", b.module, b.user_decl)
-                || pin.decl == short_user;
+                || pin.decl == format!("{}.{}", b.module, b.user_decl);
             if !name_ok {
                 return false;
             }
@@ -5103,7 +4911,6 @@ fn proved_runs_audit_compiled_file(
         .unwrap_or_else(|| file.display().to_string());
     out.twins_violations = detect_unbridged_twins(
         &rel_label,
-        &src_raw,
         &reply.kernel_twin_pairs,
         &reply.csimp_pairs,
         &reply.equiv_bridges,
