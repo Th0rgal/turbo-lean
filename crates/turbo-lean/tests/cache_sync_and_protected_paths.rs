@@ -776,7 +776,85 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
         "auto_pull must warm cold build to 0 compiled modules: {ap_json}"
     );
 
-    // 8. Tampered `.tlpack` SHA-256 mismatch MUST fail closed with 0 imported actions.
+    // 8. `cache pull --trust-domain untrusted` MUST NOT hydrate `.lake/build` or pollute trusted CAS.
+    let untrusted_dir = tmp.path.join("untrusted_pull_clone");
+    let untrusted_cache = tmp.path.join("untrusted_pull_cache");
+    git_cmd(
+        &tmp.path,
+        &[
+            "clone",
+            "-q",
+            repo_dir.to_str().unwrap(),
+            untrusted_dir.to_str().unwrap(),
+        ],
+    );
+    let ut_pull = run_turbo_json(
+        &untrusted_cache,
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            "Th0rgal/demo-cache",
+            "--tag",
+            "turbo-lean-cache",
+            "--trust-domain",
+            "untrusted",
+            "--project-dir",
+            untrusted_dir.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_URL", &proxy.url)],
+    );
+    assert_eq!(ut_pull["status"], "pulled");
+    assert_eq!(
+        ut_pull["modules_materialized"].as_u64().unwrap_or(99),
+        0,
+        "untrusted cache pull must never materialize .lake/build: {ut_pull}"
+    );
+    assert!(
+        !untrusted_dir.join(".lake/build").exists(),
+        "untrusted cache pull must leave .lake/build untouched"
+    );
+
+    // 9. Hostile manifest/index with non-canonical `pack_asset` name MUST fail closed.
+    let latest_key = "/v1/cas/Th0rgal/demo-cache/turbo-lean-cache/latest.json".to_string();
+    let orig_latest = proxy.objects.lock().unwrap().get(&latest_key).cloned().unwrap();
+    {
+        let mut idx: Value = serde_json::from_slice(&orig_latest).unwrap();
+        idx["entries"][0]["pack_asset"] = serde_json::json!("cas-000000000000.tlpack");
+        proxy
+            .objects
+            .lock()
+            .unwrap()
+            .insert(latest_key.clone(), serde_json::to_vec(&idx).unwrap());
+    }
+    let bad_asset_out = run_turbo(
+        &tmp.path.join("bad_asset_cache"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            "Th0rgal/demo-cache",
+            "--tag",
+            "turbo-lean-cache",
+            "--project-dir",
+            untrusted_dir.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_URL", &proxy.url)],
+    );
+    assert!(
+        !bad_asset_out.status.success(),
+        "non-canonical pack_asset in latest.json MUST fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_asset_out.stderr).contains("Non-canonical CAS pack asset"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_asset_out.stderr)
+    );
+    proxy.objects.lock().unwrap().insert(latest_key, orig_latest);
+
+    // 10. Tampered `.tlpack` SHA-256 mismatch MUST fail closed with 0 imported actions.
     let tamper_key = format!("/v1/cas/Th0rgal/demo-cache/turbo-lean-cache/cas-{t3_12}.tlpack");
     {
         let mut guard = proxy.objects.lock().unwrap();

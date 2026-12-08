@@ -272,10 +272,18 @@ runs:
         fi
         if [ -n "$INPUT_CACHE_RELEASE_TAG" ] && [ "$INPUT_COMMAND" != "cache-pull" ]; then
           PULL_ARGS=(--project-dir "$INPUT_PROJECT_DIR" --tag "$INPUT_CACHE_RELEASE_TAG")
-          if [ "$TRUSTED_CACHE_WRITE" = "true" ] && [ -n "$INPUT_CACHE_REPO" ]; then
-            PULL_ARGS+=(--repo "$INPUT_CACHE_REPO")
-          elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
-            PULL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+          if [ "$IMPORT_MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+            PULL_ARGS+=(--trust-domain trusted)
+            if [ -n "$INPUT_CACHE_REPO" ]; then
+              PULL_ARGS+=(--repo "$INPUT_CACHE_REPO")
+            elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
+              PULL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+            fi
+          else
+            PULL_ARGS+=(--trust-domain untrusted)
+            if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+              PULL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+            fi
           fi
           turbo-lean --json cache pull "${PULL_ARGS[@]}" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
@@ -412,6 +420,10 @@ runs:
             turbo-lean --json remote-prebuild "${RP_ARGS[@]}" | tee "$OUT_JSON"
             ;;
           cache-push)
+            if [ "$TRUSTED_CACHE_WRITE" != "true" ]; then
+              echo "Refusing 'cache-push' outside a trusted default-branch run (trusted_cache_write=${TRUSTED_CACHE_WRITE})" >&2
+              exit 1
+            fi
             CP_ARGS=(--project-dir "$INPUT_PROJECT_DIR" --keep "${INPUT_CACHE_KEEP:-5}")
             if [ -n "$INPUT_CACHE_RELEASE_TAG" ]; then
               CP_ARGS+=(--tag "$INPUT_CACHE_RELEASE_TAG")
@@ -426,10 +438,18 @@ runs:
             if [ -n "$INPUT_CACHE_RELEASE_TAG" ]; then
               CL_ARGS+=(--tag "$INPUT_CACHE_RELEASE_TAG")
             fi
-            if [ "$TRUSTED_CACHE_WRITE" = "true" ] && [ -n "$INPUT_CACHE_REPO" ]; then
-              CL_ARGS+=(--repo "$INPUT_CACHE_REPO")
-            elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
-              CL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+            if [ "$MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then
+              CL_ARGS+=(--trust-domain trusted)
+              if [ -n "$INPUT_CACHE_REPO" ]; then
+                CL_ARGS+=(--repo "$INPUT_CACHE_REPO")
+              elif [ -n "${GITHUB_REPOSITORY:-}" ]; then
+                CL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+              fi
+            else
+              CL_ARGS+=(--trust-domain untrusted)
+              if [ -n "${GITHUB_REPOSITORY:-}" ]; then
+                CL_ARGS+=(--repo "$GITHUB_REPOSITORY")
+              fi
             fi
             turbo-lean --json cache pull "${CL_ARGS[@]}" | tee "$OUT_JSON"
             ;;

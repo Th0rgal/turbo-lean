@@ -68,6 +68,9 @@ pub enum CacheCommands {
         /// Lean project or repository root directory
         #[arg(long, default_value = ".")]
         project_dir: PathBuf,
+        /// CAS trust domain (`trusted` or `untrusted`; `untrusted` skips `.lake/build` hydration)
+        #[arg(long, default_value = "trusted")]
+        trust_domain: String,
     },
 }
 
@@ -128,28 +131,27 @@ impl CacheManifestEntry {
 
     pub fn pack_asset_name(&self) -> Result<String> {
         let t12 = self.resolved_tree12()?;
-        let name = self
-            .pack_asset
-            .clone()
-            .unwrap_or_else(|| format!("cas-{t12}.tlpack"));
+        let canonical = format!("cas-{t12}.tlpack");
+        let name = self.pack_asset.clone().unwrap_or_else(|| canonical.clone());
         validate_asset_name(&name)?;
         anyhow::ensure!(
-            name.starts_with("cas-") && name.ends_with(".tlpack"),
-            "Unexpected CAS pack asset name `{name}`"
+            name == canonical,
+            "Non-canonical CAS pack asset name `{name}` (expected `{canonical}`)"
         );
         Ok(name)
     }
 
     pub fn manifest_asset_name(&self) -> Result<String> {
         let t12 = self.resolved_tree12()?;
+        let canonical = format!("manifest-{t12}.json");
         let name = self
             .manifest_asset
             .clone()
-            .unwrap_or_else(|| format!("manifest-{t12}.json"));
+            .unwrap_or_else(|| canonical.clone());
         validate_asset_name(&name)?;
         anyhow::ensure!(
-            name.starts_with("manifest-") && name.ends_with(".json"),
-            "Unexpected manifest asset name `{name}`"
+            name == canonical,
+            "Non-canonical manifest asset name `{name}` (expected `{canonical}`)"
         );
         Ok(name)
     }
@@ -712,8 +714,12 @@ fn run_git_readonly(
     }
 }
 
-fn git_stdout_trimmed(dir: &Path, args: &[&str]) -> Result<String> {
-    let out = run_git_readonly(dir, args, false)?;
+fn git_stdout_trimmed_with_policy(
+    dir: &Path,
+    args: &[&str],
+    strict_min_git: bool,
+) -> Result<String> {
+    let out = run_git_readonly(dir, args, strict_min_git)?;
     anyhow::ensure!(
         out.status.success(),
         "`git {}` failed in `{}`: {}",
@@ -722,6 +728,10 @@ fn git_stdout_trimmed(dir: &Path, args: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn git_stdout_trimmed(dir: &Path, args: &[&str]) -> Result<String> {
+    git_stdout_trimmed_with_policy(dir, args, false)
 }
 
 fn resolve_gh_bin(project_dir: &Path) -> Result<PathBuf> {
@@ -1354,7 +1364,11 @@ pub fn select_cache_entry(
     })
 }
 
-fn collect_first_parent_ancestors(git_dir: &Path, rev: &str) -> Vec<(String, String)> {
+fn collect_first_parent_ancestors(
+    git_dir: &Path,
+    rev: &str,
+    strict_min_git: bool,
+) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen_trees: HashSet<String> = HashSet::new();
 
@@ -1371,8 +1385,12 @@ fn collect_first_parent_ancestors(git_dir: &Path, rev: &str) -> Vec<(String, Str
     // Prefer `merge-base(rev, origin/main)` (or `upstream/main` / `main`), falling back to `rev`.
     // Check `rev` itself first so exact commits on `main` (or pushed branches) hit at distance 0.
     if let (Ok(rev_commit), Ok(rev_tree)) = (
-        git_stdout_trimmed(git_dir, &["rev-parse", "--verify", rev]),
-        git_stdout_trimmed(git_dir, &["rev-parse", "--verify", &format!("{rev}^{{tree}}")]),
+        git_stdout_trimmed_with_policy(git_dir, &["rev-parse", "--verify", rev], strict_min_git),
+        git_stdout_trimmed_with_policy(
+            git_dir,
+            &["rev-parse", "--verify", &format!("{rev}^{{tree}}")],
+            strict_min_git,
+        ),
     ) {
         push_pair(rev_commit, rev_tree, &mut out, &mut seen_trees);
     }
@@ -1380,14 +1398,14 @@ fn collect_first_parent_ancestors(git_dir: &Path, rev: &str) -> Vec<(String, Str
     let start_rev = ["origin/main", "upstream/main", "main"]
         .iter()
         .find_map(|base_ref| {
-            git_stdout_trimmed(git_dir, &["merge-base", rev, base_ref])
+            git_stdout_trimmed_with_policy(git_dir, &["merge-base", rev, base_ref], strict_min_git)
                 .ok()
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| rev.to_string());
 
     let max_arg = MAX_ANCESTOR_COMMITS.to_string();
-    if let Ok(raw) = git_stdout_trimmed(
+    if let Ok(raw) = git_stdout_trimmed_with_policy(
         git_dir,
         &[
             "rev-list",
@@ -1397,6 +1415,7 @@ fn collect_first_parent_ancestors(git_dir: &Path, rev: &str) -> Vec<(String, Str
             "--format=%H %T",
             &start_rev,
         ],
+        strict_min_git,
     ) {
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -1521,6 +1540,11 @@ pub fn hydrate_lake_build_from_cas(
         .unwrap_or_else(|_| lean_dir.to_path_buf());
     if crate::lake_build::worktree_auto_link_disabled(&canon_dir) {
         return summary;
+    }
+    for guard_dir in [canon_dir.join(".lake"), canon_dir.join(".lake/build")] {
+        if fs::symlink_metadata(&guard_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return summary;
+        }
     }
     let Ok(cfg) = crate::module_builder::resolve_project_config(&canon_dir) else {
         return summary;
@@ -2111,10 +2135,15 @@ pub fn run_cache_pull(
         )
     })?;
 
-    let git_top = git_stdout_trimmed(project_dir, &["rev-parse", "--show-toplevel"])
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| project_dir.to_path_buf());
-    let ancestors = collect_first_parent_ancestors(&git_top, rev);
+    let strict_min_git = config_rev.is_some();
+    let git_top = git_stdout_trimmed_with_policy(
+        project_dir,
+        &["rev-parse", "--show-toplevel"],
+        strict_min_git,
+    )
+    .map(PathBuf::from)
+    .unwrap_or_else(|_| project_dir.to_path_buf());
+    let ancestors = collect_first_parent_ancestors(&git_top, rev, strict_min_git);
     let selection = select_cache_entry(&index, &local_toolchain, &ancestors)?;
     let (entry, selection_label, ancestor_distance, matched_commit) = match selection {
         EntrySelection::Ancestor {
@@ -2183,6 +2212,21 @@ pub fn run_cache_pull(
         manifest.tree,
         entry.tree
     );
+    let manifest_tree12 = manifest.resolved_tree12()?;
+    anyhow::ensure!(
+        manifest_tree12 == tree12,
+        "Manifest `{manifest_asset}` tree12 `{manifest_tree12}` != `{tree12}`"
+    );
+    let manifest_pack_asset = manifest.pack_asset_name()?;
+    anyhow::ensure!(
+        manifest_pack_asset == pack_asset,
+        "Manifest `{manifest_asset}` pack_asset `{manifest_pack_asset}` != `{pack_asset}`"
+    );
+    let manifest_self_asset = manifest.manifest_asset_name()?;
+    anyhow::ensure!(
+        manifest_self_asset == manifest_asset,
+        "Manifest `{manifest_asset}` manifest_asset `{manifest_self_asset}` != `{manifest_asset}`"
+    );
     anyhow::ensure!(
         manifest.lean_toolchain.trim() == local_toolchain.trim(),
         "Manifest `{manifest_asset}` toolchain `{}` != local `{}`",
@@ -2206,7 +2250,12 @@ pub fn run_cache_pull(
         );
     }
 
-    let is_untrusted = trust_domain == "untrusted" || trust_domain.starts_with("untrusted:");
+    let td_trim = trust_domain.trim();
+    let is_untrusted = td_trim == "untrusted" || td_trim.starts_with("untrusted:");
+    anyhow::ensure!(
+        td_trim == "trusted" || is_untrusted,
+        "Invalid `--trust-domain` `{trust_domain}`: expected `trusted` or `untrusted`"
+    );
     let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
         .ok()
         .is_some_and(|s| !s.trim().is_empty());
@@ -2288,6 +2337,7 @@ pub fn run_cache_command(
             tag,
             rev,
             project_dir,
+            trust_domain,
         } => {
             let rep = run_cache_pull(
                 store,
@@ -2297,7 +2347,7 @@ pub fn run_cache_command(
                 &project_dir,
                 None,
                 true,
-                "trusted",
+                &trust_domain,
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
@@ -2479,6 +2529,54 @@ mod tests {
         assert!(validate_asset_name("cas-0123456789ab.tlpack").is_ok());
         assert!(validate_asset_name("../escape.tlpack").is_err());
         assert!(validate_asset_name("sub/cas.tlpack").is_err());
+    }
+
+    #[test]
+    fn redirect_and_canonical_asset_binding_fail_closed() {
+        assert!(resolve_redirect_url(
+            "https://github.com/Th0rgal/turbo-lean/releases/download/t/latest.json",
+            "http://evil.example/latest.json",
+            true
+        )
+        .is_err());
+        assert_eq!(
+            resolve_redirect_url(
+                "https://github.com/Th0rgal/turbo-lean/releases/download/t/latest.json",
+                "https://objects.githubusercontent.com/signed",
+                true
+            )
+            .unwrap(),
+            "https://objects.githubusercontent.com/signed"
+        );
+        assert_eq!(
+            url_host_lowercase("https://api.github.com/repos/Th0rgal/turbo-lean").as_deref(),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            url_host_lowercase("https://user@api.github.com/repos/Th0rgal/turbo-lean"),
+            None
+        );
+
+        let bad_entry = CacheManifestEntry {
+            schema: 1,
+            tree: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            tree12: "abcdef012345".to_string(),
+            commit: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+            lean_toolchain: "leanprover/lean4:v4.36.0".to_string(),
+            lake_manifest_sha256: String::new(),
+            pack_sha256: "a".repeat(64),
+            pack_asset: Some("cas-999999999999.tlpack".to_string()),
+            manifest_asset: Some("manifest-abcdef012345.json".to_string()),
+            pack_size_bytes: 10,
+            exported_actions: 1,
+            exported_blobs: 1,
+            created_at_unix: 1,
+        };
+        assert!(bad_entry.pack_asset_name().is_err());
+        assert_eq!(
+            bad_entry.manifest_asset_name().unwrap(),
+            "manifest-abcdef012345.json"
+        );
     }
 
     #[test]
