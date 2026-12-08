@@ -661,6 +661,13 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
     let stub_probe = format!("{before}{signature}\n:= by sorry\n");
     let (lean_args, env) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        project_dir,
+        std::slice::from_ref(&file.to_path_buf()),
+        Some(src),
+        env.as_ref()
+            .and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
+    )?;
     // Coarse cache: the probe prefix (header + suppression options + stubbed earlier
     // declarations + this signature) is invariant under edits inside a proof body, so repeated
     // confirmations of the same declaration under the same toolchain resolve from the memo or
@@ -778,6 +785,13 @@ pub(crate) fn confirm_file_decl_identities_with_extra_dirs(
     let probe_started = request_started.unwrap_or_else(Instant::now);
     let (lean_args, env) =
         resolve_identity_probe_context(project_dir, file, is_untrusted, extra_ro_olean_dirs)?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        project_dir,
+        std::slice::from_ref(&file.to_path_buf()),
+        Some(src),
+        env.as_ref()
+            .and_then(|e| e.get("LEAN_PATH").map(String::as_str)),
+    )?;
     let (batch_probe, line_offset) = splitter::build_file_identity_probe(src);
     let max_probe_line = batch_probe.matches('\n').count() + 1;
     let batch_entries = compile_and_read_probe_identities(

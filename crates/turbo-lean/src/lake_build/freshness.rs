@@ -1395,6 +1395,12 @@ pub(super) fn ensure_project_imports_fresh_inner(
         super::CsimpPreflightScope::Targets(target_files.to_vec()),
         false,
     )?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        canon_dir,
+        target_files,
+        None,
+        None,
+    )?;
 
     let manifest_path = verified_sources_manifest_path(canon_dir);
     // Pins and artifact digests describe disk whatever policy they were recorded under, so only
@@ -2287,6 +2293,27 @@ pub(super) fn lake_build_modules_opts(
         canon_dir,
         &detect_toolchain(canon_dir),
     )?;
+    if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
+        let allowed = splitter::allowed_axioms();
+        let assurance = crate::module_builder::discover_trusted_assurance_surface(
+            canon_dir,
+            &cfg.root_pkg,
+            &allowed,
+        );
+        let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None)
+            .into_iter()
+            .filter(|f| {
+                let cf = f.canonicalize().unwrap_or_else(|_| f.clone());
+                !assurance.canon_paths.contains(&cf)
+            })
+            .collect();
+        crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+            Some(&cfg),
+            &check_files,
+            None,
+            None,
+        )?;
+    }
     let _isolated_cache = if bypass_artifact_cache {
         Some(crate::check::PrivateScratchDir::create(
             &crate::check::verified_private_temp_scratch_base()?,
@@ -3574,6 +3601,12 @@ pub(super) fn check_and_audit_standalone_modules(
                     "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
                     spec.src_path.display()
                 );
+                crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+                    Some(&cfg),
+                    std::slice::from_ref(&spec.src_path),
+                    Some(&src_text),
+                    Some(&combined_lp),
+                )?;
                 let file_args = crate::module_builder::resolve_file_lean_args_in_package(
                     &cfg.root_pkg,
                     &spec.src_path,
@@ -3781,6 +3814,14 @@ pub(super) fn check_and_audit_standalone_modules(
                     "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
                     spec.src_path.display()
                 );
+                if !is_assurance {
+                    crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+                        Some(&cfg),
+                        std::slice::from_ref(&spec.src_path),
+                        Some(&src_text),
+                        Some(&combined_lp),
+                    )?;
+                }
                 let file_args = crate::module_builder::resolve_file_lean_args_in_package(
                     &cfg.root_pkg,
                     &spec.src_path,
@@ -5606,6 +5647,27 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
         );
     }
     let closure = compute_project_dependent_closure(canon_dir, edits, false)?;
+    {
+        let allowed = splitter::allowed_axioms();
+        let assurance = crate::module_builder::discover_trusted_assurance_surface(
+            canon_dir,
+            &closure.cfg.root_pkg,
+            &allowed,
+        );
+        let precheck_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None)
+            .into_iter()
+            .filter(|f| {
+                let cf = f.canonicalize().unwrap_or_else(|_| f.clone());
+                !assurance.canon_paths.contains(&cf)
+            })
+            .collect();
+        crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+            Some(&closure.cfg),
+            &precheck_files,
+            None,
+            None,
+        )?;
+    }
     let edited_set: HashSet<PathBuf> = edits
         .iter()
         .map(|e| canon_dir.join(e))
@@ -5644,6 +5706,20 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
                 &closure.cfg.root_pkg,
                 &allowed,
             );
+            let non_assurance_files: Vec<PathBuf> = files
+                .iter()
+                .filter(|f| {
+                    let cf = f.canonicalize().unwrap_or_else(|_| (*f).clone());
+                    !assurance.canon_paths.contains(&cf)
+                })
+                .cloned()
+                .collect();
+            crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+                Some(&closure.cfg),
+                &non_assurance_files,
+                None,
+                None,
+            )?;
             let touches_assurance = closure
                 .edited_dag_modules
                 .iter()

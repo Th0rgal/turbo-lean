@@ -8507,12 +8507,13 @@ fn stock_statement_build_with_trust(
     is_untrusted: bool,
 ) -> Result<()> {
     let pkg = crate::module_builder::resolve_package_config(project, true)?;
-    let assurance_libs = if !is_untrusted && scope.is_none() {
+    let assurance_surface = if !is_untrusted && scope.is_none() {
         let allowed = splitter::allowed_axioms();
-        crate::module_builder::discover_trusted_assurance_surface(project, &pkg, &allowed).lib_names
+        crate::module_builder::discover_trusted_assurance_surface(project, &pkg, &allowed)
     } else {
-        std::collections::HashSet::new()
+        crate::module_builder::TrustedAssuranceSurface::default()
     };
+    let assurance_libs = assurance_surface.lib_names;
     let lib_dir = project.join(&pkg.build_dir).join(&pkg.lean_lib_dir);
     let mut modules = statement_source_modules_with_trust(project, &pkg, scope, is_untrusted)?;
     if scope.is_some() && !modules.is_empty() {
@@ -8535,6 +8536,23 @@ fn stock_statement_build_with_trust(
                 }
             }
         }
+    }
+    {
+        let non_assurance_mod_files: Vec<PathBuf> = modules
+            .values()
+            .map(|(src, _)| src)
+            .filter(|src| {
+                let cs = src.canonicalize().unwrap_or_else(|_| (*src).clone());
+                !assurance_surface.canon_paths.contains(&cs)
+            })
+            .cloned()
+            .collect();
+        crate::module_builder::reject_imported_macro_trigger_invocations(
+            project,
+            &non_assurance_mod_files,
+            None,
+            None,
+        )?;
     }
     let (lake_targets, standalone) = compute_stock_statement_lake_targets(
         project,
@@ -13441,6 +13459,9 @@ fn kernel_statement_changes_and_csimp_with_trust(
             rep
         }
         Err(ov_why) => {
+            if ov_why.contains("Soundness hygiene violation") {
+                anyhow::bail!("{ov_why}");
+            }
             if !is_untrusted && head_snapshot.is_none() {
                 eprintln!("[turbo-lean] try_head_overlay=none: {ov_why}");
             }
@@ -13693,6 +13714,22 @@ pub fn run_pr_verify_command(
         );
         anyhow::ensure!(!split.hygiene.native_violation_under(&base_policy.axioms),
             "[TurboLean.KernelGate] native_decide/bv_decide in {file} requires the base project's axiom allowlist");
+    }
+    {
+        let non_assurance_pr_files: Vec<PathBuf> = current_splits
+            .keys()
+            .map(|rel| canon_dir.join(rel))
+            .filter(|p| {
+                let cp = p.canonicalize().unwrap_or_else(|_| p.clone());
+                !trusted_assurance.canon_paths.contains(&cp)
+            })
+            .collect();
+        crate::module_builder::reject_imported_macro_trigger_invocations(
+            &canon_dir,
+            &non_assurance_pr_files,
+            None,
+            None,
+        )?;
     }
 
     let source_statement_edit = !classification.statement_edited_theorems.is_empty();

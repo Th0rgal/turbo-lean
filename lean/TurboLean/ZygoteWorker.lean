@@ -425,13 +425,6 @@ def processCommandsChecked (inputCtx : Parser.InputContext) (initState : Command
   let allMsgs ← savedMsgs.get
   pure { st with commandState := { st.commandState with messages := allMsgs ++ st.commandState.messages } }
 
-def allowMacroCmdGateEnabled : IO Bool := do
-  match (← IO.getEnv "TURBO_LEAN_ALLOW_MACRO_CMD") with
-  | some v =>
-      let norm := v.trimAscii.toString.toLower
-      pure (norm == "1" || norm == "true")
-  | none => pure false
-
 /-- Elaborate and kernel-typecheck `code` starting from an immutable `baseState : Command.State`
     without mutating `baseState`. With `allowStub`, host-listed `sorry` stubs are exempt from the `sorryAx`
     gate (in a `finalRun`, only the kernel names `stubExemptSet` resolves the host `stubs` to, never a
@@ -458,9 +451,8 @@ def runCommandsFromState
   -- so the checkpoint keeps the file's and the command line's warning policy for the target.
   let inputCtx := Parser.mkInputContext code fileName
   let initState : Command.State := { baseState with messages := {} }
-  let macroCmdGate ← if evalMode then pure false else allowMacroCmdGateEnabled
   let runFrontend : IO Frontend.State :=
-    if !macroCmdGate then IO.processCommands inputCtx {} initState
+    if evalMode then IO.processCommands inputCtx {} initState
     else processCommandsChecked inputCtx initState
   let (capturedStdout, s) ← IO.FS.withIsolatedStreams runFrontend (isolateStderr := false)
   let hb1 ← IO.getNumHeartbeats

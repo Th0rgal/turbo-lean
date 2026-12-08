@@ -12594,6 +12594,20 @@ pub(super) fn build_module_dag_inner(
             total_nodes
         );
     }
+    {
+        let non_pinned_dag_files: Vec<PathBuf> = topological_order
+            .iter()
+            .filter_map(|m| nodes.get(m))
+            .filter(|n| !(!n.is_root_pkg && super::node_is_git_pinned_manifest_package(cfg, n)))
+            .map(|n| n.src_path.clone())
+            .collect();
+        super::reject_imported_macro_trigger_invocations_with_cfg(
+            Some(cfg),
+            &non_pinned_dag_files,
+            None,
+            None,
+        )?;
+    }
     for m in topological_order.iter().rev() {
         let propagate = nodes.get(m).is_some_and(|n| {
             n.needs_c && (n.precompile_modules || (!is_untrusted && exe_cone_roots.contains(m)))

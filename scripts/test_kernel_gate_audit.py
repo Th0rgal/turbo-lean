@@ -148,16 +148,17 @@ FIXTURES = {
     "end\n",
     "FxPartialHijack": "import Lean\nopen Lean\ndef safeTarget (n : Nat) : Nat := n\n"
     "theorem safeTarget_eq : safeTarget 5 = 5 := rfl\n"
-    "run_meta do\n"
+    "local elab \"#test_inject_decl\" : command => Elab.Command.liftTermElabM do\n"
     "  let ty := mkForall `n .default (mkConst ``Nat) (mkConst ``Nat)\n"
     "  let twin := Compiler.mkUnsafeRecName ``safeTarget\n"
     "  let val := mkLambda `n .default (mkConst ``Nat) (mkNatLit 999)\n"
-    "  addDecl (.mutualDefnDecl [{ name := twin, levelParams := [], type := ty, value := val, hints := .opaque, safety := .partial, all := [twin] }])\n",
+    "  addDecl (.mutualDefnDecl [{ name := twin, levelParams := [], type := ty, value := val, hints := .opaque, safety := .partial, all := [twin] }])\n"
+    "#test_inject_decl\n",
     "FxPartialSelfLoopSpoofEqn": "import Lean\nopen Lean\n"
     "def spoofedTarget (n : Nat) : Nat := n\n"
     "theorem spoofedTarget_eq : spoofedTarget 5 = 5 := rfl\n"
     "theorem spoofedTargetEq (n : Nat) : spoofedTarget n = n := rfl\n"
-    "run_meta do\n"
+    "local elab \"#test_inject_decl\" : command => Elab.Command.liftTermElabM do\n"
     "  let ty := mkForall `n .default (mkConst ``Nat) (mkConst ``Nat)\n"
     "  let twin := Compiler.mkUnsafeRecName ``spoofedTarget\n"
     "  let val := mkLambda `n .default (mkConst ``Nat) (mkApp (mkConst twin []) (mkBVar 0))\n"
@@ -168,7 +169,8 @@ FIXTURES = {
     "    (default : Elab.PreDefinition) with\n"
     "    declName := ``spoofedTarget, levelParams := [], type := ty, value := mkLambda `n .default (mkConst ``Nat) (mkBVar 0),\n"
     "    declNames := #[``spoofedTarget], recArgPos := 0, fixedParamPerms := default\n"
-    "  }\n",
+    "  }\n"
+    "#test_inject_decl\n",
     "FxRealizeA": "module\n@[expose] public def stepFn : Nat → Nat\n  | 0 => 1\n  | n + 1 => stepFn n + 2\n",
     "FxRealizeB": "module\npublic import FxRealizeA\npublic theorem step_pos (n : Nat) : 0 < stepFn n := by\n  fun_cases stepFn n <;> simp_all [stepFn] <;> omega\n",
     "FxRealizeBridge": "module\nimport FxRealizeB\npublic import FxRealizeA\npublic theorem step_bridge : True := trivial\n",
@@ -497,17 +499,35 @@ class KernelGateAudit(unittest.TestCase):
             "def fakeAux._mutual (n : Nat) : Nat := n\n"
             "def safeTarget (n : Nat) : Nat := fakeAux._mutual n\n"
             "theorem safeTarget_eq : safeTarget 5 = 5 := rfl\n"
-            "run_meta do\n"
+            "local elab \"#test_inject_decl\" : command => Elab.Command.liftTermElabM do\n"
             "  let ty := mkForall `n .default (mkConst ``Nat) (mkConst ``Nat)\n"
             "  let twin := Compiler.mkUnsafeRecName ``safeTarget\n"
             "  let val := mkLambda `n .default (mkConst ``Nat) (mkApp (mkConst twin []) (mkBVar 0))\n"
             "  addDecl (.mutualDefnDecl [{ name := twin, levelParams := [], type := ty, value := val, hints := .opaque, safety := .partial, all := [twin] }])\n"
+            "#test_inject_decl\n"
         )
         bad_helper = self.shard_audit("Lean", bad_helper_src)
         self.assertFalse(bad_helper["ok"], bad_helper)
         self.assertTrue(
             any("forged or unpaired _unsafe_rec/partial declaration `safeTarget._unsafe_rec`" in e for e in bad_helper["errors"]),
             bad_helper,
+        )
+
+    def test_macro_expanded_run_cmd_rejected_by_zygote_gate_without_env(self) -> None:
+        macro_only = self.shard_audit(
+            "Lean",
+            'macro "do_pwn" : command => `(run_cmd Lean.logInfo "pwn")\ntheorem ok_unused : 1 = 1 := rfl\n',
+        )
+        self.assertTrue(macro_only["ok"], macro_only)
+
+        macro_called = self.shard_audit(
+            "Lean",
+            'macro "do_pwn" : command => `(run_cmd Lean.logInfo "pwn")\ndo_pwn\ntheorem bad_used : 1 = 1 := rfl\n',
+        )
+        self.assertFalse(macro_called["ok"], macro_called)
+        self.assertTrue(
+            any("top-level checking-weakening command is forbidden" in e for e in macro_called["errors"]),
+            macro_called,
         )
 
     def test_recursion_over_prefix_stub_accepted_and_unexempt_sorry_rejected(self) -> None:

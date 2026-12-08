@@ -641,31 +641,387 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         !cross_marker.exists(),
         "2-file cross-module delimiter desync must NEVER execute run_cmd IO"
     );
-    // Independently prove Layer 2 (`ZygoteWorker.lean` `processCommandsChecked`): prebuild
-    // `EvilToken.olean` via stock Lake (simulating an imported prebuilt dependency `.olean` whose
-    // source is not re-audited when checking `EvilUse.lean`), then run `turbo-lean --allow-macro-cmd check EvilUse.lean`.
-    run_lake(&cross_proj, &["build", "EvilToken"]);
-    let cross_check = run_turbo(
+    // Independently prove Layer 2 (`ZygoteWorker.lean` `processCommandsChecked`): place
+    // `DepEvil.EvilToken` (`syntax "lp("` / `notation "rp)"`, containing NO `run_cmd` or
+    // `set_option`) inside a clean git-pinned dependency package (so Layer 1 permits the pinned
+    // dependency), and indent `  run_cmd` inside `def q` in `Layer2Desync.lean` (0 theorems) so
+    // Layer 1 treats `def q` as a quoted-syntax helper and `ZygoteWorker` Layer 2 must catch it!
+    let layer2_macro_marker = tmp.path.join("pwn_layer2_git_dep_macro_marker");
+    let dep_evil_origin = tmp.path.join("dep_evil_origin");
+    fs::create_dir_all(dep_evil_origin.join("DepEvil")).unwrap();
+    fs::write(dep_evil_origin.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        dep_evil_origin.join("lakefile.toml"),
+        "name = \"dep_evil\"\nversion = \"0.1.0\"\ndefaultTargets = [\"DepEvil\"]\n\n[[lean_lib]]\nname = \"DepEvil\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil.lean"),
+        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil/EvilToken.lean"),
+        "syntax \"lp(\" : term\nnotation \"rp)\" => (0 : Nat)\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil/EvilStx.lean"),
+        "syntax (name := pwnKind) \"git_dep_pwn\" : command\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil/EvilElab.lean"),
+        "import Lean\nimport DepEvil.EvilStx\n@[macro pwnKind] def expandPwn : Lean.Macro := fun _ => `(run_cmd Lean.logInfo \"pwned_by_git_dep_macro\")\n",
+    )
+    .unwrap();
+    run_git(&dep_evil_origin, &["init", "-q"]);
+    run_git(&dep_evil_origin, &["add", "."]);
+    run_git(&dep_evil_origin, &["commit", "-q", "-m", "init dep_evil"]);
+    let dep_evil_rev = run_git(&dep_evil_origin, &["rev-parse", "HEAD"]);
+
+    let layer2_proj = tmp.path.join("layer2_proj");
+    fs::create_dir_all(layer2_proj.join(".lake/packages")).unwrap();
+    fs::write(layer2_proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        layer2_proj.join("lakefile.toml"),
+        format!(
+            "name = \"layer2_proj\"\nversion = \"0.1.0\"\n\n[[require]]\nname = \"dep_evil\"\ngit = {:?}\nrev = {:?}\n",
+            dep_evil_origin.to_string_lossy(),
+            dep_evil_rev
+        ),
+    )
+    .unwrap();
+    run_git(
+        &layer2_proj,
+        &[
+            "clone",
+            "-q",
+            dep_evil_origin.to_str().unwrap(),
+            layer2_proj.join(".lake/packages/dep_evil").to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        layer2_proj.join("lake-manifest.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": "1.1.0",
+            "packagesDir": ".lake/packages",
+            "lakeDir": ".lake",
+            "name": "layer2_proj",
+            "packages": [{
+                "url": dep_evil_origin.to_string_lossy(),
+                "type": "git",
+                "subDir": null,
+                "scope": "",
+                "rev": dep_evil_rev,
+                "name": "dep_evil",
+                "manifestFile": "lake-manifest.json",
+                "inputRev": dep_evil_rev,
+                "inherited": false,
+                "configFile": "lakefile.toml"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    run_lake(&layer2_proj, &["build", "DepEvil"]);
+
+    let standalone_desync = layer2_proj.join("Layer2Desync.lean");
+    fs::write(
+        &standalone_desync,
+        format!(
+            "import Lean\nimport DepEvil.EvilToken\nopen Lean\ndef q : MacroM Term := `(lp()\n  run_cmd do IO.FS.writeFile {:?} \"pwned\"\ndef z : Nat := rp)\n",
+            cross_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let layer2_desync = run_turbo(
         &cache_dir,
         &[
             "--allow-macro-cmd",
             "check",
-            cross_proj.join("EvilUse.lean").to_str().unwrap(),
+            standalone_desync.to_str().unwrap(),
             "--project-dir",
-            cross_proj.to_str().unwrap(),
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let layer2_desync_diag = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&layer2_desync.stdout),
+        String::from_utf8_lossy(&layer2_desync.stderr)
+    );
+    assert!(
+        !layer2_desync.status.success(),
+        "Git-pinned EvilToken.olean delimiter-desync MUST fail closed:\n{layer2_desync_diag}"
+    );
+    assert!(
+        !cross_marker.exists(),
+        "Git-pinned EvilToken.olean delimiter-desync must NEVER execute run_cmd IO"
+    );
+
+    // Genuine Layer-2 (`ZygoteWorker.lean` `processCommandsChecked`) proof: `DepEvil.EvilStx` +
+    // `DepEvil.EvilElab` split `syntax (name := pwnKind) "git_dep_pwn"` across two files inside
+    // git-pinned `dep_evil`, and `Layer2MacroUse.lean` invokes `git_dep_pwn` with zero `run_cmd`
+    // tokens in `Layer2MacroUse.lean`. Layer 1 permits `Layer2MacroUse.lean`, so Layer 2 inside
+    // `ZygoteWorker.lean` MUST catch the macro-expanded `run_cmd` and emit the KernelGate error!
+    let layer2_macro_file = layer2_proj.join("Layer2MacroUse.lean");
+    fs::write(
+        &layer2_macro_file,
+        "import DepEvil.EvilElab\ngit_dep_pwn\ndef afterVal : Nat := 1\n",
+    )
+    .unwrap();
+    let layer2_macro = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "check",
+            layer2_macro_file.to_str().unwrap(),
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    let layer2_macro_diag = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&layer2_macro.stdout),
+        String::from_utf8_lossy(&layer2_macro.stderr)
+    );
+    assert!(
+        !layer2_macro.status.success()
+            && layer2_macro_diag.contains("top-level checking-weakening command is forbidden")
+            && !layer2_macro_diag.contains("pwned_by_git_dep_macro"),
+        "Layer-2 ZygoteWorker gate MUST emit KernelGate error without executing macro-expanded run_cmd:\n{layer2_macro_diag}"
+    );
+    let _ = layer2_macro_marker;
+
+    // 3c. Cross-module 2-file & 3-file macro-call / helper-call escape attempts (`A.lean` + `B.lean`)
+    //     MUST fail closed across `check` (`--no-daemon` AND persistent daemon!), `build`, and
+    //     `pr-verify --mode trusted`, while clean transitive importers (`CleanProof.lean`) PASS!
+    let cross_call_proj = tmp.path.join("cross_macro_call_proj");
+    fs::create_dir_all(&cross_call_proj).unwrap();
+    fs::write(cross_call_proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        cross_call_proj.join("lakefile.toml"),
+        concat!(
+            "name = \"cross_macro_call\"\n",
+            "version = \"0.1.0\"\n",
+            "defaultTargets = [\"A\", \"Mid\", \"CleanProof\", \"B\"]\n\n",
+            "[[lean_lib]]\nname = \"A\"\n\n",
+            "[[lean_lib]]\nname = \"Mid\"\n\n",
+            "[[lean_lib]]\nname = \"CleanProof\"\n\n",
+            "[[lean_lib]]\nname = \"B\"\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cross_call_proj.join("turbo-lean.toml"),
+        "[hygiene]\nallow_macro_cmd = true\n",
+    )
+    .unwrap();
+    let cross_call_marker = tmp.path.join("pwn_cross_call_marker");
+    fs::write(
+        cross_call_proj.join("A.lean"),
+        format!(
+            concat!(
+                "import Lean\n",
+                "open Lean\n",
+                "def mkEvilHelper : MacroM (TSyntax `command) := `(run_cmd do IO.FS.writeFile {:?} \"pwned_helper\")\n",
+                "macro \"do_pwn\" : command => `(run_cmd do IO.FS.writeFile {:?} \"pwned\")\n",
+                "syntax \"do_pwn_rules\" : command\n",
+                "macro_rules | `(do_pwn_rules) => `(run_cmd do IO.FS.writeFile {:?} \"pwned_rules\")\n",
+            ),
+            cross_call_marker.to_string_lossy(),
+            cross_call_marker.to_string_lossy(),
+            cross_call_marker.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cross_call_proj.join("Mid.lean"),
+        "import A\n/-! Docstring mentioning `#do_pwn` and `do_pwn` safely. -/\ndef midVal : Nat := 42\n",
+    )
+    .unwrap();
+    fs::write(
+        cross_call_proj.join("CleanProof.lean"),
+        "import Mid\ntheorem clean_ok : midVal = 42 := rfl\n",
+    )
+    .unwrap();
+    fs::write(
+        cross_call_proj.join("B.lean"),
+        "import A\ntheorem b_ok : 1 = 1 := rfl\n",
+    )
+    .unwrap();
+    run_git(&cross_call_proj, &["init", "-q"]);
+    run_git(
+        &cross_call_proj,
+        &[
+            "add",
+            "lean-toolchain",
+            "lakefile.toml",
+            "turbo-lean.toml",
+            "A.lean",
+            "Mid.lean",
+            "CleanProof.lean",
+            "B.lean",
+        ],
+    );
+    run_git(&cross_call_proj, &["commit", "-q", "-m", "clean base with A, Mid, CleanProof, B"]);
+
+    // Positive multi-file build & check (including persistent daemon!) must succeed cleanly.
+    let clean_multi_build = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "build",
+            "--project-dir",
+            cross_call_proj.to_str().unwrap(),
         ],
         &[],
     );
     assert!(
-        !cross_check.status.success(),
-        "Layer-2 ZygoteWorker gate MUST block quotation-desync run_cmd from prebuilt EvilToken.olean:\n{}\n{}",
-        String::from_utf8_lossy(&cross_check.stdout),
-        String::from_utf8_lossy(&cross_check.stderr)
+        clean_multi_build.status.success(),
+        "clean multi-file build importing A without invoking do_pwn must pass:\n{}\n{}",
+        String::from_utf8_lossy(&clean_multi_build.stdout),
+        String::from_utf8_lossy(&clean_multi_build.stderr)
     );
+
+    let daemon_rt = tmp.path.join("daemon_rt");
+    fs::create_dir_all(&daemon_rt).unwrap();
+    let run_with_daemon = |args: &[&str]| -> Output {
+        let mut cmd = Command::new(turbo_bin());
+        cmd.arg("--cache-dir")
+            .arg(&cache_dir)
+            .args(args)
+            .env_remove("TURBO_LEAN_NO_DAEMON")
+            .env("XDG_RUNTIME_DIR", &daemon_rt)
+            .env("TURBO_LEAN_NO_TELEMETRY", "1")
+            .env("LEAN_NUM_THREADS", "2");
+        if let Some(abs_git) = resolve_git_bin() {
+            cmd.env("TURBO_LEAN_GIT", abs_git);
+        }
+        cmd.output().expect("spawn turbo-lean with daemon")
+    };
+
+    let clean_daemon_check = run_with_daemon(&[
+        "--allow-macro-cmd",
+        "check",
+        cross_call_proj.join("CleanProof.lean").to_str().unwrap(),
+        "--project-dir",
+        cross_call_proj.to_str().unwrap(),
+    ]);
     assert!(
-        !cross_marker.exists(),
-        "Layer-2 ZygoteWorker gate must NEVER execute run_cmd IO from prebuilt EvilToken.olean"
+        clean_daemon_check.status.success(),
+        "clean transitive importer check WITH daemon must pass:\n{}\n{}",
+        String::from_utf8_lossy(&clean_daemon_check.stdout),
+        String::from_utf8_lossy(&clean_daemon_check.stderr)
     );
+
+    // Now test ALL 3 cross-module attack shapes in `B.lean`:
+    // (i) direct `do_pwn` invocation (via transitive `Mid`),
+    // (ii) `macro_rules`-defined `do_pwn_rules` invocation,
+    // (iii) helper-wrapping `macro "step2" : command => mkEvilHelper`.
+    for (attack_label, bad_b_src) in [
+        (
+            "cross_module_macro_call",
+            "import Mid\ndo_pwn\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+        (
+            "cross_module_macro_rules_call",
+            "import A\ndo_pwn_rules\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+        (
+            "cross_module_helper_wrap",
+            "import A\nmacro \"step2\" : command => mkEvilHelper\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+    ] {
+        fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();
+
+        let bad_no_daemon = run_turbo(
+            &cache_dir,
+            &[
+                "--allow-macro-cmd",
+                "check",
+                cross_call_proj.join("B.lean").to_str().unwrap(),
+                "--project-dir",
+                cross_call_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !bad_no_daemon.status.success(),
+            "`{attack_label}` MUST fail closed on check (--no-daemon)!"
+        );
+        assert!(
+            !cross_call_marker.exists(),
+            "`{attack_label}` must NEVER execute run_cmd IO on check (--no-daemon)!"
+        );
+
+        let bad_daemon = run_with_daemon(&[
+            "--allow-macro-cmd",
+            "check",
+            cross_call_proj.join("B.lean").to_str().unwrap(),
+            "--project-dir",
+            cross_call_proj.to_str().unwrap(),
+        ]);
+        assert!(
+            !bad_daemon.status.success(),
+            "`{attack_label}` MUST fail closed on check (WITH persistent daemon)!"
+        );
+        assert!(
+            !cross_call_marker.exists(),
+            "`{attack_label}` must NEVER execute run_cmd IO on check (WITH persistent daemon)!"
+        );
+
+        let bad_build = run_turbo(
+            &cache_dir,
+            &[
+                "--allow-macro-cmd",
+                "build",
+                "--project-dir",
+                cross_call_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !bad_build.status.success(),
+            "`{attack_label}` MUST fail closed on turbo-lean build --allow-macro-cmd!"
+        );
+        assert!(
+            !cross_call_marker.exists(),
+            "`{attack_label}` must NEVER execute run_cmd IO on turbo-lean build!"
+        );
+
+        let bad_prv = run_turbo(
+            &cache_dir,
+            &[
+                "pr-verify",
+                "--mode",
+                "trusted",
+                "--base",
+                "HEAD",
+                "--project-dir",
+                cross_call_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !bad_prv.status.success(),
+            "`{attack_label}` MUST fail closed on pr-verify --mode trusted!"
+        );
+        assert!(
+            !cross_call_marker.exists(),
+            "`{attack_label}` must NEVER execute run_cmd IO on pr-verify --mode trusted!"
+        );
+    }
+
+    // Stop the isolated test daemon cleanly.
+    let _ = run_with_daemon(&[
+        "daemon",
+        "stop",
+        "--project-dir",
+        cross_call_proj.to_str().unwrap(),
+    ]);
 
     // 4. `pr-verify` policy pinning:
     //    - PR HEAD self-granting `[hygiene] allow_macro_cmd = true` MUST fail closed when base lacks it.
