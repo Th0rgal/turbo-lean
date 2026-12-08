@@ -88,6 +88,13 @@ pub(crate) const ZYGOTE_EMBEDDED_MODULES: &[EmbeddedZygoteModule] = &[
         c_opt: "-O0",
     },
     EmbeddedZygoteModule {
+        module: "TurboLean.ZygoteWorker.ProvedRuns",
+        rel_path: "TurboLean/ZygoteWorker/ProvedRuns.lean",
+        src: include_str!("../../../../lean/TurboLean/ZygoteWorker/ProvedRuns.lean"),
+        emit_olean: true,
+        c_opt: "-O0",
+    },
+    EmbeddedZygoteModule {
         module: "TurboLean.ZygoteWorker",
         rel_path: "TurboLean/ZygoteWorker.lean",
         src: ZYGOTE_WORKER_LEAN_SRC,

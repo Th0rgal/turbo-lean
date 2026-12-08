@@ -1655,6 +1655,8 @@ struct RawAuditSpecSection {
     #[serde(alias = "path_overrides")]
     path_rules: Option<RawAuditSpecPathRules>,
     kernel: Option<bool>,
+    proved_runs: Option<bool>,
+    trusted_manifest: Option<PathBuf>,
 }
 
 impl RawAuditSpecSection {
@@ -1680,6 +1682,15 @@ impl RawAuditSpecSection {
         }
         if let Some(v) = self.kernel {
             cfg.kernel = v;
+        }
+        if let Some(v) = self.proved_runs {
+            cfg.proved_runs = v;
+            if v {
+                cfg.kernel = true;
+            }
+        }
+        if let Some(p) = self.trusted_manifest {
+            cfg.trusted_manifest = Some(p);
         }
         for item in self.forbid_decl_kinds {
             let trimmed = item.trim();
@@ -1744,6 +1755,13 @@ pub struct AuditSpecPolicyConfig {
     /// `.olean` through the in-kernel auditor and fail closed unless the `.olean` is fresh.
     #[serde(default)]
     pub kernel: bool,
+    /// Executable reachability + `twins` anti-legacy lint + line-locked `TRUSTED.md` gate
+    /// (`--proved-runs` / `proved_runs = true`, implies `kernel = true`).
+    #[serde(default)]
+    pub proved_runs: bool,
+    /// Optional explicit path to `TRUSTED.md` for `--proved-runs`.
+    #[serde(default)]
+    pub trusted_manifest: Option<PathBuf>,
     #[serde(skip)]
     pub config_root: Option<PathBuf>,
 }
@@ -1811,6 +1829,8 @@ impl AuditSpecPolicyConfig {
                 forbid_namespaces: Vec::new(),
                 path_rules: Vec::new(),
                 kernel: false,
+                proved_runs: false,
+                trusted_manifest: None,
                 config_root: None,
             }),
             "permissive" => Ok(Self {
@@ -1824,6 +1844,8 @@ impl AuditSpecPolicyConfig {
                 forbid_namespaces: Vec::new(),
                 path_rules: Vec::new(),
                 kernel: false,
+                proved_runs: false,
+                trusted_manifest: None,
                 config_root: None,
             }),
             "strict-proofs" | "strict_proofs" | "strict" => Ok(Self {
@@ -1849,6 +1871,8 @@ impl AuditSpecPolicyConfig {
                     ],
                 }],
                 kernel: false,
+                proved_runs: false,
+                trusted_manifest: None,
                 config_root: None,
             }),
             other => anyhow::bail!(
@@ -3917,10 +3941,30 @@ pub fn audit_spec_file_or_source_in_project(
     decl_filter: Option<&str>,
     project_dir: Option<&Path>,
 ) -> serde_json::Value {
+    audit_spec_file_or_source_in_project_with_proved_runs(
+        file,
+        inline_src,
+        decl_filter,
+        project_dir,
+        false,
+        false,
+        None,
+    )
+}
+
+pub fn audit_spec_file_or_source_in_project_with_proved_runs(
+    file: &Path,
+    inline_src: Option<&str>,
+    decl_filter: Option<&str>,
+    project_dir: Option<&Path>,
+    kernel_override: bool,
+    proved_runs_override: bool,
+    trusted_manifest_override: Option<&Path>,
+) -> serde_json::Value {
     if inline_src.is_none()
         && (file.is_dir() || (file.is_file() && file.with_extension("").is_dir()))
     {
-        return audit_spec_files_resolving_per_target_in_project(
+        return audit_spec_files_resolving_per_target_in_project_ext(
             &[file.to_path_buf()],
             decl_filter,
             project_dir,
@@ -3928,7 +3972,9 @@ pub fn audit_spec_file_or_source_in_project(
             None,
             &[],
             &[],
-            false,
+            kernel_override,
+            proved_runs_override,
+            trusted_manifest_override,
         );
     }
     match AuditSpecPolicyConfig::try_load_for_target_with_project_dir(
@@ -3939,7 +3985,14 @@ pub fn audit_spec_file_or_source_in_project(
         &[],
         &[],
     ) {
-        Ok(policy) => audit_spec_file_or_source_with_policy(file, inline_src, decl_filter, &policy),
+        Ok(mut policy) => {
+            policy.kernel |= kernel_override || proved_runs_override;
+            policy.proved_runs |= proved_runs_override;
+            if let Some(tm) = trusted_manifest_override {
+                policy.trusted_manifest = Some(tm.to_path_buf());
+            }
+            audit_spec_file_or_source_with_policy(file, inline_src, decl_filter, &policy)
+        }
         Err(err) => build_audit_spec_error_report(file, decl_filter, format!("{:#}", err)),
     }
 }
@@ -3969,7 +4022,14 @@ fn audit_spec_file_or_source_with_policy_inner(
     );
     // The kernel verdict is recomputed on every run and never read from the lexical cache, so a
     // stale or tampered `.olean` cannot hide behind a cached source-level report.
-    if policy.kernel && report["status"].as_str() != Some("error") {
+    if policy.proved_runs && report["status"].as_str() != Some("error") {
+        let pr_outcome = if inline_src.is_some() {
+            ProvedRunsAuditOutcome::unresolved("inline source has no compiled `.olean`")
+        } else {
+            proved_runs_audit_compiled_file(file, policy)
+        };
+        pr_outcome.attach(&mut report);
+    } else if policy.kernel && report["status"].as_str() != Some("error") {
         let kernel = if inline_src.is_some() {
             KernelAuditOutcome::unresolved("inline source has no compiled `.olean`")
         } else {
@@ -4168,7 +4228,7 @@ fn kernel_audit_compiled_file(file: &Path) -> KernelAuditOutcome {
         }
     };
     let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
-    match crate::zygote::read_module_kernel_audit_reply(
+        match crate::zygote::read_module_kernel_audit_reply(
         &store,
         &cfg,
         &spec.module_name,
@@ -4177,6 +4237,774 @@ fn kernel_audit_compiled_file(file: &Path) -> KernelAuditOutcome {
         Ok(reply) => out.apply_reply(&spec.module_name, reply),
         Err(e) => out.error = Some(format!("{e:#}")),
     }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct TrustedManifestPin {
+    decl: String,
+    kind: String,
+    rel_file: String,
+    start_line: usize,
+    end_line: usize,
+}
+
+fn compute_normalized_line_slice_hash(lines: &[&str], start_line: usize, end_line: usize, algo: &str) -> String {
+    let mut buf = String::new();
+    for line in &lines[start_line - 1..end_line] {
+        buf.push_str(line.trim_end_matches('\r'));
+        buf.push('\n');
+    }
+    if algo == "sha256" {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(buf.as_bytes());
+        format!("{:x}", h.finalize())
+    } else {
+        blake3::hash(buf.as_bytes()).to_hex().to_string()
+    }
+}
+
+fn parse_and_verify_trusted_manifest(
+    project_root: &Path,
+    manifest_path: &Path,
+) -> (Vec<TrustedManifestPin>, Vec<String>) {
+    let mut valid_pins = Vec::new();
+    let mut violations = Vec::new();
+    let raw = match fs::read_to_string(manifest_path) {
+        Ok(s) => s,
+        Err(e) => {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] cannot read TRUSTED.md manifest `{}`: {e}",
+                manifest_path.display()
+            ));
+            return (valid_pins, violations);
+        }
+    };
+
+    const ALLOWED_PIN_KINDS: &[&str] = &["extern", "implemented_by", "unsafe", "partial", "axiom"];
+    let mut in_table = false;
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let ln = idx + 1;
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with('|') {
+            in_table = false;
+            continue;
+        }
+        let inner = trimmed.trim_start_matches('|').trim_end_matches('|');
+        let cols: Vec<String> = inner
+            .split('|')
+            .map(|c| c.trim().trim_matches('`').trim().to_string())
+            .collect();
+        if cols.len() < 4 {
+            if in_table {
+                violations.push(format!(
+                    "[TurboLean.ProvedRuns] malformed TRUSTED.md table row at {}:L{ln} (expected >= 4 columns: Decl | Kind | Location | Hash)",
+                    manifest_path.display()
+                ));
+            }
+            continue;
+        }
+        if cols
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+        {
+            continue;
+        }
+        if cols[0].eq_ignore_ascii_case("decl") && cols[1].eq_ignore_ascii_case("kind") {
+            in_table = true;
+            continue;
+        }
+        in_table = true;
+        let decl = cols[0].clone();
+        let kind = cols[1].to_ascii_lowercase();
+        let loc = cols[2].clone();
+        let hash_spec = cols[3].to_ascii_lowercase();
+        if decl.is_empty() {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] empty Decl in TRUSTED.md at {}:L{ln}",
+                manifest_path.display()
+            ));
+            continue;
+        }
+        if !ALLOWED_PIN_KINDS.contains(&kind.as_str()) {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] invalid or unwaiverable Kind `{kind}` for `{decl}` in TRUSTED.md at {}:L{ln} (allowed: extern, implemented_by, unsafe, partial, axiom)",
+                manifest_path.display()
+            ));
+            continue;
+        }
+        let Some((rel_raw, line_spec)) = loc.rsplit_once(":L") else {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] invalid Location `{loc}` for `{decl}` in TRUSTED.md at {}:L{ln} (expected `<rel_path>:L<start>-L<end>`)",
+                manifest_path.display()
+            ));
+            continue;
+        };
+        let rel_file = rel_raw.trim().replace('\\', "/");
+        if rel_file.is_empty()
+            || rel_file.starts_with('/')
+            || Path::new(&rel_file)
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] unsafe path `{rel_file}` in TRUSTED.md at {}:L{ln}",
+                manifest_path.display()
+            ));
+            continue;
+        }
+        let (start_line, end_line) = match line_spec.split_once('-') {
+            Some((s_str, e_str)) => {
+                let s = s_str.trim().parse::<usize>().unwrap_or(0);
+                let e = e_str.trim().trim_start_matches('L').parse::<usize>().unwrap_or(0);
+                (s, e)
+            }
+            None => {
+                let s = line_spec.trim().parse::<usize>().unwrap_or(0);
+                (s, s)
+            }
+        };
+        if start_line == 0 || end_line < start_line {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] invalid line span `:L{line_spec}` for `{decl}` in TRUSTED.md at {}:L{ln}",
+                manifest_path.display()
+            ));
+            continue;
+        }
+        let (hash_algo, expected_hash) = if let Some(h) = hash_spec.strip_prefix("blake3:") {
+            ("blake3".to_string(), h.trim().to_string())
+        } else if let Some(h) = hash_spec.strip_prefix("sha256:") {
+            ("sha256".to_string(), h.trim().to_string())
+        } else {
+            ("blake3".to_string(), hash_spec.trim().to_string())
+        };
+        if expected_hash.len() != 64 || !expected_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] malformed 64-hex digest `{hash_spec}` for `{decl}` in TRUSTED.md at {}:L{ln}",
+                manifest_path.display()
+            ));
+            continue;
+        }
+
+        let target_path = project_root.join(&rel_file);
+        let Ok(file_text) = fs::read_to_string(&target_path) else {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] TRUSTED.md target file `{rel_file}` missing or unreadable for `{decl}` ({}:L{ln})",
+                manifest_path.display()
+            ));
+            continue;
+        };
+        let file_lines: Vec<&str> = file_text.split('\n').collect();
+        // `split('\n')` on trailing-newline files yields one empty trailing element; strip it when counting lines.
+        let effective_len = if file_lines.last() == Some(&"") && file_lines.len() > 1 {
+            file_lines.len() - 1
+        } else {
+            file_lines.len()
+        };
+        if end_line > effective_len {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] TRUSTED.md line span `{rel_file}:L{start_line}-L{end_line}` exceeds file length ({effective_len} lines) for `{decl}`"
+            ));
+            continue;
+        }
+        let actual_hash =
+            compute_normalized_line_slice_hash(&file_lines[..effective_len], start_line, end_line, &hash_algo);
+        if actual_hash != expected_hash {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] TRUSTED.md line-lock hash drift for `{decl}` at `{rel_file}:L{start_line}-L{end_line}`: expected {hash_algo}:{expected_hash}, actual {hash_algo}:{actual_hash}"
+            ));
+            continue;
+        }
+        let mut raw_slice = String::new();
+        for l in &file_lines[start_line - 1..end_line] {
+            raw_slice.push_str(l);
+            raw_slice.push('\n');
+        }
+        let clean_slice = strip_audit_comments(&raw_slice);
+        let short_decl = decl.rsplit('.').next().unwrap_or(decl.as_str());
+        if short_decl.is_empty() || !clean_slice.contains(short_decl) {
+            violations.push(format!(
+                "[TurboLean.ProvedRuns] TRUSTED.md stale or spoofed pin for `{decl}`: `{short_decl}` not found in `{rel_file}:L{start_line}-L{end_line}`"
+            ));
+            continue;
+        }
+
+        valid_pins.push(TrustedManifestPin {
+            decl,
+            kind,
+            rel_file,
+            start_line,
+            end_line,
+        });
+    }
+    (valid_pins, violations)
+}
+
+fn extract_audited_computational_decl_names(src_raw: &str) -> Vec<String> {
+    let clean = crate::splitter::strip_lean_comments(src_raw);
+    let clean_no_str = crate::splitter::strip_string_literals(&clean);
+    let mut ns_stack: Vec<(bool, String)> = Vec::new();
+    let mut decls: Vec<String> = Vec::new();
+    for line in clean_no_str.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("namespace ") {
+            let ns = rest.split_whitespace().next().unwrap_or("").trim();
+            if !ns.is_empty() {
+                ns_stack.push((true, ns.to_string()));
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("section") {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let sec = rest.split_whitespace().next().unwrap_or("").trim().to_string();
+                ns_stack.push((false, sec));
+                continue;
+            }
+        }
+        if t == "end" || t.starts_with("end ") {
+            let _ = ns_stack.pop();
+            continue;
+        }
+        // Strip leading attributes / modifiers (`@[...]`, `public`, `private`, `protected`, `partial`, `unsafe`, `noncomputable`, `scoped`, `local`).
+        let mut cur = t;
+        while cur.starts_with("@[") {
+            if let Some(idx) = cur.find(']') {
+                cur = cur[idx + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        loop {
+            let mut stripped_any = false;
+            for kw in [
+                "public ",
+                "private ",
+                "protected ",
+                "partial ",
+                "unsafe ",
+                "noncomputable ",
+                "scoped ",
+                "local ",
+                "meta ",
+            ] {
+                if let Some(r) = cur.strip_prefix(kw) {
+                    cur = r.trim_start();
+                    stripped_any = true;
+                }
+            }
+            if !stripped_any {
+                break;
+            }
+        }
+        for decl_kw in ["def ", "abbrev ", "opaque ", "axiom "] {
+            if let Some(after) = cur.strip_prefix(decl_kw) {
+                let raw_nm: String = after
+                    .trim_start()
+                    .chars()
+                    .take_while(|&c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '.' | '!' | '?'))
+                    .collect();
+                let raw_nm = raw_nm.trim_matches('.').to_string();
+                if !raw_nm.is_empty() {
+                    let ns_prefix: Vec<&str> = ns_stack
+                        .iter()
+                        .filter(|(is_ns, s)| *is_ns && !s.is_empty())
+                        .map(|(_, s)| s.as_str())
+                        .collect();
+                    let full = if ns_prefix.is_empty() {
+                        raw_nm
+                    } else {
+                        format!("{}.{}", ns_prefix.join("."), raw_nm)
+                    };
+                    if !decls.contains(&full) {
+                        decls.push(full);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    decls
+}
+
+fn split_twin_stem(short_name: &str) -> (String, Option<&'static str>) {
+    const TWIN_SUFFIXES: &[&str] = &[
+        "_unverified",
+        "Unverified",
+        "_legacy",
+        "Legacy",
+        "_fast",
+        "Fast",
+        "_slow",
+        "Slow",
+        "_impl",
+        "Impl",
+        "_spec",
+        "Spec",
+        "_old",
+        "Old",
+        "_new",
+        "New",
+        "_ref",
+        "Ref",
+        "_v1",
+        "V1",
+        "_v2",
+        "V2",
+    ];
+    for &suf in TWIN_SUFFIXES {
+        if let Some(stem) = short_name.strip_suffix(suf) {
+            if !stem.is_empty() && stem != "ctorIdx" {
+                return (stem.to_ascii_lowercase(), Some(suf));
+            }
+        }
+    }
+    (short_name.to_ascii_lowercase(), None)
+}
+
+fn detect_unbridged_twins(
+    rel_label: &str,
+    mod_name: &str,
+    src_raw: &str,
+    csimp_pairs: &[(String, String, String)],
+    equiv_bridges: &[(String, String, String)],
+) -> Vec<String> {
+    let decls = extract_audited_computational_decl_names(src_raw);
+    if decls.len() < 2 {
+        return Vec::new();
+    }
+    // Build symmetric + transitive equivalence graph over canonical & short names.
+    let mut adj: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut add_edge = |a: &str, b: &str| {
+        for x in [a.to_string(), a.rsplit('.').next().unwrap_or(a).to_string()] {
+            for y in [b.to_string(), b.rsplit('.').next().unwrap_or(b).to_string()] {
+                if !x.is_empty() && !y.is_empty() && x != y {
+                    adj.entry(x.clone()).or_default().push(y.clone());
+                    adj.entry(y).or_default().push(x.clone());
+                }
+            }
+        }
+    };
+    for (f, t, _) in csimp_pairs {
+        add_edge(f, t);
+    }
+    for (l, r, _) in equiv_bridges {
+        add_edge(l, r);
+    }
+    let are_bridged = |d1: &str, d2: &str| -> bool {
+        let candidates_1 = [
+            d1.to_string(),
+            format!("{mod_name}.{d1}"),
+            d1.rsplit('.').next().unwrap_or(d1).to_string(),
+        ];
+        let targets_2: std::collections::HashSet<String> = [
+            d2.to_string(),
+            format!("{mod_name}.{d2}"),
+            d2.rsplit('.').next().unwrap_or(d2).to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut stack: Vec<String> = candidates_1.into_iter().collect();
+        while let Some(cur) = stack.pop() {
+            if targets_2.contains(&cur) {
+                return true;
+            }
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(neigh) = adj.get(&cur) {
+                for nxt in neigh {
+                    if !visited.contains(nxt) {
+                        stack.push(nxt.clone());
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    let mut violations = Vec::new();
+    for i in 0..decls.len() {
+        for j in (i + 1)..decls.len() {
+            let d1 = &decls[i];
+            let d2 = &decls[j];
+            let ns1 = d1.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            let ns2 = d2.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            if ns1 != ns2 {
+                continue;
+            }
+            let s1 = d1.rsplit('.').next().unwrap_or(d1.as_str());
+            let s2 = d2.rsplit('.').next().unwrap_or(d2.as_str());
+            let (stem1, suf1) = split_twin_stem(s1);
+            let (stem2, suf2) = split_twin_stem(s2);
+            if stem1 == stem2 && (suf1.is_some() || suf2.is_some()) && !are_bridged(d1, d2) {
+                violations.push(format!(
+                    "[TurboLean.ProvedRuns] twins lint: disconnected sibling declarations `{d1}` and `{d2}` in `{rel_label}` lack an in-kernel equivalence theorem or `@[csimp]` bridge"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+struct ProvedRunsAuditOutcome {
+    module: Option<String>,
+    olean: Option<PathBuf>,
+    state: crate::c_abi::KernelAuditOleanState,
+    reader_ok: bool,
+    root_mode: String,
+    entry_roots: Vec<String>,
+    reachable_count: usize,
+    trusted_manifest_path: Option<PathBuf>,
+    trusted_pins_verified: usize,
+    violations: Vec<String>,
+    twins_violations: Vec<String>,
+    error: Option<String>,
+}
+
+impl ProvedRunsAuditOutcome {
+    fn unresolved(msg: impl Into<String>) -> Self {
+        Self {
+            module: None,
+            olean: None,
+            state: crate::c_abi::KernelAuditOleanState::Missing,
+            reader_ok: false,
+            root_mode: String::new(),
+            entry_roots: Vec::new(),
+            reachable_count: 0,
+            trusted_manifest_path: None,
+            trusted_pins_verified: 0,
+            violations: Vec::new(),
+            twins_violations: Vec::new(),
+            error: Some(msg.into()),
+        }
+    }
+
+    fn admitted(&self) -> bool {
+        matches!(self.state, crate::c_abi::KernelAuditOleanState::Fresh)
+            && self.reader_ok
+            && self.error.is_none()
+            && self.violations.is_empty()
+            && self.twins_violations.is_empty()
+    }
+
+    fn attach(&self, report: &mut serde_json::Value) {
+        let admitted = self.admitted();
+        let mut all_violations = self.violations.clone();
+        all_violations.extend(self.twins_violations.iter().cloned());
+        let mut ka = serde_json::json!({
+            "module": self.module,
+            "olean": self.olean.as_ref().map(|p| p.display().to_string()),
+            "olean_state": kernel_olean_state_label(self.state),
+            "reader_ok": self.reader_ok,
+            "expected_modules": 1,
+            "audited_modules": u32::from(self.reader_ok),
+            "violations": all_violations,
+            "admitted": admitted,
+        });
+        let mut pr = serde_json::json!({
+            "module": self.module,
+            "olean_state": kernel_olean_state_label(self.state),
+            "root_mode": self.root_mode,
+            "entry_roots": self.entry_roots,
+            "reachable_count": self.reachable_count,
+            "trusted_manifest": self.trusted_manifest_path.as_ref().map(|p| p.display().to_string()),
+            "trusted_pins_verified": self.trusted_pins_verified,
+            "violations": self.violations,
+            "twins_violations": self.twins_violations,
+            "admitted": admitted,
+        });
+        if let Some(e) = &self.error {
+            ka["error"] = serde_json::json!(e);
+            pr["error"] = serde_json::json!(e);
+        }
+        report["kernel_audit"] = ka;
+        report["kernel_violations"] = serde_json::json!(all_violations);
+        report["proved_runs"] = pr;
+        report["twins_violations"] = serde_json::json!(self.twins_violations);
+        if !admitted {
+            report["ok"] = serde_json::json!(false);
+        }
+    }
+}
+
+fn verify_one_workspace_spec_fresh(
+    spec: &crate::module_builder::DiscoveredModuleSpec,
+) -> std::result::Result<(), (crate::c_abi::KernelAuditOleanState, String)> {
+    use crate::c_abi::KernelAuditOleanState as S;
+    let src_raw = fs::read_to_string(&spec.src_path)
+        .map_err(|e| (S::Missing, format!("cannot read {}: {e}", spec.src_path.display())))?;
+    let rel_slash = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
+    let olean_path = spec.build_lib_lean_dir.join(format!("{rel_slash}.olean"));
+    if !olean_path.is_file() {
+        return Err((
+            S::Missing,
+            format!(
+                "compiled `.olean` not found for `{}`: run `turbo-lean build` or `lake build` first",
+                spec.module_name
+            ),
+        ));
+    }
+    let header = crate::module_builder::parse_header_info(&src_raw);
+    let needs_c = spec.emit_c_default || crate::module_builder::global_emit_c_enabled();
+    let check = |src_hash: bool| {
+        let verify = if src_hash {
+            crate::module_builder::verify_module_lake_sidecars_inner_opts_ext
+        } else {
+            crate::module_builder::verify_module_lake_sidecars_dep_hash_recomputed_ext
+        };
+        verify(
+            &olean_path,
+            needs_c.then_some(spec.build_ir_dir.as_path()),
+            &rel_slash,
+            &src_raw,
+            header.is_module,
+            needs_c,
+            src_hash,
+            src_hash,
+            !needs_c,
+        )
+    };
+    if let Err(e) = check(false) {
+        return Err((S::Tampered, format!("{e:#}")));
+    }
+    if let Err(e) = check(true) {
+        return Err((S::Stale, format!("{e:#}")));
+    }
+    Ok(())
+}
+
+fn proved_runs_audit_compiled_file(
+    file: &Path,
+    policy: &AuditSpecPolicyConfig,
+) -> ProvedRunsAuditOutcome {
+    use crate::c_abi::KernelAuditOleanState as S;
+    let Ok(src_raw) = fs::read_to_string(file) else {
+        return ProvedRunsAuditOutcome::unresolved(format!("cannot read {}", file.display()));
+    };
+    let root = crate::lake_build::find_project_root(file);
+    let cfg = match crate::module_builder::resolve_project_config(&root) {
+        Ok(c) => c,
+        Err(e) => {
+            return ProvedRunsAuditOutcome::unresolved(format!(
+                "no Lake project for {}: {e:#}",
+                file.display()
+            ))
+        }
+    };
+    let abs = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let Some((_, spec)) = crate::module_builder::resolve_lean_file_to_workspace_target(&cfg, &abs)
+    else {
+        return ProvedRunsAuditOutcome::unresolved(format!(
+            "{} is not a module of any Lake target",
+            file.display()
+        ));
+    };
+    let rel_slash = crate::module_builder::module_name_to_rel_slash(&spec.module_name);
+    let olean_path = spec.build_lib_lean_dir.join(format!("{rel_slash}.olean"));
+    let mut out = ProvedRunsAuditOutcome {
+        module: Some(spec.module_name.clone()),
+        olean: Some(olean_path),
+        state: S::Missing,
+        reader_ok: false,
+        root_mode: String::new(),
+        entry_roots: Vec::new(),
+        reachable_count: 0,
+        trusted_manifest_path: None,
+        trusted_pins_verified: 0,
+        violations: Vec::new(),
+        twins_violations: Vec::new(),
+        error: None,
+    };
+
+    if let Err((bad_state, msg)) = verify_one_workspace_spec_fresh(&spec) {
+        out.state = bad_state;
+        out.error = Some(msg);
+        return out;
+    }
+
+    // Build workspace module map (`module_name -> (WorkspaceModuleSpec, project_rel_posix_path)`)
+    // and verify freshness across all workspace dependencies in `spec.module_name`'s DAG closure
+    // so an uncompiled edit to an imported `FFI.lean` cannot desync from `TRUSTED.md`!
+    let all_specs = crate::module_builder::discover_all_package_module_specs(&cfg.root_pkg, true);
+    let canon_proj_root =
+        fs::canonicalize(&cfg.root_pkg.pkg_root).unwrap_or_else(|_| cfg.root_pkg.pkg_root.clone());
+    let mut mod_to_spec: std::collections::HashMap<String, crate::module_builder::DiscoveredModuleSpec> =
+        std::collections::HashMap::new();
+    let mut mod_to_rel_file: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut cert_mods: Vec<String> = Vec::new();
+    for ws_spec in all_specs {
+        let canon_src = fs::canonicalize(&ws_spec.src_path).unwrap_or_else(|_| ws_spec.src_path.clone());
+        if let Ok(rel) = canon_src.strip_prefix(&canon_proj_root) {
+            let rel_posix = rel.to_string_lossy().replace('\\', "/");
+            if rel_posix.starts_with("certs/")
+                || rel_posix.contains("/certs/")
+                || rel_posix.starts_with("Certs/")
+                || rel_posix.contains("/Certs/")
+            {
+                if ws_spec
+                    .build_lib_lean_dir
+                    .join(format!(
+                        "{}.olean",
+                        crate::module_builder::module_name_to_rel_slash(&ws_spec.module_name)
+                    ))
+                    .is_file()
+                    && !cert_mods.contains(&ws_spec.module_name)
+                {
+                    cert_mods.push(ws_spec.module_name.clone());
+                }
+            }
+            mod_to_rel_file.insert(ws_spec.module_name.clone(), rel_posix);
+        }
+        mod_to_spec.insert(ws_spec.module_name.clone(), ws_spec);
+    }
+
+    // Walk workspace import closure from `spec.module_name` (+ built `cert_mods`) and verify every
+    // workspace `.olean` in the cone is fresh against its current `.lean` source on disk.
+    let mut cone_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut cone_stack: Vec<String> = vec![spec.module_name.clone()];
+    cone_stack.extend(cert_mods.iter().cloned());
+    while let Some(cur_mod) = cone_stack.pop() {
+        if !cone_seen.insert(cur_mod.clone()) {
+            continue;
+        }
+        if let Some(ws_spec) = mod_to_spec.get(&cur_mod) {
+            if let Err((bad_state, msg)) = verify_one_workspace_spec_fresh(ws_spec) {
+                out.state = bad_state;
+                out.error = Some(msg);
+                return out;
+            }
+            if let Ok(s) = fs::read_to_string(&ws_spec.src_path) {
+                let hdr = crate::module_builder::parse_header_info(&s);
+                for imp in hdr.imports {
+                    if mod_to_spec.contains_key(&imp) && !cone_seen.contains(&imp) {
+                        cone_stack.push(imp);
+                    }
+                }
+            }
+        }
+    }
+
+    out.state = S::Fresh;
+    let store = match crate::db::TurboStore::open(None) {
+        Ok(s) => s,
+        Err(e) => {
+            out.error = Some(format!("cannot open turbo-lean store: {e:#}"));
+            return out;
+        }
+    };
+    let (lean_path_env, _) = crate::module_builder::build_lean_search_path(&cfg, false);
+    let reply = match crate::zygote::read_proved_runs_kernel_audit_reply(
+        &store,
+        &cfg,
+        std::slice::from_ref(&spec.module_name),
+        &cert_mods,
+        &lean_path_env,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            out.error = Some(format!("{e:#}"));
+            return out;
+        }
+    };
+
+    out.reader_ok = true;
+    out.root_mode = reply.root_mode.clone();
+    out.entry_roots = reply.entry_roots.clone();
+    out.reachable_count = reply.reachable_count;
+    out.violations.extend(reply.unwaiverable_violations.clone());
+
+    // Resolve and verify line-locked `TRUSTED.md` manifest when present or explicitly configured.
+    let resolved_manifest: Option<(PathBuf, bool)> = match &policy.trusted_manifest {
+        Some(explicit) => {
+            let p = if explicit.is_absolute() {
+                explicit.clone()
+            } else if let Some(ref cfg_root) = policy.config_root {
+                cfg_root.join(explicit)
+            } else {
+                canon_proj_root.join(explicit)
+            };
+            Some((p, true))
+        }
+        None => {
+            let default_md = canon_proj_root.join("TRUSTED.md");
+            default_md.exists().then_some((default_md, false))
+        }
+    };
+    let valid_pins = if let Some((manifest_path, _)) = resolved_manifest {
+        out.trusted_manifest_path = Some(manifest_path.clone());
+        let (pins, pin_violations) =
+            parse_and_verify_trusted_manifest(&canon_proj_root, &manifest_path);
+        out.trusted_pins_verified = pins.len();
+        out.violations.extend(pin_violations);
+        pins
+    } else {
+        Vec::new()
+    };
+
+    for b in &reply.trust_bypasses {
+        let expected_rel = mod_to_rel_file.get(&b.module).map(String::as_str);
+        let short_user = b
+            .user_decl
+            .rsplit('.')
+            .next()
+            .unwrap_or(b.user_decl.as_str());
+        let matched = valid_pins.iter().any(|pin| {
+            if pin.kind != b.kind {
+                return false;
+            }
+            if let Some(exp_rel) = expected_rel {
+                if pin.rel_file != exp_rel {
+                    return false;
+                }
+            }
+            let name_ok = pin.decl == b.user_decl
+                || pin.decl == b.decl
+                || pin.decl == format!("{}.{}", b.module, b.user_decl)
+                || (expected_rel == Some(pin.rel_file.as_str()) && pin.decl == short_user);
+            if !name_ok {
+                return false;
+            }
+            if b.line > 0 && !(pin.start_line <= b.line && b.line <= pin.end_line) {
+                return false;
+            }
+            true
+        });
+        if !matched {
+            let loc_hint = match (expected_rel, b.line) {
+                (Some(r), ln) if ln > 0 => format!(" at `{r}:L{ln}`"),
+                (Some(r), _) => format!(" in `{r}`"),
+                _ => format!(" in module `{}`", b.module),
+            };
+            let detail_suffix = if b.detail.is_empty() {
+                String::new()
+            } else {
+                format!(" (`{}`)", b.detail)
+            };
+            out.violations.push(format!(
+                "[TurboLean.ProvedRuns] unapproved reachable `{}` bypass `{}`{}{}: add a line-locked pin in TRUSTED.md",
+                b.kind, b.user_decl, detail_suffix, loc_hint
+            ));
+        }
+    }
+
+    let rel_label = mod_to_rel_file
+        .get(&spec.module_name)
+        .cloned()
+        .unwrap_or_else(|| file.display().to_string());
+    out.twins_violations = detect_unbridged_twins(
+        &rel_label,
+        &spec.module_name,
+        &src_raw,
+        &reply.csimp_pairs,
+        &reply.equiv_bridges,
+    );
+
     out
 }
 
@@ -4531,6 +5359,14 @@ fn aggregate_audit_spec_reports(
     let mut kernel_files = 0usize;
     let mut kernel_rejected = 0usize;
     let mut kernel_violations: Vec<serde_json::Value> = Vec::new();
+    let mut proved_runs_files = 0usize;
+    let mut proved_runs_rejected = 0usize;
+    let mut proved_runs_root_mode = String::new();
+    let mut proved_runs_entry_roots: Vec<serde_json::Value> = Vec::new();
+    let mut proved_runs_reachable_max = 0usize;
+    let mut proved_runs_pins_max = 0usize;
+    let mut proved_runs_violations: Vec<serde_json::Value> = Vec::new();
+    let mut twins_violations: Vec<serde_json::Value> = Vec::new();
 
     let has_decl_filter = decl_filter.is_some_and(|df| !df.trim().is_empty());
     let mut any_report_error = false;
@@ -4563,6 +5399,38 @@ fn aggregate_audit_spec_reports(
             }
             if let Some(arr) = rep["kernel_violations"].as_array() {
                 kernel_violations.extend(arr.iter().cloned());
+            }
+        }
+        if let Some(pr) = rep.get("proved_runs") {
+            proved_runs_files += 1;
+            if pr["admitted"].as_bool() != Some(true) {
+                proved_runs_rejected += 1;
+            }
+            if let Some(rm) = pr["root_mode"].as_str() {
+                if proved_runs_root_mode.is_empty() || rm == "entrypoints" {
+                    proved_runs_root_mode = rm.to_string();
+                }
+            }
+            if let Some(roots) = pr["entry_roots"].as_array() {
+                for r in roots {
+                    if !proved_runs_entry_roots.contains(r) {
+                        proved_runs_entry_roots.push(r.clone());
+                    }
+                }
+            }
+            proved_runs_reachable_max = proved_runs_reachable_max
+                .max(pr["reachable_count"].as_u64().unwrap_or(0) as usize);
+            proved_runs_pins_max = proved_runs_pins_max
+                .max(pr["trusted_pins_verified"].as_u64().unwrap_or(0) as usize);
+            if let Some(pv) = pr["violations"].as_array() {
+                for v in pv {
+                    if !proved_runs_violations.contains(v) {
+                        proved_runs_violations.push(v.clone());
+                    }
+                }
+            }
+            if let Some(arr) = rep["twins_violations"].as_array() {
+                twins_violations.extend(arr.iter().cloned());
             }
         }
         total_specs_audited += rep["total_specs_audited"].as_u64().unwrap_or(0) as usize;
@@ -4615,6 +5483,8 @@ fn aggregate_audit_spec_reports(
     let tier1_clean = !any_report_error
         && !batch_decl_missing
         && kernel_rejected == 0
+        && proved_runs_rejected == 0
+        && twins_violations.is_empty()
         && vacuous_specs == 0
         && trivial_specs == 0
         && shadowed_constants.is_empty()
@@ -4691,6 +5561,21 @@ fn aggregate_audit_spec_reports(
             "rejected": kernel_rejected,
         });
         out["kernel_violations"] = serde_json::json!(kernel_violations);
+    }
+    if proved_runs_files > 0 {
+        out["proved_runs"] = serde_json::json!({
+            "files": proved_runs_files,
+            "admitted_files": proved_runs_files - proved_runs_rejected,
+            "rejected_files": proved_runs_rejected,
+            "root_mode": proved_runs_root_mode,
+            "entry_roots": proved_runs_entry_roots,
+            "reachable_count": proved_runs_reachable_max,
+            "trusted_pins_verified": proved_runs_pins_max,
+            "violations": proved_runs_violations,
+            "twins_violations": twins_violations,
+            "admitted": proved_runs_rejected == 0 && twins_violations.is_empty(),
+        });
+        out["twins_violations"] = serde_json::json!(twins_violations);
     }
     out
 }
@@ -4801,7 +5686,7 @@ fn audit_spec_files_resolving_per_target(
     forbid_decl_kinds: &[String],
     kernel_override: bool,
 ) -> serde_json::Value {
-    audit_spec_files_resolving_per_target_in_project(
+    audit_spec_files_resolving_per_target_in_project_ext(
         files,
         decl_filter,
         None,
@@ -4810,9 +5695,12 @@ fn audit_spec_files_resolving_per_target(
         forbid_namespaces,
         forbid_decl_kinds,
         kernel_override,
+        false,
+        None,
     )
 }
 
+#[allow(dead_code)]
 fn audit_spec_files_resolving_per_target_in_project(
     files: &[PathBuf],
     decl_filter: Option<&str>,
@@ -4822,6 +5710,33 @@ fn audit_spec_files_resolving_per_target_in_project(
     forbid_namespaces: &[String],
     forbid_decl_kinds: &[String],
     kernel_override: bool,
+) -> serde_json::Value {
+    audit_spec_files_resolving_per_target_in_project_ext(
+        files,
+        decl_filter,
+        project_dir,
+        policy_override,
+        config_override,
+        forbid_namespaces,
+        forbid_decl_kinds,
+        kernel_override,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audit_spec_files_resolving_per_target_in_project_ext(
+    files: &[PathBuf],
+    decl_filter: Option<&str>,
+    project_dir: Option<&Path>,
+    policy_override: Option<&str>,
+    config_override: Option<&Path>,
+    forbid_namespaces: &[String],
+    forbid_decl_kinds: &[String],
+    kernel_override: bool,
+    proved_runs_override: bool,
+    trusted_manifest_override: Option<&Path>,
 ) -> serde_json::Value {
     run_audit_spec_batch_with(files, decl_filter, policy_override, |f, expand_umbrella| {
         match AuditSpecPolicyConfig::try_load_for_target_with_project_dir(
@@ -4833,7 +5748,11 @@ fn audit_spec_files_resolving_per_target_in_project(
             forbid_decl_kinds,
         ) {
             Ok(mut pol) => {
-                pol.kernel |= kernel_override;
+                pol.kernel |= kernel_override || proved_runs_override;
+                pol.proved_runs |= proved_runs_override;
+                if let Some(tm) = trusted_manifest_override {
+                    pol.trusted_manifest = Some(tm.to_path_buf());
+                }
                 audit_spec_file_or_source_with_policy_inner(
                     f,
                     None,
@@ -4947,6 +5866,35 @@ pub fn run_audit_spec_command_with_options(
     require_nonempty: bool,
     kernel: bool,
 ) -> Result<()> {
+    run_audit_spec_command_with_proved_runs(
+        files,
+        decl_filter,
+        json_mode,
+        policy_override,
+        config_override,
+        forbid_namespaces,
+        forbid_decl_kinds,
+        require_nonempty,
+        kernel,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_audit_spec_command_with_proved_runs(
+    files: &[PathBuf],
+    decl_filter: Option<&str>,
+    json_mode: bool,
+    policy_override: Option<&str>,
+    config_override: Option<&Path>,
+    forbid_namespaces: &[String],
+    forbid_decl_kinds: &[String],
+    require_nonempty: bool,
+    kernel: bool,
+    proved_runs: bool,
+    trusted_manifest: Option<&Path>,
+) -> Result<()> {
     if files.is_empty() {
         let msg = "No files provided to audit-spec";
         if json_mode {
@@ -4979,14 +5927,17 @@ pub fn run_audit_spec_command_with_options(
         }
     }
     let first_file = &files[0];
-    let mut report = audit_spec_files_resolving_per_target(
+    let mut report = audit_spec_files_resolving_per_target_in_project_ext(
         files,
         decl_filter,
+        None,
         policy_override,
         config_override,
         forbid_namespaces,
         forbid_decl_kinds,
         kernel,
+        proved_runs,
+        trusted_manifest,
     );
     apply_require_nonempty_to_audit_report(&mut report, require_nonempty);
     let ok_flag = report["ok"].as_bool() == Some(true);

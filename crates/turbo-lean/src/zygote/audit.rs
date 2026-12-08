@@ -46,6 +46,41 @@ pub(crate) struct DumpModuleCsimpReply {
     pub module_imports: std::collections::BTreeMap<String, Vec<String>>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProvedRunsTrustBypassEntry {
+    pub module: String,
+    pub decl: String,
+    pub user_decl: String,
+    pub kind: String,
+    #[serde(default)]
+    pub line: usize,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct ProvedRunsAuditReply {
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub audited: Vec<String>,
+    #[serde(default)]
+    pub root_mode: String,
+    #[serde(default)]
+    pub entry_roots: Vec<String>,
+    #[serde(default)]
+    pub reachable_count: usize,
+    #[serde(default)]
+    pub unwaiverable_violations: Vec<String>,
+    #[serde(default)]
+    pub trust_bypasses: Vec<ProvedRunsTrustBypassEntry>,
+    #[serde(default)]
+    pub csimp_pairs: Vec<(String, String, String)>,
+    #[serde(default)]
+    pub equiv_bridges: Vec<(String, String, String)>,
+}
+
 /// Verify that every expected `(decl_name, expected_kernel_type_hash)` pair was elaborated in the
 /// kernel environment (matching exact declaration name or namespace-scoped `_turbo_verify_<n>_`
 /// fast-verify wrapper) AND its canonical `statement-v1` kernel type hash matches `expected_hash`.
@@ -534,6 +569,8 @@ const KERNEL_AUDIT_CLEARED_ALLOW_ENVS: &[&str] = &[
     "TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG",
     "TURBO_LEAN_TRUSTED_PURE_ELAB",
     "TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG",
+    "TURBO_LEAN_ALLOW_MACRO_CMD",
+    "TURBO_LEAN_ALLOW_MACRO_CMD_FROM_CONFIG",
 ];
 
 /// Strictly validate a single-module `--audit-modules` subprocess reply for `audit-spec --kernel`.
@@ -665,6 +702,94 @@ pub(crate) fn read_module_kernel_audit_reply(
     .context("Failed to execute in-kernel `.olean` auditor (`--audit-modules`)")?;
     ensure_live_closure_matches_snapshot(&snap, "audit_spec_kernel_after")?;
     parse_module_kernel_audit_reply(&out, mod_name)
+}
+
+/// Execute `--proved-runs-audit` inside a sealed `0o500` `.olean` closure snapshot for
+/// `audit-spec --kernel --proved-runs`, returning the structured executable-reachability,
+/// trust-boundary, `@[csimp]`, and in-kernel equivalence-bridge report.
+pub(crate) fn read_proved_runs_kernel_audit_reply(
+    store: &TurboStore,
+    cfg: &crate::module_builder::ProjectConfig,
+    mod_names: &[String],
+    cert_mods: &[String],
+    lean_path_env: &str,
+) -> Result<ProvedRunsAuditReply> {
+    anyhow::ensure!(
+        !mod_names.is_empty() && mod_names.iter().all(|m| !m.trim().is_empty()),
+        "In-kernel `--proved-runs-audit` received empty module list: fail-closed"
+    );
+    let mut closure_mods: Vec<String> = mod_names.to_vec();
+    for cm in cert_mods {
+        if !cm.trim().is_empty() && !closure_mods.contains(cm) {
+            closure_mods.push(cm.clone());
+        }
+    }
+    let snap = materialize_bound_audit_closure(cfg, &closure_mods, lean_path_env)?;
+    let (snap_lp, _) = ensure_bound_audit_closure(&snap, "proved_runs_audit_before")?;
+    let pinned_fd = snapshot_pinned_dir_raw_fd(&snap);
+    let lp = snapshot_parent_search_path(&snap).unwrap_or(snap_lp);
+    let (mut cmd, timeout) = kernel_reader_command(&store.root, cfg, &lp, &[], false)?;
+    for key in KERNEL_AUDIT_CLEARED_ALLOW_ENVS {
+        cmd.env_remove(key);
+    }
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("TURBO_LEAN_ALLOWED_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.arg("--proved-runs-audit");
+    for cm in cert_mods {
+        if !cm.trim().is_empty() {
+            cmd.arg(format!("--cert-mod={}", cm.trim()));
+        }
+    }
+    for m in &closure_mods {
+        cmd.arg(m);
+    }
+    let out = crate::module_builder::run_command_with_timeout_pinned_fd(
+        &mut cmd, timeout, false, pinned_fd,
+    )
+    .context("Failed to execute in-kernel `.olean` auditor (`--proved-runs-audit`)")?;
+    ensure_live_closure_matches_snapshot(&snap, "proved_runs_audit_after")?;
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let stderr_str = String::from_utf8_lossy(&out.stderr);
+    let non_empty_lines: Vec<&str> = stdout_str
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty_lines.len() != 1 {
+        anyhow::bail!(
+            "In-kernel `--proved-runs-audit` produced {} non-empty stdout lines (expected 1 JSON object, exit={}):\nstdout: {}\nstderr: {}",
+            non_empty_lines.len(),
+            out.status,
+            stdout_str.trim(),
+            stderr_str.trim()
+        );
+    }
+    let reply: ProvedRunsAuditReply = serde_json::from_str(non_empty_lines[0]).map_err(|e| {
+        anyhow::anyhow!(
+            "Malformed `--proved-runs-audit` JSON reply (exit={}, {e}):\nstdout: {}\nstderr: {}",
+            out.status,
+            stdout_str.trim(),
+            stderr_str.trim()
+        )
+    })?;
+    if !reply.ok || !out.status.success() {
+        let err_detail = reply
+            .error
+            .unwrap_or_else(|| format!("exit={}, stderr={}", out.status, stderr_str.trim()));
+        anyhow::bail!("In-kernel `--proved-runs-audit` failed: {err_detail}");
+    }
+    if reply.audited != closure_mods {
+        anyhow::bail!(
+            "In-kernel `--proved-runs-audit` audited {:?} did not match requested {:?}",
+            reply.audited,
+            closure_mods
+        );
+    }
+    Ok(reply)
 }
 
 pub(crate) fn audit_compiled_modules_with_zygote(

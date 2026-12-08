@@ -2175,6 +2175,17 @@ pub fn execute_mcp_audit_spec(
     decl: Option<&str>,
     project_dir: Option<&Path>,
 ) -> serde_json::Value {
+    execute_mcp_audit_spec_with_options(file, decl, project_dir, false, false, None)
+}
+
+pub fn execute_mcp_audit_spec_with_options(
+    file: &Path,
+    decl: Option<&str>,
+    project_dir: Option<&Path>,
+    kernel: bool,
+    proved_runs: bool,
+    trusted_manifest: Option<&Path>,
+) -> serde_json::Value {
     let t0 = Instant::now();
     // Decl-only calls with a per-request workspace must forward `project_dir`: resolve the
     // target through the project's spec surface (per-target resolution + project policy),
@@ -2229,11 +2240,14 @@ pub fn execute_mcp_audit_spec(
             "ms": elapsed_ms,
         });
     }
-    let val = crate::fast_check::audit_spec_file_or_source_in_project(
+    let val = crate::fast_check::audit_spec_file_or_source_in_project_with_proved_runs(
         &resolved_file,
         None,
         decl,
         project_dir,
+        kernel,
+        proved_runs,
+        trusted_manifest,
     );
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
     record_agent_call_telemetry(AgentCallTelemetry {
@@ -4242,7 +4256,7 @@ pub fn mcp_tools_list_value() -> serde_json::Value {
             mcp_tool_schema("turbo_auto_close", "Race a curated parallel closer portfolio (rfl, simp, omega, grind, decide, bv_omega, simp_all, etc.) over CoW-forked Zygote workers under the unified RAM budget (<=4 forks), enforcing 0 sorryAx / 0 native_decide / 0 ofReduceNat / 0 trustCompiler / 0 custom axioms and strict progress re-verification.", json!({"file":{"type":"string"},"decl":{"type":"string"},"goal":{"type":"string"},"portfolio":{"type":"string","enum":["default","fast","arithmetic","deep","mathlib"],"default":"default"},"max_candidates":{"type":"integer","minimum":1,"maximum":16},"apply_winner":{"type":"boolean","default":false},"timeout_ms":{"type":"integer","minimum":1,"maximum":300000}}), &["file", "decl"]),
             mcp_tool_schema("turbo_diagnose_file", "Diagnose all sorry and failing declarations in a Lean file in one parallel CoW-forked batch call. Diagnostic-only: always returns verified=false and never writes to CAS or verified-shard caches.", json!({"file":{"type":"string"},"only_sorry":{"type":"boolean","default":false},"include_passing":{"type":"boolean","default":false},"max_decls":{"type":"integer","default":64},"timeout_ms":{"type":"integer"}}), &["file"]),
             mcp_tool_schema("turbo_fast_check", "Local multi-core CPU single-theorem or batch counterexample search with Lean-kernel witness re-certification (0 false positives).", json!({"file":{"type":"string"},"decl":{"type":"string"},"stmt_src":{"type":"string"},"items":{"type":"array"},"backend":{"type":"string","default":"cpu"},"compact":{"type":"boolean","default":true}}), &[]),
-            mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing) & Tier 2 (unused private decls, horizontal packing) specification audit on a Lean file or declaration in < 1 ms.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false}}), &["file"]),
+            mcp_tool_schema("turbo_audit_spec", "Run Tier 1 (vacuity, tautology, constant shadowing), Tier 2 (unused private decls, horizontal packing), and optional `--kernel --proved-runs` executable reachability + `twins` lint + line-locked `TRUSTED.md` specification audit.", json!({"file":{"type":"string"},"decl":{"type":"string"},"require_nonempty":{"type":"boolean","default":false},"kernel":{"type":"boolean","default":false},"proved_runs":{"type":"boolean","default":false},"trusted_manifest":{"type":"string"}}), &["file"]),
             mcp_tool_schema("turbo_pr_verify", "Git-aware incremental PR verifier: diffs against `--base` and verifies modified theorem proofs in isolation.", json!({"project_dir":{"type":"string","default":"."},"base":{"type":"string","default":"HEAD"},"mode":{"type":"string","default":"trusted"},"disallow_statement_changes":{"type":"boolean","default":false},"exclude":{"type":"array","items":{"type":"string"}}}), &[]),
             mcp_tool_schema("turbo_agent_analytics", "Read or reset the shared `/dev/shm` multi-agent telemetry, token-savings, and declaration bottleneck ledger.", json!({"reset":{"type":"boolean","default":false}}), &[]),
             mcp_tool_schema("pool.attach", "Attach a git worktree to the shared-RAM Copy-on-Write Zygote pool, warming one shared base worker per (toolchain_policy, base_label) and pre-forking a CoW child.", json!({"worktree":{"type":"string"},"lean_path":{"type":"string"}}), &["worktree"]),
@@ -4543,11 +4557,32 @@ pub fn handle_mcp_jsonrpc_request(
                         .get("require_nonempty")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let kernel = args
+                        .get("kernel")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let proved_runs = args
+                        .get("proved_runs")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let trusted_manifest = args
+                        .get("trusted_manifest")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from);
                     let mut res = if std::env::var_os("TURBO_LEAN_DAEMON").is_some() {
                         invoke_mcp_fast_check_isolated(req, Some(file_str), project_dir, cache_dir)
                             .unwrap_or_else(|| serde_json::json!({"ok": false, "status": "error", "error": "Audit subprocess unavailable"}))
                     } else {
-                        execute_mcp_audit_spec(Path::new(file_str), decl, project_dir)
+                        execute_mcp_audit_spec_with_options(
+                            Path::new(file_str),
+                            decl,
+                            project_dir,
+                            kernel,
+                            proved_runs,
+                            trusted_manifest.as_deref(),
+                        )
                     };
                     crate::fast_check::apply_require_nonempty_to_audit_report(
                         &mut res,
@@ -4555,7 +4590,7 @@ pub fn handle_mcp_jsonrpc_request(
                     );
                     let err = res.get("status").and_then(|v| v.as_str()) == Some("error")
                         || res.get("verdict").and_then(|v| v.as_str()) == Some("error")
-                        || (require_nonempty
+                        || ((require_nonempty || kernel || proved_runs)
                             && res.get("ok").and_then(|v| v.as_bool()) == Some(false));
                     (res, err)
                 }

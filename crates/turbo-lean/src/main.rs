@@ -466,6 +466,15 @@ enum Commands {
         /// fail closed when the `.olean` is missing, stale or tampered
         #[arg(long)]
         kernel: bool,
+        /// Enforce `--proved-runs` executable reachability from `main`/`@[export]`/`certs/`
+        /// across `@[csimp]`, `@[implemented_by]`, and compiled LCNF/IR, plus the `twins`
+        /// anti-legacy lint and line-locked `TRUSTED.md` gate (implies `--kernel`)
+        #[arg(long)]
+        proved_runs: bool,
+        /// Explicit path to a line-locked `TRUSTED.md` waiver manifest for `--proved-runs`
+        /// (defaults to `<project_root>/TRUSTED.md` when present)
+        #[arg(long)]
+        trusted_manifest: Option<PathBuf>,
     },
     #[command(
         about = "Source-level human spec card: contract surface, syntactic refs, hygiene, and audit witnesses"
@@ -1422,9 +1431,11 @@ fn run(cli: Cli) -> Result<()> {
         ref forbid_decl_kinds,
         require_nonempty,
         kernel,
+        proved_runs,
+        ref trusted_manifest,
     } = cli.command
     {
-        return fast_check::run_audit_spec_command_with_options(
+        return fast_check::run_audit_spec_command_with_proved_runs(
             files,
             decl.as_deref(),
             cli.json,
@@ -1434,6 +1445,8 @@ fn run(cli: Cli) -> Result<()> {
             forbid_decl_kinds,
             require_nonempty,
             kernel,
+            proved_runs,
+            trusted_manifest.as_deref(),
         );
     }
     if let Commands::SpecCard {
@@ -2312,7 +2325,9 @@ fn run(cli: Cli) -> Result<()> {
             forbid_decl_kinds,
             require_nonempty,
             kernel,
-        } => fast_check::run_audit_spec_command_with_options(
+            proved_runs,
+            trusted_manifest,
+        } => fast_check::run_audit_spec_command_with_proved_runs(
             &files,
             decl.as_deref(),
             cli.json,
@@ -2322,6 +2337,8 @@ fn run(cli: Cli) -> Result<()> {
             &forbid_decl_kinds,
             require_nonempty,
             kernel,
+            proved_runs,
+            trusted_manifest.as_deref(),
         ),
 
         Commands::SpecCard {

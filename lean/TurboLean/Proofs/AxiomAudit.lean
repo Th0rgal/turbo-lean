@@ -1,8 +1,10 @@
 import Lean
 import TurboLean.ConLeche
 import TurboLean.ElabAudit
+import TurboLean.ProvedRuns
 import TurboLean.FastCheckCore
 import TurboLean.Proofs.KernelElabProofs
+import TurboLean.Proofs.ProvedRunsProofs
 
 /-
   TurboLean.Proofs.AxiomAudit:
@@ -54,9 +56,22 @@ def auditedTheoremNames : List Name :=
   , ``TurboLean.Proofs.header_pin_prevents_statement_spoofing_bridge
   , ``TurboLean.Proofs.cas_proof_replay_sound_bridge
   , ``TurboLean.FastCheckCore.certifyCounterexample_no_false_positive
+  , ``TurboLean.ProvedRuns.execReachable_mem_certificate
+  , ``TurboLean.ProvedRuns.verifyProvedRunsCertificate_sound
+  , ``TurboLean.ProvedRuns.pinMatchesDecl_rejects_line_or_hash_drift
+  , ``TurboLean.ProvedRuns.mutant_ignore_csimp_killed
+  , ``TurboLean.ProvedRuns.mutant_ignore_lcnf_impl_killed
+  , ``TurboLean.ProvedRuns.mutant_unlocked_pin_killed
+  , ``TurboLean.ProvedRuns.mutant_ignore_twins_killed
+  , ``TurboLean.Proofs.provedRuns_certificate_sound_bridge
+  , ``TurboLean.Proofs.provedRuns_line_lock_rejects_drift_bridge
+  , ``TurboLean.Proofs.provedRuns_mutant_ignore_csimp_killed_bridge
+  , ``TurboLean.Proofs.provedRuns_mutant_ignore_lcnf_impl_killed_bridge
+  , ``TurboLean.Proofs.provedRuns_mutant_unlocked_pin_killed_bridge
+  , ``TurboLean.Proofs.provedRuns_mutant_ignore_twins_killed_bridge
   ]
 
-#guard auditedTheoremNames.length == 26
+#guard auditedTheoremNames.length == 39
 #guard auditedTheoremNames.eraseDups.length == auditedTheoremNames.length
 
 /-- Per-theorem transitive axiom audit result from `Lean.collectAxioms`. -/
@@ -122,7 +137,7 @@ elab "#verify_turbo_lean_axioms" : command => do
 #verify_turbo_lean_axioms
 
 #guard verifiedAxiomAuditReport.passed == true
-#guard verifiedAxiomAuditReport.theoremsAudited == 26
+#guard verifiedAxiomAuditReport.theoremsAudited == 39
 #guard verifiedAxiomAuditReport.forbiddenAxiomsFound.isEmpty
 
 end TurboLean.Proofs
