@@ -1088,11 +1088,9 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
 /// (`ModuleData` root object), enabling transitive dependency discovery even when `.lean`
 /// sources or `.trace` sidecars are absent.
 pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bool)> {
-    if bytes.len() < 96 || &bytes[0..5] != b"olean" || bytes[5] != 2 {
-        return None;
-    }
+    let root_ptr_off = olean_root_ptr_offset(bytes)?;
     let base_addr = read_le_u64_at(bytes, 80)?;
-    let root_ptr = read_le_u64_at(bytes, 88)?;
+    let root_ptr = read_le_u64_at(bytes, root_ptr_off)?;
     if (root_ptr & 1) != 0 || root_ptr < base_addr {
         return None;
     }
@@ -1484,10 +1482,24 @@ pub(crate) const FLEET_SYSTEM_ELAN_ROOTS: [&str; 7] = [
     "/opt/orb/elan",
 ];
 
+/// Offset of the `.olean` root object pointer for the header layout version in `bytes[5]`:
+/// v2 (Lean <= 4.36) stores it at 88..96; v4 (Lean 4.37+) inserts an 8-byte region-size field
+/// at 88..96 and stores it at 96..104. The magic, version string (7..40), githash (40..80), and
+/// `base_addr` (80..88) are shared. Any other version (including v3 `allowClosures` regions)
+/// fails closed with `None`. Callers bounds-check the pointer read itself.
+pub(crate) fn olean_root_ptr_offset(bytes: &[u8]) -> Option<usize> {
+    match (bytes.get(0..5)?, bytes.get(5)?) {
+        (b"olean", 2) => Some(88),
+        (b"olean", 4) => Some(96),
+        _ => None,
+    }
+}
+
 pub(crate) fn parse_olean_header_version_and_githash(bytes: &[u8]) -> Option<(String, String)> {
-    if bytes.len() < 80 || &bytes[0..5] != b"olean" || bytes[5] != 2 {
+    if bytes.len() < 80 {
         return None;
     }
+    olean_root_ptr_offset(bytes)?;
     let gh_bytes = &bytes[40..80];
     if !gh_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -1535,7 +1547,8 @@ pub(crate) fn read_olean_header_version_and_githash_confined(
     read_olean_header_version_and_githash(&cur)
 }
 
-pub(crate) fn read_olean_header_version_and_githash(path: &Path) -> Option<(String, String)> {
+/// The first 80 header bytes of a regular (non-symlink) `.olean` file.
+fn read_olean_header_prefix(path: &Path) -> Option<[u8; 80]> {
     use std::io::Read;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -1550,7 +1563,11 @@ pub(crate) fn read_olean_header_version_and_githash(path: &Path) -> Option<(Stri
     }
     let mut hdr = [0u8; 80];
     f.read_exact(&mut hdr).ok()?;
-    parse_olean_header_version_and_githash(&hdr)
+    Some(hdr)
+}
+
+pub(crate) fn read_olean_header_version_and_githash(path: &Path) -> Option<(String, String)> {
+    parse_olean_header_version_and_githash(&read_olean_header_prefix(path)?)
 }
 
 pub(super) fn find_project_olean_header_with<F>(
@@ -1600,10 +1617,21 @@ where
             {
                 continue;
             }
-            if let Some((ver, gh)) = read_olean_header_version_and_githash(p) {
-                if pred(&gh) {
-                    return Some((p.to_path_buf(), ver, gh));
+            let Some(hdr) = read_olean_header_prefix(p) else {
+                continue;
+            };
+            // A full `olean`-magic header in a layout this build cannot parse (e.g. a future
+            // format version) is reported with an empty githash so the skew gate fails closed
+            // instead of skipping it.
+            let (ver, gh) = match parse_olean_header_version_and_githash(&hdr) {
+                Some(parsed) => parsed,
+                None if hdr.starts_with(b"olean") => {
+                    (format!("<unsupported .olean format v{}>", hdr[5]), String::new())
                 }
+                None => continue,
+            };
+            if pred(&gh) {
+                return Some((p.to_path_buf(), ver, gh));
             }
         }
     }
@@ -3612,6 +3640,7 @@ pub(super) fn parse_lakefile_toml_inner(
         LeanExe(usize),
         LeanExeOptions(usize, Vec<String>),
         ExternLib(usize),
+        CacheService,
     }
     let mut section = Section::Top;
     // Lake TOML `KeyTy` state (`Lake/Toml/Elab/Expression.lean`): redefining a key, or using a
@@ -3808,6 +3837,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     .map_err(|e| key_err(line_no, e))?;
                 match sec_segs.as_slice() {
                     [head] if head == "require" => section = Section::Require,
+                    [head] if head == "cache_service" => section = Section::CacheService,
                     [head] if head == "lean_lib" => {
                         let lib_idx = pkg.libs.len();
                         pkg.libs.push(LeanLibConfig {
@@ -4254,6 +4284,18 @@ pub(super) fn parse_lakefile_toml_inner(
                     )?,
                 }
             }
+            // Lake 4.37+ `[[cache_service]]` (`CacheService.decodeTomlCore`): only declares a
+            // remote artifact service, so it is passive. Lake downloads from it only for a package
+            // whose `downloadCacheService` names it, and that field stays unsupported (fail-closed).
+            Section::CacheService => match key {
+                "name" | "kind" | "type" | "apiEndpoint" | "artifactEndpoint"
+                | "revisionEndpoint" | "hasPackageScopes" => {}
+                other => unsupported_lake_field(
+                    &mut pkg.unsupported,
+                    is_root_pkg,
+                    format!("Unsupported cache_service field `{}` in {}", other, location()),
+                )?,
+            },
         }
     }
     check_empty_roots(&pkg, &empty_roots)?;
@@ -13937,5 +13979,195 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    fn olean_header(version: u8, lean_ver: &str, githash: &str) -> Vec<u8> {
+        let mut h = vec![0u8; 104];
+        h[..5].copy_from_slice(b"olean");
+        h[5] = version;
+        h[6] = 1;
+        h[7..7 + lean_ver.len()].copy_from_slice(lean_ver.as_bytes());
+        h[40..80].copy_from_slice(githash.as_bytes());
+        h
+    }
+
+    /// Lean 4.37 `.olean` v4 moves the root pointer from 88 to 96; v2 keeps 88; every other
+    /// format version and a wrong magic fail closed.
+    #[test]
+    fn olean_header_v2_v4_layouts_and_unknown_versions_fail_closed() {
+        let gh = "97c12b4b3a30da846df0acb6ea9bedffa21428ea";
+        let v2 = olean_header(2, "4.36.0", gh);
+        let v4 = olean_header(4, "4.37.0-rc2", gh);
+        assert_eq!(olean_root_ptr_offset(&v2), Some(88));
+        assert_eq!(olean_root_ptr_offset(&v4), Some(96));
+        assert_eq!(
+            parse_olean_header_version_and_githash(&v2[..80]),
+            Some(("4.36.0".to_string(), gh.to_string()))
+        );
+        assert_eq!(
+            parse_olean_header_version_and_githash(&v4[..80]),
+            Some(("4.37.0-rc2".to_string(), gh.to_string()))
+        );
+        for bad_version in [0u8, 1, 3, 5, 255] {
+            let h = olean_header(bad_version, "4.99.0", gh);
+            assert_eq!(olean_root_ptr_offset(&h), None, "version {bad_version}");
+            assert_eq!(parse_olean_header_version_and_githash(&h), None);
+            assert_eq!(parse_olean_binary_imports(&h), None);
+        }
+        let mut bad_magic = v4.clone();
+        bad_magic[0] = b'O';
+        assert_eq!(olean_root_ptr_offset(&bad_magic), None);
+        assert_eq!(olean_root_ptr_offset(b"olean"), None);
+        // A v4 header truncated before its root pointer cannot be decoded.
+        assert_eq!(parse_olean_binary_imports(&v4[..100]), None);
+    }
+
+    /// The toolchain skew gate fails closed on a full `olean` header whose format version this
+    /// build cannot parse, instead of skipping it (as it did for Lean 4.37 v4 headers).
+    #[test]
+    fn olean_githash_skew_gate_reports_unsupported_format_versions() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-olean-fmt-gate-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        let lib = dir.join(".lake/build/lib/lean");
+        fs::create_dir_all(&lib)?;
+        let gh = "97c12b4b3a30da846df0acb6ea9bedffa21428ea";
+        let other = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
+        let gate = |tc: &str, expected: &str| {
+            enforce_project_olean_githash_gate(&dir, tc, Path::new("/l"), expected, &[])
+        };
+        let res = (|| -> Result<()> {
+            fs::write(lib.join("A.olean"), olean_header(4, "4.37.0-rc2", gh))?;
+            // Short stubs without a full header stay ignored.
+            fs::write(lib.join("Stub.olean"), b"olean")?;
+            gate("v4.37.0-rc2", gh)?;
+            let err = gate("v4.36.0", other).expect_err("v4 header with another githash is skew");
+            assert!(format!("{err:#}").contains("4.37.0-rc2"), "{err:#}");
+            fs::write(lib.join("B.olean"), olean_header(9, "4.99.0", gh))?;
+            let err = gate("v4.37.0-rc2", gh).expect_err("unsupported .olean format fails closed");
+            assert!(format!("{err:#}").contains("unsupported .olean format v9"), "{err:#}");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
+    }
+
+    /// Decode the import list from `.olean` files produced by real Lean compilers and compare it
+    /// with Lean's own `readModuleData`: the `lean` on `PATH`, plus any binaries listed in
+    /// `TURBO_LEAN_TEST_EXTRA_LEAN` (`:`-separated), so the same check covers a v2 (Lean <= 4.36)
+    /// and a v4 (Lean 4.37+) header on a canary run.
+    #[test]
+    fn olean_binary_imports_decode_real_compiler_output() -> Result<()> {
+        let mut leans: Vec<PathBuf> = vec![PathBuf::from("lean")];
+        if let Some(extra) = std::env::var_os("TURBO_LEAN_TEST_EXTRA_LEAN") {
+            leans.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
+        }
+        for lean in leans {
+            let dir = std::env::temp_dir().join(format!(
+                "turbo-olean-real-imports-{}-{}",
+                std::process::id(),
+                crate::pack::next_tmp_id()
+            ));
+            fs::create_dir_all(&dir)?;
+            let res = (|| -> Result<()> {
+                let out = std::process::Command::new(&lean)
+                    .arg("--githash")
+                    .current_dir(&dir)
+                    .output();
+                let githash = match out {
+                    Ok(o) if o.status.success() => {
+                        String::from_utf8_lossy(&o.stdout).trim().to_string()
+                    }
+                    _ => {
+                        eprintln!("skipping {}: not runnable", lean.display());
+                        return Ok(());
+                    }
+                };
+                fs::write(dir.join("A.lean"), "def a : Nat := 1\n")?;
+                fs::write(dir.join("B.lean"), "import A\ntheorem b : a = 1 := rfl\n")?;
+                fs::write(
+                    dir.join("Read.lean"),
+                    "import Lean\ndef main (args : List String) : IO Unit := do\n  \
+                     let (md, _) ← Lean.readModuleData args.head!\n  \
+                     IO.println (\" \".intercalate (md.imports.map (·.module.toString)).toList)\n",
+                )?;
+                for m in ["A", "B"] {
+                    let st = std::process::Command::new(&lean)
+                        .current_dir(&dir)
+                        .env("LEAN_PATH", &dir)
+                        .args([format!("{m}.lean"), "-o".into(), format!("{m}.olean")])
+                        .status()?;
+                    anyhow::ensure!(st.success(), "{} failed on {m}.lean", lean.display());
+                }
+                let bytes = fs::read(dir.join("B.olean"))?;
+                let (imports, is_module) = parse_olean_binary_imports(&bytes).ok_or_else(|| {
+                    anyhow::anyhow!("{}: undecodable .olean v{}", lean.display(), bytes[5])
+                })?;
+                let oracle = std::process::Command::new(&lean)
+                    .current_dir(&dir)
+                    .args(["--run", "Read.lean", "B.olean"])
+                    .output()?;
+                let what = lean.display();
+                anyhow::ensure!(oracle.status.success(), "{what}: readModuleData failed");
+                let expected = String::from_utf8_lossy(&oracle.stdout).trim().to_string();
+                let names: Vec<&str> = imports.iter().map(|i| i.module.as_str()).collect();
+                assert_eq!(names.join(" "), expected, "{} (.olean v{})", lean.display(), bytes[5]);
+                assert_eq!(names.last(), Some(&"A"));
+                assert!(!is_module);
+                let (_, gh) = parse_olean_header_version_and_githash(&bytes).unwrap();
+                assert_eq!(gh, githash, "{}", lean.display());
+                Ok(())
+            })();
+            let _ = fs::remove_dir_all(&dir);
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Lake 4.37 `[[cache_service]]` declarations are passive; unknown fields and
+    /// `downloadCacheService` (which makes Lake download a dependency's artifacts) fail closed.
+    #[test]
+    fn lakefile_toml_cache_service_is_passive_and_download_service_fails_closed() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo-cache-service-{}-{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("Foo.lean"), "def x : Nat := 1\n")?;
+        let toml = dir.join("lakefile.toml");
+        let lib = "[[lean_lib]]\nname = \"Foo\"\n";
+        let services = "[[cache_service]]\nname = \"mirror\"\nkind = \"s3\"\n\
+            artifactEndpoint = \"https://example.com/a\"\n\
+            revisionEndpoint = \"https://example.com/r\"\nhasPackageScopes = false\n\
+            [[cache_service]]\nname = \"res\"\ntype = \"reservoir\"\n\
+            apiEndpoint = \"https://example.com/api\"\n";
+        let res = (|| -> Result<()> {
+            fs::write(&toml, format!("name = \"foo\"\n{services}{lib}"))?;
+            let pkg = parse_lakefile_toml(&dir, &toml, true)?;
+            assert!(pkg.unsupported.is_none(), "{:?}", pkg.unsupported);
+            assert_eq!(pkg.libs.len(), 1);
+            let digest = pkg.config_digest.clone();
+            fs::write(&toml, format!("name = \"foo\"\n{lib}"))?;
+            assert_ne!(parse_lakefile_toml(&dir, &toml, true)?.config_digest, digest);
+
+            fs::write(&toml, format!("name = \"foo\"\n{services}bogus = 1\n{lib}"))?;
+            assert!(parse_lakefile_toml(&dir, &toml, true).is_err());
+            let dep = parse_lakefile_toml(&dir, &toml, false)?;
+            let why = dep.unsupported.unwrap_or_default();
+            assert!(why.contains("cache_service field `bogus`"), "{why}");
+
+            let dl = "downloadCacheService = \"mirror\"\n";
+            fs::write(&toml, format!("name = \"foo\"\n{dl}{services}{lib}"))?;
+            assert!(parse_lakefile_toml(&dir, &toml, true).is_err());
+            let dep = parse_lakefile_toml(&dir, &toml, false)?;
+            let why = dep.unsupported.unwrap_or_default();
+            assert!(why.contains("downloadCacheService"), "{why}");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 }
