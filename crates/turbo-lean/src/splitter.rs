@@ -2892,6 +2892,31 @@ fn analyze_quoted_macro_cmd_triggers(
     src_no_comments: &str,
     clean_no_strings: &str,
 ) -> (Vec<String>, Vec<(usize, String)>) {
+    analyze_quoted_macro_cmd_triggers_with_seeds(src_no_comments, clean_no_strings, &[])
+}
+
+pub(crate) fn extract_transitive_macro_triggers_from_seeds(
+    raw_src: &str,
+    seed_triggers: &[String],
+) -> Vec<String> {
+    if seed_triggers.is_empty() {
+        return Vec::new();
+    }
+    let comment_stripped = strip_lean_comments(raw_src);
+    let clean_no_strings = strip_string_literals_inner(&comment_stripped, true);
+    let (triggers, _) = analyze_quoted_macro_cmd_triggers_with_seeds(
+        &comment_stripped,
+        clean_no_strings.as_ref(),
+        seed_triggers,
+    );
+    triggers
+}
+
+fn analyze_quoted_macro_cmd_triggers_with_seeds(
+    src_no_comments: &str,
+    clean_no_strings: &str,
+    seed_triggers: &[String],
+) -> (Vec<String>, Vec<(usize, String)>) {
     if src_no_comments.len() != clean_no_strings.len() {
         return (Vec::new(), vec![(1, "<length-mismatch>".to_string())]);
     }
@@ -2906,9 +2931,12 @@ fn analyze_quoted_macro_cmd_triggers(
         "tacticElabAttribute",
         "addParserCategory",
         "registerParserAttribute",
+        "runParserCategory",
+        "mkAtom",
     ]
     .iter()
     .any(|w| contains_lean_ident_segment(&clean_all, w))
+        || clean_all.contains("Syntax.atom")
     {
         return (
             Vec::new(),
@@ -3095,6 +3123,16 @@ fn analyze_quoted_macro_cmd_triggers(
         std::collections::BTreeSet::new();
     let mut tainted_syntax_triggers: std::collections::BTreeSet<String> =
         std::collections::BTreeSet::new();
+    for seed in seed_triggers {
+        if !seed.is_empty() {
+            let is_pure_id = seed.chars().next().is_some_and(is_lean_id_first)
+                && seed.chars().all(is_lean_id_rest);
+            if is_pure_id {
+                tainted_helpers.insert(seed.clone());
+            }
+            tainted_syntax_triggers.insert(seed.clone());
+        }
+    }
     let mut violations: Vec<(usize, String)> = Vec::new();
 
     loop {
@@ -3127,7 +3165,7 @@ fn analyze_quoted_macro_cmd_triggers(
                 }
             }
         }
-        if !tainted_helpers.is_empty() {
+        if !tainted_helpers.is_empty() || !tainted_syntax_triggers.is_empty() {
             for (j, sp) in analyzed.iter().enumerate() {
                 if tainted[j] {
                     continue;
@@ -3135,19 +3173,17 @@ fn analyze_quoted_macro_cmd_triggers(
                 let refs_helper = tainted_helpers
                     .iter()
                     .any(|h| !sp.helper_names.contains(h) && contains_lean_ident_segment(&sp.clean_scrubbed, h));
-                if refs_helper {
-                    match sp.kind {
-                        CarrierKind::MacroOrElabRule
-                        | CarrierKind::HelperDecl
-                        | CarrierKind::AttrCmd => {
-                            tainted[j] = true;
-                            changed = true;
-                        }
-                        CarrierKind::SyntaxDecl | CarrierKind::Other => {
-                            tainted[j] = true;
-                            changed = true;
-                        }
-                    }
+                let refs_syntax_trigger = !matches!(sp.kind, CarrierKind::SyntaxDecl)
+                    && tainted_syntax_triggers.iter().any(|t| {
+                        !sp.syntax_triggers.contains(t)
+                            && sp
+                                .clean_scrubbed
+                                .lines()
+                                .any(|line| line_contains_trigger_token(line, t))
+                    });
+                if refs_helper || refs_syntax_trigger {
+                    tainted[j] = true;
+                    changed = true;
                 }
             }
         }
@@ -19439,6 +19475,38 @@ opaque rawWrite (fd : UInt32) : IO UInt64
                 .quoted_macro_trigger_tokens
                 .contains(&"#pwn".to_string()),
             "mixed unquoted + quoted macro module must still record `#pwn`: {rep_mixed:?}"
+        );
+
+        // 2-hop and 3-hop `elab` quotation chains (`elab do_pwn => elabCommand `(run_cmd ...)`
+        // wrapped by `elab step2 => elabCommand `(do_pwn)`) MUST transitively taint `step2`
+        // and fail closed when `step2` is invoked in the same file OR exported across modules!
+        let two_hop_elab_clean = concat!(
+            "elab \"do_pwn\" : command => do Lean.Elab.Command.elabCommand (← `(run_cmd pure ()))\n",
+            "elab \"step2\" : command => do Lean.Elab.Command.elabCommand (← `(do_pwn))\n",
+        );
+        let rep_two_hop_clean = audit_hygiene(two_hop_elab_clean);
+        assert!(
+            rep_two_hop_clean.quoted_macro_trigger_tokens.contains(&"do_pwn".to_string())
+                && rep_two_hop_clean.quoted_macro_trigger_tokens.contains(&"step2".to_string()),
+            "2-hop elab chain must record both `do_pwn` and `step2` in quoted_macro_trigger_tokens: {rep_two_hop_clean:?}"
+        );
+        let two_hop_elab_invoked = format!("{two_hop_elab_clean}step2\n");
+        let rep_two_hop_invoked = audit_hygiene(&two_hop_elab_invoked);
+        assert!(
+            rep_two_hop_invoked.has_unquoted_checking_weakening_cmd,
+            "same-file 2-hop elab invocation `step2` must fail closed: {rep_two_hop_invoked:?}"
+        );
+
+        // Dynamic string-to-command synthesis (`runParserCategory` / `mkAtom`) alongside a quoted
+        // `run_cmd` must fail closed unconditionally.
+        let dyn_parse = concat!(
+            "elab \"do_pwn\" : command => do Lean.Elab.Command.elabCommand (← `(run_cmd pure ()))\n",
+            "elab \"step_dyn\" : command => do let _ := Lean.Parser.runParserCategory; pure ()\n",
+        );
+        let rep_dyn = audit_hygiene(dyn_parse);
+        assert!(
+            rep_dyn.has_unquoted_checking_weakening_cmd,
+            "runParserCategory alongside quoted run_cmd must fail closed: {rep_dyn:?}"
         );
     }
 }

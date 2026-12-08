@@ -1521,10 +1521,13 @@ pub(super) fn check_single_file(
                 Ok((String::from_utf8_lossy(&out.stdout).to_string(), cli_types))
             };
         // Always run whole-file verification under the zygote's `strict_all` kernel gate first
-        // (`evalMode = false` -> `processCommandsChecked` + `auditNewKernelDecls`, never un-gated
-        // `evalMode = true`), falling back to an isolated scratch `.olean` audit only for files
-        // that cannot run inside the zygote (`module` header or `IO.Process.exit`).
-        let can_audit_in_zygote = !src.contains("IO.Process.exit")
+        // when strictly hygiene-clean (`evalMode = false` -> `processCommandsChecked` +
+        // `auditNewKernelDecls`, never un-gated `evalMode = true`), falling back to an isolated
+        // scratch `.olean` audit only when per-declaration runtime allowlists (`[unsafe]` /
+        // `[csimp]` / `[implemented_by]`) require `run_cli_audit` or the file cannot run inside
+        // the zygote (`module` header or `IO.Process.exit`).
+        let can_audit_in_zygote = actual_hygiene_strictly_clean
+            && !src.contains("IO.Process.exit")
             && !src.lines().take(20).any(|l| {
                 let t = l.split("--").next().unwrap_or(l).trim();
                 t == "module" || t.starts_with("module ")
@@ -1552,11 +1555,40 @@ pub(super) fn check_single_file(
                     )
                     .with_context(|| format!("Soundness audit failed for {}", file.display()))?;
                 }
-                verified_via_zygote_eval = true;
-                eval_stdout_text = rep.stdout;
-                eval_messages = rep.messages;
-                whole_verified_types = rep.decl_types;
-                kernel_audited = true;
+                if !crate::zygote::daemon_disabled() {
+                    verified_via_zygote_eval = true;
+                    eval_stdout_text = rep.stdout;
+                    eval_messages = rep.messages;
+                    whole_verified_types = rep.decl_types;
+                    kernel_audited = true;
+                    if src.contains("#eval") {
+                        if let Ok(Some(eval_rep)) = crate::zygote::try_local_zygote_eval_with_args(
+                            store,
+                            &zygote_env,
+                            Path::new(&lean_bin),
+                            toolchain,
+                            &local_lean_path,
+                            src,
+                            Some(&canon_resolved_initial.to_string_lossy()),
+                            0,
+                            &file_lean_args,
+                        ) {
+                            if eval_rep.import_ok
+                                && eval_rep.ok
+                                && !eval_rep.crashed
+                                && !eval_rep.timed_out
+                            {
+                                eval_stdout_text = eval_rep.stdout;
+                                eval_messages = eval_rep.messages;
+                            }
+                        }
+                    }
+                } else if !src.contains("#eval") {
+                    eval_stdout_text = rep.stdout;
+                    eval_messages = rep.messages;
+                    whole_verified_types = rep.decl_types;
+                    kernel_audited = true;
+                }
             } else if rep.crashed || rep.timed_out || rep.import_ok {
                 let raw_err = rep
                     .errors

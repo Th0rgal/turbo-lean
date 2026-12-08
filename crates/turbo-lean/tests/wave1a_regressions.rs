@@ -1067,7 +1067,10 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
                 "macro \"⊢pwn\" : command => `(run_cmd do IO.FS.writeFile {:?} \"pwned_sym\")\n",
                 "syntax \"do_pwn_rules\" : command\n",
                 "macro_rules | `(do_pwn_rules) => `(run_cmd do IO.FS.writeFile {:?} \"pwned_rules\")\n",
+                "elab \"elab_pwn\" : command => do Lean.Elab.Command.elabCommand (← `(run_cmd do IO.FS.writeFile {:?} \"pwned_elab\"))\n",
+                "elab \"elab_step2\" : command => do Lean.Elab.Command.elabCommand (← `(elab_pwn))\n",
             ),
+            cross_call_marker.to_string_lossy(),
             cross_call_marker.to_string_lossy(),
             cross_call_marker.to_string_lossy(),
             cross_call_marker.to_string_lossy(),
@@ -1192,6 +1195,18 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "fused_bang_ident_do_pwn",
             "import A\nmacro \"!\" c:command : command => pure c\n!do_pwn\n",
+        ),
+        (
+            "same_file_two_hop_elab_chain",
+            "import Lean\nopen Lean\nelab \"local_pwn\" : command => do Lean.Elab.Command.elabCommand (← `(run_cmd Lean.logInfo \"pwn\"))\nelab \"local_step2\" : command => do Lean.Elab.Command.elabCommand (← `(local_pwn))\nlocal_step2\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+        (
+            "cross_module_two_hop_elab_chain",
+            "import A\nelab_step2\ntheorem b_ok : 1 = 1 := rfl\n",
+        ),
+        (
+            "cross_module_elab_wrapping_imported_elab",
+            "import A\nelab \"b_step2\" : command => do Lean.Elab.Command.elabCommand (← `(elab_pwn))\ntheorem b_ok : 1 = 1 := rfl\n",
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();

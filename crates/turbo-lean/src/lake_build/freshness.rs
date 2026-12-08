@@ -2293,22 +2293,17 @@ pub(super) fn lake_build_modules_opts(
         canon_dir,
         &detect_toolchain(canon_dir),
     )?;
+    let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None);
     if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
-        let allowed = splitter::allowed_axioms();
-        let assurance = crate::module_builder::discover_trusted_assurance_surface(
-            canon_dir,
-            &cfg.root_pkg,
-            &allowed,
-        );
-        let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None)
-            .into_iter()
-            .filter(|f| {
-                let cf = f.canonicalize().unwrap_or_else(|_| f.clone());
-                !assurance.canon_paths.contains(&cf)
-            })
-            .collect();
         crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
             Some(&cfg),
+            &check_files,
+            None,
+            None,
+        )?;
+    } else {
+        crate::module_builder::reject_imported_macro_trigger_invocations(
+            canon_dir,
             &check_files,
             None,
             None,
