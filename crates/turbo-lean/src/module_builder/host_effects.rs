@@ -1216,6 +1216,38 @@ pub(super) fn build_module_compile_command_with_priority(
         is_untrusted,
     );
     let lean_threads_str = lean_threads.to_string();
+    let mut plugin_boot_env = HashMap::new();
+    plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
+    plugin_boot_env.insert("LD_LIBRARY_PATH".to_string(), ld_library_path_env.to_string());
+    let mut poison_eval = false;
+    let mut require_plugin = false;
+    if !is_untrusted
+        && crate::splitter::allow_macro_cmd_enabled()
+        && !node_is_git_pinned_manifest_package(cfg, node)
+    {
+        require_plugin = true;
+        let raw_src = fs::read_to_string(&node.src_path).with_context(|| {
+            format!(
+                "Failed to read `{}` before `--allow-macro-cmd` compilation gate",
+                node.src_path.display()
+            )
+        })?;
+        if raw_src.contains("run_cmd")
+            || raw_src.contains("run_elab")
+            || raw_src.contains("run_meta")
+        {
+            splitter::reject_checking_weakening(&raw_src)?;
+            poison_eval = true;
+        }
+    }
+    let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+        &crate::shm_cache::cache_root(),
+        &cfg.lean_bin,
+        &plugin_boot_env,
+        poison_eval,
+        require_plugin,
+    )?;
+
     let mut cmd = if is_untrusted {
         let bwrap_path = bwrap_bin.ok_or_else(|| {
             anyhow::anyhow!(
@@ -1282,62 +1314,20 @@ pub(super) fn build_module_compile_command_with_priority(
                 c.arg("--ro-bind").arg(&dp.pkg_root).arg(&dp.pkg_root);
             }
         }
+        if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+            if !plugin_dir.starts_with(&cfg.root_pkg.pkg_root)
+                && !plugin_dir.starts_with(tc_prefix)
+                && !plugin_dir.starts_with(tmp_dir)
+            {
+                c.arg("--ro-bind").arg(plugin_dir).arg(plugin_dir);
+            }
+        }
         c.arg("--bind").arg(tmp_dir).arg(tmp_dir);
         c.arg("--chdir").arg(&node.pkg_root);
         c.arg(&cfg.lean_bin);
         scrub_untrusted_env(&mut c);
         c
     } else {
-        if crate::splitter::allow_macro_cmd_enabled()
-            && !node_is_git_pinned_manifest_package(cfg, node)
-        {
-            let raw_src = fs::read_to_string(&node.src_path).with_context(|| {
-                format!(
-                    "Failed to read `{}` before `--allow-macro-cmd` compilation gate",
-                    node.src_path.display()
-                )
-            })?;
-            if raw_src.contains("run_cmd")
-                || raw_src.contains("run_elab")
-                || raw_src.contains("run_meta")
-            {
-                splitter::reject_checking_weakening(&raw_src)?;
-                let tools = ToolchainExecutables::from_lean(&cfg.lean_bin)?;
-                let mut boot_env = HashMap::new();
-                tools.apply_env(&mut boot_env);
-                boot_env.insert("LEAN_PATH".to_string(), lean_path_env.to_string());
-                boot_env.insert(
-                    "LD_LIBRARY_PATH".to_string(),
-                    ld_library_path_env.to_string(),
-                );
-                let zygote = crate::zygote::ensure_zygote_binary_at(
-                    &crate::shm_cache::cache_root(),
-                    &cfg.lean_bin,
-                    &boot_env,
-                )?;
-                let mut gate_cmd = Command::new(zygote);
-                gate_cmd
-                    .current_dir(&node.pkg_root)
-                    .env("PATH", verifier_path(&cfg.lean_bin))
-                    .env("LEAN", &cfg.lean_bin)
-                    .env("LEAN_PATH", lean_path_env)
-                    .env("LD_LIBRARY_PATH", ld_library_path_env)
-                    .arg("--check-quoted-macro-cmd")
-                    .arg(&node.src_path)
-                    .arg(&node.src_root);
-                let timeout_ms = module_compile_timeout_secs(false).saturating_mul(1000);
-                let gate_out = crate::zygote::run_lean_command(&mut gate_cmd, Some(timeout_ms))
-                    .context("Failed to run `--check-quoted-macro-cmd` module compile gate")?;
-                if !gate_out.status.success() {
-                    anyhow::bail!(
-                        "Soundness hygiene violation in `{}`: {}{}",
-                        node.src_path.display(),
-                        String::from_utf8_lossy(&gate_out.stdout),
-                        String::from_utf8_lossy(&gate_out.stderr)
-                    );
-                }
-            }
-        }
         let mut c = Command::new(&cfg.lean_bin);
         c.current_dir(&node.pkg_root)
             .env("PATH", verifier_path(&cfg.lean_bin))
@@ -1360,6 +1350,9 @@ pub(super) fn build_module_compile_command_with_priority(
     }
     for arg in &node.strong_args {
         cmd.arg(verification_lake_arg(arg));
+    }
+    if let Some(ref plugin) = poison_plugin {
+        cmd.arg(format!("--plugin={}", plugin.display()));
     }
     cmd.arg("-Dwarn.sorry=true")
         .arg("-Ddebug.skipKernelTC=false")
@@ -2001,12 +1994,13 @@ fn verify_target_quoted_macro_cmd_parse(
         tools.apply_env(&mut boot_env);
         boot_env.insert("LEAN_PATH".to_string(), lp.clone());
         boot_env.insert("LD_LIBRARY_PATH".to_string(), ld.clone());
-        let zygote = crate::zygote::ensure_zygote_binary_at(
+        let strict_plugin = crate::zygote::ensure_poison_gate_plugin_at(
             &crate::shm_cache::cache_root(),
             &lean_bin,
             &boot_env,
+            true,
         )
-        .context("Failed to build `turbo-zygote` for `--allow-macro-cmd` parser gate")?;
+        .context("Failed to build `PoisonGatePlugin` for `--allow-macro-cmd` parser gate")?;
 
         let infer_src_root_for_target = |target: &Path| -> PathBuf {
             if let Some(c) = cfg {
@@ -2073,18 +2067,20 @@ fn verify_target_quoted_macro_cmd_parse(
         };
 
         let run_gate_once = |cur_lp: &str, cur_ld: &str| -> Result<std::process::Output> {
-            let mut gate_cmd = Command::new(&zygote);
+            let mut gate_cmd = Command::new(&lean_bin);
             gate_cmd
                 .current_dir(&work_dir)
                 .env("PATH", verifier_path(&lean_bin))
                 .env("LEAN", &lean_bin)
                 .env("LEAN_PATH", cur_lp)
                 .env("LD_LIBRARY_PATH", cur_ld)
-                .arg("--check-quoted-macro-cmd")
-                .arg(&check_path)
-                .arg(&check_root_dir);
+                .arg(format!("--plugin={}", strict_plugin.display()))
+                .arg("-Ddebug.skipKernelTC=false")
+                .arg("-R")
+                .arg(&check_root_dir)
+                .arg(&check_path);
             crate::zygote::run_lean_command(&mut gate_cmd, Some(60_000))
-                .context("Failed to execute `--check-quoted-macro-cmd` parser gate")
+                .context("Failed to execute stock-`lean` `--plugin` parser gate")
         };
 
         let gate_res = (|| -> Result<()> {
@@ -2092,7 +2088,12 @@ fn verify_target_quoted_macro_cmd_parse(
             if gate_out.status.success() {
                 return Ok(());
             }
-            if gate_out.status.code() != Some(3) {
+            let lp_dirs_initial: Vec<PathBuf> = std::env::split_paths(&lp).collect();
+            let has_missing_import_olean = !imports.is_empty()
+                && imports
+                    .iter()
+                    .any(|imp| resolve_olean_along_search_dirs(&lp_dirs_initial, imp).is_none());
+            if !has_missing_import_olean {
                 anyhow::bail!(
                     "Soundness hygiene violation in `{}`: {}{}",
                     tf.display(),
@@ -2100,7 +2101,7 @@ fn verify_target_quoted_macro_cmd_parse(
                     String::from_utf8_lossy(&gate_out.stderr)
                 );
             }
-            // Exit code 3 (`importMissing`):
+            // At least one header import lacks a built `.olean` on `LEAN_PATH`:
             if allow_defer_unbuilt_workspace_imports {
                 // Only `module_builder` DAG planning (`dag.rs`) sets this flag because every DAG
                 // node subsequently runs `build_module_compile_command_with_priority` with strict

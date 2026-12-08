@@ -3275,11 +3275,11 @@ fn run_audited_lean_shard_impl(
         crate::check::freeze_private_dir(&src_dir.path)?;
         (lf, src_dir.path.clone(), None)
     };
-    if crate::splitter::allow_macro_cmd_enabled()
-        && (source.contains("run_cmd")
-            || source.contains("run_elab")
-            || source.contains("run_meta"))
-    {
+    let mentions_macro_cmd = source.contains("run_cmd")
+        || source.contains("run_elab")
+        || source.contains("run_meta");
+    let mut poison_eval = false;
+    if crate::splitter::allow_macro_cmd_enabled() && mentions_macro_cmd {
         let shard_hyg =
             crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(source));
         anyhow::ensure!(
@@ -3287,56 +3287,15 @@ fn run_audited_lean_shard_impl(
             "Soundness hygiene violation in audited shard: {}",
             shard_hyg.flagged_items.join(", ")
         );
-        let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
-        let mut boot_env = env_vars.clone();
-        tools.apply_env(&mut boot_env);
-        let zygote = ensure_zygote_binary_at(store_root, &tools.lean, &boot_env)?;
-        let mut prefix_cmd = crate::module_builder::verifier_command(&tools.lean, &boot_env)?;
-        prefix_cmd.arg("--print-prefix");
-        let prefix_out = prefix_cmd
-            .output()
-            .context("Failed to query Lean toolchain prefix for shard `--allow-macro-cmd` gate")?;
-        anyhow::ensure!(prefix_out.status.success(), "`lean --print-prefix` failed");
-        let prefix = PathBuf::from(String::from_utf8_lossy(&prefix_out.stdout).trim());
-        let gate_lp = boot_env
-            .get("LEAN_PATH")
-            .cloned()
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .chain(std::iter::once(
-                prefix.join("lib/lean").display().to_string(),
-            ))
-            .collect::<Vec<_>>()
-            .join(":");
-        let gate_ld = format!(
-            "{}:{}",
-            prefix.join("lib/lean").display(),
-            prefix.join("lib").display()
-        );
-        let mut gate_cmd = Command::new(&zygote);
-        gate_cmd
-            .envs(&boot_env)
-            .env("PATH", crate::module_builder::verifier_path(&tools.lean))
-            .env("LEAN", &tools.lean)
-            .env("LEAN_PATH", &gate_lp)
-            .env("LD_LIBRARY_PATH", &gate_ld)
-            .arg("--check-quoted-macro-cmd")
-            .arg(&lean_file)
-            .arg(&root_dir);
-        if let Some(dir) = cwd {
-            gate_cmd.current_dir(dir);
-        }
-        let gate_out = run_lean_command(&mut gate_cmd, timeout_ms)
-            .context("Failed to run `--check-quoted-macro-cmd` shard compile gate")?;
-        if !gate_out.status.success() {
-            anyhow::bail!(
-                "Soundness hygiene violation in `{}`: {}{}",
-                lean_file.display(),
-                String::from_utf8_lossy(&gate_out.stdout),
-                String::from_utf8_lossy(&gate_out.stderr)
-            );
-        }
+        poison_eval = true;
     }
+    let poison_plugin = resolve_stock_lean_poison_plugin(
+        store_root,
+        lean_bin,
+        env_vars,
+        poison_eval,
+        poison_eval || crate::splitter::allow_macro_cmd_enabled(),
+    )?;
     let out_olean = out_dir.path.join(format!("{}.olean", mod_name));
     let reader_olean = reader_dir.path.join(format!("{}.olean", mod_name));
     let nonce_env_val = format!("shard_{}", nonce);
@@ -3348,8 +3307,11 @@ fn run_audited_lean_shard_impl(
         .or_else(|| std::env::var("LEAN_STACK_SIZE_KB").ok())
         .unwrap_or_else(|| "262144".to_string());
     cmd.env("LEAN_STACK_SIZE_KB", default_stack);
-    cmd.args(crate::module_builder::filter_allowed_lean_args(lean_args))
-        .arg("-Dwarn.sorry=true")
+    cmd.args(crate::module_builder::filter_allowed_lean_args(lean_args));
+    if let Some(ref plugin) = poison_plugin {
+        cmd.arg(format!("--plugin={}", plugin.display()));
+    }
+    cmd.arg("-Dwarn.sorry=true")
         .arg("-Ddebug.skipKernelTC=false")
         .arg("-R")
         .arg(&root_dir)

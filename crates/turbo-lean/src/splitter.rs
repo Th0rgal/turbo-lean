@@ -3056,6 +3056,14 @@ fn analyze_quoted_macro_cmd_triggers_with_seeds(
         "addParserCategory",
         "registerParserAttribute",
         "runParserCategory",
+        "elabRunCmd",
+        "elabRunElab",
+        "elabRunMeta",
+        "elabEvalCore",
+        "attributeMapRef",
+        "lintersRef",
+        "statefulLintersRef",
+        "moduleLintersRef",
     ]
     .iter()
     .any(|w| contains_lean_ident_segment(&clean_all, w))

@@ -17,6 +17,8 @@ pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../zygote_fork_posix
 #[cfg(not(target_os = "linux"))]
 pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteFork.lean");
 pub(super) const ZYGOTE_WORKER_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
+pub(crate) const POISON_GATE_PLUGIN_LEAN_SRC: &str =
+    include_str!("../../../../lean/TurboLean/PoisonGatePlugin.lean");
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EmbeddedZygoteModule {
@@ -3332,6 +3334,289 @@ pub(crate) fn ensure_zygote_binary_at(
     }
     fs::rename(&tmp_bin, &cached_bin)?;
     Ok(cached_bin)
+}
+
+pub(crate) fn poison_gate_plugin_filename(poison_eval: bool) -> &'static str {
+    let stem = if poison_eval {
+        "TurboPoisonGateStrict"
+    } else {
+        "TurboPoisonGate"
+    };
+    if cfg!(target_os = "macos") {
+        if poison_eval {
+            "libTurboPoisonGateStrict.dylib"
+        } else {
+            "libTurboPoisonGate.dylib"
+        }
+    } else if cfg!(target_os = "windows") {
+        if poison_eval {
+            "TurboPoisonGateStrict.dll"
+        } else {
+            "TurboPoisonGate.dll"
+        }
+    } else {
+        let _ = stem;
+        if poison_eval {
+            "libTurboPoisonGateStrict.so"
+        } else {
+            "libTurboPoisonGate.so"
+        }
+    }
+}
+
+pub(crate) fn compute_poison_gate_plugin_key(
+    lean_bin: &Path,
+    toolchain: Option<&str>,
+    poison_eval: bool,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"turbo-poison-gate-plugin:v1:");
+    hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b":");
+    hasher.update(if poison_eval { b"strict" } else { b"base" });
+    hasher.update(lean_bin.to_string_lossy().as_bytes());
+    if let Some(tc) = toolchain {
+        hasher.update(tc.as_bytes());
+    }
+    hasher.update(POISON_GATE_PLUGIN_LEAN_SRC.as_bytes());
+    format!(
+        "poison_gate_{}_{}",
+        if poison_eval { "strict" } else { "base" },
+        &hasher.finalize().to_hex()[..16]
+    )
+}
+
+pub(crate) fn toolchain_has_real_lean_stdlib(lean_bin: &Path) -> bool {
+    let resolved = lean_bin.canonicalize().unwrap_or_else(|_| lean_bin.to_path_buf());
+    for cand in [&resolved, lean_bin] {
+        if let Some(tc_root) = cand.parent().and_then(|b| b.parent()) {
+            let lib_lean = tc_root.join("lib").join("lean");
+            if lib_lean.join("Lean.olean").is_file() || lib_lean.join("Init.olean").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compile and cache the in-process stock-`lean` `--plugin` shared library (`PoisonGatePlugin.lean`)
+/// for the target toolchain. When `poison_eval` is `true`, `#eval`, `#eval!`, and `#exit` are
+/// poisoned in addition to `run_cmd`, `run_elab`, and `run_meta`.
+pub(crate) fn ensure_poison_gate_plugin_at(
+    store_root: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    poison_eval: bool,
+) -> Result<PathBuf> {
+    let _lifecycle = lifecycle_lock(false)?;
+    let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
+    let lean_bin = tools.lean.as_path();
+    let leanc_bin = tools.leanc.as_path();
+    let mut env_vars = env_vars.clone();
+    tools.apply_env(&mut env_vars);
+    let env_vars = &env_vars;
+
+    let key = compute_poison_gate_plugin_key(
+        lean_bin,
+        env_vars.get("ELAN_TOOLCHAIN").map(String::as_str),
+        poison_eval,
+    );
+    let lib_filename = poison_gate_plugin_filename(poison_eval);
+    let mod_stem = if poison_eval {
+        "TurboPoisonGateStrict"
+    } else {
+        "TurboPoisonGate"
+    };
+
+    let bin_dir = store_root.join("fastcheck_bins");
+    fs::create_dir_all(&bin_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(m) = fs::symlink_metadata(&bin_dir) {
+            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+                let mut p = m.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(&bin_dir, p);
+            }
+        }
+    }
+    let plugin_dir = bin_dir.join(&key);
+    fs::create_dir_all(&plugin_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(m) = fs::symlink_metadata(&plugin_dir) {
+            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+                let mut p = m.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(&plugin_dir, p);
+            }
+        }
+    }
+    let cached_plugin = plugin_dir.join(lib_filename);
+    if owned_private_entry(&plugin_dir, true) && owned_private_file(&cached_plugin) {
+        return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+    }
+
+    let shared_root = private_shared_zygote_dir();
+    let shared_plugin_dir = shared_root.as_ref().and_then(|d| {
+        let sub = d.join(&key);
+        let _ = fs::create_dir_all(&sub);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Ok(m) = fs::symlink_metadata(&sub) {
+                if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+                    let mut p = m.permissions();
+                    p.set_mode(0o700);
+                    let _ = fs::set_permissions(&sub, p);
+                }
+            }
+        }
+        owned_private_entry(&sub, true).then_some(sub)
+    });
+    let shared_plugin = shared_plugin_dir.as_ref().map(|d| d.join(lib_filename));
+    let _lock_guard = shared_root
+        .as_ref()
+        .and_then(|d| {
+            crate::shm_cache::acquire_flock(&d.join(format!("{}.lock", key)), true, false).ok()
+        })
+        .flatten();
+
+    if owned_private_entry(&plugin_dir, true) && owned_private_file(&cached_plugin) {
+        return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+    }
+    if cached_plugin.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&cached_plugin);
+    }
+    if let Some(sp) = shared_plugin.as_ref().filter(|b| owned_private_file(b)) {
+        let tmp_copy = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, next_tmp_id()));
+        if fs::hard_link(sp, &tmp_copy).is_ok() || fs::copy(sp, &tmp_copy).is_ok() {
+            let _ = fs::rename(&tmp_copy, &cached_plugin);
+            if owned_private_file(&cached_plugin) {
+                return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+            }
+        }
+        return Ok(sp.canonicalize().unwrap_or_else(|_| sp.clone()));
+    }
+
+    let tmp_id = next_tmp_id();
+    let scratch_dir = bin_dir.join(format!(".poison_plugin_build_{}", tmp_id));
+    struct ScratchGuard(PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch_guard = ScratchGuard(scratch_dir.clone());
+    fs::create_dir_all(&scratch_dir)?;
+
+    let rendered_src = if poison_eval {
+        let patched = POISON_GATE_PLUGIN_LEAN_SRC.replacen(
+            "def poisonEvalEnabled : Bool := false",
+            "def poisonEvalEnabled : Bool := true",
+            1,
+        );
+        anyhow::ensure!(
+            patched.contains("def poisonEvalEnabled : Bool := true"),
+            "Internal error: PoisonGatePlugin.lean missing `poisonEvalEnabled` toggle"
+        );
+        patched
+    } else {
+        POISON_GATE_PLUGIN_LEAN_SRC.to_string()
+    };
+
+    let lean_file = scratch_dir.join(format!("{mod_stem}.lean"));
+    let c_file = scratch_dir.join(format!("{mod_stem}.c"));
+    let tmp_out = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
+    fs::write(&lean_file, rendered_src.as_bytes())?;
+
+    let tc_lib_lean = lean_bin
+        .parent()
+        .and_then(|b| b.parent())
+        .map(|tc| tc.join("lib").join("lean"))
+        .filter(|p| p.exists());
+    let mut compile_env = env_vars.clone();
+    if let Some(ref tc_ll) = tc_lib_lean {
+        compile_env.insert("LEAN_PATH".to_string(), tc_ll.to_string_lossy().to_string());
+    }
+
+    let c_gen_out = Command::new(lean_bin)
+        .arg(format!("--root={}", scratch_dir.display()))
+        .arg("-c")
+        .arg(&c_file)
+        .arg(&lean_file)
+        .current_dir(&scratch_dir)
+        .envs(&compile_env)
+        .output()
+        .context("Failed to compile PoisonGatePlugin.lean to C")?;
+    if !c_gen_out.status.success() {
+        return Err(compiler_failure(&lean_file, &c_gen_out));
+    }
+
+    let mut link_cmd = Command::new(leanc_bin);
+    link_cmd
+        .args(["-O2", "-DLEAN_EXPORTING", "-shared", "-fPIC"])
+        .arg(&c_file)
+        .arg("-lleanshared")
+        .arg("-o")
+        .arg(&tmp_out)
+        .current_dir(&scratch_dir)
+        .envs(&compile_env);
+    if let Some(ref tc_ll) = tc_lib_lean {
+        link_cmd.arg(format!("-Wl,-rpath,{}", tc_ll.display()));
+    }
+    let link_out = link_cmd
+        .output()
+        .context("Failed to link PoisonGatePlugin shared library via `leanc -shared`")?;
+    if !link_out.status.success() {
+        let _ = fs::remove_file(&tmp_out);
+        anyhow::bail!(
+            "`leanc -shared` failed on PoisonGatePlugin:\n{}\n{}",
+            String::from_utf8_lossy(&link_out.stdout),
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = fs::metadata(&tmp_out) {
+            let mut p = m.permissions();
+            p.set_mode(0o755);
+            let _ = fs::set_permissions(&tmp_out, p);
+        }
+    }
+    if let (Some(shared_dir), Some(sp)) = (&shared_plugin_dir, &shared_plugin) {
+        let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
+        if fs::hard_link(&tmp_out, &shared_tmp).is_ok() || fs::copy(&tmp_out, &shared_tmp).is_ok() {
+            let _ = fs::rename(&shared_tmp, sp);
+        }
+    }
+    fs::rename(&tmp_out, &cached_plugin)?;
+    Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin))
+}
+
+/// Resolve the stock-`lean` `--plugin` path. Always required (fail-closed) when `require_plugin`
+/// is `true` (e.g. `--allow-macro-cmd`); otherwise built opportunistically whenever `lean_bin`
+/// belongs to a real Lean 4 toolchain (`Lean.olean` / `Init.olean` present) so synthetic unit-test
+/// shell stubs (`#!/bin/sh`) keep working unchanged.
+pub(crate) fn resolve_stock_lean_poison_plugin(
+    store_root: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    poison_eval: bool,
+    require_plugin: bool,
+) -> Result<Option<PathBuf>> {
+    if !require_plugin && !toolchain_has_real_lean_stdlib(lean_bin) {
+        return Ok(None);
+    }
+    ensure_poison_gate_plugin_at(store_root, lean_bin, env_vars, poison_eval).map(Some)
 }
 
 /// Compile `modules` (in manifest order) via `lean [-o <olean>] -c` + `leanc <c_opt> -c`

@@ -35,6 +35,7 @@ lean_lib «TurboLean» where
     .one `TurboLean.Assembler,
     .one `TurboLean.StatementHash,
     .one `TurboLean.ZygoteFork,
+    .one `TurboLean.PoisonGatePlugin,
     .one `TurboLean.ZygoteWorker,
     .submodules `TurboLean.ZygoteWorker,
     .one `TurboLean.ConLeche,

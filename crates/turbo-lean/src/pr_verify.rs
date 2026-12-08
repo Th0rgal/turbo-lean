@@ -4650,8 +4650,26 @@ fn run_lean_temp_file(
                 cmd.arg("--ro-bind").arg(&dp.pkg_root).arg(&dp.pkg_root);
             }
         }
+        let mut plugin_boot_env = std::collections::HashMap::new();
+        plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
+        let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+            &crate::shm_cache::cache_root(),
+            &cfg.lean_bin,
+            &plugin_boot_env,
+            false,
+            false,
+        )?;
         for dir in &trust.extra_ro_olean_dirs {
             cmd.arg("--ro-bind").arg(dir).arg(dir);
+        }
+        if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+            if !plugin_dir.starts_with(&cfg.root_pkg.pkg_root)
+                && !plugin_dir.starts_with(tc_prefix)
+                && !plugin_dir.starts_with(&src_dir.path)
+                && !plugin_dir.starts_with(&out_dir.path)
+            {
+                cmd.arg("--ro-bind").arg(plugin_dir).arg(plugin_dir);
+            }
         }
         cmd.arg("--ro-bind").arg(&src_dir.path).arg(&src_dir.path);
         cmd.arg("--bind").arg(&out_dir.path).arg(&out_dir.path);
@@ -4663,6 +4681,9 @@ fn run_lean_temp_file(
         // weakLeanArgs < moreLeanArgs < leanOptions order; the hardening flags come last to win.
         for arg in crate::module_builder::filter_allowed_lean_args(lean_args) {
             cmd.arg(arg);
+        }
+        if let Some(ref plugin) = poison_plugin {
+            cmd.arg(format!("--plugin={}", plugin.display()));
         }
         cmd.arg("-Dwarn.sorry=true")
             .arg("-Ddebug.skipKernelTC=false")
@@ -6171,6 +6192,7 @@ pub(crate) fn probe_lean_ro_bwrap_command(
     project: &Path,
     require_sandbox: bool,
     ro_binds: &[&Path],
+    extra_ro_mounts: &[&Path],
     rw_binds: &[&Path],
     probe_nonce: &str,
 ) -> Result<Option<Command>> {
@@ -6300,6 +6322,12 @@ pub(crate) fn probe_lean_ro_bwrap_command(
     }
     for dir in ro_binds {
         ro_bind_once(&mut command, dir);
+    }
+    for dir in extra_ro_mounts {
+        ro_bind_once(&mut command, dir);
+        if let Ok(canon) = dir.canonicalize() {
+            ro_bind_once(&mut command, &canon);
+        }
     }
     for dir in rw_binds {
         command.arg("--bind").arg(dir).arg(dir);

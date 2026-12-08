@@ -892,7 +892,7 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     .unwrap();
     fs::write(
         dep_evil_origin.join("DepEvil.lean"),
-        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\n",
+        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\nimport DepEvil.EvilRuntimeTok\n",
     )
     .unwrap();
     fs::write(
@@ -910,6 +910,11 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nimport DepEvil.EvilStx\n@[macro pwnKind] def expandPwn : Lean.Macro := fun _ => `(run_cmd Lean.logInfo \"pwned_by_git_dep_macro\")\n",
     )
     .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil/EvilRuntimeTok.lean"),
+        "import Lean\nopen Lean Elab Command\nelab \"git_dep_reg_tok\" : command => do\n  let app ← IO.appPath\n  if app.fileName == some \"lean\" then\n    liftCoreM (Parser.addToken \"foo_git_rt\" .local)\n",
+    )
+    .unwrap();
     run_git(&dep_evil_origin, &["init", "-q"]);
     run_git(&dep_evil_origin, &["add", "."]);
     run_git(&dep_evil_origin, &["commit", "-q", "-m", "init dep_evil"]);
@@ -921,7 +926,7 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     fs::write(
         layer2_proj.join("lakefile.toml"),
         format!(
-            "name = \"layer2_proj\"\nversion = \"0.1.0\"\n\n[[require]]\nname = \"dep_evil\"\ngit = {:?}\nrev = {:?}\n",
+            "name = \"layer2_proj\"\nversion = \"0.1.0\"\ndefaultTargets = [\"Layer2RuntimeTokDesync\"]\n\n[[require]]\nname = \"dep_evil\"\ngit = {:?}\nrev = {:?}\n\n[[lean_lib]]\nname = \"Layer2RuntimeTokDesync\"\n",
             dep_evil_origin.to_string_lossy(),
             dep_evil_rev
         ),
@@ -1029,6 +1034,62 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "Layer-2 ZygoteWorker gate MUST emit KernelGate error without executing macro-expanded run_cmd:\n{layer2_macro_diag}"
     );
     let _ = layer2_macro_marker;
+
+    // Denylist-independent in-process stock-`lean` `--plugin` proof: `DepEvil.EvilRuntimeTok`
+    // lives inside git-pinned `dep_evil` and branches on `(← IO.appPath).fileName == some "lean"`
+    // before calling `Parser.addToken "foo_git_rt" .local`, while `Layer2RuntimeTokDesync.lean`
+    // contains ZERO denylisted identifiers (`addToken`, `parserExtension`, etc.) and 0 theorems.
+    // Both `check` and `build` under `--allow-macro-cmd` MUST fail closed with ZERO host IO!
+    let runtime_tok_file = layer2_proj.join("Layer2RuntimeTokDesync.lean");
+    fs::write(
+        &runtime_tok_file,
+        format!(
+            "import Lean\nimport DepEvil.EvilRuntimeTok\ngit_dep_reg_tok\ndef z (foo_git_rt : Nat) : Lean.MacroM Lean.Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwned_git_rt\")\n",
+            cross_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let rt_check = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "check",
+            runtime_tok_file.to_str().unwrap(),
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !rt_check.status.success(),
+        "Git-pinned IO.appPath + addToken(.local) MUST fail closed on check:\n{}\n{}",
+        String::from_utf8_lossy(&rt_check.stdout),
+        String::from_utf8_lossy(&rt_check.stderr)
+    );
+    assert!(
+        !cross_marker.exists(),
+        "Git-pinned IO.appPath + addToken(.local) must NEVER execute run_cmd IO on check"
+    );
+    let rt_build = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "build",
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !rt_build.status.success(),
+        "Git-pinned IO.appPath + addToken(.local) MUST fail closed on build:\n{}\n{}",
+        String::from_utf8_lossy(&rt_build.stdout),
+        String::from_utf8_lossy(&rt_build.stderr)
+    );
+    assert!(
+        !cross_marker.exists(),
+        "Git-pinned IO.appPath + addToken(.local) must NEVER execute run_cmd IO on build"
+    );
 
     // 3c. Cross-module 2-file & 3-file macro-call / helper-call escape attempts (`A.lean` + `B.lean`)
     //     MUST fail closed across `check` (`--no-daemon` AND persistent daemon!), `build`, and
@@ -1243,6 +1304,18 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nopen Lean\ndef mkSyntaxCmd : MacroM Syntax := `(syntax \"foo_hc\" : term)\nmacro_rules | `(#check $_x) => do\n  if (← Lean.MonadQuotation.getMainModule).toString.endsWith \"_hygCtx\" then mkSyntaxCmd else Macro.throwUnsupported\n#check 1\ndef z (foo_hc : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_hygctx_branch\")\ntheorem b_ok : 1 = 1 := rfl\n",
         cross_call_marker.to_string_lossy()
     );
+    let app_path_add_token_global_src = format!(
+        "import Lean\nopen Lean Elab Command\nelab \"reg_tok_g\" : command => do\n  let app ← IO.appPath\n  if app.fileName == some \"lean\" then\n    liftCoreM (Parser.addToken \"foo_rt_g\" .global)\nreg_tok_g\ndef z (foo_rt_g : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_apppath_global\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let app_path_add_token_local_src = format!(
+        "import Lean\nopen Lean Elab Command\nelab \"reg_tok_l\" : command => do\n  let app ← IO.appPath\n  if app.fileName == some \"lean\" then\n    liftCoreM (Parser.addToken \"foo_rt_l\" .local)\nreg_tok_l\ndef z (foo_rt_l : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_apppath_local\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let app_path_add_token_zero_thm_src = format!(
+        "import Lean\nopen Lean Elab Command\nelab \"reg_tok_z\" : command => do\n  let app ← IO.appPath\n  if app.fileName == some \"lean\" then\n    liftCoreM (Parser.addToken \"foo_rt_z\" .local)\nreg_tok_z\ndef z (foo_rt_z : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_apppath_zero_thm\")\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1367,6 +1440,18 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "hygctx_branch_macro_rules_layer2",
             hygctx_branch_macro_rules_src.as_str(),
+        ),
+        (
+            "app_path_branch_add_token_global_layer2",
+            app_path_add_token_global_src.as_str(),
+        ),
+        (
+            "app_path_branch_add_token_local_layer2",
+            app_path_add_token_local_src.as_str(),
+        ),
+        (
+            "app_path_branch_add_token_zero_theorems_layer2",
+            app_path_add_token_zero_thm_src.as_str(),
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();

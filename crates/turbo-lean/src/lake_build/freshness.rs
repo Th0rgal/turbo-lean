@@ -3656,7 +3656,25 @@ pub(super) fn check_and_audit_standalone_modules(
                         cmd.arg("--ro-bind").arg(&dp.pkg_root).arg(&dp.pkg_root);
                     }
                 }
+                let mut plugin_boot_env = std::collections::HashMap::new();
+                plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
+                let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+                    &crate::shm_cache::cache_root(),
+                    &cfg.lean_bin,
+                    &plugin_boot_env,
+                    false,
+                    false,
+                )?;
                 cmd.arg("--ro-bind").arg(&olean_out_dir).arg(&olean_out_dir);
+                if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+                    if !plugin_dir.starts_with(&cfg.root_pkg.pkg_root)
+                        && !plugin_dir.starts_with(tc_prefix)
+                        && !plugin_dir.starts_with(&olean_out_dir)
+                        && !plugin_dir.starts_with(&work_dir)
+                    {
+                        cmd.arg("--ro-bind").arg(plugin_dir).arg(plugin_dir);
+                    }
+                }
                 cmd.arg("--bind").arg(&work_dir).arg(&work_dir);
                 cmd.arg("--chdir").arg(&cfg.root_pkg.pkg_root);
                 cmd.arg(&cfg.lean_bin);
@@ -3664,6 +3682,9 @@ pub(super) fn check_and_audit_standalone_modules(
                 cmd.args(["-M", "4096"]);
                 for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
                     cmd.arg(arg);
+                }
+                if let Some(ref plugin) = poison_plugin {
+                    cmd.arg(format!("--plugin={}", plugin.display()));
                 }
                 cmd.arg("-Dwarn.sorry=true")
                     .arg("-Ddebug.skipKernelTC=false")
@@ -3831,10 +3852,29 @@ pub(super) fn check_and_audit_standalone_modules(
                 if let Some(parent) = staged_olean.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                let raw_standalone = fs::read_to_string(&spec.src_path).unwrap_or_default();
+                let mentions_macro_cmd = raw_standalone.contains("run_cmd")
+                    || raw_standalone.contains("run_elab")
+                    || raw_standalone.contains("run_meta");
+                let poison_eval =
+                    crate::splitter::allow_macro_cmd_enabled() && mentions_macro_cmd;
+                if poison_eval {
+                    crate::splitter::reject_checking_weakening(&raw_standalone)?;
+                }
+                let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+                    &crate::shm_cache::cache_root(),
+                    &cfg.lean_bin,
+                    &env_vars,
+                    poison_eval,
+                    poison_eval || crate::splitter::allow_macro_cmd_enabled(),
+                )?;
                 let mut cmd = crate::module_builder::verifier_command(&cfg.lean_bin, &env_vars)?;
                 cmd.current_dir(canon_dir);
                 for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
                     cmd.arg(arg);
+                }
+                if let Some(ref plugin) = poison_plugin {
+                    cmd.arg(format!("--plugin={}", plugin.display()));
                 }
                 cmd.arg(if allow_sorry {
                     "-Dwarn.sorry=false"

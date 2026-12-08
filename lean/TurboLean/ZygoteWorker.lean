@@ -360,7 +360,14 @@ partial def stxHasUnquotedCheckingWeakeningCmd (inQuot : Bool) (s : Syntax) : Bo
       let t := v.trimAscii.toString
       !inQuot && (t == "run_cmd" || t == "run_elab" || t == "run_meta")
   | .node _ k args =>
-      if !inQuot && (k == `Lean.runCmd || k == `Lean.Parser.Command.runCmd || k == `Lean.Parser.Command.runElab || k == `Lean.Parser.Command.runMeta) then
+      if !inQuot && (
+        k == `Lean.runCmd ||
+        k == `Lean.runElab ||
+        k == `Lean.runMeta ||
+        k == `Lean.Parser.Command.runCmd ||
+        k == `Lean.Parser.Command.runElab ||
+        k == `Lean.Parser.Command.runMeta
+      ) then
         true
       else if s.isAntiquot || s.isAntiquotSplice || k == `antiquotNestedExpr then
         args.any (stxHasUnquotedCheckingWeakeningCmd false)
@@ -381,6 +388,8 @@ partial def stxHasUnquotedExecOrWeakeningCmd (includeEval : Bool) (inQuot : Bool
   | .node _ k args =>
       if !inQuot && (
         k == `Lean.runCmd ||
+        k == `Lean.runElab ||
+        k == `Lean.runMeta ||
         k == `Lean.Parser.Command.runCmd ||
         k == `Lean.Parser.Command.runElab ||
         k == `Lean.Parser.Command.runMeta ||
@@ -408,6 +417,8 @@ partial def stxMentionsAnyCheckingWeakeningToken : Syntax → Bool
       s == "run_cmd" || s == "run_elab" || s == "run_meta"
   | .node _ k args =>
       k == `Lean.runCmd ||
+      k == `Lean.runElab ||
+      k == `Lean.runMeta ||
       k == `Lean.Parser.Command.runCmd ||
       k == `Lean.Parser.Command.runElab ||
       k == `Lean.Parser.Command.runMeta ||
@@ -422,6 +433,8 @@ def installPoisonGateElabs (includeEval : Bool) (env : Environment) (poisonFlag 
   let fn := mkPoisonGateElab poisonFlag
   let baseKinds : List Name := [
     `Lean.runCmd,
+    `Lean.runElab,
+    `Lean.runMeta,
     `Lean.Parser.Command.runCmd,
     `Lean.Parser.Command.runElab,
     `Lean.Parser.Command.runMeta
@@ -436,7 +449,7 @@ def installPoisonGateElabs (includeEval : Bool) (env : Environment) (poisonFlag 
   kinds.foldl
     (fun e k => Command.commandElabAttribute.ext.addLocalEntry e {
       key := k
-      declName := `TurboLean.KernelGate.poisonGateElab
+      declName := Name.mkNum `TurboLean.KernelGate.poisonBuiltinElab 0
       value := fn
       isBuiltin := false
     })
@@ -492,11 +505,23 @@ def isQuotedGrammarKeywordAtom (t : String) : Bool :=
   t == "binder_predicate"
 
 def isDynamicParserApiIdent (s : String) : Bool :=
+  s == "addToken" ||
+  s.endsWith ".addToken" ||
+  s == "addSyntaxNodeKind" ||
+  s.endsWith ".addSyntaxNodeKind" ||
   s.endsWith "addParserTokens" ||
   s.endsWith "registerParserCategory" ||
   s.endsWith "registerParserAttribute" ||
   s.endsWith "registerBuiltinParserAttribute" ||
   s.endsWith "parserExtension" ||
+  s.endsWith "elabRunCmd" ||
+  s.endsWith "elabRunElab" ||
+  s.endsWith "elabRunMeta" ||
+  s.endsWith "elabEvalCore" ||
+  s.endsWith "attributeMapRef" ||
+  s.endsWith "lintersRef" ||
+  s.endsWith "statefulLintersRef" ||
+  s.endsWith "moduleLintersRef" ||
   s.endsWith "Parser.Command.syntax" ||
   s.endsWith "Parser.Command.syntaxAbbrev" ||
   s.endsWith "Parser.Command.syntaxCat" ||

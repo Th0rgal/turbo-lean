@@ -115,11 +115,11 @@ fn compile_and_read_probe_identities(
         let out_olean = out_scratch.path.join(format!("{module}.olean"));
         create_readonly_private_file(&source, probe.as_bytes())?;
         freeze_private_dir(&src_scratch.path)?;
-        if crate::splitter::allow_macro_cmd_enabled()
-            && (probe.contains("run_cmd")
-                || probe.contains("run_elab")
-                || probe.contains("run_meta"))
-        {
+        let mentions_macro_cmd = probe.contains("run_cmd")
+            || probe.contains("run_elab")
+            || probe.contains("run_meta");
+        let mut poison_eval = false;
+        if crate::splitter::allow_macro_cmd_enabled() && mentions_macro_cmd {
             anyhow::ensure!(
                 !is_untrusted,
                 "Soundness hygiene violation: `--allow-macro-cmd` is forbidden on untrusted declaration identity probes"
@@ -132,39 +132,49 @@ fn compile_and_read_probe_identities(
                 "Soundness hygiene violation in declaration identity probe: {}",
                 probe_hyg.flagged_items.join(", ")
             );
-            verify_quoted_macro_cmd_via_zygote(
-                project_dir,
-                &source,
-                env,
-                extra_ro_olean_dirs,
-                Some(probe_started),
-            )?;
+            poison_eval = true;
         }
+        let lean_bin_for_plugin = PathBuf::from(resolve_lean_bin(project_dir)?);
+        let empty_plugin_env = HashMap::new();
+        let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+            &crate::shm_cache::cache_root(),
+            &lean_bin_for_plugin,
+            env.unwrap_or(&empty_plugin_env),
+            poison_eval,
+            poison_eval || crate::splitter::allow_macro_cmd_enabled(),
+        )?;
         let mut ro_binds: Vec<&Path> = Vec::with_capacity(1 + extra_ro_olean_dirs.len());
         ro_binds.push(&src_scratch.path);
         for d in extra_ro_olean_dirs {
             ro_binds.push(d.as_path());
         }
+        let mut extra_ro_mounts: Vec<&Path> = Vec::new();
+        if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+            extra_ro_mounts.push(plugin_dir);
+        }
         let mut compile = if let Some(cmd) = crate::pr_verify::probe_lean_ro_bwrap_command(
             project_dir,
             is_untrusted,
             &ro_binds,
+            &extra_ro_mounts,
             &[&out_scratch.path],
             &probe_nonce,
         )? {
             cmd
         } else {
             let env_ref = env.context("Missing Lean environment for declaration identity probe")?;
-            let lean_bin = resolve_lean_bin(project_dir)?;
             let mut command =
-                crate::module_builder::verifier_command(Path::new(&lean_bin), env_ref)?;
+                crate::module_builder::verifier_command(&lean_bin_for_plugin, env_ref)?;
             command
                 .current_dir(project_dir)
                 .env("TURBO_LEAN_PROBE_NONCE", &probe_nonce);
             command
         };
+        compile.args(crate::module_builder::filter_allowed_lean_args(lean_args));
+        if let Some(ref plugin) = poison_plugin {
+            compile.arg(format!("--plugin={}", plugin.display()));
+        }
         compile
-            .args(crate::module_builder::filter_allowed_lean_args(lean_args))
             .arg(&source)
             .arg("-R")
             .arg(&src_scratch.path)
@@ -213,71 +223,6 @@ fn compile_and_read_probe_identities(
         }
         Ok(decls)
     })
-}
-
-fn verify_quoted_macro_cmd_via_zygote(
-    project_dir: &Path,
-    source_file: &Path,
-    env: Option<&HashMap<String, String>>,
-    extra_ro_olean_dirs: &[PathBuf],
-    request_started: Option<Instant>,
-) -> Result<()> {
-    let env = env.context("Missing Lean environment for `--allow-macro-cmd` parser gate")?;
-    let lean_bin = PathBuf::from(resolve_lean_bin(project_dir)?);
-    let tools = crate::module_builder::ToolchainExecutables::from_lean(&lean_bin)?;
-    let lean_bin = tools.lean.clone();
-    let mut sanitized_env = env.clone();
-    tools.apply_env(&mut sanitized_env);
-    let zygote = crate::zygote::ensure_zygote_binary_at(
-        &crate::shm_cache::cache_root(),
-        &lean_bin,
-        &sanitized_env,
-    )?;
-    let mut prefix_cmd = crate::module_builder::verifier_command(&lean_bin, &sanitized_env)?;
-    prefix_cmd.arg("--print-prefix");
-    let prefix = prefix_cmd
-        .output()
-        .context("Failed to query Lean toolchain prefix for `--allow-macro-cmd` parser gate")?;
-    anyhow::ensure!(prefix.status.success(), "`lean --print-prefix` failed");
-    let prefix = PathBuf::from(String::from_utf8_lossy(&prefix.stdout).trim());
-    let lean_path = extra_ro_olean_dirs
-        .iter()
-        .map(|d| d.display().to_string())
-        .chain(sanitized_env.get("LEAN_PATH").cloned())
-        .chain(std::iter::once(
-            prefix.join("lib/lean").display().to_string(),
-        ))
-        .collect::<Vec<_>>()
-        .join(":");
-    let mut cmd = Command::new(zygote);
-    cmd.current_dir(project_dir)
-        .envs(&sanitized_env)
-        .env("PATH", crate::module_builder::verifier_path(&lean_bin))
-        .env("LEAN", &lean_bin)
-        .env("LEAN_PATH", lean_path)
-        .env(
-            "LD_LIBRARY_PATH",
-            format!(
-                "{}:{}",
-                prefix.join("lib/lean").display(),
-                prefix.join("lib").display()
-            ),
-        )
-        .arg("--check-quoted-macro-cmd")
-        .arg(source_file)
-        .arg(source_file.parent().unwrap_or(project_dir));
-    let budget_ms = crate::zygote::decl_identity_reader_budget_ms(false, request_started);
-    let out = crate::zygote::run_lean_command(&mut cmd, Some(budget_ms))
-        .context("Failed to run `--check-quoted-macro-cmd` parser gate")?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "Soundness hygiene violation in `{}`: {}{}",
-            source_file.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    Ok(())
 }
 
 /// Verified elaboration-context inputs shared by both the fine-grained (`identity_cache_path`)
