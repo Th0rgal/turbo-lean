@@ -13660,6 +13660,25 @@ pub fn run_pr_verify_command(
     let canon_dir = project_dir
         .canonicalize()
         .unwrap_or_else(|_| project_dir.clone());
+    struct AbsentLakeManifestGuard {
+        path: Option<PathBuf>,
+    }
+    impl AbsentLakeManifestGuard {
+        fn restore_now(&self) {
+            if let Some(ref p) = self.path {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    impl Drop for AbsentLakeManifestGuard {
+        fn drop(&mut self) {
+            self.restore_now();
+        }
+    }
+    let absent_lake_manifest_guard = AbsentLakeManifestGuard {
+        path: (!canon_dir.join("lake-manifest.json").exists())
+            .then(|| canon_dir.join("lake-manifest.json")),
+    };
     let toolchain = detect_toolchain(&canon_dir);
     let mut kernel_prov = crate::kernel::resolve_kernel_engine_in_workspace(
         crate::kernel::resolve_kernel_selection_from_env(None)?,
@@ -15258,6 +15277,7 @@ pub fn run_pr_verify_command(
     if !active_trust_pure_elab.is_empty() {
         ver_receipt.bind_trust_pure_elab(&active_trust_pure_elab)?;
     }
+    absent_lake_manifest_guard.restore_now();
     let protected_eval = crate::cache_sync::evaluate_pr_protected_paths(
         &canon_dir,
         &base,
@@ -15269,6 +15289,8 @@ pub fn run_pr_verify_command(
     ver_receipt.bind_trust_tier(
         protected_eval.trust_tier.clone(),
         protected_eval.touched_protected_paths.clone(),
+        protected_eval.slop_flags.clone(),
+        protected_eval.auto_merge_eligible,
         receipt_elapsed_ms,
     )?;
     emit_verification_receipt_with_signing_key(
@@ -15326,6 +15348,12 @@ pub fn run_pr_verify_command(
         "zero_native_decide": !splitter::native_decide_allowed(),
         "elapsed_ms": elapsed_ms,
     });
+    pr_telemetry_json["auto_merge_eligible"] =
+        serde_json::json!(protected_eval.auto_merge_eligible);
+    pr_telemetry_json["slop_flags"] = serde_json::json!(protected_eval.slop_flags);
+    pr_telemetry_json["diff_stats"] = serde_json::json!(protected_eval.diff_stats);
+    pr_telemetry_json["changed_declarations"] =
+        serde_json::json!(protected_eval.changed_declarations);
     kernel_prov.insert_json_fields(&mut pr_telemetry_json);
     crate::mcp::emit_cli_telemetry_event(
         Some(&canon_dir),
@@ -15374,6 +15402,10 @@ pub fn run_pr_verify_command(
             "axiom_flags": classification.axiom_flags,
             "elapsed_ms": elapsed_ms
         });
+        out_json["auto_merge_eligible"] = serde_json::json!(protected_eval.auto_merge_eligible);
+        out_json["slop_flags"] = serde_json::json!(protected_eval.slop_flags);
+        out_json["diff_stats"] = serde_json::json!(protected_eval.diff_stats);
+        out_json["changed_declarations"] = serde_json::json!(protected_eval.changed_declarations);
         kernel_prov.insert_json_fields(&mut out_json);
         if let Some(ref fp) = stmt_fast_path_meta {
             out_json["statement_diff"] = serde_json::json!("skipped_identical_statement_inputs");

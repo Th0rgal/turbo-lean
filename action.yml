@@ -108,11 +108,17 @@ outputs:
     description: "Verified SHA-256 hex digest of downloaded remote-prebuild artifact"
     value: ${{ steps.run-turbo.outputs.artifact_sha256 }}
   trust-tier:
-    description: "PR verification trust tier ('mechanical_only' or 'spec_or_tcb_delta')"
+    description: "PR verification trust tier ('docs_only', 'mechanical_only', or 'spec_or_tcb_delta')"
     value: ${{ steps.run-turbo.outputs.trust_tier }}
   touched-protected-paths:
     description: "JSON array of protected paths touched relative to base-ref in pr-verify"
     value: ${{ steps.run-turbo.outputs.touched_protected_paths }}
+  auto-merge-eligible:
+    description: "Whether the PR diff qualifies for fast-track auto-merge ('true' or 'false')"
+    value: ${{ steps.run-turbo.outputs.auto_merge_eligible }}
+  slop-flags:
+    description: "JSON array of anti-slop warning flags emitted by pr-verify"
+    value: ${{ steps.run-turbo.outputs.slop_flags }}
 
 runs:
   using: "composite"
@@ -474,6 +480,9 @@ runs:
             out.write(f"artifact_sha256={data.get('artifact_sha256', '')}\n")
             out.write(f"trust_tier={data.get('trust_tier', '')}\n")
             out.write(f"touched_protected_paths={json.dumps(data.get('touched_protected_paths', []))}\n")
+            ame = data.get("auto_merge_eligible")
+            out.write(f"auto_merge_eligible={'true' if ame is True else ('false' if ame is False else '')}\n")
+            out.write(f"slop_flags={json.dumps(data.get('slop_flags', []))}\n")
         with open(sys.argv[3], "a") as summary:
             summary.write("### ⚡ `turbo-lean` Verification & CAS Summary\n\n")
             summary.write("| Metric | Value |\n|---|---|\n")
