@@ -6146,8 +6146,11 @@ mod tests {
             olean_bytes[..5].copy_from_slice(b"olean");
             // A v2 header stamped with the resolved compiler's githash: `auto_link = false`
             // enforces the `.olean` skew gate, which fails closed on unparseable headers.
-            olean_bytes[5] = 2;
-            olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+            // Without a resolved compiler (`lean-not-installed`) there is no gate to satisfy.
+            if cfg.lean_githash.len() == 40 {
+                olean_bytes[5] = 2;
+                olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
+            }
             fs::write(&dep_olean, &olean_bytes)?;
             fs::write(&dep_ilean, b"{\"directImports\":[]}")?;
 

@@ -14048,6 +14048,10 @@ mod tests {
             fs::write(lib.join("B.olean"), olean_header(9, "4.99.0", gh))?;
             let err = gate("v4.37.0-rc2", gh).expect_err("unsupported .olean format fails closed");
             assert!(format!("{err:#}").contains("unsupported .olean format v9"), "{err:#}");
+            // A 4.36 `allowClosures` (v3) image was skipped before; it is reported now.
+            fs::write(lib.join("B.olean"), olean_header(3, "4.36.0", gh))?;
+            let err = gate("v4.37.0-rc2", gh).expect_err("v3 .olean fails closed");
+            assert!(format!("{err:#}").contains("unsupported .olean format v3"), "{err:#}");
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);
