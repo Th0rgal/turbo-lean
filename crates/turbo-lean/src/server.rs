@@ -504,20 +504,37 @@ mod tests {
 
     #[test]
     fn shard_policy_is_complete_and_untrusted_requests_are_empty() -> anyhow::Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_prebuilt = std::env::var_os(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV);
+        // Simulate an ambient daemon env var leaked from another workspace.
+        std::env::set_var(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV, "Mathlib.*");
         let root = std::env::temp_dir().join(format!("shard-policy-{}-{}", std::process::id(), crate::pack::next_tmp_id()));
         let store = crate::db::TurboStore::open(Some(&root))?;
         let policy = crate::zygote::REQUEST_POLICY_KEYS.into_iter()
             .map(|key| (key.to_string(), "Policy.explicit".to_string())).collect();
         crate::zygote::set_inbound_policy(policy);
         for domain in ["trusted", "untrusted"] {
-            let (_, env, _) = super::HttpShardReceiptContext::resolve_base(
+            let (_, env, _, _) = super::HttpShardReceiptContext::resolve_base(
                 &store, "leanprover/lean4:v4.36.0", "", "import Init\n", None, &[], "", domain)?;
             for key in crate::zygote::REQUEST_POLICY_KEYS.into_iter().skip(1) {
                 assert_eq!(env.get(key).map(String::as_str), Some(if domain == "trusted" { "Policy.explicit" } else { "" }));
             }
             assert_eq!(env[crate::splitter::ALLOWED_AXIOMS_ENV], "");
+            // Neither trusted requests for a workspace without `[prebuilt] trust_deps` nor
+            // untrusted requests may inherit ambient `TURBO_LEAN_TRUSTED_PREBUILT_DEPS`.
+            assert_eq!(
+                env.get(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV).map(String::as_str),
+                Some(""),
+                "domain={domain} must set explicit empty TURBO_LEAN_TRUSTED_PREBUILT_DEPS"
+            );
         }
         crate::zygote::clear_inbound_policy();
+        match prev_prebuilt {
+            Some(v) => std::env::set_var(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV, v),
+            None => std::env::remove_var(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV),
+        }
         drop(store);
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -1934,11 +1951,29 @@ impl HttpShardReceiptContext {
         Self,
         std::collections::HashMap<String, String>,
         std::path::PathBuf,
+        crate::zygote::ResolvedZygoteContext,
     )> {
         let (mut env_vars, lean_bin) =
             resolve_server_lean_env_and_bin(store, toolchain, req_lean_path)?;
         for (key, value) in crate::zygote::request_policy(&env_vars) {
             env_vars.insert(key, if trust_domain == "trusted" { value } else { String::new() });
+        }
+        if trust_domain != "trusted" {
+            env_vars.insert(
+                crate::splitter::TRUSTED_PREBUILT_DEPS_ENV.to_string(),
+                String::new(),
+            );
+        } else if !env_vars.contains_key(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV) {
+            let cfg_deps =
+                crate::zygote::load_workspace_trusted_prebuilt_deps(req_lean_path, &env_vars)
+                    .unwrap_or_default();
+            // Always insert an explicit per-request value (empty when unset in the target
+            // workspace) so `resolve_trusted_dep_roots_for_zygote_env` never falls back to
+            // ambient daemon `std::env` from another workspace.
+            env_vars.insert(
+                crate::splitter::TRUSTED_PREBUILT_DEPS_ENV.to_string(),
+                cfg_deps,
+            );
         }
         env_vars.insert(
             crate::splitter::ALLOWED_AXIOMS_ENV.to_string(),
@@ -1970,11 +2005,12 @@ impl HttpShardReceiptContext {
                 allowed_axioms: canon_axioms,
                 target_context: Vec::new(),
                 target_content_digests: Vec::new(),
-                toolchain_policy: zctx.toolchain_policy,
+                toolchain_policy: zctx.toolchain_policy.clone(),
                 import_context,
             },
             env_vars,
             lean_bin,
+            zctx,
         ))
     }
 
@@ -2287,7 +2323,7 @@ fn execute_check_shard_payload_deferred_with_domain(
         req.toolchain.as_str()
     };
 
-    let (base_ctx, mut env_vars, lean_bin) = HttpShardReceiptContext::resolve_base(
+    let (base_ctx, mut env_vars, lean_bin, zctx) = HttpShardReceiptContext::resolve_base(
         store,
         toolchain,
         &req.lean_path,
@@ -2378,7 +2414,7 @@ fn execute_check_shard_payload_deferred_with_domain(
     let mut verified_decl_types: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
 
-    match crate::zygote::eval_with_zygote_pool_for_targets(
+    match crate::zygote::eval_with_zygote_pool_for_targets_with_context(
         store,
         toolchain,
         &req.lean_path,
@@ -2388,6 +2424,7 @@ fn execute_check_shard_payload_deferred_with_domain(
         &stub_targets,
         Some(crate::zygote::remaining_timeout_ms(timeout_ms, t0)),
         &filtered_req_args,
+        Some(&zctx),
     ) {
         Ok(zreply) if zreply.import_ok && !zreply.crashed && !zreply.timed_out => {
             if !zreply.ok {
@@ -2594,7 +2631,7 @@ fn execute_check_shards_batch_payload_deferred(
         &parsed_batch.shards,
         &raw_item_targets,
     )?;
-    let (base_ctx, mut env_vars, lean_bin) = HttpShardReceiptContext::resolve_base(
+    let (base_ctx, mut env_vars, lean_bin, zctx) = HttpShardReceiptContext::resolve_base(
         store,
         toolchain,
         &req.lean_path,
@@ -2745,7 +2782,7 @@ fn execute_check_shards_batch_payload_deferred(
     let batch_audit = server_uncached_decls;
     let mut batch_targets: Vec<String> = batch_audit.iter().cloned().collect();
     batch_targets.sort();
-    match crate::zygote::eval_with_zygote_pool_for_targets(
+    match crate::zygote::eval_with_zygote_pool_for_targets_with_context(
         store,
         toolchain,
         &req.lean_path,
@@ -2755,6 +2792,7 @@ fn execute_check_shards_batch_payload_deferred(
         &batch_targets,
         Some(crate::zygote::remaining_timeout_ms(timeout_ms, t0)),
         &filtered_batch_args,
+        (cache_hits == 0).then_some(&zctx),
     ) {
         Ok(zreply) if zreply.import_ok || zreply.crashed || zreply.timed_out => {
             zygote_handled = true;

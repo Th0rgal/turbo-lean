@@ -177,8 +177,10 @@ pub(crate) struct LakeClosureCache {
     pub(super) cutoff_pins: HashMap<(PathBuf, String), CutoffPinBaseline>,
     pub(super) clean_git_pin_memo: HashMap<PathBuf, bool>,
     #[allow(clippy::type_complexity)]
-    pub(super) input_dep_memo:
-        HashMap<(PathBuf, String), (bool, Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>)>,
+    pub(super) input_dep_memo: HashMap<
+        (PathBuf, String),
+        (bool, std::sync::Arc<Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>>),
+    >,
     #[allow(clippy::type_complexity)]
     pub(super) workspace_lake_inputs: Option<(String, Vec<(PathBuf, crate::zygote::OleanFileStatSig)>)>,
     pub(super) verified_toolchain_mods: HashMap<String, crate::zygote::OleanFileStatSig>,
@@ -471,7 +473,7 @@ impl LakeClosureCache {
         src_by_path: &HashMap<PathBuf, String>,
         visiting: &mut HashSet<(PathBuf, String)>,
         verified_this_call: &mut HashSet<(PathBuf, String)>,
-    ) -> (bool, Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>) {
+    ) -> (bool, std::sync::Arc<Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)>>) {
         let key = (spec.pkg_root.clone(), spec.module_name.clone());
         if let Some((cached_res, tracked)) = self.input_dep_memo.get(&key).cloned() {
             let valid = verified_this_call.contains(&key)
@@ -489,14 +491,16 @@ impl LakeClosureCache {
             self.input_dep_memo.remove(&key);
         }
         if !visiting.insert(key.clone()) {
-            return (true, Vec::new());
+            return (true, std::sync::Arc::new(Vec::new()));
         }
         let had_cycle_ancestor = visiting.len() > 1;
         let mut tracked_stats: Vec<(PathBuf, Option<crate::zygote::OleanFileStatSig>)> = Vec::new();
+        let mut tracked_seen: HashSet<PathBuf> = HashSet::new();
         let res = (|| -> bool {
             let cur_sig = path_regular_stat_sig_nofollow(&spec.src_path);
             let hdr_to_walk: HeaderInfo;
             if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
+                tracked_seen.insert(spec.src_path.clone());
                 tracked_stats.push((spec.src_path.clone(), cur_sig));
                 if module_directly_depends_on_lake_inputs_from_analysis(
                     cfg,
@@ -522,6 +526,7 @@ impl LakeClosureCache {
                 } else {
                     return true;
                 };
+                tracked_seen.insert(spec.src_path.clone());
                 tracked_stats.push((spec.src_path.clone(), cur_sig));
                 if module_directly_depends_on_lake_inputs(
                     cfg,
@@ -552,13 +557,26 @@ impl LakeClosureCache {
                                 visiting,
                                 verified_this_call,
                             );
-                        for item in sub_tracked {
-                            if !tracked_stats.iter().any(|(p, _)| p == &item.0) {
-                                tracked_stats.push(item);
-                            }
-                        }
                         if sub_res {
+                            // Retain only the witness chain (`spec.src_path` + `sub_tracked`)
+                            // proving reachability to a Lake input; earlier `false` siblings are
+                            // unnecessary to keep `res == true` valid.
+                            tracked_stats.truncate(1);
+                            tracked_seen.clear();
+                            if let Some((p, _)) = tracked_stats.first() {
+                                tracked_seen.insert(p.clone());
+                            }
+                            for item in sub_tracked.iter() {
+                                if tracked_seen.insert(item.0.clone()) {
+                                    tracked_stats.push(item.clone());
+                                }
+                            }
                             return true;
+                        }
+                        for item in sub_tracked.iter() {
+                            if tracked_seen.insert(item.0.clone()) {
+                                tracked_stats.push(item.clone());
+                            }
                         }
                     }
                     ImportSite::Prebuilt(_) | ImportSite::Unresolved => return true,
@@ -567,12 +585,13 @@ impl LakeClosureCache {
             false
         })();
         visiting.remove(&key);
+        let tracked_arc = std::sync::Arc::new(tracked_stats);
         if !res || !had_cycle_ancestor {
             self.input_dep_memo
-                .insert(key.clone(), (res, tracked_stats.clone()));
+                .insert(key.clone(), (res, std::sync::Arc::clone(&tracked_arc)));
             verified_this_call.insert(key);
         }
-        (res, tracked_stats)
+        (res, tracked_arc)
     }
 }
 
@@ -910,7 +929,7 @@ pub(crate) fn olean_digest_is(_cfg: &ProjectConfig, olean: &Path, pin: &str) -> 
 /// Device/inode/size/mtime/ctime fingerprint of an `.olean` artifact set, returned only when
 /// every present artifact is a non-symlink regular file on a subsecond-timestamp filesystem
 /// whose `ctime` already predates `now_ns - STAT_TRUST_WINDOW_NS`.
-pub(super) fn olean_artifact_stat_fingerprint_for_store(olean: &Path) -> Option<String> {
+pub(crate) fn olean_artifact_stat_fingerprint_for_store(olean: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         let now_ns = crate::zygote::wall_clock_ns();
@@ -1207,6 +1226,40 @@ pub(crate) fn dep_pkg_module_stale(
     let Ok(expected_lake_inputs) = cache.workspace_lake_inputs_digest_cached(cfg) else {
         return true;
     };
+    let olean = spec_olean_path(&spec);
+    if !cfg.is_untrusted
+        && !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && !cfg.lean_bin.as_os_str().is_empty()
+        && !spec.is_root_pkg
+        && fs::symlink_metadata(&olean).is_ok()
+    {
+        let deps_pats = crate::splitter::active_prebuilt_deps_trust_patterns();
+        let dp_opt = package_by_root(cfg, &spec.pkg_root);
+        if !deps_pats.is_empty()
+            && trust_deps_pattern_matches(&deps_pats, &spec.module_name, dp_opt)
+            && is_git_pinned_manifest_package(cfg, &spec)
+        {
+            let manifest_path = spec
+                .pkg_root
+                .join(".lake/build/.turbo_verified_sources.json");
+            if let Some(summary) = load_dep_manifest_summary_cached(&manifest_path) {
+                if summary.pkg_name == spec.pkg_name
+                    && summary.toolchain == cfg.toolchain
+                    && summary.lean_githash == cfg.lean_githash
+                    && summary.pkg_config_digest == spec.pkg_config_digest
+                    && summary.lake_inputs_digest == expected_lake_inputs
+                    && summary.get_rel_src(&spec_rel_src(&spec)).is_some_and(|ent| {
+                        ent.lake_inputs_digest == expected_lake_inputs
+                            && !ent.artifact_stat_fingerprint.is_empty()
+                            && olean_artifact_stat_fingerprint_for_store(&olean).as_deref()
+                                == Some(ent.artifact_stat_fingerprint.as_str())
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+    }
     let Some(cached_manifest) = load_cached_pkg_manifest(
         &mut cache.manifests,
         cfg,
@@ -1217,7 +1270,6 @@ pub(crate) fn dep_pkg_module_stale(
     else {
         return true;
     };
-    let olean = spec_olean_path(&spec);
     let olean_present = fs::symlink_metadata(&olean).is_ok();
     if let Some(entry) = cached_manifest
         .raw
@@ -2015,10 +2067,7 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
         norm(&root.join(first))
     };
     for lib in &pkg.libs {
-        let root = match &lib.src_dir {
-            Some(dir) => norm(&base.join(dir)),
-            None => base.clone(),
-        };
+        let root = norm(&pkg.target_src_rel(lib.src_dir.as_deref()));
         if lib.globs.is_empty() && lib.roots.is_empty() && overlaps(&rel, &root) {
             return true;
         }
@@ -2039,16 +2088,29 @@ pub(crate) fn package_gitlink_touches_lean(rel: &Path, pkg: &PackageConfig) -> b
         }
     }
     for exe in &pkg.exes {
-        let root = match &exe.src_dir {
-            Some(dir) => norm(&base.join(dir)),
-            None => base.clone(),
-        };
+        let root = norm(&pkg.target_src_rel(exe.src_dir.as_deref()));
         let prefix = module_prefix(&root, &exe.root);
         if overlaps(&rel, &prefix) || overlaps(&rel, &prefix.with_extension("lean")) {
             return true;
         }
     }
     false
+}
+
+fn warn_clean_git_pin_unavailable_once(canon: &Path, err: &anyhow::Error) {
+    let msg = format!("{err:#}");
+    if !(msg.contains("Trusted Git unavailable") || msg.contains("requires Git >=")) {
+        return;
+    }
+    static WARNED: OnceLock<()> = OnceLock::new();
+    WARNED.get_or_init(|| {
+        eprintln!(
+            "turbo-lean: WARNING: clean git-pinned dependency check failed closed for {} because \
+             trusted Git is unavailable ({msg}). Pinned-dependency reuse and `[host_effects] trust` \
+             require Git >= 2.46; install Git >= 2.46 or set TURBO_LEAN_GIT=/abs/path/to/git.",
+            canon.display()
+        );
+    });
 }
 
 pub(crate) fn is_clean_pinned_git_checkout(
@@ -2089,7 +2151,7 @@ pub(crate) fn is_clean_pinned_git_checkout(
     }
     let computed = (|| -> Option<bool> {
         let mut allowed_gitlinks: Vec<PathBuf> = Vec::new();
-        if crate::trusted_tools::reject_gitlinks_filtered(
+        if let Err(err) = crate::trusted_tools::reject_gitlinks_filtered(
             &canon,
             &[expected],
             Path::new("."),
@@ -2100,14 +2162,19 @@ pub(crate) fn is_clean_pinned_git_checkout(
                 }
                 touches
             },
-        )
-        .is_err()
-        {
+        ) {
+            warn_clean_git_pin_unavailable_once(&canon, &err);
             return Some(false);
         }
         allowed_gitlinks.sort();
         allowed_gitlinks.dedup();
-        let mut rev_cmd = crate::trusted_tools::git(&canon).ok()?;
+        let mut rev_cmd = match crate::trusted_tools::git(&canon) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                warn_clean_git_pin_unavailable_once(&canon, &err);
+                return Some(false);
+            }
+        };
         let rev_out = rev_cmd
             .args([
                 "--no-optional-locks",
@@ -2125,7 +2192,13 @@ pub(crate) fn is_clean_pinned_git_checkout(
         if !head_rev.trim().eq_ignore_ascii_case(expected) {
             return Some(false);
         }
-        let mut st_cmd = crate::trusted_tools::git(&canon).ok()?;
+        let mut st_cmd = match crate::trusted_tools::git(&canon) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                warn_clean_git_pin_unavailable_once(&canon, &err);
+                return Some(false);
+            }
+        };
         let st_out = st_cmd
             .args([
                 "--no-optional-locks",
@@ -3181,6 +3254,15 @@ pub(crate) fn dep_pkg_import_pins_consistent(
     let use_global_memo = cache.cutoff_pins.is_empty()
         && !cache.post_lake_refresh
         && !cache.allow_stale_manifest_hydration;
+    let trusted_deps_pats: Vec<String> = if !strict_policy
+        && !cfg.is_untrusted
+        && !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && !cfg.lean_bin.as_os_str().is_empty()
+    {
+        crate::splitter::active_prebuilt_deps_trust_patterns()
+    } else {
+        Vec::new()
+    };
     while let Some((cur, req)) = stack.pop() {
         let key = (cur.pkg_root.clone(), cur.module_name.clone());
         let req_spec = req.as_spec();
@@ -3191,6 +3273,45 @@ pub(crate) fn dep_pkg_import_pins_consistent(
             continue;
         }
         let rel_src = spec_rel_src(&cur);
+        if !trusted_deps_pats.is_empty()
+            && !cur.is_root_pkg
+            && trust_deps_pattern_matches(
+                &trusted_deps_pats,
+                &cur.module_name,
+                package_by_root(cfg, &cur.pkg_root),
+            )
+            && is_git_pinned_manifest_package(cfg, &cur)
+        {
+            let manifest_path = cur
+                .pkg_root
+                .join(".lake/build/.turbo_verified_sources.json");
+            if let Some(summary) = load_dep_manifest_summary_cached(&manifest_path) {
+                if summary.pkg_name == cur.pkg_name
+                    && summary.toolchain == cfg.toolchain
+                    && summary.lean_githash == cfg.lean_githash
+                    && summary.pkg_config_digest == cur.pkg_config_digest
+                    && summary.lake_inputs_digest == expected_lake_inputs
+                    && summary.contains_rel_src(&rel_src)
+                {
+                    let olean_path = spec_olean_path(&cur);
+                    let direct_pin_ok = olean_digest_is(cfg, &olean_path, &req.full_pin)
+                        || match req.tier_pin.as_ref() {
+                            Some((DepImportVisibility::PublicExport, exp)) if !exp.is_empty() => {
+                                compute_dep_export_olean_digest_with_policy(&olean_path, true)
+                                    .is_ok_and(|d| d == *exp)
+                            }
+                            Some((DepImportVisibility::MetaExport, meta)) if !meta.is_empty() => {
+                                compute_dep_meta_olean_digest_with_policy(&olean_path, true)
+                                    .is_ok_and(|d| d == *meta)
+                            }
+                            _ => false,
+                        };
+                    if direct_pin_ok {
+                        continue;
+                    }
+                }
+            }
+        }
         let dep_closure_input_free = !cur.is_root_pkg
             && !cache.module_closure_depends_on_lake_inputs(cfg, &cur);
         let (raw_has_entry, raw_is_some, raw_pkg_matched_entry, validated_entry) = {
@@ -4749,6 +4870,7 @@ pub(super) fn collect_fresh_dep_pkg_closure(
         let mut queue: VecDeque<(DiscoveredModuleSpec, Option<std::time::SystemTime>)> =
             VecDeque::new();
         let mut olean_pairs = Vec::new();
+        let mut seen_pair_mods: HashSet<String> = HashSet::new();
         visited.insert((
             initial_spec.pkg_root.clone(),
             initial_spec.module_name.clone(),
@@ -4819,7 +4941,11 @@ pub(super) fn collect_fresh_dep_pkg_closure(
                 if let Some(sub_cached) = memo.fresh_closure.get(&sub_key) {
                     match sub_cached {
                         Ok(Some(sub_pairs)) => {
-                            olean_pairs.extend(sub_pairs.iter().cloned());
+                            for pair in sub_pairs {
+                                if seen_pair_mods.insert(pair.0.clone()) {
+                                    olean_pairs.push(pair.clone());
+                                }
+                            }
                             continue;
                         }
                         Ok(None) => return Ok(None),
@@ -4827,7 +4953,9 @@ pub(super) fn collect_fresh_dep_pkg_closure(
                     }
                 }
             }
-            olean_pairs.push((cur.module_name.clone(), olean_path));
+            if seen_pair_mods.insert(cur.module_name.clone()) {
+                olean_pairs.push((cur.module_name.clone(), olean_path));
+            }
             for imp in hdr.imports {
                 let matches = memo.resolve_dep_pkg_matches(cfg, &imp);
                 if matches.len() > 1 {
@@ -4861,7 +4989,11 @@ pub(super) fn collect_fresh_dep_pkg_closure(
                         if let Some(pb_closure) =
                             memo.collect_prebuilt_olean_closure(cfg, &imp, &pb_path)
                         {
-                            olean_pairs.extend(pb_closure);
+                            for pair in pb_closure {
+                                if seen_pair_mods.insert(pair.0.clone()) {
+                                    olean_pairs.push(pair);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -4983,7 +5115,7 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
             }
             if let Ok(mut g) = memo.lock() {
                 if current_memo_window() == window {
-                    if g.len() >= 65_536 {
+                    if g.len() >= 524_288 {
                         g.clear();
                     }
                     g.insert(olean_path.to_path_buf(), (window, cur_stats, hit.clone()));
@@ -4995,7 +5127,7 @@ pub(crate) fn compute_olean_artifact_set_digest_with_policy(
             if let Some(hit) = read_shm_olean_artifact_set_digest(olean_path, &cur_stats) {
                 if let Ok(mut g) = memo.lock() {
                     if current_memo_window() == window {
-                        if g.len() >= 65_536 {
+                        if g.len() >= 524_288 {
                             g.clear();
                         }
                         g.insert(olean_path.to_path_buf(), (window, cur_stats, hit.clone()));
@@ -5292,7 +5424,7 @@ pub(crate) fn lookup_cached_artifact_file_hash(
                 {
                     if let Ok(mut g) = memo.lock() {
                         if current_memo_window() == window {
-                            if g.len() >= 65_536 {
+                            if g.len() >= 524_288 {
                                 g.clear();
                             }
                             g.insert(canon_bytes, (window, entry.clone()));
@@ -5322,7 +5454,7 @@ pub(crate) fn store_cached_artifact_file_hash(
     let memo = PER_FILE_ARTIFACT_HASH_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut g) = memo.lock() {
         if current_memo_window() == window {
-            if g.len() >= 65_536 {
+            if g.len() >= 524_288 {
                 g.clear();
             }
             // Preserve parsed imports if an earlier entry for the exact same stat already had them.
@@ -6495,7 +6627,7 @@ pub(crate) fn load_source_analysis_cached(
                             let arc = std::sync::Arc::new(entry);
                             if let Ok(mut g) = memo.lock() {
                                 if current_memo_window() == window {
-                                    if g.len() >= 16_384 {
+                                    if g.len() >= 65_536 {
                                         g.clear();
                                     }
                                     g.insert(canon_bytes.clone(), (window, std::sync::Arc::clone(&arc)));
@@ -6504,7 +6636,7 @@ pub(crate) fn load_source_analysis_cached(
                             let hyg_memo = SOURCE_HYGIENE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
                             if let Ok(mut hg) = hyg_memo.lock() {
                                 if current_memo_window() == window {
-                                    if hg.len() >= 65_536 {
+                                    if hg.len() >= 262_144 {
                                         hg.clear();
                                     }
                                     hg.insert(canon_bytes.clone(), (window, cur_stat, arc.hygiene.clone()));
@@ -6571,7 +6703,7 @@ pub(crate) fn load_source_analysis_cached(
                 let memo = SOURCE_ANALYSIS_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
                 if let Ok(mut g) = memo.lock() {
                     if current_memo_window() == window {
-                        if g.len() >= 16_384 {
+                        if g.len() >= 65_536 {
                             g.clear();
                         }
                         g.insert(canon_bytes.clone(), (window, std::sync::Arc::clone(&arc)));
@@ -6580,7 +6712,7 @@ pub(crate) fn load_source_analysis_cached(
                 let hyg_memo = SOURCE_HYGIENE_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
                 if let Ok(mut hg) = hyg_memo.lock() {
                     if current_memo_window() == window {
-                        if hg.len() >= 65_536 {
+                        if hg.len() >= 262_144 {
                             hg.clear();
                         }
                         hg.insert(canon_bytes, (window, post_st, arc.hygiene.clone()));
@@ -6617,6 +6749,11 @@ pub(crate) fn load_source_hygiene_cached(src_path: &Path) -> Result<splitter::Hy
                     if *w == window && *cached_st == st {
                         return Ok(hyg.clone());
                     }
+                }
+            }
+            if allow_shm {
+                if let Ok(an) = load_source_analysis_cached(src_path) {
+                    return Ok(an.hygiene.clone());
                 }
             }
             let key = blake3::hash(src_path.to_string_lossy().as_bytes())
@@ -7009,10 +7146,10 @@ pub(super) fn resolve_olean_import_closure_cached_with_stat_memo(
 #[derive(Clone)]
 pub(super) struct ReplayClosureMemoEntry {
     pub(super) generation: u64,
-    pub(super) reach: Vec<usize>,
-    pub(super) resolved_mods: Vec<(String, PathBuf)>,
-    pub(super) tc_mods: Vec<String>,
-    pub(super) non_tc_mods: Vec<(String, PathBuf, String)>,
+    pub(super) child_ids: Vec<usize>,
+    pub(super) direct_resolved: Vec<(String, PathBuf)>,
+    pub(super) direct_tc: Vec<String>,
+    pub(super) direct_non_tc: Vec<(String, usize, String)>,
 }
 
 #[derive(Clone)]
@@ -7195,27 +7332,29 @@ impl ReplayLookupBatchCache {
         id
     }
 
-    pub(super) fn closure_memo_is_fresh(&self, entry: &ReplayClosureMemoEntry) -> bool {
+    pub(super) fn node_direct_is_fresh(
+        &self,
+        uid: usize,
+        entry: &ReplayClosureMemoEntry,
+    ) -> bool {
         if self.batch_read_only {
             return true;
         }
-        for &nid in &entry.reach {
-            let Some(expected_sig) = self.node_header_sigs[nid] else {
-                return false;
-            };
-            if !crate::zygote::dev_records_subsecond_timestamps(&expected_sig)
-                || path_olean_stat_sig(&self.node_pool[nid]) != Some(expected_sig)
-            {
-                return false;
-            }
+        let Some(expected_sig) = self.node_header_sigs[uid] else {
+            return false;
+        };
+        if !crate::zygote::dev_records_subsecond_timestamps(&expected_sig)
+            || path_olean_stat_sig(&self.node_pool[uid]) != Some(expected_sig)
+        {
+            return false;
         }
-        for (m, cached_p) in &entry.resolved_mods {
+        for (m, cached_p) in &entry.direct_resolved {
             if self.resolve_module_along_dirs(m).as_ref() != Some(cached_p) {
                 return false;
             }
         }
-        for (_, dep_p, expected_dig) in &entry.non_tc_mods {
-            let Ok(cur_dig) = compute_replayed_olean_ilean_digest(dep_p) else {
+        for (_, cid, expected_dig) in &entry.direct_non_tc {
+            let Ok(cur_dig) = compute_replayed_olean_ilean_digest(&self.node_pool[*cid]) else {
                 return false;
             };
             if &cur_dig != expected_dig {
@@ -7225,139 +7364,87 @@ impl ReplayLookupBatchCache {
         true
     }
 
-    pub(super) fn ensure_node_closure(&mut self, cfg: &ProjectConfig, olean_path: &Path) -> Result<usize> {
-        let mut root_id = self.intern_node(olean_path);
-        if let Some(ref entry) = self.node_closures[root_id] {
-            if self.closure_memo_is_fresh(entry) {
-                return Ok(root_id);
+    pub(super) fn ensure_node_closure(
+        &mut self,
+        cfg: &ProjectConfig,
+        olean_path: &Path,
+    ) -> Result<(usize, u64)> {
+        let root_id = self.intern_node(olean_path);
+        let mut stack: Vec<usize> = vec![root_id];
+        let mut visited: HashSet<usize> = HashSet::new();
+        let mut max_gen: u64 = 0;
+        while let Some(uid) = stack.pop() {
+            if !visited.insert(uid) {
+                continue;
             }
-            self.invalidate_memo();
-            root_id = self.intern_node(olean_path);
-        }
-        enum Frame {
-            Enter(usize),
-            Exit(
-                usize,
-                Vec<usize>,
-                Vec<(String, PathBuf)>,
-                Vec<String>,
-                Vec<(String, PathBuf, String)>,
-            ),
-        }
-        let mut stack = vec![Frame::Enter(root_id)];
-        let mut visiting: HashSet<usize> = HashSet::new();
-        let mut fresh_this_call: HashSet<usize> = HashSet::new();
-        while let Some(frame) = stack.pop() {
-            match frame {
-                Frame::Enter(uid) => {
-                    if let Some(ref existing) = self.node_closures[uid] {
-                        if fresh_this_call.contains(&uid) || self.closure_memo_is_fresh(existing) {
-                            fresh_this_call.insert(uid);
-                            continue;
+            if let Some(ref existing) = self.node_closures[uid] {
+                if self.node_direct_is_fresh(uid, existing) {
+                    max_gen = max_gen.max(existing.generation);
+                    for &cid in existing.child_ids.iter().rev() {
+                        if !visited.contains(&cid) {
+                            stack.push(cid);
                         }
-                        self.node_closures[uid] = None;
-                        self.node_header_sigs[uid] = None;
                     }
-                    if !visiting.insert(uid) {
-                        continue;
-                    }
-                    let cur_path = self.node_pool[uid].clone();
-                    let pre_sig = path_olean_stat_sig(&cur_path);
-                    let (imps, _) =
-                        read_olean_binary_imports_cached(&cur_path).with_context(|| {
-                            format!(
-                                "Failed to parse binary `.olean` header of `{}`: fail-closed",
-                                cur_path.display()
-                            )
-                        })?;
-                    let post_sig = path_olean_stat_sig(&cur_path);
-                    self.node_header_sigs[uid] = if pre_sig.is_some() && pre_sig == post_sig {
-                        post_sig
-                    } else {
-                        None
-                    };
-                    let mut direct_resolved = Vec::with_capacity(imps.len());
-                    let mut direct_tc = Vec::new();
-                    let mut direct_non_tc = Vec::new();
-                    let mut child_ids = Vec::new();
-                    for imp in imps {
-                        let m = imp.module;
-                        let path = self.resolve_module_along_dirs_cached(&m).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Unresolvable binary import `{}` required by `{}` along LEAN_PATH: fail-closed",
-                                m,
-                                cur_path.display()
-                            )
-                        })?;
-                        self.path_memo.insert(m.clone(), path.clone());
-                        direct_resolved.push((m.clone(), path.clone()));
-                        if self.is_tc_olean_cached(cfg, &path) {
-                            direct_tc.push(m);
-                            continue;
-                        }
-                        let dep_dig = self.replayed_digest_cached(&path)?;
-                        let cid = self.intern_node(&path);
-                        child_ids.push(cid);
-                        direct_non_tc.push((m, path, dep_dig));
-                    }
-                    let mut to_visit: Vec<usize> = Vec::new();
-                    for &cid in &child_ids {
-                        if fresh_this_call.contains(&cid) {
-                            continue;
-                        }
-                        if let Some(ref e) = self.node_closures[cid] {
-                            if self.closure_memo_is_fresh(e) {
-                                fresh_this_call.insert(cid);
-                                continue;
-                            }
-                        }
-                        to_visit.push(cid);
-                    }
-                    stack.push(Frame::Exit(
-                        uid,
-                        child_ids,
-                        direct_resolved,
-                        direct_tc,
-                        direct_non_tc,
-                    ));
-                    for cid in to_visit.into_iter().rev() {
-                        stack.push(Frame::Enter(cid));
-                    }
+                    continue;
                 }
-                Frame::Exit(uid, child_ids, mut resolved_vec, mut tc_vec, mut non_tc_vec) => {
-                    visiting.remove(&uid);
-                    let mut reach: Vec<usize> = Vec::with_capacity(1 + child_ids.len() * 8);
-                    reach.push(uid);
-                    for cid in child_ids {
-                        if let Some(ch_entry) = &self.node_closures[cid] {
-                            reach.extend_from_slice(&ch_entry.reach);
-                            resolved_vec.extend(ch_entry.resolved_mods.iter().cloned());
-                            tc_vec.extend(ch_entry.tc_mods.iter().cloned());
-                            non_tc_vec.extend(ch_entry.non_tc_mods.iter().cloned());
-                        }
-                    }
-                    reach.sort_unstable();
-                    reach.dedup();
-                    resolved_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    resolved_vec.dedup_by(|a, b| a.0 == b.0);
-                    tc_vec.sort_unstable();
-                    tc_vec.dedup();
-                    non_tc_vec.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    non_tc_vec.dedup_by(|a, b| a.0 == b.0);
-                    let generation = self.next_closure_gen;
-                    self.next_closure_gen += 1;
-                    self.node_closures[uid] = Some(ReplayClosureMemoEntry {
-                        generation,
-                        reach,
-                        resolved_mods: resolved_vec,
-                        tc_mods: tc_vec,
-                        non_tc_mods: non_tc_vec,
-                    });
-                    fresh_this_call.insert(uid);
+                self.node_closures[uid] = None;
+                self.node_header_sigs[uid] = None;
+            }
+            let cur_path = self.node_pool[uid].clone();
+            let pre_sig = path_olean_stat_sig(&cur_path);
+            let (imps, _) = read_olean_binary_imports_cached(&cur_path).with_context(|| {
+                format!(
+                    "Failed to parse binary `.olean` header of `{}`: fail-closed",
+                    cur_path.display()
+                )
+            })?;
+            let post_sig = path_olean_stat_sig(&cur_path);
+            self.node_header_sigs[uid] = if pre_sig.is_some() && pre_sig == post_sig {
+                post_sig
+            } else {
+                None
+            };
+            let mut direct_resolved = Vec::with_capacity(imps.len());
+            let mut direct_tc = Vec::new();
+            let mut direct_non_tc = Vec::new();
+            let mut child_ids = Vec::new();
+            for imp in imps {
+                let m = imp.module;
+                let path = self.resolve_module_along_dirs_cached(&m).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unresolvable binary import `{}` required by `{}` along LEAN_PATH: fail-closed",
+                        m,
+                        cur_path.display()
+                    )
+                })?;
+                self.path_memo.insert(m.clone(), path.clone());
+                direct_resolved.push((m.clone(), path.clone()));
+                if self.is_tc_olean_cached(cfg, &path) {
+                    direct_tc.push(m);
+                    continue;
+                }
+                let dep_dig = self.replayed_digest_cached(&path)?;
+                let cid = self.intern_node(&path);
+                child_ids.push(cid);
+                direct_non_tc.push((m, cid, dep_dig));
+            }
+            let generation = self.next_closure_gen;
+            self.next_closure_gen += 1;
+            max_gen = max_gen.max(generation);
+            for &cid in child_ids.iter().rev() {
+                if !visited.contains(&cid) {
+                    stack.push(cid);
                 }
             }
+            self.node_closures[uid] = Some(ReplayClosureMemoEntry {
+                generation,
+                child_ids,
+                direct_resolved,
+                direct_tc,
+                direct_non_tc,
+            });
         }
-        Ok(root_id)
+        Ok((root_id, max_gen))
     }
 
     pub(super) fn is_root_olean(&self, olean_path: &Path) -> bool {
@@ -7400,19 +7487,45 @@ impl ReplayLookupBatchCache {
         olean_path: &Path,
         binds_policy: bool,
     ) -> Result<(usize, String)> {
-        let root_id = self.ensure_node_closure(cfg, olean_path)?;
-        let Some(entry) = &self.node_closures[root_id] else {
+        let (root_id, cur_gen) = self.ensure_node_closure(cfg, olean_path)?;
+        if self.node_closures.get(root_id).and_then(Option::as_ref).is_none() {
             anyhow::bail!(
                 "Failed to memoize binary import closure for `{}`: fail-closed",
                 olean_path.display()
             );
-        };
-        let cur_gen = entry.generation;
+        }
         if let Some((hit_gen, hit)) = self.env_memo.get(&(binds_policy, olean_path.to_path_buf())) {
             if *hit_gen == cur_gen {
                 return Ok((root_id, hit.clone()));
             }
         }
+        let mut visited = vec![false; self.node_pool.len()];
+        let mut stack = vec![root_id];
+        visited[root_id] = true;
+        let mut tc_refs: Vec<&str> = Vec::new();
+        let mut non_tc_refs: Vec<(&str, &str)> = Vec::new();
+        while let Some(uid) = stack.pop() {
+            let Some(entry) = self.node_closures[uid].as_ref() else {
+                anyhow::bail!(
+                    "Failed to memoize binary import closure for `{}`: fail-closed",
+                    olean_path.display()
+                );
+            };
+            for tc_m in &entry.direct_tc {
+                tc_refs.push(tc_m.as_str());
+            }
+            for (dep_m, cid, dep_dig) in &entry.direct_non_tc {
+                non_tc_refs.push((dep_m.as_str(), dep_dig.as_str()));
+                if !visited[*cid] {
+                    visited[*cid] = true;
+                    stack.push(*cid);
+                }
+            }
+        }
+        tc_refs.sort_unstable();
+        tc_refs.dedup();
+        non_tc_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        non_tc_refs.dedup_by(|a, b| a.0 == b.0);
         let policy_dig_ref = if binds_policy {
             self.policy_dig.as_str()
         } else {
@@ -7424,12 +7537,12 @@ impl ReplayLookupBatchCache {
         if binds_policy && !policy_dig_ref.is_empty() {
             update_lp(&mut h, b"kernel_policy", policy_dig_ref.as_bytes());
         }
-        h.update(&(entry.tc_mods.len() as u64).to_le_bytes());
-        for tc_m in entry.tc_mods.iter() {
+        h.update(&(tc_refs.len() as u64).to_le_bytes());
+        for tc_m in tc_refs {
             update_lp(&mut h, b"tc", tc_m.as_bytes());
         }
-        h.update(&(entry.non_tc_mods.len() as u64).to_le_bytes());
-        for (dep_m, _, dep_dig) in entry.non_tc_mods.iter() {
+        h.update(&(non_tc_refs.len() as u64).to_le_bytes());
+        for (dep_m, dep_dig) in non_tc_refs {
             update_lp(&mut h, b"dep_mod", dep_m.as_bytes());
             update_lp(&mut h, b"dep_dig", dep_dig.as_bytes());
         }
@@ -7446,24 +7559,47 @@ impl ReplayLookupBatchCache {
         root_id: usize,
         artifact_digest: String,
     ) -> Option<VerifiedFastStoreAuthority> {
-        let entry = self.node_closures.get(root_id)?.as_ref()?;
-        if !self.closure_memo_is_fresh(entry) {
+        if root_id >= self.node_pool.len() {
             return None;
         }
-        let mut reach_sigs = Vec::with_capacity(entry.reach.len());
-        for &nid in &entry.reach {
+        let mut visited = vec![false; self.node_pool.len()];
+        let mut stack = vec![root_id];
+        visited[root_id] = true;
+        let mut reach_ids: Vec<usize> = Vec::new();
+        let mut resolved_mods: Vec<(String, PathBuf)> = Vec::new();
+        let mut non_tc_raw: Vec<(String, PathBuf, String)> = Vec::new();
+        while let Some(uid) = stack.pop() {
+            let entry = self.node_closures.get(uid)?.as_ref()?;
+            if !self.node_direct_is_fresh(uid, entry) {
+                return None;
+            }
+            reach_ids.push(uid);
+            resolved_mods.extend(entry.direct_resolved.iter().cloned());
+            for (dep_m, cid, dep_dig) in &entry.direct_non_tc {
+                let dep_p = self.node_pool.get(*cid)?.clone();
+                non_tc_raw.push((dep_m.clone(), dep_p, dep_dig.clone()));
+                if !visited[*cid] {
+                    visited[*cid] = true;
+                    stack.push(*cid);
+                }
+            }
+        }
+        reach_ids.sort_unstable();
+        reach_ids.dedup();
+        resolved_mods.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        resolved_mods.dedup_by(|a, b| a.0 == b.0);
+        non_tc_raw.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        non_tc_raw.dedup_by(|a, b| a.0 == b.0);
+        let mut reach_sigs = Vec::with_capacity(reach_ids.len());
+        for nid in reach_ids {
             let sig = self.node_header_sigs.get(nid).copied().flatten()?;
             reach_sigs.push((self.node_pool.get(nid)?.clone(), sig));
         }
         Some(VerifiedFastStoreAuthority {
             artifact_digest,
             reach_sigs,
-            resolved_mods: entry.resolved_mods.clone(),
-            non_tc_mods: entry
-                .non_tc_mods
-                .iter()
-                .map(|(_, p, d)| (p.clone(), d.clone()))
-                .collect(),
+            resolved_mods,
+            non_tc_mods: non_tc_raw.into_iter().map(|(_, p, d)| (p, d)).collect(),
         })
     }
 
@@ -7973,8 +8109,19 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
     };
     let lake_inputs = module_lake_input_digest(cfg, node)?;
     let allowed = crate::splitter::allowed_axioms();
-    let pure_elab_trust = if !cfg.is_untrusted {
+    let untrusted = cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active();
+    let pure_elab_trust = if !untrusted {
         crate::splitter::active_pure_elab_trust_patterns()
+    } else {
+        Vec::new()
+    };
+    let prebuilt_deps_trust = if !untrusted {
+        crate::splitter::active_prebuilt_deps_trust_patterns()
+    } else {
+        Vec::new()
+    };
+    let prebuilt_imported_trust = if !untrusted {
+        crate::splitter::active_prebuilt_imported_trust_patterns()
     } else {
         Vec::new()
     };
@@ -8033,6 +8180,18 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
         }
         if !cfg.is_untrusted && crate::splitter::allow_macro_cmd_enabled() {
             update_lp(&mut h, b"allow_macro_cmd", b"1");
+        }
+        if !prebuilt_deps_trust.is_empty() {
+            h.update(&(prebuilt_deps_trust.len() as u64).to_le_bytes());
+            for pat in &prebuilt_deps_trust {
+                update_lp(&mut h, b"prebuilt_deps_trust", pat.as_bytes());
+            }
+        }
+        if !prebuilt_imported_trust.is_empty() {
+            h.update(&(prebuilt_imported_trust.len() as u64).to_le_bytes());
+            for pat in &prebuilt_imported_trust {
+                update_lp(&mut h, b"prebuilt_imported_trust", pat.as_bytes());
+            }
         }
         // G1 Stage B: bind the transitive compiled-import `csimp` posture digest when active so
         // an upstream dependency gaining/changing `@[csimp]` invalidates downstream module CAS

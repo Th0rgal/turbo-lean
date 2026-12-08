@@ -187,6 +187,7 @@ fn stateless_imports_replayed_in_store(
     if !cfg.toolchain_lib_lean.as_os_str().is_empty() && !dirs.contains(&cfg.toolchain_lib_lean) {
         dirs.push(cfg.toolchain_lib_lean.clone());
     }
+    let allowed_axioms = crate::splitter::allowed_axioms();
     let mut replay_batch =
         crate::module_builder::ReplayLookupBatchCache::new(ro_store, &cfg, local_lean_path);
     let mut worklist = crate::module_builder::parse_header_info(active_src).imports;
@@ -205,7 +206,27 @@ fn stateless_imports_replayed_in_store(
         ) {
             continue;
         }
-        let dep_ok = if crate::splitter::module_has_allowed_ffi(&m) {
+        let Ok((imps, _)) = crate::module_builder::read_olean_binary_imports_cached(&path) else {
+            return false;
+        };
+        let githash_ok = cfg.lean_githash.is_empty()
+            || crate::module_builder::read_olean_header_version_and_githash(&path)
+                .is_some_and(|(_, gh)| gh == cfg.lean_githash);
+        if !githash_ok {
+            return false;
+        }
+        let is_allowed_ffi = crate::splitter::module_has_allowed_ffi(&m);
+        let dep_ok = if !is_allowed_ffi
+            && crate::module_builder::is_trusted_prebuilt_import(&cfg, &m, &path)
+        {
+            crate::module_builder::verify_imported_package_module_source_hygiene(
+                &cfg,
+                &m,
+                &path,
+                &allowed_axioms,
+            )
+            .is_ok()
+        } else if is_allowed_ffi {
             replay_batch.is_audited_in_store(ro_store, &cfg, local_lean_path, &m, &path)
         } else {
             replay_batch.is_replayed_in_store(ro_store, &cfg, local_lean_path, &path)
@@ -213,9 +234,6 @@ fn stateless_imports_replayed_in_store(
         if !dep_ok {
             return false;
         }
-        let Ok((imps, _)) = crate::module_builder::read_olean_binary_imports_cached(&path) else {
-            return false;
-        };
         worklist.extend(imps.into_iter().map(|i| i.module));
     }
     true

@@ -4604,17 +4604,15 @@ pub(super) fn discover_all_package_module_specs(
 ) -> Vec<DiscoveredModuleSpec> {
     let mut seen_mods: HashSet<String> = HashSet::new();
     let mut out: Vec<DiscoveredModuleSpec> = Vec::new();
-    let pkg_src_base = pkg.pkg_root.join(&pkg.src_dir);
     for lib in &pkg.libs {
-        let lib_src = match &lib.src_dir {
-            Some(sd) => pkg_src_base.join(sd),
-            None => pkg_src_base.clone(),
-        };
+        let lib_src = pkg.target_src_dir(lib.src_dir.as_deref());
         let mut globs = lib.globs.clone();
-        if globs.is_empty() {
-            for r in &lib.roots {
-                globs.push(GlobSpec::One(r.clone()));
-            }
+        // Lake libraries without explicit `globs` (where the parser defaults `globs` to
+        // `[One(root)]`, e.g. Mathlib, Batteries, Aesop, ProofWidgets) still build transitively
+        // imported submodules under `roots`; `hydrate-traces` filters to built `.olean`s and
+        // verifies each one via `lake_closure_export_info`.
+        for r in &lib.roots {
+            globs.push(GlobSpec::AndSubmodules(r.clone()));
         }
         // Mirror `lib_can_build_module` (`LeanLib.isBuildableModule`): any submodule under a root
         // selected by `lib.globs` is buildable by this library even when `globs` defaulted to
@@ -4896,7 +4894,8 @@ pub(crate) fn hydrate_project_traces_with_store(
         HashMap::new();
     let mut replay_audit_ctx = store_opt.map(|st| {
         let (replay_lp, _) = build_lean_search_path(&cfg, false);
-        let batch = ReplayLookupBatchCache::new(st, &cfg, &replay_lp);
+        let mut batch = ReplayLookupBatchCache::new(st, &cfg, &replay_lp);
+        batch.set_batch_read_only(true);
         (st, replay_lp, batch)
     });
 
@@ -5345,13 +5344,29 @@ pub(crate) fn build_project_modules_native_with_options(
             tier_digests.insert(ext_mod.clone(), td);
         }
     }
+    let allowed_axioms_ext = crate::splitter::allowed_axioms();
     let mut replay_batch = ReplayLookupBatchCache::new(store, &cfg, &lean_path_env);
     let mut checked_ext_replay: HashSet<(String, PathBuf)> = HashSet::new();
     let mut unverified_external_audit_deps: HashSet<String> = HashSet::new();
     for node in dag.nodes.values() {
         for (ext_mod, ext_path) in &node.external_olean_deps {
             if checked_ext_replay.insert((ext_mod.clone(), ext_path.clone())) {
-                if crate::splitter::module_has_allowed_ffi(ext_mod) {
+                let is_allowed_ffi = crate::splitter::module_has_allowed_ffi(ext_mod);
+                if !is_allowed_ffi && is_trusted_prebuilt_import(&cfg, ext_mod, ext_path) {
+                    let needs_audit = verify_imported_package_module_source_hygiene(
+                        &cfg,
+                        ext_mod,
+                        ext_path,
+                        &allowed_axioms_ext,
+                    )?;
+                    let githash_ok = cfg.lean_githash.is_empty()
+                        || read_olean_header_version_and_githash(ext_path)
+                            .is_some_and(|(_, gh)| gh == cfg.lean_githash);
+                    if !needs_audit && githash_ok {
+                        continue;
+                    }
+                }
+                if is_allowed_ffi {
                     if !replay_batch.is_audited_in_store(store, &cfg, &lean_path_env, ext_mod, ext_path)
                     {
                         unverified_external_audit_deps.insert(ext_mod.clone());

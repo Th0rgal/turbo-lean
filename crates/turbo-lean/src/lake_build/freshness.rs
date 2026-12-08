@@ -476,6 +476,7 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
     }
     let mut root_mods: Vec<(String, PathBuf)> = Vec::new();
     let mut dep_mods: Vec<(String, PathBuf)> = Vec::new();
+    let mut seed_root_names: HashSet<String> = HashSet::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut worklist = Vec::new();
     for (mod_name, olean_path, is_root_pkg) in seed_oleans {
@@ -491,6 +492,7 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
             })?;
         worklist.extend(imps.into_iter().map(|i| i.module));
         if is_root_pkg {
+            seed_root_names.insert(mod_name.clone());
             root_mods.push((mod_name, olean_path));
         } else {
             dep_mods.push((mod_name, olean_path));
@@ -536,6 +538,15 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
             path,
             &allowed_axioms,
         )?;
+        let githash_ok = cfg.lean_githash.is_empty()
+            || crate::module_builder::read_olean_header_version_and_githash(path)
+                .is_some_and(|(_, gh)| gh == cfg.lean_githash);
+        if !needs_audit
+            && githash_ok
+            && crate::module_builder::is_trusted_prebuilt_import(cfg, m, path)
+        {
+            continue;
+        }
         if needs_audit {
             if !replay_batch.is_audited_in_store(store, cfg, &replay_lp, m, path) {
                 pending_roots.push(m.clone());
@@ -549,6 +560,23 @@ pub(super) fn ensure_olean_roots_and_imports_replayed_in_store(
             .context("Imported `.olean` failed independent kernel replay")?;
     }
     for (m, path) in &root_mods {
+        if !seed_root_names.contains(m)
+            && !crate::splitter::module_has_allowed_ffi(m)
+            && crate::module_builder::is_trusted_prebuilt_import(cfg, m, path)
+        {
+            crate::module_builder::verify_imported_package_module_source_hygiene(
+                cfg,
+                m,
+                path,
+                &allowed_axioms,
+            )?;
+            let githash_ok = cfg.lean_githash.is_empty()
+                || crate::module_builder::read_olean_header_version_and_githash(path)
+                    .is_some_and(|(_, gh)| gh == cfg.lean_githash);
+            if githash_ok {
+                continue;
+            }
+        }
         if !replay_batch.is_audited_in_store(store, cfg, &replay_lp, m, path) {
             pending_roots.push(m.clone());
         }
@@ -1740,23 +1768,33 @@ pub(super) fn ensure_project_imports_fresh_inner(
                     .unwrap_or(true)
             };
 
-        let closure_uses_lake_inputs = opt_out
-            || match root_spec_opt.as_ref() {
-                Some((cfg, spec)) => closure_cache
-                    .module_closure_depends_on_lake_inputs_with_src_cache_and_verified(
-                        cfg,
-                        spec,
-                        &src_by_path,
-                        &mut input_dep_verified_this_call,
-                    ),
-                None => true,
-            };
+        let mut closure_uses_lake_inputs_memo: Option<bool> = None;
+        let mut closure_uses_lake_inputs_fn = |closure_cache: &mut crate::module_builder::LakeClosureCache,
+                                               verified: &mut HashSet<(PathBuf, String)>|
+         -> bool {
+            if let Some(v) = closure_uses_lake_inputs_memo {
+                return v;
+            }
+            let v = opt_out
+                || match root_spec_opt.as_ref() {
+                    Some((cfg, spec)) => closure_cache
+                        .module_closure_depends_on_lake_inputs_with_src_cache_and_verified(
+                            cfg,
+                            spec,
+                            &src_by_path,
+                            verified,
+                        ),
+                    None => true,
+                };
+            closure_uses_lake_inputs_memo = Some(v);
+            v
+        };
 
         let pkg_inputs_stale = !verify_only
             && root_lake_inputs_stale
-            && closure_uses_lake_inputs
             && (olean_meta.is_some()
-                || (info.is_lake_target && (build_missing || root_pkg_has_inputs)));
+                || (info.is_lake_target && (build_missing || root_pkg_has_inputs)))
+            && closure_uses_lake_inputs_fn(&mut closure_cache, &mut input_dep_verified_this_call);
 
         // An entry whose artifacts or import pins moved on (e.g. an import rebuilt, restored,
         // or CAS-restored without a newer mtime) marks its `.olean` stale even when timestamps
@@ -1774,8 +1812,11 @@ pub(super) fn ensure_project_imports_fresh_inner(
                             || m.toolchain != cfg.toolchain
                             || m.lean_githash != cfg.lean_githash
                             || m.pkg_config_digest != cfg.root_pkg.config_digest
-                            || (closure_uses_lake_inputs
-                                && m.lake_inputs_digest != expected_lake_inputs)
+                            || (m.lake_inputs_digest != expected_lake_inputs
+                                && closure_uses_lake_inputs_fn(
+                                    &mut closure_cache,
+                                    &mut input_dep_verified_this_call,
+                                ))
                     }
                     None => true,
                 }
@@ -1788,8 +1829,11 @@ pub(super) fn ensure_project_imports_fresh_inner(
                 (Some(m), Some(ch)) => match m.modules.get(&dep_rel) {
                     Some(e) => {
                         e.src_blake3 != *ch
-                            || (closure_uses_lake_inputs
-                                && e.lake_inputs_digest != expected_lake_inputs)
+                            || (e.lake_inputs_digest != expected_lake_inputs
+                                && closure_uses_lake_inputs_fn(
+                                    &mut closure_cache,
+                                    &mut input_dep_verified_this_call,
+                                ))
                             || (olean_meta.is_some()
                                 && !(m.cfg.as_ref().is_some_and(|cfg| {
                                     crate::module_builder::entry_artifacts_current(
@@ -1834,16 +1878,22 @@ pub(super) fn ensure_project_imports_fresh_inner(
                     None => {
                         !verify_only
                             && has_lake_inputs
-                            && closure_uses_lake_inputs
                             && (olean_meta.is_some()
                                 || (info.is_lake_target && root_pkg_has_inputs))
+                            && closure_uses_lake_inputs_fn(
+                                &mut closure_cache,
+                                &mut input_dep_verified_this_call,
+                            )
                     }
                 },
                 (None, _) => {
                     !verify_only
                         && info.is_lake_target
                         && root_pkg_has_inputs
-                        && closure_uses_lake_inputs
+                        && closure_uses_lake_inputs_fn(
+                            &mut closure_cache,
+                            &mut input_dep_verified_this_call,
+                        )
                 }
                 _ => false,
             };

@@ -446,10 +446,20 @@ fn target_file_module_name(
 /// Modules that cannot be classified or whose source is unreadable are skipped (the freshness
 /// gate and the worker's kernel gate stay the authority); this preflight only ever adds an
 /// earlier, actionable decision on what it can prove.
+#[cfg(test)]
 fn collect_target_csimp_entries(
     canon_dir: &Path,
     target_files: &[PathBuf],
     root_cfg: Option<&crate::module_builder::ProjectConfig>,
+) -> (BTreeSet<String>, Vec<(String, String)>) {
+    collect_target_csimp_entries_opts(canon_dir, target_files, root_cfg, true)
+}
+
+fn collect_target_csimp_entries_opts(
+    canon_dir: &Path,
+    target_files: &[PathBuf],
+    root_cfg: Option<&crate::module_builder::ProjectConfig>,
+    include_dep_closure: bool,
 ) -> (BTreeSet<String>, Vec<(String, String)>) {
     let mut owned_modules: BTreeSet<String> = BTreeSet::new();
     let mut entries: Vec<(String, String)> = Vec::new();
@@ -494,6 +504,9 @@ fn collect_target_csimp_entries(
         let Some((owner, src_path)) = classify_module(canon_dir, root_cfg, &mod_name) else {
             continue;
         };
+        if !include_dep_closure && matches!(owner, ModuleOwner::Dependency) {
+            continue;
+        }
         if let Ok(an) = crate::module_builder::load_source_analysis_cached(&src_path) {
             match owner {
                 ModuleOwner::Project => {
@@ -590,6 +603,97 @@ fn read_scrape_src(memo: &mut HashMap<PathBuf, Option<String>>, path: &Path) -> 
     read
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShmDepCsimpEntries {
+    epoch: String,
+    pkg_canon_bytes: Vec<u8>,
+    rev: String,
+    src_dir_bytes: Vec<u8>,
+    entries: Vec<(String, String)>,
+}
+
+const SHM_DEP_CSIMP_NAMESPACE: &str = "dep_csimp_v1";
+
+fn scrape_dep_package_csimp_entries_cached(
+    cfg: &crate::module_builder::ProjectConfig,
+    dp: &crate::module_builder::PackageConfig,
+) -> Vec<(String, String)> {
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(&dp.pkg_root);
+    let clean_pin = if allow_shm {
+        crate::module_builder::manifest_pinned_git_rev_for_pkg(
+            cfg,
+            &dp.name,
+            &dp.base_name,
+            &dp.pkg_root,
+        )
+        .filter(|rev| {
+            crate::module_builder::is_clean_pinned_git_checkout(&dp.pkg_root, rev, Some(dp))
+        })
+        .and_then(|rev| {
+            let canon = crate::module_builder::canonicalize_dir_cached(&dp.pkg_root)?;
+            let pkg_canon_bytes = canon.as_os_str().as_encoded_bytes().to_vec();
+            let src_dir_bytes = dp.src_dir.as_os_str().as_encoded_bytes().to_vec();
+            let mut h = blake3::Hasher::new();
+            h.update(b"dep-csimp-v1\n");
+            h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+            h.update(b"\0");
+            h.update(&pkg_canon_bytes);
+            h.update(b"\0");
+            h.update(rev.as_bytes());
+            h.update(b"\0");
+            h.update(&src_dir_bytes);
+            let fname = format!("dc_{}.json", &h.finalize().to_hex().as_str()[..28]);
+            Some((pkg_canon_bytes, rev.to_string(), src_dir_bytes, fname))
+        })
+    } else {
+        None
+    };
+    if let Some((ref pkg_canon_bytes, ref rev, ref src_dir_bytes, ref fname)) = clean_pin {
+        if let Some(bytes) =
+            crate::shm_cache::read_verified_private_shm_file(SHM_DEP_CSIMP_NAMESPACE, fname)
+        {
+            if let Ok(cached) = serde_json::from_slice::<ShmDepCsimpEntries>(&bytes) {
+                if cached.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+                    && cached.pkg_canon_bytes == *pkg_canon_bytes
+                    && cached.rev == *rev
+                    && cached.src_dir_bytes == *src_dir_bytes
+                {
+                    return cached.entries;
+                }
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for src in dep_package_sources(dp) {
+        let module = module_label_for_dep_source(dp, &src);
+        if let Ok(an) = crate::module_builder::load_source_analysis_cached(&src) {
+            for t in format_scraped_csimp_decls(Some(&module), &an.csimp_decls) {
+                entries.push((module.clone(), t));
+            }
+        } else if let Ok(src_text) = fs::read_to_string(&src) {
+            entries.extend(scrape_module_csimp_theorems(&module, &src_text));
+        }
+    }
+    if let Some((pkg_canon_bytes, rev, src_dir_bytes, fname)) = clean_pin {
+        let payload = ShmDepCsimpEntries {
+            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            pkg_canon_bytes,
+            rev,
+            src_dir_bytes,
+            entries: entries.clone(),
+        };
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = crate::shm_cache::write_verified_private_shm_file(
+                SHM_DEP_CSIMP_NAMESPACE,
+                &fname,
+                &bytes,
+            );
+        }
+    }
+    entries
+}
+
 /// Resolve the zero-config `csimp` import policy for `scope` and, when `apply_env` is set,
 /// export the effective allowlist through `TURBO_LEAN_ALLOWED_CSIMP` for the rest of the run.
 ///
@@ -604,7 +708,7 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
     let (owned_modules, entries) = match scope {
         CsimpPreflightScope::Targets(target_files) => {
             let root_cfg = crate::module_builder::resolve_project_config(canon_dir).ok();
-            collect_target_csimp_entries(canon_dir, &target_files, root_cfg.as_ref())
+            collect_target_csimp_entries_opts(canon_dir, &target_files, root_cfg.as_ref(), apply_env)
         }
         CsimpPreflightScope::AllDependencyPackages => {
             let cfg = match crate::module_builder::resolve_project_config(canon_dir) {
@@ -613,12 +717,7 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
             };
             let mut entries = Vec::new();
             for dp in &cfg.dep_pkgs {
-                for src in dep_package_sources(dp) {
-                    if let Ok(src_text) = fs::read_to_string(&src) {
-                        let module = module_label_for_dep_source(dp, &src);
-                        entries.extend(scrape_module_csimp_theorems(&module, &src_text));
-                    }
-                }
+                entries.extend(scrape_dep_package_csimp_entries_cached(&cfg, dp));
             }
             (BTreeSet::new(), entries)
         }
@@ -643,10 +742,18 @@ pub(crate) fn preflight_zero_config_csimp_import_policy(
 ///
 /// `src_dir` is stored relative to the package root, so the walk joins it with `pkg_root`.
 fn dep_package_sources(pkg: &crate::module_builder::PackageConfig) -> Vec<PathBuf> {
-    let src_base = pkg.pkg_root.join(&pkg.src_dir);
     let canon_pkg_root = pkg.pkg_root.canonicalize().ok();
     let mut out = Vec::new();
-    let mut stack = vec![src_base];
+    let mut stack: Vec<PathBuf> = crate::module_builder::collect_pkg_target_src_rels(pkg)
+        .into_iter()
+        .map(|sr| {
+            if sr.as_os_str().is_empty() || sr == Path::new(".") {
+                pkg.pkg_root.clone()
+            } else {
+                pkg.pkg_root.join(sr)
+            }
+        })
+        .collect();
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     while let Some(dir) = stack.pop() {
         let dir_key = dir.canonicalize().unwrap_or_else(|_| dir.clone());
@@ -685,9 +792,20 @@ fn dep_package_sources(pkg: &crate::module_builder::PackageConfig) -> Vec<PathBu
 /// A stable attribution label for a scraped dependency source path. Dependency sources are
 /// scraped only to auto-allow theorem names, so the label only has to be deterministic.
 fn module_label_for_dep_source(pkg: &crate::module_builder::PackageConfig, src: &Path) -> String {
-    let src_base = pkg.pkg_root.join(&pkg.src_dir);
-    let rel = src
-        .strip_prefix(&src_base)
+    let mut bases: Vec<PathBuf> = crate::module_builder::collect_pkg_target_src_rels(pkg)
+        .into_iter()
+        .map(|sr| {
+            if sr.as_os_str().is_empty() || sr == Path::new(".") {
+                pkg.pkg_root.clone()
+            } else {
+                pkg.pkg_root.join(sr)
+            }
+        })
+        .collect();
+    bases.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    let rel = bases
+        .iter()
+        .find_map(|b| src.strip_prefix(b).ok())
         .unwrap_or(src)
         .with_extension("");
     let rel = rel.to_string_lossy().replace('\\', "/");

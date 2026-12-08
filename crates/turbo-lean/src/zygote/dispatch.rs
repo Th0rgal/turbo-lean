@@ -64,6 +64,42 @@ pub fn eval_with_zygote_pool_for_targets(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_with_zygote_pool_for_targets_with_context(
+    store: &TurboStore,
+    toolchain: &str,
+    req_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    lean_bin: &Path,
+    shard_source: &str,
+    stub_targets: &[String],
+    timeout_ms: Option<u64>,
+    lean_args: &[String],
+    initial_context: Option<&ResolvedZygoteContext>,
+) -> Result<ZygoteEvalReply> {
+    eval_with_zygote_pool_inner_with_context_ext(
+        store,
+        toolchain,
+        req_lean_path,
+        env_vars,
+        lean_bin,
+        shard_source,
+        true,
+        false,
+        None,
+        timeout_ms,
+        None,
+        lean_args,
+        stub_targets,
+        &[],
+        false,
+        false,
+        false,
+        initial_context,
+    )
+    .map(|(rep, _, _)| rep)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn eval_with_zygote_pool_for_targets_and_stubs(
     store: &TurboStore,
     toolchain: &str,
@@ -438,9 +474,31 @@ pub(crate) fn resolve_zygote_context(
     let imports_csv = coalesce_proofkit_imports(raw_imports_csv, &effective_lean_path);
     let search_path_digest =
         compute_search_path_oleans_digest_with_toolchain(&effective_lean_path, tc_lib.as_deref());
+    // Workers enforce the axiom policy they were spawned with: compute per-request policy digest
+    // BEFORE resolving trusted dep roots so `r.stamp` binds the request's policy, never ambient env.
+    let policy = request_policy(env_vars);
+    let strict_standard = is_strict_standard_axioms_env(env_vars);
+    let extra_axioms: Vec<String> = policy[crate::splitter::ALLOWED_AXIOMS_ENV]
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    let policy_digest = blake3::hash(
+        &serde_json::to_vec(&(&policy, strict_standard)).expect("policy serializes"),
+    )
+    .to_hex()
+    .to_string();
+    let trusted_dep_roots =
+        resolve_trusted_dep_roots_for_zygote_env(&effective_lean_path, env_vars, &policy_digest);
     // Every cache below (worker env, warm pool, verdicts) is labelled with this snapshot's
     // digest, and is only populated once `rebind` proves the worker read these bytes.
-    let mut closure = ClosureSnapshot::take(&imports_csv, &effective_lean_path, tc_lib.as_deref());
+    let mut closure = ClosureSnapshot::take_with_trusted_deps(
+        &imports_csv,
+        &effective_lean_path,
+        tc_lib.as_deref(),
+        trusted_dep_roots,
+    );
     // The worker imports a verified private copy of the closure, so later changes to the
     // search path cannot reach it; the copy's manifest digest labels its env and verdicts.
     closure.materialize(tc_lib.as_deref());
@@ -455,20 +513,6 @@ pub(crate) fn resolve_zygote_context(
     // (which keys the verified-shard memo and the `warm_imports` / `warm_prefixes` match).
     let (lake_inputs_digest, lake_inputs_uncacheable) =
         compute_lean_path_lake_inputs_digest(&effective_lean_path, env_vars);
-    // Workers enforce the axiom policy they were spawned with: key them (and their replies) by it.
-    let policy = request_policy(env_vars);
-    let strict_standard = is_strict_standard_axioms_env(env_vars);
-    let extra_axioms: Vec<String> = policy[crate::splitter::ALLOWED_AXIOMS_ENV]
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    let policy_digest = blake3::hash(
-        &serde_json::to_vec(&(&policy, strict_standard)).expect("policy serializes"),
-    )
-    .to_hex()
-    .to_string();
     let toolchain_policy = format!(
         "{}#{}#{}",
         toolchain,
@@ -3905,17 +3949,13 @@ fn resolve_worktree_src_roots(canon_wt: &Path) -> Result<Vec<PathBuf>> {
         }
     };
     if let Some(pkg) = crate::module_builder::optional_package_config(canon_wt)? {
-        let pkg_src = if pkg.src_dir.is_absolute() {
-            pkg.src_dir.clone()
-        } else {
-            pkg.pkg_root.join(&pkg.src_dir)
-        };
+        let pkg_src = pkg.target_src_dir(None);
         for lib in &pkg.libs {
             if let Some(ref lib_src) = lib.src_dir {
                 let full = if lib_src.is_absolute() {
                     lib_src.clone()
                 } else {
-                    pkg_src.join(lib_src)
+                    pkg.target_src_dir(Some(lib_src))
                 };
                 push_root(full);
             }

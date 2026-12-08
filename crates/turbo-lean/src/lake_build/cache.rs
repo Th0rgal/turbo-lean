@@ -922,6 +922,29 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
         resolve_mod_some_memo.insert(m.to_string(), v);
         v
     };
+    let trusted_dep_roots: Vec<crate::module_builder::TrustedPrebuiltDepRoot> =
+        if !project_dir.as_os_str().is_empty()
+            && !crate::shm_cache::is_untrusted_shm_bypass_active()
+        {
+            let deps_pats = crate::splitter::active_prebuilt_deps_trust_patterns();
+            if deps_pats.is_empty() {
+                Vec::new()
+            } else {
+                crate::module_builder::resolve_project_config(project_dir)
+                    .ok()
+                    .map(|cfg| {
+                        crate::module_builder::resolve_trusted_prebuilt_dep_roots(
+                            &cfg,
+                            search_dirs,
+                            &deps_pats,
+                        )
+                    })
+                    .unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+    let mut trusted_dep_emitted = false;
     let mut out: Vec<String> = Vec::new();
     let mut uncached_oleans: Vec<(
         String,
@@ -944,14 +967,18 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                 search_key.to_string(),
                 cur_mod.clone(),
             );
-            let cached_node = if let Ok(g) = closure_memo.lock() {
-                if let Some(entry) = g.get(&cur_key) {
-                    if entry.window == window
-                        && (valid_closures.contains(&cur_key)
-                            || closure_self_stats_valid(entry, window, stat_memo))
-                    {
-                        valid_closures.insert(cur_key.clone());
-                        Some((entry.self_entries.clone(), entry.children.clone()))
+            let cached_node = if trusted_dep_roots.is_empty() {
+                if let Ok(g) = closure_memo.lock() {
+                    if let Some(entry) = g.get(&cur_key) {
+                        if entry.window == window
+                            && (valid_closures.contains(&cur_key)
+                                || closure_self_stats_valid(entry, window, stat_memo))
+                        {
+                            valid_closures.insert(cur_key.clone());
+                            Some((entry.self_entries.clone(), entry.children.clone()))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1004,6 +1031,39 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
                 && owner_root.is_none_or(|d| crate::zygote::is_toolchain_dir_match(d, tc_ref))
             {
                 owner_root = None;
+            }
+            if !trusted_dep_roots.is_empty() && sub_lean_opt.is_none() {
+                if let Some(dir) = owner_root {
+                    if let Some(canon_d) = crate::module_builder::canonicalize_dir_cached(dir) {
+                        if let Some(td) = trusted_dep_roots
+                            .iter()
+                            .find(|r| r.canon_lib_dir == canon_d)
+                        {
+                            let cand = dir.join(&rel_olean);
+                            if let Some(entry) = td.verify_olean_entry(&cur_mod, &cand) {
+                                out.push(format!(
+                                    "{}:trusted_dep:{}:{}",
+                                    cur_mod, td.pkg_name, entry.olean_artifact_digest
+                                ));
+                                if !trusted_dep_emitted {
+                                    for r in &trusted_dep_roots {
+                                        out.push(format!(
+                                            "@trusted_dep:{}:{}",
+                                            r.pkg_name, r.stamp
+                                        ));
+                                    }
+                                    trusted_dep_emitted = true;
+                                }
+                                for imp in &entry.imports {
+                                    if !visited_mods.contains(imp) {
+                                        stack.push(imp.clone());
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
 
             let mut matched_olean: Option<(
@@ -1656,6 +1716,8 @@ pub(crate) fn compute_project_interface_key_fast_summary(
         ("ffi", "TURBO_LEAN_ALLOWED_FFI"),
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
+        ("trust_prebuilt_deps", crate::splitter::TRUSTED_PREBUILT_DEPS_ENV),
+        ("trust_prebuilt_imported", crate::splitter::TRUSTED_PREBUILT_IMPORTED_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();

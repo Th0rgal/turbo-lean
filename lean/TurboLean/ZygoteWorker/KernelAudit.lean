@@ -234,14 +234,40 @@ def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
             nodeEdges := nodeEdges.erase u
   return memo
 
-/-- SCC-safe transitive axiom computation restricted strictly to imported (`map₁`) constants. -/
+/-- Collect transitive axioms of an imported constant via Lean's `Lean.collectAxioms`, which
+    consults `exportedAxiomsExt` for `module`-system `.olean`s loaded at `.exported` (where
+    imported theorem proof bodies appear as `.axiomInfo` stubs in `map₁`). -/
+def collectImportedAxiomsViaLean (env : Environment) (c : Name) : Array Name :=
+  let inst : MonadEnv (ReaderT Environment Id) := { getEnv := read, modifyEnv := fun _ => pure () }
+  (@Lean.collectAxioms (ReaderT Environment Id) _ inst c).run env
+
+/-- SCC-safe transitive axiom computation restricted strictly to imported (`map₁`) constants.
+    When `allowExportedAxioms` is false (all `.private` audits, including `--audit-modules` and
+    `--audit-shard`), traverses `map₁` directly with full `O(|V| + |E|)` Tarjan SCC sharing and
+    never consults `exportedAxiomsExt`. Only when `allowExportedAxioms && env.header.isModule`
+    (warm `.exported`-loaded `module` environments) does it consult `exportedAxiomsExt` for
+    `.axiomInfo`/`.opaqueInfo` stubs belonging to `isModule` modules; `replayAuditedModule` and
+    `auditImportedModulesInEnv` verify `exportedAxiomsExt` against private kernel bodies. -/
 def collectImportedAxiomsTarjan (env : Environment)
-    (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
+    (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name)
+    (allowExportedAxioms : Bool := false) :
     Std.HashMap Name (Array Name) :=
+  let useExportedStubs := allowExportedAxioms && env.header.isModule
   let edgesOf (c : Name) : Bool × Array Name :=
     match env.constants.map₁[c]? with
     | none => (false, #[])
-    | some cinfo => constAxiomEdges cinfo false
+    | some cinfo =>
+      let isExportedModStub := useExportedStubs && match cinfo with
+        | .axiomInfo _ | .opaqueInfo _ =>
+          match env.getModuleIdxFor? c with
+          | some mIdx => (env.header.moduleData[mIdx.toNat]?.map (·.isModule)).getD false
+          | none => false
+        | _ => false
+      if isExportedModStub then
+        let axs := collectImportedAxiomsViaLean env c
+        (axs.contains c, axs.filter (· != c))
+      else
+        constAxiomEdges cinfo false
   collectAxiomsTarjan edgesOf initMemo roots
 
 /-- Collect transitive kernel axioms reachable from `rootName` in `afterEnv`,
@@ -251,7 +277,8 @@ def collectImportedAxiomsTarjan (env : Environment)
 def collectDeclAxiomsWithState (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment)
     (rootName : Name) (importedMemo : Std.HashMap Name (Array Name))
     (opaqueStub : Name → Bool := fun _ => false)
-    (localModIdx? : Option ModuleIdx := none) : Array Name × Std.HashMap Name (Array Name) := Id.run do
+    (localModIdx? : Option ModuleIdx := none)
+    (allowExportedAxioms : Bool := false) : Array Name × Std.HashMap Name (Array Name) := Id.run do
   let afterMap := afterEnv.constants.map₂
   let mut memo := importedMemo
   let mut todo : Array Name := #[rootName]
@@ -342,7 +369,7 @@ def collectDeclAxiomsWithState (beforeMap : Lean.PHashMap Name ConstantInfo) (af
         impRootSeen := impRootSeen.insert curr
         impRoots := impRoots.push curr
   if !impRoots.isEmpty then
-    memo := collectImportedAxiomsTarjan afterEnv memo impRoots
+    memo := collectImportedAxiomsTarjan afterEnv memo impRoots allowExportedAxioms
     for curr in impRoots do
       if let some impAxioms := memo[curr]? then
         for ax in impAxioms do
@@ -354,23 +381,25 @@ def collectDeclAxiomsWithState (beforeMap : Lean.PHashMap Name ConstantInfo) (af
 def collectDeclAxiomsIO (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment) (rootName : Name)
     (opaqueStub : Name → Bool := fun _ => false)
     (localModIdx? : Option ModuleIdx := none)
-    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none) : IO (Array Name) := do
+    (importedMemoRef? : Option (IO.Ref ImportedAxiomMemo) := none)
+    (allowExportedAxioms : Bool := false) : IO (Array Name) := do
   match importedMemoRef? with
   | some ref =>
     let st ← ref.get
-    let (axs, memo') := collectDeclAxiomsWithState beforeMap afterEnv rootName st.memo opaqueStub localModIdx?
+    let (axs, memo') := collectDeclAxiomsWithState beforeMap afterEnv rootName st.memo opaqueStub localModIdx? allowExportedAxioms
     ref.set { memo := memo' }
     return axs
   | none =>
-    return (collectDeclAxiomsWithState beforeMap afterEnv rootName {} opaqueStub localModIdx?).1
+    return (collectDeclAxiomsWithState beforeMap afterEnv rootName {} opaqueStub localModIdx? allowExportedAxioms).1
 
 /-- Collect transitive kernel axioms reachable from `rootName` in `afterEnv`,
     without traversing into the stubbed proof bodies (`v.value`) of `.thmInfo` declarations
     that were already present in `beforeMap` or that `opaqueStub` marks opaque. -/
 def collectDeclAxioms (beforeMap : Lean.PHashMap Name ConstantInfo) (afterEnv : Environment) (rootName : Name)
     (opaqueStub : Name → Bool := fun _ => false)
-    (localModIdx? : Option ModuleIdx := none) : Array Name :=
-  (collectDeclAxiomsWithState beforeMap afterEnv rootName {} opaqueStub localModIdx?).1
+    (localModIdx? : Option ModuleIdx := none)
+    (allowExportedAxioms : Bool := false) : Array Name :=
+  (collectDeclAxiomsWithState beforeMap afterEnv rootName {} opaqueStub localModIdx? allowExportedAxioms).1
 
 section RecAudit
 open Meta
@@ -410,7 +439,7 @@ def checkRecAuditThmDecl (patterns : List String) (levelParams : List Name) (typ
   let name ← mkFreshUserName `_recAuditThm
   addDecl (.thmDecl { name, levelParams, type, value })
   let env ← getEnv
-  let axs ← collectDeclAxiomsIO {} env name opaqueStub localModIdx? importedMemoRef?
+  let axs ← collectDeclAxiomsIO {} env name opaqueStub localModIdx? importedMemoRef? env.header.isModule
   unless axs.all (fun ax =>
       localAxioms.contains ax || isAllowedAxiom patterns ax || (allowSorry && ax == sorryAxName)) do
     throwError "disallowed axiom in recursion proof"
@@ -1133,7 +1162,7 @@ def unexemptPrefixStub (prefixEnv : Environment) (stubs targets : List String)
   let (exempt, violations) := stubExemptSet prefixEnv stubs targets fastMap
   !violations.isEmpty || prefixEnv.constants.map₂.foldl (fun acc n _ =>
     acc || (!exempt.contains n &&
-      (collectDeclAxioms {} prefixEnv n exempt.contains).contains sorryAxName)) false
+      (collectDeclAxioms {} prefixEnv n exempt.contains none prefixEnv.header.isModule).contains sorryAxName)) false
 
 /-- Whether `env` declares host name `t` directly or via an explicitly validated `fastMap` entry. -/
 def declaresHostName (env : Environment) (fastMap : List (String × String)) (t : String) : Bool :=
@@ -1247,7 +1276,7 @@ def auditNewKernelDecls
     let csimpSt := Lean.Compiler.CSimp.ext.getState afterEnv
     if csimpSt.thmNames.contains name || csimpSt.map.contains name then
       violations := violations ++ [s!"[TurboLean.KernelGate] csimp replacement bypass on `{name}` is forbidden"]
-    let axs ← collectDeclAxiomsIO beforeMap afterEnv name stubExempt none importedAxiomMemoRef?
+    let axs ← collectDeclAxiomsIO beforeMap afterEnv name stubExempt none importedAxiomMemoRef? afterEnv.header.isModule
     for ax in axs do
       if !isAllowedAxiom patterns ax then
         if !(stubExempt name && ax == sorryAxName) then

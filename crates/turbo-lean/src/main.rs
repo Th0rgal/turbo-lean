@@ -1110,6 +1110,10 @@ fn run(cli: Cli) -> Result<()> {
             "TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG",
             splitter::ALLOW_MACRO_CMD_ENV,
             splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV,
+            splitter::TRUSTED_PREBUILT_DEPS_ENV,
+            "TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG",
+            splitter::TRUSTED_PREBUILT_IMPORTED_ENV,
+            "TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG",
         ] {
             std::env::remove_var(key);
         }
@@ -1148,8 +1152,8 @@ fn run(cli: Cli) -> Result<()> {
         std::env::remove_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG");
     }
     // Always clear any inherited `TURBO_LEAN_TRUSTED_PURE_ELAB` / `TURBO_LEAN_PURE_ELAB_TRUST`
-    // environment variables: `[host_effects] trust_pure_elab` MUST come strictly from config
-    // (base-pinned in `pr-verify`, and forcibly disabled in `--mode untrusted`).
+    // and `TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED` environment variables: these MUST come strictly
+    // from config (base-pinned in `pr-verify`, and forcibly disabled in `--mode untrusted`).
     std::env::remove_var(splitter::TRUSTED_PURE_ELAB_ENV);
     std::env::remove_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG");
     std::env::remove_var("TURBO_LEAN_PURE_ELAB_TRUST");
@@ -1165,6 +1169,14 @@ fn run(cli: Cli) -> Result<()> {
         std::env::remove_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV);
     } else {
         std::env::remove_var(splitter::CLI_ALLOW_MACRO_CMD_ENV);
+    }
+    std::env::remove_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV);
+    std::env::remove_var("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG");
+    let prebuilt_deps_from_config =
+        std::env::var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG").as_deref() == Ok("1");
+    if prebuilt_deps_from_config && dir.is_none() {
+        std::env::remove_var(splitter::TRUSTED_PREBUILT_DEPS_ENV);
+        std::env::remove_var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG");
     }
     if impl_by_from_config && dir.is_none() {
         std::env::remove_var("TURBO_LEAN_ALLOWED_IMPLEMENTED_BY");
@@ -1250,17 +1262,25 @@ fn run(cli: Cli) -> Result<()> {
             );
             std::env::set_var("TURBO_LEAN_TRUSTED_HOST_EFFECTS_FROM_CONFIG", "1");
         }
-        let pr_verify_untrusted = matches!(
+        let untrusted_verify_mode = matches!(
             &cli.command,
-            Commands::PrVerify { mode, .. } if mode == "untrusted"
+            Commands::PrVerify { mode, .. } | Commands::CiVerify { mode, .. }
+                if mode == "untrusted"
         );
-        if pr_verify_untrusted {
-            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab` and `--allow-macro-cmd`.
+        let is_mcp_cmd = matches!(&cli.command, Commands::Mcp { .. });
+        if untrusted_verify_mode {
+            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`,
+            // `--allow-macro-cmd`, and all `[prebuilt]` trust skips for both `pr-verify` and
+            // `ci-verify`.
             std::env::set_var(splitter::TRUSTED_PURE_ELAB_ENV, "");
             std::env::set_var("TURBO_LEAN_TRUSTED_PURE_ELAB_FROM_CONFIG", "1");
             std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
             std::env::remove_var(splitter::CLI_ALLOW_MACRO_CMD_ENV);
             std::env::set_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV, "1");
+            std::env::set_var(splitter::TRUSTED_PREBUILT_DEPS_ENV, "");
+            std::env::set_var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG", "1");
+            std::env::set_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV, "");
+            std::env::set_var("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG", "1");
         } else {
             // `[host_effects] trust_pure_elab = ["Verity.Macro.*", ...]`: config-only pure
             // elaborator/macro module allowlist (base-pinned in `pr-verify`; never inherited from
@@ -1289,6 +1309,34 @@ fn run(cli: Cli) -> Result<()> {
                     std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
                 }
                 std::env::set_var(splitter::ALLOW_MACRO_CMD_FROM_CONFIG_ENV, "1");
+            }
+            if is_mcp_cmd {
+                // Multi-workspace MCP server must never leak startup workspace `[prebuilt]` trust
+                // into ambient process env; each request resolves its own workspace config.
+                std::env::remove_var(splitter::TRUSTED_PREBUILT_DEPS_ENV);
+                std::env::remove_var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG");
+                std::env::remove_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV);
+                std::env::remove_var("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG");
+            } else {
+                if rev.is_some()
+                    || std::env::var_os(splitter::TRUSTED_PREBUILT_DEPS_ENV).is_none()
+                    || prebuilt_deps_from_config
+                {
+                    let trust_deps =
+                        shm_cache::toml_string_array(&config, "prebuilt", "trust_deps");
+                    std::env::set_var(
+                        splitter::TRUSTED_PREBUILT_DEPS_ENV,
+                        trust_deps.unwrap_or_default().join(","),
+                    );
+                    std::env::set_var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG", "1");
+                }
+                let trust_imported =
+                    shm_cache::toml_string_array(&config, "prebuilt", "trust_imported");
+                std::env::set_var(
+                    splitter::TRUSTED_PREBUILT_IMPORTED_ENV,
+                    trust_imported.unwrap_or_default().join(","),
+                );
+                std::env::set_var("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG", "1");
             }
         }
         if rev.is_some() || std::env::var_os(splitter::ALLOWED_AXIOMS_ENV).is_none() || from_cfg_env

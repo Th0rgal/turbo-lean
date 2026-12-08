@@ -1644,6 +1644,10 @@ fn agent_step_error(decl: Option<&str>, error: String) -> serde_json::Value {
 fn strip_config_derived_child_env(cmd: &mut Command) {
     cmd.env_remove(crate::splitter::CLI_EXCLUDE_ENV);
     cmd.env_remove(crate::splitter::EXCLUDE_ROOT_ENV);
+    cmd.env_remove(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV);
+    cmd.env_remove("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG");
+    cmd.env_remove(crate::splitter::TRUSTED_PREBUILT_IMPORTED_ENV);
+    cmd.env_remove("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG");
     for (val_k, cfg_k) in [
         (
             crate::splitter::EXCLUDE_ENV,

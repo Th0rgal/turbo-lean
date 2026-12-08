@@ -227,18 +227,23 @@ fn compile_and_read_probe_identities(
 
 /// Verified elaboration-context inputs shared by both the fine-grained (`identity_cache_path`)
 /// and coarse (`decl_identity_coarse_lookup`) declaration-identity caches: toolchain/compiler,
-/// `LEAN_PATH` search dirs, effective `leanOptions` (`filter_allowed_lean_args`), and the sorted
-/// transitive non-toolchain import closure (`(module, olean_path, source_blake3, olean_digest)`).
+/// `LEAN_PATH` search dirs, effective `leanOptions` (`filter_allowed_lean_args`), active kernel
+/// policy digest (`current_kernel_policy_digest`), and the sorted transitive non-toolchain import
+/// closure (`(module, olean_path, source_blake3, olean_digest)`).
 ///
-/// Fails closed (`None`) whenever the probe or any transitive non-toolchain import has a header
-/// error, may read host state (`source_may_read_host_state`), uses `include_str`/`include_bin`
-/// (`source_uses_include_str`), or cannot resolve its `.olean`/source artifacts.
+/// Fails closed (`None`) whenever the probe has a header error, reads host state, or uses
+/// `include_str`/`include_bin`, or whenever any transitive non-toolchain import has a header
+/// error, is ineligible for stamp reuse under `source_ineligible_for_stamp_reuse` (honoring
+/// `[host_effects] trust` only for clean git-pinned dependencies; falling back to strict host-read
+/// and `include_str` checks when package config cannot confirm `clean_pinned`), or cannot resolve
+/// its `.olean`/source artifacts.
 struct IdentityElaborationContext {
     toolchain: String,
     githash: String,
     compiler: PathBuf,
     dirs: Vec<PathBuf>,
     filtered_lean_args: Vec<String>,
+    policy_digest: String,
     pins: Vec<(String, PathBuf, String, String)>,
 }
 
@@ -288,6 +293,7 @@ impl IdentityElaborationContext {
         {
             return None;
         }
+        let policy_digest = splitter::current_kernel_policy_digest();
         let lean_path = env.get("LEAN_PATH").map(String::as_str).unwrap_or("");
         let mut dirs: Vec<PathBuf> = std::env::split_paths(lean_path)
             .filter(|p| !p.as_os_str().is_empty())
@@ -297,6 +303,18 @@ impl IdentityElaborationContext {
         let canon_tc_lib = tc_lib.canonicalize().ok();
         let search_dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
         let cfg = crate::module_builder::resolve_project_config(project_dir).ok();
+        let trusted_dep_roots = cfg
+            .as_ref()
+            .map(|c| {
+                crate::module_builder::resolve_trusted_prebuilt_dep_roots(
+                    c,
+                    &dirs,
+                    &splitter::active_prebuilt_deps_trust_patterns(),
+                )
+            })
+            .unwrap_or_default();
+        let mut all_trusted_deps_stamp_ok: Option<bool> = None;
+        let mut trusted_deps_pinned = false;
         let mut pending = header.imports;
         let mut visited = HashSet::new();
         let mut pins = Vec::new();
@@ -315,24 +333,102 @@ impl IdentityElaborationContext {
             {
                 continue;
             }
-            let src_path = cfg
+            let resolved_spec = cfg.as_ref().and_then(|cfg| {
+                crate::module_builder::resolve_source_spec_for_prebuilt_olean(cfg, &path)
+                    .map(|spec| (cfg, spec))
+            });
+            if let (Some((cfg_ref, _spec)), Some(td)) = (
+                resolved_spec.as_ref(),
+                crate::module_builder::match_trusted_dep_root_for_olean(&trusted_dep_roots, &path),
+            ) {
+                if let Some(entry) = td.verify_olean_entry(&import, &path) {
+                    let elig = *all_trusted_deps_stamp_ok.get_or_insert_with(|| {
+                        trusted_dep_roots.iter().all(|r| {
+                            crate::module_builder::trusted_dep_package_stamp_eligible(
+                                cfg_ref,
+                                r,
+                                &policy_digest,
+                            )
+                        })
+                    });
+                    if elig {
+                        if !trusted_deps_pinned {
+                            for r in &trusted_dep_roots {
+                                pins.push((
+                                    format!("@trusted_dep:{}", r.pkg_name),
+                                    r.canon_lib_dir.clone(),
+                                    r.rev.clone(),
+                                    r.stamp.clone(),
+                                ));
+                            }
+                            trusted_deps_pinned = true;
+                        }
+                        pins.push((
+                            import.clone(),
+                            path,
+                            td.rev.clone(),
+                            entry.olean_artifact_digest.clone(),
+                        ));
+                        pending.extend(entry.imports.iter().cloned());
+                        continue;
+                    }
+                }
+            }
+            let src_path = resolved_spec
                 .as_ref()
-                .and_then(|cfg| {
-                    crate::module_builder::resolve_source_spec_for_prebuilt_olean(cfg, &path)
-                        .map(|spec| spec.src_path)
-                })
+                .map(|(_, spec)| spec.src_path.clone())
                 .unwrap_or_else(|| path.with_extension("lean"));
-            let source = fs::read_to_string(&src_path).ok()?;
-            if splitter::source_may_read_host_state(&source)
-                || crate::module_builder::source_uses_include_str(&source)
-            {
-                return None;
-            }
-            let source_header = crate::module_builder::parse_header_info(&source);
-            if source_header.header_error.is_some() {
-                return None;
-            }
-            pending.extend(source_header.imports);
+            let (src_blake3, src_imports) =
+                if let Ok(an) = crate::module_builder::load_source_analysis_cached(&src_path) {
+                    let ineligible = match resolved_spec {
+                        Some((cfg, spec)) => {
+                            crate::module_builder::source_ineligible_for_stamp_reuse_from_analysis(
+                                cfg,
+                                &spec.pkg_root,
+                                &spec.module_name,
+                                &spec.src_path,
+                                &an,
+                            )
+                        }
+                        None => an.reads_host_state || an.uses_include_str,
+                    };
+                    if ineligible || an.header.header_error.is_some() {
+                        return None;
+                    }
+                    (
+                        blake3::Hash::from(an.blake3).to_hex().to_string(),
+                        an.header.imports.clone(),
+                    )
+                } else {
+                    let source = fs::read_to_string(&src_path).ok()?;
+                    let ineligible = match resolved_spec {
+                        Some((cfg, spec)) => {
+                            crate::module_builder::source_ineligible_for_stamp_reuse(
+                                cfg,
+                                &spec.pkg_root,
+                                &spec.module_name,
+                                &spec.src_path,
+                                &source,
+                            )
+                        }
+                        None => {
+                            splitter::source_may_read_host_state(&source)
+                                || crate::module_builder::source_uses_include_str(&source)
+                        }
+                    };
+                    if ineligible {
+                        return None;
+                    }
+                    let source_header = crate::module_builder::parse_header_info(&source);
+                    if source_header.header_error.is_some() {
+                        return None;
+                    }
+                    (
+                        blake3::hash(source.as_bytes()).to_hex().to_string(),
+                        source_header.imports,
+                    )
+                };
+            pending.extend(src_imports);
             pending.extend(
                 crate::module_builder::read_olean_binary_imports_cached(&path)
                     .ok()?
@@ -343,7 +439,7 @@ impl IdentityElaborationContext {
             pins.push((
                 import,
                 path.clone(),
-                blake3::hash(source.as_bytes()).to_hex().to_string(),
+                src_blake3,
                 crate::module_builder::compute_olean_artifact_set_digest_with_policy(&path, true)
                     .ok()?,
             ));
@@ -356,6 +452,7 @@ impl IdentityElaborationContext {
             compiler,
             dirs,
             filtered_lean_args,
+            policy_digest,
             pins,
         })
     }
@@ -371,6 +468,7 @@ impl IdentityElaborationContext {
             project_dir,
             &self.dirs,
             &self.filtered_lean_args,
+            &self.policy_digest,
             &self.pins,
         ))
         .ok()?;
@@ -426,6 +524,7 @@ fn identity_cache_path(
         project_dir,
         &ctx.dirs,
         ctx.filtered_lean_args,
+        ctx.policy_digest,
         ctx.pins,
         probe,
         min_line,
@@ -689,7 +788,7 @@ pub(super) fn confirm_decl_identity_with_extra_dirs(
         "Declaration identity unavailable for `{expected}`: missing signature"
     );
     let before = format!(
-        "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix}\nset_option warningAsError false\nset_option warn.sorry false\n"
+        "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix}\nset_option warningAsError false in\nset_option warn.sorry false in\n"
     );
     let probe_start_line = before.matches('\n').count() + 1;
     let stub_end_line = probe_start_line + signature.matches('\n').count();
@@ -1401,7 +1500,7 @@ mod memo_tests {
         let (header, prefix_body) = prefix.split_at(header_info.body_byte_offset);
         let (signature, _) = splitter::extract_shard_stmt_and_proof(src, shard);
         let before = format!(
-            "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix_body}\nset_option warningAsError false\nset_option warn.sorry false\n"
+            "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix_body}\nset_option warningAsError false in\nset_option warn.sorry false in\n"
         );
         let (lean_args, env) =
             resolve_identity_probe_context(&dir, &file, false, &[]).expect("probe context");
@@ -1968,6 +2067,382 @@ mod memo_tests {
         );
         fs::remove_file(old_key)?;
         scratch.remove()?;
+        Ok(())
+    }
+
+    #[test]
+    fn identity_cache_honors_host_effects_trust_and_isolates_policy_digest() -> Result<()> {
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestoreTrust(Option<String>);
+        impl Drop for RestoreTrust {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var(splitter::TRUSTED_HOST_EFFECTS_ENV, v),
+                    None => std::env::remove_var(splitter::TRUSTED_HOST_EFFECTS_ENV),
+                }
+            }
+        }
+        let _restore = RestoreTrust(std::env::var(splitter::TRUSTED_HOST_EFFECTS_ENV).ok());
+        std::env::remove_var(splitter::TRUSTED_HOST_EFFECTS_ENV);
+
+        let scratch = PrivateScratchDir::create(
+            &verified_private_temp_scratch_base()?,
+            "identity_host_effects_trust",
+        )?;
+        let dir = scratch.path.clone();
+        let proj = dir.join("proj");
+        let dep = proj.join(".lake/packages/dep_lint");
+        let dep_lib = dep.join(".lake/build/lib/lean");
+        fs::create_dir_all(dep.join("DepLint"))?;
+        fs::create_dir_all(dep_lib.join("DepLint"))?;
+        fs::create_dir_all(proj.join("App"))?;
+        let tc = "leanprover/lean4:v4.36.0\n";
+        fs::write(proj.join("lean-toolchain"), tc)?;
+        fs::write(dep.join("lean-toolchain"), tc)?;
+        let rev = "a".repeat(40);
+        fs::write(
+            dep.join("lakefile.toml"),
+            "name = \"dep_lint\"\n[[lean_lib]]\nname = \"DepLint\"\n",
+        )?;
+        fs::write(
+            dep.join("DepLint/Search.lean"),
+            "def searchVal : Nat := 1\ninitialize _envVar : Option String ← IO.getEnv \"IDENTITY_TRUST_TEST\"\n",
+        )?;
+        fs::write(
+            proj.join("lakefile.toml"),
+            format!(
+                "name = \"app\"\n[[require]]\nname = \"dep_lint\"\ngit = \"https://example.invalid/dep_lint\"\nrev = \"{rev}\"\n[[lean_lib]]\nname = \"App\"\n"
+            ),
+        )?;
+        fs::write(
+            proj.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "packages": [{
+                    "type": "git", "scope": "", "name": "dep_lint",
+                    "manifestFile": "lake-manifest.json", "rev": rev, "inherited": false,
+                    "configFile": "lakefile.toml", "inputRev": rev,
+                    "url": "https://example.invalid/dep_lint"
+                }]
+            })
+            .to_string(),
+        )?;
+        let lean_bin = resolve_lean_bin(&proj)?;
+        let compiled = Command::new(&lean_bin)
+            .args([
+                "-R",
+                &dep.to_string_lossy(),
+                "-o",
+                &dep_lib.join("DepLint/Search.olean").to_string_lossy(),
+                &dep.join("DepLint/Search.lean").to_string_lossy(),
+            ])
+            .current_dir(&dep)
+            .output()?;
+        anyhow::ensure!(
+            compiled.status.success(),
+            "failed to compile DepLint/Search.lean: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        crate::module_builder::mark_trusted_snapshot_git_pinned_dir(&dep, &rev);
+        crate::module_builder::clear_search_dir_canonical_memo();
+
+        let env = HashMap::from([("LEAN_PATH".into(), dep_lib.to_string_lossy().into_owned())]);
+        let coarse_prefix = "import DepLint.Search\ntheorem target : searchVal = 1";
+        let full_probe = "import DepLint.Search\ntheorem target : searchVal = 1 := rfl\n";
+
+        // 1. Untrusted clean git-pinned host-reading dependency must bypass both caches.
+        assert!(
+            decl_identity_coarse_lookup(&proj, coarse_prefix, "target", false, &[], &[], Some(&env))
+                .is_none(),
+            "untrusted pinned host-reading dep must fail closed in coarse cache"
+        );
+        assert!(
+            identity_cache_path(full_probe, &proj, &[], &env, 2, 2).is_none(),
+            "untrusted pinned host-reading dep must fail closed in identity_cache_path"
+        );
+
+        // 2. Trusted via `[host_effects] trust`: both caches admit the clean pinned dependency.
+        std::env::set_var(splitter::TRUSTED_HOST_EFFECTS_ENV, "DepLint.Search");
+        let lookup_exact =
+            decl_identity_coarse_lookup(&proj, coarse_prefix, "target", false, &[], &[], Some(&env))
+                .expect("trusted clean pinned dep must be cacheable in coarse cache");
+        let path_exact = identity_cache_path(full_probe, &proj, &[], &env, 2, 2)
+            .expect("trusted clean pinned dep must be cacheable in identity_cache_path");
+
+        // 3. Changing policy digest isolates both coarse and fine-grained cache keys.
+        std::env::set_var(splitter::TRUSTED_HOST_EFFECTS_ENV, "DepLint.*");
+        let lookup_glob =
+            decl_identity_coarse_lookup(&proj, coarse_prefix, "target", false, &[], &[], Some(&env))
+                .expect("glob-trusted clean pinned dep must be cacheable");
+        let path_glob = identity_cache_path(full_probe, &proj, &[], &env, 2, 2)
+            .expect("glob-trusted clean pinned dep must produce cache path");
+        assert_ne!(
+            lookup_exact.disk_key, lookup_glob.disk_key,
+            "distinct `[host_effects] trust` policies must isolate coarse cache keys"
+        );
+        assert_ne!(
+            path_exact, path_glob,
+            "distinct `[host_effects] trust` policies must isolate identity_cache_path"
+        );
+
+        // 4. Strict policy (empty trust) on a pure probe is also isolated from trusted policy.
+        let pure_probe = "theorem target : True := True.intro\n";
+        let pure_trusted_coarse =
+            decl_identity_coarse_lookup(&proj, "theorem target : True", "target", false, &[], &[], Some(&env))
+                .expect("pure probe under trust policy");
+        let pure_trusted_path =
+            identity_cache_path(pure_probe, &proj, &[], &env, 1, 1).expect("pure path under trust");
+        std::env::remove_var(splitter::TRUSTED_HOST_EFFECTS_ENV);
+        let pure_strict_coarse =
+            decl_identity_coarse_lookup(&proj, "theorem target : True", "target", false, &[], &[], Some(&env))
+                .expect("pure probe under strict policy");
+        let pure_strict_path =
+            identity_cache_path(pure_probe, &proj, &[], &env, 1, 1).expect("pure path under strict");
+        assert_ne!(
+            pure_trusted_coarse.disk_key, pure_strict_coarse.disk_key,
+            "trusted and strict policies must never share coarse identity cache keys"
+        );
+        assert_ne!(
+            pure_trusted_path, pure_strict_path,
+            "trusted and strict policies must never share identity_cache_path entries"
+        );
+
+        // 5. Removing clean-pinned status must fail closed even when `[host_effects] trust` matches.
+        std::env::set_var(splitter::TRUSTED_HOST_EFFECTS_ENV, "DepLint.*");
+        crate::module_builder::unmark_trusted_snapshot_root(&dir);
+        crate::module_builder::clear_search_dir_canonical_memo();
+        assert!(
+            decl_identity_coarse_lookup(&proj, coarse_prefix, "target", false, &[], &[], Some(&env))
+                .is_none(),
+            "unpinned/dirty dep must fail closed in coarse cache even under `[host_effects] trust`"
+        );
+        assert!(
+            identity_cache_path(full_probe, &proj, &[], &env, 2, 2).is_none(),
+            "unpinned/dirty dep must fail closed in identity_cache_path even under `[host_effects] trust`"
+        );
+
+        scratch.remove()?;
+        Ok(())
+    }
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn identity_probe_preserves_scoped_open_in_before_decl() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_open_in_probe_{}",
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(&dir)?;
+        let _cleanup = CleanupDir(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        let file = dir.join("ScopedOpen.lean");
+        let src = "open Nat in\n/-- doc before theorem -/\ntheorem scoped_succ (n : Nat) : succ n = n + 1 := by\n  rfl\n";
+        fs::write(&file, src)?;
+        let split = splitter::split_lean_source(src, &[]);
+        let shard = split
+            .shards
+            .iter()
+            .find(|s| s.name == "scoped_succ")
+            .expect("scoped_succ shard");
+        let confirmed = confirm_decl_identity(src, shard, &dir, &file)
+            .expect("scoped `open ... in` before declaration must survive identity probe");
+        assert_eq!(confirmed.decl_name, "scoped_succ");
+        assert!(!confirmed.kernel_type_hash.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_trust_policy_fail_closed_and_digest_isolated() -> Result<()> {
+        let _env_guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct RestorePrebuiltEnv {
+            deps: Option<String>,
+            imported: Option<String>,
+        }
+        impl Drop for RestorePrebuiltEnv {
+            fn drop(&mut self) {
+                match &self.deps {
+                    Some(v) => std::env::set_var(splitter::TRUSTED_PREBUILT_DEPS_ENV, v),
+                    None => std::env::remove_var(splitter::TRUSTED_PREBUILT_DEPS_ENV),
+                }
+                match &self.imported {
+                    Some(v) => std::env::set_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV, v),
+                    None => std::env::remove_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV),
+                }
+            }
+        }
+        let _restore = RestorePrebuiltEnv {
+            deps: std::env::var(splitter::TRUSTED_PREBUILT_DEPS_ENV).ok(),
+            imported: std::env::var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV).ok(),
+        };
+        std::env::remove_var(splitter::TRUSTED_PREBUILT_DEPS_ENV);
+        std::env::remove_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV);
+
+        let dir = std::env::temp_dir().join(format!(
+            "turbo_prebuilt_trust_{}",
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(dir.join("RootMod"))?;
+        let _cleanup = CleanupDir(dir.clone());
+        fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.36.0\n")?;
+        fs::write(
+            dir.join("lakefile.toml"),
+            "name = \"demo\"\ndefaultTargets = [\"RootMod\"]\n[[lean_lib]]\nname = \"RootMod\"\n",
+        )?;
+        let root_src = dir.join("RootMod/A.lean");
+        fs::write(&root_src, "theorem a : True := True.intro\n")?;
+        let root_olean = dir.join(".lake/build/lib/lean/RootMod/A.olean");
+        fs::create_dir_all(root_olean.parent().unwrap())?;
+        fs::write(&root_olean, b"stub")?;
+
+        let mut cfg = crate::module_builder::resolve_project_config(&dir)?;
+
+        // 1. Default (unset): fail closed.
+        let strict_digest = splitter::current_kernel_policy_digest();
+        assert!(!crate::module_builder::is_trusted_prebuilt_import(
+            &cfg,
+            "RootMod.A",
+            &root_olean
+        ));
+
+        // 2. `[prebuilt] trust_deps` NEVER admits root-package modules, and alters policy digest.
+        std::env::set_var(splitter::TRUSTED_PREBUILT_DEPS_ENV, "*");
+        let deps_digest = splitter::current_kernel_policy_digest();
+        assert_ne!(strict_digest, deps_digest);
+        assert!(
+            !crate::module_builder::is_trusted_prebuilt_import(&cfg, "RootMod.A", &root_olean),
+            "trust_deps must not admit root-package modules"
+        );
+
+        // 3. `[prebuilt] trust_imported` admits matching transitive imports in trusted mode only.
+        std::env::set_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV, "RootMod.*");
+        let imp_digest = splitter::current_kernel_policy_digest();
+        assert_ne!(deps_digest, imp_digest);
+        assert!(crate::module_builder::is_trusted_prebuilt_import(
+            &cfg,
+            "RootMod.A",
+            &root_olean
+        ));
+
+        // 4. Untrusted mode (both `cfg.is_untrusted` AND active untrusted shm bypass) ALWAYS
+        // fails closed regardless of env patterns.
+        cfg.is_untrusted = true;
+        assert!(
+            !crate::module_builder::is_trusted_prebuilt_import(&cfg, "RootMod.A", &root_olean),
+            "is_untrusted must force is_trusted_prebuilt_import to false"
+        );
+        assert!(
+            crate::module_builder::resolve_trusted_prebuilt_dep_roots(
+                &cfg,
+                &[dir.join(".lake/build/lib/lean")],
+                &["*".to_string()],
+            )
+            .is_empty(),
+            "is_untrusted must force resolve_trusted_prebuilt_dep_roots to empty"
+        );
+        cfg.is_untrusted = false;
+        {
+            let _untrusted_guard = crate::shm_cache::enter_untrusted_shm_bypass();
+            assert!(
+                !crate::module_builder::is_trusted_prebuilt_import(&cfg, "RootMod.A", &root_olean),
+                "untrusted shm bypass must force is_trusted_prebuilt_import to false"
+            );
+        }
+        // 5. `TrustedPrebuiltDepRoot::verify_olean_entry` fails closed if an `.olean` on disk is
+        // mutated without modifying `.turbo_verified_sources.json`, or if a module is untracked.
+        {
+            let dep_olean = dir.join(".lake/build/lib/lean/DepMod/X.olean");
+            fs::create_dir_all(dep_olean.parent().unwrap())?;
+            fs::write(&dep_olean, b"olean-v1")?;
+            // Age past `STAT_TRUST_WINDOW_NS` (2s) so `olean_artifact_stat_fingerprint_for_store`
+            // accepts the initial on-disk file.
+            std::thread::sleep(std::time::Duration::from_millis(2150));
+            let fp = crate::module_builder::olean_artifact_stat_fingerprint_for_store(&dep_olean)
+                .expect("stat fingerprint after cooldown");
+            let manifest_path = dir.join(".lake/build/.turbo_verified_sources.json");
+            fs::write(&manifest_path, b"{}")?;
+            let manifest_stat =
+                crate::module_builder::path_regular_stat_sig_nofollow(&manifest_path).unwrap();
+            let mut entries_by_rel_src = std::collections::BTreeMap::new();
+            entries_by_rel_src.insert(
+                "DepMod/X.lean".to_string(),
+                crate::module_builder::CachedDepModuleSummary {
+                    olean_artifact_digest: "dig-v1".to_string(),
+                    artifact_stat_fingerprint: fp,
+                    lake_inputs_digest: "li-1".to_string(),
+                    imports: vec!["Init".to_string()],
+                },
+            );
+            let td = crate::module_builder::TrustedPrebuiltDepRoot {
+                pkg_name: "dep".to_string(),
+                pkg_root: dir.clone(),
+                canon_lib_dir: fs::canonicalize(dir.join(".lake/build/lib/lean"))?,
+                rev: "deadbeef".to_string(),
+                manifest_path,
+                manifest_stat,
+                manifest_blake3: "mb".to_string(),
+                stamp: "st".to_string(),
+                target_src_rels: vec![PathBuf::new()],
+                summary: std::sync::Arc::new(crate::module_builder::CachedDepManifestSummary {
+                    epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+                    manifest_canon_bytes: Vec::new(),
+                    manifest_stat,
+                    manifest_blake3: "mb".to_string(),
+                    pkg_name: "dep".to_string(),
+                    toolchain: "leanprover/lean4:v4.36.0".to_string(),
+                    lean_githash: String::new(),
+                    pkg_config_digest: String::new(),
+                    lake_inputs_digest: "li-1".to_string(),
+                    entries_by_rel_src,
+                }),
+            };
+            assert!(
+                td.verify_olean_entry("DepMod.X", &dep_olean).is_some(),
+                "matching stat fingerprint must verify"
+            );
+            assert!(
+                td.verify_olean_entry("DepMod.Untracked", &dep_olean).is_none(),
+                "untracked module must fail closed"
+            );
+            // Mutate `.olean` bytes WITHOUT touching `.turbo_verified_sources.json`: must fail
+            // closed both immediately (within STAT_TRUST_WINDOW_NS) and after cooldown.
+            fs::write(&dep_olean, b"olean-v2-mutated")?;
+            assert!(
+                td.verify_olean_entry("DepMod.X", &dep_olean).is_none(),
+                "immediate .olean mutation without manifest update must fail closed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2150));
+            assert!(
+                td.verify_olean_entry("DepMod.X", &dep_olean).is_none(),
+                "aged .olean mutation without manifest update must fail closed"
+            );
+        }
+        assert!(
+            crate::module_builder::resolve_trusted_prebuilt_dep_roots(
+                &cfg,
+                &[dir.join(".lake/build/lib/lean")],
+                &["*".to_string()],
+            )
+            .is_empty(),
+            "root-only workspace must never produce trusted dep roots"
+        );
+        assert!(
+            crate::module_builder::trust_deps_pattern_matches(&["Mathlib.*".to_string()], "Mathlib", None),
+            "module-subtree pattern Mathlib.* must match Mathlib root module"
+        );
+        assert!(
+            !crate::module_builder::trust_deps_pattern_matches(&["Mathlib.*".to_string()], "Other", None)
+        );
         Ok(())
     }
 }

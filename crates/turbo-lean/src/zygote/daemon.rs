@@ -1451,6 +1451,10 @@ pub(crate) fn ensure_local_zygote_daemon_with_token(
         for key in REQUEST_POLICY_KEYS
             .into_iter()
             .chain(MCP_RUNTIME_POLICY_KEYS)
+            .chain([
+                crate::splitter::TRUSTED_PREBUILT_DEPS_ENV,
+                crate::splitter::TRUSTED_PREBUILT_IMPORTED_ENV,
+            ])
         {
             cmd.env_remove(key);
             cmd.env_remove(format!("{key}_FROM_CONFIG"));

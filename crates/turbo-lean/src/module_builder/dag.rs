@@ -1050,11 +1050,17 @@ pub(super) fn read_olean_name_at(bytes: &[u8], base_addr: u64, mut ptr: u64) -> 
 /// (`ModuleData` root object), enabling transitive dependency discovery even when `.lean`
 /// sources or `.trace` sidecars are absent.
 pub fn parse_olean_binary_imports(bytes: &[u8]) -> Option<(Vec<ParsedImport>, bool)> {
-    if bytes.len() < 96 || &bytes[0..5] != b"olean" || bytes[5] != 2 {
+    if bytes.len() < 96 || &bytes[0..5] != b"olean" {
         return None;
     }
+    let root_ptr_off = match bytes[5] {
+        2 => 88,
+        // Lean 4.37+ `.olean` v4 adds an 8-byte header field at 88..96 before `root_ptr` at 96..104.
+        4 if bytes.len() >= 104 => 96,
+        _ => return None,
+    };
     let base_addr = read_le_u64_at(bytes, 80)?;
-    let root_ptr = read_le_u64_at(bytes, 88)?;
+    let root_ptr = read_le_u64_at(bytes, root_ptr_off)?;
     if (root_ptr & 1) != 0 || root_ptr < base_addr {
         return None;
     }
@@ -1447,7 +1453,7 @@ pub(crate) const FLEET_SYSTEM_ELAN_ROOTS: [&str; 7] = [
 ];
 
 pub(crate) fn parse_olean_header_version_and_githash(bytes: &[u8]) -> Option<(String, String)> {
-    if bytes.len() < 80 || &bytes[0..5] != b"olean" || bytes[5] != 2 {
+    if bytes.len() < 80 || &bytes[0..5] != b"olean" || !matches!(bytes[5], 2 | 4) {
         return None;
     }
     let gh_bytes = &bytes[40..80];
@@ -3135,6 +3141,126 @@ pub(super) fn lake_rel_path(field: &str, raw: &str) -> Result<PathBuf> {
     }
     Ok(p)
 }
+/// Lexically combine `pkg_src_dir` and an optional target-relative `target_src_dir`
+/// (`lean_lib`/`lean_exe` `srcDir`). Returns `None` if absolute or if `..` pops above `pkg_root`.
+pub(crate) fn combine_package_src_rel(
+    pkg_src_dir: &Path,
+    target_src_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for p in std::iter::once(pkg_src_dir).chain(target_src_dir) {
+        for comp in p.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+                std::path::Component::ParentDir => {
+                    parts.pop()?;
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+            }
+        }
+    }
+    if parts.is_empty() {
+        Some(PathBuf::from("."))
+    } else {
+        Some(parts.into_iter().collect())
+    }
+}
+
+impl PackageConfig {
+    /// Lexically normalized source root relative to `self.pkg_root` (free of `..` when contained).
+    pub(crate) fn target_src_rel(&self, target_src_dir: Option<&Path>) -> PathBuf {
+        combine_package_src_rel(&self.src_dir, target_src_dir).unwrap_or_else(|| {
+            match target_src_dir {
+                Some(sd) => self.src_dir.join(sd),
+                None => self.src_dir.clone(),
+            }
+        })
+    }
+
+    /// Lexically normalized source root for a library or executable under `root`.
+    pub(crate) fn target_src_dir_under(&self, root: &Path, target_src_dir: Option<&Path>) -> PathBuf {
+        let rel = self.target_src_rel(target_src_dir);
+        if rel == Path::new(".") || rel.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        }
+    }
+
+    /// Package-rooted lexically normalized source root for a library or executable.
+    pub(crate) fn target_src_dir(&self, target_src_dir: Option<&Path>) -> PathBuf {
+        self.target_src_dir_under(&self.pkg_root, target_src_dir)
+    }
+}
+
+/// Validate a library or executable `srcDir`, which Lake resolves relative to `pkg.srcDir`
+/// (`pkg_root / pkg_src_dir / raw`). Permits `..` strictly when the combined path stays lexically
+/// inside `pkg_root` and no popped directory prefix on disk is a symlink (so POSIX `src/..` and
+/// lexical normalization both stay inside `pkg_root`).
+pub(super) fn lake_target_rel_path(
+    pkg_root: &Path,
+    pkg_src_dir: &Path,
+    field: &str,
+    raw: &str,
+) -> Result<PathBuf> {
+    let p = PathBuf::from(raw);
+    if !p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return lake_rel_path(field, raw);
+    }
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in pkg_src_dir.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            _ => {
+                let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                anyhow::bail!(
+                    "Unsupported path `{}` for `{}`: package `srcDir` cannot be traversed with `..`: fail-closed static Lake config gate",
+                    raw,
+                    field
+                );
+            }
+        }
+    }
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(seg) => parts.push(seg.to_os_string()),
+            std::path::Component::ParentDir => {
+                if parts.is_empty() {
+                    let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                    anyhow::bail!(
+                        "Unsupported path `{}` for `{}`: escapes package root `{}`: fail-closed static Lake config gate",
+                        raw,
+                        field,
+                        pkg_root.display()
+                    );
+                }
+                let mut cur = pkg_root.to_path_buf();
+                for seg in &parts {
+                    cur.push(seg);
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            let _ = c_abi::verify_static_lake_config(true, true, false, false);
+                            anyhow::bail!(
+                                "Unsupported path `{}` for `{}`: traverses symlink `{}`: fail-closed static Lake config gate",
+                                raw,
+                                field,
+                                cur.display()
+                            );
+                        }
+                    }
+                }
+                parts.pop();
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return lake_rel_path(field, raw);
+            }
+        }
+    }
+    Ok(p)
+}
 /// The lakefile scope a field belongs to.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LakeScope {
@@ -3574,6 +3700,8 @@ pub(super) fn parse_lakefile_toml_inner(
         LeanExe(usize),
         LeanExeOptions(usize, Vec<String>),
         ExternLib(usize),
+        Cache,
+        CacheService,
     }
     let mut section = Section::Top;
     // Lake TOML `KeyTy` state (`Lake/Toml/Elab/Expression.lean`): redefining a key, or using a
@@ -3823,6 +3951,7 @@ pub(super) fn parse_lakefile_toml_inner(
                         });
                         section = Section::ExternLib(ext_idx);
                     }
+                    [a, b] if a == "cache" && b == "service" => section = Section::CacheService,
                     _ => {
                         let _ = c_abi::verify_static_lake_config(true, true, false, false);
                         anyhow::bail!(
@@ -3854,6 +3983,7 @@ pub(super) fn parse_lakefile_toml_inner(
                     {
                         section = Section::LeanExeOptions(pkg.exes.len() - 1, rest.to_vec());
                     }
+                    [head] if head == "cache" => section = Section::Cache,
                     _ => {
                         let _ = c_abi::verify_static_lake_config(true, true, false, false);
                         anyhow::bail!(
@@ -3946,6 +4076,15 @@ pub(super) fn parse_lakefile_toml_inner(
                 if try_insert_dotted_lean_options(&mut pkg.lean_options, &key_segs, &val_accum)? {
                     continue;
                 }
+                if key_segs.len() == 2
+                    && key_segs[0] == "cache"
+                    && matches!(
+                        key_segs[1].as_str(),
+                        "defaultService" | "defaultUploadService"
+                    )
+                {
+                    continue;
+                }
                 match key {
                     "name" => {
                         let n = clean_lake_ident(&parse_toml_string(&val_accum)?);
@@ -4024,13 +4163,21 @@ pub(super) fn parse_lakefile_toml_inner(
             }
             Section::LeanLib(i) => {
                 let i = *i;
+                let pkg_src_dir = pkg.src_dir.clone();
                 let lib = &mut pkg.libs[i];
                 if try_insert_dotted_lean_options(&mut lib.lean_options, &key_segs, &val_accum)? {
                     continue;
                 }
                 match key {
                     "name" => lib.name = clean_lake_ident(&parse_toml_string(&val_accum)?),
-                    "srcDir" => lib.src_dir = Some(toml_path_field()?),
+                    "srcDir" => {
+                        lib.src_dir = Some(lake_target_rel_path(
+                            pkg_root,
+                            &pkg_src_dir,
+                            key,
+                            &parse_toml_string(&val_accum)?,
+                        )?);
+                    }
                     "roots" => {
                         lib.roots = parse_toml_string_array(&val_accum)?
                             .into_iter()
@@ -4130,6 +4277,7 @@ pub(super) fn parse_lakefile_toml_inner(
                 )?;
             }
             Section::LeanExe(i) => {
+                let pkg_src_dir = pkg.src_dir.clone();
                 let exe = &mut pkg.exes[*i];
                 if try_insert_dotted_lean_options(&mut exe.lean_options, &key_segs, &val_accum)? {
                     continue;
@@ -4140,7 +4288,14 @@ pub(super) fn parse_lakefile_toml_inner(
                         let p = toml_path_field()?;
                         exe.exe_name = Some(p.to_string_lossy().replace('\\', "/"));
                     }
-                    "srcDir" => exe.src_dir = Some(toml_path_field()?),
+                    "srcDir" => {
+                        exe.src_dir = Some(lake_target_rel_path(
+                            pkg_root,
+                            &pkg_src_dir,
+                            key,
+                            &parse_toml_string(&val_accum)?,
+                        )?);
+                    }
                     "root" => exe.root = clean_lake_ident(&parse_toml_string(&val_accum)?),
                     "supportInterpreter" => exe.support_interpreter = parse_toml_bool(&val_accum)?,
                     "platformIndependent" => {
@@ -4216,6 +4371,33 @@ pub(super) fn parse_lakefile_toml_inner(
                     )?,
                 }
             }
+            // Lake 4.37+ `[cache]` / `[[cache.service]]` remote artifact cache transport config
+            // (`Lake/Config/LakeConfig.lean`): passive — never affects `lean` compilation flags.
+            Section::Cache => match key {
+                "defaultService" | "defaultUploadService" => {}
+                other => unsupported_lake_field(
+                    &mut pkg.unsupported,
+                    is_root_pkg,
+                    format!("Unsupported cache field `{}` in {}", other, location()),
+                )?,
+            },
+            Section::CacheService => match key {
+                "name"
+                | "kind"
+                | "artifactEndpoint"
+                | "revisionEndpoint"
+                | "hasPackageScopes"
+                | "apiEndpoint" => {}
+                other => unsupported_lake_field(
+                    &mut pkg.unsupported,
+                    is_root_pkg,
+                    format!(
+                        "Unsupported cache.service field `{}` in {}",
+                        other,
+                        location()
+                    ),
+                )?,
+            },
         }
     }
     check_empty_roots(&pkg, &empty_roots)?;
@@ -6191,7 +6373,8 @@ pub(super) fn parse_lakefile_lean_inner(
                         }
                     },
                     DeclBlock::LeanLib { idx: lib_idx, .. } => {
-                        let lib = &mut pkg.libs[lib_idx];
+                        let (prev_libs, rest) = pkg.libs.split_at_mut(lib_idx);
+                        let lib = &mut rest[0];
                         match key {
                             "srcDir" => {
                                 lib.src_dir = Some(parse_lean_path_literal(key, &val_accum)?)
@@ -6236,7 +6419,11 @@ pub(super) fn parse_lakefile_lean_inner(
                                 for n in needs {
                                     if pkg.inputs.iter().any(|i| i.name == n) {
                                         input_needs.push(n);
-                                    } else if !is_root_pkg && pkg.custom_targets.contains(&n) {
+                                    } else if !is_root_pkg
+                                        && (pkg.custom_targets.contains(&n)
+                                            || prev_libs.iter().any(|l| l.name == n)
+                                            || pkg.exes.iter().any(|e| e.name == n))
+                                    {
                                         custom_needs.push(n.clone());
                                         unsupported_lake_field(
                                             &mut lib.unsupported,
@@ -6326,7 +6513,8 @@ pub(super) fn parse_lakefile_lean_inner(
                         }
                     }
                     DeclBlock::LeanExe { idx: exe_idx, .. } => {
-                        let exe = &mut pkg.exes[exe_idx];
+                        let (prev_exes, rest) = pkg.exes.split_at_mut(exe_idx);
+                        let exe = &mut rest[0];
                         match key {
                             "exeName" => {
                                 let p = parse_lean_path_literal(key, &val_accum)?;
@@ -6363,7 +6551,11 @@ pub(super) fn parse_lakefile_lean_inner(
                                 for n in needs {
                                     if pkg.inputs.iter().any(|i| i.name == n) {
                                         input_needs.push(n);
-                                    } else if !is_root_pkg && pkg.custom_targets.contains(&n) {
+                                    } else if !is_root_pkg
+                                        && (pkg.custom_targets.contains(&n)
+                                            || pkg.libs.iter().any(|l| l.name == n)
+                                            || prev_exes.iter().any(|e| e.name == n))
+                                    {
                                         custom_needs.push(n.clone());
                                         unsupported_lake_field(
                                             &mut exe.unsupported,
@@ -8037,10 +8229,7 @@ pub(super) fn for_each_module_in_dir(
 /// `Smoke/C.lean` exists), this returns `false` so re-checking fails closed instead of silently
 /// dropping broken existing modules.
 pub(crate) fn lib_all_roots_missing(pkg: &PackageConfig, lib: &LeanLibConfig) -> bool {
-    let mut lib_src = pkg.pkg_root.join(&pkg.src_dir);
-    if let Some(sd) = &lib.src_dir {
-        lib_src = lib_src.join(sd);
-    }
+    let lib_src = pkg.target_src_dir(lib.src_dir.as_deref());
     let globs_cow: Vec<GlobSpec> = if lib.globs.is_empty() {
         lib.roots.iter().cloned().map(GlobSpec::One).collect()
     } else {
@@ -8434,10 +8623,7 @@ fn lib_sources_all_excluded_with(
     if globs.is_empty() {
         return false;
     }
-    let mut lib_src = pkg.src_dir.clone();
-    if let Some(sd) = &lib.src_dir {
-        lib_src = lib_src.join(sd);
-    }
+    let lib_src = pkg.target_src_rel(lib.src_dir.as_deref());
     globs.iter().all(|g| match g {
         GlobSpec::One(m) => pkg_file_rel_path_strictly_excluded(
             pkg,
@@ -8506,10 +8692,7 @@ pub(crate) fn exe_source_excluded_by_cli(pkg: &PackageConfig, exe: &LeanExeConfi
     ) else {
         return false;
     };
-    let mut exe_src = pkg.src_dir.clone();
-    if let Some(sd) = &exe.src_dir {
-        exe_src = exe_src.join(sd);
-    }
+    let exe_src = pkg.target_src_rel(exe.src_dir.as_deref());
     pkg_file_rel_path_strictly_excluded(
         pkg,
         &prefix,
@@ -8572,10 +8755,7 @@ pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str
     for lib in &pkg.libs {
         if lib_can_build_module(lib, &bare) {
             matched_any_owner = true;
-            let mut lib_src = pkg.src_dir.clone();
-            if let Some(sd) = &lib.src_dir {
-                lib_src = lib_src.join(sd);
-            }
+            let lib_src = pkg.target_src_rel(lib.src_dir.as_deref());
             if !pkg_file_rel_path_strictly_excluded(
                 pkg,
                 &prefix,
@@ -8589,10 +8769,7 @@ pub(crate) fn default_target_entry_excluded_by_cli(pkg: &PackageConfig, dt: &str
     for exe in &pkg.exes {
         if exe.root == bare {
             matched_any_owner = true;
-            let mut exe_src = pkg.src_dir.clone();
-            if let Some(sd) = &exe.src_dir {
-                exe_src = exe_src.join(sd);
-            }
+            let exe_src = pkg.target_src_rel(exe.src_dir.as_deref());
             if !pkg_file_rel_path_strictly_excluded(
                 pkg,
                 &prefix,
@@ -8695,10 +8872,7 @@ pub(super) fn resolve_module_in_package_mode(
     if include_exe_roots {
         for exe in pkg.exes.iter().rev() {
             if exe.root == mod_name {
-                let exe_src = match &exe.src_dir {
-                    Some(sd) => pkg_src_base.join(sd),
-                    None => pkg_src_base.clone(),
-                };
+                let exe_src = pkg.target_src_dir(exe.src_dir.as_deref());
                 let exe_rel = module_name_to_rel_slash(&exe.root);
                 let cand = exe_src.join(format!("{}.lean", exe_rel));
                 if cand.is_file() {
@@ -8747,10 +8921,7 @@ pub(super) fn resolve_module_in_package_mode(
     // 2. Like Lake's `findTargetModule?`: the last library that can build the module, i.e.
     //    one of its globs matches it or it lies under one of its roots.
     for lib in pkg.libs.iter().rev() {
-        let lib_src = match &lib.src_dir {
-            Some(sd) => pkg_src_base.join(sd),
-            None => pkg_src_base.clone(),
-        };
+        let lib_src = pkg.target_src_dir(lib.src_dir.as_deref());
         // Lake's `isBuildableModule`: a glob matches the module, or the module lies under a
         // root that one of the globs selects.
         if lib_can_build_module(lib, mod_name) {
@@ -9174,11 +9345,7 @@ pub(crate) fn expand_lib_configured_modules(
     pkg: &PackageConfig,
     lib: &LeanLibConfig,
 ) -> Result<Vec<(String, PathBuf)>> {
-    let pkg_src_base = pkg.pkg_root.join(&pkg.src_dir);
-    let lib_src = match &lib.src_dir {
-        Some(sd) => pkg_src_base.join(sd),
-        None => pkg_src_base,
-    };
+    let lib_src = pkg.target_src_dir(lib.src_dir.as_deref());
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let globs_cow: Vec<GlobSpec> = if lib.globs.is_empty() {
@@ -9426,13 +9593,9 @@ pub(crate) fn resolve_lean_file_to_workspace_target(
     for (is_root, pkg) in
         std::iter::once((true, &cfg.root_pkg)).chain(cfg.dep_pkgs.iter().map(|dp| (false, dp)))
     {
-        let pkg_src_base = pkg.pkg_root.join(&pkg.src_dir);
         let mut src_roots: Vec<PathBuf> = Vec::new();
         for lib in pkg.libs.iter().rev() {
-            let lr = match &lib.src_dir {
-                Some(sd) => pkg_src_base.join(sd),
-                None => pkg_src_base.clone(),
-            };
+            let lr = pkg.target_src_dir(lib.src_dir.as_deref());
             if let Ok(c) = lr.canonicalize() {
                 if !src_roots.contains(&c) {
                     src_roots.push(c);
@@ -9440,17 +9603,14 @@ pub(crate) fn resolve_lean_file_to_workspace_target(
             }
         }
         for exe in pkg.exes.iter().rev() {
-            let er = match &exe.src_dir {
-                Some(sd) => pkg_src_base.join(sd),
-                None => pkg_src_base.clone(),
-            };
+            let er = pkg.target_src_dir(exe.src_dir.as_deref());
             if let Ok(c) = er.canonicalize() {
                 if !src_roots.contains(&c) {
                     src_roots.push(c);
                 }
             }
         }
-        if let Ok(c) = pkg_src_base.canonicalize() {
+        if let Ok(c) = pkg.target_src_dir(None).canonicalize() {
             if !src_roots.contains(&c) {
                 src_roots.push(c);
             }
@@ -9769,6 +9929,7 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
         let mut visited: HashSet<(PathBuf, String)> = HashSet::new();
         let mut queue: VecDeque<DiscoveredModuleSpec> = VecDeque::new();
         let mut olean_pairs = Vec::new();
+        let mut seen_pair_mods: HashSet<String> = HashSet::new();
         visited.insert((
             initial_spec.pkg_root.clone(),
             initial_spec.module_name.clone(),
@@ -9786,7 +9947,11 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                 if let Some(sub_cached) = memo.prebuilt_closure.get(&sub_key) {
                     match sub_cached {
                         Ok(Some(sub_pairs)) => {
-                            olean_pairs.extend(sub_pairs.iter().cloned());
+                            for pair in sub_pairs {
+                                if seen_pair_mods.insert(pair.0.clone()) {
+                                    olean_pairs.push(pair.clone());
+                                }
+                            }
                             continue;
                         }
                         Ok(None) => return Ok(None),
@@ -9939,7 +10104,9 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                 Ok(None) => return Ok(None),
                 Err(msg) => anyhow::bail!("{msg}"),
             };
-            olean_pairs.push((cur.module_name.clone(), olean_path));
+            if seen_pair_mods.insert(cur.module_name.clone()) {
+                olean_pairs.push((cur.module_name.clone(), olean_path));
+            }
             for imp in unit_imports {
                 let matches = memo.resolve_dep_pkg_matches(cfg, &imp);
                 if matches.len() > 1 {
@@ -9973,7 +10140,11 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                         if let Some(pb_closure) =
                             memo.collect_prebuilt_olean_closure(cfg, &imp, &pb_path)
                         {
-                            olean_pairs.extend(pb_closure);
+                            for pair in pb_closure {
+                                if seen_pair_mods.insert(pair.0.clone()) {
+                                    olean_pairs.push(pair);
+                                }
+                            }
                             continue;
                         }
                     }
@@ -10866,11 +11037,7 @@ pub(super) fn build_module_dag_inner(
                           dy_mods: &mut HashSet<String>,
                           specs_out: &mut Vec<(DiscoveredModuleSpec, bool)>|
      -> Result<()> {
-        let pkg_src_base = target_pkg.pkg_root.join(&target_pkg.src_dir);
-        let lib_src = match &lib.src_dir {
-            Some(sd) => pkg_src_base.join(sd),
-            None => pkg_src_base,
-        };
+        let lib_src = target_pkg.target_src_dir(lib.src_dir.as_deref());
         let build_base = target_pkg.pkg_root.join(&target_pkg.build_dir);
         let build_lib_lean_dir = build_base.join(&target_pkg.lean_lib_dir);
         let build_native_lib_dir = build_base.join(&target_pkg.native_lib_dir);
@@ -11475,11 +11642,7 @@ pub(super) fn build_module_dag_inner(
                                 || lib.default_facets.iter().any(|f| {
                                     matches!(f.as_str(), "c" | "static" | "LeanLib.staticFacet")
                                 });
-                            let pkg_src_base = pkg.pkg_root.join(&pkg.src_dir);
-                            let lib_src = match &lib.src_dir {
-                                Some(sd) => pkg_src_base.join(sd),
-                                None => pkg_src_base,
-                            };
+                            let lib_src = pkg.target_src_dir(lib.src_dir.as_deref());
                             let cand = lib_src.join(format!(
                                 "{}.lean",
                                 module_name_to_rel_slash(&spec.module_name)
@@ -13884,6 +14047,130 @@ mod tests {
         for h in handles {
             h.join().expect("L17 worker thread panicked");
         }
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn toml_target_srcdir_contained_parent_and_cache_sections_fail_closed() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "turbo_toml_srcdir_cache_{}_{}",
+            std::process::id(),
+            crate::pack::next_tmp_id()
+        ));
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(root.join("Challenge.lean"), "theorem ok : True := True.intro\n")?;
+        let toml = root.join("lakefile.toml");
+        fs::write(
+            &toml,
+            r#"
+name = "GRH"
+srcDir = "src"
+defaultTargets = ["Main"]
+
+[[lean_lib]]
+name = "Main"
+roots = ["Main"]
+
+[[lean_lib]]
+name = "Challenge"
+srcDir = ".."
+
+[[lean_exe]]
+name = "cache"
+root = "scripts.Cache"
+srcDir = ".."
+
+[cache]
+defaultService = "grh-lean"
+
+[[cache.service]]
+name = "grh-lean"
+kind = "s3"
+artifactEndpoint = "https://example.invalid/artifacts"
+revisionEndpoint = "https://example.invalid/revisions"
+"#,
+        )?;
+        let pkg = parse_lakefile_toml(&root, &toml, true)?;
+        let ch_lib = pkg.libs.iter().find(|l| l.name == "Challenge").unwrap();
+        assert_eq!(pkg.target_src_dir(ch_lib.src_dir.as_deref()), root);
+        let spec = resolve_module_in_package(&pkg, true, "Challenge").expect("Challenge resolves");
+        assert_eq!(spec.src_path, root.join("Challenge.lean"));
+
+        // Escaping `pkg_root` (`../..` from `src`) must fail closed.
+        fs::write(
+            &toml,
+            "name = \"GRH\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Escape\"\nsrcDir = \"../..\"\n",
+        )?;
+        assert!(parse_lakefile_toml(&root, &toml, true).is_err());
+
+        // Unknown `[cache]` key must fail closed.
+        fs::write(
+            &toml,
+            "name = \"GRH\"\n[cache]\nunknownKey = \"bad\"\n",
+        )?;
+        assert!(parse_lakefile_toml(&root, &toml, true).is_err());
+
+        // Symlinked `pkg.srcDir` traversed with `..` must fail closed.
+        #[cfg(unix)]
+        {
+            let sym_root = root.join("sym_proj");
+            let real_outside = root.join("outside_target");
+            fs::create_dir_all(&sym_root)?;
+            fs::create_dir_all(&real_outside)?;
+            std::os::unix::fs::symlink(&real_outside, sym_root.join("src"))?;
+            let sym_toml = sym_root.join("lakefile.toml");
+            fs::write(
+                &sym_toml,
+                "name = \"GRH\"\nsrcDir = \"src\"\n[[lean_lib]]\nname = \"Challenge\"\nsrcDir = \"..\"\n",
+            )?;
+            assert!(parse_lakefile_toml(&sym_root, &sym_toml, true).is_err());
+        }
+
+        // Dependency `lakefile.lean` where a library `needs` a previously declared library
+        // (ProofWidgets4 v4.37 `@[test_driver] lean_lib test` needing `ProofWidgets.Demos`):
+        // deferred on the library as unsupported for dependencies, fail-closed for root packages.
+        let dep_lean = root.join("lakefile.lean");
+        fs::write(
+            &dep_lean,
+            "import Lake\nopen Lake DSL\npackage proofwidgets where\nlean_lib ProofWidgets.Demos where\n  globs := #[.submodules `ProofWidgets.Demos]\n@[test_driver]\nlean_lib test where\n  needs := #[ProofWidgets.Demos]\n  globs := #[.submodules `test]\n",
+        )?;
+        let dep_pkg = parse_lakefile_lean(&root, &dep_lean, false)?;
+        let test_lib = dep_pkg.libs.iter().find(|l| l.name == "test").unwrap();
+        assert!(test_lib.unsupported.is_some());
+        assert_eq!(test_lib.custom_target_needs, vec!["ProofWidgets.Demos"]);
+        assert!(parse_lakefile_lean(&root, &dep_lean, true).is_err());
+
+        // Lean 4.37+ `.olean` v4 header parsing (and fail-closed rejection of unknown versions).
+        let mut hdr_v4 = [0u8; 80];
+        hdr_v4[0..5].copy_from_slice(b"olean");
+        hdr_v4[5] = 4;
+        hdr_v4[6] = 1;
+        hdr_v4[7..17].copy_from_slice(b"4.37.0-rc1");
+        hdr_v4[40..80].copy_from_slice(b"0b77e12952ad39077d80d8bd6b66d601f225c321");
+        assert_eq!(
+            parse_olean_header_version_and_githash(&hdr_v4),
+            Some((
+                "4.37.0-rc1".to_string(),
+                "0b77e12952ad39077d80d8bd6b66d601f225c321".to_string()
+            ))
+        );
+        hdr_v4[5] = 3;
+        assert_eq!(parse_olean_header_version_and_githash(&hdr_v4), None);
+
+        // `srcDir = ".."` normalization in `package_gitlink_touches_lean` and `--exclude`.
+        let challenge_lib = pkg.libs.iter().find(|l| l.name == "Challenge").unwrap();
+        assert!(
+            crate::module_builder::package_gitlink_touches_lean(Path::new("Challenge"), &pkg),
+            "gitlink at `Challenge` must be caught for `srcDir = \"..\"` library"
+        );
+        assert!(
+            lib_sources_all_excluded_with(&pkg, challenge_lib, Path::new(""), &|rel| {
+                rel == "Challenge.lean"
+            }),
+            "lib_sources_all_excluded_with must normalize `src/..` to `Challenge.lean`"
+        );
+
         let _ = fs::remove_dir_all(&root);
         Ok(())
     }

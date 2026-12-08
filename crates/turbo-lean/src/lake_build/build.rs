@@ -1664,6 +1664,46 @@ fn hydrate_missing_lake_traces_for_verified_modules(
     let is_read_only_pkg = |pkg_root: &Path| -> bool {
         !pkg_root.starts_with(&canon_dir) || worktree_auto_link_disabled(pkg_root)
     };
+    fn dir_has_olean_missing_trace_or_hash(dir: &Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return true;
+        };
+        for entry in rd {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                return true;
+            };
+            if ft.is_dir() {
+                if dir_has_olean_missing_trace_or_hash(&path) {
+                    return true;
+                }
+            } else if path.extension().and_then(|e| e.to_str()) == Some("olean")
+                && path.with_extension("ilean").is_file()
+                && (!path.with_extension("trace").is_file()
+                    || !PathBuf::from(format!("{}.hash", path.display())).is_file())
+            {
+                return true;
+            }
+        }
+        false
+    }
+    let any_pkg_missing_trace_or_hash = std::iter::once(&cfg.root_pkg)
+        .chain(cfg.dep_pkgs.iter())
+        .any(|pkg| {
+            !is_read_only_pkg(&pkg.pkg_root)
+                && dir_has_olean_missing_trace_or_hash(
+                    &pkg.pkg_root.join(&pkg.build_dir).join(&pkg.lean_lib_dir),
+                )
+        });
+    if !any_pkg_missing_trace_or_hash {
+        return 0;
+    }
     let root_base = crate::module_builder::pkg_target_base_name(&cfg.root_pkg);
     let mut targets: Vec<String> = cfg
         .root_pkg

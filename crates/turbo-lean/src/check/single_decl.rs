@@ -40,6 +40,21 @@ mod regression_tests {
         )?;
         for (prefix, target, retained) in [
             (
+                "structure Param where\n  n : Nat\ntheorem Param.helper (p : Param) : p.n = p.n := rfl\n",
+                "theorem good (p : Param) : p.n = p.n := p.helper\n",
+                "theorem Param.helper",
+            ),
+            (
+                "structure Param where\n  n : Nat\ntheorem Param.helper (p : Param) : p.n = p.n := rfl\n",
+                "theorem good (p : Param) : p.n = p.n := (id p).helper\n",
+                "theorem Param.helper",
+            ),
+            (
+                "section ScopedOmit\nvariable (x : Nat)\nomit x in\ntheorem unused_omitted : True := sorry\nend ScopedOmit\n",
+                "theorem good : True := True.intro\n",
+                "end ScopedOmit",
+            ),
+            (
                 "def «hidden helper» : Nat := 7\ndef message : String := s!\"{s!\"{«hidden helper»}\"}\"\n",
                 "theorem good : message = \"7\" := rfl\n",
                 "def «hidden helper»",
@@ -187,6 +202,80 @@ mod regression_tests {
             assert!(
                 !audited_cone_source(&source, &split.shards[idx])?.contains("def helper"),
                 "{attribute}"
+            );
+        }
+        // Regression: `open Foo in` resolves `Foo.fooHelper` for the target declaration ONLY,
+        // does not leak `Foo` into later declarations, and `... in` prefixes do not pollute
+        // declaration `attributes` or `attachment` parsing.
+        {
+            let src = "\
+namespace Foo
+def fooHelper : Nat := 1
+end Foo
+open Foo in
+theorem target : fooHelper = 1 := rfl
+";
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")?.unwrap();
+            let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+            assert!(
+                cone.contains("def fooHelper"),
+                "`open Foo in` must retain `Foo.fooHelper` in target cone:\n{cone}"
+            );
+        }
+        {
+            let src = "\
+namespace Foo
+def onlyFoo : Nat := 1
+end Foo
+def onlyFoo : Nat := 2
+open Foo in
+theorem early : onlyFoo = 1 := rfl
+theorem target : onlyFoo = 2 := rfl
+";
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")?.unwrap();
+            let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+            assert!(
+                !cone.contains("theorem early") && !cone.contains("def onlyFoo : Nat := 1"),
+                "`open Foo in` on `early` must not leak `Foo` into `target`:\n{cone}"
+            );
+            assert!(
+                cone.contains("def onlyFoo : Nat := 2"),
+                "`target` must retain outer `onlyFoo`:\n{cone}"
+            );
+        }
+        {
+            let src = "\
+variable (simp : Nat) in
+theorem unusedWithSimpBinder : True := True.intro
+theorem target : True := True.intro
+";
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")?.unwrap();
+            let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+            assert!(
+                !cone.contains("unusedWithSimpBinder"),
+                "`variable (simp : Nat) in` must not mark declaration as `@[simp]`:\n{cone}"
+            );
+        }
+        {
+            let src = "\
+def bar : Nat := 1
+theorem bar_eq : bar = 1 := rfl
+section
+variable {α : Type} [DecidableEq α]
+omit [DecidableEq α] in
+attribute [simp] bar_eq
+theorem target : bar = 1 := by simp
+end
+";
+            let split = split_lean_source(src, &[]);
+            let idx = splitter::find_decl_shard_index(&split.shards, "target")?.unwrap();
+            let cone = build_cone_scoped_decl_audit_source(src, &split.shards[idx]);
+            assert!(
+                cone.contains("attribute [simp] bar_eq") && cone.contains("theorem bar_eq"),
+                "`omit [...] in attribute [simp]` must parse `[simp]` after stripping `omit ... in`:\n{cone}"
             );
         }
         for header in [
@@ -2097,7 +2186,7 @@ fn cone_is_top_level_cmd_start(trimmed: &str) -> bool {
 }
 
 fn cone_starts_command(clean: &str, keyword: &str) -> bool {
-    let after = splitter::strip_decl_prefixes(clean);
+    let after = splitter::strip_decl_and_in_prefixes(clean);
     after == keyword
         || after
             .strip_prefix(keyword)
@@ -2142,7 +2231,8 @@ fn cone_is_incomplete_prefix_only(orig_chunk: &str, clean_chunk: &str) -> bool {
     if trimmed.is_empty() {
         return !orig_chunk.trim_start().starts_with("/-!");
     }
-    cone_has_unbalanced_delimiters(trimmed) || splitter::strip_decl_prefixes(trimmed).is_empty()
+    cone_has_unbalanced_delimiters(trimmed)
+        || splitter::strip_decl_and_in_prefixes(trimmed).is_empty()
 }
 
 fn cone_segment_commands<'a>(
@@ -2463,7 +2553,7 @@ fn cone_parameterized_alias(
     result: &str,
     has_type: bool,
 ) -> bool {
-    let rest = splitter::strip_decl_prefixes(text);
+    let rest = splitter::strip_decl_and_in_prefixes(text);
     let after = rest.strip_prefix(kw).unwrap_or(rest).trim_start();
     let mut after = after.strip_prefix(name).unwrap_or("").trim_start();
     if let Some(universes) = after.strip_prefix(".{") {
@@ -2505,7 +2595,7 @@ fn cone_classify_decl(clean_cmd: &str) -> Option<(&'static str, String)> {
         "builtin_initialize",
         "deriving",
     ];
-    let rest = splitter::strip_decl_prefixes(clean_cmd);
+    let rest = splitter::strip_decl_and_in_prefixes(clean_cmd);
     for &kw in KWS {
         if let Some(mut after) = rest.strip_prefix(kw) {
             if after.is_empty() || after.starts_with(char::is_whitespace) || after.starts_with('[')
@@ -2619,6 +2709,32 @@ fn cone_extract_ident_tokens(clean_text: &str) -> Vec<String> {
                     i += text[i..].chars().next().unwrap().len_utf8();
                 }
                 continue;
+            }
+            if bytes[i] == b'.' && !bytes[i..].starts_with(b"..") {
+                if let Some((qual_tok, _)) = cone_take_leading_ident(&text[i + 1..]) {
+                    let mut name = qual_tok;
+                    loop {
+                        let canon = splitter::canonicalize_lean_name(name);
+                        if !canon.is_empty() {
+                            let dotted = format!(".{canon}");
+                            if seen.insert(dotted.clone()) {
+                                out.push(dotted);
+                            }
+                            if seen.insert(canon.clone()) {
+                                out.push(canon);
+                            }
+                        }
+                        let Some((prefix, _)) = name.rsplit_once('.') else {
+                            break;
+                        };
+                        if prefix.contains('«') && !prefix.contains('»') {
+                            break;
+                        }
+                        name = prefix;
+                    }
+                    i += 1 + qual_tok.len();
+                    continue;
+                }
             }
             if let Some((qual_tok, _)) = cone_take_leading_ident(&text[i..]) {
                 let mut name = qual_tok;
@@ -2929,7 +3045,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                               target_node_idx: &mut Option<usize>,
                               target_top_idx: &mut Option<usize>| {
         let attachment =
-            splitter::strip_decl_prefixes(sub_span.clean_text).starts_with("attribute ");
+            splitter::strip_decl_and_in_prefixes(sub_span.clean_text).starts_with("attribute ");
         let Some((kw, raw_name)) = cone_classify_decl(sub_span.clean_text)
             .or_else(|| attachment.then(|| ("attribute", String::new())))
             .or_else(|| {
@@ -2977,16 +3093,17 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 }
             }
         }
+        let (after_in, leading_in_prefixes) =
+            splitter::strip_leading_in_command_prefixes_with_list(sub_span.clean_text.trim_start());
         let tokens = cone_dependency_tokens(sub_span.clean_text);
         let header = if attachment {
-            sub_span
-                .clean_text
+            after_in
                 .split_once(']')
                 .map(|(header, _)| header)
                 .unwrap_or("")
         } else {
-            let rest = splitter::strip_decl_prefixes(sub_span.clean_text);
-            &sub_span.clean_text[..sub_span.clean_text.len() - rest.len()]
+            let rest = splitter::strip_decl_and_in_prefixes(after_in);
+            &after_in[..after_in.len() - rest.len()]
         };
         let attributes = cone_extract_ident_tokens(header);
         let transparent_alias = kw == "abbrev"
@@ -3048,7 +3165,8 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                     | "prefix"
                     | "postfix"
             ) || has_synthesis_attribute);
-        let signature = cone_command_header(splitter::strip_decl_prefixes(sub_span.clean_text));
+        let signature =
+            cone_command_header(splitter::strip_decl_and_in_prefixes(sub_span.clean_text));
         let explicit_type = cone_split_top_level(signature, &[":"]);
         let has_explicit_type = explicit_type.is_some();
         let result_type = explicit_type.map(|(_, result)| result).unwrap_or("");
@@ -3078,8 +3196,7 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 has_explicit_type,
             );
         let mut triggers = cone_extract_ident_tokens(if attachment {
-            sub_span
-                .clean_text
+            after_in
                 .split_once(']')
                 .map(|(_, tail)| tail)
                 .unwrap_or("")
@@ -3107,6 +3224,42 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
         }
         prefixes.push(String::new());
+        // Extract declaration-local `open ... in` namespaces so they resolve for this
+        // declaration without leaking into subsequent section declarations.
+        for in_pfx in &leading_in_prefixes {
+            if let Some(rest) = in_pfx.trim_start().strip_prefix("open ") {
+                if !rest.starts_with("scoped ") {
+                    for name in rest
+                        .split_whitespace()
+                        .take_while(|s| !matches!(*s, "in" | "hiding" | "renaming"))
+                    {
+                        if cone_take_leading_ident(name)
+                            .is_some_and(|(n, r)| n == name && r.is_empty())
+                        {
+                            let mut cur = namespace.as_str();
+                            let resolved = loop {
+                                let candidate = if cur.is_empty() {
+                                    splitter::canonicalize_lean_name(name)
+                                } else {
+                                    format!("{cur}.{}", splitter::canonicalize_lean_name(name))
+                                };
+                                if cur.is_empty()
+                                    || nodes.iter().any(|node| {
+                                        node.names
+                                            .iter()
+                                            .any(|n| n.starts_with(&format!("{candidate}.")))
+                                    })
+                                {
+                                    break candidate;
+                                }
+                                cur = cur.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+                            };
+                            prefixes.push(format!("{resolved}."));
+                        }
+                    }
+                }
+            }
+        }
         prefixes.extend(opens.iter().rev().map(|(_, name)| format!("{name}.")));
         let idx = nodes.len();
         if is_target {
@@ -3166,32 +3319,37 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
             );
             splitter::update_scope_stack_with_idx(&mut scope_stack, span.orig_text, top_idx);
             opens.retain(|(depth, _)| *depth <= scope_stack.len());
-            if let Some(rest) = span.clean_text.trim_start().strip_prefix("open ") {
-                if !rest.starts_with("scoped ") {
-                    for name in rest.split_whitespace().take_while(|s| *s != "in") {
-                        if cone_take_leading_ident(name)
-                            .is_some_and(|(n, r)| n == name && r.is_empty())
-                        {
-                            let namespace = splitter::qualified_decl_name("", &scope_stack);
-                            let mut prefix = namespace.as_str();
-                            let resolved = loop {
-                                let candidate = if prefix.is_empty() {
-                                    splitter::canonicalize_lean_name(name)
-                                } else {
-                                    format!("{prefix}.{}", splitter::canonicalize_lean_name(name))
+            if splitter::strip_leading_in_command_prefixes_with_list(span.clean_text.trim_start())
+                .1
+                .is_empty()
+            {
+                if let Some(rest) = span.clean_text.trim_start().strip_prefix("open ") {
+                    if !rest.starts_with("scoped ") {
+                        for name in rest.split_whitespace().take_while(|s| *s != "in") {
+                            if cone_take_leading_ident(name)
+                                .is_some_and(|(n, r)| n == name && r.is_empty())
+                            {
+                                let namespace = splitter::qualified_decl_name("", &scope_stack);
+                                let mut prefix = namespace.as_str();
+                                let resolved = loop {
+                                    let candidate = if prefix.is_empty() {
+                                        splitter::canonicalize_lean_name(name)
+                                    } else {
+                                        format!("{prefix}.{}", splitter::canonicalize_lean_name(name))
+                                    };
+                                    if prefix.is_empty()
+                                        || nodes.iter().any(|node| {
+                                            node.names
+                                                .iter()
+                                                .any(|n| n.starts_with(&format!("{candidate}.")))
+                                        })
+                                    {
+                                        break candidate;
+                                    }
+                                    prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
                                 };
-                                if prefix.is_empty()
-                                    || nodes.iter().any(|node| {
-                                        node.names
-                                            .iter()
-                                            .any(|n| n.starts_with(&format!("{candidate}.")))
-                                    })
-                                {
-                                    break candidate;
-                                }
-                                prefix = prefix.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
-                            };
-                            opens.push((scope_stack.len(), resolved));
+                                opens.push((scope_stack.len(), resolved));
+                            }
                         }
                     }
                 }
@@ -3205,9 +3363,18 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
     let max_top_idx = target_top_idx.unwrap_or(spans.len() - 1);
 
     let mut name_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut dot_field_to_nodes: HashMap<String, Vec<usize>> = HashMap::new();
     for (idx, node) in nodes.iter().enumerate() {
         for nm in &node.names {
             name_to_nodes.entry(nm.clone()).or_default().push(idx);
+            if let Some((_, field)) = nm.rsplit_once('.') {
+                if !field.is_empty() {
+                    dot_field_to_nodes
+                        .entry(field.to_string())
+                        .or_default()
+                        .push(idx);
+                }
+            }
         }
     }
     let resolve = |node: &DeclNode, dep: &str| -> Vec<usize> {
@@ -3235,6 +3402,18 @@ fn build_cone_scoped_decl_audit_source(src: &str, shard: &splitter::TheoremShard
                 break;
             }
             in_opens |= prefix.is_empty();
+        }
+        if opened.is_empty() && rooted.is_none() {
+            if let Some((_, field)) = dep.rsplit_once('.') {
+                if let Some(indices) = dot_field_to_nodes.get(field) {
+                    opened.extend(
+                        indices
+                            .iter()
+                            .copied()
+                            .filter(|&i| nodes[i].top_idx <= node.top_idx),
+                    );
+                }
+            }
         }
         opened
     };

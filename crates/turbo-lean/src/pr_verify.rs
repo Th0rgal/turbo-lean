@@ -4822,6 +4822,7 @@ pub fn run_ci_verify_command(
         .canonicalize()
         .unwrap_or_else(|_| project_dir.clone());
     let is_untrusted = mode == "untrusted";
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     let trust_domain = if is_untrusted {
         "untrusted:ci".to_string()
     } else {
@@ -4908,6 +4909,8 @@ pub fn run_ci_verify_command(
         ("host_effects", crate::splitter::TRUSTED_HOST_EFFECTS_ENV),
         ("trust_pure_elab", crate::splitter::TRUSTED_PURE_ELAB_ENV),
         ("allow_macro_cmd", crate::splitter::ALLOW_MACRO_CMD_ENV),
+        ("trust_prebuilt_deps", crate::splitter::TRUSTED_PREBUILT_DEPS_ENV),
+        ("trust_prebuilt_imported", crate::splitter::TRUSTED_PREBUILT_IMPORTED_ENV),
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let trimmed = val.trim();
@@ -5579,6 +5582,8 @@ struct StatementPolicy {
     host_effects: Vec<String>,
     trust_pure_elab: Vec<String>,
     allow_macro_cmd: bool,
+    prebuilt_deps: Vec<String>,
+    prebuilt_imported: Vec<String>,
 }
 
 impl StatementPolicy {
@@ -5627,15 +5632,30 @@ impl StatementPolicy {
                 .map(|v| crate::shm_cache::unquote_toml_scalar(&v))
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1"))
                 || std::env::var(splitter::CLI_ALLOW_MACRO_CMD_ENV).as_deref() == Ok("1"),
+            prebuilt_deps: crate::shm_cache::toml_string_array(
+                &config,
+                "prebuilt",
+                "trust_deps",
+            )
+            .unwrap_or_default(),
+            prebuilt_imported: crate::shm_cache::toml_string_array(
+                &config,
+                "prebuilt",
+                "trust_imported",
+            )
+            .unwrap_or_default(),
         }
     }
 
     fn at_for_mode(project: &Path, base: &str, is_untrusted: bool) -> Self {
         let mut policy = Self::at(project, base);
         if is_untrusted {
-            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab` and `[hygiene] allow_macro_cmd`.
+            // `--mode untrusted` forcibly disables `[host_effects] trust_pure_elab`,
+            // `[hygiene] allow_macro_cmd`, and all `[prebuilt]` trust skips.
             policy.trust_pure_elab.clear();
             policy.allow_macro_cmd = false;
+            policy.prebuilt_deps.clear();
+            policy.prebuilt_imported.clear();
         }
         policy
     }
@@ -8355,19 +8375,18 @@ fn statement_source_modules_with_trust(
         .collect();
     dep_roots.sort();
     dep_roots.dedup();
-    let base = project.join(&pkg.src_dir);
-    let mut roots = vec![base.clone()];
+    let mut roots = vec![pkg.target_src_dir_under(project, None)];
     roots.extend(
         pkg.libs
             .iter()
-            .filter_map(|lib| lib.src_dir.as_ref())
-            .map(|dir| base.join(dir)),
+            .filter_map(|lib| lib.src_dir.as_deref())
+            .map(|dir| pkg.target_src_dir_under(project, Some(dir))),
     );
     roots.extend(
         pkg.exes
             .iter()
-            .filter_map(|exe| exe.src_dir.as_ref())
-            .map(|dir| base.join(dir)),
+            .filter_map(|exe| exe.src_dir.as_deref())
+            .map(|dir| pkg.target_src_dir_under(project, Some(dir))),
     );
     roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
     roots.dedup();
@@ -8475,9 +8494,7 @@ fn compute_stock_statement_lake_targets(
     let mut standalone = BTreeMap::new();
     for (name, (source, root)) in modules {
         let owned = pkg.libs.iter().any(|lib| {
-            let lib_root = project
-                .join(&pkg.src_dir)
-                .join(lib.src_dir.as_deref().unwrap_or(Path::new("")));
+            let lib_root = pkg.target_src_dir_under(project, lib.src_dir.as_deref());
             lib_root == root && crate::module_builder::lib_can_build_module(lib, &name)
         }) || pkg.exes.iter().any(|exe| exe.root == name);
         if owned {
@@ -8678,21 +8695,20 @@ fn imported_module_source_for_standalone(
         return None;
     }
     let rel_slash = crate::module_builder::module_name_to_rel_slash(mod_name);
-    let base = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.src_dir);
-    let mut roots = vec![base.clone()];
+    let mut roots = vec![cfg.root_pkg.target_src_dir(None)];
     roots.extend(
         cfg.root_pkg
             .libs
             .iter()
-            .filter_map(|l| l.src_dir.as_ref())
-            .map(|d| base.join(d)),
+            .filter_map(|l| l.src_dir.as_deref())
+            .map(|d| cfg.root_pkg.target_src_dir(Some(d))),
     );
     roots.extend(
         cfg.root_pkg
             .exes
             .iter()
-            .filter_map(|e| e.src_dir.as_ref())
-            .map(|d| base.join(d)),
+            .filter_map(|e| e.src_dir.as_deref())
+            .map(|d| cfg.root_pkg.target_src_dir(Some(d))),
     );
     roots.sort();
     roots.dedup();
@@ -9705,6 +9721,10 @@ struct StatementPolicyEnvGuard(
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
 );
 
 impl StatementPolicyEnvGuard {
@@ -9719,6 +9739,10 @@ impl StatementPolicyEnvGuard {
             std::env::var(splitter::TRUSTED_PURE_ELAB_ENV).ok(),
             std::env::var("TURBO_LEAN_PURE_ELAB_TRUST").ok(),
             std::env::var(splitter::ALLOW_MACRO_CMD_ENV).ok(),
+            std::env::var(splitter::TRUSTED_PREBUILT_DEPS_ENV).ok(),
+            std::env::var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG").ok(),
+            std::env::var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV).ok(),
+            std::env::var("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG").ok(),
         );
         std::env::set_var(splitter::ALLOWED_AXIOMS_ENV, policy.axioms.join(","));
         std::env::set_var("TURBO_LEAN_ALLOWED_CSIMP", policy.csimp.join(","));
@@ -9742,6 +9766,16 @@ impl StatementPolicyEnvGuard {
         } else {
             std::env::remove_var(splitter::ALLOW_MACRO_CMD_ENV);
         }
+        std::env::set_var(
+            splitter::TRUSTED_PREBUILT_DEPS_ENV,
+            policy.prebuilt_deps.join(","),
+        );
+        std::env::set_var("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG", "1");
+        std::env::set_var(
+            splitter::TRUSTED_PREBUILT_IMPORTED_ENV,
+            policy.prebuilt_imported.join(","),
+        );
+        std::env::set_var("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG", "1");
         guard
     }
 }
@@ -9758,6 +9792,10 @@ impl Drop for StatementPolicyEnvGuard {
             (splitter::TRUSTED_PURE_ELAB_ENV, &self.6),
             ("TURBO_LEAN_PURE_ELAB_TRUST", &self.7),
             (splitter::ALLOW_MACRO_CMD_ENV, &self.8),
+            (splitter::TRUSTED_PREBUILT_DEPS_ENV, &self.9),
+            ("TURBO_LEAN_TRUSTED_PREBUILT_DEPS_FROM_CONFIG", &self.10),
+            (splitter::TRUSTED_PREBUILT_IMPORTED_ENV, &self.11),
+            ("TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED_FROM_CONFIG", &self.12),
         ] {
             match val {
                 Some(v) => std::env::set_var(k, v),
@@ -11452,10 +11490,7 @@ fn lib_all_globs_excluded_by_patterns(
     if patterns.is_empty() || lib.globs.is_empty() {
         return false;
     }
-    let mut lib_src = pkg.src_dir.clone();
-    if let Some(sd) = &lib.src_dir {
-        lib_src = lib_src.join(sd);
-    }
+    let lib_src = pkg.target_src_rel(lib.src_dir.as_deref());
     let rel = |m: &str, ext: &str| {
         lib_src
             .join(format!(
@@ -13667,6 +13702,7 @@ pub fn run_pr_verify_command(
         Some(&canon_dir),
     )?;
     let is_untrusted = mode == "untrusted";
+    let _untrusted_shm_guard = is_untrusted.then(crate::shm_cache::enter_untrusted_shm_bypass);
     if !is_untrusted
         && (canon_dir.join("lakefile.lean").is_file() || canon_dir.join("lakefile.toml").is_file())
     {
@@ -17002,6 +17038,8 @@ end Fixture
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
             allow_macro_cmd: false,
+            prebuilt_deps: Vec::new(),
+            prebuilt_imported: Vec::new(),
         };
         report.csimp.clear();
         for forbidden in ["sorryAx", "Lean.trustCompiler"] {
@@ -28728,6 +28766,8 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
                 host_effects: Vec::new(),
                 trust_pure_elab: vec!["Verity.Macro.*".into()],
                 allow_macro_cmd: false,
+                prebuilt_deps: Vec::new(),
+                prebuilt_imported: Vec::new(),
             };
             let pol_b = StatementPolicy {
                 trust_pure_elab: vec!["Verity.Macro.*".into(), "Verity.Extra.*".into()],
@@ -29298,8 +29338,11 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             .context("P.Macro node missing from DAG")?;
         let dep_digests: Vec<(String, String)> = Vec::new();
 
-        // Inherited `TURBO_LEAN_PURE_ELAB_TRUST` must be cleared by `StatementPolicyEnvGuard`.
+        // Inherited `TURBO_LEAN_PURE_ELAB_TRUST` and `[prebuilt]` vars must be cleared by
+        // `StatementPolicyEnvGuard`.
         std::env::set_var("TURBO_LEAN_PURE_ELAB_TRUST", "P.*");
+        std::env::set_var(splitter::TRUSTED_PREBUILT_DEPS_ENV, "Mathlib.*");
+        std::env::set_var(splitter::TRUSTED_PREBUILT_IMPORTED_ENV, "P.*");
         let pol_empty = StatementPolicy {
             axioms: splitter::allowed_axioms_with_extra(&[]),
             csimp: Vec::new(),
@@ -29310,6 +29353,8 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             host_effects: Vec::new(),
             trust_pure_elab: Vec::new(),
             allow_macro_cmd: false,
+            prebuilt_deps: Vec::new(),
+            prebuilt_imported: Vec::new(),
         };
         let pol_trusted = StatementPolicy {
             trust_pure_elab: vec!["P.Macro".into()],
@@ -29325,6 +29370,11 @@ syntax (name := verityPureCmd) \"#verity_pure_noop\" : command\n\
             assert!(
                 std::env::var_os("TURBO_LEAN_PURE_ELAB_TRUST").is_none(),
                 "StatementPolicyEnvGuard must scrub inherited TURBO_LEAN_PURE_ELAB_TRUST"
+            );
+            assert!(
+                splitter::active_prebuilt_deps_trust_patterns().is_empty()
+                    && splitter::active_prebuilt_imported_trust_patterns().is_empty(),
+                "StatementPolicyEnvGuard must scrub inherited [prebuilt] env vars when empty"
             );
             assert!(!splitter::pure_elab_trusted("P.Macro"));
             crate::module_builder::compute_module_cas_key_with_dynlibs(

@@ -2129,6 +2129,53 @@ def verifyProofIrrelevantOleanUpdate (moduleName : Name) (oldPath newPath : Syst
   checkMap "exported" oldMod newMod
   checkMap "private" oldFull newFull
 
+/-- Verify fail-closed that every `module`-system `.olean` in `modNames` carries complete,
+    exact `exportedAxiomsExt` entries matching the true transitive kernel axioms computed
+    directly via `findConst` (from a `.private` kernel/import environment, without consulting
+    `exportedAxiomsExt`). -/
+def verifyModulesExportedAxioms (modNames : Array Name) (findConst : Name → Option ConstantInfo)
+    (initTrueMemo : Std.HashMap Name (Array Name) := {}) : IO Unit := do
+  if modNames.isEmpty then
+    return
+  let mut axExtOpt : Option (PersistentEnvExtension EnvExtensionEntry EnvExtensionEntry EnvExtensionState) := none
+  for pExt in (← persistentEnvExtensionsRef.get) do
+    if canonicalName pExt.name == "_private.Lean.Util.CollectAxioms.0.Lean.exportedAxiomsExt" then
+      axExtOpt := some pExt
+  let some axExt := axExtOpt
+    | throw <| IO.userError "[TurboLean.KernelGate] exportedAxiomsExt unavailable while auditing module-system .olean"
+  let expImports := modNames.map fun nm => ({ module := nm, isExported := true, importAll := false } : Import)
+  let envExp ← Lean.importModules expImports {} 0 #[] true false .exported
+  let mut allExportedRoots : Array Name := #[]
+  let mut modChecks : Array (Name × ModuleIdx × ModuleData) := #[]
+  for nm in modNames do
+    let some idx := envExp.getModuleIdx? nm
+      | throw <| IO.userError s!"[TurboLean.KernelGate] module `{nm}` missing from exported import environment"
+    let expMd := envExp.header.moduleData[idx.toNat]!
+    if expMd.isModule && !expMd.constNames.isEmpty then
+      modChecks := modChecks.push (nm, idx, expMd)
+      for c in expMd.constNames do
+        allExportedRoots := allExportedRoots.push c
+  if modChecks.isEmpty then
+    return
+  let edgesOf (c : Name) : Bool × Array Name :=
+    match findConst c with
+    | none => (false, #[])
+    | some cinfo => constAxiomEdges cinfo false
+  let trueMemo := collectAxiomsTarjan edgesOf initTrueMemo allExportedRoots
+  let emptySlots := Array.replicate envExp.header.moduleData.size #[]
+  for (nm, idx, expMd) in modChecks do
+    let rawEntries := axExt.getModuleEntries envExp idx
+    if rawEntries.size < expMd.constNames.size then
+      throw <| IO.userError s!"[TurboLean.KernelGate] module `{nm}` has incomplete exportedAxiomsExt ({rawEntries.size} < {expMd.constNames.size})"
+    let modOnly := emptySlots.set! idx.toNat rawEntries
+    let axState ← axExt.addImportedFn modOnly { env := envExp, opts := {} }
+    let axEnv := axExt.setState envExp axState
+    for c in expMd.constNames do
+      let claimed := (collectImportedAxiomsViaLean axEnv c).qsort Name.lt
+      let expected := (trueMemo[c]?.getD #[]).qsort Name.lt
+      if claimed != expected then
+        throw <| IO.userError s!"[TurboLean.KernelGate] module `{nm}` exportedAxiomsExt mismatch for `{c}`: claimed {claimed.toList}, expected {expected.toList}"
+
 def replayAuditedModule (moduleName : Name) : IO Unit := do
   let (mod, full) ← readAuditedModuleParts moduleName
   let (_, imports) ← importModulesCore mod.imports |>.run
@@ -2157,6 +2204,8 @@ def replayAuditedModule (moduleName : Name) : IO Unit := do
     | .error ex =>
       let msg ← ex.toMessageData {} |>.toString
       throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{moduleName}` failed kernel check: {msg}"
+  if mod.isModule && !mod.constNames.isEmpty then
+    verifyModulesExportedAxioms #[moduleName] kenv.find?
 
 /-- Recheck a contiguous topological slice of modules against only their frontier imports outside
     `moduleNames`, verifying fail-closed that none of `moduleNames` was imported into `base`
@@ -2175,9 +2224,12 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
   let mut frontierImports : Array Import := #[]
   let mut seenFrontier : NameSet := {}
   let mut fullModules : Array (Name × ModuleData) := #[]
+  let mut isModTargets : Array Name := #[]
   for modName in moduleNames do
     let (mod, full) ← readAuditedModuleParts modName
     fullModules := fullModules.push (modName, full)
+    if mod.isModule && !mod.constNames.isEmpty then
+      isModTargets := isModTargets.push modName
     for imp in mod.imports do
       if !targetSet.contains imp.module && !seenFrontier.contains imp.module then
         seenFrontier := seenFrontier.insert imp.module
@@ -2222,6 +2274,8 @@ def replayAuditedModuleClosure (moduleNames : Array Name) : IO Unit := do
     | .error ex =>
       let msg ← ex.toMessageData {} |>.toString
       throw <| IO.userError s!"duplicate realized theorem `{tv.name}` in `{modName}` failed kernel check: {msg}"
+  if !isModTargets.isEmpty then
+    verifyModulesExportedAxioms isModTargets kenv.find?
 
 def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Name))
     (ffiAllow : Array (Name × Name × String) := #[])
@@ -2432,6 +2486,21 @@ def auditImportedModulesInEnv (env : Environment) (targets : Array (String × Na
         for extraName in mdata.extraConstNames do
           allRoots := allRoots.push extraName
   let axMap ← collectForbiddenAxiomsByDeclWithMemo env allRoots patterns stubs (if stubs.isEmpty then some importedAxiomMemoRef else none)
+  if stubs.isEmpty then
+    let mut isModTargets : Array Name := #[]
+    for (_, nm) in targets do
+      if !(← isSysrootMod nm) then
+        if let some modIdx := env.getModuleIdx? nm then
+          if h : modIdx.toNat < env.header.moduleData.size then
+            let mdata := env.header.moduleData[modIdx.toNat]
+            if mdata.isModule && !mdata.constNames.isEmpty then
+              isModTargets := isModTargets.push nm
+    if !isModTargets.isEmpty then
+      try
+        let trueMemo := (← importedAxiomMemoRef.get).memo
+        verifyModulesExportedAxioms isModTargets env.find? trueMemo
+      catch e =>
+        violations := violations ++ [e.toString]
   let kernelCone : Std.HashSet Name := Id.run do
     if !isImportAudit then return {}
     let mut work := allRoots.filter fun n => (env.find? n).any fun ci =>

@@ -1636,21 +1636,20 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
                     && !canon_olean.starts_with(&canon_packages))
             {
                 let rel_slash = module_name_to_rel_slash(mod_name);
-                let base = cfg.root_pkg.pkg_root.join(&cfg.root_pkg.src_dir);
-                let mut roots = vec![base.clone()];
+                let mut roots = vec![cfg.root_pkg.target_src_dir(None)];
                 roots.extend(
                     cfg.root_pkg
                         .libs
                         .iter()
-                        .filter_map(|l| l.src_dir.as_ref())
-                        .map(|d| base.join(d)),
+                        .filter_map(|l| l.src_dir.as_deref())
+                        .map(|d| cfg.root_pkg.target_src_dir(Some(d))),
                 );
                 roots.extend(
                     cfg.root_pkg
                         .exes
                         .iter()
-                        .filter_map(|e| e.src_dir.as_ref())
-                        .map(|d| base.join(d)),
+                        .filter_map(|e| e.src_dir.as_deref())
+                        .map(|d| cfg.root_pkg.target_src_dir(Some(d))),
                 );
                 roots.sort();
                 roots.dedup();
@@ -2439,6 +2438,676 @@ pub(crate) fn reject_imported_macro_trigger_invocations(
     )
 }
 
+/// Match a `[prebuilt] trust_deps` pattern against a module name, top-level namespace, or
+/// dependency package name (`dp_opt`).
+///
+/// Module-subtree shorthand: `"Mathlib.*"` matches both `"Mathlib.Foo"` and `"Mathlib"`.
+pub(crate) fn trust_deps_pattern_matches(
+    pats: &[String],
+    mod_or_ns: &str,
+    dp_opt: Option<&PackageConfig>,
+) -> bool {
+    pats.iter().any(|p| {
+        crate::splitter::glob_match(p, mod_or_ns)
+            || p.strip_suffix(".*")
+                .is_some_and(|prefix| prefix == mod_or_ns)
+            || dp_opt.is_some_and(|dp| {
+                crate::splitter::glob_match(p, &dp.name)
+                    || crate::splitter::glob_match(p, &dp.base_name)
+            })
+    })
+}
+
+/// Compact per-module verified metadata stored inside `CachedDepManifestSummary`.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CachedDepModuleSummary {
+    pub(crate) olean_artifact_digest: String,
+    pub(crate) artifact_stat_fingerprint: String,
+    pub(crate) lake_inputs_digest: String,
+    /// Direct imported module names recorded in `.turbo_verified_sources.json`.
+    pub(crate) imports: Vec<String>,
+}
+
+/// Compact stat-validated summary of a dependency package's `.turbo_verified_sources.json`
+/// manifest, stored in private shm so repeated CLI invocations do not re-parse 10+ MB of JSON.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CachedDepManifestSummary {
+    pub(crate) epoch: String,
+    pub(crate) manifest_canon_bytes: Vec<u8>,
+    pub(crate) manifest_stat: crate::zygote::OleanFileStatSig,
+    pub(crate) manifest_blake3: String,
+    pub(crate) pkg_name: String,
+    pub(crate) toolchain: String,
+    pub(crate) lean_githash: String,
+    pub(crate) pkg_config_digest: String,
+    pub(crate) lake_inputs_digest: String,
+    /// Map from package-relative `.lean` path (`rel_src`) to its verified artifact digest,
+    /// stat fingerprint, per-entry Lake inputs digest, and direct import module names.
+    pub(crate) entries_by_rel_src: BTreeMap<String, CachedDepModuleSummary>,
+}
+
+impl CachedDepManifestSummary {
+    pub(crate) fn get_rel_src(&self, rel_src: &str) -> Option<&CachedDepModuleSummary> {
+        self.entries_by_rel_src.get(rel_src)
+    }
+
+    pub(crate) fn contains_rel_src(&self, rel_src: &str) -> bool {
+        self.entries_by_rel_src.contains_key(rel_src)
+    }
+}
+
+const SHM_DEP_MANIFEST_SUMMARY_NAMESPACE: &str = "dep_manifest_hdr_v2";
+const SHM_DEP_HYGIENE_NAMESPACE: &str = "dep_hygiene_v1";
+const SHM_DEP_STAMP_ELIG_NAMESPACE: &str = "dep_stamp_elig_v2";
+
+#[allow(clippy::type_complexity)]
+static DEP_MANIFEST_SUMMARY_MEMO: OnceLock<
+    Mutex<HashMap<Vec<u8>, (u64, std::sync::Arc<CachedDepManifestSummary>)>>,
+> = OnceLock::new();
+
+pub(crate) fn load_dep_manifest_summary_cached(
+    manifest_path: &Path,
+) -> Option<std::sync::Arc<CachedDepManifestSummary>> {
+    let cur_stat = path_regular_stat_sig_nofollow(manifest_path)?;
+    let canon_bytes = canon_artifact_path_bytes(manifest_path)?;
+    let window = current_memo_window();
+    let allow_shm = !crate::shm_cache::is_untrusted_shm_bypass_active()
+        && crate::shm_cache::path_is_on_local_fs(manifest_path)
+        && crate::zygote::dev_records_subsecond_timestamps(&cur_stat);
+    let memo = DEP_MANIFEST_SUMMARY_MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(g) = memo.lock() {
+        if let Some((w, cached)) = g.get(&canon_bytes) {
+            if *w == window && cached.manifest_stat == cur_stat {
+                return Some(std::sync::Arc::clone(cached));
+            }
+        }
+    }
+    let shm_fname = format!(
+        "dm_{}.json",
+        &blake3::hash(&canon_bytes).to_hex().as_str()[..28]
+    );
+    if allow_shm {
+        if let Some(bytes) = crate::shm_cache::read_verified_private_shm_file(
+            SHM_DEP_MANIFEST_SUMMARY_NAMESPACE,
+            &shm_fname,
+        ) {
+            if let Ok(entry) = serde_json::from_slice::<CachedDepManifestSummary>(&bytes) {
+                if entry.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+                    && entry.manifest_canon_bytes == canon_bytes
+                    && entry.manifest_stat == cur_stat
+                {
+                    let arc = std::sync::Arc::new(entry);
+                    if let Ok(mut g) = memo.lock() {
+                        if current_memo_window() == window {
+                            if g.len() >= 1024 {
+                                g.clear();
+                            }
+                            g.insert(canon_bytes, (window, std::sync::Arc::clone(&arc)));
+                        }
+                    }
+                    return Some(arc);
+                }
+            }
+        }
+    }
+    let read_started_ns = crate::zygote::wall_clock_ns();
+    let (fd_pre, raw_bytes, fd_post) = read_regular_file_bound_stat(manifest_path).ok()?;
+    let manifest_blake3 = blake3::hash(&raw_bytes).to_hex().to_string();
+    let parsed: VerifiedDepManifest = serde_json::from_slice(&raw_bytes).ok()?;
+    let mut entries_by_rel_src: BTreeMap<String, CachedDepModuleSummary> = BTreeMap::new();
+    for (rel_src, ent) in parsed.modules {
+        entries_by_rel_src.insert(
+            rel_src,
+            CachedDepModuleSummary {
+                olean_artifact_digest: ent.olean_artifact_digest,
+                artifact_stat_fingerprint: ent.artifact_stat_fingerprint,
+                lake_inputs_digest: ent.lake_inputs_digest,
+                imports: ent.import_olean_digests.into_keys().collect(),
+            },
+        );
+    }
+    let summary = CachedDepManifestSummary {
+        epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+        manifest_canon_bytes: canon_bytes.clone(),
+        manifest_stat: fd_post,
+        manifest_blake3,
+        pkg_name: parsed.pkg_name,
+        toolchain: parsed.toolchain,
+        lean_githash: parsed.lean_githash,
+        pkg_config_digest: parsed.pkg_config_digest,
+        lake_inputs_digest: parsed.lake_inputs_digest,
+        entries_by_rel_src,
+    };
+    let arc = std::sync::Arc::new(summary);
+    if fd_pre == fd_post
+        && fd_pre == cur_stat
+        && path_regular_stat_sig_nofollow(manifest_path) == Some(fd_post)
+        && olean_stat_sig_trusted_at(&fd_post, read_started_ns)
+    {
+        if let Ok(mut g) = memo.lock() {
+            if current_memo_window() == window {
+                if g.len() >= 1024 {
+                    g.clear();
+                }
+                g.insert(canon_bytes, (window, std::sync::Arc::clone(&arc)));
+            }
+        }
+        if allow_shm {
+            if let Ok(bytes) = serde_json::to_vec(&*arc) {
+                let _ = crate::shm_cache::write_verified_private_shm_file(
+                    SHM_DEP_MANIFEST_SUMMARY_NAMESPACE,
+                    &shm_fname,
+                    &bytes,
+                );
+            }
+        }
+    }
+    Some(arc)
+}
+
+/// Verified immutable clean git-pinned dependency package search root admitted under opt-in
+/// `[prebuilt] trust_deps` (strictly disabled in untrusted mode).
+#[derive(Clone, Debug)]
+pub(crate) struct TrustedPrebuiltDepRoot {
+    pub(crate) pkg_name: String,
+    pub(crate) pkg_root: PathBuf,
+    pub(crate) canon_lib_dir: PathBuf,
+    pub(crate) rev: String,
+    pub(crate) manifest_path: PathBuf,
+    pub(crate) manifest_stat: crate::zygote::OleanFileStatSig,
+    pub(crate) manifest_blake3: String,
+    pub(crate) stamp: String,
+    /// Lexically normalized target source roots relative to `pkg_root` (package `srcDir` plus all
+    /// library/executable `srcDir`s), used to map a module name back to its `rel_src` manifest key.
+    pub(crate) target_src_rels: Vec<PathBuf>,
+    pub(crate) summary: std::sync::Arc<CachedDepManifestSummary>,
+}
+
+impl TrustedPrebuiltDepRoot {
+    pub(crate) fn lookup_module_entry(&self, mod_name: &str) -> Option<&CachedDepModuleSummary> {
+        let mod_rel = format!("{}.lean", module_name_to_rel_slash(mod_name));
+        for sr in &self.target_src_rels {
+            let cand = if sr.as_os_str().is_empty() || sr == Path::new(".") {
+                mod_rel.clone()
+            } else {
+                let s = sr.to_string_lossy().replace('\\', "/");
+                let s = s.trim_matches('/');
+                if s.is_empty() || s == "." {
+                    mod_rel.clone()
+                } else {
+                    format!("{s}/{mod_rel}")
+                }
+            };
+            if let Some(ent) = self.summary.get_rel_src(&cand) {
+                return Some(ent);
+            }
+        }
+        None
+    }
+
+    /// Fail-closed on-disk verification of a trusted-dep `.olean` (and all companions) against the
+    /// manifest's recorded `artifact_stat_fingerprint` and per-entry `lake_inputs_digest`.
+    /// Returns `None` on any missing entry, missing fingerprint, stale `lake_inputs_digest`, or
+    /// live `.olean`/companion stat mismatch so callers fall back to full content hashing/copying.
+    pub(crate) fn verify_olean_entry(
+        &self,
+        mod_name: &str,
+        olean_path: &Path,
+    ) -> Option<&CachedDepModuleSummary> {
+        let ent = self.lookup_module_entry(mod_name)?;
+        if ent.artifact_stat_fingerprint.is_empty()
+            || ent.lake_inputs_digest != self.summary.lake_inputs_digest
+        {
+            return None;
+        }
+        let cur_fp = olean_artifact_stat_fingerprint_for_store(olean_path)?;
+        (cur_fp == ent.artifact_stat_fingerprint).then_some(ent)
+    }
+}
+
+pub(crate) fn collect_pkg_target_src_rels(dp: &PackageConfig) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_rel = |rel: PathBuf| {
+        let norm = if rel == Path::new(".") {
+            PathBuf::new()
+        } else {
+            rel
+        };
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    };
+    for lib in &dp.libs {
+        push_rel(dp.target_src_rel(lib.src_dir.as_deref()));
+    }
+    for exe in &dp.exes {
+        push_rel(dp.target_src_rel(exe.src_dir.as_deref()));
+    }
+    push_rel(dp.target_src_rel(None));
+    out
+}
+
+fn collect_lib_dir_top_namespaces(dir: &Path) -> Option<BTreeSet<String>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut out = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            return None;
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            out.insert(name_str.to_string());
+        } else if let Some(stem) = name_str.strip_suffix(".olean") {
+            if !stem.is_empty() {
+                out.insert(stem.to_string());
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Resolve verified immutable `[prebuilt] trust_deps` search roots for `(cfg, search_dirs, pats)`.
+///
+/// Fail-closed invariants:
+/// - Returns empty whenever `cfg.is_untrusted`, `is_untrusted_shm_bypass_active()`, `pats` is empty,
+///   or `cfg.lean_bin` is empty.
+/// - Every non-root dependency package dir present on `search_dirs` must be a clean git-pinned
+///   manifest package with a valid hydrated `.turbo_verified_sources.json` matching toolchain,
+///   githash, package config digest, and Lake inputs digest, and every top-level namespace in its
+///   `lib/lean` dir must match `pats`.
+/// - Every non-trusted, non-toolchain search dir (e.g., the root workspace's `.lake/build/lib/lean`)
+///   must have disjoint top-level namespaces from all trusted dep dirs so root modules can never
+///   shadow or be transitively imported by a trusted dep.
+/// - If any invariant fails, returns empty so callers fall back to full per-file closure traversal.
+pub(crate) fn resolve_trusted_prebuilt_dep_roots(
+    cfg: &ProjectConfig,
+    search_dirs: &[PathBuf],
+    pats: &[String],
+) -> Vec<TrustedPrebuiltDepRoot> {
+    let policy_digest = crate::splitter::current_kernel_policy_digest();
+    resolve_trusted_prebuilt_dep_roots_with_policy_digest(cfg, search_dirs, pats, &policy_digest)
+}
+
+pub(crate) fn resolve_trusted_prebuilt_dep_roots_with_policy_digest(
+    cfg: &ProjectConfig,
+    search_dirs: &[PathBuf],
+    pats: &[String],
+    policy_digest: &str,
+) -> Vec<TrustedPrebuiltDepRoot> {
+    if cfg.is_untrusted
+        || crate::shm_cache::is_untrusted_shm_bypass_active()
+        || pats.is_empty()
+        || cfg.lean_bin.as_os_str().is_empty()
+    {
+        return Vec::new();
+    }
+    let Ok(expected_lake_inputs) = workspace_lake_inputs_digest(cfg) else {
+        return Vec::new();
+    };
+    let mut dep_by_lib_dir: HashMap<PathBuf, &PackageConfig> = HashMap::new();
+    for dp in &cfg.dep_pkgs {
+        let lib_dir = dp.pkg_root.join(&dp.build_dir).join(&dp.lean_lib_dir);
+        if let Some(canon) = canonicalize_dir_cached(&lib_dir) {
+            dep_by_lib_dir.insert(canon, dp);
+        }
+    }
+    if dep_by_lib_dir.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted_pats: Vec<&str> = pats.iter().map(String::as_str).collect();
+    sorted_pats.sort_unstable();
+    sorted_pats.dedup();
+    let tc_lib = (!cfg.toolchain_lib_lean.as_os_str().is_empty())
+        .then_some(cfg.toolchain_lib_lean.as_path());
+    let mut trusted_roots: Vec<TrustedPrebuiltDepRoot> = Vec::new();
+    let mut seen_trusted_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut dep_namespaces: BTreeSet<String> = BTreeSet::new();
+    let mut non_dep_namespaces: BTreeSet<String> = BTreeSet::new();
+    for dir in search_dirs {
+        if !dir.is_dir() || crate::zygote::is_toolchain_dir_match(dir, tc_lib) {
+            continue;
+        }
+        let Some(canon_d) = canonicalize_dir_cached(dir) else {
+            return Vec::new();
+        };
+        if let Some(&dp) = dep_by_lib_dir.get(&canon_d) {
+            if !seen_trusted_dirs.insert(canon_d.clone()) {
+                continue;
+            }
+            let Some(rev) =
+                manifest_pinned_git_rev_for_pkg(cfg, &dp.name, &dp.base_name, &dp.pkg_root)
+            else {
+                return Vec::new();
+            };
+            if !is_clean_pinned_git_checkout(&dp.pkg_root, rev, Some(dp)) {
+                return Vec::new();
+            }
+            let Some(top_ns) = collect_lib_dir_top_namespaces(&canon_d) else {
+                return Vec::new();
+            };
+            if !top_ns
+                .iter()
+                .all(|ns| trust_deps_pattern_matches(pats, ns, Some(dp)))
+            {
+                return Vec::new();
+            }
+            let manifest_path = dp
+                .pkg_root
+                .join(".lake/build/.turbo_verified_sources.json");
+            let Some(summary) = load_dep_manifest_summary_cached(&manifest_path) else {
+                return Vec::new();
+            };
+            if summary.pkg_name != dp.name
+                || summary.toolchain != cfg.toolchain
+                || summary.lean_githash != cfg.lean_githash
+                || summary.pkg_config_digest != dp.config_digest
+                || summary.lake_inputs_digest != expected_lake_inputs
+            {
+                return Vec::new();
+            }
+            dep_namespaces.extend(top_ns);
+            let mut sh = blake3::Hasher::new();
+            sh.update(b"turbo-trusted-dep-root-v2\n");
+            sh.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+            sh.update(b"\0");
+            sh.update(canon_d.as_os_str().as_encoded_bytes());
+            sh.update(b"\0");
+            sh.update(rev.as_bytes());
+            sh.update(b"\0");
+            sh.update(dp.config_digest.as_bytes());
+            sh.update(b"\0");
+            sh.update(summary.manifest_blake3.as_bytes());
+            sh.update(b"\0");
+            sh.update(policy_digest.as_bytes());
+            sh.update(b"\0");
+            for p in &sorted_pats {
+                sh.update(p.as_bytes());
+                sh.update(b",");
+            }
+            let stamp = sh.finalize().to_hex().to_string();
+            trusted_roots.push(TrustedPrebuiltDepRoot {
+                pkg_name: dp.name.clone(),
+                pkg_root: dp.pkg_root.clone(),
+                canon_lib_dir: canon_d,
+                rev: rev.to_string(),
+                manifest_path,
+                manifest_stat: summary.manifest_stat,
+                manifest_blake3: summary.manifest_blake3.clone(),
+                stamp,
+                target_src_rels: collect_pkg_target_src_rels(dp),
+                summary,
+            });
+        } else {
+            let Some(top_ns) = collect_lib_dir_top_namespaces(&canon_d) else {
+                return Vec::new();
+            };
+            non_dep_namespaces.extend(top_ns);
+        }
+    }
+    if trusted_roots.is_empty() {
+        return Vec::new();
+    }
+    if dep_namespaces.iter().any(|ns| non_dep_namespaces.contains(ns)) {
+        return Vec::new();
+    }
+    trusted_roots
+}
+
+/// Find which verified `TrustedPrebuiltDepRoot` owns `olean_path`, if any.
+pub(crate) fn match_trusted_dep_root_for_olean<'a>(
+    roots: &'a [TrustedPrebuiltDepRoot],
+    olean_path: &Path,
+) -> Option<&'a TrustedPrebuiltDepRoot> {
+    if roots.is_empty() {
+        return None;
+    }
+    let parent_canon = olean_path
+        .parent()
+        .and_then(canonicalize_dir_cached)?;
+    roots
+        .iter()
+        .find(|r| parent_canon == r.canon_lib_dir || parent_canon.starts_with(&r.canon_lib_dir))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShmDepBoolVerdict {
+    epoch: String,
+    pkg_canon_bytes: Vec<u8>,
+    rev: String,
+    manifest_blake3: String,
+    policy_key: String,
+    ok: bool,
+}
+
+/// Verify and cache package-wide source hygiene for a clean git-pinned `TrustedPrebuiltDepRoot`
+/// over every module listed in its hydrated `.turbo_verified_sources.json`.
+pub(crate) fn trusted_dep_package_hygiene_verified(
+    cfg: &ProjectConfig,
+    root: &TrustedPrebuiltDepRoot,
+    allowed_axioms: &[String],
+) -> bool {
+    if cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return false;
+    }
+    let Some(pkg_canon) = canonicalize_dir_cached(&root.pkg_root) else {
+        return false;
+    };
+    let pkg_canon_bytes = pkg_canon.as_os_str().as_encoded_bytes().to_vec();
+    let mut sorted_ax = allowed_axioms.to_vec();
+    sorted_ax.sort();
+    sorted_ax.dedup();
+    let policy_key = sorted_ax.join(",");
+    let key_hex = {
+        let mut h = blake3::Hasher::new();
+        h.update(b"dep-hygiene-v1\n");
+        h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+        h.update(b"\0");
+        h.update(&pkg_canon_bytes);
+        h.update(b"\0");
+        h.update(root.rev.as_bytes());
+        h.update(b"\0");
+        h.update(root.manifest_blake3.as_bytes());
+        h.update(b"\0");
+        h.update(policy_key.as_bytes());
+        h.finalize().to_hex().to_string()
+    };
+    let fname = format!("dh_{}.json", &key_hex[..28]);
+    if crate::shm_cache::path_is_on_local_fs(&root.pkg_root) {
+        if let Some(bytes) =
+            crate::shm_cache::read_verified_private_shm_file(SHM_DEP_HYGIENE_NAMESPACE, &fname)
+        {
+            if let Ok(v) = serde_json::from_slice::<ShmDepBoolVerdict>(&bytes) {
+                if v.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+                    && v.pkg_canon_bytes == pkg_canon_bytes
+                    && v.rev == root.rev
+                    && v.manifest_blake3 == root.manifest_blake3
+                    && v.policy_key == policy_key
+                {
+                    return v.ok;
+                }
+            }
+        }
+    }
+    let all_clean = root.summary.entries_by_rel_src.keys().all(|rel| {
+        let src_path = root.pkg_root.join(rel);
+        let Ok(hyg) = load_source_hygiene_cached(&src_path) else {
+            return false;
+        };
+        !hyg.has_checking_weakening_option && !hyg.has_trust_compiler
+    });
+    if crate::shm_cache::path_is_on_local_fs(&root.pkg_root) {
+        let entry = ShmDepBoolVerdict {
+            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            pkg_canon_bytes,
+            rev: root.rev.clone(),
+            manifest_blake3: root.manifest_blake3.clone(),
+            policy_key,
+            ok: all_clean,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&entry) {
+            let _ = crate::shm_cache::write_verified_private_shm_file(
+                SHM_DEP_HYGIENE_NAMESPACE,
+                &fname,
+                &bytes,
+            );
+        }
+    }
+    all_clean
+}
+
+/// Verify and cache package-wide stamp-reuse eligibility (no header errors, no untrusted host
+/// reads or uncovered `include_str`) over every module in a `TrustedPrebuiltDepRoot`'s hydrated
+/// manifest under `policy_digest`.
+pub(crate) fn trusted_dep_package_stamp_eligible(
+    cfg: &ProjectConfig,
+    root: &TrustedPrebuiltDepRoot,
+    policy_digest: &str,
+) -> bool {
+    if cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return false;
+    }
+    let Some(pkg_canon) = canonicalize_dir_cached(&root.pkg_root) else {
+        return false;
+    };
+    let pkg_canon_bytes = pkg_canon.as_os_str().as_encoded_bytes().to_vec();
+    let key_hex = {
+        let mut h = blake3::Hasher::new();
+        h.update(b"dep-stamp-elig-v1\n");
+        h.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+        h.update(b"\0");
+        h.update(&pkg_canon_bytes);
+        h.update(b"\0");
+        h.update(root.rev.as_bytes());
+        h.update(b"\0");
+        h.update(root.manifest_blake3.as_bytes());
+        h.update(b"\0");
+        h.update(policy_digest.as_bytes());
+        h.finalize().to_hex().to_string()
+    };
+    let fname = format!("de_{}.json", &key_hex[..28]);
+    if crate::shm_cache::path_is_on_local_fs(&root.pkg_root) {
+        if let Some(bytes) =
+            crate::shm_cache::read_verified_private_shm_file(SHM_DEP_STAMP_ELIG_NAMESPACE, &fname)
+        {
+            if let Ok(v) = serde_json::from_slice::<ShmDepBoolVerdict>(&bytes) {
+                if v.epoch == crate::TURBO_LEAN_BUILD_EPOCH
+                    && v.pkg_canon_bytes == pkg_canon_bytes
+                    && v.rev == root.rev
+                    && v.manifest_blake3 == root.manifest_blake3
+                    && v.policy_key == policy_digest
+                {
+                    return v.ok;
+                }
+            }
+        }
+    }
+    let Some(dp) = cfg
+        .dep_pkgs
+        .iter()
+        .find(|d| canonicalize_dir_cached(&d.pkg_root).as_deref() == Some(pkg_canon.as_path()))
+    else {
+        return false;
+    };
+    let mut target_src_bases: Vec<PathBuf> = root
+        .target_src_rels
+        .iter()
+        .map(|sr| {
+            if sr.as_os_str().is_empty() || sr == Path::new(".") {
+                dp.pkg_root.clone()
+            } else {
+                dp.pkg_root.join(sr)
+            }
+        })
+        .collect();
+    // Prefer more specific nested target source roots before broader roots such as `pkg_root`.
+    target_src_bases.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    let all_eligible = root.summary.entries_by_rel_src.keys().all(|rel| {
+        let src_path = root.pkg_root.join(rel);
+        let Ok(an) = load_source_analysis_cached(&src_path) else {
+            return false;
+        };
+        if an.header.header_error.is_some() {
+            return false;
+        }
+        let stripped = target_src_bases
+            .iter()
+            .find_map(|base| src_path.strip_prefix(base).ok())
+            .unwrap_or_else(|| Path::new(rel));
+        let mod_name = stripped
+            .with_extension("")
+            .to_string_lossy()
+            .replace(['/', '\\'], ".");
+        !source_ineligible_for_stamp_reuse_from_analysis(
+            cfg,
+            &dp.pkg_root,
+            &mod_name,
+            &src_path,
+            &an,
+        )
+    });
+    if crate::shm_cache::path_is_on_local_fs(&root.pkg_root) {
+        let entry = ShmDepBoolVerdict {
+            epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
+            pkg_canon_bytes,
+            rev: root.rev.clone(),
+            manifest_blake3: root.manifest_blake3.clone(),
+            policy_key: policy_digest.to_string(),
+            ok: all_eligible,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&entry) {
+            let _ = crate::shm_cache::write_verified_private_shm_file(
+                SHM_DEP_STAMP_ELIG_NAMESPACE,
+                &fname,
+                &bytes,
+            );
+        }
+    }
+    all_eligible
+}
+
+/// Whether pre-built transitive import `mod_name` (`olean_path`) is explicitly trusted to skip
+/// redundant cold `--kernel-replay-module` / `--audit-modules` subprocesses under `[prebuilt]`.
+///
+/// Fail-closed invariants:
+/// - Always `false` when `cfg.is_untrusted` or when both allowlists are unset.
+/// - `[prebuilt] trust_deps` applies strictly to clean git-pinned non-root dependency packages.
+/// - `[prebuilt] trust_imported` applies strictly to transitive imports (callers MUST NEVER call
+///   this on the target module/declaration being checked or built).
+/// - Callers still verify `.olean` binary headers, toolchain githash, and source hygiene, and
+///   NEVER write fake replay entries into the global CAS store for skipped modules.
+pub(crate) fn is_trusted_prebuilt_import(
+    cfg: &ProjectConfig,
+    mod_name: &str,
+    olean_path: &Path,
+) -> bool {
+    if cfg.is_untrusted || crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return false;
+    }
+    let deps_pats = crate::splitter::active_prebuilt_deps_trust_patterns();
+    let imp_pats = crate::splitter::active_prebuilt_imported_trust_patterns();
+    if deps_pats.is_empty() && imp_pats.is_empty() {
+        return false;
+    }
+    if imp_pats
+        .iter()
+        .any(|p| crate::splitter::glob_match(p, mod_name))
+    {
+        return true;
+    }
+    if !deps_pats.is_empty() {
+        if let Some(spec) = resolve_source_spec_for_prebuilt_olean(cfg, olean_path) {
+            let dp_opt = (!spec.is_root_pkg)
+                .then(|| package_by_root(cfg, &spec.pkg_root))
+                .flatten();
+            return !spec.is_root_pkg
+                && trust_deps_pattern_matches(&deps_pats, mod_name, dp_opt)
+                && is_git_pinned_manifest_package(cfg, &spec);
+        }
+    }
+    false
+}
+
 pub(crate) fn ensure_imported_oleans_replayed(
     store: &TurboStore,
     canon_dir: &Path,
@@ -2525,6 +3194,15 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
             dirs.push(t.clone());
         }
     }
+    let trusted_dep_roots: Vec<TrustedPrebuiltDepRoot> = match &cfg {
+        Ok(c) => resolve_trusted_prebuilt_dep_roots(
+            c,
+            &dirs,
+            &crate::splitter::active_prebuilt_deps_trust_patterns(),
+        ),
+        Err(_) => Vec::new(),
+    };
+    let mut all_trusted_deps_hygiene_ok: Option<bool> = None;
     let mut seen = HashSet::new();
     let mut imported: Vec<(String, PathBuf)> = Vec::new();
     while let Some(m) = worklist.pop() {
@@ -2537,6 +3215,24 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
         if let Some(ref t) = tc_lib {
             if is_verified_toolchain_olean_file(t, tc_gh.as_deref(), &path) {
                 continue;
+            }
+        }
+        if let (Ok(c), Some(td)) = (
+            &cfg,
+            match_trusted_dep_root_for_olean(&trusted_dep_roots, &path),
+        ) {
+            if !crate::splitter::module_has_allowed_ffi(&m) {
+                if let Some(entry) = td.verify_olean_entry(&m, &path) {
+                    let hyg_ok = *all_trusted_deps_hygiene_ok.get_or_insert_with(|| {
+                        trusted_dep_roots
+                            .iter()
+                            .all(|r| trusted_dep_package_hygiene_verified(c, r, allowed_axioms))
+                    });
+                    if hyg_ok {
+                        worklist.extend(entry.imports.iter().cloned());
+                        continue;
+                    }
+                }
             }
         }
         let (imps, _) = read_olean_binary_imports_cached(&path).with_context(|| {
@@ -2562,6 +3258,15 @@ pub(crate) fn ensure_imported_oleans_replayed_with_roots_and_axioms(
     for (m, path) in &imported {
         let needs_audit =
             verify_imported_package_module_source_hygiene(&cfg, m, path, allowed_axioms)?;
+        let githash_ok = cfg.lean_githash.is_empty()
+            || read_olean_header_version_and_githash(path)
+                .is_some_and(|(_, gh)| gh == cfg.lean_githash);
+        if !crate::splitter::module_has_allowed_ffi(m)
+            && githash_ok
+            && is_trusted_prebuilt_import(&cfg, m, path)
+        {
+            continue;
+        }
         if needs_audit {
             if !replay_batch.is_audited_in_store(store, &cfg, &replay_lp, m, path) {
                 pending_audit.push(m.clone());

@@ -298,6 +298,44 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
                 }));
             }
         }
+        if !has_active_digest_test_hook()
+            && !crate::shm_cache::is_untrusted_shm_bypass_active()
+            && crate::shm_cache::path_is_on_local_fs(&canon)
+        {
+            if let Some(shm_hit) = crate::module_builder::lookup_cached_artifact_file_hash(
+                &canon,
+                pre,
+                parse_deps,
+                true,
+            ) {
+                let hash = blake3::Hash::from(shm_hit.blake3);
+                let deps = shm_hit
+                    .olean_imports
+                    .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>());
+                if !parse_deps || deps.is_some() {
+                    if let Ok(mut g) = memo.lock() {
+                        if g.len() >= 524_288 {
+                            g.clear();
+                        }
+                        g.insert(
+                            key,
+                            CachedFileDigest {
+                                sig: pre,
+                                hash,
+                                deps: deps.clone(),
+                            },
+                        );
+                    }
+                    return Ok(Some(FileRead {
+                        canon,
+                        sig: pre,
+                        hash: hash.to_hex().to_string(),
+                        deps,
+                        stable: true,
+                    }));
+                }
+            }
+        }
     }
     let read_started_ns = wall_clock_ns();
     run_digest_test_hook("file_digest_after_stat");
@@ -318,7 +356,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
         && pre.ctime_ns() < read_started_ns - STAT_TRUST_WINDOW_NS
     {
         if let Ok(mut g) = memo.lock() {
-            if g.len() >= 65536 {
+            if g.len() >= 524_288 {
                 g.clear();
             }
             g.insert(
@@ -555,6 +593,36 @@ pub(super) fn split_lean_path(lean_path: &str) -> Vec<&Path> {
         .collect()
 }
 
+/// Live verified stats + manifest digest for one module resolved inside a `TrustedPrebuiltDepRoot`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TrustedDepClosureEntry {
+    pub(super) olean_path: PathBuf,
+    pub(super) olean_artifact_digest: String,
+    pub(super) stats: [Option<OleanFileStatSig>; 6],
+}
+
+/// Stat `.olean` and all 5 companion files (`.olean.server`, `.olean.private`, `.ilean`,
+/// `.ir.sig`, `.ir`) without following symlinks. Returns `None` if the main `.olean` is missing
+/// or if any present slot is a symlink or non-regular file.
+pub(super) fn stat_olean_all_slots(olean_path: &Path) -> Option<[Option<OleanFileStatSig>; 6]> {
+    let main = crate::module_builder::path_regular_stat_sig_nofollow(olean_path)?;
+    let comps = olean_companion_paths(olean_path);
+    let mut out = [Some(main), None, None, None, None, None];
+    for (idx, (_, p)) in comps.iter().enumerate() {
+        match fs::symlink_metadata(p) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                out[idx + 1] = Some(OleanFileStatSig::from_meta(&m));
+            }
+            Ok(_) => return None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out[idx + 1] = None;
+            }
+            Err(_) => return None,
+        }
+    }
+    Some(out)
+}
+
 /// The imported `.olean` closure of `imports_csv`: its digest, and per module the resolved
 /// path with the entry bytes and stat tuples that produced it.
 pub(crate) struct ClosureSnapshot {
@@ -573,6 +641,11 @@ pub(crate) struct ClosureSnapshot {
     pub(crate) materialized: Option<MaterializedClosure>,
     /// Materialization read other bytes than the scan hashed.
     pub(super) materialize_changed: bool,
+    /// Verified immutable `[prebuilt] trust_deps` roots skipped from snapshot copying (empty in
+    /// untrusted mode and whenever `[prebuilt] trust_deps` is inactive).
+    pub(super) trusted_dep_roots: Vec<crate::module_builder::TrustedPrebuiltDepRoot>,
+    /// Modules resolved inside `trusted_dep_roots`, bound by live `.olean` + companion stat tuples.
+    pub(super) trusted_dep_mods: std::collections::BTreeMap<String, TrustedDepClosureEntry>,
 }
 
 /// A verified, immutable copy of a closure's non-toolchain `.olean`s and companions.
@@ -618,6 +691,16 @@ pub(crate) struct MaterializedClosure {
     #[cfg(unix)]
     #[allow(dead_code)]
     pub(super) lease_fd: Option<std::os::unix::io::OwnedFd>,
+    /// Verified immutable `[prebuilt] trust_deps` roots appended to the worker's `LEAN_PATH`
+    /// between the local snapshot dir and `toolchain_lib`, paired with their verified manifest
+    /// stat so `binding()` catches any concurrent manifest/cache update.
+    pub(super) trusted_dep_roots: Vec<(PathBuf, PathBuf, OleanFileStatSig)>,
+    /// Every visited trusted-dep `.olean` and its 6-slot companion stat tuple verified at
+    /// snapshot time so `binding()` catches any live `.olean`/companion rewrite even when the
+    /// manifest file is untouched.
+    pub(super) trusted_dep_files: Vec<(PathBuf, [Option<OleanFileStatSig>; 6])>,
+    /// Per-device ctime fences covering `trusted_dep_roots` manifests and `trusted_dep_files`.
+    pub(super) trusted_dep_fences: std::collections::HashMap<u64, i128>,
 }
 
 #[cfg(unix)]
@@ -761,6 +844,32 @@ impl MaterializedClosure {
             }
             ordered &= self.fence.is_some_and(|f| sig.ctime_ns() < f);
         }
+        let td_stat_ordered = |s: &OleanFileStatSig| -> bool {
+            match self.trusted_dep_fences.get(&s.dev) {
+                Some(&f) => s.ctime_ns() < f,
+                None => {
+                    self.taken_at_ns > 0
+                        && s.ctime_ns() < self.taken_at_ns - STAT_TRUST_WINDOW_NS
+                        && dev_records_subsecond_timestamps(s)
+                }
+            }
+        };
+        for (_, manifest_path, expected_stat) in &self.trusted_dep_roots {
+            if crate::module_builder::path_regular_stat_sig_nofollow(manifest_path)
+                != Some(*expected_stat)
+            {
+                return ClosureBinding::Changed;
+            }
+            ordered &= td_stat_ordered(expected_stat);
+        }
+        for (olean_path, expected_stats) in &self.trusted_dep_files {
+            if stat_olean_all_slots(olean_path).as_ref() != Some(expected_stats) {
+                return ClosureBinding::Changed;
+            }
+            for s in expected_stats.iter().flatten() {
+                ordered &= td_stat_ordered(s);
+            }
+        }
         if ordered {
             ClosureBinding::Bound
         } else {
@@ -770,10 +879,15 @@ impl MaterializedClosure {
 
     #[cfg(target_os = "linux")]
     pub(super) fn worker_spawn_lean_path(&self, inherited_fd: std::os::unix::io::RawFd) -> String {
-        match &self.toolchain_lib {
-            Some(t) => format!("/proc/self/fd/{}:{}", inherited_fd, t.display()),
-            None => format!("/proc/self/fd/{}", inherited_fd),
+        let mut parts = Vec::with_capacity(2 + self.trusted_dep_roots.len());
+        parts.push(format!("/proc/self/fd/{}", inherited_fd));
+        for (dep_dir, _, _) in &self.trusted_dep_roots {
+            parts.push(dep_dir.display().to_string());
         }
+        if let Some(t) = &self.toolchain_lib {
+            parts.push(t.display().to_string());
+        }
+        parts.join(":")
     }
 }
 
@@ -848,7 +962,16 @@ impl ClosureSnapshot {
     /// discovery and the digest. Every entry is then re-read; if any changed meanwhile the
     /// closure was not stable and `complete` is `false`.
     pub(super) fn take(imports_csv: &str, lean_path: &str, toolchain_lib: Option<&Path>) -> Self {
-        Self::take_inner(imports_csv, lean_path, toolchain_lib, None)
+        Self::take_inner(imports_csv, lean_path, toolchain_lib, None, Vec::new())
+    }
+
+    pub(super) fn take_with_trusted_deps(
+        imports_csv: &str,
+        lean_path: &str,
+        toolchain_lib: Option<&Path>,
+        trusted_dep_roots: Vec<crate::module_builder::TrustedPrebuiltDepRoot>,
+    ) -> Self {
+        Self::take_inner(imports_csv, lean_path, toolchain_lib, None, trusted_dep_roots)
     }
 
     /// Epoch-incremental variant of `ClosureSnapshot::take` for sequential build audit batches.
@@ -860,7 +983,7 @@ impl ClosureSnapshot {
         toolchain_lib: Option<&Path>,
         epoch: &mut EpochAuditClosure,
     ) -> Self {
-        Self::take_inner(imports_csv, lean_path, toolchain_lib, Some(epoch))
+        Self::take_inner(imports_csv, lean_path, toolchain_lib, Some(epoch), Vec::new())
     }
 
     fn take_inner(
@@ -868,6 +991,7 @@ impl ClosureSnapshot {
         lean_path: &str,
         toolchain_lib: Option<&Path>,
         mut epoch: Option<&mut EpochAuditClosure>,
+        trusted_dep_roots: Vec<crate::module_builder::TrustedPrebuiltDepRoot>,
     ) -> Self {
         let taken_at_ns = wall_clock_ns();
         let canon_tc = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
@@ -881,12 +1005,40 @@ impl ClosureSnapshot {
         let mut entries = std::collections::BTreeMap::new();
         let mut reused_mods: std::collections::HashMap<String, i128> =
             std::collections::HashMap::new();
+        let mut trusted_dep_mods: std::collections::BTreeMap<String, TrustedDepClosureEntry> =
+            std::collections::BTreeMap::new();
         let mut complete = true;
         while let Some(mod_name) = worklist.pop() {
             if entries.contains_key(&mod_name) {
                 continue;
             }
-            let entry = resolve_closure_module(&search_dirs, &mod_name, tc_ref).map(|olean_path| {
+            let resolved_path = resolve_closure_module(&search_dirs, &mod_name, tc_ref);
+            if let Some(ref olean_path) = resolved_path {
+                if let Some(td) = crate::module_builder::match_trusted_dep_root_for_olean(
+                    &trusted_dep_roots,
+                    olean_path,
+                ) {
+                    if let (Some(verified_entry), Some(stats)) = (
+                        td.verify_olean_entry(&mod_name, olean_path),
+                        stat_olean_all_slots(olean_path),
+                    ) {
+                        worklist.extend(verified_entry.imports.iter().cloned());
+                        trusted_dep_mods.insert(
+                            mod_name.clone(),
+                            TrustedDepClosureEntry {
+                                olean_path: olean_path.clone(),
+                                olean_artifact_digest: verified_entry.olean_artifact_digest.clone(),
+                                stats,
+                            },
+                        );
+                        entries.insert(mod_name, None);
+                        continue;
+                    }
+                    // Untracked `.olean` or live stat differs from verified manifest: fall back
+                    // to full content hashing and snapshot copying (fail-closed).
+                }
+            }
+            let entry = resolved_path.map(|olean_path| {
                 let cached = if use_epoch {
                     epoch.as_deref().and_then(|ep| {
                         ep.verified_entries
@@ -926,6 +1078,8 @@ impl ClosureSnapshot {
             .values()
             .flatten()
             .flat_map(|(_, e)| e.stats.iter().flatten())
+            .chain(trusted_dep_roots.iter().map(|r| &r.manifest_stat))
+            .chain(trusted_dep_mods.values().flat_map(|e| e.stats.iter().flatten()))
         {
             let n = newest.entry(s.dev).or_insert(i128::MIN);
             *n = (*n).max(s.ctime_ns());
@@ -958,6 +1112,16 @@ impl ClosureSnapshot {
         hasher.update(b"|");
         hasher.update(imports_csv.as_bytes());
         hasher.update(b"|");
+        if !trusted_dep_roots.is_empty() {
+            hasher.update(b"trusted-deps:");
+            for r in &trusted_dep_roots {
+                hasher.update(r.canon_lib_dir.as_os_str().as_encoded_bytes());
+                hasher.update(b"=");
+                hasher.update(r.stamp.as_bytes());
+                hasher.update(b";");
+            }
+            hasher.update(b"|");
+        }
         for (mod_name, entry) in &entries {
             hasher.update(b"mod:");
             hasher.update(mod_name.as_bytes());
@@ -971,6 +1135,18 @@ impl ClosureSnapshot {
                         digest_olean_path_entry(olean_path) == *e
                     };
                     complete &= still_same;
+                }
+                None if trusted_dep_mods.contains_key(mod_name) => {
+                    if let Some(td_e) = trusted_dep_mods.get(mod_name) {
+                        hasher.update(b"trusted-dep:");
+                        hasher.update(td_e.olean_artifact_digest.as_bytes());
+                        hasher.update(b";");
+                        complete &= stat_olean_all_slots(&td_e.olean_path).as_ref()
+                            == Some(&td_e.stats);
+                    } else {
+                        complete = false;
+                        hasher.update(b"trusted-dep-missing;");
+                    }
                 }
                 None if is_resolved_toolchain_builtin(&search_dirs, mod_name, tc_ref) => {
                     hasher.update(b"toolchain-builtin;");
@@ -1028,6 +1204,8 @@ impl ClosureSnapshot {
             fences,
             materialized: None,
             materialize_changed: false,
+            trusted_dep_roots,
+            trusted_dep_mods,
         }
     }
 
@@ -1038,7 +1216,12 @@ impl ClosureSnapshot {
             return;
         }
         run_digest_test_hook("closure_materialize");
-        match materialize_closure(&self.entries, toolchain_lib) {
+        match materialize_closure(
+            &self.entries,
+            toolchain_lib,
+            &self.trusted_dep_roots,
+            &self.trusted_dep_mods,
+        ) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
             Err(SnapshotError::Io) => {}
@@ -1055,7 +1238,13 @@ impl ClosureSnapshot {
             return;
         }
         run_digest_test_hook("closure_materialize");
-        match materialize_closure_with_epoch(&self.entries, toolchain_lib, epoch) {
+        match materialize_closure_with_epoch(
+            &self.entries,
+            toolchain_lib,
+            &self.trusted_dep_roots,
+            &self.trusted_dep_mods,
+            epoch,
+        ) {
             Ok(m) => self.materialized = Some(m),
             Err(SnapshotError::Changed) => self.materialize_changed = true,
             Err(SnapshotError::Io) => {}
@@ -1103,8 +1292,27 @@ impl ClosureSnapshot {
     /// The work (an import) ran after the probe, so it read exactly the snapshot's bytes,
     /// even across an A -> B -> A rewrite that restores the content.
     pub(super) fn rebind(&self) -> ClosureBinding {
+        for r in &self.trusted_dep_roots {
+            if crate::module_builder::path_regular_stat_sig_nofollow(&r.manifest_path)
+                != Some(r.manifest_stat)
+            {
+                return ClosureBinding::Changed;
+            }
+        }
         let search_dirs = split_lean_path(&self.lean_path);
         for (mod_name, entry) in &self.entries {
+            if let Some(td_e) = self.trusted_dep_mods.get(mod_name) {
+                let still_trusted =
+                    resolve_closure_module(&search_dirs, mod_name, self.toolchain_lib.as_deref())
+                        .is_some_and(|p| {
+                            p == td_e.olean_path
+                                && stat_olean_all_slots(&p).as_ref() == Some(&td_e.stats)
+                        });
+                if !still_trusted {
+                    return ClosureBinding::Changed;
+                }
+                continue;
+            }
             let now = resolve_closure_module(&search_dirs, mod_name, self.toolchain_lib.as_deref())
                 .map(|p| {
                     let e = digest_olean_path_entry(&p);
@@ -1119,6 +1327,12 @@ impl ClosureSnapshot {
                 .values()
                 .flatten()
                 .flat_map(|(_, e)| e.stats.iter().flatten())
+                .chain(self.trusted_dep_roots.iter().map(|r| &r.manifest_stat))
+                .chain(
+                    self.trusted_dep_mods
+                        .values()
+                        .flat_map(|e| e.stats.iter().flatten()),
+                )
         };
         // Written after the probe: whatever the work read, it may not be these bytes.
         if stats().any(|s| self.fences.get(&s.dev).is_some_and(|&f| s.ctime_ns() > f)) {
@@ -1584,21 +1798,33 @@ pub(crate) fn purge_snapshot_dir(dir: &Path) {
 pub(super) fn materialize_closure(
     entries: &std::collections::BTreeMap<String, Option<(PathBuf, OleanEntryDigest)>>,
     toolchain_lib: Option<&Path>,
+    trusted_dep_roots: &[crate::module_builder::TrustedPrebuiltDepRoot],
+    trusted_dep_mods: &std::collections::BTreeMap<String, TrustedDepClosureEntry>,
 ) -> Result<MaterializedClosure, SnapshotError> {
-    materialize_closure_inner(entries, toolchain_lib, None)
+    materialize_closure_inner(entries, toolchain_lib, trusted_dep_roots, trusted_dep_mods, None)
 }
 
 pub(super) fn materialize_closure_with_epoch(
     entries: &std::collections::BTreeMap<String, Option<(PathBuf, OleanEntryDigest)>>,
     toolchain_lib: Option<&Path>,
+    trusted_dep_roots: &[crate::module_builder::TrustedPrebuiltDepRoot],
+    trusted_dep_mods: &std::collections::BTreeMap<String, TrustedDepClosureEntry>,
     epoch: &mut EpochAuditClosure,
 ) -> Result<MaterializedClosure, SnapshotError> {
-    materialize_closure_inner(entries, toolchain_lib, Some(epoch))
+    materialize_closure_inner(
+        entries,
+        toolchain_lib,
+        trusted_dep_roots,
+        trusted_dep_mods,
+        Some(epoch),
+    )
 }
 
 fn materialize_closure_inner(
     entries: &std::collections::BTreeMap<String, Option<(PathBuf, OleanEntryDigest)>>,
     toolchain_lib: Option<&Path>,
+    trusted_dep_roots: &[crate::module_builder::TrustedPrebuiltDepRoot],
+    trusted_dep_mods: &std::collections::BTreeMap<String, TrustedDepClosureEntry>,
     mut epoch: Option<&mut EpochAuditClosure>,
 ) -> Result<MaterializedClosure, SnapshotError> {
     let toolchain_lib = toolchain_lib.and_then(|p| fs::canonicalize(p).ok());
@@ -1608,11 +1834,27 @@ fn materialize_closure_inner(
     label.update(b"turbo-zygote-closure-snapshot:v2:");
     label.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
     label.update(b":");
+    if !trusted_dep_roots.is_empty() {
+        label.update(b"trusted-deps:");
+        for r in trusted_dep_roots {
+            label.update(r.canon_lib_dir.as_os_str().as_encoded_bytes());
+            label.update(b"=");
+            label.update(r.stamp.as_bytes());
+            label.update(b";");
+        }
+        label.update(b"|");
+    }
     for (mod_name, entry) in entries {
         label.update(b"mod:");
         label.update(mod_name.as_bytes());
         let Some((src, e)) = entry else {
-            label.update(b"|toolchain-builtin;");
+            if let Some(td_e) = trusted_dep_mods.get(mod_name) {
+                label.update(b"|trusted-dep:");
+                label.update(td_e.olean_artifact_digest.as_bytes());
+                label.update(b";");
+            } else {
+                label.update(b"|toolchain-builtin;");
+            }
             continue;
         };
         let canon = fs::canonicalize(src).map_err(|_| SnapshotError::Changed)?;
@@ -1640,10 +1882,29 @@ fn materialize_closure_inner(
     let label = label.finalize().to_hex().to_string();
     let root = ensure_private_dir(&closure_snapshot_root())?;
     let dir = root.join(&label);
-    let search_path = match &toolchain_lib {
-        Some(t) => format!("{}:{}", dir.display(), t.display()),
-        None => dir.to_string_lossy().to_string(),
-    };
+    let mut sp_parts = Vec::with_capacity(2 + trusted_dep_roots.len());
+    sp_parts.push(dir.display().to_string());
+    for r in trusted_dep_roots {
+        sp_parts.push(r.canon_lib_dir.display().to_string());
+    }
+    if let Some(t) = &toolchain_lib {
+        sp_parts.push(t.display().to_string());
+    }
+    let search_path = sp_parts.join(":");
+    let trusted_dep_bindings: Vec<(PathBuf, PathBuf, OleanFileStatSig)> = trusted_dep_roots
+        .iter()
+        .map(|r| {
+            (
+                r.canon_lib_dir.clone(),
+                r.manifest_path.clone(),
+                r.manifest_stat,
+            )
+        })
+        .collect();
+    let trusted_dep_files: Vec<(PathBuf, [Option<OleanFileStatSig>; 6])> = trusted_dep_mods
+        .values()
+        .map(|e| (e.olean_path.clone(), e.stats))
+        .collect();
     // Re-hash every snapshot file through its own handle; return the verified tuples.
     let verify = |dir: &Path| -> Result<Vec<(PathBuf, OleanFileStatSig)>, SnapshotError> {
         let verify_one = |(rel, hash, _): &(PathBuf, Option<String>, PathBuf)|
@@ -1744,6 +2005,44 @@ fn materialize_closure_inner(
             }
         }
         let fence = fence_after_in(&fence_probe_dir, newest);
+        let mut td_newest: std::collections::HashMap<u64, i128> = std::collections::HashMap::new();
+        for (_, _, s) in &trusted_dep_bindings {
+            let n = td_newest.entry(s.dev).or_insert(i128::MIN);
+            *n = (*n).max(s.ctime_ns());
+        }
+        for (_, slots) in &trusted_dep_files {
+            for s in slots.iter().flatten() {
+                let n = td_newest.entry(s.dev).or_insert(i128::MIN);
+                *n = (*n).max(s.ctime_ns());
+            }
+        }
+        let mut trusted_dep_fences: std::collections::HashMap<u64, i128> =
+            std::collections::HashMap::new();
+        for (dev, td_ctime) in td_newest {
+            if dev == root_dev {
+                if let Some(f) = fence {
+                    if f > td_ctime {
+                        trusted_dep_fences.insert(dev, f);
+                        continue;
+                    }
+                }
+            }
+            let mut prev: Option<i128> = None;
+            for _ in 0..80 {
+                match probe_ctime_fence(dev) {
+                    Some(f) if f > td_ctime => {
+                        trusted_dep_fences.insert(dev, f);
+                        break;
+                    }
+                    Some(f) => {
+                        let wait_ms = if prev == Some(f) { 10 } else { 2 };
+                        prev = Some(f);
+                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                    }
+                    None => break,
+                }
+            }
+        }
         // Hold a shared lease on this snapshot for the lifetime of the returned handle: an
         // active run's snapshot must not be evicted by a concurrent worker's collection pass
         // merely because its `.last-used` marker went idle while the run still needs it.
@@ -1766,6 +2065,9 @@ fn materialize_closure_inner(
             files: verified_files,
             #[cfg(unix)]
             lease_fd,
+            trusted_dep_roots: trusted_dep_bindings.clone(),
+            trusted_dep_files: trusted_dep_files.clone(),
+            trusted_dep_fences,
         })
     };
     if dir.is_dir() {
@@ -2421,6 +2723,109 @@ pub(super) fn unresolved_lake_inputs_tag(dir: &Path, err: &str) -> String {
 /// layout: `buildDir` and `leanLibDir` are both Lake package fields, and a package whose `buildDir`
 /// is custom would otherwise contribute no tag at all.
 ///
+pub(super) fn discover_primary_workspace_root(
+    effective_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> Option<PathBuf> {
+    if let Some(root) = env_vars
+        .get("TURBO_LEAN_PROJECT_DIR")
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .or_else(|| {
+            env_vars
+                .get("TURBO_LEAN_CALLER_CWD")
+                .filter(|s| !s.is_empty())
+                .map(Path::new)
+                .filter(|p| crate::lake_build::has_lake_config(p))
+        })
+        .map(crate::lake_build::find_project_root)
+        .filter(|root| crate::lake_build::has_lake_config(root))
+    {
+        return Some(root);
+    }
+    for part in effective_lean_path.split(':').filter(|p| !p.is_empty()) {
+        for anc in Path::new(part).ancestors() {
+            if !crate::lake_build::has_lake_config(anc) {
+                continue;
+            }
+            let is_managed_dep = anc
+                .parent()
+                .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some("packages"))
+                .and_then(|p| p.parent())
+                .filter(|p| p.file_name().and_then(|s| s.to_str()) == Some(".lake"))
+                .and_then(|p| p.parent())
+                .is_some_and(crate::lake_build::has_lake_config);
+            if is_managed_dep {
+                continue;
+            }
+            return Some(anc.to_path_buf());
+        }
+    }
+    None
+}
+
+/// Read `[prebuilt] trust_deps` from the enclosing workspace's `turbo-lean.toml`, if any.
+/// Callers MUST only invoke this in trusted mode (`trust_domain == "trusted"`).
+pub(crate) fn load_workspace_trusted_prebuilt_deps(
+    effective_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    if has_active_digest_test_hook() || crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return None;
+    }
+    let ws_root = discover_primary_workspace_root(effective_lean_path, env_vars)?;
+    let cfg_path = ws_root.join("turbo-lean.toml");
+    let raw = fs::read_to_string(&cfg_path).ok()?;
+    let pats = crate::shm_cache::toml_string_array(&raw, "prebuilt", "trust_deps")?;
+    let joined = pats
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(",");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Resolve verified clean git-pinned `[prebuilt] trust_deps` search roots for `resolve_zygote_context`.
+/// Always returns empty in untrusted mode, under active digest test hooks, or when unset.
+pub(super) fn resolve_trusted_dep_roots_for_zygote_env(
+    effective_lean_path: &str,
+    env_vars: &std::collections::HashMap<String, String>,
+    policy_digest: &str,
+) -> Vec<crate::module_builder::TrustedPrebuiltDepRoot> {
+    if has_active_digest_test_hook() || crate::shm_cache::is_untrusted_shm_bypass_active() {
+        return Vec::new();
+    }
+    let pats: Vec<String> = match env_vars.get(crate::splitter::TRUSTED_PREBUILT_DEPS_ENV) {
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        None => crate::splitter::active_prebuilt_deps_trust_patterns(),
+    };
+    if pats.is_empty() {
+        return Vec::new();
+    }
+    let Some(ws_root) = discover_primary_workspace_root(effective_lean_path, env_vars) else {
+        return Vec::new();
+    };
+    let Ok(cfg) = crate::module_builder::resolve_project_config(&ws_root) else {
+        return Vec::new();
+    };
+    let search_dirs: Vec<PathBuf> = split_lean_path(effective_lean_path)
+        .into_iter()
+        .map(Path::to_path_buf)
+        .collect();
+    crate::module_builder::resolve_trusted_prebuilt_dep_roots_with_policy_digest(
+        &cfg,
+        &search_dirs,
+        &pats,
+        policy_digest,
+    )
+}
+
 /// Empty -- and free, see `workspace_may_declare_lake_inputs` -- for every workspace that declares
 /// no inputs, including every toolchain entry on the path, which carries no Lake config.
 pub(super) fn compute_lean_path_lake_inputs_digest(

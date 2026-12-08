@@ -724,11 +724,36 @@ pub fn allow_macro_cmd_enabled() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
 }
 
+/// `[prebuilt] trust_deps` in `turbo-lean.toml`: module-name `*`-globs of clean git-pinned
+/// non-root dependency packages (e.g. `Mathlib.*`, `TauCeti.*`) whose pre-built `.olean`s
+/// skip redundant cold `--kernel-replay-module` / `--audit-modules` subprocesses in local
+/// trusted workflows (forcibly disabled in `--mode untrusted` and `ci-verify` without `--base`,
+/// and bound into all kernel policy / cache digests). `.olean` binary headers, toolchain githash,
+/// and source hygiene checks still run.
+pub(crate) const TRUSTED_PREBUILT_DEPS_ENV: &str = "TURBO_LEAN_TRUSTED_PREBUILT_DEPS";
+
+/// `[prebuilt] trust_imported` in `turbo-lean.toml` (config-only, never inherited from caller
+/// env, forcibly disabled in `--mode untrusted` and `ci-verify` without `--base`): module-name
+/// `*`-globs of pre-built transitive imports (e.g. pre-warmed project caches) that skip cold
+/// `--kernel-replay-module` / `--audit-modules` subprocesses during trusted local iteration.
+/// Never applies to the target file/declaration itself, and bound into all policy / cache digests.
+pub(crate) const TRUSTED_PREBUILT_IMPORTED_ENV: &str = "TURBO_LEAN_TRUSTED_PREBUILT_IMPORTED";
+
 /// Whether `[host_effects] trust` covers dependency module `module`.
 pub(crate) fn host_effects_trusted(module: &str) -> bool {
     normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV)
         .iter()
         .any(|p| glob_match(p, module))
+}
+
+/// Sorted, deduplicated active `[prebuilt] trust_deps` patterns (empty when unset).
+pub(crate) fn active_prebuilt_deps_trust_patterns() -> Vec<String> {
+    normalized_policy_env_vec(TRUSTED_PREBUILT_DEPS_ENV)
+}
+
+/// Sorted, deduplicated active `[prebuilt] trust_imported` patterns (empty when unset).
+pub(crate) fn active_prebuilt_imported_trust_patterns() -> Vec<String> {
+    normalized_policy_env_vec(TRUSTED_PREBUILT_IMPORTED_ENV)
 }
 
 /// Whether `patterns` (`[host_effects] trust_pure_elab`) covers `module`.
@@ -792,6 +817,8 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     let ffi = normalized_policy_env_vec("TURBO_LEAN_ALLOWED_FFI");
     let host_effects = normalized_policy_env_vec(TRUSTED_HOST_EFFECTS_ENV);
     let trust_pure_elab = normalized_policy_env_vec(TRUSTED_PURE_ELAB_ENV);
+    let trust_prebuilt_deps = normalized_policy_env_vec(TRUSTED_PREBUILT_DEPS_ENV);
+    let trust_prebuilt_imported = normalized_policy_env_vec(TRUSTED_PREBUILT_IMPORTED_ENV);
     let excludes = active_exclude_patterns();
     let allow_macro_cmd = allow_macro_cmd_enabled();
     if axioms.is_empty()
@@ -802,6 +829,8 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
         && ffi.is_empty()
         && host_effects.is_empty()
         && trust_pure_elab.is_empty()
+        && trust_prebuilt_deps.is_empty()
+        && trust_prebuilt_imported.is_empty()
         && excludes.is_empty()
         && !allow_macro_cmd
     {
@@ -856,6 +885,22 @@ pub(crate) fn current_kernel_policy_digest_with_posture(
     }
     if allow_macro_cmd {
         h.update(b"allow_macro_cmd:1\n");
+    }
+    if !trust_prebuilt_deps.is_empty() {
+        h.update(b"trust_prebuilt_deps:");
+        for item in &trust_prebuilt_deps {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+        h.update(b"\n");
+    }
+    if !trust_prebuilt_imported.is_empty() {
+        h.update(b"trust_prebuilt_imported:");
+        for item in &trust_prebuilt_imported {
+            h.update(&(item.len() as u64).to_le_bytes());
+            h.update(item.as_bytes());
+        }
+        h.update(b"\n");
     }
     h.finalize().to_hex().to_string()
 }
@@ -12669,7 +12714,7 @@ fn strip_leading_in_command_prefixes(s: &str) -> &str {
     strip_leading_in_command_prefixes_with_list(s).0
 }
 
-fn strip_leading_in_command_prefixes_with_list(s: &str) -> (&str, Vec<String>) {
+pub(crate) fn strip_leading_in_command_prefixes_with_list(s: &str) -> (&str, Vec<String>) {
     let mut rest = s.trim_start();
     let mut prefixes = Vec::new();
     loop {
@@ -13148,7 +13193,7 @@ fn collect_decl_in_prefixes(clean_cmd: &str) -> Vec<String> {
     out
 }
 
-fn strip_decl_and_in_prefixes(clean_cmd: &str) -> &str {
+pub(crate) fn strip_decl_and_in_prefixes(clean_cmd: &str) -> &str {
     const MODS: &[&str] = &[
         "private",
         "protected",
@@ -14391,7 +14436,7 @@ mod tests {
             let (header, prefix_body) = prefix.split_at(header_info.body_byte_offset);
             let (signature, _) = extract_shard_stmt_and_proof(src, shard);
             let before = format!(
-                "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix_body}\nset_option warningAsError false\nset_option warn.sorry false\n"
+                "{header}\nset_option warningAsError false\nset_option warn.sorry false\n{prefix_body}\nset_option warningAsError false in\nset_option warn.sorry false in\n"
             );
             declaration_identity_cache_key(&format!("{before}{signature}"), "t2", "tc", "gh", ctx)
         };
