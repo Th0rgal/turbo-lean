@@ -1,0 +1,22 @@
+name: PR Triage & Fast-Track Gate
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: pr-triage-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    uses: ./.github/workflows/pr-triage.yml
+    with:
+      enable-auto-merge: true
+      max-mechanical-net-loc: "400"
+      max-mechanical-files: "12"
