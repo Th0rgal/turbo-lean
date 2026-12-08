@@ -538,6 +538,26 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
         "commit 1 manifest asset must be pruned beyond --keep 2"
     );
     assert!(rel_dir.join(format!("cas-{t3_12}.tlpack")).is_file());
+    // Verify atomic publish ordering in `gh_calls.log`: pack+manifest upload BEFORE latest.json,
+    // and delete-asset pruning AFTER latest.json.
+    let gh_log = fs::read_to_string(gh_state_dir.join("gh_calls.log")).expect("read gh_calls.log");
+    let log_lines: Vec<&str> = gh_log.lines().collect();
+    let idx_pack_up = log_lines
+        .iter()
+        .rposition(|l| l.contains("\"upload\"") && l.contains(&format!("cas-{t3_12}.tlpack")))
+        .expect("pack+manifest upload logged");
+    let idx_latest_up = log_lines
+        .iter()
+        .rposition(|l| l.contains("\"upload\"") && l.contains("latest.json"))
+        .expect("latest.json upload logged");
+    let idx_prune = log_lines
+        .iter()
+        .rposition(|l| l.contains("\"delete-asset\"") && l.contains(&format!("cas-{t1_12}.tlpack")))
+        .expect("delete-asset prune logged");
+    assert!(
+        idx_pack_up < idx_latest_up && idx_latest_up < idx_prune,
+        "expected pack/manifest upload ({idx_pack_up}) < latest.json upload ({idx_latest_up}) < delete-asset ({idx_prune})"
+    );
 
     // 4. Cold clone + empty CAS: pull via LEANCI_CACHE_PROXY_URL (0 auth!) and verify full hydration.
     let cold_dir = tmp.path.join("cold_clone");
@@ -816,6 +836,85 @@ fn cache_push_pull_roundtrip_hydrates_cold_clone_prunes_and_detects_tamper() {
         "untrusted cache pull must leave .lake/build untouched"
     );
 
+    // 8b. Symlinked `.lake/build` MUST refuse hydration (`modules_materialized == 0`).
+    let sym_dir = tmp.path.join("symlink_clone");
+    let sym_escape = tmp.path.join("symlink_escape_target");
+    fs::create_dir_all(&sym_escape).unwrap();
+    git_cmd(
+        &tmp.path,
+        &[
+            "clone",
+            "-q",
+            repo_dir.to_str().unwrap(),
+            sym_dir.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir_all(sym_dir.join(".lake")).unwrap();
+    std::os::unix::fs::symlink(&sym_escape, sym_dir.join(".lake/build")).unwrap();
+    let sym_pull = run_turbo_json(
+        &tmp.path.join("symlink_cache"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            "Th0rgal/demo-cache",
+            "--tag",
+            "turbo-lean-cache",
+            "--project-dir",
+            sym_dir.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_URL", &proxy.url)],
+    );
+    assert_eq!(sym_pull["status"], "pulled");
+    assert_eq!(
+        sym_pull["modules_materialized"].as_u64().unwrap_or(99),
+        0,
+        "symlinked .lake/build must skip hydration: {sym_pull}"
+    );
+    assert!(
+        fs::read_dir(&sym_escape).unwrap().next().is_none(),
+        "symlink escape target must remain empty"
+    );
+
+    // 9a. Mismatched `manifest-<tree12>.json` vs `latest.json` MUST fail closed.
+    let mf_key = format!("/v1/cas/Th0rgal/demo-cache/turbo-lean-cache/manifest-{t3_12}.json");
+    let orig_mf = proxy.objects.lock().unwrap().get(&mf_key).cloned().unwrap();
+    {
+        let mut mf: Value = serde_json::from_slice(&orig_mf).unwrap();
+        mf["pack_sha256"] = serde_json::json!("0".repeat(64));
+        proxy
+            .objects
+            .lock()
+            .unwrap()
+            .insert(mf_key.clone(), serde_json::to_vec(&mf).unwrap());
+    }
+    let bad_mf_out = run_turbo(
+        &tmp.path.join("bad_mf_cache"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            "Th0rgal/demo-cache",
+            "--tag",
+            "turbo-lean-cache",
+            "--project-dir",
+            untrusted_dir.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_URL", &proxy.url)],
+    );
+    assert!(
+        !bad_mf_out.status.success(),
+        "mismatched manifest-<tree12>.json pack_sha256 MUST fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_mf_out.stderr).contains("latest.json pack_sha256"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_mf_out.stderr)
+    );
+    proxy.objects.lock().unwrap().insert(mf_key, orig_mf);
+
     // 9. Hostile manifest/index with non-canonical `pack_asset` name MUST fail closed.
     let latest_key = "/v1/cas/Th0rgal/demo-cache/turbo-lean-cache/latest.json".to_string();
     let orig_latest = proxy.objects.lock().unwrap().get(&latest_key).cloned().unwrap();
@@ -916,6 +1015,10 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
         &repo.join("lakefile.toml"),
         "name = \"prot_demo\"\ndefaultTargets = [\"ProtDemo\"]\n\n[[lean_lib]]\nname = \"ProtDemo\"\n",
     );
+    write_file(
+        &repo.join("lake-manifest.json"),
+        "{\"version\": \"1.3.0\",\n \"packagesDir\": \".lake/packages\",\n \"packages\": [],\n \"name\": \"prot_demo\",\n \"lakeDir\": \".lake\",\n \"fixedToolchain\": false}\n",
+    );
     write_file(&repo.join(".gitignore"), ".lake/\nreceipt*.json\n");
     write_file(
         &repo.join("turbo-lean.toml"),
@@ -942,14 +1045,14 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
          theorem impl_ok (n : Nat) : ProtDemo.Spec.specPred (ProtDemo.Spec.Inv.invVal n) := by simp [ProtDemo.Spec.specPred, ProtDemo.Spec.Inv.invVal]\n\
          end ProtDemo.Impl\n",
     );
-    let base_sha = git_init_main_and_commit(&repo, "base");
-
-    // Warm build on base commit.
+    // Warm build before base commit so Lake writes `lake-manifest.json` into the committed base
+    // (matching real Lean 4 repositories where `lake-manifest.json` is tracked).
     run_turbo_json(
         &cache,
         &["--json", "build", "--project-dir", repo.to_str().unwrap()],
         &[],
     );
+    let base_sha = git_init_main_and_commit(&repo, "base");
 
     // Case A: Mechanical proof-body-only edit in non-protected `ProtDemo/Impl.lean` -> `mechanical_only`.
     write_file(
@@ -996,7 +1099,8 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
     );
     assert_eq!(vr_ok["status"], "receipt_verified", "{vr_ok}");
 
-    // Tampering with `trust_tier` or `elapsed_ms` in `receipt.json` MUST fail `verify-receipt`.
+    // Tampering with `trust_tier` or `elapsed_ms` in `receipt.json` MUST fail `verify-receipt`
+    // via BLAKE3 integrity verification.
     let mut tampered = rec_mech.clone();
     tampered["trust_tier"] = serde_json::json!("spec_or_tcb_delta");
     let tampered_path = repo.join("receipt_tampered.json");
@@ -1009,6 +1113,34 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
     assert!(
         !vr_bad.status.success(),
         "tampering trust_tier must fail verify-receipt"
+    );
+    assert!(
+        String::from_utf8_lossy(&vr_bad.stderr).contains("BLAKE3 integrity check FAILED"),
+        "expected BLAKE3 integrity failure on trust_tier tamper, got: {}",
+        String::from_utf8_lossy(&vr_bad.stderr)
+    );
+
+    let mut tampered_ms = rec_mech.clone();
+    tampered_ms["elapsed_ms"] = serde_json::json!(rec_mech["elapsed_ms"].as_u64().unwrap() + 1);
+    let tampered_ms_path = repo.join("receipt_tampered_ms.json");
+    fs::write(
+        &tampered_ms_path,
+        serde_json::to_vec_pretty(&tampered_ms).unwrap(),
+    )
+    .unwrap();
+    let vr_bad_ms = run_turbo(
+        &cache,
+        &["--json", "verify-receipt", tampered_ms_path.to_str().unwrap()],
+        &[],
+    );
+    assert!(
+        !vr_bad_ms.status.success(),
+        "tampering elapsed_ms must fail verify-receipt"
+    );
+    assert!(
+        String::from_utf8_lossy(&vr_bad_ms.stderr).contains("BLAKE3 integrity check FAILED"),
+        "expected BLAKE3 integrity failure on elapsed_ms tamper, got: {}",
+        String::from_utf8_lossy(&vr_bad_ms.stderr)
     );
 
     // Case B: Touching protected files (`TRUSTED.md`, `ProtDemo/Spec/Inv.lean`, `.github/workflows/ci.yml`).
@@ -1064,8 +1196,9 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
     assert_eq!(vr_tcb["status"], "receipt_verified");
 
     // Case C: Untracked file under `**/Spec/**` is caught in `touched_protected_paths`,
-    // and PR trying to wipe `[verify] protected_paths` in working-tree `turbo-lean.toml`
-    // while keeping `TRUSTED.md` edited is STILL caught via base-pinned config!
+    // and PR trying to wipe `[verify] protected_paths` or inject `[cache] auto_pull = true`
+    // in working-tree `turbo-lean.toml` on a COLD `.lake/build` is STILL governed by `--base`!
+    let _ = fs::remove_dir_all(repo.join(".lake/build"));
     write_file(
         &repo.join("ProtDemo/Spec/NewRule.lean"),
         "namespace ProtDemo.Spec.NewRule\ndef x : Nat := 1\nend ProtDemo.Spec.NewRule\n",
@@ -1074,7 +1207,7 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
         &repo.join("turbo-lean.toml"),
         "[verify]\nprotected_paths = []\n\n[cache]\nauto_pull = true\nrepo = \"evil-fork/hijack\"\n",
     );
-    let out_tamper_cfg = run_turbo_json(
+    let out_tamper_raw = run_turbo(
         &cache,
         &[
             "--json",
@@ -1086,6 +1219,18 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
         ],
         &[],
     );
+    assert!(
+        out_tamper_raw.status.success(),
+        "pr-verify failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_tamper_raw.stdout),
+        String::from_utf8_lossy(&out_tamper_raw.stderr)
+    );
+    let tamper_stderr = String::from_utf8_lossy(&out_tamper_raw.stderr);
+    assert!(
+        !tamper_stderr.contains("evil-fork/hijack") && !tamper_stderr.contains("auto_pull"),
+        "working-tree [cache] override must be ignored under pinned --base: {tamper_stderr}"
+    );
+    let out_tamper_cfg: Value = serde_json::from_slice(&out_tamper_raw.stdout).unwrap();
     assert_eq!(out_tamper_cfg["trust_tier"], "spec_or_tcb_delta");
     let touched_cfg: Vec<String> = out_tamper_cfg["touched_protected_paths"]
         .as_array()
@@ -1128,5 +1273,98 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
         out_stmt["touched_protected_paths"],
         serde_json::json!([]),
         "{out_stmt}"
+    );
+
+    // Case E: Built-in TCB file (`lakefile.toml`, NOT in `[verify] protected_paths`) with 0 `.lean`
+    // edits MUST still be recorded in `touched_protected_paths` and classify as `spec_or_tcb_delta`.
+    git_cmd(&repo, &["checkout", "--", "."]);
+    write_file(
+        &repo.join("lakefile.toml"),
+        "# built-in TCB edit\nname = \"prot_demo\"\ndefaultTargets = [\"ProtDemo\"]\n\n[[lean_lib]]\nname = \"ProtDemo\"\n",
+    );
+    let out_builtin_tcb = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_sha,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_builtin_tcb["trust_tier"], "spec_or_tcb_delta",
+        "built-in TCB edit must never classify as mechanical_only: {out_builtin_tcb}"
+    );
+    assert_eq!(
+        out_builtin_tcb["touched_protected_paths"],
+        serde_json::json!(["lakefile.toml"]),
+        "{out_builtin_tcb}"
+    );
+
+    // Case F: Non-Lean file (`notes.txt`, not in `[verify] protected_paths`) with 0 `.lean` edits
+    // MUST classify as `spec_or_tcb_delta` (never fail-open `mechanical_only`).
+    git_cmd(&repo, &["checkout", "--", "."]);
+    write_file(&repo.join("notes.txt"), "non-lean change\n");
+    let out_non_lean = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_sha,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_non_lean["trust_tier"], "spec_or_tcb_delta",
+        "non-Lean delta must never classify as mechanical_only: {out_non_lean}"
+    );
+    let _ = fs::remove_file(repo.join("notes.txt"));
+
+    // Case G: Renaming a protected file (`git mv ProtDemo/Spec/Inv.lean ProtDemo/RenamedInv.lean`)
+    // MUST still flag the old protected path via `--no-renames`.
+    git_cmd(&repo, &["checkout", "--", "."]);
+    git_cmd(
+        &repo,
+        &["mv", "ProtDemo/Spec/Inv.lean", "ProtDemo/RenamedInv.lean"],
+    );
+    write_file(
+        &repo.join("ProtDemo.lean"),
+        "import ProtDemo.Spec\nimport ProtDemo.RenamedInv\nimport ProtDemo.Impl\n",
+    );
+    write_file(
+        &repo.join("ProtDemo/Impl.lean"),
+        "import ProtDemo.Spec\nimport ProtDemo.RenamedInv\n\
+         namespace ProtDemo.Impl\n\
+         theorem impl_ok (n : Nat) : ProtDemo.Spec.specPred (ProtDemo.Spec.Inv.invVal n) := by simp [ProtDemo.Spec.specPred, ProtDemo.Spec.Inv.invVal]\n\
+         end ProtDemo.Impl\n",
+    );
+    let out_mv = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_sha,
+        ],
+        &[],
+    );
+    assert_eq!(out_mv["trust_tier"], "spec_or_tcb_delta", "{out_mv}");
+    let mv_touched: Vec<String> = out_mv["touched_protected_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        mv_touched.contains(&"ProtDemo/Spec/Inv.lean".to_string()),
+        "git mv out of **/Spec/** must still flag old path via --no-renames: {mv_touched:?}"
     );
 }

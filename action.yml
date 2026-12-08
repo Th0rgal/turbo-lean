@@ -287,6 +287,9 @@ runs:
           fi
           turbo-lean --json cache pull "${PULL_ARGS[@]}" \
             || echo "::warning::turbo-lean cache pull skipped (no published cache pack yet or offline)"
+          if [ -n "${GITHUB_ENV:-}" ]; then
+            echo "TURBO_LEAN_NO_AUTO_PULL=1" >> "$GITHUB_ENV"
+          fi
         fi
         if [ -f "$PACK_DIR/cache.tlpack" ]; then
           if [ "$IMPORT_MODE" = "trusted" ] && [ "$TRUSTED_CACHE_WRITE" = "true" ]; then

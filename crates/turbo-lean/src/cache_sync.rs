@@ -576,14 +576,36 @@ fn is_lake_internal_path(rel_path: &str) -> bool {
     rel_path == ".lake" || rel_path.starts_with(".lake/") || rel_path.contains("/.lake/")
 }
 
-/// Evaluate `[verify] protected_paths` (read strictly from `--base`'s `turbo-lean.toml`) against
-/// all files touched between `--base` and the current working tree (tracked diffs + untracked files),
-/// and classify `trust_tier` as `"mechanical_only"` vs `"spec_or_tcb_delta"`.
+const BUILTIN_TCB_PROTECTED_PATHS: &[&str] = &[
+    "turbo-lean.toml",
+    "**/turbo-lean.toml",
+    "lean-toolchain",
+    "**/lean-toolchain",
+    "lakefile.lean",
+    "**/lakefile.lean",
+    "lakefile.toml",
+    "**/lakefile.toml",
+    "lake-manifest.json",
+    "**/lake-manifest.json",
+    ".github/**",
+];
+
+/// Evaluate built-in TCB protected paths plus `[verify] protected_paths` (read strictly from
+/// `--base`'s `turbo-lean.toml`) against all files touched between `--base` and the current
+/// working tree (tracked diffs with `--no-renames` + untracked files), and classify `trust_tier`
+/// as `"mechanical_only"` vs `"spec_or_tcb_delta"`.
+///
+/// `"mechanical_only"` is emitted ONLY when:
+/// 1. Zero touched files match built-in TCB globs or base-pinned `[verify] protected_paths`,
+/// 2. Zero interface drift or statement-edited theorems exist, AND
+/// 3. Every touched file maps to an audited `.lean` module in `audited_lean_files` (excluding
+///    `lakefile.lean`, excluded `.lean` files, out-of-scope paths, and non-`.lean` files).
 pub fn evaluate_pr_protected_paths(
     project_dir: &Path,
     base: &str,
     interface_drift: bool,
     statement_edited_theorems: &[String],
+    audited_lean_files: &BTreeMap<String, String>,
 ) -> Result<PrProtectedPathsEval> {
     anyhow::ensure!(!base.trim().is_empty() && !base.starts_with('-'), "Invalid `--base` ref `{base}`");
     let base_cfg_text = splitter::read_project_config(project_dir, Some(base))?;
@@ -643,22 +665,48 @@ pub fn evaluate_pr_protected_paths(
         .map(|p| normalize_rel_path(&p.to_string_lossy()))
         .filter(|s| !s.is_empty());
 
+    let audited_norm: HashSet<String> = audited_lean_files
+        .keys()
+        .map(|k| normalize_rel_path(k))
+        .filter(|k| !k.is_empty())
+        .collect();
+
     let mut touched_protected: BTreeSet<String> = BTreeSet::new();
+    let mut has_unaudited_or_non_lean_delta = false;
     for rel in &touched_set {
         let proj_rel = proj_prefix
             .as_deref()
             .and_then(|pfx| rel.strip_prefix(&format!("{pfx}/")));
-        let matched = verify_cfg.protected_paths.iter().any(|pat| {
+        let matched_builtin = BUILTIN_TCB_PROTECTED_PATHS.iter().any(|pat| {
             path_glob_match(pat, rel) || proj_rel.is_some_and(|pr| path_glob_match(pat, pr))
         });
-        if matched {
+        let matched_cfg = verify_cfg.protected_paths.iter().any(|pat| {
+            path_glob_match(pat, rel) || proj_rel.is_some_and(|pr| path_glob_match(pat, pr))
+        });
+        if matched_builtin || matched_cfg {
             touched_protected.insert(rel.clone());
+        }
+        let mapped_rel = match proj_prefix.as_deref() {
+            Some(pfx) => rel.strip_prefix(&format!("{pfx}/")),
+            None => Some(rel.as_str()),
+        };
+        let is_audited_lean = mapped_rel.is_some_and(|mr| {
+            mr.ends_with(".lean")
+                && !path_glob_match("lakefile.lean", mr)
+                && !path_glob_match("**/lakefile.lean", mr)
+                && audited_norm.contains(mr)
+        });
+        if !is_audited_lean {
+            has_unaudited_or_non_lean_delta = true;
         }
     }
 
     let touched_protected_paths: Vec<String> = touched_protected.into_iter().collect();
     let pinned_statements_changed = interface_drift || !statement_edited_theorems.is_empty();
-    let trust_tier = if touched_protected_paths.is_empty() && !pinned_statements_changed {
+    let trust_tier = if touched_protected_paths.is_empty()
+        && !pinned_statements_changed
+        && !has_unaudited_or_non_lean_delta
+    {
         TRUST_TIER_MECHANICAL_ONLY.to_string()
     } else {
         TRUST_TIER_SPEC_OR_TCB_DELTA.to_string()
@@ -1191,6 +1239,7 @@ fn download_via_gh_cli(
     tag: &str,
     asset_name: &str,
     dest: &Path,
+    max_bytes: u64,
 ) -> Result<DownloadOutcome> {
     validate_asset_name(asset_name)?;
     if let Some(parent) = dest.parent() {
@@ -1222,6 +1271,13 @@ fn download_via_gh_cli(
             return Ok(DownloadOutcome::NotFound);
         }
         anyhow::bail!("`gh release download` failed: {}", stderr.trim());
+    }
+    let meta = fs::metadata(dest)?;
+    if meta.len() > max_bytes {
+        let _ = fs::remove_file(dest);
+        anyhow::bail!(
+            "`{asset_name}` downloaded via `gh` exceeded maximum download limit ({max_bytes} bytes)"
+        );
     }
     let (bytes, sha256) = sha256_file(dest)?;
     Ok(DownloadOutcome::Ok { bytes, sha256 })
@@ -1266,7 +1322,9 @@ fn fetch_asset_with_transport(
             let url = github_release_download_url(repo, tag, asset_name);
             download_url_anonymous_to_file(&url, dest, max_bytes, 10, 120, true)
         }
-        PullTransport::GhCli => download_via_gh_cli(project_dir, repo, tag, asset_name, dest),
+        PullTransport::GhCli => {
+            download_via_gh_cli(project_dir, repo, tag, asset_name, dest, max_bytes)
+        }
         PullTransport::GithubApi => {
             let tok = read_github_token()
                 .ok_or_else(|| anyhow::anyhow!("No GITHUB_TOKEN/GH_TOKEN available"))?;
@@ -1541,7 +1599,13 @@ pub fn hydrate_lake_build_from_cas(
     if crate::lake_build::worktree_auto_link_disabled(&canon_dir) {
         return summary;
     }
-    for guard_dir in [canon_dir.join(".lake"), canon_dir.join(".lake/build")] {
+    for guard_dir in [
+        canon_dir.join(".lake"),
+        canon_dir.join(".lake/build"),
+        canon_dir.join(".lake/build/lib"),
+        canon_dir.join(".lake/build/lib/lean"),
+        canon_dir.join(".lake/build/ir"),
+    ] {
         if fs::symlink_metadata(&guard_dir).is_ok_and(|m| m.file_type().is_symlink()) {
             return summary;
         }
@@ -1582,15 +1646,48 @@ pub fn hydrate_lake_build_from_cas(
     let mut dep_meta: HashMap<String, String> = HashMap::new();
     let mut csimp_obs: BTreeMap<String, crate::kernel::CompiledModuleCsimpObservation> =
         BTreeMap::new();
+    let mut tainted_elab_host_effect_mods: HashSet<String> = HashSet::new();
 
     for mod_name in &dag.topological_order {
         let Some(node) = dag.nodes.get(mod_name) else {
             continue;
         };
+        let dep_tainted = node
+            .expected_all_deps
+            .iter()
+            .any(|d| tainted_elab_host_effect_mods.contains(d));
+        let node_has_elab_host_effects = dep_tainted
+            || fs::read_to_string(&node.src_path)
+                .map(|src| {
+                    crate::module_builder::node_source_has_disallowed_elab_host_effects(
+                        &cfg, node, &src,
+                    )
+                })
+                .unwrap_or(true);
+        if node_has_elab_host_effects {
+            tainted_elab_host_effect_mods.insert(mod_name.clone());
+        }
         let is_ro = !node.pkg_root.starts_with(&canon_dir)
             || crate::lake_build::worktree_auto_link_disabled(&node.pkg_root);
         let already_on_disk = node.olean_path.is_file() && node.ilean_path.is_file();
-        if !is_ro && !already_on_disk {
+        let has_symlink_ancestor = |p: &Path, root: &Path| -> bool {
+            let mut cur = p.parent();
+            while let Some(dir) = cur {
+                if fs::symlink_metadata(dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return true;
+                }
+                if dir == root {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            false
+        };
+        if !is_ro
+            && !already_on_disk
+            && !node_has_elab_host_effects
+            && !has_symlink_ancestor(&node.olean_path, &canon_dir)
+        {
             let (vis_map, is_mod_map) =
                 crate::module_builder::compute_node_dep_visibility_map(&cfg, &dag, node);
             let ext_map: HashMap<&str, &Path> = node
@@ -1760,19 +1857,27 @@ pub fn hydrate_lake_build_from_cas(
 struct TempStageDir(PathBuf);
 impl TempStageDir {
     fn new(prefix: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join(format!(
-            "turbo_cache_{}_{}_{}",
-            prefix,
-            std::process::id(),
-            pack::next_tmp_id()
-        ));
-        fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        let base = std::env::temp_dir();
+        for _ in 0..64 {
+            let dir = base.join(format!(
+                "turbo_cache_{}_{}_{}",
+                prefix,
+                std::process::id(),
+                pack::next_tmp_id()
+            ));
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        Ok(Self(dir))
+        anyhow::bail!("Failed to create exclusive temporary staging directory after 64 attempts")
     }
     fn path(&self) -> &Path {
         &self.0
@@ -1815,7 +1920,14 @@ fn fetch_existing_release_assets_and_latest(
 
     let prev_latest = if existing_assets.iter().any(|a| a == "latest.json") {
         let prev_path = stage.join("prev_latest.json");
-        match download_via_gh_cli(project_dir, repo, tag, "latest.json", &prev_path) {
+        match download_via_gh_cli(
+            project_dir,
+            repo,
+            tag,
+            "latest.json",
+            &prev_path,
+            MAX_INDEX_BYTES,
+        ) {
             Ok(DownloadOutcome::Ok { .. }) => fs::read(&prev_path)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<CacheLatestIndex>(&b).ok()),
@@ -2117,6 +2229,23 @@ pub fn run_cache_pull(
                 let idx: CacheLatestIndex = serde_json::from_slice(&bytes).with_context(|| {
                     format!("Malformed `latest.json` downloaded via {}", tr.as_str())
                 })?;
+                if idx.schema != CACHE_MANIFEST_SCHEMA {
+                    transport_errors.push(format!(
+                        "{}: unsupported latest.json schema {}",
+                        tr.as_str(),
+                        idx.schema
+                    ));
+                    continue;
+                }
+                if !idx.repo.eq_ignore_ascii_case(&repo) || idx.tag != tag {
+                    transport_errors.push(format!(
+                        "{}: latest.json target mismatch (`{}@{}` != `{repo}@{tag}`)",
+                        tr.as_str(),
+                        idx.repo,
+                        idx.tag
+                    ));
+                    continue;
+                }
                 fetched_latest = Some((*tr, idx));
                 break;
             }
@@ -2421,8 +2550,22 @@ pub fn maybe_auto_pull_on_cold_build(
     if !cfg.auto_pull {
         return;
     }
-    let trust_domain = if is_untrusted {
-        "untrusted:ci"
+    let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let pinned_repo_trusted = if config_rev.is_some() && !is_untrusted && !has_env_pubkey {
+        cfg.repo.is_some()
+            || git_stdout_trimmed_with_policy(
+                project_dir,
+                &["remote", "get-url", "upstream"],
+                true,
+            )
+            .is_ok()
+    } else {
+        true
+    };
+    let trust_domain = if is_untrusted || !pinned_repo_trusted {
+        "untrusted"
     } else {
         "trusted"
     };

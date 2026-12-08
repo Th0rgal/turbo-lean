@@ -15263,6 +15263,7 @@ pub fn run_pr_verify_command(
         &base,
         classification.interface_drift,
         &classification.statement_edited_theorems,
+        &classification.per_file_interfaces,
     )?;
     let receipt_elapsed_ms = t0.elapsed().as_millis() as u64;
     ver_receipt.bind_trust_tier(
