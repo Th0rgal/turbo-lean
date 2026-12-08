@@ -896,6 +896,7 @@ pub(crate) fn stat_lean_files_parallel(paths: &[PathBuf]) -> Vec<Option<(String,
     })
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_header_imports(src: &str) -> Vec<String> {
     crate::module_builder::parse_header_imports(src)
 }

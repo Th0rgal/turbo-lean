@@ -4049,6 +4049,8 @@ struct ScannedOleanModule {
     olean_hash: String,
     olean_mtime_ns: i128,
     deps: Vec<String>,
+    import_specs: Vec<crate::module_builder::ParsedImport>,
+    is_module: bool,
     lean_source_path: Option<PathBuf>,
 }
 
@@ -4106,6 +4108,9 @@ fn scan_worktree_modules_and_sources(
                 }
             }
             let lean_source_path = module_name_to_lean_path(&mod_name, src_roots);
+            let (import_specs, is_module) = olean_entry
+                .parsed_imports
+                .unwrap_or_else(|| (Vec::new(), false));
             modules.insert(
                 mod_name,
                 ScannedOleanModule {
@@ -4113,6 +4118,8 @@ fn scan_worktree_modules_and_sources(
                     olean_hash,
                     olean_mtime_ns,
                     deps: olean_entry.deps.unwrap_or_default(),
+                    import_specs,
+                    is_module,
                     lean_source_path,
                 },
             );
@@ -4184,12 +4191,25 @@ fn minimal_root_imports_csv(
         // `line.trimAscii` would strip along with the leading `\t`).
         return "Init".to_string();
     }
+    let all_base_are_export_modules = base_modules.iter().all(|m| {
+        all_modules.get(m).is_some_and(|info| {
+            info.is_module && info.import_specs.iter().all(|s| !s.import_all)
+        })
+    });
     let mut imported_by_base = std::collections::HashSet::new();
     for m in base_modules {
         if let Some(info) = all_modules.get(m) {
-            for dep in &info.deps {
-                if base_modules.contains(dep) {
-                    imported_by_base.insert(dep.as_str());
+            if all_base_are_export_modules {
+                for spec in &info.import_specs {
+                    if spec.is_exported && !spec.is_meta && base_modules.contains(&spec.module) {
+                        imported_by_base.insert(spec.module.as_str());
+                    }
+                }
+            } else {
+                for dep in &info.deps {
+                    if base_modules.contains(dep) {
+                        imported_by_base.insert(dep.as_str());
+                    }
                 }
             }
         }
@@ -4203,7 +4223,17 @@ fn minimal_root_imports_csv(
         roots = base_modules.iter().cloned().collect();
     }
     roots.sort();
-    coalesce_proofkit_imports(&roots.join(","), effective_lean_path)
+    if all_base_are_export_modules {
+        let mut entries = vec![
+            "__MODULE__".to_string(),
+            "p@Init".to_string(),
+            "pm@Init".to_string(),
+        ];
+        entries.extend(roots.into_iter().map(|r| format!("p@{r}")));
+        entries.join(",")
+    } else {
+        coalesce_proofkit_imports(&roots.join(","), effective_lean_path)
+    }
 }
 
 fn compute_delta_hashes(
@@ -6010,9 +6040,23 @@ fn cow_pool_check_impl(
         canon_wt.display().to_string(),
     );
 
+    let base_is_export_module = base_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__");
+    let target_is_export_only_module = raw_imports_csv
+        .split(',')
+        .any(|s| s.trim() == "__MODULE__")
+        && raw_imports_csv
+            .split(',')
+            .filter_map(parse_zygote_import_entry)
+            .all(|(m, is_pub, _, imp_all)| {
+                !imp_all && (is_pub || !base_module_hashes.contains_key(&m))
+            });
+    let cow_visibility_compatible = !base_is_export_module || target_is_export_only_module;
     let can_use_cow_fork = cfg!(target_os = "linux")
         && delta_imports.is_empty()
         && !uses_prelude
+        && cow_visibility_compatible
         && base_entry_opt.is_some();
 
     let (mut reply, used_cow_fork) = if can_use_cow_fork {

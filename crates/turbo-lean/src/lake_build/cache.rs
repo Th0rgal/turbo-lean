@@ -849,6 +849,300 @@ pub(super) fn closure_self_stats_valid(
             })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn compute_module_imported_olean_interface_hashes(
+    root_hdr: &crate::module_builder::HeaderInfo,
+    project_dir: &Path,
+    search_dirs: &[PathBuf],
+    resolved_tc: &Option<(PathBuf, String)>,
+    lake_inputs_tag: Option<String>,
+    stat_memo: &mut HashMap<PathBuf, Option<crate::zygote::OleanFileStatSig>>,
+) -> Vec<String> {
+    if root_hdr.import_specs.is_empty() {
+        return lake_inputs_tag.into_iter().collect();
+    }
+    if search_dirs.is_empty() && project_dir.as_os_str().is_empty() {
+        return lake_inputs_tag.into_iter().collect();
+    }
+    let stat_of = |p: &Path,
+                   sm: &mut HashMap<PathBuf, Option<crate::zygote::OleanFileStatSig>>|
+     -> Option<crate::zygote::OleanFileStatSig> {
+        if let Some(&st) = sm.get(p) {
+            st
+        } else {
+            let st = crate::module_builder::path_olean_stat_sig(p);
+            sm.insert(p.to_path_buf(), st);
+            st
+        }
+    };
+    let search_refs: Vec<&Path> = search_dirs.iter().map(PathBuf::as_path).collect();
+    let tc_ref = resolved_tc.as_ref().map(|(tc_lib, _)| tc_lib.as_path());
+    let tc_gh_ref = resolved_tc.as_ref().map(|(_, gh)| gh.as_str());
+    let mut tc_builtin_memo: HashMap<String, bool> = HashMap::new();
+    let mut resolve_mod_some_memo: HashMap<String, bool> = HashMap::new();
+    let mut is_tc_builtin_cached = |m: &str| -> bool {
+        if let Some(&v) = tc_builtin_memo.get(m) {
+            return v;
+        }
+        let v = crate::zygote::is_resolved_toolchain_builtin_with_githash(
+            &search_refs,
+            m,
+            tc_ref,
+            tc_gh_ref,
+        );
+        tc_builtin_memo.insert(m.to_string(), v);
+        v
+    };
+    let mut is_closure_mod_some_cached = |m: &str| -> bool {
+        if let Some(&v) = resolve_mod_some_memo.get(m) {
+            return v;
+        }
+        let v = crate::zygote::resolve_closure_module_with_githash(
+            &search_refs,
+            m,
+            tc_ref,
+            tc_gh_ref,
+        )
+        .is_some();
+        resolve_mod_some_memo.insert(m.to_string(), v);
+        v
+    };
+
+    let mut stack: Vec<(String, bool, bool)> = root_hdr
+        .import_specs
+        .iter()
+        .map(|s| (s.module.clone(), s.import_all, s.is_meta))
+        .collect();
+    let mut vis_state: HashMap<String, (bool, bool)> = HashMap::new();
+    let mut entries_by_mod: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+
+    while let Some((cur_mod, req_all, req_meta)) = stack.pop() {
+        let rel_slash = crate::module_builder::module_name_to_rel_slash(&cur_mod);
+        let rel_olean = format!("{}.olean", rel_slash);
+        let sub_lean_opt = resolve_project_lean_source(project_dir, &rel_slash);
+
+        let pkg = rel_slash.split('/').next().unwrap_or_default();
+        let pkg_olean = format!("{}.olean", pkg);
+        let mut owner_root: Option<&Path> = None;
+        for dir in search_dirs {
+            let pkg_dir = dir.join(pkg);
+            let pkg_olean_path = dir.join(&pkg_olean);
+            let st_pkg_olean = stat_of(&pkg_olean_path, stat_memo);
+            if pkg_dir.is_dir() || st_pkg_olean.is_some() || pkg_olean_path.exists() {
+                owner_root = Some(dir.as_path());
+                break;
+            }
+        }
+        if is_tc_builtin_cached(&cur_mod)
+            && owner_root.is_none_or(|d| crate::zygote::is_toolchain_dir_match(d, tc_ref))
+        {
+            owner_root = None;
+        }
+        if owner_root.is_none() && sub_lean_opt.is_none() && is_tc_builtin_cached(&cur_mod) {
+            continue;
+        }
+
+        let src_info: Option<(String, String, crate::module_builder::HeaderInfo)> =
+            sub_lean_opt.as_deref().and_then(|lp| {
+                if let Ok(an) = crate::module_builder::load_source_analysis_cached(lp) {
+                    let b3 = blake3::Hash::from(an.blake3).to_hex().to_string();
+                    let pub_dig = if !an.public_export_digest.is_empty() {
+                        an.public_export_digest.clone()
+                    } else if let Ok(raw) = fs::read_to_string(lp) {
+                        crate::module_builder::compute_module_source_split_digests(
+                            &raw,
+                            &an.header,
+                            &b3,
+                        )
+                        .0
+                    } else {
+                        b3.clone()
+                    };
+                    Some((b3, pub_dig, an.header.clone()))
+                } else {
+                    let raw = fs::read_to_string(lp).ok()?;
+                    let b3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
+                    let hdr = crate::module_builder::parse_header_info(&raw);
+                    let (pub_dig, _) = crate::module_builder::compute_module_source_split_digests(
+                        &raw, &hdr, &b3,
+                    );
+                    Some((b3, pub_dig, hdr))
+                }
+            });
+
+        let cand_opt: Option<PathBuf> = owner_root.and_then(|dir| {
+            let cand = dir.join(&rel_olean);
+            stat_of(&cand, stat_memo).map(|_| cand)
+        });
+        let olean_bin_info = cand_opt
+            .as_deref()
+            .and_then(|c| crate::module_builder::read_olean_binary_imports_cached(c).ok());
+
+        let dep_is_mod = match (&olean_bin_info, &src_info) {
+            (Some((_, olean_mod)), Some((_, _, hdr))) => {
+                *olean_mod && hdr.is_module && hdr.header_error.is_none()
+            }
+            (Some((_, olean_mod)), None) => *olean_mod,
+            (None, Some((_, _, hdr))) => hdr.is_module && hdr.header_error.is_none(),
+            (None, None) => false,
+        };
+        let mut eff_all = !dep_is_mod || req_all;
+        let mut eff_meta = req_meta;
+        if let Some(&(prev_all, prev_meta)) = vis_state.get(&cur_mod) {
+            if (!eff_all || prev_all) && (!eff_meta || prev_meta) {
+                continue;
+            }
+            eff_all |= prev_all;
+            eff_meta |= prev_meta;
+        }
+        vis_state.insert(cur_mod.clone(), (eff_all, eff_meta));
+
+        let mut self_entries = Vec::new();
+        if !eff_all {
+            let export_od = cand_opt.as_deref().and_then(|c| {
+                crate::module_builder::compute_dep_export_olean_digest_with_policy(c, true).ok()
+            });
+            match (export_od, &src_info) {
+                (Some(od), Some((_, pub_sd, hdr))) => {
+                    if hdr.header_error.is_some() {
+                        self_entries.push(format!("{}:invalid_header", cur_mod));
+                    }
+                    self_entries.push(format!("{}:exp={}:pubsrc={}", cur_mod, od, pub_sd));
+                }
+                (Some(od), None) => {
+                    self_entries.push(format!("{}:exp={}", cur_mod, od));
+                }
+                (None, Some((_, pub_sd, hdr))) => {
+                    if hdr.header_error.is_some() {
+                        self_entries.push(format!("{}:invalid_header", cur_mod));
+                    }
+                    if !search_dirs.is_empty() {
+                        self_entries.push(format!("{}:unbuilt:pubsrc={}", cur_mod, pub_sd));
+                    }
+                }
+                (None, None) if !search_dirs.is_empty() && !is_tc_builtin_cached(&cur_mod) => {
+                    self_entries.push(format!("{}:missing", cur_mod));
+                }
+                _ => {}
+            }
+            if let Some((ref specs, _)) = olean_bin_info {
+                for sub in specs {
+                    if sub.module == cur_mod || !is_closure_mod_some_cached(&sub.module) {
+                        continue;
+                    }
+                    let reachable = sub.is_exported;
+                    let c_meta = eff_meta || (reachable && sub.is_meta);
+                    if reachable || c_meta {
+                        stack.push((sub.module.clone(), false, c_meta));
+                    }
+                }
+            }
+            if let Some((_, _, ref hdr)) = src_info {
+                if hdr.header_error.is_none() {
+                    for sub in &hdr.import_specs {
+                        if sub.module == cur_mod {
+                            continue;
+                        }
+                        let reachable = sub.is_exported;
+                        let c_meta = eff_meta || (reachable && sub.is_meta);
+                        if reachable || c_meta {
+                            stack.push((sub.module.clone(), false, c_meta));
+                        }
+                    }
+                }
+            }
+        } else {
+            let full_res = cand_opt.as_deref().and_then(|cand| {
+                let comp_paths = single_olean_companion_paths(cand);
+                let cur_stats = [
+                    stat_of(cand, stat_memo),
+                    stat_of(&comp_paths[0], stat_memo),
+                    stat_of(&comp_paths[1], stat_memo),
+                    stat_of(&comp_paths[2], stat_memo),
+                    stat_of(&comp_paths[3], stat_memo),
+                    stat_of(&comp_paths[4], stat_memo),
+                ];
+                let companions_valid = comp_paths
+                    .iter()
+                    .zip(cur_stats[1..].iter().copied())
+                    .all(|(cp, cst)| cst.is_some() || !cp.exists());
+                companions_valid
+                    .then(|| {
+                        compute_single_olean_digest_and_imports_with_stats(
+                            cand,
+                            &comp_paths,
+                            cur_stats,
+                        )
+                    })
+                    .flatten()
+            });
+            match (full_res, &src_info) {
+                (Some((od, olean_sub_mods, _)), Some((raw_sd, _, hdr))) => {
+                    self_entries.push(format!("{}:{}:src={}", cur_mod, od, raw_sd));
+                    if hdr.header_error.is_some() {
+                        self_entries.push(format!("{}:invalid_header", cur_mod));
+                    }
+                    for sub_mod in olean_sub_mods {
+                        if is_closure_mod_some_cached(&sub_mod) {
+                            stack.push((sub_mod, false, eff_meta));
+                        }
+                    }
+                }
+                (Some((od, olean_sub_mods, _)), None) => {
+                    self_entries.push(format!("{}:{}", cur_mod, od));
+                    for sub_mod in olean_sub_mods {
+                        if is_closure_mod_some_cached(&sub_mod) {
+                            stack.push((sub_mod, false, eff_meta));
+                        }
+                    }
+                }
+                (None, Some((raw_sd, _, hdr))) => {
+                    if !search_dirs.is_empty() {
+                        self_entries.push(format!("{}:unbuilt:src={}", cur_mod, raw_sd));
+                    }
+                    if hdr.header_error.is_some() {
+                        self_entries.push(format!("{}:invalid_header", cur_mod));
+                    }
+                }
+                (None, None) if !search_dirs.is_empty() && !is_tc_builtin_cached(&cur_mod) => {
+                    self_entries.push(format!("{}:missing", cur_mod));
+                }
+                _ => {}
+            }
+            if let Some((ref specs, _)) = olean_bin_info {
+                for sub in specs {
+                    if sub.module != cur_mod && is_closure_mod_some_cached(&sub.module) {
+                        stack.push((sub.module.clone(), sub.import_all, eff_meta || sub.is_meta));
+                    }
+                }
+            }
+            if let Some((_, _, ref hdr)) = src_info {
+                if hdr.header_error.is_none() {
+                    for sub in &hdr.import_specs {
+                        if sub.module != cur_mod {
+                            stack.push((
+                                sub.module.clone(),
+                                sub.import_all,
+                                eff_meta || sub.is_meta,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        entries_by_mod.insert(cur_mod, self_entries);
+    }
+
+    let mut out: Vec<String> = entries_by_mod.into_values().flatten().collect();
+    if let Some(tag) = lake_inputs_tag {
+        out.push(tag);
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     src: &str,
@@ -860,7 +1154,18 @@ pub(super) fn compute_imported_olean_interface_hashes_with_precomputed_env(
     stat_memo: &mut HashMap<PathBuf, Option<crate::zygote::OleanFileStatSig>>,
     valid_closures: &mut HashSet<(PathBuf, String, String)>,
 ) -> Vec<String> {
-    let mut worklist = parse_header_imports(src);
+    let root_hdr = crate::module_builder::parse_header_info(src);
+    if root_hdr.is_module && root_hdr.header_error.is_none() {
+        return compute_module_imported_olean_interface_hashes(
+            &root_hdr,
+            project_dir,
+            search_dirs,
+            resolved_tc,
+            lake_inputs_tag,
+            stat_memo,
+        );
+    }
+    let mut worklist = root_hdr.imports;
     if worklist.is_empty() {
         return lake_inputs_tag.into_iter().collect();
     }

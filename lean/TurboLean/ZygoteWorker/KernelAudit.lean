@@ -241,6 +241,13 @@ def collectImportedAxiomsTarjan (env : Environment)
   let edgesOf (c : Name) : Bool × Array Name :=
     match env.constants.map₁[c]? with
     | none => (false, #[])
+    | some (.axiomInfo v) =>
+      let exportedAxs : Array Name :=
+        Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+      if exportedAxs.contains c then
+        (true, v.type.getUsedConstants ++ exportedAxs)
+      else
+        (false, v.type.getUsedConstants ++ exportedAxs)
     | some cinfo => constAxiomEdges cinfo false
   collectAxiomsTarjan edgesOf initMemo roots
 

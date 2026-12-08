@@ -231,6 +231,7 @@ pub(super) struct CachedFileDigest {
     /// callers that incorporate the digest into a closure label.
     pub(super) hash: blake3::Hash,
     pub(super) deps: Option<Vec<String>>,
+    pub(super) parsed_imports: Option<(Vec<crate::module_builder::ParsedImport>, bool)>,
 }
 
 pub(super) type FileDigestKey = (PathBuf, u64, u64);
@@ -248,6 +249,7 @@ pub(super) struct FileRead {
     pub(super) hash: String,
     /// Direct imports parsed from the same bytes (`.olean` only; `None` if unparseable).
     pub(super) deps: Option<Vec<String>>,
+    pub(super) parsed_imports: Option<(Vec<crate::module_builder::ParsedImport>, bool)>,
     /// `fstat` was identical before and after the read.
     pub(super) stable: bool,
 }
@@ -294,6 +296,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
                     sig: pre,
                     hash: hit.hash.to_hex().to_string(),
                     deps: hit.deps,
+                    parsed_imports: hit.parsed_imports,
                     stable: true,
                 }));
             }
@@ -306,10 +309,12 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
     run_digest_test_hook("file_digest_after_read");
     let post = OleanFileStatSig::from_meta(&file.metadata().map_err(drop)?);
     let hash = blake3::hash(&bytes);
-    let deps = parse_deps
+    let parsed_imports = parse_deps
         .then(|| crate::module_builder::parse_olean_binary_imports(&bytes))
-        .flatten()
-        .map(|(imps, _)| imps.into_iter().map(|i| i.module).collect::<Vec<String>>());
+        .flatten();
+    let deps = parsed_imports
+        .as_ref()
+        .map(|(imps, _)| imps.iter().map(|i| i.module.clone()).collect::<Vec<String>>());
     let stable = post == pre;
     if stable
         && (!is_olean || deps.is_some())
@@ -327,6 +332,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
                     sig: pre,
                     hash,
                     deps: deps.clone(),
+                    parsed_imports: parsed_imports.clone(),
                 },
             );
         }
@@ -336,6 +342,7 @@ pub(super) fn read_file_digest_opts(path: &Path, need_olean_deps: bool) -> Resul
         sig: pre,
         hash: hash.to_hex().to_string(),
         deps,
+        parsed_imports,
         stable,
     }))
 }
@@ -363,9 +370,18 @@ pub(crate) struct OleanEntryDigest {
     /// Per file (`.olean`, then `olean_companion_paths` order), the BLAKE3 of its bytes.
     pub(crate) hashes: [Option<String>; 6],
     pub(super) deps: Option<Vec<String>>,
+    pub(super) parsed_imports: Option<(Vec<crate::module_builder::ParsedImport>, bool)>,
+    pub(super) export_only: bool,
 }
 
 pub(super) fn digest_olean_path_entry(olean_path: &Path) -> OleanEntryDigest {
+    digest_olean_path_entry_tiered(olean_path, false)
+}
+
+pub(super) fn digest_olean_path_entry_tiered(
+    olean_path: &Path,
+    request_export_only: bool,
+) -> OleanEntryDigest {
     let mut bytes = Vec::with_capacity(512);
     bytes.extend_from_slice(olean_path.to_string_lossy().as_bytes());
     bytes.push(b':');
@@ -378,8 +394,12 @@ pub(super) fn digest_olean_path_entry(olean_path: &Path) -> OleanEntryDigest {
             stats,
             hashes,
             deps: None,
+            parsed_imports: None,
+            export_only: false,
         };
     };
+    let dep_is_mod = main.parsed_imports.as_ref().is_some_and(|(_, m)| *m);
+    let export_only = request_export_only && dep_is_mod;
     stats[0] = Some(main.sig);
     hashes[0] = Some(main.hash.clone());
     bytes.extend_from_slice(main.hash.as_bytes());
@@ -388,6 +408,13 @@ pub(super) fn digest_olean_path_entry(olean_path: &Path) -> OleanEntryDigest {
         bytes.push(b'|');
         bytes.extend_from_slice(tag.as_bytes());
         bytes.push(b':');
+        if export_only && idx < 3 {
+            // Export-only `module` import (`__MODULE__` without `import all`): `.olean.server`,
+            // `.olean.private`, and `.ilean` are intentionally elided so private proof/body edits
+            // never mutate closure digests or evict warm Zygote / CoW pool environments.
+            bytes.extend_from_slice(b"elided");
+            continue;
+        }
         match read_file_digest(comp) {
             Ok(Some(r)) => {
                 stats[idx + 1] = Some(r.sig);
@@ -408,6 +435,8 @@ pub(super) fn digest_olean_path_entry(olean_path: &Path) -> OleanEntryDigest {
         stats,
         hashes,
         deps: main.deps.filter(|_| stable),
+        parsed_imports: main.parsed_imports.filter(|_| stable),
+        export_only,
     }
 }
 
@@ -805,7 +834,7 @@ pub(crate) fn wall_clock_ns() -> i128 {
 /// invariants remain intact.
 #[derive(Default)]
 pub(crate) struct EpochAuditClosure {
-    verified_entries: std::collections::HashMap<(String, PathBuf), (OleanEntryDigest, i128)>,
+    verified_entries: std::collections::HashMap<(String, PathBuf, bool), (OleanEntryDigest, i128)>,
     verified_blobs: std::collections::HashMap<String, (PathBuf, OleanFileStatSig, i128)>,
     blob_dir_fence: Option<i128>,
 }
@@ -836,6 +865,9 @@ fn stat_olean_entry_matches(olean_path: &Path, entry: &OleanEntryDigest, fence: 
         return false;
     }
     for (idx, (_, comp)) in olean_companion_paths(olean_path).iter().enumerate() {
+        if entry.export_only && idx < 3 {
+            continue;
+        }
         if !check_slot(comp, entry.stats[idx + 1]) {
             return false;
         }
@@ -874,48 +906,141 @@ impl ClosureSnapshot {
         let tc_ref = canon_tc.as_deref().or(toolchain_lib);
         let search_dirs = split_lean_path(lean_path);
         let use_epoch = epoch.is_some() && !has_active_digest_test_hook();
-        let mut worklist: Vec<String> = imports_csv
-            .split(',')
-            .filter_map(|m| parse_zygote_import_entry(m).map(|e| e.0))
-            .collect();
+        let root_is_module = imports_csv.split(',').any(|m| m.trim() == "__MODULE__");
         let mut entries = std::collections::BTreeMap::new();
         let mut reused_mods: std::collections::HashMap<String, i128> =
             std::collections::HashMap::new();
         let mut complete = true;
-        while let Some(mod_name) = worklist.pop() {
-            if entries.contains_key(&mod_name) {
-                continue;
-            }
-            let entry = resolve_closure_module(&search_dirs, &mod_name, tc_ref).map(|olean_path| {
-                let cached = if use_epoch {
-                    epoch.as_deref().and_then(|ep| {
-                        ep.verified_entries
-                            .get(&(mod_name.clone(), olean_path.clone()))
-                            .and_then(|(cached_entry, fence)| {
-                                (cached_entry.deps.is_some()
-                                    && stat_olean_entry_matches(&olean_path, cached_entry, *fence))
-                                .then(|| (cached_entry.clone(), *fence))
-                            })
-                    })
-                } else {
-                    None
-                };
-                let e = match cached {
-                    Some((cached_entry, fence)) => {
-                        reused_mods.insert(mod_name.clone(), fence);
-                        cached_entry
-                    }
-                    None => digest_olean_path_entry(&olean_path),
-                };
-                match &e.deps {
-                    Some(sub) => worklist.extend(sub.iter().cloned()),
-                    None => complete = false,
+        if !root_is_module {
+            let mut worklist: Vec<String> = imports_csv
+                .split(',')
+                .filter_map(|m| parse_zygote_import_entry(m).map(|e| e.0))
+                .collect();
+            while let Some(mod_name) = worklist.pop() {
+                if entries.contains_key(&mod_name) {
+                    continue;
                 }
-                (olean_path, e)
-            });
-            complete &=
-                entry.is_some() || is_resolved_toolchain_builtin(&search_dirs, &mod_name, tc_ref);
-            entries.insert(mod_name, entry);
+                let entry =
+                    resolve_closure_module(&search_dirs, &mod_name, tc_ref).map(|olean_path| {
+                        let cached = if use_epoch {
+                            epoch.as_deref().and_then(|ep| {
+                                ep.verified_entries
+                                    .get(&(mod_name.clone(), olean_path.clone(), false))
+                                    .and_then(|(cached_entry, fence)| {
+                                        (cached_entry.deps.is_some()
+                                            && stat_olean_entry_matches(
+                                                &olean_path,
+                                                cached_entry,
+                                                *fence,
+                                            ))
+                                        .then(|| (cached_entry.clone(), *fence))
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        let e = match cached {
+                            Some((cached_entry, fence)) => {
+                                reused_mods.insert(mod_name.clone(), fence);
+                                cached_entry
+                            }
+                            None => digest_olean_path_entry_tiered(&olean_path, false),
+                        };
+                        match &e.deps {
+                            Some(sub) => worklist.extend(sub.iter().cloned()),
+                            None => complete = false,
+                        }
+                        (olean_path, e)
+                    });
+                complete &= entry.is_some()
+                    || is_resolved_toolchain_builtin(&search_dirs, &mod_name, tc_ref);
+                entries.insert(mod_name, entry);
+            }
+        } else {
+            let mut worklist: Vec<(String, bool, bool)> = imports_csv
+                .split(',')
+                .filter_map(|m| {
+                    parse_zygote_import_entry(m)
+                        .map(|(name, _, is_meta, imp_all)| (name, imp_all, is_meta))
+                })
+                .collect();
+            let mut vis_state: std::collections::HashMap<String, (bool, bool)> =
+                std::collections::HashMap::new();
+            while let Some((mod_name, req_all, req_meta)) = worklist.pop() {
+                let mut eff_all = req_all;
+                let mut eff_meta = req_meta;
+                if let Some(&(prev_all, prev_meta)) = vis_state.get(&mod_name) {
+                    if (!eff_all || prev_all)
+                        && (!eff_meta || prev_meta)
+                        && entries.contains_key(&mod_name)
+                    {
+                        continue;
+                    }
+                    eff_all |= prev_all;
+                    eff_meta |= prev_meta;
+                }
+                vis_state.insert(mod_name.clone(), (eff_all, eff_meta));
+                reused_mods.remove(&mod_name);
+                let want_export_only = !eff_all;
+                let entry =
+                    resolve_closure_module(&search_dirs, &mod_name, tc_ref).map(|olean_path| {
+                        let cached = if use_epoch {
+                            epoch.as_deref().and_then(|ep| {
+                                ep.verified_entries
+                                    .get(&(mod_name.clone(), olean_path.clone(), want_export_only))
+                                    .and_then(|(cached_entry, fence)| {
+                                        (cached_entry.deps.is_some()
+                                            && stat_olean_entry_matches(
+                                                &olean_path,
+                                                cached_entry,
+                                                *fence,
+                                            ))
+                                        .then(|| (cached_entry.clone(), *fence))
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+                        let e = match cached {
+                            Some((cached_entry, fence)) => {
+                                reused_mods.insert(mod_name.clone(), fence);
+                                cached_entry
+                            }
+                            None => digest_olean_path_entry_tiered(&olean_path, want_export_only),
+                        };
+                        match &e.parsed_imports {
+                            Some((specs, _)) => {
+                                if e.export_only {
+                                    for sub in specs {
+                                        if sub.module == mod_name {
+                                            continue;
+                                        }
+                                        let reachable = sub.is_exported;
+                                        let c_meta = eff_meta || (reachable && sub.is_meta);
+                                        if reachable || c_meta {
+                                            worklist.push((sub.module.clone(), false, c_meta));
+                                        }
+                                    }
+                                } else {
+                                    for sub in specs {
+                                        if sub.module != mod_name {
+                                            worklist.push((
+                                                sub.module.clone(),
+                                                sub.import_all,
+                                                eff_meta || sub.is_meta,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            None => complete = false,
+                        }
+                        (olean_path, e)
+                    });
+                complete &= entry.is_some()
+                    || is_resolved_toolchain_builtin(&search_dirs, &mod_name, tc_ref);
+                entries.insert(mod_name, entry);
+            }
         }
 
         // Per device, a fence strictly newer than every recorded `ctime`: `ctime` comes from a
@@ -968,7 +1093,7 @@ impl ClosureSnapshot {
                     let still_same = if let Some(&cached_fence) = reused_mods.get(mod_name) {
                         stat_olean_entry_matches(olean_path, e, cached_fence)
                     } else {
-                        digest_olean_path_entry(olean_path) == *e
+                        digest_olean_path_entry_tiered(olean_path, e.export_only) == *e
                     };
                     complete &= still_same;
                 }
@@ -1010,7 +1135,7 @@ impl ClosureSnapshot {
                                 .min()
                                 .unwrap_or(dev_fence);
                             ep.verified_entries.insert(
-                                (mod_name.clone(), olean_path.clone()),
+                                (mod_name.clone(), olean_path.clone(), e.export_only),
                                 (e.clone(), min_fence),
                             );
                         }
@@ -1105,9 +1230,10 @@ impl ClosureSnapshot {
     pub(super) fn rebind(&self) -> ClosureBinding {
         let search_dirs = split_lean_path(&self.lean_path);
         for (mod_name, entry) in &self.entries {
+            let want_export = entry.as_ref().is_some_and(|(_, prev)| prev.export_only);
             let now = resolve_closure_module(&search_dirs, mod_name, self.toolchain_lib.as_deref())
                 .map(|p| {
-                    let e = digest_olean_path_entry(&p);
+                    let e = digest_olean_path_entry_tiered(&p, want_export);
                     (p, e)
                 });
             if now != *entry {
