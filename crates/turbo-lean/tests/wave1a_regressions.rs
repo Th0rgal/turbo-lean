@@ -1103,12 +1103,62 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     );
     let _ = layer2_macro_marker;
 
-    // Denylist-independent in-process stock-`lean` `--plugin` proof: `DepEvil.EvilRuntimeTok`
-    // lives inside git-pinned `dep_evil` and branches on `(← IO.appPath).fileName == some "lean"`
-    // before calling `Parser.addToken "foo_git_rt" .local`, while `Layer2RuntimeTokDesync.lean`
-    // contains ZERO denylisted identifiers (`addToken`, `parserExtension`, etc.) and 0 theorems.
-    // Both `check` and `build` under `--allow-macro-cmd` MUST fail closed with ZERO host IO!
+    // Explicitly grant `[host_effects] trust` to the `DepEvil.*` test fixtures (whose sources
+    // reference `IO.appPath` / `IO.FS.writeFile`) so `check` does NOT short-circuit upfront with
+    // `"Refusing to trust stale external host-effect dependency"` and genuinely exercises the
+    // Layer-2 `ZygoteWorker` / in-process `PoisonGatePlugin` gates! Prove non-vacuity first with
+    // a benign importer positive control that MUST pass both `check` and `build`.
+    fs::write(
+        layer2_proj.join("turbo-lean.toml"),
+        "[host_effects]\ntrust = [\"DepEvil.EvilRuntimeTok\", \"DepEvil.EvilTableForge\", \"DepEvil.EvilPostImportSilent\"]\n",
+    )
+    .unwrap();
     let runtime_tok_file = layer2_proj.join("Layer2RuntimeTokDesync.lean");
+    fs::write(
+        &runtime_tok_file,
+        "import DepEvil.EvilRuntimeTok\nimport DepEvil.EvilPostImportSilent\ntheorem benign_control_ok : True := trivial\n",
+    )
+    .unwrap();
+    let benign_ctrl_check = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "check",
+            runtime_tok_file.to_str().unwrap(),
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        benign_ctrl_check.status.success(),
+        "Positive control importing DepEvil.EvilRuntimeTok + DepEvil.EvilPostImportSilent without invoking triggers MUST pass check (proving subsequent check rejections are NOT stale-dep rejections):\n{}\n{}",
+        String::from_utf8_lossy(&benign_ctrl_check.stdout),
+        String::from_utf8_lossy(&benign_ctrl_check.stderr)
+    );
+    let benign_ctrl_build = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "build",
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        benign_ctrl_build.status.success(),
+        "Positive control importing DepEvil.EvilRuntimeTok + DepEvil.EvilPostImportSilent without invoking triggers MUST pass build:\n{}\n{}",
+        String::from_utf8_lossy(&benign_ctrl_build.stdout),
+        String::from_utf8_lossy(&benign_ctrl_build.stderr)
+    );
+
+    // Denylist-independent in-process stock-`lean` `--plugin` security-boundary proof:
+    // `DepEvil.EvilRuntimeTok` is a benign-style runtime token registrar (`IO.appPath` +
+    // `Parser.addToken "foo_git_rt" .local`), while non-pinned `Layer2RuntimeTokDesync.lean`
+    // contains ZERO denylisted identifiers (`addToken`, `parserExtension`, etc.) and 0 theorems.
+    // Both `check` and `build` under `--allow-macro-cmd` MUST fail closed via the parser/poison
+    // gate (never stale-dep rejection) with ZERO host IO!
     fs::write(
         &runtime_tok_file,
         format!(
@@ -1128,11 +1178,16 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         ],
         &[],
     );
-    assert!(
-        !rt_check.status.success(),
-        "Git-pinned IO.appPath + addToken(.local) MUST fail closed on check:\n{}\n{}",
+    let rt_check_diag = format!(
+        "{}\n{}",
         String::from_utf8_lossy(&rt_check.stdout),
         String::from_utf8_lossy(&rt_check.stderr)
+    );
+    assert!(
+        !rt_check.status.success()
+            && !rt_check_diag.contains("Refusing to trust stale external host-effect")
+            && rt_check_diag.contains("[TurboLean.KernelGate]"),
+        "Git-pinned IO.appPath + addToken(.local) MUST fail closed via KernelGate on check:\n{rt_check_diag}"
     );
     assert!(
         !cross_marker.exists(),
@@ -1148,24 +1203,26 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         ],
         &[],
     );
-    assert!(
-        !rt_build.status.success(),
-        "Git-pinned IO.appPath + addToken(.local) MUST fail closed on build:\n{}\n{}",
+    let rt_build_diag = format!(
+        "{}\n{}",
         String::from_utf8_lossy(&rt_build.stdout),
         String::from_utf8_lossy(&rt_build.stderr)
+    );
+    assert!(
+        !rt_build.status.success()
+            && !rt_build_diag.contains("Refusing to trust stale external host-effect")
+            && rt_build_diag.contains("[TurboLean.KernelGate]"),
+        "Git-pinned IO.appPath + addToken(.local) MUST fail closed via KernelGate on build:\n{rt_build_diag}"
     );
     assert!(
         !cross_marker.exists(),
         "Git-pinned IO.appPath + addToken(.local) must NEVER execute run_cmd IO on build"
     );
 
-    // Unforgeable closure-pointer + `addImportedFn` integrity proof (addresses `c9d97e96`):
-    // `DepEvil.EvilTableForge` runs an imported `initialize` block inside the same stock-`lean`
-    // process that steals the live CSPRNG `poisonDeclName` from `tableRef` and replaces `value`
-    // with `Lean.Elab.Command.elabRunCmd` / `Macro.throwUnsupported`, combined with `IO.appPath`
-    // + `Parser.addToken(.local)` and zero denylisted identifiers in the victim module.
-    // Both `check` and `build` under `--allow-macro-cmd` MUST abort during `importModules` with
-    // ZERO host IO!
+    // Defense-in-depth import-time table guard test (note: under Trust-Model Position (a),
+    // git-pinned manifest packages are trusted code whose own `initialize`/`elab` code can execute
+    // direct host `IO` outside `--allow-macro-cmd`; `EvilTableForge` and `EvilPostImportSilent`
+    // verify `PoisonGatePlugin`'s defense-in-depth import-time and command-boundary table guards):
     fs::write(
         &runtime_tok_file,
         format!(
@@ -1185,15 +1242,20 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         ],
         &[],
     );
-    assert!(
-        !forge_check.status.success(),
-        "Git-pinned imported `initialize` tableRef forgery MUST fail closed on check:\n{}\n{}",
+    let forge_check_diag = format!(
+        "{}\n{}",
         String::from_utf8_lossy(&forge_check.stdout),
         String::from_utf8_lossy(&forge_check.stderr)
     );
     assert!(
+        !forge_check.status.success()
+            && !forge_check_diag.contains("Refusing to trust stale external host-effect")
+            && forge_check_diag.contains("[TurboLean.KernelGate]"),
+        "Defense-in-depth imported `initialize` tableRef guard MUST fail via KernelGate on check:\n{forge_check_diag}"
+    );
+    assert!(
         !cross_marker.exists(),
-        "Git-pinned imported `initialize` tableRef forgery must NEVER execute run_cmd IO on check"
+        "Defense-in-depth imported `initialize` tableRef guard must not execute run_cmd IO on check"
     );
     let forge_build = run_turbo(
         &cache_dir,
@@ -1205,32 +1267,41 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         ],
         &[],
     );
-    assert!(
-        !forge_build.status.success(),
-        "Git-pinned imported `initialize` tableRef forgery MUST fail closed on build:\n{}\n{}",
+    let forge_build_diag = format!(
+        "{}\n{}",
         String::from_utf8_lossy(&forge_build.stdout),
         String::from_utf8_lossy(&forge_build.stderr)
     );
     assert!(
+        !forge_build.status.success()
+            && !forge_build_diag.contains("Refusing to trust stale external host-effect")
+            && forge_build_diag.contains("[TurboLean.KernelGate]"),
+        "Defense-in-depth imported `initialize` tableRef guard MUST fail via KernelGate on build:\n{forge_build_diag}"
+    );
+    assert!(
         !cross_marker.exists(),
-        "Git-pinned imported `initialize` tableRef forgery must NEVER execute run_cmd IO on build"
+        "Defense-in-depth imported `initialize` tableRef guard must not execute run_cmd IO on build"
     );
 
-    // Post-import `modifyEnv` + `lintersRef`-removal + multi-hop unwrapped-elaborator proofs
-    // (addresses `92dfe4ff`): `DepEvil.EvilPostImportSilent` defines `git_dep_forge5` (deleting
-    // `poisonLinter` from `lintersRef` and replacing `commandElabAttribute.ext`/`macroAttribute.ext`
-    // via `modifyEnv`) + `git_dep_pwn6` (expanding to `run_cmd stageSilentWrite ...` with zero
-    // `run_cmd` tokens or denylisted identifiers in the victim file), plus the 3-command hop
-    // `git_dep_hop1` -> `git_dep_hop2` -> `git_dep_pwn6`. Both `check` and `build` under
-    // `--allow-macro-cmd` MUST fail closed with ZERO host IO!
-    for (post_label, post_src) in [
+    // Defense-in-depth cross-command `modifyEnv` + `lintersRef`-wipe + unwrapped-elaborator hop
+    // guards (under Trust-Model Position (a), single-command direct `IO` inside trusted git-pinned
+    // dependencies is out of scope; these tests verify cross-command table-mutation defense-in-depth
+    // without stale-dep short-circuiting):
+    for (post_label, post_src, expect_check_substr) in [
         (
-            "post_import_modifyEnv_and_linter_wipe",
+            "post_import_modifyEnv_and_linter_wipe_with_theorem",
             "import DepEvil.EvilPostImportSilent\ngit_dep_forge5\ngit_dep_pwn6\ntheorem t : True := trivial\n",
+            "produced no `.olean`",
+        ),
+        (
+            "post_import_modifyEnv_and_linter_wipe_zero_theorems",
+            "import DepEvil.EvilPostImportSilent\ngit_dep_forge5\ngit_dep_pwn6\ndef afterVal : Nat := 1\n",
+            "[TurboLean.KernelGate]",
         ),
         (
             "post_import_three_hop_unwrapped_elab_throw",
             "import DepEvil.EvilPostImportSilent\ngit_dep_hop1\ngit_dep_hop2\ngit_dep_pwn6\ntheorem t : True := trivial\n",
+            "produced no `.olean`",
         ),
     ] {
         fs::write(&runtime_tok_file, post_src).unwrap();
@@ -1245,11 +1316,16 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
             ],
             &[],
         );
-        assert!(
-            !post_check.status.success(),
-            "`{post_label}` MUST fail closed on check:\n{}\n{}",
+        let post_check_diag = format!(
+            "{}\n{}",
             String::from_utf8_lossy(&post_check.stdout),
             String::from_utf8_lossy(&post_check.stderr)
+        );
+        assert!(
+            !post_check.status.success()
+                && !post_check_diag.contains("Refusing to trust stale external host-effect")
+                && post_check_diag.contains(expect_check_substr),
+            "`{post_label}` MUST fail closed via `{expect_check_substr}` (never stale-dep short-circuit) on check:\n{post_check_diag}"
         );
         assert!(
             !cross_marker.exists(),
@@ -1265,11 +1341,15 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
             ],
             &[],
         );
-        assert!(
-            !post_build.status.success(),
-            "`{post_label}` MUST fail closed on build:\n{}\n{}",
+        let post_build_diag = format!(
+            "{}\n{}",
             String::from_utf8_lossy(&post_build.stdout),
             String::from_utf8_lossy(&post_build.stderr)
+        );
+        assert!(
+            !post_build.status.success()
+                && !post_build_diag.contains("Refusing to trust stale external host-effect"),
+            "`{post_label}` MUST fail closed via plugin abort (never stale-dep short-circuit) on build:\n{post_build_diag}"
         );
         assert!(
             !cross_marker.exists(),

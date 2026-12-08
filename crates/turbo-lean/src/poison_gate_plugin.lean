@@ -4,29 +4,44 @@ import Lean.Elab.Command
 # In-Process Stock-`lean` Checking-Weakening Poison Plugin (`--plugin=...`)
 
 Loaded directly into stock `lean` via `--plugin=<libTurboPoisonGate{,Strict}.{so,dylib,dll}>`
-whenever `--allow-macro-cmd` is active, eliminating two-process parser/elaborator divergence.
+whenever `--allow-macro-cmd` is active, eliminating two-process parser/elaborator divergence
+between `turbo-zygote` and stock `lean`.
 
-Inductive integrity invariant across import AND every command dispatch:
-1. At startup (`loadPlugin`), generates a fresh 128-bit CSPRNG nonce (`IO.getRandomBytes 16`),
-   allocates private heap closures (`elabFn`, `macroFn`), records `(poisonDeclName, elabAddr,
-   macroAddr)`, wraps EVERY builtin `CommandElab` in `commandElabAttribute.tableRef` with
-   `wrapSingleElab` (recording every wrapped closure address in `wrappedRef`), and installs
-   `elabFn` / `macroFn` on all poisoned command kinds (`Lean.runCmd`, `Lean.runElab`,
-   `Lean.runMeta`, and `#eval`/`#eval!`/`#exit` in the strict variant).
+## Trust Model (Position (a) — Trusted Git-Pinned Dependencies, Gated Non-Pinned Workspace Modules)
+- In `--mode untrusted` (`pr-verify --mode untrusted`), `--allow-macro-cmd` is forcibly disabled
+  (`main.rs`) and every compiler invocation is confined inside a read-only `bwrap` sandbox.
+- In trusted mode (`build` / `check` / `pr-verify --mode trusted`), clean git-pinned manifest
+  packages (`lake-manifest.json` `type = "git"`, e.g. Mathlib, Batteries, Aesop) are **trusted
+  code** (`module_builder/host_effects.rs`): their `initialize` blocks and `CommandElab`
+  elaborators execute with host privileges even without `--allow-macro-cmd`, so hostile arbitrary
+  `IO` / `elabRunCmd` / single-command `modifyEnv → elabCommand → setEnv` inside a git-pinned
+  dependency elaborator is outside the `--allow-macro-cmd` boundary (this plugin is NOT a host-IO
+  sandbox against trusted git-pinned dependency `IO` code).
+- **Security guarantee (non-pinned workspace/root modules)**: Non-pinned modules (whose own source
+  is checked by Layer 1 `splitter.rs` + `reject_imported_macro_trigger_invocations`, forbidding
+  unquoted `run_*`, imperative attribute/table APIs, and invocations of upstream checking-weakening
+  triggers) may contain `run_cmd` / `run_elab` / `run_meta` only as inert syntax data inside
+  balanced quotations (`Mathlib.Tactic.Linter.MinImports`). Running this plugin inside the real
+  stock-`lean` process guarantees quoted `run_*` (and `#eval`/`#eval!`/`#exit` in the strict
+  variant) cannot execute via parser error recovery or two-process (`IO.appPath`, `_hygCtx`,
+  `mainModule`, or benign imported runtime token registration such as `Parser.addToken`) divergence.
+
+## Defense-in-Depth Table Guards (Import & Command-Boundary Checks)
+As defense-in-depth against accidental or cross-command table mutation (not as a sandbox against
+single-command `IO` inside trusted git-pinned dependency elaborators):
+1. At startup (`loadPlugin`), generates a 128-bit CSPRNG nonce (`IO.getRandomBytes 16`), allocates
+   private heap closures (`elabFn`, `macroFn`), wraps builtin `CommandElab` entries in
+   `commandElabAttribute.tableRef` with `wrapSingleElab`, and installs `elabFn` / `macroFn` on all
+   poisoned command kinds (`Lean.runCmd`, `Lean.runElab`, `Lean.runMeta`, and `#eval`/`#eval!`/
+   `#exit` in the strict variant).
 2. Wraps `Lean.builtinInitAttr`, `Lean.Elab.macroAttribute`, and
    `Lean.Elab.Command.commandElabAttribute` `addImportedFn` inside `Lean.persistentEnvExtensionsRef`
-   (which run strictly AFTER `Lean.regularInitAttr` executes all imported module `initialize`
-   blocks and strictly BEFORE `importModules` returns to parse any command of the target file),
-   wrapping every imported global and `scoped` `CommandElab` closure in `wrapSingleElab` and
-   verifying `verifyTablesIntact`.
-3. Wraps `command_elab` and `macro` in `Lean.attributeMapRef` (with `savedEnv` rollback, wrapping
-   newly registered global/local/scoped `CommandElab` entries in-memory without touching
-   `newEntries`, so emitted `.olean` files remain byte-identical to stock `lean`).
-4. Every `wrapSingleElab` closure checks `verifyTablesIntact` BEFORE `inner stx` AND inside a
-   `try ... finally` block IMMEDIATELY AFTER `inner stx` returns or throws — flushing diagnostic
-   output to `stderr` and terminating the OS process via `IO.Process.exit 2` before the next
-   command can be parsed or dispatched, even if `inner stx` deleted `lintersRef`, threw an
-   exception after `modifyEnv`, or attempted to inject an unwrapped `CommandElab` on another key.
+   to wrap imported global/`scoped` `CommandElab` entries and verify `verifyTablesIntact` after
+   imported `initialize` blocks run.
+3. Wraps `command_elab` and `macro` in `Lean.attributeMapRef` (with `savedEnv` rollback, leaving
+   `newEntries` untouched so emitted `.olean` files remain byte-identical to stock `lean`).
+4. Each `wrapSingleElab` checks `verifyTablesIntact` at command entry and inside a `try ... finally`
+   block at command exit (`IO.Process.exit 2` on cross-command table mutation).
 -/
 
 namespace TurboLean.PoisonGatePlugin

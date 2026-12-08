@@ -1219,6 +1219,12 @@ pub(super) fn build_module_compile_command_with_priority(
     let mut plugin_boot_env = HashMap::new();
     plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
     plugin_boot_env.insert("LD_LIBRARY_PATH".to_string(), ld_library_path_env.to_string());
+    // Trust model (Position (a)): in `--mode untrusted`, `--allow-macro-cmd` is forcibly disabled
+    // and compilation runs inside `bwrap`; in trusted mode, clean git-pinned manifest packages
+    // (`node_is_git_pinned_manifest_package`) are trusted code (their `initialize` / `elab` code
+    // runs with host privileges even without `--allow-macro-cmd`), while non-pinned workspace
+    // nodes load `PoisonGatePlugin` in-process so syntax-quoted `run_*` cannot execute via parser
+    // recovery or two-process divergence.
     let mut poison_eval = false;
     let mut require_plugin = false;
     if !is_untrusted
