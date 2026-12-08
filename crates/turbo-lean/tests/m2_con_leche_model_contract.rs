@@ -211,7 +211,7 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
         "def RealOleanHeaderSpec",
         "def parseRealOlean",
         "def checkRealOleanDecl",
-        "def realOleanHeaderSize : Nat := 96",
+        "def realOleanHeaderSize : Nat := 104",
     ] {
         assert!(src.contains(def), "ConLeche.lean must define `{def}`");
     }
@@ -253,7 +253,7 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
     // Cross-check the pinned constants against the real toolchain `.olean` when available.
     let lean_version = literal_after(&src, "def realOleanLeanVersion");
     let githash = literal_after(&src, "def realOleanGithash");
-    assert_eq!(lean_version, "4.36.0");
+    assert_eq!(lean_version, "4.37.0-rc2");
     assert_eq!(githash.len(), 40, "githash field is 40 bytes");
     let toolchain = fs::read_to_string(root.join("lean/lean-toolchain")).unwrap();
     assert!(
@@ -275,11 +275,11 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
     let prelude = prefix.join("lib/lean/Init/Prelude.olean");
     let bytes = fs::read(&prelude).unwrap_or_else(|e| panic!("read {}: {e}", prelude.display()));
     assert!(
-        bytes.len() >= 96,
-        "real .olean shorter than the 96-byte header"
+        bytes.len() >= 104,
+        "real .olean shorter than the 104-byte header"
     );
     assert_eq!(&bytes[0..5], b"olean");
-    assert!(matches!(bytes[5], 2 | 3), "version byte {}", bytes[5]);
+    assert_eq!(bytes[5], 4, "version byte {}", bytes[5]);
     let mut version_field = lean_version.as_bytes().to_vec();
     version_field.resize(33, 0);
     assert_eq!(
@@ -293,8 +293,9 @@ fn milestone_m2_g1b_real_olean_header_theorems_and_trusted_boundary() {
         "bytes 40..80 must be the pinned githash"
     );
     let le = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()) as u128;
-    let (base, root_ptr, size) = (le(80), le(88), bytes.len() as u128);
-    assert!(base + 96 <= root_ptr, "root pointer inside header");
+    let (base, root_ptr, size) = (le(80), le(96), bytes.len() as u128);
+    assert_eq!(le(88), size - 104, "bytes 88..96 must be the object region size");
+    assert!(base + 104 <= root_ptr, "root pointer inside header");
     assert!(root_ptr + 8 <= base + size, "root pointer past region end");
     assert_eq!((root_ptr - base) % 8, 0, "root pointer misaligned");
 }

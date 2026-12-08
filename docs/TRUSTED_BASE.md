@@ -120,9 +120,10 @@
 4. The `Contract V4 M2`/`M3` theorems are stated over the in-repo `"OLEN"` v1 model —
    [`lean/TurboLean/ConLeche.lean`](../lean/TurboLean/ConLeche.lean) says so in-file (module
    docstring: "binary `"OLEN"` v1 … shard model format, NOT raw Lean 4 `.olean`"). Leaf `G1b` adds a
-   real-`.olean` layer in the same file (section "Real Lean 4 v4.36.0 `.olean` Header & Root-Bounds
-   Validator"): `parseRealOleanHeader` checks the 96-byte v4.36.0 header (magic `"olean"`, version
-   `2`/`3`, NUL-padded `"4.36.0"`, githash `611c117b…`, little-endian `base_addr` and root pointer)
+   real-`.olean` layer in the same file (section "Real Lean 4 v4.37.0-rc2 `.olean` Header & Root-Bounds
+   Validator"): `parseRealOleanHeader` checks the 104-byte v4.37.0-rc2 header (magic `"olean"`,
+   version `4`, NUL-padded `"4.37.0-rc2"`, githash `97c12b4b…`, little-endian `base_addr` and the
+   root pointer at bytes 96–103; the object region size at 88–95 is recorded, not checked)
    and that the root lands 8-aligned inside the object region; `parseRealOleanHeader_iff`,
    `olen_shard_not_real_olean`, `real_olean_bridge_sound` and `real_olean_checkDecl_sound` are
    kernel-checked with `0 sorryAx` and only `propext`, `Quot.sound`, `Classical.choice`.
@@ -131,7 +132,7 @@
    reader's output as the `decoded` argument of `parseRealOlean`; the theorems say those
    declarations are CIC-valid in the `ConLeche` model once the header passes, not that the reader
    decodes the region faithfully, nor that the `ConLeche` model is Lean's kernel. The header layout
-   was checked against all 2,591 `.olean` files of the v4.36.0 toolchain, not proved from Lean's C
+   was checked against all 2,657 `.olean` files of the v4.37.0-rc2 toolchain, not proved from Lean's C
    sources. The kernel-backed witness of leaf `A2` (`audit-spec --kernel`) reads real `.olean` files
    through Lean's own kernel replay, but it trusts Lake's trace and `.hash` sidecars to bind the
    `.olean` to its source: an attacker who rewrites the `.olean`, its sidecar and its trace
