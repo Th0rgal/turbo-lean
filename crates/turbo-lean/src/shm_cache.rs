@@ -6144,6 +6144,10 @@ mod tests {
             let dep_ilean = proj.join(".lake/build/lib/lean/M15/Dep.ilean");
             let mut olean_bytes = vec![0x42u8; 256];
             olean_bytes[..5].copy_from_slice(b"olean");
+            // A v2 header stamped with the resolved compiler's githash: `auto_link = false`
+            // enforces the `.olean` skew gate, which fails closed on unparseable headers.
+            olean_bytes[5] = 2;
+            olean_bytes[40..80].copy_from_slice(cfg.lean_githash.as_bytes());
             fs::write(&dep_olean, &olean_bytes)?;
             fs::write(&dep_ilean, b"{\"directImports\":[]}")?;
 

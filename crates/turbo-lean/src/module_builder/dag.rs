@@ -14064,7 +14064,7 @@ mod tests {
         if let Some(extra) = std::env::var_os("TURBO_LEAN_TEST_EXTRA_LEAN") {
             leans.extend(std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()));
         }
-        for lean in leans {
+        for lean_cmd in leans {
             let dir = std::env::temp_dir().join(format!(
                 "turbo-olean-real-imports-{}-{}",
                 std::process::id(),
@@ -14072,19 +14072,23 @@ mod tests {
             ));
             fs::create_dir_all(&dir)?;
             let res = (|| -> Result<()> {
-                let out = std::process::Command::new(&lean)
-                    .arg("--githash")
+                // Resolve an elan proxy once to a concrete compiler so every step below runs
+                // the same `lean` (proxies re-resolve per call from the working directory).
+                let prefix = std::process::Command::new(&lean_cmd)
+                    .arg("--print-prefix")
                     .current_dir(&dir)
-                    .output();
-                let githash = match out {
-                    Ok(o) if o.status.success() => {
-                        String::from_utf8_lossy(&o.stdout).trim().to_string()
-                    }
-                    _ => {
-                        eprintln!("skipping {}: not runnable", lean.display());
-                        return Ok(());
-                    }
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+                let Some(lean) = prefix.map(|p| p.join("bin/lean")).filter(|p| p.is_file())
+                else {
+                    eprintln!("skipping {}: no resolvable toolchain", lean_cmd.display());
+                    return Ok(());
                 };
+                let out = std::process::Command::new(&lean).arg("--githash").output()?;
+                anyhow::ensure!(out.status.success(), "{}: --githash failed", lean.display());
+                let githash = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 fs::write(dir.join("A.lean"), "def a : Nat := 1\n")?;
                 fs::write(dir.join("B.lean"), "import A\ntheorem b : a = 1 := rfl\n")?;
                 fs::write(
