@@ -1,0 +1,163 @@
+{
+ "note": "HORIZONS row P4 (#409) acceptance receipt: the declaration identity probe, measured as the harness's per-cell phases_ms_median.identity_probe, is under the row's 200 ms bound in every Batteries warm cell at the commit below. The probe's code half landed earlier: 3fd28fe1a6bcea785cd2fadf3792cfa8a5168de5 framed the coarse declaration-identity cache key in splitter.rs and memoized stub-probe successes (closing #409), and a49f2e5fb37e5ac1f3a147ff984e35dcdfaee17b made both identity caches survive non-0700 staging launchers such as this benchmark. The committed pinned-bench baseline predates both and still reads 671.4-1310.8 ms on the same cells (the red below), so the bound demonstrably fails on a pre-cache tree. Cold cells still pay the stock-lean stub compile once per fresh context by design (the fail-closed recompute path the cache key is derived from); they are reported as context, not judged. The PFR workload is excluded the way M1 is scoped (accepted on the Batteries workload alone); its probe cell is blocked by design and records no identity_probe phase.",
+ "schema_version": 1,
+ "kind": "p4_identity_probe_threshold_receipt",
+ "created_utc": "2026-12-08T17:08:50Z",
+ "bound_ms": 200.0,
+ "judged": "phases_ms_median.identity_probe of every batteries_* warm_cache_hit_daemon and warm_edited_proof_daemon cell",
+ "method": {
+  "script": "scripts/bench_check_loop.py",
+  "args": {
+   "trials": 5,
+   "warmup": 1,
+   "skip_rev_check": false
+  },
+  "machine_label": "bench-192c-x86_64",
+  "host_shape": "shared x86_64 Linux build host, 192 logical CPUs; run bounded to 64 CPUs",
+  "load1_at_start": 6.39,
+  "load1_at_end": 12.76,
+  "busy_allowed": true,
+  "run_duration_s": 210.3,
+  "python": "Python 3.12.15"
+ },
+ "run": {
+  "turbo_lean_commit": "c0dc9d3c63038ab58efe4fab1373102c54f117a1",
+  "turbo_lean_dirty": false,
+  "turbo_lean_binary_sha256": "b6711227e735d91372611c2a730e8ac3196f909c9e91bad22c4154394ce9a681",
+  "toolchain": {
+   "lean_toolchain": "leanprover/lean4:v4.35.0",
+   "lean_version": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)",
+   "by_repo": {
+    "batteries": "leanprover/lean4:v4.35.0",
+    "pfr": "leanprover/lean4:v4.35.0"
+   }
+  },
+  "workload_revs": {
+   "batteries": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+   "pfr": "ebe2d96230b1abb190f74592aace441a0f10fe09"
+  },
+  "revs_pinned": true,
+  "harness_verdict": {
+   "verdict": "not_compared",
+   "regressions": [],
+   "improvements": [],
+   "measured_nothing": [],
+   "comparison_errors": [],
+   "unexpected_successes": [],
+   "unexpected_blocked_failures": [],
+   "pfr_status": "blocked_as_expected",
+   "skipped_reason": "no baseline given or found",
+   "same_binary": null,
+   "baseline_commit": null,
+   "run_commit": "c0dc9d3c63038ab58efe4fab1373102c54f117a1",
+   "baseline_binary_sha256": null,
+   "run_binary_sha256": "b6711227e735d91372611c2a730e8ac3196f909c9e91bad22c4154394ce9a681",
+   "gates": {}
+  },
+  "full_results_sha256": "c5824da3389224de4dfc324dbd9c356c00b7aa65dd5787a815ac4e36dd701221",
+  "full_results_committed": false
+ },
+ "pre_fix_baseline_red": {
+  "source": "scripts/bench_check_loop_baseline.json",
+  "provenance_commit": "eae0d401743184585f9aea22763372255bb0c219",
+  "created_utc": "2026-11-16T13:23:25Z",
+  "judged_cells_at_or_over_bound": "10 of 10",
+  "identity_probe_ms_min": 671.4,
+  "identity_probe_ms_max": 1310.8
+ },
+ "judged_cells": 10,
+ "failed_cells": 0,
+ "verdict": "pass",
+ "cells": [
+  {
+   "cell": "batteries_list_lemmas_top/cold_no_daemon",
+   "identity_probe_ms_median": 716.3,
+   "cell_median_ms": 3192.3,
+   "verdict": "context"
+  },
+  {
+   "cell": "batteries_list_lemmas_top/warm_cache_hit_daemon",
+   "identity_probe_ms_median": 8.0,
+   "cell_median_ms": 118.3,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_list_lemmas_top/warm_edited_proof_daemon",
+   "identity_probe_ms_median": 8.0,
+   "cell_median_ms": 493.0,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_mid/cold_no_daemon",
+   "identity_probe_ms_median": 1337.7,
+   "cell_median_ms": 9136.7,
+   "verdict": "context"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_mid/warm_cache_hit_daemon",
+   "identity_probe_ms_median": 26.7,
+   "cell_median_ms": 268.7,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_mid/warm_edited_proof_daemon",
+   "identity_probe_ms_median": 26.8,
+   "cell_median_ms": 1104.0,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_top/cold_no_daemon",
+   "identity_probe_ms_median": 935.2,
+   "cell_median_ms": 6906.8,
+   "verdict": "context"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_top/warm_cache_hit_daemon",
+   "identity_probe_ms_median": 24.7,
+   "cell_median_ms": 264.4,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_rbtree_lemmas_top/warm_edited_proof_daemon",
+   "identity_probe_ms_median": 25.0,
+   "cell_median_ms": 704.4,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_string_lemmas_top/cold_no_daemon",
+   "identity_probe_ms_median": 776.7,
+   "cell_median_ms": 3750.2,
+   "verdict": "context"
+  },
+  {
+   "cell": "batteries_string_lemmas_top/warm_cache_hit_daemon",
+   "identity_probe_ms_median": 17.1,
+   "cell_median_ms": 166.4,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_string_lemmas_top/warm_edited_proof_daemon",
+   "identity_probe_ms_median": 17.1,
+   "cell_median_ms": 413.9,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_unionfind_top/cold_no_daemon",
+   "identity_probe_ms_median": 702.6,
+   "cell_median_ms": 2484.3,
+   "verdict": "context"
+  },
+  {
+   "cell": "batteries_unionfind_top/warm_cache_hit_daemon",
+   "identity_probe_ms_median": 4.7,
+   "cell_median_ms": 49.9,
+   "verdict": "pass"
+  },
+  {
+   "cell": "batteries_unionfind_top/warm_edited_proof_daemon",
+   "identity_probe_ms_median": 4.7,
+   "cell_median_ms": 184.6,
+   "verdict": "pass"
+  }
+ ]
+}
