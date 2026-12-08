@@ -17,8 +17,7 @@ pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../zygote_fork_posix
 #[cfg(not(target_os = "linux"))]
 pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteFork.lean");
 pub(super) const ZYGOTE_WORKER_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
-pub(crate) const POISON_GATE_PLUGIN_LEAN_SRC: &str =
-    include_str!("../../../../lean/TurboLean/PoisonGatePlugin.lean");
+pub(crate) const POISON_GATE_PLUGIN_LEAN_SRC: &str = include_str!("../poison_gate_plugin.lean");
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EmbeddedZygoteModule {
@@ -3337,11 +3336,6 @@ pub(crate) fn ensure_zygote_binary_at(
 }
 
 pub(crate) fn poison_gate_plugin_filename(poison_eval: bool) -> &'static str {
-    let stem = if poison_eval {
-        "TurboPoisonGateStrict"
-    } else {
-        "TurboPoisonGate"
-    };
     if cfg!(target_os = "macos") {
         if poison_eval {
             "libTurboPoisonGateStrict.dylib"
@@ -3354,13 +3348,10 @@ pub(crate) fn poison_gate_plugin_filename(poison_eval: bool) -> &'static str {
         } else {
             "TurboPoisonGate.dll"
         }
+    } else if poison_eval {
+        "libTurboPoisonGateStrict.so"
     } else {
-        let _ = stem;
-        if poison_eval {
-            "libTurboPoisonGateStrict.so"
-        } else {
-            "libTurboPoisonGate.so"
-        }
+        "libTurboPoisonGate.so"
     }
 }
 
@@ -3370,7 +3361,7 @@ pub(crate) fn compute_poison_gate_plugin_key(
     poison_eval: bool,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"turbo-poison-gate-plugin:v1:");
+    hasher.update(b"turbo-poison-gate-plugin:v2:ptr-csprng:");
     hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
     hasher.update(b":");
     hasher.update(std::env::consts::OS.as_bytes());
@@ -3390,20 +3381,7 @@ pub(crate) fn compute_poison_gate_plugin_key(
     )
 }
 
-pub(crate) fn toolchain_has_real_lean_stdlib(lean_bin: &Path) -> bool {
-    let resolved = lean_bin.canonicalize().unwrap_or_else(|_| lean_bin.to_path_buf());
-    for cand in [&resolved, lean_bin] {
-        if let Some(tc_root) = cand.parent().and_then(|b| b.parent()) {
-            let lib_lean = tc_root.join("lib").join("lean");
-            if lib_lean.join("Lean.olean").is_file() || lib_lean.join("Init.olean").is_file() {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Compile and cache the in-process stock-`lean` `--plugin` shared library (`PoisonGatePlugin.lean`)
+/// Compile and cache the in-process stock-`lean` `--plugin` shared library (`poison_gate_plugin.lean`)
 /// for the target toolchain. When `poison_eval` is `true`, `#eval`, `#eval!`, and `#exit` are
 /// poisoned in addition to `run_cmd`, `run_elab`, and `run_meta`.
 pub(crate) fn ensure_poison_gate_plugin_at(
@@ -3602,10 +3580,11 @@ pub(crate) fn ensure_poison_gate_plugin_at(
     Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin))
 }
 
-/// Resolve the stock-`lean` `--plugin` path. Always required (fail-closed) when `require_plugin`
-/// is `true` (e.g. `--allow-macro-cmd`); otherwise built opportunistically whenever `lean_bin`
-/// belongs to a real Lean 4 toolchain (`Lean.olean` / `Init.olean` present) so synthetic unit-test
-/// shell stubs (`#!/bin/sh`) keep working unchanged.
+/// Resolve the stock-`lean` `--plugin` path when `require_plugin` is `true` (`--allow-macro-cmd`).
+/// When `--allow-macro-cmd` is disabled (`require_plugin == false`), Layer 1
+/// (`reject_checking_weakening`) already rejects `run_cmd` / `run_elab` / `run_meta` at the CLI
+/// boundary, while internal unit tests that invoke low-level shard/probe compilers directly on
+/// `run_cmd` fixtures observe unmodified stock-`lean` behavior.
 pub(crate) fn resolve_stock_lean_poison_plugin(
     store_root: &Path,
     lean_bin: &Path,
@@ -3613,7 +3592,7 @@ pub(crate) fn resolve_stock_lean_poison_plugin(
     poison_eval: bool,
     require_plugin: bool,
 ) -> Result<Option<PathBuf>> {
-    if !require_plugin && !toolchain_has_real_lean_stdlib(lean_bin) {
+    if !require_plugin {
         return Ok(None);
     }
     ensure_poison_gate_plugin_at(store_root, lean_bin, env_vars, poison_eval).map(Some)

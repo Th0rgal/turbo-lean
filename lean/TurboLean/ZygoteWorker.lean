@@ -519,6 +519,7 @@ def isDynamicParserApiIdent (s : String) : Bool :=
   s.endsWith "elabRunMeta" ||
   s.endsWith "elabEvalCore" ||
   s.endsWith "attributeMapRef" ||
+  s.endsWith "persistentEnvExtensionsRef" ||
   s.endsWith "lintersRef" ||
   s.endsWith "statefulLintersRef" ||
   s.endsWith "moduleLintersRef" ||

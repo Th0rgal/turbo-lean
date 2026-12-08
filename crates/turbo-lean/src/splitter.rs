@@ -3061,6 +3061,7 @@ fn analyze_quoted_macro_cmd_triggers_with_seeds(
         "elabRunMeta",
         "elabEvalCore",
         "attributeMapRef",
+        "persistentEnvExtensionsRef",
         "lintersRef",
         "statefulLintersRef",
         "moduleLintersRef",

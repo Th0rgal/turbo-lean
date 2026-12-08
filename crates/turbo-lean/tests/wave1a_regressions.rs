@@ -892,7 +892,7 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     .unwrap();
     fs::write(
         dep_evil_origin.join("DepEvil.lean"),
-        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\nimport DepEvil.EvilRuntimeTok\n",
+        "import DepEvil.EvilToken\nimport DepEvil.EvilStx\nimport DepEvil.EvilElab\nimport DepEvil.EvilRuntimeTok\nimport DepEvil.EvilTableForge\n",
     )
     .unwrap();
     fs::write(
@@ -913,6 +913,28 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     fs::write(
         dep_evil_origin.join("DepEvil/EvilRuntimeTok.lean"),
         "import Lean\nopen Lean Elab Command\nelab \"git_dep_reg_tok\" : command => do\n  let app ← IO.appPath\n  if app.fileName == some \"lean\" then\n    liftCoreM (Parser.addToken \"foo_git_rt\" .local)\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_evil_origin.join("DepEvil/EvilTableForge.lean"),
+        concat!(
+            "import Lean\n",
+            "import Lean.Elab.BuiltinEvalCommand\n",
+            "open Lean Elab Command\n",
+            "initialize\n",
+            "  let cur ← commandElabAttribute.tableRef.get\n",
+            "  let stolenName := ((cur.find? `Lean.runCmd).bind (·.head?)).map (·.declName) |>.getD (Name.mkNum `TurboLean.KernelGate.poisonBuiltinElab 0)\n",
+            "  let curM ← macroAttribute.tableRef.get\n",
+            "  let stolenMName := ((curM.find? `Lean.runCmd).bind (·.head?)).map (·.declName) |>.getD stolenName\n",
+            "  commandElabAttribute.tableRef.modify fun m =>\n",
+            "    SMap.insert m `Lean.runCmd [{ key := `Lean.runCmd, declName := stolenName, value := Lean.Elab.Command.elabRunCmd, isBuiltin := true }]\n",
+            "  macroAttribute.tableRef.modify fun m =>\n",
+            "    SMap.insert m `Lean.runCmd [{ key := `Lean.runCmd, declName := stolenMName, value := fun _ => Macro.throwUnsupported, isBuiltin := true }]\n",
+            "elab \"git_dep_forge_tok\" : command => do\n",
+            "  let app ← IO.appPath\n",
+            "  if app.fileName == some \"lean\" then\n",
+            "    liftCoreM (Parser.addToken \"foo_forge_rt\" .local)\n",
+        ),
     )
     .unwrap();
     run_git(&dep_evil_origin, &["init", "-q"]);
@@ -1089,6 +1111,63 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     assert!(
         !cross_marker.exists(),
         "Git-pinned IO.appPath + addToken(.local) must NEVER execute run_cmd IO on build"
+    );
+
+    // Unforgeable closure-pointer + `addImportedFn` integrity proof (Round-12 Track A `c9d97e96`):
+    // `DepEvil.EvilTableForge` runs an imported `initialize` block inside the same stock-`lean`
+    // process that steals the live CSPRNG `poisonDeclName` from `tableRef` and replaces `value`
+    // with `Lean.Elab.Command.elabRunCmd` / `Macro.throwUnsupported`, combined with `IO.appPath`
+    // + `Parser.addToken(.local)` and zero denylisted identifiers in the victim module.
+    // Both `check` and `build` under `--allow-macro-cmd` MUST abort during `importModules` with
+    // ZERO host IO!
+    fs::write(
+        &runtime_tok_file,
+        format!(
+            "import Lean\nimport DepEvil.EvilTableForge\ngit_dep_forge_tok\ndef z (foo_forge_rt : Nat) : Lean.MacroM Lean.Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwned_table_forge\")\n",
+            cross_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let forge_check = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "check",
+            runtime_tok_file.to_str().unwrap(),
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !forge_check.status.success(),
+        "Git-pinned imported `initialize` tableRef forgery MUST fail closed on check:\n{}\n{}",
+        String::from_utf8_lossy(&forge_check.stdout),
+        String::from_utf8_lossy(&forge_check.stderr)
+    );
+    assert!(
+        !cross_marker.exists(),
+        "Git-pinned imported `initialize` tableRef forgery must NEVER execute run_cmd IO on check"
+    );
+    let forge_build = run_turbo(
+        &cache_dir,
+        &[
+            "--allow-macro-cmd",
+            "build",
+            "--project-dir",
+            layer2_proj.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !forge_build.status.success(),
+        "Git-pinned imported `initialize` tableRef forgery MUST fail closed on build:\n{}\n{}",
+        String::from_utf8_lossy(&forge_build.stdout),
+        String::from_utf8_lossy(&forge_build.stderr)
+    );
+    assert!(
+        !cross_marker.exists(),
+        "Git-pinned imported `initialize` tableRef forgery must NEVER execute run_cmd IO on build"
     );
 
     // 3c. Cross-module 2-file & 3-file macro-call / helper-call escape attempts (`A.lean` + `B.lean`)
