@@ -2888,6 +2888,135 @@ fn scrub_attr_and_syntax_meta_headers(masked_span: &str) -> String {
 /// 2. Fails closed (`violations` non-empty) if any tainted rule has a wildcard/missing/core-keyword
 ///    head token, uses imperative parser/macro attribute registration, or is invoked anywhere in
 ///    the same file!
+fn quoted_cmd_has_malformed_quotation_context(clean_span: &str) -> bool {
+    let bytes = clean_span.as_bytes();
+    // (open_depth, optional_category, body_start_offset)
+    let mut quot_stack: Vec<(usize, Option<&str>, usize)> = Vec::new();
+    let mut anti_depths: Vec<usize> = Vec::new();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'$' && matches!(bytes[i + 1], b'(' | b'[') {
+            if !quot_stack.is_empty() {
+                anti_depths.push(depth);
+            }
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        if i + 1 < bytes.len()
+            && bytes[i] == b'`'
+            && bytes[i + 1] == b'('
+            && (i == 0 || !matches!(bytes[i - 1], b'`' | b'$'))
+        {
+            let after_open = i + 2;
+            let rem = &clean_span[after_open..];
+            let ws_len = rem.len() - rem.trim_start().len();
+            let s = &rem[ws_len..];
+            let cat_len = s
+                .chars()
+                .take_while(|&c| is_lean_id_rest(c))
+                .map(char::len_utf8)
+                .sum::<usize>();
+            let (cat_opt, body_start) =
+                if cat_len > 0 && s[cat_len..].starts_with('|') && !s[cat_len..].starts_with("||")
+                {
+                    (Some(&s[..cat_len]), after_open + ws_len + cat_len + 1)
+                } else {
+                    (None, after_open)
+                };
+            quot_stack.push((depth, cat_opt, body_start));
+            depth += 1;
+            i += 2;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                if anti_depths.last() == Some(&depth) {
+                    anti_depths.pop();
+                }
+                if quot_stack.last().map(|(d, _, _)| *d) == Some(depth) {
+                    quot_stack.pop();
+                }
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let in_quot_not_anti = !quot_stack.is_empty()
+            && anti_depths
+                .last()
+                .is_none_or(|&ad| ad < quot_stack.last().unwrap().0);
+        if in_quot_not_anti {
+            let prev_id = i > 0
+                && clean_span[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| is_lean_id_rest(c) || c == '.');
+            if !prev_id {
+                for kw in ["run_cmd", "run_elab", "run_meta"] {
+                    if clean_span[i..].starts_with(kw) {
+                        let end = i + kw.len();
+                        let next_id = clean_span[end..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| is_lean_id_rest(c) || c == '.');
+                        if !next_id {
+                            let &(_, cat_opt, body_start) = quot_stack.last().unwrap();
+                            if let Some(cat) = cat_opt {
+                                if !matches!(cat, "command" | "commands") {
+                                    return true;
+                                }
+                            }
+                            let prefix_in_quot = &clean_span[body_start..i];
+                            if !prefix_in_quot.trim().is_empty() {
+                                let trimmed_before =
+                                    prefix_in_quot.trim_end_matches([' ', '\t', '\r']);
+                                let after_in = trimmed_before.ends_with("in")
+                                    && trimmed_before[..trimmed_before.len() - 2]
+                                        .chars()
+                                        .next_back()
+                                        .is_none_or(|c| !is_lean_id_rest(c));
+                                if trimmed_before.ends_with(';') || after_in {
+                                    // Valid inline command separator inside quotation.
+                                } else if trimmed_before.ends_with('\n') {
+                                    let prev_line = trimmed_before
+                                        .lines()
+                                        .rev()
+                                        .map(str::trim)
+                                        .find(|l| !l.is_empty())
+                                        .unwrap_or("");
+                                    if [
+                                        "+", "-", "*", "/", "=", ":=", ",", "←", "->", "→", "&&",
+                                        "||", "<|", "|>", "$",
+                                    ]
+                                    .iter()
+                                    .any(|op| prev_line.ends_with(op))
+                                    {
+                                        return true;
+                                    }
+                                } else {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += clean_span[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn analyze_quoted_macro_cmd_triggers(
     src_no_comments: &str,
     clean_no_strings: &str,
@@ -2932,11 +3061,9 @@ fn analyze_quoted_macro_cmd_triggers_with_seeds(
         "addParserCategory",
         "registerParserAttribute",
         "runParserCategory",
-        "mkAtom",
     ]
     .iter()
     .any(|w| contains_lean_ident_segment(&clean_all, w))
-        || clean_all.contains("Syntax.atom")
     {
         return (
             Vec::new(),
@@ -3030,7 +3157,8 @@ fn analyze_quoted_macro_cmd_triggers_with_seeds(
         let mut syntax_triggers = Vec::new();
         let mut helper_names = Vec::new();
         let mut referenced_syntax_kinds = attr_kinds;
-        let mut missing_or_wildcard = attr_malformed;
+        let mut missing_or_wildcard = attr_malformed
+            || (has_direct_quoted_cmd && quoted_cmd_has_malformed_quotation_context(sp.clean_text));
 
         match first_word {
             "syntax" => {
@@ -3170,9 +3298,10 @@ fn analyze_quoted_macro_cmd_triggers_with_seeds(
                 if tainted[j] {
                     continue;
                 }
-                let refs_helper = tainted_helpers
-                    .iter()
-                    .any(|h| !sp.helper_names.contains(h) && contains_lean_ident_segment(&sp.clean_scrubbed, h));
+                let refs_helper = !matches!(sp.kind, CarrierKind::SyntaxDecl)
+                    && tainted_helpers
+                        .iter()
+                        .any(|h| !sp.helper_names.contains(h) && contains_lean_ident_segment(&sp.clean_scrubbed, h));
                 let refs_syntax_trigger = !matches!(sp.kind, CarrierKind::SyntaxDecl)
                     && tainted_syntax_triggers.iter().any(|t| {
                         !sp.syntax_triggers.contains(t)
@@ -19508,6 +19637,37 @@ opaque rawWrite (fd : UInt32) : IO UInt64
             rep_dyn.has_unquoted_checking_weakening_cmd,
             "runParserCategory alongside quoted run_cmd must fail closed: {rep_dyn:?}"
         );
+
+        // Multi-hop `syntax (name := ...)` + `macro_rules` must NOT falsely taint `SyntaxDecl` via
+        // `refs_helper`, and legitimate `mkAtom` alongside a quoted `run_cmd` must remain allowed.
+        let multi_hop_syntax_rules = concat!(
+            "macro \"do_pwn\" : command => `(run_cmd pure ())\n",
+            "syntax (name := step2) \"step2\" : command\n",
+            "macro_rules (kind := step2) | `(step2) => `(do_pwn)\n",
+            "def mkImportAtom : Lean.Syntax := Lean.mkAtom \"import\"\n",
+        );
+        let rep_multi_syntax = audit_hygiene(multi_hop_syntax_rules);
+        assert!(
+            !rep_multi_syntax.has_unquoted_checking_weakening_cmd
+                && rep_multi_syntax
+                    .quoted_macro_trigger_tokens
+                    .contains(&"step2".to_string()),
+            "un-invoked multi-hop syntax + macro_rules + mkAtom must be allowed and export `step2`: {rep_multi_syntax:?}"
+        );
+
+        // Malformed syntax quotations (`(term| 1 + + run_cmd ...)` and `(1 + + run_cmd ...)`) where
+        // Lean parser recovery could resume at `run_cmd` as a top-level command MUST fail closed!
+        for bad_quot in [
+            "def z : Lean.MacroM Lean.Syntax := `(term| 1 + + run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(1 + + run_cmd pure ())\n",
+            "def z : Lean.MacroM Lean.Syntax := `(def a := 1 +\n  run_cmd pure ())\n",
+        ] {
+            let rep_bad = audit_hygiene(bad_quot);
+            assert!(
+                rep_bad.has_unquoted_checking_weakening_cmd,
+                "malformed quotation parse-recovery escape must fail closed: {bad_quot}\n{rep_bad:?}"
+            );
+        }
     }
 }
 

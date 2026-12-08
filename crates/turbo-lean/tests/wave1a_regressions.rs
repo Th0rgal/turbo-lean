@@ -1163,6 +1163,10 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
     // (i) direct `do_pwn` invocation (via transitive `Mid`),
     // (ii) `macro_rules`-defined `do_pwn_rules` invocation,
     // (iii) helper-wrapping `macro "step2" : command => mkEvilHelper`.
+    let malformed_quot_src = format!(
+        "import Lean\nopen Lean\ndef z : MacroM Syntax := `(term| 1 + + run_cmd do IO.FS.writeFile {:?} \"pwn_malformed\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1208,6 +1212,10 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
             "cross_module_elab_wrapping_imported_elab",
             "import A\nelab \"b_step2\" : command => do Lean.Elab.Command.elabCommand (← `(elab_pwn))\ntheorem b_ok : 1 = 1 := rfl\n",
         ),
+        (
+            "malformed_term_quotation_parse_recovery",
+            malformed_quot_src.as_str(),
+        ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();
 
@@ -1245,6 +1253,28 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         assert!(
             !cross_call_marker.exists(),
             "`{attack_label}` must NEVER execute run_cmd IO on check (WITH persistent daemon)!"
+        );
+
+        let bad_decl_check = run_turbo(
+            &cache_dir,
+            &[
+                "--allow-macro-cmd",
+                "check",
+                cross_call_proj.join("B.lean").to_str().unwrap(),
+                "--decl",
+                "b_ok",
+                "--project-dir",
+                cross_call_proj.to_str().unwrap(),
+            ],
+            &[],
+        );
+        assert!(
+            !bad_decl_check.status.success(),
+            "`{attack_label}` MUST fail closed on check --decl!"
+        );
+        assert!(
+            !cross_call_marker.exists(),
+            "`{attack_label}` must NEVER execute run_cmd IO on check --decl!"
         );
 
         let bad_build = run_turbo(

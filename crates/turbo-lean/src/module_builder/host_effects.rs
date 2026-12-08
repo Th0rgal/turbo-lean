@@ -1823,13 +1823,17 @@ fn collect_module_macro_triggers_dfs(
                 }
             }
         } else if !upstream.triggers.is_empty() {
-            if let Ok(raw) = fs::read_to_string(&src_path) {
-                let up_vec: Vec<String> = upstream.triggers.iter().cloned().collect();
-                if splitter::find_macro_trigger_reference(&raw, &up_vec).is_some() {
-                    let transitive =
-                        splitter::extract_transitive_macro_triggers_from_seeds(&raw, &up_vec);
-                    upstream.triggers.extend(transitive);
-                }
+            let raw = fs::read_to_string(&src_path).with_context(|| {
+                format!(
+                    "Failed to read imported git-pinned module `{mod_name}` ({}) for macro hygiene check",
+                    src_path.display()
+                )
+            })?;
+            let up_vec: Vec<String> = upstream.triggers.iter().cloned().collect();
+            if splitter::find_macro_trigger_reference(&raw, &up_vec).is_some() {
+                let transitive =
+                    splitter::extract_transitive_macro_triggers_from_seeds(&raw, &up_vec);
+                upstream.triggers.extend(transitive);
             }
         }
         upstream.triggers.extend(own_triggers);

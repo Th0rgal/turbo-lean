@@ -1562,7 +1562,7 @@ pub(super) fn check_single_file(
                     whole_verified_types = rep.decl_types;
                     kernel_audited = true;
                     if src.contains("#eval") {
-                        if let Ok(Some(eval_rep)) = crate::zygote::try_local_zygote_eval_with_args(
+                        match crate::zygote::try_local_zygote_eval_with_args(
                             store,
                             &zygote_env,
                             Path::new(&lean_bin),
@@ -1572,14 +1572,34 @@ pub(super) fn check_single_file(
                             Some(&canon_resolved_initial.to_string_lossy()),
                             0,
                             &file_lean_args,
-                        ) {
-                            if eval_rep.import_ok
-                                && eval_rep.ok
-                                && !eval_rep.crashed
-                                && !eval_rep.timed_out
+                        )
+                        .with_context(|| format!("Check failed for {}", orig_display))?
+                        {
+                            Some(eval_rep)
+                                if eval_rep.import_ok
+                                    && eval_rep.ok
+                                    && !eval_rep.crashed
+                                    && !eval_rep.timed_out =>
                             {
                                 eval_stdout_text = eval_rep.stdout;
                                 eval_messages = eval_rep.messages;
+                            }
+                            Some(eval_rep)
+                                if eval_rep.crashed || eval_rep.timed_out || eval_rep.import_ok =>
+                            {
+                                let raw_err = eval_rep
+                                    .errors
+                                    .join("\n")
+                                    .replace("<zygote-eval>", &orig_display)
+                                    .replace("<zygote-decl>", &orig_display)
+                                    .replace("<zygote-shard>", &orig_display);
+                                anyhow::bail!("Check failed for {}:\n{}", orig_display, raw_err);
+                            }
+                            _ => {
+                                // Daemon unavailable for `#eval` stream capture; run `run_cli_audit`
+                                // so `#eval` stdout and `"mode": "whole_file"` are never silently dropped.
+                                verified_via_zygote_eval = false;
+                                kernel_audited = false;
                             }
                         }
                     }

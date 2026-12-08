@@ -7114,8 +7114,13 @@ for raw in sys.stdin:
             let errors = reply["errors"].to_string();
             if reply["ok"] == true {
                 accepted.push(format!("{label}: {reply}"));
-            } else if label != "weak prefix" && !errors.contains("KernelReplay") {
-                // `weak.` options are ignored by Lean, so the normal kernel check rejects that one.
+            } else if label != "weak prefix"
+                && !errors.contains("KernelReplay")
+                && !errors.contains("[TurboLean.KernelGate]")
+            {
+                // `weak.` options are ignored by Lean, so the normal kernel check rejects that one;
+                // non-eval modes reject `run_elab` upfront at `[TurboLean.KernelGate]`, while `eval`
+                // exercises `KernelReplay`.
                 replay_missing.push(format!("{label}: {reply}"));
             }
         }
