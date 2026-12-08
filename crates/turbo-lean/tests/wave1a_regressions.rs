@@ -1203,6 +1203,18 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nopen Lean\n@[term_parser] def fooTP := Parser.leading_parser \"foo_tp\"\ndef z (foo_tp : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_term_parser_attr\")\ntheorem b_ok : 1 = 1 := rfl\n",
         cross_call_marker.to_string_lossy()
     );
+    let skipped_def_parser_in_macro_lhs_src = format!(
+        "import Lean\nopen Lean Parser\ndef p : Parser := ident\nmacro \"foo_mp\" x:p : term => `(0)\ndef z (foo_mp : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_def_parser_macro_lhs\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let skipped_def_parser_in_elab_lhs_src = format!(
+        "import Lean\nopen Lean Parser\ndef p : Parser := ident\nelab \"foo_ep\" x:p : term => pure (mkNatLit 0)\ndef z (foo_ep : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_def_parser_elab_lhs\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let shadowed_macro_rules_dynamic_syntax_src = format!(
+        "import Lean\nopen Lean\ndef mkSyntaxCmd : MacroM Syntax := `(syntax \"foo_dyn\" : term)\nmacro \"gen_tok_dyn\" : command => `(section end)\nmacro_rules | `(gen_tok_dyn) => mkSyntaxCmd\ngen_tok_dyn\ndef z (foo_dyn : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_shadowed_macro_rules\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1287,6 +1299,18 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "low_level_term_parser_attr_layer2",
             low_level_term_parser_attr_src.as_str(),
+        ),
+        (
+            "skipped_def_parser_in_macro_lhs_layer2",
+            skipped_def_parser_in_macro_lhs_src.as_str(),
+        ),
+        (
+            "skipped_def_parser_in_elab_lhs_layer2",
+            skipped_def_parser_in_elab_lhs_src.as_str(),
+        ),
+        (
+            "shadowed_macro_rules_dynamic_syntax_layer2",
+            shadowed_macro_rules_dynamic_syntax_src.as_str(),
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();

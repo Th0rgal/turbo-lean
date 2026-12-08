@@ -555,7 +555,45 @@ def isSkippableNonGrammarCommand (cmd : Syntax) : Bool :=
   k == `Lean.Parser.Command.initGrindNorm ||
   k == `Lean.Parser.Command.registerErrorExplanationStx
 
-partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.FrontendM (Option String) := do
+def isGrammarWithRhsCommand (cmd : Syntax) : Bool :=
+  let k := cmd.getKind
+  k == `Lean.Parser.Command.macro ||
+  k == `Lean.Parser.Command.elab ||
+  k == `Lean.Parser.Command.notation
+
+def stubGrammarRhs (leaf : Syntax) : Syntax :=
+  let k := leaf.getKind
+  if k == `Lean.Parser.Command.macro && leaf.getNumArgs >= 9 then
+    let tail := leaf.getArg 8
+    if tail.getKind == `Lean.Parser.Command.macroTail && tail.getNumArgs >= 4 then
+      let rhsStub := Unhygienic.run `(_root_.Lean.Macro.throwUnsupported)
+      let oldRhs := tail.getArg 3
+      let newRhs := if oldRhs.getKind == `Lean.Parser.Command.macroRhs then
+        Syntax.node SourceInfo.none `Lean.Parser.Command.macroRhs #[rhsStub]
+      else rhsStub
+      leaf.setArg 8 (tail.setArg 3 newRhs)
+    else leaf
+  else if k == `Lean.Parser.Command.elab && leaf.getNumArgs >= 9 then
+    let tail := leaf.getArg 8
+    if tail.getKind == `Lean.Parser.Command.elabTail && tail.getNumArgs >= 5 then
+      let rhsStub := Unhygienic.run `(_root_.Lean.Elab.throwUnsupportedSyntax)
+      leaf.setArg 8 ((tail.setArg 2 mkNullNode).setArg 4 rhsStub)
+    else leaf
+  else if k == `Lean.Parser.Command.notation && leaf.getNumArgs >= 10 then
+    leaf.setArg 9 (Syntax.mkNumLit "0")
+  else
+    leaf
+
+def isScopeOrVarContextCommand (cmd : Syntax) : Bool :=
+  let k := cmd.getKind
+  k == `Lean.Parser.Command.open ||
+  k == `Lean.Parser.Command.export ||
+  k == `Lean.Parser.Command.set_option ||
+  k == `Lean.Parser.Command.variable ||
+  k == `Lean.Parser.Command.include ||
+  k == `Lean.Parser.Command.omit
+
+partial def loopVerifyQuotedParse (ictx : Parser.InputContext) (seenUnresolvedMacroRhs : Bool := false) : Frontend.FrontendM (Option String) := do
   Frontend.updateCmdPos
   let cmdState ← Frontend.getCommandState
   let pstate ← Frontend.getParserState
@@ -574,6 +612,8 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.Fronte
     return some "[TurboLean.KernelGate] top-level checking-weakening command is forbidden"
   if Parser.isTerminalCommand cmd then
     return none
+  if seenUnresolvedMacroRhs && !((`Lean.Parser.Command).isPrefixOf cmd.getKind) then
+    return some "[TurboLean.KernelGate] custom top-level command macro after unresolved same-file macro RHS is forbidden under --allow-macro-cmd"
   let expOpt ← Frontend.runCommandElabM do
     try
       let e ← liftMacroM (expandMacros cmd)
@@ -584,10 +624,12 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.Fronte
     | return some "[TurboLean.KernelGate] macro expansion failed inside --allow-macro-cmd module"
   if stxHasUnquotedCheckingWeakeningCmd false exp then
     return some "[TurboLean.KernelGate] top-level checking-weakening command is forbidden"
+  let mut unresolvedMacroRhs := seenUnresolvedMacroRhs
   for leaf in flattenNullCommands exp do
     if stxHasLowLevelParserAttr false leaf then
       return some "[TurboLean.KernelGate] low-level @[..._parser] attribute cannot be combined with macro-quoted checking-weakening command"
     if mustElaborateForParser leaf then
+      let preState ← Frontend.getCommandState
       let threw ← try
         Frontend.elabCommandAtFrontend leaf
         pure false
@@ -595,8 +637,38 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.Fronte
         pure true
       let hasErrs := (← Frontend.getCommandState).messages.hasErrors
       Frontend.setMessages {}
-      if threw || (isDeclarativeSyntaxCommand leaf && hasErrs) then
-        return some "[TurboLean.KernelGate] syntax/grammar registration command failed under --allow-macro-cmd"
+      if threw || hasErrs then
+        if !threw && isGrammarWithRhsCommand leaf then
+          -- Re-elaborate from `preState` with the RHS replaced by a closed stub (and `warningAsError`
+          -- cleared so unused notation binders do not masquerade as LHS errors). Any remaining error
+          -- means the LHS syntax/parsers/categories themselves failed (e.g. `x:p` referencing a
+          -- skipped same-file `def p : Parser`), which must fail closed immediately!
+          let nonWarnScopes := match preState.scopes with
+            | hd :: tl => { hd with opts := hd.opts.setBool `warningAsError false } :: tl
+            | [] => []
+          Frontend.setCommandState { preState with messages := {}, scopes := nonWarnScopes }
+          let stubThrew ← try
+            Frontend.elabCommandAtFrontend (stubGrammarRhs leaf)
+            pure false
+          catch _ =>
+            pure true
+          let stubErrs := (← Frontend.getCommandState).messages.hasErrors
+          let postStubState ← Frontend.getCommandState
+          let restoredScopes := match postStubState.scopes, preState.scopes with
+            | hd :: tl, origHd :: _ => { hd with opts := origHd.opts } :: tl
+            | scs, _ => scs
+          Frontend.setCommandState { postStubState with messages := {}, scopes := restoredScopes }
+          if stubThrew || stubErrs then
+            return some "[TurboLean.KernelGate] macro/elab/notation LHS syntax failed to elaborate under --allow-macro-cmd"
+          if leaf.getKind != `Lean.Parser.Command.elab then
+            unresolvedMacroRhs := true
+        else if !threw && (leaf.getKind == `Lean.Parser.Command.macro_rules || leaf.getKind == `Lean.Parser.Command.elab_rules) then
+          if leaf.getKind == `Lean.Parser.Command.macro_rules then
+            unresolvedMacroRhs := true
+        else if !threw && isScopeOrVarContextCommand leaf then
+          pure ()
+        else
+          return some "[TurboLean.KernelGate] syntax/grammar registration command failed under --allow-macro-cmd"
     else if isSkippableNonGrammarCommand leaf then
       if leaf.getKind == `Lean.Parser.Command.initialize && stxMentionsParserExtension leaf then
         return some "[TurboLean.KernelGate] parser-extension initializer cannot be combined with macro-quoted checking-weakening command"
@@ -604,7 +676,7 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.Fronte
         return some "[TurboLean.KernelGate] grammar command inside mutual block is forbidden under --allow-macro-cmd"
     else
       return some s!"[TurboLean.KernelGate] command kind `{leaf.getKind}` cannot be combined with macro-quoted checking-weakening command under --allow-macro-cmd"
-  loopVerifyQuotedParse ictx
+  loopVerifyQuotedParse ictx unresolvedMacroRhs
 
 inductive QuotedParseVerdict where
   | ok
@@ -626,7 +698,7 @@ def verifyQuotedMacroCmdFile (filePath : String) : IO QuotedParseVerdict := do
   catch e =>
     return .importMissing s!"[TurboLean.KernelGate] failed to import header under --allow-macro-cmd: {e}"
   let initState := Command.mkState env {} {}
-  let (errOpt, _) ← (loopVerifyQuotedParse inputCtx { inputCtx }).run {
+  let (errOpt, _) ← (loopVerifyQuotedParse inputCtx false { inputCtx }).run {
     commandState := initState
     parserState := parserState
     cmdPos := parserState.pos

@@ -2051,9 +2051,9 @@ fn verify_target_quoted_macro_cmd_parse(
             // Exit code 3 (`importMissing`):
             if allow_defer_unbuilt_workspace_imports {
                 // Only `module_builder` DAG planning (`dag.rs`) sets this flag because every DAG
-                // node subsequently runs `build_module_lean_command` with strict `exit 0` check
-                // once upstream DAG `.olean`s compile. Still require at least one header import
-                // to resolve to a real local/dep module so bogus imports fail closed immediately.
+                // node subsequently runs `build_module_compile_command_with_priority` with strict
+                // `exit 0` check once upstream DAG `.olean`s compile. Still require at least one
+                // header import to resolve to a real local/dep module so bogus imports fail closed.
                 let has_local_import = !imports.is_empty()
                     && imports.iter().any(|imp| {
                         resolve_module_source_for_macro_triggers(
