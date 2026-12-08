@@ -695,15 +695,59 @@ fn is_lake_internal_path(rel_path: &str) -> bool {
     rel_path == ".lake" || rel_path.starts_with(".lake/") || rel_path.contains("/.lake/")
 }
 
-/// Returns `true` when `rel_path` matches [`DOC_PATH_GLOBS`] (`*.md`, `docs/**`,
-/// `SPEC_CARDS/**`, `roadmap/**`, `LICENSE*`). Callers must always check
-/// `effective_protected_paths` first so `TRUSTED.md`, `.github/**`, etc. stay fail-closed.
+const DOC_SUBDIR_ALLOWED_EXTS: &[&str] = &[
+    ".md", ".txt", ".rst", ".adoc", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf",
+    ".bib", ".tex",
+];
+
+fn has_allowed_doc_subdir_ext(norm_path: &str) -> bool {
+    let lower = norm_path.to_ascii_lowercase();
+    DOC_SUBDIR_ALLOWED_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_plain_license_filename(norm_path: &str) -> bool {
+    let fname = norm_path.rsplit('/').next().unwrap_or(norm_path);
+    if !segment_glob_match("LICENSE*", fname) {
+        return false;
+    }
+    match fname.rsplit_once('.') {
+        None => true,
+        Some((_, ext)) => matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "md" | "txt" | "rst" | "adoc" | "mit" | "apache" | "bsd"
+        ),
+    }
+}
+
+/// Returns `true` when `rel_path` is non-code documentation matching [`DOC_PATH_GLOBS`]
+/// (`*.md`, `docs/**`, `SPEC_CARDS/**`, `roadmap/**`, `LICENSE*`). Code or script files placed
+/// inside `docs/**`, `SPEC_CARDS/**`, or `roadmap/**` (such as `docs/Exploit.lean` or
+/// `docs/tool.py`) return `false` so they never bypass `audited_lean_files` as `docs_only`.
+/// Callers must always check `effective_protected_paths` first so `TRUSTED.md`, `.github/**`,
+/// etc. stay fail-closed.
 pub fn is_doc_path(rel_path: &str) -> bool {
     let norm = normalize_rel_path(rel_path);
     if norm.is_empty() {
         return false;
     }
-    DOC_PATH_GLOBS.iter().any(|pat| path_glob_match(pat, &norm))
+    if path_glob_match("*.md", &norm) || path_glob_match("**/*.md", &norm) {
+        return true;
+    }
+    if (path_glob_match("LICENSE*", &norm) || path_glob_match("**/LICENSE*", &norm))
+        && is_plain_license_filename(&norm)
+    {
+        return true;
+    }
+    if (path_glob_match("docs/**", &norm)
+        || path_glob_match("SPEC_CARDS/**", &norm)
+        || path_glob_match("roadmap/**", &norm))
+        && has_allowed_doc_subdir_ext(&norm)
+    {
+        return true;
+    }
+    false
 }
 
 fn strip_lean_line_comment(line: &str) -> &str {
@@ -3351,6 +3395,10 @@ protected_paths = [
         assert!(is_doc_path("roadmap/OPEN_CHALLENGES.md"));
         assert!(is_doc_path("LICENSE-MIT"));
         assert!(!is_doc_path("lean/TurboLean/Proofs/Helper.lean"));
+        assert!(!is_doc_path("docs/Sneaky.lean"));
+        assert!(!is_doc_path("docs/tool.py"));
+        assert!(!is_doc_path("roadmap/run.sh"));
+        assert!(!is_doc_path("LICENSE.py"));
 
         assert_eq!(
             scan_lean_added_line_escalations("set_option maxHeartbeats 800000"),

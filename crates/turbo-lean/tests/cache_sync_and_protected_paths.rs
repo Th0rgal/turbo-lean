@@ -1586,6 +1586,33 @@ fn pr_verify_implicit_protected_paths_docs_only_and_anti_slop_guards() {
     let _ = fs::remove_file(repo.join("LICENSE"));
     git_cmd(&repo, &["checkout", "--", "."]);
 
+    // (b.3) Unaudited `.lean` or script inside `docs/**` (`docs/Sneaky.lean`, `docs/tool.py`)
+    //       MUST fail closed to `spec_or_tcb_delta` (never bypass `audited_lean_files` as `docs_only`).
+    write_file(&repo.join("docs/Sneaky.lean"), "def sneaky : Nat := 42\n");
+    write_file(&repo.join("docs/tool.py"), "print('not docs')\n");
+    let out_sneaky_doc = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_empty_sha,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_sneaky_doc["trust_tier"], "spec_or_tcb_delta",
+        "code files under docs/** must fail closed to spec_or_tcb_delta: {out_sneaky_doc}"
+    );
+    assert_eq!(
+        out_sneaky_doc["auto_merge_eligible"], false,
+        "{out_sneaky_doc}"
+    );
+    let _ = fs::remove_dir_all(repo.join("docs"));
+    git_cmd(&repo, &["checkout", "--", "."]);
+
     // (c.1) Anti-slop guard on `+set_option maxHeartbeats` in a proof-only `.lean` diff:
     //       `trust_tier = "mechanical_only"`, non-empty `slop_flags`, `auto_merge_eligible = false`,
     //       plus receipt tamper failure on `slop_flags` and `auto_merge_eligible`.
