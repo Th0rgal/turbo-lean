@@ -556,6 +556,14 @@ fn proved_runs_twins_lint_rejects_disconnected_and_admits_bridged_pairs_cli_and_
             "conditional_hypothesis",
             "def computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ntheorem cond_bridge (n : Nat) (h : n = 0) : computeLegacy n = computeSpec n := by subst h; rfl\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
         ),
+        (
+            "namespace_shadow_short_name_collision",
+            "namespace Shadow\ndef computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := 2 * n\ntheorem computeLegacy_eq_computeSpec (n : Nat) : computeLegacy n = computeSpec n := by\n  unfold computeLegacy computeSpec; omega\nend Shadow\ndef computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
+        ),
+        (
+            "private_vs_public_short_name_collision",
+            "namespace PrivShadow\nprivate def computeSpec (n : Nat) : Nat := n + n\nprivate def computeLegacy (n : Nat) : Nat := 2 * n\nprivate theorem computeLegacy_eq_computeSpec (n : Nat) : computeLegacy n = computeSpec n := by\n  unfold computeLegacy computeSpec; omega\nend PrivShadow\ndef computeSpec (n : Nat) : Nat := n + n\ndef computeLegacy (n : Nat) : Nat := if n = 5 then 0 else 2 * n\ndef main : IO Unit := IO.println s!\"{computeSpec 5}\"\n",
+        ),
     ] {
         fs::write(&mod_file, fake_bridge).unwrap();
         run_lake(&proj, &["build"]);

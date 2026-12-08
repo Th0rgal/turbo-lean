@@ -4634,25 +4634,23 @@ fn extract_twin_pair_candidates(src_raw: &str) -> Vec<(String, String)> {
 
 fn detect_unbridged_twins(
     rel_label: &str,
-    mod_name: &str,
     src_raw: &str,
+    kernel_twin_pairs: &[(String, String, String, String)],
     csimp_pairs: &[(String, String, String)],
     equiv_bridges: &[(String, String, String)],
 ) -> Vec<String> {
-    let pairs = extract_twin_pair_candidates(src_raw);
-    if pairs.is_empty() {
+    let lexical_pairs = extract_twin_pair_candidates(src_raw);
+    if kernel_twin_pairs.is_empty() && lexical_pairs.is_empty() {
         return Vec::new();
     }
-    // Build symmetric + transitive equivalence graph over canonical & short names.
+    // Build symmetric + transitive equivalence graph strictly over EXACT canonical kernel names
+    // (never stripping namespaces or module prefixes to short segments, so `Shadow.f = Shadow.g`
+    // or an imported bridge can never satisfy an unrelated `f` / `g` sibling pair).
     let mut adj: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     let mut add_edge = |a: &str, b: &str| {
-        for x in [a.to_string(), a.rsplit('.').next().unwrap_or(a).to_string()] {
-            for y in [b.to_string(), b.rsplit('.').next().unwrap_or(b).to_string()] {
-                if !x.is_empty() && !y.is_empty() && x != y {
-                    adj.entry(x.clone()).or_default().push(y.clone());
-                    adj.entry(y).or_default().push(x.clone());
-                }
-            }
+        if !a.is_empty() && !b.is_empty() && a != b {
+            adj.entry(a.to_string()).or_default().push(b.to_string());
+            adj.entry(b.to_string()).or_default().push(a.to_string());
         }
     };
     for (f, t, _) in csimp_pairs {
@@ -4662,22 +4660,13 @@ fn detect_unbridged_twins(
         add_edge(l, r);
     }
     let are_bridged = |d1: &str, d2: &str| -> bool {
-        let candidates_1 = [
-            d1.to_string(),
-            format!("{mod_name}.{d1}"),
-            d1.rsplit('.').next().unwrap_or(d1).to_string(),
-        ];
-        let targets_2: std::collections::HashSet<String> = [
-            d2.to_string(),
-            format!("{mod_name}.{d2}"),
-            d2.rsplit('.').next().unwrap_or(d2).to_string(),
-        ]
-        .into_iter()
-        .collect();
+        if d1.is_empty() || d2.is_empty() {
+            return false;
+        }
         let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut stack: Vec<String> = candidates_1.into_iter().collect();
+        let mut stack: Vec<String> = vec![d1.to_string()];
         while let Some(cur) = stack.pop() {
-            if targets_2.contains(&cur) {
+            if cur == d2 {
                 return true;
             }
             if !visited.insert(cur.clone()) {
@@ -4694,11 +4683,43 @@ fn detect_unbridged_twins(
         false
     };
 
+    let mut all_pairs: Vec<(String, String, String, String)> = Vec::new();
+    let mut covered_user: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut seen_canon: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    for (bc, tc, bu, tu) in kernel_twin_pairs {
+        let c_key = if bc <= tc {
+            (bc.clone(), tc.clone())
+        } else {
+            (tc.clone(), bc.clone())
+        };
+        if seen_canon.insert(c_key) {
+            let u_key = if bu <= tu {
+                (bu.clone(), tu.clone())
+            } else {
+                (tu.clone(), bu.clone())
+            };
+            covered_user.insert(u_key);
+            all_pairs.push((bc.clone(), tc.clone(), bu.clone(), tu.clone()));
+        }
+    }
+    for (d1, d2) in &lexical_pairs {
+        let u_key = if d1 <= d2 {
+            (d1.clone(), d2.clone())
+        } else {
+            (d2.clone(), d1.clone())
+        };
+        if !covered_user.contains(&u_key) && seen_canon.insert(u_key) {
+            all_pairs.push((d1.clone(), d2.clone(), d1.clone(), d2.clone()));
+        }
+    }
+
     let mut violations = Vec::new();
-    for (d1, d2) in &pairs {
-        if !are_bridged(d1, d2) {
+    for (b_canon, t_canon, b_disp, t_disp) in &all_pairs {
+        if !are_bridged(b_canon, t_canon) {
             violations.push(format!(
-                "[TurboLean.ProvedRuns] twins lint: disconnected sibling declarations `{d1}` and `{d2}` in `{rel_label}` lack a universal extensional in-kernel equivalence theorem or `@[csimp]` bridge"
+                "[TurboLean.ProvedRuns] twins lint: disconnected sibling declarations `{b_disp}` and `{t_disp}` in `{rel_label}` lack a universal extensional in-kernel equivalence theorem or `@[csimp]` bridge"
             ));
         }
     }
@@ -5082,8 +5103,8 @@ fn proved_runs_audit_compiled_file(
         .unwrap_or_else(|| file.display().to_string());
     out.twins_violations = detect_unbridged_twins(
         &rel_label,
-        &spec.module_name,
         &src_raw,
+        &reply.kernel_twin_pairs,
         &reply.csimp_pairs,
         &reply.equiv_bridges,
     );

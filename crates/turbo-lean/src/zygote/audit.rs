@@ -116,6 +116,8 @@ pub(crate) struct ProvedRunsAuditReply {
     pub csimp_pairs: Vec<(String, String, String)>,
     #[serde(default)]
     pub equiv_bridges: Vec<(String, String, String)>,
+    #[serde(default)]
+    pub kernel_twin_pairs: Vec<(String, String, String, String)>,
 }
 
 /// Verify that every expected `(decl_name, expected_kernel_type_hash)` pair was elaborated in the

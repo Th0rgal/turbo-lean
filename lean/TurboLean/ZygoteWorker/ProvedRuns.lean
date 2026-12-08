@@ -298,13 +298,39 @@ def provedRunsReplayModule
 def provedRunsTrustBypassToJson (b : ProvedRunsTrustBypass) : String :=
   s!"\{\"module\":\"{jsonEscape b.modName}\",\"decl\":\"{jsonEscape b.declName}\",\"user_decl\":\"{jsonEscape b.userDecl}\",\"kind\":\"{jsonEscape b.kind}\",\"line\":{b.line},\"detail\":\"{jsonEscape b.detail}\"}"
 
+def provedRunsTwinSuffixes : List String := [
+  "_unverified", "Unverified",
+  "_legacy", "Legacy",
+  "_fast", "Fast",
+  "_slow", "Slow",
+  "_impl", "Impl",
+  "_spec", "Spec",
+  "_old", "Old",
+  "_new", "New",
+  "_ref", "Ref",
+  "_v1", "V1",
+  "_v2", "V2"
+]
+
+def provedRunsSplitTwinStem (shortName : String) : String × Bool := Id.run do
+  for suf in provedRunsTwinSuffixes do
+    if shortName.endsWith suf then
+      let stemLen := shortName.utf8ByteSize - suf.utf8ByteSize
+      if stemLen > 0 then
+        let stem := String.Pos.Raw.extract shortName ⟨0⟩ ⟨stemLen⟩
+        if !stem.isEmpty && stem != "ctorIdx" then
+          return (stem.toLower, true)
+  return (shortName.toLower, false)
+
 def provedRunsShortDeclSegment (s : String) : String :=
   match (s.splitOn ".").reverse with
   | h :: _ => h
   | [] => s
 
+/-- Compute transitive equivalence closure strictly over EXACT canonical kernel names (never
+    stripping namespaces or module prefixes to short segments, preventing `Shadow.f = Shadow.g`
+    or imported bridges from aliasing unrelated `f` / `g` sibling pairs). -/
 def provedRunsComputeTransitiveTwinBridges
-    (modNames : List String)
     (rawPairs : List (String × String))
     (candidates : List TurboLean.ProvedRuns.TwinPair) :
     List (String × String) := Id.run do
@@ -318,22 +344,16 @@ def provedRunsComputeTransitiveTwinBridges
       let curV := m1[v]?.getD #[]
       if curV.contains u then m1 else m1.insert v (curV.push u)
   for (a, b) in rawPairs do
-    for x in [a, provedRunsShortDeclSegment a] do
-      for y in [b, provedRunsShortDeclSegment b] do
-        adj := insertEdge x y adj
+    adj := insertEdge a b adj
   let isConnected (d1 d2 : String) : Bool := Id.run do
-    let mut seeds : Array String := #[d1, provedRunsShortDeclSegment d1]
-    for m in modNames do
-      seeds := seeds.push s!"{m}.{d1}"
-    let mut targets : Std.HashSet String := ({} : Std.HashSet String).insert d2 |>.insert (provedRunsShortDeclSegment d2)
-    for m in modNames do
-      targets := targets.insert s!"{m}.{d2}"
+    if d1.isEmpty || d2.isEmpty then
+      return false
     let mut vis : Std.HashSet String := {}
-    let mut stk : Array String := seeds
+    let mut stk : Array String := #[d1]
     while !stk.isEmpty do
       let cur := stk.back!
       stk := stk.pop
-      if targets.contains cur then
+      if cur == d2 then
         return true
       if !vis.contains cur then
         vis := vis.insert cur
@@ -441,9 +461,9 @@ def provedRunsAuditCliMain
       let m' := m.insert fromD (cur.push (toD, thmD))
       let raws' := raws.push (fromD, toD, thmD)
       let ts' := ts.push (
-        canonicalName (Lean.privateToUserName fromD),
-        canonicalName (Lean.privateToUserName toD),
-        canonicalName (Lean.privateToUserName thmD)
+        canonicalName fromD,
+        canonicalName toD,
+        canonicalName thmD
       )
       (m', raws', ts', sn.insert (fromD, toD, thmD))
 
@@ -476,6 +496,7 @@ def provedRunsAuditCliMain
 
   let targetModSet : Std.HashSet Name := targetMods.foldl (fun s (_, nm) => s.insert nm) {}
   let mut theoremReferencedCustomAxioms : Array Name := #[]
+  let mut requestedCompDecls : Array (Name × Name × Bool × Name × String) := #[]
 
   for i in [:env.header.moduleData.size] do
     if nonSysrootIdx.contains i then
@@ -556,14 +577,23 @@ def provedRunsAuditCliMain
         if isRequestedMod && (Lean.privatePrefix? c).isNone && !fallbackRootSet.contains c then
           fallbackRootSet := fallbackRootSet.insert c
           fallbackModuleRoots := fallbackModuleRoots.push c
+        if isRequestedMod &&
+           (ci matches .defnInfo _ || ci matches .opaqueInfo _ || ci matches .axiomInfo _) &&
+           provedRunsDeclLine env c > 0 &&
+           !(Lean.privateToUserName c).isInternalDetail &&
+           (Lean.Compiler.isUnsafeRecName? c).isNone &&
+           !isDerivedCtorIdxImplDecl env c then
+          let u := Lean.privateToUserName c
+          if let .str nsPfx shortNm := u then
+            requestedCompDecls := requestedCompDecls.push (modNm, c, (Lean.privatePrefix? c).isSome, nsPfx, shortNm)
         if let .thmInfo tv := ci then
           if let some (lhsH, rhsH) := provedRunsEquivHeads? tv.type then
             let pureStandardAxioms := axs.all isAllowedStandardAxiom
             if pureStandardAxioms then
               equivBridges := equivBridges.push (
-                canonicalName (Lean.privateToUserName lhsH),
-                canonicalName (Lean.privateToUserName rhsH),
-                canonicalName (Lean.privateToUserName c)
+                canonicalName lhsH,
+                canonicalName rhsH,
+                canonicalName c
               )
 
   let (rootMode, baseEntryRoots) :=
@@ -823,19 +853,52 @@ def provedRunsAuditCliMain
       if thmD.isAnonymous then true
       else
         let axs : Array Name := Id.run ((Lean.collectAxioms thmD : ReaderT Environment Id (Array Name)).run env)
-        axs.all fun ax => (provedRunsIsForbiddenUnwaiverableAxiom ax).isNone
+        axs.all isAllowedStandardAxiom
     if thmPure then
       rawTwinBridgePairs :=
-        (canonicalName (Lean.privateToUserName fromD), canonicalName (Lean.privateToUserName toD)) :: rawTwinBridgePairs
+        (canonicalName fromD, canonicalName toD) :: rawTwinBridgePairs
 
-  let certEquivBridges := provedRunsComputeTransitiveTwinBridges auditedList rawTwinBridgePairs certCtx.twinPairs
+  -- Combine kernel-discovered twin pairs (exact `(module, isPrivate, userNamespace)` grouping over
+  -- raw unique kernel `canonicalName`) with any public lexical `certCtx.twinPairs`.
+  let mut kernelTwinEntries : Array (String × String × String × String) := #[]
+  let mut allTwinPairs : List TurboLean.ProvedRuns.TwinPair := []
+  let mut seenTwinKey : Std.HashSet String := {}
+  let mut coveredUserPairs : Std.HashSet String := {}
+  for idx1 in [:requestedCompDecls.size] do
+    let (m1, c1, priv1, ns1, s1) := requestedCompDecls[idx1]!
+    let (stem1, hasSuf1) := provedRunsSplitTwinStem s1
+    for idx2 in [idx1 + 1 : requestedCompDecls.size] do
+      let (m2, c2, priv2, ns2, s2) := requestedCompDecls[idx2]!
+      if m1 == m2 && priv1 == priv2 && ns1 == ns2 && c1 != c2 then
+        let (stem2, hasSuf2) := provedRunsSplitTwinStem s2
+        if stem1 == stem2 && (hasSuf1 || hasSuf2) then
+          let bCanon := canonicalName c1
+          let tCanon := canonicalName c2
+          let bUser := canonicalName (Lean.privateToUserName c1)
+          let tUser := canonicalName (Lean.privateToUserName c2)
+          let key := if bCanon ≤ tCanon then s!"{bCanon}|{tCanon}" else s!"{tCanon}|{bCanon}"
+          if !seenTwinKey.contains key then
+            seenTwinKey := seenTwinKey.insert key
+            let uKey := if bUser ≤ tUser then s!"{bUser}|{tUser}" else s!"{tUser}|{bUser}"
+            coveredUserPairs := coveredUserPairs.insert uKey
+            kernelTwinEntries := kernelTwinEntries.push (bCanon, tCanon, bUser, tUser)
+            allTwinPairs := allTwinPairs ++ [{ baseDecl := bCanon, twinDecl := tCanon }]
+  for tp in certCtx.twinPairs do
+    let uKey :=
+      if tp.baseDecl ≤ tp.twinDecl then s!"{tp.baseDecl}|{tp.twinDecl}"
+      else s!"{tp.twinDecl}|{tp.baseDecl}"
+    if !coveredUserPairs.contains uKey && !seenTwinKey.contains uKey then
+      seenTwinKey := seenTwinKey.insert uKey
+      allTwinPairs := allTwinPairs ++ [tp]
+
+  let certEquivBridges := provedRunsComputeTransitiveTwinBridges rawTwinBridgePairs allTwinPairs
   let certReachable : List String := (queue.map canonicalName).toList
   let certEnv : TurboLean.ProvedRuns.ProvedRunsEnv := {
     entryRoots := (entryRoots.map canonicalName).toList
     decls := certDecls.toList
     csimpEdges := certCSimpEdges
     equivBridges := certEquivBridges
-    twinPairs := certCtx.twinPairs
+    twinPairs := allTwinPairs
   }
   let certVerified : Bool :=
     certCtx.manifestParseOk &&
@@ -848,9 +911,11 @@ def provedRunsAuditCliMain
     s!"[\"{jsonEscape f}\",\"{jsonEscape t}\",\"{jsonEscape th}\"]")
   let bridgesJson := String.intercalate "," (equivBridges.toList.map fun (l, r, th) =>
     s!"[\"{jsonEscape l}\",\"{jsonEscape r}\",\"{jsonEscape th}\"]")
+  let kernelTwinsJson := String.intercalate "," (kernelTwinEntries.toList.map fun (bc, tc, bu, tu) =>
+    s!"[\"{jsonEscape bc}\",\"{jsonEscape tc}\",\"{jsonEscape bu}\",\"{jsonEscape tu}\"]")
   let certBoolJson := if certVerified then "true" else "false"
   let payload :=
-    s!"\{\"ok\":true,\"audited\":[{jsonStrList auditedList}],\"root_mode\":\"{jsonEscape rootMode}\",\"entry_roots\":[{jsonStrList rootsList}],\"reachable_count\":{queue.size},\"certificate_verified\":{certBoolJson},\"unwaiverable_violations\":[{jsonStrList unwaiverable.toList}],\"trust_bypasses\":[{bypassJson}],\"csimp_pairs\":[{csimpJson}],\"equiv_bridges\":[{bridgesJson}]}"
+    s!"\{\"ok\":true,\"audited\":[{jsonStrList auditedList}],\"root_mode\":\"{jsonEscape rootMode}\",\"entry_roots\":[{jsonStrList rootsList}],\"reachable_count\":{queue.size},\"certificate_verified\":{certBoolJson},\"unwaiverable_violations\":[{jsonStrList unwaiverable.toList}],\"trust_bypasses\":[{bypassJson}],\"csimp_pairs\":[{csimpJson}],\"equiv_bridges\":[{bridgesJson}],\"kernel_twin_pairs\":[{kernelTwinsJson}]}"
   return (true, payload)
 
 end TurboLean.ZygoteWorker
