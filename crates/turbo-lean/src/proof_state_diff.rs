@@ -523,9 +523,10 @@ h_pos : 0 < n
             let _ = compute_proof_state_diff(before, Some(after)).unwrap();
         }
         let per_100_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let budget_ms = if cfg!(debug_assertions) { 250.0 } else { 25.0 };
         assert!(
-            per_100_ms < 25.0,
-            "100 proof-state diffs should complete in well under 25ms (took {per_100_ms:.2}ms)"
+            per_100_ms < budget_ms,
+            "100 proof-state diffs should complete in well under {budget_ms}ms (took {per_100_ms:.2}ms)"
         );
 
         let diff = compute_proof_state_diff(before, Some(after)).unwrap();

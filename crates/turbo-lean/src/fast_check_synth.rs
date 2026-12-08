@@ -260,16 +260,10 @@ impl SynthVal {
         }
     }
 
-    pub fn to_lean_expr(&self, ty: &SynthType) -> String {
+    pub fn to_lean_expr(&self, ty: &SynthType, ctx: &ModuleSynthContext) -> String {
         match (self, ty) {
             (SynthVal::Nat(n), _) => format!("({n} : Nat)"),
-            (SynthVal::Int(i), _) => {
-                if *i < 0 {
-                    format!("({i} : Int)")
-                } else {
-                    format!("({i} : Int)")
-                }
-            }
+            (SynthVal::Int(i), _) => format!("({i} : Int)"),
             (SynthVal::Bool(b), _) => if *b { "true" } else { "false" }.to_string(),
             (
                 SynthVal::UInt {
@@ -306,13 +300,14 @@ impl SynthVal {
                 format!("(none : Option ({}))", inner.lean_type_annotation())
             }
             (SynthVal::Option(Some(v)), SynthType::Option(inner)) => {
-                format!("(some {})", v.to_lean_expr(inner))
+                format!("(some {})", v.to_lean_expr(inner, ctx))
             }
             (SynthVal::List(xs), SynthType::List(inner)) => {
                 if xs.is_empty() {
                     format!("([] : List ({}))", inner.lean_type_annotation())
                 } else {
-                    let items: Vec<String> = xs.iter().map(|x| x.to_lean_expr(inner)).collect();
+                    let items: Vec<String> =
+                        xs.iter().map(|x| x.to_lean_expr(inner, ctx)).collect();
                     format!("[{}]", items.join(", "))
                 }
             }
@@ -320,27 +315,28 @@ impl SynthVal {
                 if xs.is_empty() {
                     format!("(#[] : Array ({}))", inner.lean_type_annotation())
                 } else {
-                    let items: Vec<String> = xs.iter().map(|x| x.to_lean_expr(inner)).collect();
+                    let items: Vec<String> =
+                        xs.iter().map(|x| x.to_lean_expr(inner, ctx)).collect();
                     format!("#[{}]", items.join(", "))
                 }
             }
             (SynthVal::Prod(a, b), SynthType::Prod(ta, tb)) => {
-                format!("({}, {})", a.to_lean_expr(ta), b.to_lean_expr(tb))
+                format!("({}, {})", a.to_lean_expr(ta, ctx), b.to_lean_expr(tb, ctx))
             }
             (SynthVal::Sum(is_r, v), SynthType::Sum(ta, tb)) => {
                 let ann = ty.lean_type_annotation();
                 if *is_r {
-                    format!("(Sum.inr {} : {ann})", v.to_lean_expr(tb))
+                    format!("(Sum.inr {} : {ann})", v.to_lean_expr(tb, ctx))
                 } else {
-                    format!("(Sum.inl {} : {ann})", v.to_lean_expr(ta))
+                    format!("(Sum.inl {} : {ann})", v.to_lean_expr(ta, ctx))
                 }
             }
             (SynthVal::Except(is_ok, v), SynthType::Except(te, ta)) => {
                 let ann = ty.lean_type_annotation();
                 if *is_ok {
-                    format!("(Except.ok {} : {ann})", v.to_lean_expr(ta))
+                    format!("(Except.ok {} : {ann})", v.to_lean_expr(ta, ctx))
                 } else {
-                    format!("(Except.error {} : {ann})", v.to_lean_expr(te))
+                    format!("(Except.error {} : {ann})", v.to_lean_expr(te, ctx))
                 }
             }
             (
@@ -353,7 +349,7 @@ impl SynthVal {
             ) => {
                 let mut parts = Vec::with_capacity(fields.len());
                 for ((fname, fval), (_, fty)) in fields.iter().zip(ty_fields.iter()) {
-                    parts.push(format!("{fname} := {}", fval.to_lean_expr(fty)));
+                    parts.push(format!("{fname} := {}", fval.to_lean_expr(fty, ctx)));
                 }
                 format!("({{ {} }} : {type_name})", parts.join(", "))
             }
@@ -365,14 +361,15 @@ impl SynthVal {
                 },
                 SynthType::Adt { ctors, .. },
             ) => {
-                if let Some(c_spec) = ctors.iter().find(|c| c.name == *ctor) {
+                let resolved = resolve_adt_ctors(type_name, ctors, ctx);
+                if let Some(c_spec) = resolved.iter().find(|c| c.name == *ctor) {
                     if args.is_empty() {
                         format!("{type_name}.{ctor}")
                     } else {
                         let rendered: Vec<String> = args
                             .iter()
                             .zip(c_spec.fields.iter())
-                            .map(|(v, (_, fty))| v.to_lean_expr(fty))
+                            .map(|(v, (_, fty))| v.to_lean_expr(fty, ctx))
                             .collect();
                         format!("({type_name}.{ctor} {})", rendered.join(" "))
                     }
@@ -466,25 +463,86 @@ fn mask_bits(val: u64, bits: u32) -> u64 {
     }
 }
 
+fn resolve_adt_ctors<'a>(
+    name: &str,
+    inline_ctors: &'a [SynthCtor],
+    ctx: &'a ModuleSynthContext,
+) -> &'a [SynthCtor] {
+    if !inline_ctors.is_empty() {
+        inline_ctors
+    } else if let Some(SynthType::Adt { ctors, .. }) = ctx.types.get(name) {
+        ctors.as_slice()
+    } else {
+        &[]
+    }
+}
+
+fn synth_type_mentions_adt(ty: &SynthType, target: &str) -> bool {
+    match ty {
+        SynthType::Adt { name, .. } => name == target,
+        SynthType::Option(inner) | SynthType::List(inner) | SynthType::Array(inner) => {
+            synth_type_mentions_adt(inner, target)
+        }
+        SynthType::Prod(a, b) | SynthType::Sum(a, b) | SynthType::Except(a, b) => {
+            synth_type_mentions_adt(a, target) || synth_type_mentions_adt(b, target)
+        }
+        SynthType::Struct { fields, .. } => {
+            fields.iter().any(|(_, fty)| synth_type_mentions_adt(fty, target))
+        }
+        _ => false,
+    }
+}
+
+fn substitute_adt_placeholder(ty: &mut SynthType, target: &str, replacement: &SynthType) {
+    match ty {
+        SynthType::Adt { name, ctors } if name == target && ctors.is_empty() => {
+            *ty = replacement.clone();
+        }
+        SynthType::Option(inner) | SynthType::List(inner) | SynthType::Array(inner) => {
+            substitute_adt_placeholder(inner, target, replacement);
+        }
+        SynthType::Prod(a, b) | SynthType::Sum(a, b) | SynthType::Except(a, b) => {
+            substitute_adt_placeholder(a, target, replacement);
+            substitute_adt_placeholder(b, target, replacement);
+        }
+        SynthType::Struct { fields, .. } => {
+            for (_, fty) in fields {
+                substitute_adt_placeholder(fty, target, replacement);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Generate a typed random/boundary value for `ty` at sample `sample_idx` (bounded depth `depth`).
-pub fn synthesize_value(ty: &SynthType, sample_idx: u64, param_idx: usize, depth: usize) -> SynthVal {
+pub fn synthesize_value(
+    ty: &SynthType,
+    ctx: &ModuleSynthContext,
+    sample_idx: u64,
+    param_idx: usize,
+    depth: usize,
+) -> Option<SynthVal> {
     let mut rng = DetRng::new(
         sample_idx
             .wrapping_mul(0x517c_c1b7_2722_0a95)
             .wrapping_add((param_idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
             .wrapping_add(depth as u64),
     );
-    synthesize_value_rng(ty, sample_idx, depth, &mut rng)
+    synthesize_value_rng(ty, ctx, sample_idx, depth, &mut rng)
 }
 
 fn synthesize_value_rng(
     ty: &SynthType,
+    ctx: &ModuleSynthContext,
     sample_idx: u64,
     depth: usize,
     rng: &mut DetRng,
-) -> SynthVal {
+) -> Option<SynthVal> {
+    if depth > 12 {
+        return None;
+    }
     let r = rng.next_u64();
-    match ty {
+    Some(match ty {
         SynthType::Nat => {
             const CORNERS: &[u64] = &[0, 1, 2, 3, 4, 5, 7, 8, 10, 15, 16, 31, 32, 63, 64, 100, 255, 256, 1000];
             if sample_idx < CORNERS.len() as u64 && depth == 0 {
@@ -622,10 +680,11 @@ fn synthesize_value_rng(
             } else {
                 SynthVal::Option(Some(Box::new(synthesize_value_rng(
                     inner,
+                    ctx,
                     sample_idx,
                     depth + 1,
                     rng,
-                ))))
+                )?)))
             }
         }
         SynthType::List(inner) | SynthType::Array(inner) => {
@@ -649,7 +708,7 @@ fn synthesize_value_rng(
             };
             let mut items = Vec::with_capacity(len);
             for _ in 0..len {
-                items.push(synthesize_value_rng(inner, sample_idx, depth + 1, rng));
+                items.push(synthesize_value_rng(inner, ctx, sample_idx, depth + 1, rng)?);
             }
             if matches!(ty, SynthType::Array(_)) {
                 SynthVal::Array(items)
@@ -658,24 +717,24 @@ fn synthesize_value_rng(
             }
         }
         SynthType::Prod(a, b) => SynthVal::Prod(
-            Box::new(synthesize_value_rng(a, sample_idx, depth + 1, rng)),
-            Box::new(synthesize_value_rng(b, sample_idx, depth + 1, rng)),
+            Box::new(synthesize_value_rng(a, ctx, sample_idx, depth + 1, rng)?),
+            Box::new(synthesize_value_rng(b, ctx, sample_idx, depth + 1, rng)?),
         ),
         SynthType::Sum(a, b) => {
             let right = (r & 1) != 0;
             let v = if right {
-                synthesize_value_rng(b, sample_idx, depth + 1, rng)
+                synthesize_value_rng(b, ctx, sample_idx, depth + 1, rng)?
             } else {
-                synthesize_value_rng(a, sample_idx, depth + 1, rng)
+                synthesize_value_rng(a, ctx, sample_idx, depth + 1, rng)?
             };
             SynthVal::Sum(right, Box::new(v))
         }
         SynthType::Except(e, a) => {
             let is_ok = (r % 3) != 0;
             let v = if is_ok {
-                synthesize_value_rng(a, sample_idx, depth + 1, rng)
+                synthesize_value_rng(a, ctx, sample_idx, depth + 1, rng)?
             } else {
-                synthesize_value_rng(e, sample_idx, depth + 1, rng)
+                synthesize_value_rng(e, ctx, sample_idx, depth + 1, rng)?
             };
             SynthVal::Except(is_ok, Box::new(v))
         }
@@ -684,7 +743,7 @@ fn synthesize_value_rng(
             for (fname, fty) in fields {
                 vals.push((
                     fname.clone(),
-                    synthesize_value_rng(fty, sample_idx, depth + 1, rng),
+                    synthesize_value_rng(fty, ctx, sample_idx, depth + 1, rng)?,
                 ));
             }
             SynthVal::Struct {
@@ -693,21 +752,22 @@ fn synthesize_value_rng(
             }
         }
         SynthType::Adt { name, ctors } => {
+            let resolved = resolve_adt_ctors(name, ctors, ctx);
+            if resolved.is_empty() {
+                return None;
+            }
             let eligible: Vec<&SynthCtor> = if depth >= 2 {
-                let non_rec: Vec<&SynthCtor> =
-                    ctors.iter().filter(|c| !c.is_recursive).collect();
-                if non_rec.is_empty() {
-                    ctors.iter().collect()
-                } else {
-                    non_rec
-                }
+                resolved.iter().filter(|c| !c.is_recursive).collect()
             } else {
-                ctors.iter().collect()
+                resolved.iter().collect()
             };
+            if eligible.is_empty() {
+                return None;
+            }
             let chosen = eligible[rng.next_usize(eligible.len())];
             let mut args = Vec::with_capacity(chosen.fields.len());
             for (_, fty) in &chosen.fields {
-                args.push(synthesize_value_rng(fty, sample_idx, depth + 1, rng));
+                args.push(synthesize_value_rng(fty, ctx, sample_idx, depth + 1, rng)?);
             }
             SynthVal::Adt {
                 type_name: name.clone(),
@@ -715,11 +775,11 @@ fn synthesize_value_rng(
                 args,
             }
         }
-    }
+    })
 }
 
 /// Produce prioritized shrink candidates strictly simpler than `val`.
-fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
+fn shrink_candidates(val: &SynthVal, ty: &SynthType, ctx: &ModuleSynthContext) -> Vec<SynthVal> {
     let mut out = Vec::new();
     match (val, ty) {
         (SynthVal::Nat(n), _) => {
@@ -866,7 +926,7 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
         }
         (SynthVal::Option(Some(inner)), SynthType::Option(inner_ty)) => {
             out.push(SynthVal::Option(None));
-            for sc in shrink_candidates(inner, inner_ty) {
+            for sc in shrink_candidates(inner, inner_ty, ctx) {
                 out.push(SynthVal::Option(Some(Box::new(sc))));
             }
         }
@@ -887,7 +947,7 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
                     }
                 }
                 for i in 0..xs.len() {
-                    for sc in shrink_candidates(&xs[i], inner_ty) {
+                    for sc in shrink_candidates(&xs[i], inner_ty, ctx) {
                         let mut c = xs.clone();
                         c[i] = sc;
                         out.push(SynthVal::List(c));
@@ -899,6 +959,7 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
             for lc in shrink_candidates(
                 &SynthVal::List(xs.clone()),
                 &SynthType::List(inner_ty.clone()),
+                ctx,
             ) {
                 if let SynthVal::List(items) = lc {
                     out.push(SynthVal::Array(items));
@@ -906,35 +967,34 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
             }
         }
         (SynthVal::Prod(a, b), SynthType::Prod(ta, tb)) => {
-            for sa in shrink_candidates(a, ta) {
+            for sa in shrink_candidates(a, ta, ctx) {
                 out.push(SynthVal::Prod(Box::new(sa), b.clone()));
             }
-            for sb in shrink_candidates(b, tb) {
+            for sb in shrink_candidates(b, tb, ctx) {
                 out.push(SynthVal::Prod(a.clone(), Box::new(sb)));
             }
         }
         (SynthVal::Sum(is_r, v), SynthType::Sum(ta, tb)) => {
             if *is_r {
-                out.push(SynthVal::Sum(
-                    false,
-                    Box::new(synthesize_value(ta, 0, 0, 2)),
-                ));
-                for sv in shrink_candidates(v, tb) {
+                if let Some(def_l) = synthesize_value(ta, ctx, 0, 0, 2) {
+                    out.push(SynthVal::Sum(false, Box::new(def_l)));
+                }
+                for sv in shrink_candidates(v, tb, ctx) {
                     out.push(SynthVal::Sum(true, Box::new(sv)));
                 }
             } else {
-                for sv in shrink_candidates(v, ta) {
+                for sv in shrink_candidates(v, ta, ctx) {
                     out.push(SynthVal::Sum(false, Box::new(sv)));
                 }
             }
         }
         (SynthVal::Except(is_ok, v), SynthType::Except(te, ta)) => {
             if *is_ok {
-                for sv in shrink_candidates(v, ta) {
+                for sv in shrink_candidates(v, ta, ctx) {
                     out.push(SynthVal::Except(true, Box::new(sv)));
                 }
             } else {
-                for sv in shrink_candidates(v, te) {
+                for sv in shrink_candidates(v, te, ctx) {
                     out.push(SynthVal::Except(false, Box::new(sv)));
                 }
             }
@@ -948,7 +1008,7 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
             },
         ) => {
             for idx in 0..fields.len().min(ty_fields.len()) {
-                for sf in shrink_candidates(&fields[idx].1, &ty_fields[idx].1) {
+                for sf in shrink_candidates(&fields[idx].1, &ty_fields[idx].1, ctx) {
                     let mut next_fields = fields.clone();
                     next_fields[idx].1 = sf;
                     out.push(SynthVal::Struct {
@@ -966,16 +1026,32 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
             },
             SynthType::Adt { ctors, .. },
         ) => {
-            if let Some(cur_idx) = ctors.iter().position(|c| c.name == *ctor) {
-                let cur_spec = &ctors[cur_idx];
-                // 1. Subterm of the exact same recursive ADT type.
+            let resolved = resolve_adt_ctors(type_name, ctors, ctx);
+            if let Some(cur_idx) = resolved.iter().position(|c| c.name == *ctor) {
+                let cur_spec = &resolved[cur_idx];
+                // 1. Direct or container-wrapped subterms of the same recursive ADT type.
                 for (arg_val, (_, arg_ty)) in args.iter().zip(cur_spec.fields.iter()) {
-                    if arg_ty == ty {
-                        out.push(arg_val.clone());
+                    match (arg_val, arg_ty) {
+                        (_, SynthType::Adt { name: an, .. }) if an == type_name => {
+                            out.push(arg_val.clone());
+                        }
+                        (SynthVal::Option(Some(sub)), SynthType::Option(inner))
+                            if matches!(inner.as_ref(), SynthType::Adt { name: an, .. } if an == type_name) =>
+                        {
+                            out.push((**sub).clone());
+                        }
+                        (SynthVal::List(xs) | SynthVal::Array(xs), SynthType::List(inner) | SynthType::Array(inner))
+                            if matches!(inner.as_ref(), SynthType::Adt { name: an, .. } if an == type_name) =>
+                        {
+                            for item in xs {
+                                out.push(item.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 // 2. Earlier nullary / non-recursive constructors.
-                for earlier in &ctors[..cur_idx] {
+                for earlier in &resolved[..cur_idx] {
                     if earlier.fields.is_empty() {
                         out.push(SynthVal::Adt {
                             type_name: type_name.clone(),
@@ -986,7 +1062,7 @@ fn shrink_candidates(val: &SynthVal, ty: &SynthType) -> Vec<SynthVal> {
                 }
                 // 3. Argument-by-argument shrinking.
                 for idx in 0..args.len().min(cur_spec.fields.len()) {
-                    for sa in shrink_candidates(&args[idx], &cur_spec.fields[idx].1) {
+                    for sa in shrink_candidates(&args[idx], &cur_spec.fields[idx].1, ctx) {
                         let mut next_args = args.clone();
                         next_args[idx] = sa;
                         out.push(SynthVal::Adt {
@@ -1359,8 +1435,7 @@ pub fn parse_module_synth_context(lean_src: &str) -> ModuleSynthContext {
                                 all_ok = false;
                                 break;
                             };
-                            if matches!(&parsed_ty, SynthType::Adt { name: tn, .. } if *tn == name)
-                            {
+                            if synth_type_mentions_adt(&parsed_ty, &name) {
                                 is_rec = true;
                             }
                             if bnames.is_empty() {
@@ -1383,17 +1458,16 @@ pub fn parse_module_synth_context(lean_src: &str) -> ModuleSynthContext {
                 }
                 let has_base = ctors.iter().any(|c| !c.is_recursive);
                 if all_ok && !ctors.is_empty() && has_base {
-                    // Replace self-recursive placeholders with 1-level expanded ADT descriptor.
+                    // Populate one level of recursive constructor metadata across both direct and
+                    // container-wrapped (`List Tree`, `Option Chain`, ...) fields; deeper nesting
+                    // resolves dynamically against `ctx.types` via `resolve_adt_ctors`.
                     let base_adt = SynthType::Adt {
                         name: name.clone(),
                         ctors: ctors.clone(),
                     };
                     for c in &mut ctors {
                         for (_, fty) in &mut c.fields {
-                            if matches!(fty, SynthType::Adt { name: tn, ctors: cs } if *tn == name && cs.is_empty())
-                            {
-                                *fty = base_adt.clone();
-                            }
+                            substitute_adt_placeholder(fty, &name, &base_adt);
                         }
                         ctx.ctor_to_adt
                             .insert(format!("{name}.{}", c.name), (name.clone(), c.name.clone()));
@@ -1821,12 +1895,17 @@ impl SParser {
                     _ => Some(SynthPattern::Var(id)),
                 }
             }
-            STok::Num(n) => Some(SynthPattern::IntLit(n as i64)),
+            STok::Num(n) => i64::try_from(n).ok().map(SynthPattern::IntLit),
             STok::Op(op) if op == "-" => {
                 let STok::Num(n) = self.next()? else {
                     return None;
                 };
-                Some(SynthPattern::IntLit(-(n as i64)))
+                let neg = if n == (i64::MAX as u64) + 1 {
+                    Some(i64::MIN)
+                } else {
+                    i64::try_from(n).ok()?.checked_neg()
+                };
+                neg.map(SynthPattern::IntLit)
             }
             STok::LBrack => {
                 let mut items = Vec::new();
@@ -2320,7 +2399,7 @@ impl<'a> EvalSession<'a> {
             SynthExpr::BoolLit(b) => Some(SynthVal::Bool(*b)),
             SynthExpr::StrLit(s) => Some(SynthVal::Str(s.clone())),
             SynthExpr::NatLit(n) => Some(match default_ty {
-                Some(SynthType::Int) => SynthVal::Int(*n as i64),
+                Some(SynthType::Int) => SynthVal::Int(i64::try_from(*n).ok()?),
                 Some(SynthType::UInt8) => SynthVal::UInt {
                     bits: 8,
                     val: *n & 0xFF,
@@ -2551,7 +2630,13 @@ impl<'a> EvalSession<'a> {
                     "!" | "¬" => Some(SynthVal::Bool(!v.as_bool()?)),
                     "-" => match v {
                         SynthVal::Int(i) => i.checked_neg().map(SynthVal::Int),
-                        SynthVal::Nat(n) => Some(SynthVal::Int(-(n as i64))),
+                        SynthVal::Nat(n) => {
+                            if n == (i64::MAX as u64) + 1 {
+                                Some(SynthVal::Int(i64::MIN))
+                            } else {
+                                i64::try_from(n).ok()?.checked_neg().map(SynthVal::Int)
+                            }
+                        }
                         SynthVal::UInt {
                             bits,
                             val,
@@ -2793,7 +2878,7 @@ impl<'a> EvalSession<'a> {
                         }
                         SynthVal::Nat(n) => {
                             sum_nat = sum_nat.checked_add(*n)?;
-                            sum_int = sum_int.checked_add(*n as i64)?;
+                            sum_int = sum_int.checked_add(i64::try_from(*n).ok()?)?;
                         }
                         _ => return None,
                     }
@@ -3003,12 +3088,28 @@ fn eval_arith_op(op: &str, l: SynthVal, r: SynthVal) -> Option<SynthVal> {
             "+" => a.checked_add(b).map(SynthVal::Int),
             "-" => a.checked_sub(b).map(SynthVal::Int),
             "*" => a.checked_mul(b).map(SynthVal::Int),
-            "/" => Some(SynthVal::Int(if b == 0 { 0 } else { a.div_euclid(b) })),
-            "%" => Some(SynthVal::Int(if b == 0 { a } else { a.rem_euclid(b) })),
+            "/" => {
+                if b == 0 {
+                    Some(SynthVal::Int(0))
+                } else {
+                    a.checked_div_euclid(b).map(SynthVal::Int)
+                }
+            }
+            "%" => {
+                if b == 0 {
+                    Some(SynthVal::Int(a))
+                } else {
+                    a.checked_rem_euclid(b).map(SynthVal::Int)
+                }
+            }
             _ => None,
         },
-        (SynthVal::Int(a), SynthVal::Nat(b)) => eval_arith_op(op, SynthVal::Int(a), SynthVal::Int(b as i64)),
-        (SynthVal::Nat(a), SynthVal::Int(b)) => eval_arith_op(op, SynthVal::Int(a as i64), SynthVal::Int(b)),
+        (SynthVal::Int(a), SynthVal::Nat(b)) => {
+            eval_arith_op(op, SynthVal::Int(a), SynthVal::Int(i64::try_from(b).ok()?))
+        }
+        (SynthVal::Nat(a), SynthVal::Int(b)) => {
+            eval_arith_op(op, SynthVal::Int(i64::try_from(a).ok()?), SynthVal::Int(b))
+        }
         (
             SynthVal::UInt {
                 bits,
@@ -3041,12 +3142,27 @@ fn eval_arith_op(op: &str, l: SynthVal, r: SynthVal) -> Option<SynthVal> {
             SynthVal::Fin { modulus: m1, val: a },
             SynthVal::Fin { modulus: m2, val: b },
         ) if m1 == m2 && m1 > 0 => {
+            let m128 = m1 as u128;
+            let a128 = (a % m1) as u128;
+            let b128 = (b % m1) as u128;
             let v = match op {
-                "+" => a.checked_add(b)? % m1,
-                "-" => (a + m1 - (b % m1)) % m1,
-                "*" => a.checked_mul(b)? % m1,
-                "/" => if b == 0 { 0 } else { (a / b) % m1 },
-                "%" => if b == 0 { a % m1 } else { (a % b) % m1 },
+                "+" => ((a128 + b128) % m128) as u64,
+                "-" => ((a128 + m128 - b128) % m128) as u64,
+                "*" => ((a128 * b128) % m128) as u64,
+                "/" => {
+                    if b128 == 0 {
+                        0
+                    } else {
+                        ((a128 / b128) % m128) as u64
+                    }
+                }
+                "%" => {
+                    if b128 == 0 {
+                        a128 as u64
+                    } else {
+                        ((a128 % b128) % m128) as u64
+                    }
+                }
                 _ => return None,
             };
             Some(SynthVal::Fin {
@@ -3078,30 +3194,31 @@ fn eval_bit_op(op: &str, l: SynthVal, r: SynthVal) -> Option<SynthVal> {
                 SynthVal::UInt { val, .. } | SynthVal::Nat(val) => val,
                 _ => return None,
             };
+            let w = bits.clamp(1, 64);
             let v = match op {
                 "&&&" => a & b,
                 "|||" => a | b,
                 "^^^" => a ^ b,
                 "<<<" => {
                     if is_bitvec {
-                        if b >= bits as u64 {
+                        if b >= w as u64 {
                             0
                         } else {
                             a.wrapping_shl(b as u32)
                         }
                     } else {
-                        a.wrapping_shl((b % (bits as u64)) as u32)
+                        a.wrapping_shl((b % (w as u64)) as u32)
                     }
                 }
                 ">>>" => {
                     if is_bitvec {
-                        if b >= bits as u64 {
+                        if b >= w as u64 {
                             0
                         } else {
                             a.wrapping_shr(b as u32)
                         }
                     } else {
-                        a.wrapping_shr((b % (bits as u64)) as u32)
+                        a.wrapping_shr((b % (w as u64)) as u32)
                     }
                 }
                 _ => return None,
@@ -3240,7 +3357,30 @@ fn eval_prepared(
 }
 
 /// Run multi-core CPU typed property search + `<50ms` counterexample shrinking + trace synthesis.
+/// Wrapped in `catch_unwind` so malformed/adversarial inputs never crash the MCP server.
 pub fn run_typed_synth_fastcheck(
+    lean_src: &str,
+    decl_name: &str,
+    binders: &[(Vec<String>, String)],
+    prop_str: &str,
+    n_states: u64,
+    shrink_budget_ms: u64,
+) -> Option<TypedSynthFastCheckOutcome> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_typed_synth_fastcheck_inner(
+            lean_src,
+            decl_name,
+            binders,
+            prop_str,
+            n_states,
+            shrink_budget_ms,
+        )
+    }))
+    .ok()
+    .flatten()
+}
+
+fn run_typed_synth_fastcheck_inner(
     lean_src: &str,
     decl_name: &str,
     binders: &[(Vec<String>, String)],
@@ -3305,13 +3445,11 @@ pub fn run_typed_synth_fastcheck(
         .collect();
 
     let eff_states = n_states.clamp(64, 65_536);
-    // Probe 0: sanity-check that our evaluator handles this AST without abstaining (`None`).
-    let probe0: Vec<SynthVal> = prepared
-        .params
-        .iter()
-        .enumerate()
-        .map(|(pi, (_, _, sty))| synthesize_value(sty, 0, pi, 0))
-        .collect();
+    // Probe 0: sanity-check that our synthesizer & evaluator handle this AST without abstaining (`None`).
+    let mut probe0 = Vec::with_capacity(prepared.params.len());
+    for (pi, (_, _, sty)) in prepared.params.iter().enumerate() {
+        probe0.push(synthesize_value(sty, &ctx, 0, pi, 0)?);
+    }
     eval_prepared(&prepared, &ctx, &probe0, None, None)?;
 
     let hw_threads = std::thread::available_parallelism()
@@ -3324,13 +3462,11 @@ pub fn run_typed_synth_fastcheck(
         1
     };
 
-    let sample_at = |idx: u64| -> Vec<SynthVal> {
-        let mut vals: Vec<SynthVal> = prepared
-            .params
-            .iter()
-            .enumerate()
-            .map(|(pi, (_, _, sty))| synthesize_value(sty, idx, pi, 0))
-            .collect();
+    let sample_at = |idx: u64| -> Option<Vec<SynthVal>> {
+        let mut vals = Vec::with_capacity(prepared.params.len());
+        for (pi, (_, _, sty)) in prepared.params.iter().enumerate() {
+            vals.push(synthesize_value(sty, &ctx, idx, pi, 0)?);
+        }
         // Inject pairwise diagonal probes every 16th sample so `x == y` corner bugs are caught immediately!
         if prepared.params.len() >= 2 && (idx % 16) == 15 {
             for j in 1..prepared.params.len() {
@@ -3339,7 +3475,7 @@ pub fn run_typed_synth_fastcheck(
                 }
             }
         }
-        vals
+        Some(vals)
     };
 
     #[derive(Default)]
@@ -3353,7 +3489,10 @@ pub fn run_typed_synth_fastcheck(
     let eval_range = |start: u64, end: u64| -> ChunkResult {
         let mut cr = ChunkResult::default();
         for idx in start..end {
-            let vals = sample_at(idx);
+            let Some(vals) = sample_at(idx) else {
+                cr.abstained = true;
+                return cr;
+            };
             match eval_prepared(&prepared, &ctx, &vals, None, None) {
                 None => {
                     cr.abstained = true;
@@ -3390,7 +3529,12 @@ pub fn run_typed_synth_fastcheck(
             }
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_default())
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| ChunkResult {
+                        abstained: true,
+                        ..Default::default()
+                    })
+                })
                 .collect()
         })
     };
@@ -3452,7 +3596,7 @@ pub fn run_typed_synth_fastcheck(
             if shrink_t0.elapsed() >= eff_budget {
                 break 'shrink_outer;
             }
-            let cands = shrink_candidates(&cur_vals[p_idx], &prepared.params[p_idx].2);
+            let cands = shrink_candidates(&cur_vals[p_idx], &prepared.params[p_idx].2, &ctx);
             for cand in cands {
                 if shrink_t0.elapsed() >= eff_budget {
                     break 'shrink_outer;
@@ -3495,7 +3639,7 @@ pub fn run_typed_synth_fastcheck(
         let disp = val.format_display();
         summary_parts.push(format!("{nm}={disp}"));
         bindings.push((nm.clone(), disp));
-        lean_bindings.push((nm.clone(), lty.clone(), val.to_lean_expr(sty)));
+        lean_bindings.push((nm.clone(), lty.clone(), val.to_lean_expr(sty, &ctx)));
     }
     let lhs_str = cur_lhs.format_display();
     let rhs_str = cur_rhs.format_display();

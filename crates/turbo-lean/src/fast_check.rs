@@ -2042,8 +2042,8 @@ fn build_typed_synth_cex_refutation_body(
     let mut lets = Vec::new();
     let mut hyp_forall_binders = Vec::new();
     for (names, ty) in &decl.binders {
-        let any_bound = names.iter().all(|n| bind_map.contains_key(n.as_str())) && !names.is_empty();
-        if any_bound {
+        let all_bound = names.iter().all(|n| bind_map.contains_key(n.as_str())) && !names.is_empty();
+        if all_bound {
             for n in names {
                 let (lty, expr) = bind_map.get(n.as_str())?;
                 lets.push(format!("let {n} : {lty} := {expr}"));

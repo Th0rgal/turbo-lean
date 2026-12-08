@@ -445,3 +445,203 @@ fn mcp_tactic_proof_state_diffs_sequential_and_candidate_race_e2e() {
         "expected `- ⊢ a + b = b + a` on proof closure:\n{diff3}"
     );
 }
+
+#[test]
+fn mcp_fast_check_handles_recursive_adts_and_large_fin_without_panicking() {
+    let tmp = TempDir::new("rec_adts_and_fin_overflow");
+    let proj = tmp.path.join("proj");
+    let cache = tmp.path.join("cache");
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(proj.join("lean-toolchain"), TOOLCHAIN).unwrap();
+    fs::write(
+        proj.join("lakefile.toml"),
+        "name = \"p3_rec_proj\"\nversion = \"0.1.0\"\ndefaultTargets = [\"RecModels\"]\n\n[[lean_lib]]\nname = \"RecModels\"\n",
+    )
+    .unwrap();
+
+    let rec_file = proj.join("RecModels.lean");
+    fs::write(
+        &rec_file,
+        concat!(
+            "inductive NatList where\n",
+            "  | nil\n",
+            "  | cons (head : Nat) (tail : NatList)\n",
+            "deriving DecidableEq, Repr\n\n",
+            "def natListLen : NatList → Nat\n",
+            "  | .nil => 0\n",
+            "  | .cons _ tl => natListLen tl + 1\n\n",
+            "inductive BinTree where\n",
+            "  | leaf (v : Nat)\n",
+            "  | branch (left : BinTree) (right : BinTree)\n",
+            "deriving DecidableEq, Repr\n\n",
+            "def binTreeLeaves : BinTree → Nat\n",
+            "  | .leaf _ => 1\n",
+            "  | .branch l r => binTreeLeaves l + binTreeLeaves r\n\n",
+            "theorem buggy_natlist_bounded (xs : NatList) : natListLen xs ≤ 1 := by\n",
+            "  sorry\n\n",
+            "theorem sound_natlist_step (x : Nat) (xs : NatList) :\n",
+            "    natListLen (NatList.cons x xs) = natListLen xs + 1 := by\n",
+            "  rfl\n\n",
+            "theorem buggy_bintree_leaves (t : BinTree) : binTreeLeaves t = 1 := by\n",
+            "  sorry\n\n",
+            "-- Container-nested recursive ADTs (`List Tree`, `Option Chain`) placed after\n",
+            "-- direct-recursive theorems (Lean live-shard KernelGate forbids `iVal.isNested` sea-monsters).\n",
+            "inductive Tree where\n",
+            "  | leaf\n",
+            "  | node (children : List Tree)\n\n",
+            "inductive Chain where\n",
+            "  | stop\n",
+            "  | link (val : Nat) (next : Option Chain)\n\n",
+            "def chainDepth : Chain → Nat\n",
+            "  | .stop => 0\n",
+            "  | .link _ none => 1\n",
+            "  | .link _ (some nxt) => chainDepth nxt + 1\n\n",
+            "theorem chain_nonneg (c : Chain) : 0 ≤ chainDepth c := by\n",
+            "  omega\n\n",
+            "theorem tree_refl (t : Tree) : t = t := by\n",
+            "  rfl\n",
+        ),
+    )
+    .unwrap();
+
+    let build = Command::new("lake")
+        .arg("build")
+        .current_dir(&proj)
+        .env("LEAN_NUM_THREADS", "2")
+        .output()
+        .expect("lake build RecModels");
+    assert!(
+        build.status.success(),
+        "lake build failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let mut mcp = McpSession::spawn(&proj, &cache);
+
+    // 1. Track A regression: `Fin 18446744073709551615` (`u64::MAX`) subtraction/addition/mul
+    //    and huge `Nat`/`Int` literals across multi-core `n_states: 512` MUST NOT overflow/panic!
+    let fin_res = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "stmt_src": "(i j : Fin 18446744073709551615) : (i - j + j).val = i.val",
+            "n_states": 512,
+            "compact": true,
+        }),
+    );
+    assert_eq!(fin_res["ok"], true, "Fin u64::MAX must not panic or refute true identity: {fin_res}");
+
+    let big_int_res = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "stmt_src": "(x : Int) : x - 0 = x + (18446744073709551615 - 18446744073709551615)",
+            "n_states": 512,
+            "compact": true,
+        }),
+    );
+    assert_eq!(big_int_res["ok"], true, "large Nat/Int literal must not overflow/panic: {big_int_res}");
+
+    // 2. Track B regression (direct self-recursive ADT `NatList`):
+    //    `buggy_natlist_bounded` MUST find & shrink a minimal length-2 counterexample in <50ms,
+    //    while `sound_natlist_step` reports `ok: true` with 0 false positives!
+    let nl_bug = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "file": rec_file.to_str().unwrap(),
+            "decl": "buggy_natlist_bounded",
+            "n_states": 512,
+            "shrink_budget_ms": 40,
+            "compact": false,
+        }),
+    );
+    assert_eq!(
+        nl_bug["ok"], false,
+        "direct self-recursive NatList false theorem must be refuted cleanly: {nl_bug}"
+    );
+    assert!(
+        nl_bug["shrink_ms"].as_f64().unwrap_or(999.0) < 50.0,
+        "NatList shrinking must stay <50ms: {nl_bug}"
+    );
+
+    let nl_ok = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "file": rec_file.to_str().unwrap(),
+            "decl": "sound_natlist_step",
+            "n_states": 512,
+            "compact": true,
+        }),
+    );
+    assert_eq!(nl_ok["ok"], true, "sound NatList theorem must pass without workers panicking: {nl_ok}");
+
+    // 3. Multi-branch direct recursion (`BinTree`) counterexample + `<50ms` shrinking,
+    //    AND container-nested self-recursive ADTs (`Option Chain` and `List Tree`) in both
+    //    file mode and `stmt_src` mode MUST never panic worker or main threads!
+    let bt_bug = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "file": rec_file.to_str().unwrap(),
+            "decl": "buggy_bintree_leaves",
+            "n_states": 512,
+            "shrink_budget_ms": 40,
+            "compact": false,
+        }),
+    );
+    assert_eq!(
+        bt_bug["ok"], false,
+        "branching self-recursive BinTree false theorem must be refuted cleanly: {bt_bug}"
+    );
+    assert!(
+        bt_bug["shrink_ms"].as_f64().unwrap_or(999.0) < 50.0,
+        "BinTree shrinking must stay <50ms: {bt_bug}"
+    );
+
+    let chain_ok = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "file": rec_file.to_str().unwrap(),
+            "decl": "chain_nonneg",
+            "n_states": 512,
+            "compact": true,
+        }),
+    );
+    assert_eq!(
+        chain_ok["ok"], true,
+        "Option-recursive Chain theorem in file mode must not panic: {chain_ok}"
+    );
+
+    let tree_ok = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "file": rec_file.to_str().unwrap(),
+            "decl": "tree_refl",
+            "n_states": 512,
+            "compact": true,
+        }),
+    );
+    assert_eq!(tree_ok["ok"], true, "List-recursive Tree theorem in file mode must not panic: {tree_ok}");
+
+    let tree_stmt_res = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "stmt_src": "inductive Tree where\n  | leaf : Tree\n  | node (children : List Tree) : Tree\ntheorem probe (t u : Tree) : t = u := by sorry",
+            "n_states": 512,
+            "compact": true,
+        }),
+    );
+    assert!(
+        tree_stmt_res.get("ok").is_some(),
+        "List-recursive Tree in stmt_src mode must return structured JSON without panicking MCP server: {tree_stmt_res}"
+    );
+
+    // 4. Subsequent request on the SAME persistent MCP session proves zero server crash!
+    let post_alive = mcp.call_tool(
+        "turbo_fast_check",
+        json!({
+            "stmt_src": "(a b : Fin 18446744073709551615) : (a * b).val < 18446744073709551615",
+            "n_states": 256,
+            "compact": true,
+        }),
+    );
+    assert_eq!(post_alive["ok"], true, "persistent MCP server must remain alive after all stress probes: {post_alive}");
+}
