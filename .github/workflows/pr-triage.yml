@@ -213,11 +213,50 @@ jobs:
               return dp[m][n]
 
 
+          DOC_SUBDIR_ALLOWED_EXTS: tuple[str, ...] = (
+              ".md",
+              ".txt",
+              ".rst",
+              ".adoc",
+              ".svg",
+              ".png",
+              ".jpg",
+              ".jpeg",
+              ".gif",
+              ".webp",
+              ".pdf",
+              ".bib",
+              ".tex",
+          )
+
+
+          def _is_plain_license_filename(norm_path: str) -> bool:
+              fname = norm_path.rsplit("/", 1)[-1]
+              if not _segment_glob_match("LICENSE*", fname):
+                  return False
+              if "." not in fname:
+                  return True
+              ext = fname.rsplit(".", 1)[-1].lower()
+              return ext in ("md", "txt", "rst", "adoc", "mit", "apache", "bsd")
+
+
           def is_doc_path(rel_path: str) -> bool:
               norm = normalize_rel_path(rel_path)
               if not norm:
                   return False
-              return any(path_glob_match(pat, norm) for pat in DOC_PATH_GLOBS)
+              if path_glob_match("*.md", norm) or path_glob_match("**/*.md", norm):
+                  return True
+              if (
+                  path_glob_match("LICENSE*", norm) or path_glob_match("**/LICENSE*", norm)
+              ) and _is_plain_license_filename(norm):
+                  return True
+              if (
+                  path_glob_match("docs/**", norm)
+                  or path_glob_match("SPEC_CARDS/**", norm)
+                  or path_glob_match("roadmap/**", norm)
+              ) and norm.lower().endswith(DOC_SUBDIR_ALLOWED_EXTS):
+                  return True
+              return False
 
 
           @dataclasses.dataclass(frozen=True)

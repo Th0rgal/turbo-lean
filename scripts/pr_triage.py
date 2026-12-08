@@ -176,11 +176,50 @@ def path_glob_match(pattern: str, path: str) -> bool:
     return dp[m][n]
 
 
+DOC_SUBDIR_ALLOWED_EXTS: tuple[str, ...] = (
+    ".md",
+    ".txt",
+    ".rst",
+    ".adoc",
+    ".svg",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".pdf",
+    ".bib",
+    ".tex",
+)
+
+
+def _is_plain_license_filename(norm_path: str) -> bool:
+    fname = norm_path.rsplit("/", 1)[-1]
+    if not _segment_glob_match("LICENSE*", fname):
+        return False
+    if "." not in fname:
+        return True
+    ext = fname.rsplit(".", 1)[-1].lower()
+    return ext in ("md", "txt", "rst", "adoc", "mit", "apache", "bsd")
+
+
 def is_doc_path(rel_path: str) -> bool:
     norm = normalize_rel_path(rel_path)
     if not norm:
         return False
-    return any(path_glob_match(pat, norm) for pat in DOC_PATH_GLOBS)
+    if path_glob_match("*.md", norm) or path_glob_match("**/*.md", norm):
+        return True
+    if (
+        path_glob_match("LICENSE*", norm) or path_glob_match("**/LICENSE*", norm)
+    ) and _is_plain_license_filename(norm):
+        return True
+    if (
+        path_glob_match("docs/**", norm)
+        or path_glob_match("SPEC_CARDS/**", norm)
+        or path_glob_match("roadmap/**", norm)
+    ) and norm.lower().endswith(DOC_SUBDIR_ALLOWED_EXTS):
+        return True
+    return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1750,6 +1789,11 @@ class PrTriageSelfTests(unittest.TestCase):
         self.assertEqual(dec_trusted.touched_protected_paths, ["TRUSTED.md"])
         self.assertIn("needs:spec-brief", dec_trusted.desired_managed_labels)
         self.assertFalse(dec_trusted.should_arm_auto_merge)
+
+        self.assertFalse(is_doc_path("docs/Sneaky.lean"))
+        self.assertFalse(is_doc_path("docs/tool.py"))
+        self.assertTrue(is_doc_path("docs/architecture.svg"))
+        self.assertTrue(is_doc_path("LICENSE-MIT"))
 
     def test_mechanical_proof_edit_vs_signature_edit_and_net_deletion(self) -> None:
         base_lean = (
