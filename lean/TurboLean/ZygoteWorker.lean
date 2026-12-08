@@ -370,6 +370,21 @@ partial def stxHasUnquotedCheckingWeakeningCmd (inQuot : Bool) (s : Syntax) : Bo
         args.any (stxHasUnquotedCheckingWeakeningCmd inQuot)
   | _ => false
 
+partial def stxMentionsAnyCheckingWeakeningToken : Syntax → Bool
+  | .atom _ v =>
+      let t := v.trimAscii.toString
+      t == "run_cmd" || t == "run_elab" || t == "run_meta"
+  | .ident _ _ n _ =>
+      let s := n.toString
+      s == "run_cmd" || s == "run_elab" || s == "run_meta"
+  | .node _ k args =>
+      k == `Lean.runCmd ||
+      k == `Lean.Parser.Command.runCmd ||
+      k == `Lean.Parser.Command.runElab ||
+      k == `Lean.Parser.Command.runMeta ||
+      args.any stxMentionsAnyCheckingWeakeningToken
+  | _ => false
+
 def processCommandChecked (savedMsgs : IO.Ref MessageLog) : Frontend.FrontendM Bool := do
   Frontend.updateCmdPos
   let cmdState ← Frontend.getCommandState
@@ -394,7 +409,7 @@ def processCommandChecked (savedMsgs : IO.Ref MessageLog) : Frontend.FrontendM B
         let exp ← liftMacroM (expandMacros cmd)
         pure (stxHasUnquotedCheckingWeakeningCmd false exp)
       catch _ =>
-        pure false
+        pure (stxMentionsAnyCheckingWeakeningToken cmd)
   if rawBad || expBad then
     let errPos := ictx.fileMap.toPosition (cmd.getPos?.getD pstate.pos)
     let errMsg : Message := {
@@ -415,19 +430,130 @@ partial def loopCommandsChecked (savedMsgs : IO.Ref MessageLog) : Frontend.Front
   let done ← processCommandChecked savedMsgs
   if !done then loopCommandsChecked savedMsgs
 
-def isSafeParserRegistrationCommand (cmd : Syntax) : Bool :=
+partial def flattenNullCommands (s : Syntax) : Array Syntax :=
+  if s.getKind == nullKind then
+    s.getArgs.foldl (fun acc a => acc ++ flattenNullCommands a) #[]
+  else
+    #[s]
+
+def isDeclarativeSyntaxCommand (cmd : Syntax) : Bool :=
   let k := cmd.getKind
   k == `Lean.Parser.Command.syntax ||
   k == `Lean.Parser.Command.syntaxAbbrev ||
-  k == `Lean.Parser.Command.cat ||
+  k == `Lean.Parser.Command.syntaxCat ||
+  k == `Lean.Parser.Command.catBehavior
+
+def mustElaborateForParser (cmd : Syntax) : Bool :=
+  let k := cmd.getKind
+  isDeclarativeSyntaxCommand cmd ||
+  k == `Lean.Parser.Command.binderPredicate ||
   k == `Lean.Parser.Command.macro ||
+  k == `Lean.Parser.Command.macro_rules ||
   k == `Lean.Parser.Command.elab ||
+  k == `Lean.Parser.Command.elab_rules ||
   k == `Lean.Parser.Command.notation ||
   k == `Lean.Parser.Command.mixfix ||
+  k == `Lean.Parser.Command.infix ||
+  k == `Lean.Parser.Command.infixl ||
+  k == `Lean.Parser.Command.infixr ||
+  k == `Lean.Parser.Command.prefix ||
+  k == `Lean.Parser.Command.postfix ||
   k == `Lean.Parser.Command.namespace ||
   k == `Lean.Parser.Command.section ||
   k == `Lean.Parser.Command.end ||
-  k == `Lean.Parser.Command.open
+  k == `Lean.Parser.Command.InternalSyntax.end_local_scope ||
+  k == `Lean.Parser.Command.InternalSyntax.endLocalScopeSyntax ||
+  k == `Lean.Parser.Command.open ||
+  k == `Lean.Parser.Command.export ||
+  k == `Lean.Parser.Command.set_option ||
+  k == `Lean.Parser.Command.universe ||
+  k == `Lean.Parser.Command.variable ||
+  k == `Lean.Parser.Command.include ||
+  k == `Lean.Parser.Command.omit ||
+  k == `Lean.Parser.Command.registerSimpAttr ||
+  k == `Lean.Parser.Command.registerLabelAttr ||
+  k == `Lean.Parser.Command.registerGrindAttr ||
+  k == `Lean.Parser.Command.registerSymSimpAttr ||
+  k == `Lean.Parser.Command.registerTryTactic ||
+  k == `Lean.Parser.Command.register_tactic_tag ||
+  k == `Lean.Parser.Command.tactic_extension
+
+partial def stxIdentContainsParserAttr : Syntax → Bool
+  | .ident _ _ n _ =>
+      let s := n.toString
+      s.endsWith "_parser" || s.endsWith "ParserAttr"
+  | .atom _ v =>
+      let s := v.trimAscii.toString
+      s.endsWith "_parser" || s.endsWith "ParserAttr"
+  | .node _ _ args => args.any stxIdentContainsParserAttr
+  | _ => false
+
+partial def stxHasLowLevelParserAttr (inQuot : Bool) (s : Syntax) : Bool :=
+  match s with
+  | .node _ k args =>
+      if !inQuot && (k == `Lean.Parser.Term.attrInstance || k == `Lean.Parser.Command.attribute) then
+        args.any stxIdentContainsParserAttr
+      else if s.isAntiquot || s.isAntiquotSplice || k == `antiquotNestedExpr then
+        args.any (stxHasLowLevelParserAttr false)
+      else if s.isQuot || k == `Lean.Parser.Term.quot || k == `Lean.Parser.Term.dynamicQuot then
+        args.any (stxHasLowLevelParserAttr true)
+      else
+        args.any (stxHasLowLevelParserAttr inQuot)
+  | _ => false
+
+partial def stxMentionsParserExtension : Syntax → Bool
+  | .ident _ _ n _ =>
+      let s := n.toString
+      s.endsWith "addParserTokens" ||
+      s.endsWith "registerParserCategory" ||
+      s.endsWith "registerParserAttribute" ||
+      s.endsWith "registerBuiltinParserAttribute" ||
+      s.endsWith "parserExtension"
+  | .node _ _ args => args.any stxMentionsParserExtension
+  | _ => false
+
+partial def stxTouchesGrammarCommand : Syntax → Bool
+  | s@(.node _ _ args) =>
+      mustElaborateForParser s || args.any stxTouchesGrammarCommand
+  | _ => false
+
+def isSkippableNonGrammarCommand (cmd : Syntax) : Bool :=
+  let k := cmd.getKind
+  k == `Lean.Parser.Command.declaration ||
+  k == `Lean.Parser.Command.mutual ||
+  k == `Lean.Parser.Command.attribute ||
+  k == `Lean.Parser.Command.eraseAttr ||
+  k == `Lean.Parser.Command.deriving ||
+  k == `Lean.Parser.Command.initialize ||
+  k == `Lean.Parser.Command.moduleDoc ||
+  k == `Lean.Parser.Command.docComment ||
+  k == `Lean.Parser.Command.plainDocComment ||
+  k == `Lean.Parser.Command.addDocString ||
+  k == `Lean.Parser.Command.docs_to_verso ||
+  k == `Lean.Parser.Command.check ||
+  k == `Lean.Parser.Command.check_failure ||
+  k == `Lean.Parser.Command.checkAssertions ||
+  k == `Lean.Parser.Command.guardCmd ||
+  k == `Lean.Parser.Command.guardExprCmd ||
+  k == `Lean.Parser.Command.print ||
+  k == `Lean.Parser.Command.printAxioms ||
+  k == `Lean.Parser.Command.printEqns ||
+  k == `Lean.Parser.Command.printSig ||
+  k == `Lean.Parser.Command.printTacTags ||
+  k == `Lean.Parser.Command.synth ||
+  k == `Lean.Parser.Command.recallCmd ||
+  k == `Lean.Parser.Command.recallQuestionCmd ||
+  k == `Lean.Parser.Command.version ||
+  k == `Lean.Parser.Command.assertNotExists ||
+  k == `Lean.Parser.Command.assertNotImported ||
+  k == `Lean.Parser.Command.recommended_spelling ||
+  k == `Lean.Parser.Command.showDeprecatedModules ||
+  k == `Lean.Parser.Command.deprecated_module ||
+  k == `Lean.Parser.Command.init_quot ||
+  k == `Lean.Parser.Command.genInjectiveTheorems ||
+  k == `Lean.Parser.Command.grindPattern ||
+  k == `Lean.Parser.Command.initGrindNorm ||
+  k == `Lean.Parser.Command.registerErrorExplanationStx
 
 partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.FrontendM (Option String) := do
   Frontend.updateCmdPos
@@ -444,24 +570,40 @@ partial def loopVerifyQuotedParse (ictx : Parser.InputContext) : Frontend.Fronte
   Frontend.setParserState ps
   if parseMsgs.hasErrors then
     return some "[TurboLean.KernelGate] syntax parse error inside --allow-macro-cmd module (parse-recovery forbidden)"
-  let rawBad := stxHasUnquotedCheckingWeakeningCmd false cmd
-  let expBad ← if rawBad then pure true else
-    Frontend.runCommandElabM do
-      try
-        let exp ← liftMacroM (expandMacros cmd)
-        pure (stxHasUnquotedCheckingWeakeningCmd false exp)
-      catch _ =>
-        pure false
-  if rawBad || expBad then
+  if stxHasUnquotedCheckingWeakeningCmd false cmd then
     return some "[TurboLean.KernelGate] top-level checking-weakening command is forbidden"
   if Parser.isTerminalCommand cmd then
     return none
-  if isSafeParserRegistrationCommand cmd then
+  let expOpt ← Frontend.runCommandElabM do
     try
-      Frontend.elabCommandAtFrontend cmd
+      let e ← liftMacroM (expandMacros cmd)
+      pure (some e)
     catch _ =>
-      pure ()
-    Frontend.setMessages {}
+      pure none
+  let some exp := expOpt
+    | return some "[TurboLean.KernelGate] macro expansion failed inside --allow-macro-cmd module"
+  if stxHasUnquotedCheckingWeakeningCmd false exp then
+    return some "[TurboLean.KernelGate] top-level checking-weakening command is forbidden"
+  for leaf in flattenNullCommands exp do
+    if stxHasLowLevelParserAttr false leaf then
+      return some "[TurboLean.KernelGate] low-level @[..._parser] attribute cannot be combined with macro-quoted checking-weakening command"
+    if mustElaborateForParser leaf then
+      let threw ← try
+        Frontend.elabCommandAtFrontend leaf
+        pure false
+      catch _ =>
+        pure true
+      let hasErrs := (← Frontend.getCommandState).messages.hasErrors
+      Frontend.setMessages {}
+      if threw || (isDeclarativeSyntaxCommand leaf && hasErrs) then
+        return some "[TurboLean.KernelGate] syntax/grammar registration command failed under --allow-macro-cmd"
+    else if isSkippableNonGrammarCommand leaf then
+      if leaf.getKind == `Lean.Parser.Command.initialize && stxMentionsParserExtension leaf then
+        return some "[TurboLean.KernelGate] parser-extension initializer cannot be combined with macro-quoted checking-weakening command"
+      if leaf.getKind == `Lean.Parser.Command.mutual && stxTouchesGrammarCommand leaf then
+        return some "[TurboLean.KernelGate] grammar command inside mutual block is forbidden under --allow-macro-cmd"
+    else
+      return some s!"[TurboLean.KernelGate] command kind `{leaf.getKind}` cannot be combined with macro-quoted checking-weakening command under --allow-macro-cmd"
   loopVerifyQuotedParse ictx
 
 inductive QuotedParseVerdict where

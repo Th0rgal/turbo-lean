@@ -12601,11 +12601,13 @@ pub(super) fn build_module_dag_inner(
             .filter(|n| !(!n.is_root_pkg && super::node_is_git_pinned_manifest_package(cfg, n)))
             .map(|n| n.src_path.clone())
             .collect();
-        super::reject_imported_macro_trigger_invocations_with_cfg(
+        super::reject_imported_macro_trigger_invocations_with_cfg_opts(
             Some(cfg),
+            Some(&cfg.root_pkg.pkg_root),
             &non_pinned_dag_files,
             None,
             None,
+            true,
         )?;
     }
     for m in topological_order.iter().rev() {

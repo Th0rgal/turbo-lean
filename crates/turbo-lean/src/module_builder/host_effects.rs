@@ -1725,6 +1725,7 @@ pub(crate) fn verify_imported_package_module_source_hygiene(
 
 fn resolve_module_source_for_macro_triggers(
     cfg: Option<&ProjectConfig>,
+    fallback_project_dir: Option<&Path>,
     search_dirs: &[PathBuf],
     tc_lib: Option<&Path>,
     tc_gh: Option<&str>,
@@ -1767,6 +1768,16 @@ fn resolve_module_source_for_macro_triggers(
         if cands.len() == 1 {
             return Some((cands.into_iter().next().unwrap(), false));
         }
+    } else if let Some(proj_dir) = fallback_project_dir {
+        let rel_slash = module_name_to_rel_slash(mod_name);
+        for cand in [
+            proj_dir.join(format!("{rel_slash}.lean")),
+            proj_dir.join("src").join(format!("{rel_slash}.lean")),
+        ] {
+            if cand.is_file() {
+                return Some((cand, false));
+            }
+        }
     }
     if !search_dirs.is_empty() {
         if let Some(olean_path) = resolve_olean_along_search_dirs(search_dirs, mod_name) {
@@ -1790,6 +1801,7 @@ struct UpstreamMacroHazardSummary {
 
 fn collect_module_macro_triggers_dfs(
     cfg: Option<&ProjectConfig>,
+    fallback_project_dir: Option<&Path>,
     search_dirs: &[PathBuf],
     tc_lib: Option<&Path>,
     tc_gh: Option<&str>,
@@ -1806,6 +1818,7 @@ fn collect_module_macro_triggers_dfs(
     let res = (|| -> Result<std::sync::Arc<UpstreamMacroHazardSummary>> {
         let Some((src_path, is_git_pinned)) = resolve_module_source_for_macro_triggers(
             cfg,
+            fallback_project_dir,
             search_dirs,
             tc_lib,
             tc_gh,
@@ -1815,29 +1828,54 @@ fn collect_module_macro_triggers_dfs(
         };
         let (imports, own_triggers, own_delim_hazard, own_has_quoted_cmd) =
             if let Ok(an) = load_source_analysis_cached(&src_path) {
+                if crate::splitter::allow_macro_cmd_enabled()
+                    && !is_git_pinned
+                    && an.hygiene.effective_has_checking_weakening()
+                {
+                    anyhow::bail!(
+                        "Soundness hygiene violation in imported module `{mod_name}` ({}): {}",
+                        src_path.display(),
+                        an.hygiene.disallowed_items().join(", ")
+                    );
+                }
                 (
                     an.header.imports.clone(),
                     an.hygiene.quoted_macro_trigger_tokens.clone(),
                     an.hygiene.has_delimiter_syntax_atom,
                     an.hygiene.has_quoted_checking_weakening_cmd,
                 )
-            } else if let Ok(raw) = fs::read_to_string(&src_path) {
+            } else {
+                let raw = fs::read_to_string(&src_path).with_context(|| {
+                    format!(
+                        "Failed to read imported module `{mod_name}` ({}) for macro hygiene check",
+                        src_path.display()
+                    )
+                })?;
                 let hdr = parse_header_info(&raw);
                 let hyg = splitter::audit_hygiene(&splitter::strip_lean_comments(&raw));
+                if crate::splitter::allow_macro_cmd_enabled()
+                    && !is_git_pinned
+                    && hyg.effective_has_checking_weakening()
+                {
+                    anyhow::bail!(
+                        "Soundness hygiene violation in imported module `{mod_name}` ({}): {}",
+                        src_path.display(),
+                        hyg.disallowed_items().join(", ")
+                    );
+                }
                 (
                     hdr.imports,
                     hyg.quoted_macro_trigger_tokens,
                     hyg.has_delimiter_syntax_atom,
                     hyg.has_quoted_checking_weakening_cmd,
                 )
-            } else {
-                return Ok(std::sync::Arc::new(UpstreamMacroHazardSummary::default()));
             };
 
         let mut upstream = UpstreamMacroHazardSummary::default();
         for imp in &imports {
             let sub = collect_module_macro_triggers_dfs(
                 cfg,
+                fallback_project_dir,
                 search_dirs,
                 tc_lib,
                 tc_gh,
@@ -1896,11 +1934,287 @@ fn collect_module_macro_triggers_dfs(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_target_quoted_macro_cmd_parse(
+    cfg: Option<&ProjectConfig>,
+    fallback_project_dir: Option<&Path>,
+    search_dirs: &[PathBuf],
+    tc_lib: Option<&Path>,
+    tc_gh: Option<&str>,
+    tf: &Path,
+    inline_opt: Option<&str>,
+    imports: &[String],
+    lean_path_opt: Option<&str>,
+    allow_defer_unbuilt_workspace_imports: bool,
+    visiting_qparse: &mut HashSet<PathBuf>,
+) -> Result<()> {
+    let canon_tf = tf.canonicalize().unwrap_or_else(|_| tf.to_path_buf());
+    if !visiting_qparse.insert(canon_tf.clone()) {
+        anyhow::bail!(
+            "Soundness hygiene violation in `{}`: cyclic `--allow-macro-cmd` import dependency",
+            tf.display()
+        );
+    }
+    let res = (|| -> Result<()> {
+        let resolve_paths = || -> Result<(PathBuf, PathBuf, String, String)> {
+            if let Some(c) = cfg {
+                if !c.lean_bin.as_os_str().is_empty() {
+                    let (lp, ld) = match lean_path_opt {
+                        Some(custom_lp) => {
+                            let (_, def_ld) = build_lean_search_path(c, false);
+                            (custom_lp.to_string(), def_ld)
+                        }
+                        None => build_lean_search_path(c, false),
+                    };
+                    return Ok((c.root_pkg.pkg_root.clone(), c.lean_bin.clone(), lp, ld));
+                }
+            }
+            let work_dir = fallback_project_dir
+                .or_else(|| tf.parent())
+                .context("Missing project directory for `--allow-macro-cmd` parser gate")?
+                .to_path_buf();
+            let tc = lake_build::detect_toolchain(&work_dir);
+            let (lean_bin, _, tc_lib_lean, tc_root_lib) =
+                resolve_toolchain_compiler(&work_dir, &tc)?;
+            let lp = match lean_path_opt {
+                Some(custom_lp) if !custom_lp.is_empty() => {
+                    format!("{custom_lp}:{}", tc_lib_lean.display())
+                }
+                _ => {
+                    let remote_lp = lake_build::resolve_remote_lean_path(&work_dir, None);
+                    if remote_lp.is_empty() {
+                        tc_lib_lean.display().to_string()
+                    } else {
+                        format!("{remote_lp}:{}", tc_lib_lean.display())
+                    }
+                }
+            };
+            let ld = format!("{}:{}", tc_lib_lean.display(), tc_root_lib.display());
+            Ok((work_dir, lean_bin, lp, ld))
+        };
+
+        let (work_dir, lean_bin, lp, ld) = resolve_paths()?;
+        let tools = ToolchainExecutables::from_lean(&lean_bin)
+            .context("Failed to resolve toolchain executables for `--allow-macro-cmd` parser gate")?;
+        let mut boot_env = HashMap::new();
+        tools.apply_env(&mut boot_env);
+        boot_env.insert("LEAN_PATH".to_string(), lp.clone());
+        boot_env.insert("LD_LIBRARY_PATH".to_string(), ld.clone());
+        let zygote = crate::zygote::ensure_zygote_binary_at(
+            &crate::shm_cache::cache_root(),
+            &lean_bin,
+            &boot_env,
+        )
+        .context("Failed to build `turbo-zygote` for `--allow-macro-cmd` parser gate")?;
+
+        let mut scratch_opt = None;
+        let check_path: PathBuf = if let Some(inline_s) = inline_opt {
+            let scratch = crate::check::PrivateScratchDir::create(
+                &crate::check::verified_private_temp_scratch_base()?,
+                "turbo_qparse",
+            )?;
+            let p = scratch.path.join("InlineQuotedMacroProbe.lean");
+            crate::check::create_readonly_private_file(&p, inline_s.as_bytes())?;
+            scratch_opt = Some(scratch);
+            p
+        } else {
+            tf.to_path_buf()
+        };
+
+        let run_gate_once = |cur_lp: &str, cur_ld: &str| -> Result<std::process::Output> {
+            let mut gate_cmd = Command::new(&zygote);
+            gate_cmd
+                .current_dir(&work_dir)
+                .env("PATH", verifier_path(&lean_bin))
+                .env("LEAN", &lean_bin)
+                .env("LEAN_PATH", cur_lp)
+                .env("LD_LIBRARY_PATH", cur_ld)
+                .arg("--check-quoted-macro-cmd")
+                .arg(&check_path);
+            crate::zygote::run_lean_command(&mut gate_cmd, Some(60_000))
+                .context("Failed to execute `--check-quoted-macro-cmd` parser gate")
+        };
+
+        let gate_res = (|| -> Result<()> {
+            let gate_out = run_gate_once(&lp, &ld)?;
+            if gate_out.status.success() {
+                return Ok(());
+            }
+            if gate_out.status.code() != Some(3) {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}{}",
+                    tf.display(),
+                    String::from_utf8_lossy(&gate_out.stdout),
+                    String::from_utf8_lossy(&gate_out.stderr)
+                );
+            }
+            // Exit code 3 (`importMissing`):
+            if allow_defer_unbuilt_workspace_imports {
+                // Only `module_builder` DAG planning (`dag.rs`) sets this flag because every DAG
+                // node subsequently runs `build_module_lean_command` with strict `exit 0` check
+                // once upstream DAG `.olean`s compile. Still require at least one header import
+                // to resolve to a real local/dep module so bogus imports fail closed immediately.
+                let has_local_import = !imports.is_empty()
+                    && imports.iter().any(|imp| {
+                        resolve_module_source_for_macro_triggers(
+                            cfg,
+                            Some(&work_dir),
+                            search_dirs,
+                            tc_lib,
+                            tc_gh,
+                            imp,
+                        )
+                        .is_some()
+                    });
+                if has_local_import {
+                    return Ok(());
+                }
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}{}",
+                    tf.display(),
+                    String::from_utf8_lossy(&gate_out.stdout),
+                    String::from_utf8_lossy(&gate_out.stderr)
+                );
+            }
+
+            if imports.is_empty() {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}{}",
+                    tf.display(),
+                    String::from_utf8_lossy(&gate_out.stdout),
+                    String::from_utf8_lossy(&gate_out.stderr)
+                );
+            }
+            // Verify every local upstream import source first (Layer 1 + Layer 2) before Lake
+            // builds its `.olean`, then build ONLY missing upstream `.olean`s and re-run Layer 2
+            // requiring `exit 0` before `tf` itself is ever compiled!
+            for imp in imports {
+                if let Some((imp_src, is_pinned)) = resolve_module_source_for_macro_triggers(
+                    cfg,
+                    Some(&work_dir),
+                    search_dirs,
+                    tc_lib,
+                    tc_gh,
+                    imp,
+                ) {
+                    if !is_pinned {
+                        reject_imported_macro_trigger_invocations_inner(
+                            cfg,
+                            Some(&work_dir),
+                            std::slice::from_ref(&imp_src),
+                            None,
+                            lean_path_opt,
+                            false,
+                            visiting_qparse,
+                        )?;
+                    }
+                }
+            }
+            let lp_dirs: Vec<PathBuf> = std::env::split_paths(&lp).collect();
+            let missing_olean_targets: Vec<String> = imports
+                .iter()
+                .filter(|imp| resolve_olean_along_search_dirs(&lp_dirs, imp).is_none())
+                .map(|imp| format!("+{imp}:olean"))
+                .collect();
+            if missing_olean_targets.is_empty() {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}{}",
+                    tf.display(),
+                    String::from_utf8_lossy(&gate_out.stdout),
+                    String::from_utf8_lossy(&gate_out.stderr)
+                );
+            }
+            let prebuild_out = Command::new(&tools.lake)
+                .env("PATH", tools.lake_build_path(&work_dir))
+                .env("LEAN", &tools.lean)
+                .env("LAKE", &tools.lake)
+                .env("LEANC", &tools.leanc)
+                .arg("build")
+                .args(&missing_olean_targets)
+                .current_dir(&work_dir)
+                .output()
+                .with_context(|| {
+                    format!(
+                        "Failed to prebuild upstream imports {:?} for `--allow-macro-cmd` parser gate on `{}`",
+                        missing_olean_targets,
+                        tf.display()
+                    )
+                })?;
+            if !prebuild_out.status.success() {
+                anyhow::bail!(
+                    "Failed to build upstream imports {:?} before `--allow-macro-cmd` parser gate on `{}`: {}{}",
+                    missing_olean_targets,
+                    tf.display(),
+                    String::from_utf8_lossy(&prebuild_out.stdout),
+                    String::from_utf8_lossy(&prebuild_out.stderr)
+                );
+            }
+            let (_, _, refreshed_lp, refreshed_ld) = resolve_paths()?;
+            let gate_out2 = run_gate_once(&refreshed_lp, &refreshed_ld)?;
+            if !gate_out2.status.success() {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: {}{}",
+                    tf.display(),
+                    String::from_utf8_lossy(&gate_out2.stdout),
+                    String::from_utf8_lossy(&gate_out2.stderr)
+                );
+            }
+            Ok(())
+        })();
+
+        if let Some(scratch) = scratch_opt {
+            let _ = scratch.remove();
+        }
+        gate_res
+    })();
+    visiting_qparse.remove(&canon_tf);
+    res
+}
+
 pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
     cfg: Option<&ProjectConfig>,
     target_files: &[PathBuf],
     inline_first_src: Option<&str>,
     lean_path_opt: Option<&str>,
+) -> Result<()> {
+    reject_imported_macro_trigger_invocations_with_cfg_opts(
+        cfg,
+        cfg.map(|c| c.root_pkg.pkg_root.as_path()),
+        target_files,
+        inline_first_src,
+        lean_path_opt,
+        false,
+    )
+}
+
+pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg_opts(
+    cfg: Option<&ProjectConfig>,
+    fallback_project_dir: Option<&Path>,
+    target_files: &[PathBuf],
+    inline_first_src: Option<&str>,
+    lean_path_opt: Option<&str>,
+    allow_defer_unbuilt_workspace_imports: bool,
+) -> Result<()> {
+    let mut visiting_qparse = HashSet::new();
+    reject_imported_macro_trigger_invocations_inner(
+        cfg,
+        fallback_project_dir,
+        target_files,
+        inline_first_src,
+        lean_path_opt,
+        allow_defer_unbuilt_workspace_imports,
+        &mut visiting_qparse,
+    )
+}
+
+fn reject_imported_macro_trigger_invocations_inner(
+    cfg: Option<&ProjectConfig>,
+    fallback_project_dir: Option<&Path>,
+    target_files: &[PathBuf],
+    inline_first_src: Option<&str>,
+    lean_path_opt: Option<&str>,
+    allow_defer_unbuilt_workspace_imports: bool,
+    visiting_qparse: &mut HashSet<PathBuf>,
 ) -> Result<()> {
     if target_files.is_empty() {
         return Ok(());
@@ -1912,6 +2226,8 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
         .unwrap_or_default();
     let mut memo: HashMap<String, std::sync::Arc<UpstreamMacroHazardSummary>> = HashMap::new();
     let mut visiting: HashSet<String> = HashSet::new();
+    let allow_macro_cmd = crate::splitter::allow_macro_cmd_enabled();
+    let mut pending_layer2: Vec<(usize, Vec<String>)> = Vec::new();
 
     for (idx, tf) in target_files.iter().enumerate() {
         let inline_opt = if idx == 0 { inline_first_src } else { None };
@@ -1927,7 +2243,7 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
         });
         let (imports, target_has_quoted_cmd): (Vec<String>, bool) = if let Some(s) = inline_opt {
             let hyg = splitter::audit_hygiene(&splitter::strip_lean_comments(s));
-            if !is_target_git_pinned && hyg.effective_has_checking_weakening() {
+            if allow_macro_cmd && !is_target_git_pinned && hyg.effective_has_checking_weakening() {
                 anyhow::bail!(
                     "Soundness hygiene violation in `{}`: {}",
                     tf.display(),
@@ -1939,7 +2255,10 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
                 hyg.has_quoted_checking_weakening_cmd,
             )
         } else if let Ok(an) = load_source_analysis_cached(tf) {
-            if !is_target_git_pinned && an.hygiene.effective_has_checking_weakening() {
+            if allow_macro_cmd
+                && !is_target_git_pinned
+                && an.hygiene.effective_has_checking_weakening()
+            {
                 anyhow::bail!(
                     "Soundness hygiene violation in `{}`: {}",
                     tf.display(),
@@ -1950,9 +2269,12 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
                 an.header.imports.clone(),
                 an.hygiene.has_quoted_checking_weakening_cmd,
             )
-        } else if let Ok(s) = fs::read_to_string(tf) {
+        } else if tf.exists() {
+            let s = fs::read_to_string(tf).with_context(|| {
+                format!("Failed to read `{}` for macro hygiene check", tf.display())
+            })?;
             let hyg = splitter::audit_hygiene(&splitter::strip_lean_comments(&s));
-            if !is_target_git_pinned && hyg.effective_has_checking_weakening() {
+            if allow_macro_cmd && !is_target_git_pinned && hyg.effective_has_checking_weakening() {
                 anyhow::bail!(
                     "Soundness hygiene violation in `{}`: {}",
                     tf.display(),
@@ -1966,120 +2288,74 @@ pub(crate) fn reject_imported_macro_trigger_invocations_with_cfg(
         } else {
             continue;
         };
-        if !is_target_git_pinned
-            && target_has_quoted_cmd
-            && crate::splitter::allow_macro_cmd_enabled()
-        {
-            if let Some(c) = cfg {
-                if !c.lean_bin.as_os_str().is_empty() {
-                    let (lp, ld) = match lean_path_opt {
-                        Some(custom_lp) => {
-                            let (_, def_ld) = build_lean_search_path(c, false);
-                            (custom_lp.to_string(), def_ld)
-                        }
-                        None => build_lean_search_path(c, false),
-                    };
-                    if let Ok(tools) = ToolchainExecutables::from_lean(&c.lean_bin) {
-                        let mut boot_env = HashMap::new();
-                        tools.apply_env(&mut boot_env);
-                        boot_env.insert("LEAN_PATH".to_string(), lp.clone());
-                        boot_env.insert("LD_LIBRARY_PATH".to_string(), ld.clone());
-                        if let Ok(zygote) = crate::zygote::ensure_zygote_binary_at(
-                            &crate::shm_cache::cache_root(),
-                            &c.lean_bin,
-                            &boot_env,
-                        ) {
-                            let tmp_inline;
-                            let check_path: &Path = if let Some(inline_s) = inline_opt {
-                                tmp_inline = std::env::temp_dir().join(format!(
-                                    "turbo_qparse_{}_{}.lean",
-                                    std::process::id(),
-                                    crate::pack::next_tmp_id()
-                                ));
-                                fs::write(&tmp_inline, inline_s)?;
-                                &tmp_inline
-                            } else {
-                                tmp_inline = PathBuf::new();
-                                tf.as_path()
-                            };
-                            let mut gate_cmd = Command::new(zygote);
-                            gate_cmd
-                                .current_dir(&c.root_pkg.pkg_root)
-                                .env("PATH", verifier_path(&c.lean_bin))
-                                .env("LEAN", &c.lean_bin)
-                                .env("LEAN_PATH", &lp)
-                                .env("LD_LIBRARY_PATH", &ld)
-                                .arg("--check-quoted-macro-cmd")
-                                .arg(check_path);
-                            let gate_res =
-                                crate::zygote::run_lean_command(&mut gate_cmd, Some(60_000));
-                            if !tmp_inline.as_os_str().is_empty() {
-                                let _ = fs::remove_file(&tmp_inline);
-                            }
-                            if let Ok(gate_out) = gate_res {
-                                // Exit code 3 means an upstream workspace `.olean` is not built yet
-                                // (deferred to `build_module_lean_command` once upstream DAG nodes
-                                // compile); exit code 2 (or any other failure) is a parse/hygiene
-                                // violation and fails closed immediately before Lake/Lean spawns!
-                                if !gate_out.status.success() && gate_out.status.code() != Some(3) {
-                                    anyhow::bail!(
-                                        "Soundness hygiene violation in `{}`: {}{}",
-                                        tf.display(),
-                                        String::from_utf8_lossy(&gate_out.stdout),
-                                        String::from_utf8_lossy(&gate_out.stderr)
-                                    );
-                                }
-                            }
-                        }
-                    }
+
+        if !imports.is_empty() {
+            let mut upstream = UpstreamMacroHazardSummary::default();
+            for imp in &imports {
+                let sub = collect_module_macro_triggers_dfs(
+                    cfg,
+                    fallback_project_dir,
+                    &search_dirs,
+                    tc_lib,
+                    tc_gh,
+                    imp,
+                    &mut memo,
+                    &mut visiting,
+                )?;
+                upstream.triggers.extend(sub.triggers.iter().cloned());
+                upstream.has_delimiter_hazard |= sub.has_delimiter_hazard;
+            }
+            if upstream.has_delimiter_hazard && target_has_quoted_cmd {
+                anyhow::bail!(
+                    "Soundness hygiene violation in `{}`: macro-quoted checking-weakening command cannot be combined with upstream custom delimiter syntax",
+                    tf.display()
+                );
+            }
+            if !upstream.triggers.is_empty() {
+                let owned_raw;
+                let raw_src: &str = if let Some(s) = inline_opt {
+                    s
+                } else {
+                    owned_raw = fs::read_to_string(tf).with_context(|| {
+                        format!(
+                            "Failed to read `{}` for cross-module macro hygiene check",
+                            tf.display()
+                        )
+                    })?;
+                    &owned_raw
+                };
+                let up_vec: Vec<String> = upstream.triggers.into_iter().collect();
+                if let Some((ln, trig)) = splitter::find_macro_trigger_reference(raw_src, &up_vec) {
+                    anyhow::bail!(
+                        "Soundness hygiene violation in `{}` (L{}): invokes checking-weakening macro or helper `{trig}` imported from upstream module",
+                        tf.display(),
+                        ln
+                    );
                 }
             }
         }
-        if imports.is_empty() {
-            continue;
+
+        if allow_macro_cmd && !is_target_git_pinned && target_has_quoted_cmd {
+            pending_layer2.push((idx, imports));
         }
-        let mut upstream = UpstreamMacroHazardSummary::default();
-        for imp in &imports {
-            let sub = collect_module_macro_triggers_dfs(
-                cfg,
-                &search_dirs,
-                tc_lib,
-                tc_gh,
-                imp,
-                &mut memo,
-                &mut visiting,
-            )?;
-            upstream.triggers.extend(sub.triggers.iter().cloned());
-            upstream.has_delimiter_hazard |= sub.has_delimiter_hazard;
-        }
-        if upstream.has_delimiter_hazard && target_has_quoted_cmd {
-            anyhow::bail!(
-                "Soundness hygiene violation in `{}`: macro-quoted checking-weakening command cannot be combined with upstream custom delimiter syntax",
-                tf.display()
-            );
-        }
-        if !upstream.triggers.is_empty() {
-            let owned_raw;
-            let raw_src: &str = if let Some(s) = inline_opt {
-                s
-            } else {
-                owned_raw = fs::read_to_string(tf).with_context(|| {
-                    format!(
-                        "Failed to read `{}` for cross-module macro hygiene check",
-                        tf.display()
-                    )
-                })?;
-                &owned_raw
-            };
-            let up_vec: Vec<String> = upstream.triggers.into_iter().collect();
-            if let Some((ln, trig)) = splitter::find_macro_trigger_reference(raw_src, &up_vec) {
-                anyhow::bail!(
-                    "Soundness hygiene violation in `{}` (L{}): invokes checking-weakening macro or helper `{trig}` imported from upstream module",
-                    tf.display(),
-                    ln
-                );
-            }
-        }
+    }
+
+    for (idx, imports) in pending_layer2 {
+        let tf = &target_files[idx];
+        let inline_opt = if idx == 0 { inline_first_src } else { None };
+        verify_target_quoted_macro_cmd_parse(
+            cfg,
+            fallback_project_dir,
+            &search_dirs,
+            tc_lib,
+            tc_gh,
+            tf,
+            inline_opt,
+            &imports,
+            lean_path_opt,
+            allow_defer_unbuilt_workspace_imports,
+            visiting_qparse,
+        )?;
     }
     Ok(())
 }
@@ -2094,11 +2370,13 @@ pub(crate) fn reject_imported_macro_trigger_invocations(
         return Ok(());
     }
     let cfg = resolve_project_config(project_dir).ok();
-    reject_imported_macro_trigger_invocations_with_cfg(
+    reject_imported_macro_trigger_invocations_with_cfg_opts(
         cfg.as_ref(),
+        Some(project_dir),
         target_files,
         inline_first_src,
         lean_path_opt,
+        false,
     )
 }
 

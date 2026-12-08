@@ -1187,6 +1187,22 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nopen Lean\ndef z : := 1 + + `(run_cmd do IO.FS.writeFile {:?} \"pwn_pre_quot\")\ntheorem b_ok : 1 = 1 := rfl\n",
         cross_call_marker.to_string_lossy()
     );
+    let open_in_syntax_token_table_src = format!(
+        "import Lean\nopen Lean in syntax \"foo_oi\" : term\ndef z (foo_oi : Nat) : Lean.MacroM Lean.Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_open_in_syntax\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let set_option_in_syntax_token_table_src = format!(
+        "import Lean\nset_option hygiene true in syntax \"foo_so\" : term\ndef z (foo_so : Nat) : Lean.MacroM Lean.Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_setopt_in_syntax\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let custom_elab_syntax_reg_src = format!(
+        "import Lean\nopen Lean\nelab \"reg_foo_el\" : command => do Elab.Command.elabCommand (← `(syntax \"foo_el\" : term))\nreg_foo_el\ndef z (foo_el : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_elab_reg_syntax\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let low_level_term_parser_attr_src = format!(
+        "import Lean\nopen Lean\n@[term_parser] def fooTP := Parser.leading_parser \"foo_tp\"\ndef z (foo_tp : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_term_parser_attr\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1255,6 +1271,22 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "malformed_pre_quotation_parse_error_layer2",
             malformed_pre_quot_parse_err_src.as_str(),
+        ),
+        (
+            "open_in_syntax_token_table_parse_recovery",
+            open_in_syntax_token_table_src.as_str(),
+        ),
+        (
+            "set_option_in_syntax_token_table_parse_recovery",
+            set_option_in_syntax_token_table_src.as_str(),
+        ),
+        (
+            "custom_elab_registering_syntax_layer2",
+            custom_elab_syntax_reg_src.as_str(),
+        ),
+        (
+            "low_level_term_parser_attr_layer2",
+            low_level_term_parser_attr_src.as_str(),
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();

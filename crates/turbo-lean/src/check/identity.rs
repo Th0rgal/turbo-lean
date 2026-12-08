@@ -115,12 +115,23 @@ fn compile_and_read_probe_identities(
         let out_olean = out_scratch.path.join(format!("{module}.olean"));
         create_readonly_private_file(&source, probe.as_bytes())?;
         freeze_private_dir(&src_scratch.path)?;
-        if !is_untrusted
-            && crate::splitter::allow_macro_cmd_enabled()
+        if crate::splitter::allow_macro_cmd_enabled()
             && (probe.contains("run_cmd")
                 || probe.contains("run_elab")
                 || probe.contains("run_meta"))
         {
+            anyhow::ensure!(
+                !is_untrusted,
+                "Soundness hygiene violation: `--allow-macro-cmd` is forbidden on untrusted declaration identity probes"
+            );
+            let probe_hyg =
+                crate::splitter::audit_hygiene(&crate::splitter::strip_lean_comments(probe));
+            anyhow::ensure!(
+                !probe_hyg.has_unquoted_checking_weakening_cmd
+                    && !probe_hyg.has_delimiter_syntax_atom,
+                "Soundness hygiene violation in declaration identity probe: {}",
+                probe_hyg.flagged_items.join(", ")
+            );
             verify_quoted_macro_cmd_via_zygote(
                 project_dir,
                 &source,
