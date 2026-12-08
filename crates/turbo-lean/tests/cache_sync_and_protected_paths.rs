@@ -1274,6 +1274,12 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
         serde_json::json!([]),
         "{out_stmt}"
     );
+    assert_eq!(out_stmt["auto_merge_eligible"], false, "{out_stmt}");
+    assert_eq!(
+        out_stmt["changed_declarations"],
+        out_stmt["statement_edited_theorems"],
+        "{out_stmt}"
+    );
 
     // Case E: Built-in TCB file (`lakefile.toml`, NOT in `[verify] protected_paths`) with 0 `.lean`
     // edits MUST still be recorded in `touched_protected_paths` and classify as `spec_or_tcb_delta`.
@@ -1366,5 +1372,384 @@ fn pr_verify_protected_paths_trust_tier_and_receipt_integrity() {
     assert!(
         mv_touched.contains(&"ProtDemo/Spec/Inv.lean".to_string()),
         "git mv out of **/Spec/** must still flag old path via --no-renames: {mv_touched:?}"
+    );
+}
+
+#[test]
+fn pr_verify_implicit_protected_paths_docs_only_and_anti_slop_guards() {
+    let tmp = TempDir::new("implicit_docs_slop");
+    let repo = tmp.path.join("repo");
+    let cache = tmp.path.join("cache");
+    let tc = repo_lean_toolchain();
+
+    write_file(&repo.join("lean-toolchain"), &format!("{tc}\n"));
+    write_file(
+        &repo.join("lakefile.toml"),
+        "name = \"imp_demo\"\ndefaultTargets = [\"ImpDemo\"]\n\n[[lean_lib]]\nname = \"ImpDemo\"\n",
+    );
+    write_file(&repo.join(".gitignore"), ".lake/\nreceipt*.json\n");
+    write_file(&repo.join("README.md"), "# ImpDemo\n");
+    write_file(&repo.join("TRUSTED.md"), "# Trusted Base\n");
+    write_file(
+        &repo.join("ImpDemo.lean"),
+        "import ImpDemo.Spec\nimport ImpDemo.Impl\n",
+    );
+    write_file(
+        &repo.join("ImpDemo/Spec.lean"),
+        "namespace ImpDemo.Spec\ndef targetProp (n : Nat) : Prop := n + 0 = n\nend ImpDemo.Spec\n",
+    );
+    write_file(
+        &repo.join("ImpDemo/Impl.lean"),
+        "import ImpDemo.Spec\nnamespace ImpDemo.Impl\ntheorem target_holds (n : Nat) : ImpDemo.Spec.targetProp n := by\n  simp [ImpDemo.Spec.targetProp]\nend ImpDemo.Impl\n",
+    );
+    assert!(
+        !repo.join("turbo-lean.toml").exists(),
+        "base commit must start with absent turbo-lean.toml"
+    );
+    let base_absent_sha = git_init_main_and_commit(&repo, "base without turbo-lean.toml");
+
+    // Warm build on base commit.
+    run_turbo_json(
+        &cache,
+        &["--json", "build", "--project-dir", repo.to_str().unwrap()],
+        &[],
+    );
+
+    // (a.1) Absent `turbo-lean.toml`: implicit protected paths STILL catch `**/Spec.lean`,
+    //       `.github/**`, and `**/*.c`.
+    write_file(
+        &repo.join("ImpDemo/Spec.lean"),
+        "namespace ImpDemo.Spec\n-- comment in implicit Spec.lean\ndef targetProp (n : Nat) : Prop := n + 0 = n\nend ImpDemo.Spec\n",
+    );
+    write_file(&repo.join(".github/workflows/ci.yml"), "name: ci\n");
+    write_file(&repo.join("c/shim.c"), "int shim(void) { return 0; }\n");
+    let out_implicit_absent = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_absent_sha,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_implicit_absent["trust_tier"], "spec_or_tcb_delta",
+        "{out_implicit_absent}"
+    );
+    assert_eq!(
+        out_implicit_absent["auto_merge_eligible"], false,
+        "{out_implicit_absent}"
+    );
+    let touched_absent: Vec<String> = out_implicit_absent["touched_protected_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        touched_absent,
+        vec![
+            ".github/workflows/ci.yml".to_string(),
+            "ImpDemo/Spec.lean".to_string(),
+            "c/shim.c".to_string(),
+        ]
+    );
+    let _ = fs::remove_dir_all(repo.join(".github"));
+    let _ = fs::remove_dir_all(repo.join("c"));
+    git_cmd(&repo, &["checkout", "--", "."]);
+
+    // (a.2) Empty `[verify] protected_paths = []` in `turbo-lean.toml`: implicit protected paths
+    //       remain unioned fail-closed (`lakefile.toml`, `CODEOWNERS`, `Cargo.toml`).
+    write_file(
+        &repo.join("turbo-lean.toml"),
+        "[verify]\nprotected_paths = []\n",
+    );
+    let base_empty_sha = git_init_main_and_commit(&repo, "base with empty protected_paths");
+    write_file(&repo.join("CODEOWNERS"), "* @Th0rgal\n");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\n",
+    );
+    let out_implicit_empty = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_empty_sha,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_implicit_empty["trust_tier"], "spec_or_tcb_delta",
+        "{out_implicit_empty}"
+    );
+    assert_eq!(
+        out_implicit_empty["auto_merge_eligible"], false,
+        "{out_implicit_empty}"
+    );
+    let touched_empty: Vec<String> = out_implicit_empty["touched_protected_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        touched_empty,
+        vec!["CODEOWNERS".to_string(), "Cargo.toml".to_string()]
+    );
+    let _ = fs::remove_file(repo.join("CODEOWNERS"));
+    let _ = fs::remove_file(repo.join("Cargo.toml"));
+    git_cmd(&repo, &["checkout", "--", "."]);
+
+    // (b.1) Pure documentation diff (`README.md`, `docs/**`, `SPEC_CARDS/**`, `roadmap/**`, `LICENSE*`)
+    //       -> `trust_tier = "docs_only"`, `auto_merge_eligible = true`, `slop_flags = []`.
+    write_file(&repo.join("README.md"), "# ImpDemo\n\nUpdated docs.\n");
+    write_file(&repo.join("docs/guide.md"), "# Guide\n");
+    write_file(&repo.join("SPEC_CARDS/target.md"), "# Spec Card\n");
+    write_file(&repo.join("roadmap/milestone.md"), "# Milestone\n");
+    write_file(&repo.join("LICENSE"), "MIT\n");
+    let receipt_docs = repo.join("receipt_docs.json");
+    let out_docs = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_empty_sha,
+            "--receipt",
+            receipt_docs.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out_docs["trust_tier"], "docs_only", "{out_docs}");
+    assert_eq!(
+        out_docs["touched_protected_paths"],
+        serde_json::json!([]),
+        "{out_docs}"
+    );
+    assert_eq!(out_docs["slop_flags"], serde_json::json!([]), "{out_docs}");
+    assert_eq!(out_docs["auto_merge_eligible"], true, "{out_docs}");
+    assert_eq!(out_docs["diff_stats"]["files_changed"], 0, "{out_docs}");
+    assert_eq!(out_docs["diff_stats"]["net_loc"], 0, "{out_docs}");
+    let vr_docs = run_turbo_json(
+        &cache,
+        &["--json", "verify-receipt", receipt_docs.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(vr_docs["status"], "receipt_verified", "{vr_docs}");
+
+    // (b.2) Touching `TRUSTED.md` (and `docs/TRUSTED.md`) alongside docs MUST escalate to
+    //       `spec_or_tcb_delta` (never `docs_only`!).
+    write_file(&repo.join("TRUSTED.md"), "# Trusted Base\nEdited TCB!\n");
+    write_file(&repo.join("docs/TRUSTED.md"), "# Nested Trusted Base\n");
+    let out_trusted_md = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_empty_sha,
+        ],
+        &[],
+    );
+    assert_eq!(
+        out_trusted_md["trust_tier"], "spec_or_tcb_delta",
+        "{out_trusted_md}"
+    );
+    assert_eq!(
+        out_trusted_md["auto_merge_eligible"], false,
+        "{out_trusted_md}"
+    );
+    let touched_tmd: Vec<String> = out_trusted_md["touched_protected_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        touched_tmd,
+        vec!["TRUSTED.md".to_string(), "docs/TRUSTED.md".to_string()]
+    );
+    let _ = fs::remove_dir_all(repo.join("docs"));
+    let _ = fs::remove_dir_all(repo.join("SPEC_CARDS"));
+    let _ = fs::remove_dir_all(repo.join("roadmap"));
+    let _ = fs::remove_file(repo.join("LICENSE"));
+    git_cmd(&repo, &["checkout", "--", "."]);
+
+    // (c.1) Anti-slop guard on `+set_option maxHeartbeats` in a proof-only `.lean` diff:
+    //       `trust_tier = "mechanical_only"`, non-empty `slop_flags`, `auto_merge_eligible = false`,
+    //       plus receipt tamper failure on `slop_flags` and `auto_merge_eligible`.
+    write_file(
+        &repo.join("ImpDemo/Impl.lean"),
+        "import ImpDemo.Spec\nnamespace ImpDemo.Impl\ntheorem target_holds (n : Nat) : ImpDemo.Spec.targetProp n := by\n  set_option maxHeartbeats 800000 in\n  exact Nat.add_zero n\nend ImpDemo.Impl\n",
+    );
+    let receipt_hb = repo.join("receipt_hb.json");
+    let out_hb = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_empty_sha,
+            "--receipt",
+            receipt_hb.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out_hb["trust_tier"], "mechanical_only", "{out_hb}");
+    assert_eq!(out_hb["auto_merge_eligible"], false, "{out_hb}");
+    let hb_flags: Vec<String> = out_hb["slop_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        hb_flags
+            .iter()
+            .any(|f| f.contains("maxHeartbeats") && f.contains("ImpDemo/Impl.lean")),
+        "expected maxHeartbeats slop flag in {hb_flags:?}"
+    );
+    let rec_hb: Value =
+        serde_json::from_slice(&fs::read(&receipt_hb).expect("read receipt_hb")).unwrap();
+    assert_eq!(rec_hb["trust_tier"], "mechanical_only");
+    assert_eq!(rec_hb["auto_merge_eligible"], false);
+    assert_eq!(rec_hb["slop_flags"], serde_json::json!(hb_flags));
+    let vr_hb = run_turbo_json(
+        &cache,
+        &["--json", "verify-receipt", receipt_hb.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(vr_hb["status"], "receipt_verified");
+
+    // Tampering `slop_flags` -> `[]` or `auto_merge_eligible` -> `true` MUST fail `verify-receipt`.
+    let mut tamper_slop = rec_hb.clone();
+    tamper_slop["slop_flags"] = serde_json::json!([]);
+    let tamper_slop_path = repo.join("receipt_hb_tamper_slop.json");
+    fs::write(
+        &tamper_slop_path,
+        serde_json::to_vec_pretty(&tamper_slop).unwrap(),
+    )
+    .unwrap();
+    let vr_tamper_slop = run_turbo(
+        &cache,
+        &[
+            "--json",
+            "verify-receipt",
+            tamper_slop_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !vr_tamper_slop.status.success(),
+        "clearing slop_flags in receipt.json must fail verify-receipt"
+    );
+
+    let mut tamper_ame = rec_hb.clone();
+    tamper_ame["auto_merge_eligible"] = serde_json::json!(true);
+    let tamper_ame_path = repo.join("receipt_hb_tamper_ame.json");
+    fs::write(
+        &tamper_ame_path,
+        serde_json::to_vec_pretty(&tamper_ame).unwrap(),
+    )
+    .unwrap();
+    let vr_tamper_ame = run_turbo(
+        &cache,
+        &[
+            "--json",
+            "verify-receipt",
+            tamper_ame_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !vr_tamper_ame.status.success(),
+        "flipping auto_merge_eligible to true in receipt.json must fail verify-receipt"
+    );
+
+    // (c.2) Anti-slop guard on `>+400` net LOC in a mechanical `.lean` proof edit + receipt tamper failure.
+    git_cmd(&repo, &["checkout", "--", "."]);
+    let mut bloated = String::from(
+        "import ImpDemo.Spec\nnamespace ImpDemo.Impl\ntheorem target_holds (n : Nat) : ImpDemo.Spec.targetProp n := by\n",
+    );
+    for i in 0..410 {
+        bloated.push_str(&format!("  -- mechanical bloat padding line {i}\n"));
+    }
+    bloated.push_str("  exact Nat.add_zero n\nend ImpDemo.Impl\n");
+    write_file(&repo.join("ImpDemo/Impl.lean"), &bloated);
+    let receipt_loc = repo.join("receipt_loc.json");
+    let out_loc = run_turbo_json(
+        &cache,
+        &[
+            "--json",
+            "pr-verify",
+            "--project-dir",
+            repo.to_str().unwrap(),
+            "--base",
+            &base_empty_sha,
+            "--receipt",
+            receipt_loc.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out_loc["trust_tier"], "mechanical_only", "{out_loc}");
+    assert_eq!(out_loc["auto_merge_eligible"], false, "{out_loc}");
+    assert!(
+        out_loc["diff_stats"]["net_loc"].as_i64().unwrap_or(0) > 400,
+        "expected net_loc > 400, got: {}",
+        out_loc["diff_stats"]
+    );
+    let loc_flags: Vec<String> = out_loc["slop_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(
+        loc_flags
+            .iter()
+            .any(|f| f.contains("max_mechanical_net_loc_exceeded")),
+        "expected max_mechanical_net_loc_exceeded in {loc_flags:?}"
+    );
+    let vr_loc = run_turbo_json(
+        &cache,
+        &["--json", "verify-receipt", receipt_loc.to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(vr_loc["status"], "receipt_verified");
+
+    let mut rec_loc: Value =
+        serde_json::from_slice(&fs::read(&receipt_loc).expect("read receipt_loc")).unwrap();
+    rec_loc.as_object_mut().unwrap().remove("slop_flags");
+    let stripped_loc_path = repo.join("receipt_loc_stripped.json");
+    fs::write(
+        &stripped_loc_path,
+        serde_json::to_vec_pretty(&rec_loc).unwrap(),
+    )
+    .unwrap();
+    let vr_stripped_loc = run_turbo(
+        &cache,
+        &[
+            "--json",
+            "verify-receipt",
+            stripped_loc_path.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        !vr_stripped_loc.status.success(),
+        "removing slop_flags key from receipt.json must fail verify-receipt"
     );
 }
