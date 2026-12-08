@@ -189,6 +189,10 @@ struct CasState {
     tamper_latest: bool,
     /// Answer 404 to everything (a server without `/v1/cas`).
     unsupported: bool,
+    /// Private repository: anonymous reads get 401.
+    require_read_auth: bool,
+    /// Requests that carried `Authorization`.
+    authed_requests: usize,
 }
 
 struct MockCas {
@@ -230,7 +234,13 @@ fn handle(
     if st.unsupported {
         return (404, b"{}".to_vec());
     }
+    if auth.is_some() {
+        st.authed_requests += 1;
+    }
     let authed = auth.as_deref() == Some(&format!("Bearer {TOKEN}"));
+    if method == "GET" && st.require_read_auth && !authed {
+        return (401, b"{}".to_vec());
+    }
     let (path, q) = split_query(target);
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
@@ -858,5 +868,154 @@ fn fork_pr_cannot_redirect_auto_pull_cas_url_under_pinned_base() {
             .any(|l| l.contains("/repos/Th0rgal/demo-cas/refs/main/latest.json")),
         "base-pinned CAS url must be used: {:?}\n{stderr}",
         good.log()
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn tokens_are_never_sent_to_a_working_tree_cas_url_but_are_to_explicit_ones() {
+    let tmp = TempDir::new("creds");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+    push(&warm, &repo, &cas);
+    cas.state.lock().unwrap().require_read_auth = true;
+
+    // A checked-out `[cache] url` (which a PR could have written) never receives the token.
+    let cold = tmp.path.join("cold");
+    clone_cold(&repo, &cold);
+    write_file(
+        &cold.join("turbo-lean.toml"),
+        &format!("[cache]\nrepo = \"{REPO}\"\nurl = \"{}\"\n", cas.url),
+    );
+    cas.state.lock().unwrap().authed_requests = 0;
+    let out = run_turbo(
+        &tmp.path.join("c1"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--project-dir",
+            cold.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert_eq!(
+        cas.state.lock().unwrap().authed_requests,
+        0,
+        "token leaked to working-tree url"
+    );
+    assert!(cas
+        .log()
+        .iter()
+        .any(|l| l.contains("/refs/main/latest.json")));
+    let _ = out;
+
+    // The same endpoint chosen explicitly (`--url`) gets the token after the anonymous 401.
+    let pulled = run_ok(
+        &tmp.path.join("c2"),
+        &[
+            "--json",
+            "cache",
+            "pull",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            cold.to_str().unwrap(),
+        ],
+        &[("LEANCI_CACHE_PROXY_TOKEN", TOKEN)],
+    );
+    assert_eq!(pulled["source"], "cas", "{pulled}");
+    assert!(cas.state.lock().unwrap().authed_requests > 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn env_only_cas_push_still_publishes_releases_and_refused_push_falls_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("envpush");
+    let repo = tmp.path.join("repo");
+    let warm = tmp.path.join("warm_cache");
+    let cas = MockCas::start();
+    create_demo_project(&repo);
+    commit_all(&repo, "c1");
+    build(&warm, &repo);
+    let state = tmp.path.join("gh_state");
+    let gh = tmp.path.join("bin/gh");
+    write_file(
+        &gh,
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, shutil, sys
+from pathlib import Path
+a = sys.argv[1:]
+d = Path({state:?}) / a[2]
+if a[1] == "view":
+    if not (d / ".created").exists():
+        sys.stderr.write("release not found\n"); sys.exit(1)
+    print(json.dumps({{"assets": [{{"name": p.name}} for p in d.iterdir() if not p.name.startswith(".")]}}))
+elif a[1] == "create":
+    d.mkdir(parents=True, exist_ok=True); (d / ".created").write_text("x")
+elif a[1] == "upload":
+    for f in a[3:]:
+        if Path(f).is_file(): shutil.copy2(f, d / Path(f).name)
+"#,
+            state = state.to_string_lossy()
+        ),
+    );
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    let gh_s = gh.to_string_lossy().to_string();
+
+    // `LEANCI_CACHE_PROXY_URL` alone: chunked CAS push *and* the usual GitHub Release.
+    let pushed = run_ok(
+        &warm,
+        &[
+            "--json",
+            "cache",
+            "push",
+            "--repo",
+            REPO,
+            "--project-dir",
+            repo.to_str().unwrap(),
+        ],
+        &[
+            ("TURBO_LEAN_GH_BIN", &gh_s),
+            ("LEANCI_CACHE_PROXY_URL", &cas.url),
+            ("LEANCI_CACHE_PROXY_TOKEN", TOKEN),
+        ],
+    );
+    assert_eq!(pushed["transport"], "github_release", "{pushed}");
+    assert!(pushed["cas"]["blobs"].as_u64().unwrap() > 0, "{pushed}");
+    assert!(state.join("turbo-lean-cache/latest.json").is_file());
+    assert!(!cas.state.lock().unwrap().manifests.is_empty());
+
+    // A CAS that refuses our credentials (no token -> 401) falls back to Releases.
+    let fallback = run_ok(
+        &warm,
+        &[
+            "--json",
+            "cache",
+            "push",
+            "--repo",
+            REPO,
+            "--url",
+            &cas.url,
+            "--project-dir",
+            repo.to_str().unwrap(),
+        ],
+        &[("TURBO_LEAN_GH_BIN", &gh_s)],
+    );
+    assert_eq!(fallback["transport"], "github_release", "{fallback}");
+    assert!(
+        fallback["proxy_warning"]
+            .as_str()
+            .unwrap_or("")
+            .contains("401"),
+        "{fallback}"
     );
 }

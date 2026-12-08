@@ -359,6 +359,8 @@ pub struct CasPushSummary {
     pub uploaded_bytes: u64,
     pub reused_blobs: usize,
     pub already_published: bool,
+    /// Whether every module's `direct_deps` came from the project DAG (needed for `--cone`).
+    pub deps_complete: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2536,11 +2538,16 @@ pub fn run_cache_push(
     let lake_manifest_sha256 =
         crate::remote_prebuild::compute_project_manifest_sha256(&lean_dir).unwrap_or_default();
 
-    // Chunked per-module push to `cas.lean.ci` when configured; GitHub Releases otherwise.
-    if let Some(cas_url) = resolve_cas_url(cas.url.as_deref(), true, &cache_cfg)? {
+    // Chunked per-module push to `cas.lean.ci` when configured. A CAS that is unsupported,
+    // unreachable or refuses our credentials falls back to GitHub Releases (with a warning).
+    // When the endpoint only comes from `LEANCI_CACHE_PROXY_URL`, Releases are still published
+    // as before, so release-path consumers never go stale.
+    let mut cas_summary: Option<CasPushSummary> = None;
+    let mut cas_warning: Option<String> = None;
+    if let Some(endpoint) = resolve_cas_url(cas.url.as_deref(), true, &cache_cfg, None)? {
         let branch = resolve_push_branch(cas.branch.as_deref(), &cache_cfg)?;
-        let client = CasClient::new(&cas_url, &repo);
-        match cas_push(
+        let client = CasClient::new(&endpoint, &repo);
+        let attempt = cas_push(
             store,
             &client,
             &branch,
@@ -2550,45 +2557,59 @@ pub fn run_cache_push(
             &tree.to_ascii_lowercase(),
             &lean_toolchain,
             &lake_manifest_sha256,
-        )? {
-            CasAttempt::Done(st) => {
-                return Ok(CachePushReport {
-                    status: "pushed".to_string(),
-                    repo,
-                    tag: format!("cas:{}", st.branch),
-                    keep,
-                    tree: tree.to_ascii_lowercase(),
-                    tree12: tree12.clone(),
-                    commit: commit.to_ascii_lowercase(),
-                    lean_toolchain,
-                    lake_manifest_sha256,
-                    pack_asset: format!("manifests/{tree12}.json"),
-                    manifest_asset: format!("manifests/{tree12}.json"),
-                    pack_sha256: String::new(),
-                    pack_size_bytes: st.uploaded_bytes,
-                    exported_actions: st.modules,
-                    exported_blobs: st.blobs,
-                    indexed_entries: 0,
-                    pruned_assets: Vec::new(),
-                    proxy_warmed: false,
-                    proxy_warning: None,
-                    elapsed_ms: t0.elapsed().as_millis() as u64,
-                    transport: "cas".to_string(),
-                    cas: Some(CasPushSummary {
-                        url: cas_url,
-                        branch: st.branch,
-                        modules: st.modules,
-                        blobs: st.blobs,
-                        uploaded_blobs: st.uploaded_blobs,
-                        uploaded_bytes: st.uploaded_bytes,
-                        reused_blobs: st.blobs - st.uploaded_blobs,
-                        already_published: st.already_published,
-                    }),
-                });
+        );
+        match attempt {
+            Ok(CasAttempt::Done(st)) => {
+                if st.already_published {
+                    eprintln!(
+                        "[turbo-lean] cache push: {}@{} already has a different manifest for tree {tree12}; latest.json was not refreshed",
+                        repo, st.branch
+                    );
+                }
+                let summary = CasPushSummary {
+                    url: endpoint.url.clone(),
+                    branch: st.branch,
+                    modules: st.modules,
+                    blobs: st.blobs,
+                    uploaded_blobs: st.uploaded_blobs,
+                    uploaded_bytes: st.uploaded_bytes,
+                    reused_blobs: st.blobs - st.uploaded_blobs,
+                    already_published: st.already_published,
+                    deps_complete: st.deps_complete,
+                };
+                if endpoint.source != CasUrlSource::Env {
+                    return Ok(CachePushReport {
+                        status: "pushed".to_string(),
+                        repo,
+                        tag: format!("cas:{}", summary.branch),
+                        keep,
+                        tree: tree.to_ascii_lowercase(),
+                        tree12: tree12.clone(),
+                        commit: commit.to_ascii_lowercase(),
+                        lean_toolchain,
+                        lake_manifest_sha256,
+                        pack_asset: format!("manifests/{tree12}.json"),
+                        manifest_asset: format!("manifests/{tree12}.json"),
+                        pack_sha256: String::new(),
+                        pack_size_bytes: summary.uploaded_bytes,
+                        exported_actions: summary.modules,
+                        exported_blobs: summary.blobs,
+                        indexed_entries: 0,
+                        pruned_assets: Vec::new(),
+                        proxy_warmed: false,
+                        proxy_warning: None,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        transport: "cas".to_string(),
+                        cas: Some(summary),
+                    });
+                }
+                cas_summary = Some(summary);
             }
-            CasAttempt::Unavailable(why) => {
-                eprintln!("[turbo-lean] cache push: CAS unavailable ({why}); using GitHub Releases");
-            }
+            Ok(CasAttempt::Unavailable(why)) => cas_warning = Some(why),
+            Err(e) => cas_warning = Some(format!("{e:#}")),
+        }
+        if let Some(why) = &cas_warning {
+            eprintln!("[turbo-lean] warning: cache push: CAS unavailable ({why}); using GitHub Releases");
         }
     }
 
@@ -2732,9 +2753,9 @@ pub fn run_cache_push(
     }
 
     // If `LEANCI_CACHE_PROXY_URL` is set/reachable, also push/warm there (non-fatal if unreachable).
-    let mut proxy_warmed = false;
-    let mut proxy_warning = None;
-    if let Some(proxy_base) = read_proxy_url() {
+    let mut proxy_warmed = cas_summary.is_some();
+    let mut proxy_warning = cas_warning;
+    if let Some(proxy_base) = read_proxy_url().filter(|_| cas_summary.is_none()) {
         let warm_res = (|| -> Result<()> {
             proxy_put_file(
                 &proxy_base,
@@ -2793,7 +2814,7 @@ pub fn run_cache_push(
         proxy_warning,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         transport: default_push_transport(),
-        cas: None,
+        cas: cas_summary,
     })
 }
 
@@ -2840,248 +2861,293 @@ pub fn run_cache_pull(
     );
     let requested_domain = if is_untrusted { "untrusted" } else { "trusted" };
 
-    // Chunked per-module pull from `cas.lean.ci`; GitHub Releases when it has nothing for us.
-    if let Some(cas_url) = resolve_cas_url(cas.url.as_deref(), allow_explicit_override, &cache_cfg)? {
-        let branch = match cas.branch.as_deref().filter(|_| allow_explicit_override) {
-            Some(b) => validate_cas_branch(b)?,
-            None => validate_cas_branch(cache_cfg.branch.as_deref().unwrap_or(DEFAULT_CAS_BRANCH))?,
-        };
-        let client = CasClient::new(&cas_url, &repo);
-        let cas_stage = stage.path().join("cas");
+    // Chunked per-module pull from `cas.lean.ci`: an exact ancestor there wins; otherwise GitHub
+    // Releases are tried, and the CAS's newest same-toolchain manifest is the last resort.
+    // Integrity failures never fall back.
+    let cas_ctx = match resolve_cas_url(
+        cas.url.as_deref(),
+        allow_explicit_override,
+        &cache_cfg,
+        config_rev,
+    )? {
+        Some(endpoint) => {
+            let branch = match cas.branch.as_deref().filter(|_| allow_explicit_override) {
+                Some(b) => validate_cas_branch(b)?,
+                None => validate_cas_branch(
+                    cache_cfg.branch.as_deref().unwrap_or(DEFAULT_CAS_BRANCH),
+                )?,
+            };
+            Some((CasClient::new(&endpoint, &repo), branch))
+        }
+        None => None,
+    };
+    let mut cas_newest_available = false;
+    if let Some((client, branch)) = &cas_ctx {
+        let cas_stage = stage.path().join("cas-ancestor");
         fs::create_dir_all(&cas_stage)?;
         match cas_pull(
             store,
-            &client,
-            &branch,
+            client,
+            branch,
             &lean_dir,
             &ancestors,
             requested_domain,
             &cas.cone,
             &cas_stage,
+            false,
         )? {
             CasAttempt::Done(report) => return Ok(report),
             CasAttempt::Unavailable(why) => {
-                eprintln!("[turbo-lean] cache pull: CAS unavailable ({why}); using GitHub Releases");
+                cas_newest_available = why == CAS_NO_ANCESTOR;
+                eprintln!(
+                    "[turbo-lean] cache pull: CAS unavailable ({why}); using GitHub Releases{}",
+                    if cas.cone.is_empty() { "" } else { " (full pull; `--cone` needs the CAS)" }
+                );
             }
         }
     }
 
-    // Order of transports: optional LEANCI_CACHE_PROXY_URL -> anonymous public HTTPS -> gh CLI -> GITHUB_TOKEN API.
-    let mut transports: Vec<PullTransport> = Vec::new();
-    if proxy_url.is_some() {
-        transports.push(PullTransport::Proxy);
-    }
-    transports.push(PullTransport::AnonymousHttps);
-    if resolve_gh_bin(project_dir).is_ok() {
-        transports.push(PullTransport::GhCli);
-    }
-    if read_github_token().is_some() {
-        transports.push(PullTransport::GithubApi);
-    }
-
-    let latest_path = stage.path().join("latest.json");
-    let mut fetched_latest: Option<(PullTransport, CacheLatestIndex)> = None;
-    let mut transport_errors: Vec<String> = Vec::new();
-    for tr in &transports {
-        match fetch_asset_with_transport(
-            *tr,
-            proxy_url.as_deref(),
-            project_dir,
-            &repo,
-            &tag,
-            "latest.json",
-            &latest_path,
-            MAX_INDEX_BYTES,
-        ) {
-            Ok(DownloadOutcome::Ok { .. }) => {
-                let bytes = fs::read(&latest_path)?;
-                let idx: CacheLatestIndex = serde_json::from_slice(&bytes).with_context(|| {
-                    format!("Malformed `latest.json` downloaded via {}", tr.as_str())
-                })?;
-                if idx.schema != CACHE_MANIFEST_SCHEMA {
-                    transport_errors.push(format!(
-                        "{}: unsupported latest.json schema {}",
-                        tr.as_str(),
-                        idx.schema
-                    ));
-                    continue;
-                }
-                if !idx.repo.eq_ignore_ascii_case(&repo) || idx.tag != tag {
-                    transport_errors.push(format!(
-                        "{}: latest.json target mismatch (`{}@{}` != `{repo}@{tag}`)",
-                        tr.as_str(),
-                        idx.repo,
-                        idx.tag
-                    ));
-                    continue;
-                }
-                fetched_latest = Some((*tr, idx));
-                break;
-            }
-            Ok(DownloadOutcome::NotFound) => {
-                transport_errors.push(format!("{}: latest.json not found", tr.as_str()));
-            }
-            Err(e) => {
-                transport_errors.push(format!("{}: {e}", tr.as_str()));
-            }
+    #[allow(clippy::redundant_closure_call)]
+    let released = (|| -> Result<CachePullReport> {
+        // Order of transports: optional LEANCI_CACHE_PROXY_URL -> anonymous public HTTPS -> gh CLI -> GITHUB_TOKEN API.
+        let mut transports: Vec<PullTransport> = Vec::new();
+        if proxy_url.is_some() {
+            transports.push(PullTransport::Proxy);
         }
-    }
-    let (chosen_transport, index) = fetched_latest.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Failed to fetch `latest.json` for `{repo}` tag `{tag}` ({})",
-            transport_errors.join("; ")
-        )
-    })?;
-
-    let selection = select_cache_entry(&index, &local_toolchain, &ancestors)?;
-    let (entry, selection_label, ancestor_distance, matched_commit) = match selection {
-        EntrySelection::Ancestor {
-            entry,
-            distance,
-            matched_commit,
-        } => (entry, "ancestor", Some(distance), Some(matched_commit)),
-        EntrySelection::NewestToolchainFallback { entry } => {
-            (entry, "newest_toolchain_fallback", None, None)
+        transports.push(PullTransport::AnonymousHttps);
+        if resolve_gh_bin(project_dir).is_ok() {
+            transports.push(PullTransport::GhCli);
         }
-    };
-
-    let tree12 = entry.resolved_tree12()?;
-    let pack_asset = entry.pack_asset_name()?;
-    let manifest_asset = entry.manifest_asset_name()?;
-    let index_pack_sha = validate_sha256_hex(&entry.pack_sha256)?;
-
-    let fetch_with_fallback = |asset_name: &str, dest: &Path, max_bytes: u64| -> Result<(u64, String)> {
-        let mut ordered = vec![chosen_transport];
-        for &tr in &transports {
-            if tr != chosen_transport {
-                ordered.push(tr);
-            }
+        if read_github_token().is_some() {
+            transports.push(PullTransport::GithubApi);
         }
-        let mut errs = Vec::new();
-        for tr in ordered {
+    
+        let latest_path = stage.path().join("latest.json");
+        let mut fetched_latest: Option<(PullTransport, CacheLatestIndex)> = None;
+        let mut transport_errors: Vec<String> = Vec::new();
+        for tr in &transports {
             match fetch_asset_with_transport(
-                tr,
+                *tr,
                 proxy_url.as_deref(),
                 project_dir,
                 &repo,
                 &tag,
-                asset_name,
-                dest,
-                max_bytes,
+                "latest.json",
+                &latest_path,
+                MAX_INDEX_BYTES,
             ) {
-                Ok(DownloadOutcome::Ok { bytes, sha256 }) => return Ok((bytes, sha256)),
+                Ok(DownloadOutcome::Ok { .. }) => {
+                    let bytes = fs::read(&latest_path)?;
+                    let idx: CacheLatestIndex = serde_json::from_slice(&bytes).with_context(|| {
+                        format!("Malformed `latest.json` downloaded via {}", tr.as_str())
+                    })?;
+                    if idx.schema != CACHE_MANIFEST_SCHEMA {
+                        transport_errors.push(format!(
+                            "{}: unsupported latest.json schema {}",
+                            tr.as_str(),
+                            idx.schema
+                        ));
+                        continue;
+                    }
+                    if !idx.repo.eq_ignore_ascii_case(&repo) || idx.tag != tag {
+                        transport_errors.push(format!(
+                            "{}: latest.json target mismatch (`{}@{}` != `{repo}@{tag}`)",
+                            tr.as_str(),
+                            idx.repo,
+                            idx.tag
+                        ));
+                        continue;
+                    }
+                    fetched_latest = Some((*tr, idx));
+                    break;
+                }
                 Ok(DownloadOutcome::NotFound) => {
-                    errs.push(format!("{}: `{asset_name}` not found", tr.as_str()));
+                    transport_errors.push(format!("{}: latest.json not found", tr.as_str()));
                 }
                 Err(e) => {
-                    errs.push(format!("{}: {e}", tr.as_str()));
+                    transport_errors.push(format!("{}: {e}", tr.as_str()));
                 }
             }
         }
-        anyhow::bail!(
-            "Failed to fetch `{asset_name}` from `{repo}` tag `{tag}` ({})",
-            errs.join("; ")
-        )
-    };
-
-    // Fetch `manifest-<tree12>.json` and verify it agrees with `latest.json`.
-    let manifest_path = stage.path().join(&manifest_asset);
-    fetch_with_fallback(&manifest_asset, &manifest_path, MAX_INDEX_BYTES)
-        .with_context(|| format!("Manifest asset `{manifest_asset}` unavailable (fail-closed)"))?;
-    let manifest: CacheManifestEntry = serde_json::from_slice(&fs::read(&manifest_path)?)
-        .with_context(|| format!("Malformed `{manifest_asset}`"))?;
-    anyhow::ensure!(
-        manifest.schema == CACHE_MANIFEST_SCHEMA,
-        "Unsupported manifest schema {} in `{manifest_asset}`",
-        manifest.schema
-    );
-    anyhow::ensure!(
-        manifest.tree.eq_ignore_ascii_case(&entry.tree),
-        "Manifest `{manifest_asset}` tree `{}` != latest.json tree `{}`",
-        manifest.tree,
-        entry.tree
-    );
-    let manifest_tree12 = manifest.resolved_tree12()?;
-    anyhow::ensure!(
-        manifest_tree12 == tree12,
-        "Manifest `{manifest_asset}` tree12 `{manifest_tree12}` != `{tree12}`"
-    );
-    let manifest_pack_asset = manifest.pack_asset_name()?;
-    anyhow::ensure!(
-        manifest_pack_asset == pack_asset,
-        "Manifest `{manifest_asset}` pack_asset `{manifest_pack_asset}` != `{pack_asset}`"
-    );
-    let manifest_self_asset = manifest.manifest_asset_name()?;
-    anyhow::ensure!(
-        manifest_self_asset == manifest_asset,
-        "Manifest `{manifest_asset}` manifest_asset `{manifest_self_asset}` != `{manifest_asset}`"
-    );
-    anyhow::ensure!(
-        manifest.lean_toolchain.trim() == local_toolchain.trim(),
-        "Manifest `{manifest_asset}` toolchain `{}` != local `{}`",
-        manifest.lean_toolchain,
-        local_toolchain
-    );
-    let expected_pack_sha256 = validate_sha256_hex(&manifest.pack_sha256)?;
-    anyhow::ensure!(
-        expected_pack_sha256 == index_pack_sha,
-        "Manifest `{manifest_asset}` pack_sha256 `{expected_pack_sha256}` != latest.json pack_sha256 `{index_pack_sha}`"
-    );
-
-    // Fetch `cas-<tree12>.tlpack` and fail closed on any SHA-256 mismatch.
-    let pack_path = stage.path().join(&pack_asset);
-    let (pack_size_bytes, actual_pack_sha256) =
-        fetch_with_fallback(&pack_asset, &pack_path, MAX_PACK_BYTES)?;
-    if !actual_pack_sha256.eq_ignore_ascii_case(&expected_pack_sha256) {
-        let _ = fs::remove_file(&pack_path);
-        anyhow::bail!(
-            "SHA-256 integrity mismatch for `{pack_asset}`: expected {expected_pack_sha256}, got {actual_pack_sha256}"
+        let (chosen_transport, index) = fetched_latest.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Failed to fetch `latest.json` for `{repo}` tag `{tag}` ({})",
+                transport_errors.join("; ")
+            )
+        })?;
+    
+        let selection = select_cache_entry(&index, &local_toolchain, &ancestors)?;
+        let (entry, selection_label, ancestor_distance, matched_commit) = match selection {
+            EntrySelection::Ancestor {
+                entry,
+                distance,
+                matched_commit,
+            } => (entry, "ancestor", Some(distance), Some(matched_commit)),
+            EntrySelection::NewestToolchainFallback { entry } => {
+                (entry, "newest_toolchain_fallback", None, None)
+            }
+        };
+    
+        let tree12 = entry.resolved_tree12()?;
+        let pack_asset = entry.pack_asset_name()?;
+        let manifest_asset = entry.manifest_asset_name()?;
+        let index_pack_sha = validate_sha256_hex(&entry.pack_sha256)?;
+    
+        let fetch_with_fallback = |asset_name: &str, dest: &Path, max_bytes: u64| -> Result<(u64, String)> {
+            let mut ordered = vec![chosen_transport];
+            for &tr in &transports {
+                if tr != chosen_transport {
+                    ordered.push(tr);
+                }
+            }
+            let mut errs = Vec::new();
+            for tr in ordered {
+                match fetch_asset_with_transport(
+                    tr,
+                    proxy_url.as_deref(),
+                    project_dir,
+                    &repo,
+                    &tag,
+                    asset_name,
+                    dest,
+                    max_bytes,
+                ) {
+                    Ok(DownloadOutcome::Ok { bytes, sha256 }) => return Ok((bytes, sha256)),
+                    Ok(DownloadOutcome::NotFound) => {
+                        errs.push(format!("{}: `{asset_name}` not found", tr.as_str()));
+                    }
+                    Err(e) => {
+                        errs.push(format!("{}: {e}", tr.as_str()));
+                    }
+                }
+            }
+            anyhow::bail!(
+                "Failed to fetch `{asset_name}` from `{repo}` tag `{tag}` ({})",
+                errs.join("; ")
+            )
+        };
+    
+        // Fetch `manifest-<tree12>.json` and verify it agrees with `latest.json`.
+        let manifest_path = stage.path().join(&manifest_asset);
+        fetch_with_fallback(&manifest_asset, &manifest_path, MAX_INDEX_BYTES)
+            .with_context(|| format!("Manifest asset `{manifest_asset}` unavailable (fail-closed)"))?;
+        let manifest: CacheManifestEntry = serde_json::from_slice(&fs::read(&manifest_path)?)
+            .with_context(|| format!("Malformed `{manifest_asset}`"))?;
+        anyhow::ensure!(
+            manifest.schema == CACHE_MANIFEST_SCHEMA,
+            "Unsupported manifest schema {} in `{manifest_asset}`",
+            manifest.schema
         );
+        anyhow::ensure!(
+            manifest.tree.eq_ignore_ascii_case(&entry.tree),
+            "Manifest `{manifest_asset}` tree `{}` != latest.json tree `{}`",
+            manifest.tree,
+            entry.tree
+        );
+        let manifest_tree12 = manifest.resolved_tree12()?;
+        anyhow::ensure!(
+            manifest_tree12 == tree12,
+            "Manifest `{manifest_asset}` tree12 `{manifest_tree12}` != `{tree12}`"
+        );
+        let manifest_pack_asset = manifest.pack_asset_name()?;
+        anyhow::ensure!(
+            manifest_pack_asset == pack_asset,
+            "Manifest `{manifest_asset}` pack_asset `{manifest_pack_asset}` != `{pack_asset}`"
+        );
+        let manifest_self_asset = manifest.manifest_asset_name()?;
+        anyhow::ensure!(
+            manifest_self_asset == manifest_asset,
+            "Manifest `{manifest_asset}` manifest_asset `{manifest_self_asset}` != `{manifest_asset}`"
+        );
+        anyhow::ensure!(
+            manifest.lean_toolchain.trim() == local_toolchain.trim(),
+            "Manifest `{manifest_asset}` toolchain `{}` != local `{}`",
+            manifest.lean_toolchain,
+            local_toolchain
+        );
+        let expected_pack_sha256 = validate_sha256_hex(&manifest.pack_sha256)?;
+        anyhow::ensure!(
+            expected_pack_sha256 == index_pack_sha,
+            "Manifest `{manifest_asset}` pack_sha256 `{expected_pack_sha256}` != latest.json pack_sha256 `{index_pack_sha}`"
+        );
+    
+        // Fetch `cas-<tree12>.tlpack` and fail closed on any SHA-256 mismatch.
+        let pack_path = stage.path().join(&pack_asset);
+        let (pack_size_bytes, actual_pack_sha256) =
+            fetch_with_fallback(&pack_asset, &pack_path, MAX_PACK_BYTES)?;
+        if !actual_pack_sha256.eq_ignore_ascii_case(&expected_pack_sha256) {
+            let _ = fs::remove_file(&pack_path);
+            anyhow::bail!(
+                "SHA-256 integrity mismatch for `{pack_asset}`: expected {expected_pack_sha256}, got {actual_pack_sha256}"
+            );
+        }
+    
+        let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        let allow_unattested_trusted = !is_untrusted && !has_env_pubkey;
+    
+        let (imported_actions, imported_blobs) = pack::import_pack_with_policy(
+            store,
+            &pack_path,
+            Some(requested_domain),
+            None,
+            allow_unattested_trusted,
+        )
+        .with_context(|| format!("Failed to import verified `{pack_asset}` into CAS"))?;
+    
+        let hydrate = if is_untrusted {
+            HydrateCasSummary::default()
+        } else {
+            hydrate_lake_build_from_cas(store, &lean_dir, requested_domain)
+        };
+    
+        Ok(CachePullReport {
+            status: "pulled".to_string(),
+            repo,
+            tag,
+            source: chosen_transport.as_str().to_string(),
+            selection: selection_label.to_string(),
+            ancestor_distance,
+            matched_commit,
+            tree: manifest.tree,
+            tree12,
+            commit: manifest.commit,
+            lean_toolchain: manifest.lean_toolchain,
+            pack_asset,
+            pack_sha256: actual_pack_sha256,
+            pack_size_bytes,
+            imported_actions,
+            imported_blobs,
+            modules_materialized: hydrate.modules_materialized,
+            lake_traces_written: hydrate.lake_traces_written,
+            verified_manifest_entries: hydrate.verified_manifest_entries,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            cas: None,
+        })
+    })();
+    match (released, &cas_ctx) {
+        (Ok(report), _) => Ok(report),
+        (Err(release_err), Some((client, branch))) if cas_newest_available => {
+            let cas_stage = stage.path().join("cas-newest");
+            fs::create_dir_all(&cas_stage)?;
+            match cas_pull(
+                store,
+                client,
+                branch,
+                &lean_dir,
+                &ancestors,
+                requested_domain,
+                &cas.cone,
+                &cas_stage,
+                true,
+            )? {
+                CasAttempt::Done(report) => Ok(report),
+                CasAttempt::Unavailable(_) => Err(release_err),
+            }
+        }
+        (Err(e), _) => Err(e),
     }
-
-    let has_env_pubkey = std::env::var("TURBO_LEAN_PACK_TRUSTED_PUBKEY")
-        .ok()
-        .is_some_and(|s| !s.trim().is_empty());
-    let allow_unattested_trusted = !is_untrusted && !has_env_pubkey;
-
-    let (imported_actions, imported_blobs) = pack::import_pack_with_policy(
-        store,
-        &pack_path,
-        Some(requested_domain),
-        None,
-        allow_unattested_trusted,
-    )
-    .with_context(|| format!("Failed to import verified `{pack_asset}` into CAS"))?;
-
-    let hydrate = if is_untrusted {
-        HydrateCasSummary::default()
-    } else {
-        hydrate_lake_build_from_cas(store, &lean_dir, requested_domain)
-    };
-
-    Ok(CachePullReport {
-        status: "pulled".to_string(),
-        repo,
-        tag,
-        source: chosen_transport.as_str().to_string(),
-        selection: selection_label.to_string(),
-        ancestor_distance,
-        matched_commit,
-        tree: manifest.tree,
-        tree12,
-        commit: manifest.commit,
-        lean_toolchain: manifest.lean_toolchain,
-        pack_asset,
-        pack_sha256: actual_pack_sha256,
-        pack_size_bytes,
-        imported_actions,
-        imported_blobs,
-        modules_materialized: hydrate.modules_materialized,
-        lake_traces_written: hydrate.lake_traces_written,
-        verified_manifest_entries: hydrate.verified_manifest_entries,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        cas: None,
-    })
 }
 
 pub fn run_cache_command(
@@ -3186,6 +3252,7 @@ pub const DEFAULT_CAS_AUDIENCE: &str = "https://cas.lean.ci";
 const CAS_WORKERS: usize = 8;
 const CAS_MISSING_BATCH: usize = 65_536;
 const MAX_CAS_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_CAS_RAW_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_CAS_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const CAS_ZSTD_LEVEL: i32 = 3;
 
@@ -3216,6 +3283,7 @@ pub fn validate_cas_branch(raw: &str) -> Result<String> {
             && !b.ends_with(['/', '.'])
             && !b.contains("..")
             && !b.contains("//")
+            && !b.ends_with(".lock")
             && b.bytes().all(|c| c.is_ascii_alphanumeric()
                 || matches!(c, b'.' | b'_' | b'-' | b'/' | b'+' | b'@')),
         "Invalid CAS branch `{raw}`"
@@ -3241,13 +3309,68 @@ fn resolve_cas_url(
     explicit: Option<&str>,
     allow_explicit: bool,
     cfg: &CacheConfig,
-) -> Result<Option<String>> {
+    config_rev: Option<&str>,
+) -> Result<Option<CasEndpoint>> {
     if allow_explicit {
         if let Some(raw) = explicit.filter(|s| !s.trim().is_empty()) {
-            return validate_cas_url(raw).map(Some);
+            return Ok(Some(CasEndpoint::new(
+                validate_cas_url(raw)?,
+                CasUrlSource::Explicit,
+            )));
         }
     }
-    Ok(read_proxy_url().or_else(|| cfg.url.clone()))
+    if let Some(raw) = read_proxy_url() {
+        return Ok(Some(CasEndpoint::new(
+            validate_cas_url(&raw)?,
+            CasUrlSource::Env,
+        )));
+    }
+    Ok(cfg.url.clone().map(|url| {
+        let source = if config_rev.is_some() {
+            CasUrlSource::PinnedConfig
+        } else {
+            CasUrlSource::WorkingTreeConfig
+        };
+        CasEndpoint::new(url, source)
+    }))
+}
+
+/// Where a CAS url came from; decides whether credentials may be sent to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CasUrlSource {
+    /// `--url` on the command line.
+    Explicit,
+    /// `LEANCI_CACHE_PROXY_URL` (also keeps the legacy GitHub Release publish on push).
+    Env,
+    /// `[cache] url` read from a pinned `--base` revision.
+    PinnedConfig,
+    /// `[cache] url` from the checked-out working tree, which a PR may control.
+    WorkingTreeConfig,
+}
+
+#[derive(Debug, Clone)]
+struct CasEndpoint {
+    url: String,
+    source: CasUrlSource,
+}
+
+impl CasEndpoint {
+    fn new(url: String, source: CasUrlSource) -> Self {
+        Self { url, source }
+    }
+
+    /// `scheme://host[:port]` of the endpoint, used as the OIDC audience so a token minted for
+    /// one endpoint is useless at any other.
+    fn origin(&self) -> String {
+        let (scheme, rest) = self.url.split_once("://").unwrap_or(("https", &self.url));
+        format!("{scheme}://{}", rest.split('/').next().unwrap_or(""))
+    }
+
+    /// Static tokens (`LEANCI_CACHE_PROXY_TOKEN`) go only to endpoints the operator chose, or to
+    /// the well-known `https://cas.lean.ci`; never to a PR-controlled working-tree url.
+    fn may_send_static_token(&self) -> bool {
+        self.source != CasUrlSource::WorkingTreeConfig || self.origin() == DEFAULT_CAS_AUDIENCE
+    }
 }
 
 /// The branch a push publishes: `--branch` -> the GitHub Actions branch being built ->
@@ -3265,6 +3388,10 @@ fn resolve_push_branch(explicit: Option<&str>, cfg: &CacheConfig) -> Result<Stri
     validate_cas_branch(cfg.branch.as_deref().unwrap_or(DEFAULT_CAS_BRANCH))
 }
 
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
 /// Shape of the `/v1/cas` manifest (`manifests/{tree12}.json`), shared by push and pull.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CasManifest {
@@ -3276,8 +3403,11 @@ pub struct CasManifest {
     pub lean_toolchain: String,
     #[serde(default)]
     pub lake_manifest_sha256: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub created_at_unix: i64,
+    /// `direct_deps` were taken from the project DAG; `--cone` slicing is only sound when true.
+    #[serde(default)]
+    pub deps_complete: bool,
     pub modules: Vec<CasModule>,
 }
 
@@ -3449,6 +3579,7 @@ fn github_actions_oidc_token(audience: &str) -> Result<Option<String>> {
 /// Minimal blocking client for the `/v1/cas` protocol.
 struct CasClient {
     base: String,
+    endpoint: CasEndpoint,
     repo: String,
     agent: ureq::Agent,
     token: std::sync::OnceLock<Option<String>>,
@@ -3462,9 +3593,10 @@ enum CasReply {
 }
 
 impl CasClient {
-    fn new(base: &str, repo: &str) -> Self {
+    fn new(endpoint: &CasEndpoint, repo: &str) -> Self {
         Self {
-            base: base.trim_end_matches('/').to_string(),
+            base: endpoint.url.trim_end_matches('/').to_string(),
+            endpoint: endpoint.clone(),
             repo: repo.to_string(),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(10))
@@ -3476,19 +3608,35 @@ impl CasClient {
         }
     }
 
-    /// `LEANCI_CACHE_PROXY_TOKEN` / `TURBO_LEAN_REMOTE_TOKEN`, else a GitHub Actions OIDC token.
-    /// Never attached to plain-HTTP non-loopback endpoints.
+    fn secure_transport(&self) -> bool {
+        self.base.starts_with("https://") || pack::is_loopback_http_url(&self.base)
+    }
+
+    fn static_token(&self) -> Option<String> {
+        read_proxy_token().filter(|_| self.endpoint.may_send_static_token())
+    }
+
+    /// Whether a credential could be produced, without minting one (no OIDC round-trip).
+    fn can_authenticate(&self) -> bool {
+        self.secure_transport()
+            && (self.static_token().is_some()
+                || std::env::var_os("ACTIONS_ID_TOKEN_REQUEST_URL").is_some())
+    }
+
+    /// `LEANCI_CACHE_PROXY_TOKEN` / `TURBO_LEAN_REMOTE_TOKEN` (see `may_send_static_token`), else a
+    /// GitHub Actions OIDC token whose audience is this endpoint's origin (overridable with
+    /// `LEANCI_CAS_OIDC_AUDIENCE`). Never sent over plain HTTP to non-loopback hosts.
     fn token(&self) -> Option<&str> {
         self.token
             .get_or_init(|| {
-                if !(self.base.starts_with("https://") || pack::is_loopback_http_url(&self.base)) {
+                if !self.secure_transport() {
                     return None;
                 }
-                read_proxy_token().or_else(|| {
+                self.static_token().or_else(|| {
                     let aud = std::env::var("LEANCI_CAS_OIDC_AUDIENCE")
                         .ok()
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| DEFAULT_CAS_AUDIENCE.to_string());
+                        .unwrap_or_else(|| self.endpoint.origin());
                     github_actions_oidc_token(&aud).unwrap_or_else(|e| {
                         eprintln!("[turbo-lean] warning: {e}");
                         None
@@ -3543,7 +3691,7 @@ impl CasClient {
         use std::sync::atomic::Ordering;
         let authed = self.auth_reads.load(Ordering::Relaxed);
         let reply = self.send("GET", path, authed, None, None)?;
-        if !authed && self.token().is_some() {
+        if !authed && self.can_authenticate() {
             if let CasReply::Status(401 | 403 | 404, _) = reply {
                 let retry = self.send("GET", path, true, None, None)?;
                 if matches!(retry, CasReply::Ok(_)) {
@@ -3639,20 +3787,6 @@ fn read_local_blob(candidates: &[PathBuf], hash: &str, size: u64) -> Result<Vec<
     anyhow::bail!("Local CAS blob {hash} is missing or corrupt; rebuild before `cache push`")
 }
 
-/// Whether the local store already holds `hash` (raw or `TLZ1`), so a pull can skip it.
-fn local_blob_present(store: &TurboStore, hash: &str, size: u64) -> bool {
-    fs::metadata(store.blob_path(hash)).is_ok_and(|m| {
-        m.is_file()
-            && (m.len() == size
-                || fs::File::open(store.blob_path(hash))
-                    .and_then(|mut f| {
-                        let mut magic = [0u8; 4];
-                        f.read_exact(&mut magic).map(|_| &magic == b"TLZ1")
-                    })
-                    .unwrap_or(false))
-    })
-}
-
 /// Run `job` over `items` on up to `CAS_WORKERS` threads, stopping at the first error.
 fn run_parallel<T: Sync, R: Send>(
     items: &[T],
@@ -3691,6 +3825,40 @@ fn run_parallel<T: Sync, R: Send>(
     Ok(out.into_iter().map(|(_, r)| r).collect())
 }
 
+/// `Unavailable` reason when the CAS only has a newest-toolchain (non-ancestor) manifest.
+const CAS_NO_ANCESTOR: &str = "no CAS manifest for an ancestor of this commit";
+
+/// Downloaded bytes that do not match their declared BLAKE3/size: never fall back past this.
+#[derive(Debug)]
+struct CasIntegrityError(String);
+
+impl std::fmt::Display for CasIntegrityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CasIntegrityError {}
+
+/// Mirror of the server's output rules, re-checked client-side before anything is imported.
+fn cas_output_is_valid(o: &CasOutput) -> bool {
+    o.zstd
+        && o.blob_hash.len() == 64
+        && o.blob_hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && !o.kind.is_empty()
+        && o.kind.len() <= 64
+        && o.kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && o.size_bytes <= MAX_CAS_RAW_BLOB_BYTES
+        && !o.rel_path.is_empty()
+        && o.rel_path.len() <= 4096
+        && !o.rel_path.starts_with('/')
+        && !o.rel_path.contains(['\\', '\0'])
+        && !o.rel_path.split('/').any(|seg| seg == "..")
+        && pack::is_portable_artifact(&o.kind, &o.rel_path)
+}
+
 /// Outcome of a CAS attempt: done, or unavailable (the caller falls back to GitHub Releases).
 enum CasAttempt<T> {
     Done(T),
@@ -3704,6 +3872,35 @@ struct CasPushStats {
     uploaded_blobs: usize,
     uploaded_bytes: u64,
     already_published: bool,
+    deps_complete: bool,
+}
+
+/// Action keys of the current tree's build (the import cones of every root lib/exe target), so
+/// a manifest describes this commit rather than everything the local store ever built.
+fn current_tree_actions(store: &TurboStore, lean_dir: &Path) -> Option<HashSet<String>> {
+    let canon = lean_dir.canonicalize().ok()?;
+    let cfg = crate::module_builder::resolve_project_config(&canon).ok()?;
+    let targets: Vec<String> = cfg
+        .root_pkg
+        .libs
+        .iter()
+        .map(|l| l.name.clone())
+        .chain(cfg.root_pkg.exes.iter().map(|e| e.name.clone()))
+        .collect();
+    let mut allowed = HashSet::new();
+    for target in &targets {
+        allowed.extend(
+            crate::module_builder::build_cone_export_filter(store, &canon, target)
+                .ok()?
+                .allowed_actions?,
+        );
+    }
+    (!allowed.is_empty()).then_some(allowed)
+}
+
+/// Statuses that mean "this CAS will not serve us": fall back to GitHub Releases.
+fn cas_refused(code: u16) -> bool {
+    matches!(code, 401 | 403 | 404 | 405 | 501)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3718,11 +3915,19 @@ fn cas_push(
     lean_toolchain: &str,
     lake_manifest_sha256: &str,
 ) -> Result<CasAttempt<CasPushStats>> {
-    let actions = collect_portable_actions(store)?;
+    let mut actions = collect_portable_actions(store)?;
     anyhow::ensure!(
         !actions.is_empty(),
         "No portable CAS actions found to push; run `turbo-lean build` first"
     );
+    match current_tree_actions(store, lean_dir) {
+        Some(allowed) if actions.iter().any(|a| allowed.contains(&a.action_key)) => {
+            actions.retain(|a| allowed.contains(&a.action_key));
+        }
+        _ => eprintln!(
+            "[turbo-lean] warning: cache push: could not resolve the current tree's actions; publishing every portable action in the store"
+        ),
+    }
     let mut sizes: BTreeMap<String, u64> = BTreeMap::new();
     for a in &actions {
         for o in &a.outputs {
@@ -3735,13 +3940,17 @@ fn cas_push(
     let mut missing: Vec<String> = Vec::new();
     for batch in hashes.chunks(CAS_MISSING_BATCH) {
         let body = serde_json::to_vec(&serde_json::json!({ "blobs": batch }))?;
-        match client.send(
+        let reply = match client.send(
             "POST",
             &client.repo_path("missing-blobs"),
             true,
             Some("application/json"),
             Some(&body),
-        )? {
+        ) {
+            Ok(reply) => reply,
+            Err(e) => return Ok(CasAttempt::Unavailable(format!("{e:#}"))),
+        };
+        match reply {
             CasReply::Ok(resp) => {
                 let v: serde_json::Value =
                     serde_json::from_reader(resp.into_reader().take(MAX_INDEX_BYTES * 8))
@@ -3759,10 +3968,12 @@ fn cas_push(
                     missing.push(h);
                 }
             }
-            CasReply::Status(code @ (404 | 405 | 501), _) => {
+            CasReply::Status(code, text) if cas_refused(code) => {
                 return Ok(CasAttempt::Unavailable(format!(
-                    "{} does not serve /v1/cas (HTTP {code})",
-                    client.base
+                    "{} refused missing-blobs for `{}` (HTTP {code}: {})",
+                    client.base,
+                    client.repo,
+                    text.trim()
                 )));
             }
             CasReply::Status(code, text) => {
@@ -3796,7 +4007,7 @@ fn cas_push(
     })?;
 
     // 3. Publish the manifest (the server re-checks every blob and rolls `latest.json`).
-    let deps: HashMap<String, Vec<String>> = lean_dir
+    let dag_deps: Option<HashMap<String, Vec<String>>> = lean_dir
         .canonicalize()
         .ok()
         .and_then(|d| load_project_dag(&d))
@@ -3811,8 +4022,9 @@ fn cas_push(
                     (n.module_name.clone(), d)
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
+    let deps_complete = dag_deps.as_ref().is_some_and(|d| !d.is_empty());
+    let deps = dag_deps.unwrap_or_default();
     let modules: Vec<CasModule> = actions
         .iter()
         .map(|a| {
@@ -3852,7 +4064,10 @@ fn cas_push(
         tree12: tree[..12].to_string(),
         lean_toolchain: lean_toolchain.to_string(),
         lake_manifest_sha256: lake_manifest_sha256.to_string(),
-        created_at_unix: crate::db::now_unix(),
+        // Deterministic bytes: re-pushing an unchanged tree is an idempotent no-op on the server
+        // (which then refreshes `latest.json`) instead of an immutability conflict.
+        created_at_unix: 0,
+        deps_complete,
         modules,
     };
     let body = serde_json::to_vec(&manifest)?;
@@ -3866,6 +4081,14 @@ fn cas_push(
         match client.send("PUT", &path, true, Some("application/json"), Some(&body))? {
             CasReply::Ok(_) => false,
             CasReply::Status(409, text) if text.contains("manifest_exists") => true,
+            CasReply::Status(code, text) if cas_refused(code) => {
+                return Ok(CasAttempt::Unavailable(format!(
+                    "{} refused the manifest for `{}`@{branch} (HTTP {code}: {})",
+                    client.base,
+                    client.repo,
+                    text.trim()
+                )));
+            }
             CasReply::Status(code, text) => {
                 anyhow::bail!(
                     "CAS manifest publish for `{}` returned HTTP {code}: {}",
@@ -3881,6 +4104,7 @@ fn cas_push(
         uploaded_blobs: uploaded.len(),
         uploaded_bytes: uploaded.iter().sum(),
         already_published,
+        deps_complete,
     }))
 }
 
@@ -3897,16 +4121,16 @@ fn cas_fetch_blob(client: &CasClient, hash: &str, size: u64, dest: &Path) -> Res
     };
     let res = (|| -> Result<()> {
         let mut decoder = zstd::stream::read::Decoder::new(&mut counted)
-            .with_context(|| format!("CAS blob {hash} is not a zstd frame"))?;
+            .map_err(|e| CasIntegrityError(format!("CAS blob {hash} is not a zstd frame: {e}")))?;
         let mut limited = (&mut decoder).take(size + 1);
         let mut out = std::io::BufWriter::new(fs::File::create(dest)?);
         let mut hasher = blake3::Hasher::new();
         let mut buf = vec![0u8; 256 * 1024];
         let mut total = 0u64;
         loop {
-            let n = limited
-                .read(&mut buf)
-                .with_context(|| format!("CAS blob {hash}: corrupt zstd stream"))?;
+            let n = limited.read(&mut buf).map_err(|e| {
+                CasIntegrityError(format!("CAS blob {hash}: corrupt zstd stream: {e}"))
+            })?;
             if n == 0 {
                 break;
             }
@@ -3916,10 +4140,12 @@ fn cas_fetch_blob(client: &CasClient, hash: &str, size: u64, dest: &Path) -> Res
         }
         out.flush()?;
         let actual = hasher.finalize().to_hex().to_string();
-        anyhow::ensure!(
-            total == size && actual == hash,
-            "BLAKE3 integrity mismatch for CAS blob {hash}: got {actual} ({total} bytes, expected {size})"
-        );
+        if total != size || actual != hash {
+            return Err(CasIntegrityError(format!(
+                "BLAKE3 integrity mismatch for CAS blob {hash}: got {actual} ({total} bytes, expected {size})"
+            ))
+            .into());
+        }
         Ok(())
     })();
     if res.is_err() {
@@ -3951,6 +4177,7 @@ fn cas_pull(
     trust_domain: &str,
     cone: &[PathBuf],
     stage: &Path,
+    allow_newest: bool,
 ) -> Result<CasAttempt<CachePullReport>> {
     let t0 = Instant::now();
     let local_toolchain = crate::lake_build::detect_toolchain(lean_dir);
@@ -3968,18 +4195,25 @@ fn cas_pull(
         }
         Err(e) => return Ok(CasAttempt::Unavailable(format!("{e}"))),
     };
-    let index: CasLatestIndex =
-        serde_json::from_slice(&latest_bytes).context("Malformed CAS latest.json")?;
-    anyhow::ensure!(
-        index.schema == CAS_MANIFEST_SCHEMA
-            && index.repo.eq_ignore_ascii_case(&client.repo)
-            && index.branch == branch,
-        "CAS latest.json is for `{}@{}` (schema {}), expected `{}@{branch}`",
-        index.repo,
-        index.branch,
-        index.schema,
-        client.repo
-    );
+    // An index we cannot use is "unavailable" (fall back), not an integrity failure: nothing
+    // from it has been trusted yet.
+    let index: CasLatestIndex = match serde_json::from_slice(&latest_bytes) {
+        Ok(index) => index,
+        Err(e) => {
+            return Ok(CasAttempt::Unavailable(format!(
+                "malformed CAS latest.json: {e}"
+            )))
+        }
+    };
+    if index.schema != CAS_MANIFEST_SCHEMA
+        || !index.repo.eq_ignore_ascii_case(&client.repo)
+        || index.branch != branch
+    {
+        return Ok(CasAttempt::Unavailable(format!(
+            "CAS latest.json is for `{}@{}` (schema {}), expected `{}@{branch}`",
+            index.repo, index.branch, index.schema, client.repo
+        )));
+    }
     let Some((idx, ancestor)) = nearest_entry(
         &index.entries,
         |e| &e.tree,
@@ -3991,6 +4225,9 @@ fn cas_pull(
             "no CAS manifest on `{branch}` matches lean_toolchain `{local_toolchain}`"
         )));
     };
+    if ancestor.is_none() && !allow_newest {
+        return Ok(CasAttempt::Unavailable(CAS_NO_ANCESTOR.to_string()));
+    }
     let entry = &index.entries[idx];
     let tree12 = entry.tree12.to_ascii_lowercase();
     anyhow::ensure!(
@@ -4008,13 +4245,14 @@ fn cas_pull(
             percent_encode_segment(branch)
         )),
         MAX_CAS_MANIFEST_BYTES,
-    )? {
-        Ok(b) => b,
-        Err((code, _)) => {
+    ) {
+        Ok(Ok(b)) => b,
+        Ok(Err((code, _))) => {
             return Ok(CasAttempt::Unavailable(format!(
                 "CAS manifest {tree12} unavailable (HTTP {code})"
             )))
         }
+        Err(e) => return Ok(CasAttempt::Unavailable(format!("{e:#}"))),
     };
     let actual = blake3::hash(&manifest_bytes).to_hex().to_string();
     anyhow::ensure!(
@@ -4032,8 +4270,13 @@ fn cas_pull(
         "CAS manifest {tree12} does not match latest.json / local toolchain"
     );
 
-    // Optional `--cone` slice.
+    // Optional `--cone` slice (only sound when the manifest's `direct_deps` are complete).
     let selected: Vec<&CasModule> = if cone.is_empty() {
+        manifest.modules.iter().collect()
+    } else if !manifest.deps_complete {
+        eprintln!(
+            "[turbo-lean] warning: CAS manifest {tree12} has incomplete import edges; pulling every module instead of the `--cone`"
+        );
         manifest.modules.iter().collect()
     } else {
         let canon = lean_dir
@@ -4056,11 +4299,11 @@ fn cas_pull(
     let mut actions = Vec::with_capacity(selected.len());
     for m in &selected {
         anyhow::ensure!(
-            m.outputs.iter().all(|o| o.zstd
-                && o.blob_hash.len() == 64
-                && o.blob_hash.bytes().all(|b| b.is_ascii_hexdigit())
-                && !o.rel_path.starts_with('/')
-                && !o.rel_path.split(['/', '\\']).any(|seg| seg == "..")),
+            !m.outputs.is_empty()
+                && m.outputs.len() <= 64
+                && m.action_key.len() == 64
+                && m.action_key.bytes().all(|b| b.is_ascii_hexdigit())
+                && m.outputs.iter().all(cas_output_is_valid),
             "CAS manifest {tree12}: invalid outputs for `{}`",
             m.module
         );
@@ -4095,14 +4338,24 @@ fn cas_pull(
     }
     let to_fetch: Vec<(String, u64, String)> = needed
         .iter()
-        .filter(|(h, (size, _))| !local_blob_present(store, h, *size))
+        .filter(|(h, (size, _))| {
+            !matches!(
+                crate::db::probe_blob_digest(&store.blob_path(h), h, *size),
+                crate::db::BlobDisk::Intact
+            )
+        })
         .map(|(h, (size, kind))| (h.clone(), *size, kind.clone()))
         .collect();
     let blob_dir = stage.join("blobs");
     fs::create_dir_all(&blob_dir)?;
-    let fetched = run_parallel(&to_fetch, |(hash, size, _)| {
+    let fetched = match run_parallel(&to_fetch, |(hash, size, _)| {
         cas_fetch_blob(client, hash, *size, &blob_dir.join(hash))
-    })?;
+    }) {
+        Ok(sizes) => sizes,
+        // Bytes that do not match their BLAKE3 mean a tampered CAS: fail closed.
+        Err(e) if e.downcast_ref::<CasIntegrityError>().is_some() => return Err(e),
+        Err(e) => return Ok(CasAttempt::Unavailable(format!("{e:#}"))),
+    };
 
     // Assemble a TLPK v2 pack of the fetched blobs and import it under the usual trust policy.
     let pack_path = stage.join(format!("cas-{tree12}.tlpack"));
@@ -4756,7 +5009,7 @@ protected_paths = [
             assert!(validate_cas_url(bad).is_err(), "{bad}");
         }
         assert_eq!(validate_cas_branch("refs/heads/feature/x").unwrap(), "feature/x");
-        for bad in ["", "-x", "a..b", "a b", "/x"] {
+        for bad in ["", "-x", "a..b", "a b", "/x", "x.lock"] {
             assert!(validate_cas_branch(bad).is_err(), "{bad:?}");
         }
         let cfg = parse_cache_config_toml(
@@ -4777,5 +5030,47 @@ protected_paths = [
         assert_eq!(pick("v1"), Some((2, Some((1, "c1".to_string())))));
         assert_eq!(pick("v2"), Some((0, None)));
         assert_eq!(pick("v3"), None);
+    }
+
+    #[test]
+    fn cas_endpoint_origin_and_static_token_scope() {
+        let ep = |url: &str, source| CasEndpoint::new(url.to_string(), source);
+        assert_eq!(
+            ep("https://cas.lean.ci/prefix", CasUrlSource::Explicit).origin(),
+            "https://cas.lean.ci"
+        );
+        assert_eq!(
+            ep("http://127.0.0.1:9/x", CasUrlSource::Env).origin(),
+            "http://127.0.0.1:9"
+        );
+        for source in [CasUrlSource::Explicit, CasUrlSource::Env, CasUrlSource::PinnedConfig] {
+            assert!(ep("https://evil.example", source).may_send_static_token());
+        }
+        assert!(!ep("https://evil.example", CasUrlSource::WorkingTreeConfig).may_send_static_token());
+        assert!(ep("https://cas.lean.ci", CasUrlSource::WorkingTreeConfig).may_send_static_token());
+    }
+
+    #[test]
+    fn cas_outputs_are_validated_like_the_server() {
+        let ok = CasOutput {
+            blob_hash: "ab".repeat(32),
+            kind: "olean".into(),
+            size_bytes: 10,
+            rel_path: ".lake/build/lib/lean/A.olean".into(),
+            zstd: true,
+        };
+        assert!(cas_output_is_valid(&ok));
+        let bad = |f: &dyn Fn(&mut CasOutput)| {
+            let mut o = ok.clone();
+            f(&mut o);
+            !cas_output_is_valid(&o)
+        };
+        assert!(bad(&|o| o.zstd = false));
+        assert!(bad(&|o| o.rel_path = "../x.olean".into()));
+        assert!(bad(&|o| o.rel_path = "a\\b.olean".into()));
+        assert!(bad(&|o| o.rel_path = String::new()));
+        assert!(bad(&|o| o.kind = "o-lean".into()));
+        assert!(bad(&|o| o.size_bytes = MAX_CAS_RAW_BLOB_BYTES + 1));
+        assert!(bad(&|o| o.rel_path = ".lake/build/lib/A.so".into()));
     }
 }
