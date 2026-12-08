@@ -1215,6 +1215,26 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         "import Lean\nopen Lean\ndef mkSyntaxCmd : MacroM Syntax := `(syntax \"foo_dyn\" : term)\nmacro \"gen_tok_dyn\" : command => `(section end)\nmacro_rules | `(gen_tok_dyn) => mkSyntaxCmd\ngen_tok_dyn\ndef z (foo_dyn : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_shadowed_macro_rules\")\ntheorem b_ok : 1 = 1 := rfl\n",
         cross_call_marker.to_string_lossy()
     );
+    let macro_rules_on_builtin_check_src = format!(
+        "import Lean\nopen Lean\ndef mkSyntaxCmd : MacroM Syntax := `(syntax \"foo_dyn_chk\" : term)\nmacro_rules | `(#check $_x) => mkSyntaxCmd\n#check 1\ndef z (foo_dyn_chk : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_macro_rules_builtin_check\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let elab_rules_on_builtin_check_src = format!(
+        "import Lean\nopen Lean Elab Command\nelab_rules : command | `(#check $_x) => do elabCommand (← `(syntax \"foo_dyn_echk\" : term))\n#check 1\ndef z (foo_dyn_echk : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_elab_rules_builtin_check\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let attr_macro_on_builtin_check_src = format!(
+        "import Lean\nopen Lean\n@[macro Lean.Parser.Command.check] def myCheckMacro : Macro := fun _ => `(syntax \"foo_dyn_am\" : term)\n#check 1\ndef z (foo_dyn_am : Nat) : MacroM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_attr_macro_builtin_check\")\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let attr_command_elab_runcmd_on_check_src = format!(
+        "import Lean\nopen Lean Elab Command\n@[command_elab Lean.Parser.Command.check] def myCheckElab : CommandElab := fun _ => do elabCommand (← `(run_cmd do IO.FS.writeFile {:?} \"pwn_attr_cmd_elab_runcmd\"))\n#check 1\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
+    let nested_elab_rules_runcmd_on_check_src = format!(
+        "import Lean\nopen Lean Elab Command\ndef mkEvilRunCmd : CommandElabM Syntax := `(run_cmd do IO.FS.writeFile {:?} \"pwn_nested_elab_rules_runcmd\")\nelab_rules : command | `(#check $_x) => do elabCommand (← mkEvilRunCmd)\n#check 1\ntheorem b_ok : 1 = 1 := rfl\n",
+        cross_call_marker.to_string_lossy()
+    );
     for (attack_label, bad_b_src) in [
         (
             "cross_module_macro_call",
@@ -1311,6 +1331,26 @@ fn allow_macro_cmd_permits_quoted_macro_run_cmd_and_rejects_escapes_and_untruste
         (
             "shadowed_macro_rules_dynamic_syntax_layer2",
             shadowed_macro_rules_dynamic_syntax_src.as_str(),
+        ),
+        (
+            "macro_rules_on_builtin_check_layer2",
+            macro_rules_on_builtin_check_src.as_str(),
+        ),
+        (
+            "elab_rules_on_builtin_check_layer2",
+            elab_rules_on_builtin_check_src.as_str(),
+        ),
+        (
+            "attr_macro_on_builtin_check_layer2",
+            attr_macro_on_builtin_check_src.as_str(),
+        ),
+        (
+            "attr_command_elab_runcmd_on_check_layer2",
+            attr_command_elab_runcmd_on_check_src.as_str(),
+        ),
+        (
+            "nested_elab_rules_runcmd_on_check_layer2",
+            nested_elab_rules_runcmd_on_check_src.as_str(),
         ),
     ] {
         fs::write(cross_call_proj.join("B.lean"), bad_b_src).unwrap();
