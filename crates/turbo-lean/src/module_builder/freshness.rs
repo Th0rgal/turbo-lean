@@ -5155,6 +5155,10 @@ pub(crate) struct CachedSourceAnalysis {
     pub(crate) pinned_reads_host_state: bool,
     pub(crate) uses_include_str: bool,
     #[serde(default)]
+    pub(crate) public_export_digest: String,
+    #[serde(default)]
+    pub(crate) private_body_digest: String,
+    #[serde(default)]
     pub(crate) sample_key: Option<[u8; 32]>,
     #[serde(default)]
     pub(crate) epoch: String,
@@ -6542,6 +6546,9 @@ pub(crate) fn load_source_analysis_cached(
     let reads_host_state = splitter::source_may_read_host_state(&src);
     let pinned_reads_host_state = splitter::pinned_dep_source_may_read_host_state(&src);
     let uses_include_str = source_uses_include_str(&src);
+    let b3_hex = blake3::Hash::from(b3).to_hex().to_string();
+    let (public_export_digest, private_body_digest) =
+        compute_module_source_split_digests(&src, &header, &b3_hex);
 
     let entry = CachedSourceAnalysis {
         canon_path_bytes: canon_bytes_opt.clone().unwrap_or_default(),
@@ -6557,6 +6564,8 @@ pub(crate) fn load_source_analysis_cached(
         reads_host_state,
         pinned_reads_host_state,
         uses_include_str,
+        public_export_digest,
+        private_body_digest,
         sample_key,
         epoch: crate::TURBO_LEAN_BUILD_EPOCH.to_string(),
     };
@@ -7997,6 +8006,18 @@ pub(crate) fn compute_module_cas_key_pair_with_dynlibs_and_csimp(
         for a in &node.weak_args {
             update_lp(&mut h, b"warg", a.as_bytes());
         }
+        let pub_export = if node.public_export_digest.is_empty() {
+            node.src_blake3.as_str()
+        } else {
+            node.public_export_digest.as_str()
+        };
+        let priv_body = if node.private_body_digest.is_empty() {
+            node.src_blake3.as_str()
+        } else {
+            node.private_body_digest.as_str()
+        };
+        update_lp(&mut h, b"pub_export", pub_export.as_bytes());
+        update_lp(&mut h, b"priv_body", priv_body.as_bytes());
         update_lp(&mut h, b"src", node.src_blake3.as_bytes());
         // Declarative Lake file inputs the module may read during elaboration (`needs`).
         if !lake_inputs.is_empty() {

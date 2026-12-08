@@ -154,11 +154,29 @@ def constAxiomEdges (cinfo : ConstantInfo) (skipThmValue : Bool := false) : Bool
     let cs := v.ctors.foldl (init := v.type.getUsedConstants) fun acc ctor => acc.push ctor
     (false, cs)
 
-/-- Iterative Tarjan SCC computation of transitive axioms over any constant edge function.
-    Every node in a strongly connected component (such as a mutual inductive and its constructors)
-    receives the exact union of axioms reachable from the entire component, preventing
-    cycle-induced axiom omission regardless of traversal entry order. -/
-def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
+/-- Environment-aware axiom/dependency edges matching `Lean.CollectAxioms` across both legacy
+    and native Lean 4 `module` imports. For `.axiomInfo v`, `Lean.collectAxioms` consults
+    `exportedAxiomsExt` (for exported `public theorem`s whose proof bodies live only in
+    `.olean.private`) and otherwise records `v.name` + `v.type`. Every name in `exportedAxs`
+    is ALSO returned in the third (`directAxioms`) component so private or privately-imported
+    upstream axioms (absent from the importer's `env.constants.map₁`) are retained unconditionally
+    rather than dropped when `map₁[ax]? = none`. -/
+def constAxiomEdgesInEnv (env : Environment) (cinfo : ConstantInfo) (skipThmValue : Bool := false) :
+    Bool × Array Name × Array Name :=
+  match cinfo with
+  | .axiomInfo v =>
+    let exportedAxs : Array Name :=
+      Id.run ((Lean.collectAxioms v.name : ReaderT Environment Id (Array Name)).run env)
+    (exportedAxs.contains v.name, v.type.getUsedConstants ++ exportedAxs, exportedAxs)
+  | other =>
+    let (isAx, deps) := constAxiomEdges other skipThmValue
+    (isAx, deps, #[])
+
+/-- Iterative Tarjan SCC computation of transitive axioms over any constant edge function with
+    explicit per-node `directAxioms` (such as `exportedAxiomsExt` entries whose declarations live
+    in unloaded `.olean.private` regions). Every node in a strongly connected component receives
+    the exact union of axioms reachable from the entire component. -/
+def collectAxiomsTarjanWithDirect (edgesOf : Name → Bool × Array Name × Array Name)
     (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
     Std.HashMap Name (Array Name) := Id.run do
   let mut memo := initMemo
@@ -167,18 +185,18 @@ def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
   let mut lowlink : Std.HashMap Name Nat := {}
   let mut onStack : Std.HashMap Name Bool := {}
   let mut tarjanStack : Array Name := #[]
-  let mut nodeEdges : Std.HashMap Name (Bool × Array Name) := {}
+  let mut nodeEdges : Std.HashMap Name (Bool × Array Name × Array Name) := {}
   let mut dfsStack : Array (Name × Array Name × Nat) := #[]
   for r in roots do
     if memo.contains r then
       continue
-    let (rAx, rDeps) := edgesOf r
+    let (rAx, rDeps, rDirect) := edgesOf r
     indexMap := indexMap.insert r nextIdx
     lowlink := lowlink.insert r nextIdx
     nextIdx := nextIdx + 1
     onStack := onStack.insert r true
     tarjanStack := tarjanStack.push r
-    nodeEdges := nodeEdges.insert r (rAx, rDeps)
+    nodeEdges := nodeEdges.insert r (rAx, rDeps, rDirect)
     dfsStack := dfsStack.push (r, rDeps, 0)
     while !dfsStack.isEmpty do
       let topIdx := dfsStack.size - 1
@@ -194,13 +212,13 @@ def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
             if wIdx < vLow then
               lowlink := lowlink.insert v wIdx
         else
-          let (wAx, wDeps) := edgesOf w
+          let (wAx, wDeps, wDirect) := edgesOf w
           indexMap := indexMap.insert w nextIdx
           lowlink := lowlink.insert w nextIdx
           nextIdx := nextIdx + 1
           onStack := onStack.insert w true
           tarjanStack := tarjanStack.push w
-          nodeEdges := nodeEdges.insert w (wAx, wDeps)
+          nodeEdges := nodeEdges.insert w (wAx, wDeps, wDirect)
           dfsStack := dfsStack.push (w, wDeps, 0)
       else
         dfsStack := dfsStack.pop
@@ -221,9 +239,11 @@ def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
               break
           let mut axSet : Std.HashSet Name := {}
           for u in sccNodes do
-            let (uAx, uDeps) := nodeEdges[u]?.getD (false, #[])
+            let (uAx, uDeps, uDirect) := nodeEdges[u]?.getD (false, #[], #[])
             if uAx then
               axSet := axSet.insert u
+            for ax in uDirect do
+              axSet := axSet.insert ax
             for d in uDeps do
               if let some dAxs := memo[d]? then
                 for ax in dAxs do
@@ -234,15 +254,28 @@ def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
             nodeEdges := nodeEdges.erase u
   return memo
 
-/-- SCC-safe transitive axiom computation restricted strictly to imported (`map₁`) constants. -/
+/-- Iterative Tarjan SCC computation of transitive axioms over any constant edge function.
+    Every node in a strongly connected component (such as a mutual inductive and its constructors)
+    receives the exact union of axioms reachable from the entire component, preventing
+    cycle-induced axiom omission regardless of traversal entry order. -/
+def collectAxiomsTarjan (edgesOf : Name → Bool × Array Name)
+    (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
+    Std.HashMap Name (Array Name) :=
+  collectAxiomsTarjanWithDirect
+    (fun c => let (isAx, deps) := edgesOf c; (isAx, deps, #[]))
+    initMemo
+    roots
+
+/-- SCC-safe transitive axiom computation restricted strictly to imported (`map₁`) constants,
+    preserving unloaded `exportedAxiomsExt` private / privately-imported upstream axioms. -/
 def collectImportedAxiomsTarjan (env : Environment)
     (initMemo : Std.HashMap Name (Array Name)) (roots : Array Name) :
     Std.HashMap Name (Array Name) :=
-  let edgesOf (c : Name) : Bool × Array Name :=
+  let edgesOf (c : Name) : Bool × Array Name × Array Name :=
     match env.constants.map₁[c]? with
-    | none => (false, #[])
-    | some cinfo => constAxiomEdges cinfo false
-  collectAxiomsTarjan edgesOf initMemo roots
+    | none => (false, #[], #[])
+    | some cinfo => constAxiomEdgesInEnv env cinfo false
+  collectAxiomsTarjanWithDirect edgesOf initMemo roots
 
 /-- Collect transitive kernel axioms reachable from `rootName` in `afterEnv`,
     reusing/updating an SCC-safe `importedMemo` for imported (`map₁`) constants,

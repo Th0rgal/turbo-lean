@@ -959,6 +959,50 @@ def environmentOnlyPrefix (env : Environment) (code : String) : Bool := Id.run d
     state := next
   return true
 
+def resolveExportSnapshotImportArts (level : OLeanLevel) : IO (NameMap ImportArtifacts) := do
+  if !(level matches .exported) then
+    return ∅
+  let sp ← searchPathRef.get
+  let sysLib? ← try
+    let leanCmd := (← IO.getEnv "LEAN").getD "lean"
+    pure (some ((← findSysroot leanCmd) / "lib" / "lean"))
+  catch _ =>
+    pure none
+  let mut arts : NameMap ImportArtifacts := ∅
+  for dir in sp do
+    if sysLib? == some dir then
+      continue
+    if !(← dir.isDir) then
+      continue
+    let dirStr := dir.toString
+    let baseStr := if dirStr.endsWith "/" then dirStr else dirStr ++ "/"
+    let files ← try System.FilePath.walkDir dir catch _ => pure #[]
+    for p in files do
+      let ps := p.toString
+      if ps.endsWith ".olean" && ps.startsWith baseStr then
+        let relNoExt := ((ps.drop baseStr.length).dropEnd 6).toString
+        let modName := (relNoExt.splitOn "/").foldl
+          (fun acc seg => if seg.isEmpty then acc else Name.str acc seg)
+          Name.anonymous
+        if !modName.isAnonymous && !arts.contains modName then
+          let srvPath := System.FilePath.mk (ps ++ ".server")
+          let privPath := System.FilePath.mk (ps ++ ".private")
+          let hasSrv ← srvPath.pathExists
+          let hasPriv ← privPath.pathExists
+          if !hasSrv || !hasPriv then
+            let irPath := p.withExtension "ir"
+            let irSigPath := System.FilePath.mk (irPath.toString ++ ".sig")
+            let hasIrSig ← irSigPath.pathExists
+            let hasIr ← irPath.pathExists
+            let oleanParts := if hasSrv then
+                if hasPriv then #[p, srvPath, privPath] else #[p, srvPath]
+              else #[p]
+            let irParts := if hasIrSig then
+                if hasIr then #[irSigPath, irPath] else #[irSigPath]
+              else #[]
+            arts := arts.insert modName (publicImportArtifacts oleanParts irParts)
+  return arts
+
 def compactPrefix? (baseEnv finalEnv : Environment) (imports : Array Import) (level : OLeanLevel) : IO (Option Environment) := do
   if finalEnv.constants.map₂.foldl (fun bad n _ => bad ||
       (canonicalName (Lean.privateToUserName n)).startsWith "_turbo_verify_") false then return none
@@ -975,7 +1019,8 @@ def compactPrefix? (baseEnv finalEnv : Environment) (imports : Array Import) (le
     if ← writeVerifiedModuleOlean baseEnv (finalEnv.setMainModule modName) modName path then
       searchPathRef.set (System.FilePath.mk staging :: oldPath)
       try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
-      result := some (← Lean.importModules (imports.push { module := modName }) {} 1025 #[] false true level)
+      let arts ← resolveExportSnapshotImportArts level
+      result := some (← Lean.importModules (imports.push { module := modName }) {} 1025 #[] false true level arts)
   catch _ => pure ()
   searchPathRef.set oldPath
   for ext in ["", ".server", ".private", ".ir", ".ir.sig", ".olean", ".olean.server", ".olean.private"] do
@@ -1697,11 +1742,11 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
       | none =>
         pure (collectImportedAxiomsTarjan env {} roots)
     else
-      let edgesOf (c : Name) : Bool × Array Name :=
+      let edgesOf (c : Name) : Bool × Array Name × Array Name :=
         match env.find? c with
-        | none => (false, #[])
-        | some cinfo => constAxiomEdges cinfo (opaqueStubs.contains c)
-      pure (collectAxiomsTarjan edgesOf {} roots)
+        | none => (false, #[], #[])
+        | some cinfo => constAxiomEdgesInEnv env cinfo (opaqueStubs.contains c)
+      pure (collectAxiomsTarjanWithDirect edgesOf {} roots)
   let mut forbidden : Std.HashMap Name (Array Name) := {}
   for r in roots do
     if let some axs := fullMemo[r]? then
@@ -1713,11 +1758,11 @@ def collectForbiddenAxiomsByDeclWithMemo (env : Environment) (roots : Array Name
 
 def collectForbiddenAxiomsByDecl (env : Environment) (roots : Array Name) (patterns : List String := [])
     (opaqueStubs : Std.HashSet Name := {}) : Std.HashMap Name (Array Name) :=
-  let edgesOf (c : Name) : Bool × Array Name :=
+  let edgesOf (c : Name) : Bool × Array Name × Array Name :=
     match env.find? c with
-    | none => (false, #[])
-    | some cinfo => constAxiomEdges cinfo (opaqueStubs.contains c)
-  let fullMemo := collectAxiomsTarjan edgesOf {} roots
+    | none => (false, #[], #[])
+    | some cinfo => constAxiomEdgesInEnv env cinfo (opaqueStubs.contains c)
+  let fullMemo := collectAxiomsTarjanWithDirect edgesOf {} roots
   Id.run do
     let mut forbidden : Std.HashMap Name (Array Name) := {}
     for r in roots do
@@ -4150,7 +4195,8 @@ def main (args : List String) : IO Unit := do
           -- passing an anonymous module triggers `importModules`'s pre-`withImporting` guard, leaving
           -- `runInitializersRef` enabled for `Lean.importModules (loadExts := true) (level := level)`.
           try discard <| Lake.importModulesUsingCache #[{ module := .anonymous }] {} 0 catch _ => pure ()
-          let env ← Lean.importModules imports {} 1025 #[] false true level
+          let arts ← TurboLean.ZygoteWorker.resolveExportSnapshotImportArts level
+          let env ← Lean.importModules imports {} 1025 #[] false true level arts
           let tImp1 ← IO.monoNanosNow
           pure (false, (tImp1 - tImp0) / 1000, some env, none)
         catch e =>
