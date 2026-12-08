@@ -76,6 +76,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
@@ -114,7 +115,7 @@ jobs:
         run: |
           set -euo pipefail
           t0=$(date +%s)
-          (cd lean && lake build)
+          (cd lean && LEAN_NUM_THREADS=2 lake build || LEAN_NUM_THREADS=1 lake build)
           t1=$(date +%s)
           echo "[timing] lake build: $((t1 - t0))s"
           cargo build --release --locked
@@ -163,6 +164,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
 
   rust-tests-shard-1:
@@ -199,6 +201,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
@@ -289,6 +292,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
@@ -370,6 +374,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
@@ -1053,6 +1058,7 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-
@@ -1106,4 +1112,5 @@ jobs:
             ~/.cargo/git
             target
             lean/.lake/build
+            lean/.lake/packages
           key: ${{ runner.os }}-${{ runner.arch }}-ci-cargo-lean-${{ hashFiles('lean/lean-toolchain') }}-${{ needs.impact.outputs.impact_digest }}
