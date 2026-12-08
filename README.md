@@ -12,20 +12,38 @@
 
 ---
 
-## Verified Lean 4 Stack
+## Ecosystem & Verified Lean 4 Stack
 
-`turbo-lean` is the verification, caching, and orchestration layer of an 8-repository formally verified Lean 4 stack:
+`turbo-lean` is the incremental verification, caching, and PR-gate pillar of the maintained 3-layer Verified Lean 4 Stack:
+
+### Layer 1 — Core Toolchain, Compiler, Systems & UI Pillars
 
 | Repository | Role |
 | --- | --- |
-| [`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean) | Content-addressed incremental verifier, parallel Lake orchestrator, sandboxed PR gate (`KernelGate` / `pr-verify`), `audit-spec` anti-reward-hacking auditor, and persistent Zygote MCP daemon. |
-| [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native) | Standalone formally verified `LNIR` native compiler (`LCNF → LLVM / MLIR / PTX / Metal / StableHLO`), `HeapObj` ABI proofs, and certifying superoptimizer. |
-| [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) | Zero-compiler-dependency (`0 import Lean`) verified POSIX/systems runtime library (`Par`, `Db`, `Os`, `Web`, `Scan`, `Gate`) and C-ABI contracts. |
-| [`Th0rgal/lean-ui`](https://github.com/Th0rgal/lean-ui) | Formally verified declarative UI layout, state, and rendering toolkit in Lean 4. |
-| [`Th0rgal/orb`](https://github.com/Th0rgal/orb) | Governed agent orchestration, mission scheduling, and sandboxed execution runtime with Lean-verified policy gates. |
-| [`lfglabs-dev/verity`](https://github.com/lfglabs-dev/verity) | Formally verified smart-contract compiler and EVM/Yul specification suite in Lean 4. |
-| [`Th0rgal/lean-ffmpeg`](https://github.com/Th0rgal/lean-ffmpeg) | Formally verified media container, codec, and signal-processing pipelines in Lean 4. |
-| [`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos) | Local-first photo library and indexing application built on the verified Lean 4 systems and UI stack. |
+| [`Th0rgal/turbo-lean`](https://github.com/Th0rgal/turbo-lean) *(this repo)* | Content-addressed incremental Lean 4 build DAG engine, shared-RAM CoW multi-agent Zygote verification workers over MCP, 2-level CAS + diff-scoped `.tlpack` bundles, sandboxed `KernelGate` / `pr-verify`, and `audit-spec` / `spec-card` / CPU `fast-check` |
+| [`Th0rgal/lean-native`](https://github.com/Th0rgal/lean-native) | Standalone formally verified optimizing compiler (`Lean.Compiler.LCNF` → `LNIR` → Target-IR across LLVM/Arm64/RV64/Wasm/GPU, plus kernel-checked `CodeRewriteCert` optimization plugins) |
+| [`Th0rgal/lean-sys`](https://github.com/Th0rgal/lean-sys) | Standalone `0 import Lean`, `libleanrt.a`-only verified systems & network runtime (WAL/CAS/LSM storage, shared-memory IPC, bounded HTTP/1.1 & JSON-RPC 2.0, Landlock sandboxing, and unboxed C-ABI gates) |
+| [`Th0rgal/lean-ui`](https://github.com/Th0rgal/lean-ui) | Pure Lean 4 GPU-accelerated native UI engine (Wayland, Vulkan 1.3 SDF pipeline, HarfBuzz/FreeType) with kernel-checked layout, damage tracking, focus, and glyph-atlas specifications |
+
+### Layer 2 — Orchestration, CI, Mesh & Certified Research Infrastructure
+
+| Repository | Role |
+| --- | --- |
+| [`Th0rgal/orb`](https://github.com/Th0rgal/orb) | 100% Lean 4 multi-agent orchestration server & node runtime (`OrbCore`, `OrbNode`, `OrbLocald`), shared formal decision kernel (`Orb/Kernel.lean`), native `LeanUI`/WebKit desktop client, and Jetpack Compose Android client |
+| `lfglabs-dev/lean.ci` *(private)* | Zero-Trust Cloud-Hypervisor micro-VM CI, prebuild CAS, and JIT runner infrastructure gated by the formally proved `Boost/Kernel.lean` C-ABI policy kernel |
+| `lfglabs-dev/maxwell` *(private)* | Formally proved Bayesian research-DAG governor (`ResearchGovernor.lean`, `0 sorryAx`), routing, and multi-agent vacuity/race pruning gates |
+| `Th0rgal/lean-mesh` *(private)* | Formally verified WireGuard overlay network control plane (`LeanMesh.Kernel`, `0 import Lean`, `0 sorryAx`) |
+| `Th0rgal/orb-library` & `Th0rgal/telemetry-hub` *(private)* | Versioned operational skill library verified in Lean (`OrbLib/Spec.lean`) and campaign telemetry calibration hub |
+
+### Layer 3 — Maintained Verified Applications, Hardware & Systems Showcases
+
+| Repository | Role |
+| --- | --- |
+| [`lfglabs-dev/verity`](https://github.com/lfglabs-dev/verity) | Formally verified EVM smart-contract compiler/EDSL and Lean 4 proof infrastructure (Ethereum Verification Benchmark, `lean.ci` + `turbo-lean` `pr-verify`) |
+| [`Th0rgal/lean-ffmpeg`](https://github.com/Th0rgal/lean-ffmpeg) | Formally verified FFmpeg demuxing, decoding, and multimedia pipeline components in Lean 4 |
+| [`Th0rgal/folio-photos`](https://github.com/Th0rgal/folio-photos) + [`Th0rgal/fuji-bridge`](https://github.com/Th0rgal/fuji-bridge) | Sovereign local-first photo library and Fujifilm X100VI bridge built on `lean-sys`, `lean-ui` (120 Hz desktop), and Android Compose |
+| [`Th0rgal/scribe`](https://github.com/Th0rgal/scribe) | Local-first multi-speaker voice notes, Markdown + LaTeX & live bidirectional interpreter with hybrid Lean 4 / `lean-ui` desktop chrome (`ScribeDesktop`), `scribe-locald` Hindsight CAS sync, and Jetpack Compose Android client |
+| [`lfglabs-dev/lean-silicon`](https://github.com/lfglabs-dev/lean-silicon) | Lean 4 hardware coprocessor / chip prototype for Ethereum proof acceleration |
 
 ---
 
