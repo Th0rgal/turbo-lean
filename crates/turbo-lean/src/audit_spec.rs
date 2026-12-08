@@ -3453,7 +3453,7 @@ pub(super) fn audit_single_decl_spec_full_with_policy_and_opens(
         "none(tautological_postcondition)".to_string()
     };
     let gate_ok = unsafe {
-        crate::cluster::c_abi::turbo_spec_audit_witness_gate(
+        crate::c_abi::turbo_spec_audit_witness_gate(
             u8::from(has_pos_witness),
             u8::from(has_neg_witness),
         ) != 0

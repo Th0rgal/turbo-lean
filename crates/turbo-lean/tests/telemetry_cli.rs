@@ -334,7 +334,7 @@ fn check_and_fast_check_real_cli_do_not_emit_in_either_mode() {
                 "Fixture.lean",
                 "--backend",
                 "cpu",
-                "--transpile-lean",
+                "--decl",
                 "telemetry_fixture",
             ],
             &[],

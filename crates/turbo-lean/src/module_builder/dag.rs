@@ -318,6 +318,13 @@ pub struct ModuleNode {
     pub strong_args: Vec<String>,
     pub weak_args: Vec<String>,
     pub src_blake3: String,
+    /// Public export + meta interface digest of the `.lean` source (`extract_public_signature`)
+    /// when `is_module == true`, else `src_blake3`. Invariant under private proof/body edits.
+    #[serde(default)]
+    pub public_export_digest: String,
+    /// Private implementation/proof body digest of the `.lean` source.
+    #[serde(default)]
+    pub private_body_digest: String,
     pub direct_dag_deps: Vec<String>,
     pub external_olean_deps: Vec<(String, PathBuf)>,
     /// Source-less prebuilt `.olean`s among `external_olean_deps` (no replay provenance).
@@ -987,6 +994,37 @@ pub fn parse_header_info(src: &str) -> HeaderInfo {
 /// Comment-safe replacement for `lake_build::parse_header_imports`.
 pub fn parse_header_imports(src: &str) -> Vec<String> {
     parse_header_info(src).imports
+}
+
+/// Split a module's `.lean` source into `(public_export_digest, private_body_digest)`.
+///
+/// For native Lean 4 `module` files (`header.is_module && header.header_error.is_none()`),
+/// `public_export_digest` binds `extract_public_signature`'s `public_signature_digest` and
+/// `meta_signature_digest` (100% invariant under `private` theorem/def edits and unexposed
+/// proof/body edits), while `private_body_digest` binds the private body / full source BLAKE3.
+/// For legacy non-`module` files (or malformed headers), both digests fall back to `src_blake3`.
+pub fn compute_module_source_split_digests(
+    src_str: &str,
+    header: &HeaderInfo,
+    src_blake3: &str,
+) -> (String, String) {
+    if header.is_module && header.header_error.is_none() {
+        let sig = crate::splitter::extract_public_signature(src_str);
+        let mut pub_h = blake3::Hasher::new();
+        pub_h.update(b"module-pub-export:v1\n");
+        update_hasher_lp(&mut pub_h, sig.public_signature_digest.as_bytes());
+        update_hasher_lp(&mut pub_h, sig.meta_signature_digest.as_bytes());
+        let pub_dig = pub_h.finalize().to_hex().to_string();
+
+        let mut priv_h = blake3::Hasher::new();
+        priv_h.update(b"module-priv-body:v1\n");
+        update_hasher_lp(&mut priv_h, pub_dig.as_bytes());
+        update_hasher_lp(&mut priv_h, src_blake3.as_bytes());
+        let priv_dig = priv_h.finalize().to_hex().to_string();
+        (pub_dig, priv_dig)
+    } else {
+        (src_blake3.to_string(), src_blake3.to_string())
+    }
 }
 
 pub(super) fn read_le_u64_at(bytes: &[u8], off: usize) -> Option<u64> {
@@ -9273,7 +9311,7 @@ pub(crate) fn discover_trusted_assurance_surface(
         }
         let split = splitter::split_lean_source(&raw, &[]);
         let is_zero_shard_meta_audit = split.shards.is_empty()
-            && split.hygiene.has_checking_weakening
+            && split.hygiene.effective_has_checking_weakening()
             && !split.hygiene.has_checking_weakening_option
             && !split.hygiene.has_sorry
             && !split.hygiene.has_axiom
@@ -9824,7 +9862,7 @@ pub(super) fn collect_prebuilt_dep_pkg_closure_for_statement(
                                         })
                                         .map_err(|e| format!("{e:#}"))?;
                                 }
-                            } else if an.hygiene.has_checking_weakening {
+                            } else if an.hygiene.effective_has_checking_weakening() {
                                 let raw = fs::read_to_string(&cur.src_path).unwrap_or_default();
                                 splitter::reject_checking_weakening(&raw)
                                     .with_context(|| {
@@ -11633,7 +11671,8 @@ pub(super) fn build_module_dag_inner(
             );
             }
             let is_git_pinned_mod = !spec.is_root_pkg && is_git_pinned_manifest_package(cfg, &spec);
-            let (src_blake3, header) = if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
+            let (src_blake3, public_export_digest, private_body_digest, header) =
+                if let Ok(an) = load_source_analysis_cached(&spec.src_path) {
                 if is_git_pinned_mod {
                     if an.hygiene.has_checking_weakening_option {
                         let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
@@ -11643,16 +11682,25 @@ pub(super) fn build_module_dag_inner(
                             },
                         )?;
                     }
-                } else if an.hygiene.has_checking_weakening {
+                } else if an.hygiene.effective_has_checking_weakening() {
                     let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
                     splitter::reject_checking_weakening(&s).with_context(|| {
                         format!("Module {} ({})", spec.module_name, spec.src_path.display())
                     })?;
                 }
-                (
-                    blake3::Hash::from(an.blake3).to_hex().to_string(),
-                    an.header.clone(),
-                )
+                let b3 = blake3::Hash::from(an.blake3).to_hex().to_string();
+                let (pub_dig, priv_dig) = if !an.public_export_digest.is_empty()
+                    && !an.private_body_digest.is_empty()
+                {
+                    (
+                        an.public_export_digest.clone(),
+                        an.private_body_digest.clone(),
+                    )
+                } else {
+                    let s = fs::read_to_string(&spec.src_path).unwrap_or_default();
+                    compute_module_source_split_digests(&s, &an.header, &b3)
+                };
+                (b3, pub_dig, priv_dig, an.header.clone())
             } else {
                 let s = fs::read_to_string(&spec.src_path).with_context(|| {
                     format!(
@@ -11672,7 +11720,8 @@ pub(super) fn build_module_dag_inner(
                 }
                 let b3 = blake3::hash(s.as_bytes()).to_hex().to_string();
                 let h = parse_header_info(&s);
-                (b3, h)
+                let (pub_dig, priv_dig) = compute_module_source_split_digests(&s, &h, &b3);
+                (b3, pub_dig, priv_dig, h)
             };
             if let Some(ref herr) = header.header_error {
                 anyhow::bail!(
@@ -11909,6 +11958,8 @@ pub(super) fn build_module_dag_inner(
                     strong_args: spec.strong_args,
                     weak_args: spec.weak_args,
                     src_blake3,
+                    public_export_digest,
+                    private_body_digest,
                     direct_dag_deps,
                     external_olean_deps,
                     prebuilt_olean_deps,
@@ -12593,6 +12644,22 @@ pub(super) fn build_module_dag_inner(
             visited_nodes,
             total_nodes
         );
+    }
+    {
+        let non_pinned_dag_files: Vec<PathBuf> = topological_order
+            .iter()
+            .filter_map(|m| nodes.get(m))
+            .filter(|n| !(!n.is_root_pkg && super::node_is_git_pinned_manifest_package(cfg, n)))
+            .map(|n| n.src_path.clone())
+            .collect();
+        super::reject_imported_macro_trigger_invocations_with_cfg_opts(
+            Some(cfg),
+            Some(&cfg.root_pkg.pkg_root),
+            &non_pinned_dag_files,
+            None,
+            None,
+            true,
+        )?;
     }
     for m in topological_order.iter().rev() {
         let propagate = nodes.get(m).is_some_and(|n| {

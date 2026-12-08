@@ -17,6 +17,7 @@ pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../zygote_fork_posix
 #[cfg(not(target_os = "linux"))]
 pub(super) const ZYGOTE_FORK_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteFork.lean");
 pub(super) const ZYGOTE_WORKER_LEAN_SRC: &str = include_str!("../../../../lean/TurboLean/ZygoteWorker.lean");
+pub(crate) const POISON_GATE_PLUGIN_LEAN_SRC: &str = include_str!("../poison_gate_plugin.lean");
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct EmbeddedZygoteModule {
@@ -399,6 +400,248 @@ fn spawn_lean_native_core_worker(
     })
 }
 
+/// Check whether `path` is a readable, executable regular file (`0o111` on Unix),
+/// using `fstat` on the opened descriptor so unreadable `0000`-mode files or
+/// non-executable regular files never shadow later `PATH` entries or pass validation.
+pub fn is_executable_regular_file(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Compute the BLAKE3 hex digest of an external executable binary file unconditionally
+/// from a single opened file descriptor (`File::open` + `fstat` + `read_to_end`), with
+/// zero pathname re-resolution (`canonicalize`) and zero stat-cache lookup.
+pub(crate) fn hash_binary_file_uncached(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open external verifier binary {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to fstat external verifier binary {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "External verifier binary is not a regular file: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            (meta.permissions().mode() & 0o111) != 0,
+            "External verifier binary is not executable (missing 0o111 mode): {}",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read external verifier binary {}", path.display()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+/// Compute the BLAKE3 hex digest of an external executable binary file (e.g. `LEAN_NATIVE_CORE_BIN`)
+/// from a single opened file descriptor (`File::open` + `fstat`), enforcing a 2-second racy-stat guard.
+pub fn hash_binary_file(path: &Path) -> Result<String> {
+    use std::collections::HashMap;
+    use std::io::Read;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const RACY_GUARD_SECS: i64 = 2;
+
+    #[derive(Hash, PartialEq, Eq)]
+    struct BinStatKey {
+        len: u64,
+        mtime_secs: i64,
+        mtime_nanos: i64,
+        ctime_secs: i64,
+        ctime_nanos: i64,
+        dev: u64,
+        ino: u64,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<BinStatKey, String>>> = OnceLock::new();
+
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("Failed to open external verifier binary {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("Failed to fstat external verifier binary {}", path.display()))?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "External verifier binary is not a regular file: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        anyhow::ensure!(
+            (meta.permissions().mode() & 0o111) != 0,
+            "External verifier binary is not executable (missing 0o111 mode): {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    let (dev, ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) = {
+        use std::os::unix::fs::MetadataExt;
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (dev, ino, mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) = {
+        let (ms, mn) = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+            .unwrap_or((0, 0));
+        (0u64, 0u64, ms, mn, ms, mn)
+    };
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs() as i64);
+    let cache_eligible = cfg!(unix)
+        && now_secs.is_some_and(|now| {
+            now >= mtime_secs.saturating_add(RACY_GUARD_SECS)
+                && now >= ctime_secs.saturating_add(RACY_GUARD_SECS)
+        });
+
+    let key = BinStatKey {
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+        dev,
+        ino,
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if cache_eligible {
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read external verifier binary {}", path.display()))?;
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    if cache_eligible {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, digest.clone());
+    }
+    Ok(digest)
+}
+
+pub(crate) fn resolve_optional_lean_native_core_bin_from(
+    explicit_bin: Option<&std::ffi::OsStr>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw_os) = explicit_bin {
+        let trimmed = raw_os.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            return is_executable_regular_file(&candidate).then_some(candidate);
+        }
+    }
+    if let Some(path_os) = search_path {
+        for dir in std::env::split_paths(path_os) {
+            let candidate = dir.join("lean-native-core");
+            if is_executable_regular_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_lean_native_core_bin_from(
+    explicit_bin: Option<&std::ffi::OsStr>,
+    search_path: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(raw_os) = explicit_bin {
+        let trimmed = raw_os.to_string_lossy();
+        let trimmed = trimmed.trim();
+        if !trimmed.is_empty() {
+            let candidate = PathBuf::from(trimmed);
+            anyhow::ensure!(
+                is_executable_regular_file(&candidate),
+                "lean_native_unavailable: LEAN_NATIVE_CORE_BIN points to missing or non-executable file: {}",
+                candidate.display()
+            );
+            return Ok(candidate);
+        }
+    }
+    if let Some(path_os) = search_path {
+        for dir in std::env::split_paths(path_os) {
+            let candidate = dir.join("lean-native-core");
+            if is_executable_regular_file(&candidate) {
+                return Ok(candidate);
+            }
+        }
+    }
+    anyhow::bail!(
+        "lean_native_unavailable: unable to locate executable lean-native-core binary (set LEAN_NATIVE_CORE_BIN or add it to PATH)"
+    )
+}
+
+pub fn resolve_optional_lean_native_core_bin() -> Option<PathBuf> {
+    resolve_optional_lean_native_core_bin_from(
+        std::env::var_os("LEAN_NATIVE_CORE_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[allow(dead_code)]
+pub fn resolve_lean_native_core_bin() -> Result<PathBuf> {
+    resolve_lean_native_core_bin_from(
+        std::env::var_os("LEAN_NATIVE_CORE_BIN").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn lock_lean_native_test_env() -> (
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+    std::sync::MutexGuard<'static, ()>,
+) {
+    let g1 = crate::pack::tests::env_test_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let g2 = crate::module_builder::BWRAP_TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let g3 = crate::zygote::tests::LNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    (g1, g2, g3)
+}
+
 fn send_external_lean_native_worker_rpc(
     bin_path: &Path,
     bin_digest: &str,
@@ -416,12 +659,12 @@ fn send_external_lean_native_worker_rpc(
     };
     if needs_spawn {
         *slot = None;
-        let pre_spawn = crate::superopt_evolve::hash_binary_file_uncached(bin_path)?;
+        let pre_spawn = hash_binary_file_uncached(bin_path)?;
         if pre_spawn != bin_digest {
             anyhow::bail!("lean-native-core binary digest changed before worker spawn");
         }
         *slot = Some(spawn_lean_native_core_worker(bin_path, bin_digest)?);
-        let post_spawn = crate::superopt_evolve::hash_binary_file_uncached(bin_path);
+        let post_spawn = hash_binary_file_uncached(bin_path);
         if !post_spawn.is_ok_and(|d| d == bin_digest) {
             *slot = None;
             anyhow::bail!("lean-native-core binary digest changed during worker spawn");
@@ -487,15 +730,15 @@ pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<Str
         .filter(|s| !s.is_empty());
     if explicit_bin
         .as_deref()
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)))
+        .is_some_and(|s| !is_executable_regular_file(Path::new(s)))
     {
         return Err("lean_native_unavailable");
     }
-    let Some(bin_path) = crate::superopt_evolve::resolve_optional_lean_native_core_bin() else {
+    let Some(bin_path) = resolve_optional_lean_native_core_bin() else {
         return Err("lean_native_unavailable");
     };
-    let pre_digest = crate::superopt_evolve::hash_binary_file_uncached(&bin_path)
-        .map_err(|_| "lean_native_bin_hash_failed")?;
+    let pre_digest =
+        hash_binary_file_uncached(&bin_path).map_err(|_| "lean_native_bin_hash_failed")?;
     let resp = send_external_lean_native_worker_rpc(
         &bin_path,
         &pre_digest,
@@ -514,8 +757,8 @@ pub(crate) fn verify_external_lean_native_core_live() -> std::result::Result<Str
         }
         return Err("lean_native_worker_failed");
     }
-    let post_digest = crate::superopt_evolve::hash_binary_file_uncached(&bin_path)
-        .map_err(|_| "lean_native_bin_hash_failed")?;
+    let post_digest =
+        hash_binary_file_uncached(&bin_path).map_err(|_| "lean_native_bin_hash_failed")?;
     if post_digest != pre_digest {
         if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1162,14 +1405,14 @@ pub fn query_lean_native_core_worker(
         .filter(|s| !s.is_empty());
     let custom_unavailable = explicit_bin
         .as_deref()
-        .is_some_and(|s| !crate::superopt_evolve::is_executable_regular_file(Path::new(s)));
+        .is_some_and(|s| !is_executable_regular_file(Path::new(s)));
     let optional_core_bin = if custom_unavailable {
         None
     } else {
-        crate::superopt_evolve::resolve_optional_lean_native_core_bin()
+        resolve_optional_lean_native_core_bin()
     };
     let (core_bin_digest, hash_failed) = match optional_core_bin.as_deref() {
-        Some(p) => match crate::superopt_evolve::hash_binary_file(p) {
+        Some(p) => match hash_binary_file(p) {
             Ok(d) => (Some(d), false),
             Err(_) => (None, true),
         },
@@ -1313,7 +1556,7 @@ pub fn query_lean_native_core_worker(
                 if let Some(stmt_src) = stmt {
                     eval_decl_name = decl_name.to_string();
                     let (kc, kr) =
-                        crate::gpu_fastcheck::certify_standalone_statement_witness_via_lean_kernel(
+                        crate::fast_check::certify_standalone_statement_witness_via_lean_kernel(
                             decl_name,
                             stmt_src,
                             bindings,
@@ -1324,8 +1567,8 @@ pub fn query_lean_native_core_worker(
                     (kc, kr, core_bin_digest.clone(), false)
                 } else {
                     let r = match (
-                        lhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
-                        rhs.and_then(crate::gpu_fastcheck::parse_u64_witness_str),
+                        lhs.and_then(crate::fast_check::parse_u64_witness_str),
+                        rhs.and_then(crate::fast_check::parse_u64_witness_str),
                     ) {
                         (Some(l), Some(r)) if l == r => Some("lhs_eq_rhs"),
                         (Some(_), Some(_)) => Some("statement_required"),
@@ -1428,8 +1671,8 @@ pub fn query_lean_native_core_worker(
         }
     };
 
-    let post_digest_ok = crate::superopt_evolve::hash_binary_file(&bin_path)
-        .is_ok_and(|post| post == bin_digest);
+    let post_digest_ok =
+        hash_binary_file(&bin_path).is_ok_and(|post| post == bin_digest);
     if !post_digest_ok {
         if let Some(lock) = LEAN_NATIVE_CORE_WORKER.get() {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3090,6 +3333,269 @@ pub(crate) fn ensure_zygote_binary_at(
     }
     fs::rename(&tmp_bin, &cached_bin)?;
     Ok(cached_bin)
+}
+
+pub(crate) fn poison_gate_plugin_filename(poison_eval: bool) -> &'static str {
+    if cfg!(target_os = "macos") {
+        if poison_eval {
+            "libTurboPoisonGateStrict.dylib"
+        } else {
+            "libTurboPoisonGate.dylib"
+        }
+    } else if cfg!(target_os = "windows") {
+        if poison_eval {
+            "TurboPoisonGateStrict.dll"
+        } else {
+            "TurboPoisonGate.dll"
+        }
+    } else if poison_eval {
+        "libTurboPoisonGateStrict.so"
+    } else {
+        "libTurboPoisonGate.so"
+    }
+}
+
+pub(crate) fn compute_poison_gate_plugin_key(
+    lean_bin: &Path,
+    toolchain: Option<&str>,
+    poison_eval: bool,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"turbo-poison-gate-plugin:v3:inductive-wrap-all-elabs:");
+    hasher.update(crate::TURBO_LEAN_BUILD_EPOCH.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(b":");
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    hasher.update(b":");
+    hasher.update(if poison_eval { b"strict" } else { b"base" });
+    hasher.update(lean_bin.to_string_lossy().as_bytes());
+    if let Some(tc) = toolchain {
+        hasher.update(tc.as_bytes());
+    }
+    hasher.update(POISON_GATE_PLUGIN_LEAN_SRC.as_bytes());
+    format!(
+        "poison_gate_{}_{}",
+        if poison_eval { "strict" } else { "base" },
+        &hasher.finalize().to_hex()[..16]
+    )
+}
+
+/// Compile and cache the in-process stock-`lean` `--plugin` shared library (`poison_gate_plugin.lean`)
+/// for the target toolchain. When `poison_eval` is `true`, `#eval`, `#eval!`, and `#exit` are
+/// poisoned in addition to `run_cmd`, `run_elab`, and `run_meta`.
+pub(crate) fn ensure_poison_gate_plugin_at(
+    store_root: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    poison_eval: bool,
+) -> Result<PathBuf> {
+    let _lifecycle = lifecycle_lock(false)?;
+    let tools = crate::module_builder::ToolchainExecutables::from_lean(lean_bin)?;
+    let lean_bin = tools.lean.as_path();
+    let leanc_bin = tools.leanc.as_path();
+    let mut env_vars = env_vars.clone();
+    tools.apply_env(&mut env_vars);
+    let env_vars = &env_vars;
+
+    let key = compute_poison_gate_plugin_key(
+        lean_bin,
+        env_vars.get("ELAN_TOOLCHAIN").map(String::as_str),
+        poison_eval,
+    );
+    let lib_filename = poison_gate_plugin_filename(poison_eval);
+    let mod_stem = if poison_eval {
+        "TurboPoisonGateStrict"
+    } else {
+        "TurboPoisonGate"
+    };
+
+    let bin_dir = store_root.join("fastcheck_bins");
+    fs::create_dir_all(&bin_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(m) = fs::symlink_metadata(&bin_dir) {
+            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+                let mut p = m.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(&bin_dir, p);
+            }
+        }
+    }
+    let plugin_dir = bin_dir.join(&key);
+    fs::create_dir_all(&plugin_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Ok(m) = fs::symlink_metadata(&plugin_dir) {
+            if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+                let mut p = m.permissions();
+                p.set_mode(0o700);
+                let _ = fs::set_permissions(&plugin_dir, p);
+            }
+        }
+    }
+    let cached_plugin = plugin_dir.join(lib_filename);
+    if owned_private_entry(&plugin_dir, true) && owned_private_file(&cached_plugin) {
+        return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+    }
+
+    let shared_root = private_shared_zygote_dir();
+    let shared_plugin_dir = shared_root.as_ref().and_then(|d| {
+        let sub = d.join(&key);
+        let _ = fs::create_dir_all(&sub);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if let Ok(m) = fs::symlink_metadata(&sub) {
+                if m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 != 0 {
+                    let mut p = m.permissions();
+                    p.set_mode(0o700);
+                    let _ = fs::set_permissions(&sub, p);
+                }
+            }
+        }
+        owned_private_entry(&sub, true).then_some(sub)
+    });
+    let shared_plugin = shared_plugin_dir.as_ref().map(|d| d.join(lib_filename));
+    let _lock_guard = shared_root
+        .as_ref()
+        .and_then(|d| {
+            crate::shm_cache::acquire_flock(&d.join(format!("{}.lock", key)), true, false).ok()
+        })
+        .flatten();
+
+    if owned_private_entry(&plugin_dir, true) && owned_private_file(&cached_plugin) {
+        return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+    }
+    if cached_plugin.symlink_metadata().is_ok() {
+        let _ = fs::remove_file(&cached_plugin);
+    }
+    if let Some(sp) = shared_plugin.as_ref().filter(|b| owned_private_file(b)) {
+        let tmp_copy = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, next_tmp_id()));
+        if fs::hard_link(sp, &tmp_copy).is_ok() || fs::copy(sp, &tmp_copy).is_ok() {
+            let _ = fs::rename(&tmp_copy, &cached_plugin);
+            if owned_private_file(&cached_plugin) {
+                return Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin));
+            }
+        }
+        return Ok(sp.canonicalize().unwrap_or_else(|_| sp.clone()));
+    }
+
+    let tmp_id = next_tmp_id();
+    let scratch_dir = bin_dir.join(format!(".poison_plugin_build_{}", tmp_id));
+    struct ScratchGuard(PathBuf);
+    impl Drop for ScratchGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch_guard = ScratchGuard(scratch_dir.clone());
+    fs::create_dir_all(&scratch_dir)?;
+
+    let rendered_src = if poison_eval {
+        let patched = POISON_GATE_PLUGIN_LEAN_SRC.replacen(
+            "def poisonEvalEnabled : Bool := false",
+            "def poisonEvalEnabled : Bool := true",
+            1,
+        );
+        anyhow::ensure!(
+            patched.contains("def poisonEvalEnabled : Bool := true"),
+            "Internal error: PoisonGatePlugin.lean missing `poisonEvalEnabled` toggle"
+        );
+        patched
+    } else {
+        POISON_GATE_PLUGIN_LEAN_SRC.to_string()
+    };
+
+    let lean_file = scratch_dir.join(format!("{mod_stem}.lean"));
+    let c_file = scratch_dir.join(format!("{mod_stem}.c"));
+    let tmp_out = plugin_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
+    fs::write(&lean_file, rendered_src.as_bytes())?;
+
+    let tc_lib_lean = lean_bin
+        .parent()
+        .and_then(|b| b.parent())
+        .map(|tc| tc.join("lib").join("lean"))
+        .filter(|p| p.exists());
+    let mut compile_env = env_vars.clone();
+    if let Some(ref tc_ll) = tc_lib_lean {
+        compile_env.insert("LEAN_PATH".to_string(), tc_ll.to_string_lossy().to_string());
+    }
+
+    let c_gen_out = Command::new(lean_bin)
+        .arg(format!("--root={}", scratch_dir.display()))
+        .arg("-c")
+        .arg(&c_file)
+        .arg(&lean_file)
+        .current_dir(&scratch_dir)
+        .envs(&compile_env)
+        .output()
+        .context("Failed to compile PoisonGatePlugin.lean to C")?;
+    if !c_gen_out.status.success() {
+        return Err(compiler_failure(&lean_file, &c_gen_out));
+    }
+
+    let mut link_cmd = Command::new(leanc_bin);
+    link_cmd
+        .args(["-O2", "-DLEAN_EXPORTING", "-shared", "-fPIC"])
+        .arg(&c_file)
+        .arg("-lleanshared")
+        .arg("-o")
+        .arg(&tmp_out)
+        .current_dir(&scratch_dir)
+        .envs(&compile_env);
+    if let Some(ref tc_ll) = tc_lib_lean {
+        link_cmd.arg(format!("-Wl,-rpath,{}", tc_ll.display()));
+    }
+    let link_out = link_cmd
+        .output()
+        .context("Failed to link PoisonGatePlugin shared library via `leanc -shared`")?;
+    if !link_out.status.success() {
+        let _ = fs::remove_file(&tmp_out);
+        anyhow::bail!(
+            "`leanc -shared` failed on PoisonGatePlugin:\n{}\n{}",
+            String::from_utf8_lossy(&link_out.stdout),
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(m) = fs::metadata(&tmp_out) {
+            let mut p = m.permissions();
+            p.set_mode(0o755);
+            let _ = fs::set_permissions(&tmp_out, p);
+        }
+    }
+    if let (Some(shared_dir), Some(sp)) = (&shared_plugin_dir, &shared_plugin) {
+        let shared_tmp = shared_dir.join(format!(".{}.{}.tmp", lib_filename, tmp_id));
+        if fs::hard_link(&tmp_out, &shared_tmp).is_ok() || fs::copy(&tmp_out, &shared_tmp).is_ok() {
+            let _ = fs::rename(&shared_tmp, sp);
+        }
+    }
+    fs::rename(&tmp_out, &cached_plugin)?;
+    Ok(cached_plugin.canonicalize().unwrap_or(cached_plugin))
+}
+
+/// Resolve the stock-`lean` `--plugin` path when `require_plugin` is `true` (`--allow-macro-cmd`).
+/// When `--allow-macro-cmd` is disabled (`require_plugin == false`), Layer 1
+/// (`reject_checking_weakening`) already rejects `run_cmd` / `run_elab` / `run_meta` at the CLI
+/// boundary, while internal unit tests that invoke low-level shard/probe compilers directly on
+/// `run_cmd` fixtures observe unmodified stock-`lean` behavior.
+pub(crate) fn resolve_stock_lean_poison_plugin(
+    store_root: &Path,
+    lean_bin: &Path,
+    env_vars: &std::collections::HashMap<String, String>,
+    poison_eval: bool,
+    require_plugin: bool,
+) -> Result<Option<PathBuf>> {
+    if !require_plugin {
+        return Ok(None);
+    }
+    ensure_poison_gate_plugin_at(store_root, lean_bin, env_vars, poison_eval).map(Some)
 }
 
 /// Compile `modules` (in manifest order) via `lean [-o <olean>] -c` + `leanc <c_opt> -c`

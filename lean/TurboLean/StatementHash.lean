@@ -402,7 +402,9 @@ private partial def collectAxiomsMemo (env : Environment) (c : Name) : StateM Ax
     e.getUsedConstants.forM (collectAxiomsMemo env)
   match env.find? c with
   | some (.axiomInfo v)  =>
-      modify fun s => { s with axioms := s.axioms.insert c }
+      let exportedAxs : Array Name :=
+        Id.run ((Lean.collectAxioms c : ReaderT Environment Id (Array Name)).run env)
+      modify fun s => { s with axioms := insertAxiomArray s.axioms exportedAxs }
       collectExpr v.type
   | some (.defnInfo v)   => collectExpr v.type *> collectExpr v.value
   | some (.thmInfo v)    => collectExpr v.type *> collectExpr v.value

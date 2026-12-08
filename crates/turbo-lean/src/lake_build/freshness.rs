@@ -1395,6 +1395,12 @@ pub(super) fn ensure_project_imports_fresh_inner(
         super::CsimpPreflightScope::Targets(target_files.to_vec()),
         false,
     )?;
+    crate::module_builder::reject_imported_macro_trigger_invocations(
+        canon_dir,
+        target_files,
+        None,
+        None,
+    )?;
 
     let manifest_path = verified_sources_manifest_path(canon_dir);
     // Pins and artifact digests describe disk whatever policy they were recorded under, so only
@@ -2287,6 +2293,22 @@ pub(super) fn lake_build_modules_opts(
         canon_dir,
         &detect_toolchain(canon_dir),
     )?;
+    let check_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None);
+    if let Ok(cfg) = crate::module_builder::resolve_project_config(canon_dir) {
+        crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+            Some(&cfg),
+            &check_files,
+            None,
+            None,
+        )?;
+    } else {
+        crate::module_builder::reject_imported_macro_trigger_invocations(
+            canon_dir,
+            &check_files,
+            None,
+            None,
+        )?;
+    }
     let _isolated_cache = if bypass_artifact_cache {
         Some(crate::check::PrivateScratchDir::create(
             &crate::check::verified_private_temp_scratch_base()?,
@@ -3564,7 +3586,7 @@ pub(super) fn check_and_audit_standalone_modules(
                 let src_text = fs::read_to_string(&spec.src_path)?;
                 let split = splitter::split_lean_source(&src_text, &[]);
                 anyhow::ensure!(
-                    !split.hygiene.has_checking_weakening,
+                    !split.hygiene.effective_has_checking_weakening(),
                     "Soundness hygiene violation in {}: {:?}",
                     spec.src_path.display(),
                     split.hygiene.disallowed_items()
@@ -3574,6 +3596,12 @@ pub(super) fn check_and_audit_standalone_modules(
                     "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
                     spec.src_path.display()
                 );
+                crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+                    Some(&cfg),
+                    std::slice::from_ref(&spec.src_path),
+                    Some(&src_text),
+                    Some(&combined_lp),
+                )?;
                 let file_args = crate::module_builder::resolve_file_lean_args_in_package(
                     &cfg.root_pkg,
                     &spec.src_path,
@@ -3628,7 +3656,25 @@ pub(super) fn check_and_audit_standalone_modules(
                         cmd.arg("--ro-bind").arg(&dp.pkg_root).arg(&dp.pkg_root);
                     }
                 }
+                let mut plugin_boot_env = std::collections::HashMap::new();
+                plugin_boot_env.insert("ELAN_TOOLCHAIN".to_string(), cfg.toolchain.clone());
+                let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+                    &crate::shm_cache::cache_root(),
+                    &cfg.lean_bin,
+                    &plugin_boot_env,
+                    false,
+                    false,
+                )?;
                 cmd.arg("--ro-bind").arg(&olean_out_dir).arg(&olean_out_dir);
+                if let Some(plugin_dir) = poison_plugin.as_ref().and_then(|p| p.parent()) {
+                    if !plugin_dir.starts_with(&cfg.root_pkg.pkg_root)
+                        && !plugin_dir.starts_with(tc_prefix)
+                        && !plugin_dir.starts_with(&olean_out_dir)
+                        && !plugin_dir.starts_with(&work_dir)
+                    {
+                        cmd.arg("--ro-bind").arg(plugin_dir).arg(plugin_dir);
+                    }
+                }
                 cmd.arg("--bind").arg(&work_dir).arg(&work_dir);
                 cmd.arg("--chdir").arg(&cfg.root_pkg.pkg_root);
                 cmd.arg(&cfg.lean_bin);
@@ -3636,6 +3682,9 @@ pub(super) fn check_and_audit_standalone_modules(
                 cmd.args(["-M", "4096"]);
                 for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
                     cmd.arg(arg);
+                }
+                if let Some(ref plugin) = poison_plugin {
+                    cmd.arg(format!("--plugin={}", plugin.display()));
                 }
                 cmd.arg("-Dwarn.sorry=true")
                     .arg("-Ddebug.skipKernelTC=false")
@@ -3771,7 +3820,7 @@ pub(super) fn check_and_audit_standalone_modules(
                     && split.shards.is_empty()
                     && assurance.canon_paths.contains(&canon_spec);
                 anyhow::ensure!(
-                    !split.hygiene.has_checking_weakening || is_assurance,
+                    !split.hygiene.effective_has_checking_weakening() || is_assurance,
                     "Soundness hygiene violation in {}: {:?}",
                     spec.src_path.display(),
                     split.hygiene.disallowed_items_under(&allowed)
@@ -3781,6 +3830,14 @@ pub(super) fn check_and_audit_standalone_modules(
                     "[TurboLean.KernelGate] native_decide/bv_decide in {} requires the base project's axiom allowlist",
                     spec.src_path.display()
                 );
+                if !is_assurance {
+                    crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+                        Some(&cfg),
+                        std::slice::from_ref(&spec.src_path),
+                        Some(&src_text),
+                        Some(&combined_lp),
+                    )?;
+                }
                 let file_args = crate::module_builder::resolve_file_lean_args_in_package(
                     &cfg.root_pkg,
                     &spec.src_path,
@@ -3795,10 +3852,29 @@ pub(super) fn check_and_audit_standalone_modules(
                 if let Some(parent) = staged_olean.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                let raw_standalone = fs::read_to_string(&spec.src_path).unwrap_or_default();
+                let mentions_macro_cmd = raw_standalone.contains("run_cmd")
+                    || raw_standalone.contains("run_elab")
+                    || raw_standalone.contains("run_meta");
+                let poison_eval =
+                    crate::splitter::allow_macro_cmd_enabled() && mentions_macro_cmd;
+                if poison_eval {
+                    crate::splitter::reject_checking_weakening(&raw_standalone)?;
+                }
+                let poison_plugin = crate::zygote::resolve_stock_lean_poison_plugin(
+                    &crate::shm_cache::cache_root(),
+                    &cfg.lean_bin,
+                    &env_vars,
+                    poison_eval,
+                    poison_eval || crate::splitter::allow_macro_cmd_enabled(),
+                )?;
                 let mut cmd = crate::module_builder::verifier_command(&cfg.lean_bin, &env_vars)?;
                 cmd.current_dir(canon_dir);
                 for arg in crate::module_builder::filter_allowed_lean_args(&file_args) {
                     cmd.arg(arg);
+                }
+                if let Some(ref plugin) = poison_plugin {
+                    cmd.arg(format!("--plugin={}", plugin.display()));
                 }
                 cmd.arg(if allow_sorry {
                     "-Dwarn.sorry=false"
@@ -5482,7 +5558,7 @@ pub(super) fn stamp_manifest_after_lake_cutoff_rebuild(
             if crate::module_builder::node_is_git_pinned_manifest_package(cfg, node) {
                 hygiene.has_checking_weakening_option
             } else {
-                hygiene.has_checking_weakening
+                hygiene.effective_has_checking_weakening()
             };
         if (node.is_root_pkg
             && (hygiene.has_sorry
@@ -5606,6 +5682,27 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
         );
     }
     let closure = compute_project_dependent_closure(canon_dir, edits, false)?;
+    {
+        let allowed = splitter::allowed_axioms();
+        let assurance = crate::module_builder::discover_trusted_assurance_surface(
+            canon_dir,
+            &closure.cfg.root_pkg,
+            &allowed,
+        );
+        let precheck_files: Vec<PathBuf> = collect_project_lean_files(canon_dir, false, None)
+            .into_iter()
+            .filter(|f| {
+                let cf = f.canonicalize().unwrap_or_else(|_| f.clone());
+                !assurance.canon_paths.contains(&cf)
+            })
+            .collect();
+        crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+            Some(&closure.cfg),
+            &precheck_files,
+            None,
+            None,
+        )?;
+    }
     let edited_set: HashSet<PathBuf> = edits
         .iter()
         .map(|e| canon_dir.join(e))
@@ -5644,6 +5741,20 @@ pub(crate) fn lake_recheck_dependents_with_store_and_options(
                 &closure.cfg.root_pkg,
                 &allowed,
             );
+            let non_assurance_files: Vec<PathBuf> = files
+                .iter()
+                .filter(|f| {
+                    let cf = f.canonicalize().unwrap_or_else(|_| (*f).clone());
+                    !assurance.canon_paths.contains(&cf)
+                })
+                .cloned()
+                .collect();
+            crate::module_builder::reject_imported_macro_trigger_invocations_with_cfg(
+                Some(&closure.cfg),
+                &non_assurance_files,
+                None,
+                None,
+            )?;
             let touches_assurance = closure
                 .edited_dag_modules
                 .iter()
