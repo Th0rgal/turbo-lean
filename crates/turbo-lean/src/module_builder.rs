@@ -5216,6 +5216,166 @@ lean_lib Smoke where
         Ok(())
     }
 
+    /// `#436` / P7 acceptance fixture: the issue's minimal reproduction — `build <Lib>` on a
+    /// root package that reaches an external checkout through a symlink inside the project
+    /// (`vendor/dep1` → another checkout), where that dependency has its own external path
+    /// dependency (the transitive shape that pulled Mathlib in). Both packages must resolve to
+    /// their real roots outside the project and stay read-only: Lake-built artifacts are reused
+    /// with zero filesystem mutation under either `.lake` (no `.turbo_publish.lock`, artifacts,
+    /// hashes, traces or manifests), and a stale transitive module fails with the `lake build`
+    /// hint instead of being compiled or published through the symlink.
+    #[cfg(unix)]
+    #[test]
+    fn test_p7_build_lib_scope_symlinked_require_and_transitive_dep_stay_read_only() -> Result<()> {
+        use crate::worktree_test_support::snapshot;
+        let _guard = crate::pack::tests::env_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = make_temp_test_dir("p7_symlink_transitive");
+        let _clean = CleanDir(dir.clone());
+        // Two external checkouts, outside the caller project (the "other mission's" area).
+        let dep2 = dir.join("ext/dep2");
+        let dep1 = dir.join("ext/dep1");
+        fs::create_dir_all(dep2.join("Q"))?;
+        fs::create_dir_all(dep1.join("P"))?;
+        let tc = include_str!("../../../lean/lean-toolchain");
+        fs::write(dep2.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep2.join("lakefile.toml"),
+            "name = \"dep2\"\ndefaultTargets = [\"Q\"]\n[[lean_lib]]\nname = \"Q\"\nglobs = [\"Q.+\"]\n",
+        )?;
+        fs::write(dep2.join("Q/Base.lean"), "def qValue : Nat := 2\n")?;
+        fs::write(dep1.join("lean-toolchain"), tc)?;
+        fs::write(
+            dep1.join("lakefile.toml"),
+            "name = \"dep1\"\ndefaultTargets = [\"P\"]\n[[require]]\nname = \"dep2\"\npath = \"../dep2\"\n[[lean_lib]]\nname = \"P\"\nglobs = [\"P.+\"]\n",
+        )?;
+        fs::write(
+            dep1.join("P/A.lean"),
+            "import Q.Base\ndef depValue : Nat := qValue + 5\n",
+        )?;
+        // The caller reaches `dep1` only through a symlink inside its own tree.
+        let caller = dir.join("caller");
+        fs::create_dir_all(caller.join("vendor"))?;
+        std::os::unix::fs::symlink(&dep1, caller.join("vendor/dep1"))?;
+        fs::write(caller.join("lean-toolchain"), tc)?;
+        fs::write(
+            caller.join("lakefile.toml"),
+            "name = \"app\"\ndefaultTargets = [\"App\"]\n[[require]]\nname = \"dep1\"\npath = \"vendor/dep1\"\n[[lean_lib]]\nname = \"App\"\n",
+        )?;
+        fs::write(
+            caller.join("App.lean"),
+            "import P.A\ntheorem app : depValue = 7 := rfl\n",
+        )?;
+        let out = Command::new("lake")
+            .args(["build", "App"])
+            .current_dir(&caller)
+            .output()?;
+        anyhow::ensure!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let dep1_lock = dep1.join(".lake/build/.turbo_publish.lock");
+        let dep2_lock = dep2.join(".lake/build/.turbo_publish.lock");
+        for lock in [&dep1_lock, &dep2_lock] {
+            if lock.exists() {
+                fs::remove_file(lock)?;
+            }
+        }
+        // Both packages resolve through the symlink to their real roots outside the project.
+        let canon_dep1 = fs::canonicalize(&dep1)?;
+        let canon_dep2 = fs::canonicalize(&dep2)?;
+        let cfg = resolve_project_config(&caller)?;
+        for canon in [&canon_dep1, &canon_dep2] {
+            assert!(
+                cfg.dep_pkgs.iter().any(|p| &p.pkg_root == canon),
+                "dependency `{}` did not resolve to its real out-of-project root",
+                canon.display()
+            );
+        }
+        let targets = vec!["App".to_string()];
+        let dag = build_module_dag(&cfg, &targets)?;
+        for (module, canon) in [
+            ("P.A", canon_dep1.as_path()),
+            ("Q.Base", canon_dep2.as_path()),
+        ] {
+            assert_eq!(
+                dag.nodes[module].pkg_root.as_path(),
+                canon,
+                "`{module}` must carry the symlink-resolved out-of-project pkg_root"
+            );
+        }
+        let mut store = TurboStore::open(Some(&dir.join("cache")))?;
+        let build = |store: &mut TurboStore| {
+            build_project_modules_native(
+                store,
+                &caller,
+                &targets,
+                "trusted-internal",
+                1,
+                false,
+                true,
+                None,
+            )
+        };
+        let dep1_before = snapshot(&canon_dep1)?;
+        let dep2_before = snapshot(&canon_dep2)?;
+        for run in 0..2 {
+            let report = build(&mut store)?;
+            assert_eq!(report.modules_compiled, 0, "run {run}");
+            assert_eq!(
+                snapshot(&canon_dep1)?,
+                dep1_before,
+                "symlinked dependency written (run {run})"
+            );
+            assert_eq!(
+                snapshot(&canon_dep2)?,
+                dep2_before,
+                "transitive dependency written (run {run})"
+            );
+        }
+        assert!(!dep1_lock.exists());
+        assert!(!dep2_lock.exists());
+        // A stale transitive module is reported with the `lake build` hint, never rebuilt or
+        // published through the symlink.
+        let edited = dep2.join("Q/Base.lean");
+        fs::write(
+            &edited,
+            "def qValue : Nat := 2\n-- edited after Lake built it\n",
+        )?;
+        fs::File::options()
+            .write(true)
+            .open(&edited)?
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))?;
+        let dep1_stale = snapshot(&canon_dep1)?;
+        let dep2_stale = snapshot(&canon_dep2)?;
+        let err = format!("{:#}", build(&mut store).unwrap_err());
+        assert!(err.contains("outside this project"), "{err}");
+        assert!(
+            err.contains("`dep2`") && err.contains("lake build"),
+            "{err}"
+        );
+        assert_eq!(
+            snapshot(&canon_dep1)?,
+            dep1_stale,
+            "stale run wrote into symlinked dependency"
+        );
+        assert_eq!(
+            snapshot(&canon_dep2)?,
+            dep2_stale,
+            "stale run wrote into transitive dependency"
+        );
+        Ok(())
+    }
+
     /// P0-4: rebuilding only an imported module (`build App.A`) must invalidate the manifest
     /// entry of its reverse dependent `App.B`, whose `.olean` was elaborated against the old `A`.
     #[test]
